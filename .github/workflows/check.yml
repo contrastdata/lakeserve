@@ -1,16 +1,8 @@
 name: Check
 # Runs ci/check.sh (formatting, lints and the workspace's tests) on every pull request and every
-# push to main, against the commits of the DataFusion and arrow-rs forks that Cargo.toml pins.
-#
-# Where it runs is the repository variable CHECK_RUNNER (Settings > Secrets and variables >
-# Actions > Variables):
-#   - `build-host`: the self-hosted runner labelled `lakeserve-build-host`, which keeps its
-#     target directory beside its work directory between checks, so a check rebuilds only what
-#     changed. Only while the repository is private: a pull request from a fork of a
-#     public repository could run its code on the host and leave it in the warm target directory.
-#   - anything else, or unset: a GitHub-hosted runner, which restores the dependencies that main
-#     cached (about 16 minutes; 25 without them).
-# See ci/README.md#github.
+# push to main, against the commits of the DataFusion and arrow-rs forks that Cargo.toml pins, on
+# a GitHub-hosted runner that restores the dependencies main cached (about 16 minutes; 25 without
+# them). See ci/README.md#github.
 on:
   pull_request:
   push:
@@ -23,16 +15,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
-    runs-on: ${{ (vars.CHECK_RUNNER == 'build-host' && github.event.repository.private) && fromJSON('["self-hosted", "lakeserve-build-host"]') || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 240
-    env:
-      ON_BUILD_HOST: ${{ vars.CHECK_RUNNER == 'build-host' && github.event.repository.private }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Configure the GitHub-hosted runner
-        if: env.ON_BUILD_HOST != 'true'
+      - name: Configure the runner
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake lld protobuf-compiler libprotobuf-dev
@@ -44,18 +33,6 @@ jobs:
             # once: more memory than the runner has. lld maps its inputs from disk instead.
             echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld"
           } >> "$GITHUB_ENV"
-      - name: Use the build host's target directory
-        if: env.ON_BUILD_HOST == 'true'
-        run: |
-          # The target directory outlives the check, beside the runner's work directory; it
-          # starts afresh when the disk passes 80%.
-          base=$(dirname "$(dirname "$RUNNER_WORKSPACE")")
-          target=$base/ci-target
-          if [ "$(df --output=pcent "$base" | tail -1 | tr -dc 0-9)" -ge 80 ]; then rm -rf "$target"; fi
-          {
-            echo "CARGO_TARGET_DIR=$target"
-            echo CARGO_BUILD_JOBS=8
-          } >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
         with:
           toolchain: '1.99.0'
@@ -66,7 +43,6 @@ jobs:
       # cache serves only later runs of that pull request while it evicts main's, which every
       # pull request restores.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: env.ON_BUILD_HOST != 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check

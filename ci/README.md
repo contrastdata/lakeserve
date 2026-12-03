@@ -25,12 +25,6 @@ The `Check` workflow (`.github/workflows/check.yml`) runs `ci/check.sh` on every
 every push to main, on a GitHub-hosted runner (`ubuntu-24.04-arm`) that restores the dependencies
 main cached; only main saves the cache.
 
-While the repository is private, setting the repository variable `CHECK_RUNNER` to `build-host`
-runs the checks on a self-hosted runner labelled `lakeserve-build-host` instead, which keeps its
-target directory between checks beside the runner's work directory. A public repository always
-uses GitHub-hosted runners: a pull request from a fork could otherwise run its code on the
-self-hosted runner.
-
 ## Benchmarks and the nightly checks
 
 The benchmarks and the suites that check Lakeserve's answers against Spark are in
