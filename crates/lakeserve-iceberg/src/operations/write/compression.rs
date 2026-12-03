@@ -19,11 +19,12 @@
 //! the codec for every column: the fixed overhead of a page and a file hides what the codec
 //! saves on so few values, and a file that small costs little to read either way.
 //!
-//! A byte array column with a dictionary keeps its codec, however little the codec saves on the
-//! first batch, if new values arrive in the batch fast enough to fill the dictionary within a row
-//! group. Its row groups would then fall back to plain values, which the first batch does not show
-//! and which the codec does shrink: a copy written in key order, whose first batch covers a narrow
-//! range of keys and so few distinct values, would otherwise store a text column uncompressed.
+//! A byte array column with a dictionary is measured on its plain values if new values arrive in
+//! the first batch fast enough to fill the dictionary within a row group: its row groups then fall
+//! back to plain values, which a first batch held in the dictionary does not show. A copy written
+//! in key order, whose first batch covers a narrow range of keys and so few distinct values,
+//! would otherwise store a text column uncompressed, though its plain values compress; values
+//! that are all distinct and random still go uncompressed.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -67,26 +68,26 @@ pub(crate) fn column_compressions(
             if codec == Compression::UNCOMPRESSED {
                 return None;
             }
-            if props.dictionary_enabled(&path)
+            // The dictionary would fill within a row group: most of its pages hold plain values.
+            let plain_values = props.dictionary_enabled(&path)
                 && DictionaryGrowth::of(array).is_some_and(|growth| {
                     growth.projected(group_rows)
                         > props.column_dictionary_page_size_limit(&path) as f64
-                })
-            {
-                return None;
-            }
+                });
             let column = RecordBatch::try_new(
                 Arc::new(Schema::new(vec![Arc::clone(field)])),
                 vec![Arc::clone(array)],
             )
             .ok()?;
             let with_codec = |codec| {
-                let props = props
+                let mut builder = props
                     .clone()
                     .into_builder()
-                    .set_column_compression(path.clone(), codec)
-                    .build();
-                written_size(props, &column)
+                    .set_column_compression(path.clone(), codec);
+                if plain_values {
+                    builder = builder.set_column_dictionary_enabled(path.clone(), false);
+                }
+                written_size(builder.build(), &column)
             };
             let plain = with_codec(Compression::UNCOMPRESSED)?;
             let compressed = with_codec(codec)?;
@@ -304,12 +305,26 @@ mod tests {
     fn a_dictionary_that_fills_within_a_row_group_keeps_its_codec() {
         // As in a copy in key order: every 2,000 rows bring 128 new values. The codec saves next
         // to nothing on the first batch, but at that rate the dictionary would fill within a row
-        // group, and the plain values after it would be written uncompressed.
+        // group, and the plain values after it, which repeat, would be written uncompressed.
         let batch = binary_column(20_000, 2_000, 128, true, 100);
         assert!(saving(&batch, zstd()) < MIN_SAVING);
         let props = WriterProperties::builder().set_compression(zstd()).build();
         let props = column_compressions(props, &batch);
         assert_eq!(props.compression(&ColumnPath::from("v")), zstd());
+    }
+
+    #[test]
+    fn distinct_incompressible_values_still_go_uncompressed() {
+        // Every row a new random value: the dictionary fills within the first batch, and the plain
+        // values after it do not compress either.
+        let batch = binary_column(20_000, 1, 1, true, 64);
+        assert!(saving(&batch, zstd()) < MIN_SAVING);
+        let props = WriterProperties::builder().set_compression(zstd()).build();
+        let props = column_compressions(props, &batch);
+        assert_eq!(
+            props.compression(&ColumnPath::from("v")),
+            Compression::UNCOMPRESSED
+        );
     }
 
     #[test]
