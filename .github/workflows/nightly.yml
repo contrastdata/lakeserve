@@ -78,7 +78,10 @@ jobs:
         run: |
           mkdir -p ~/spark-downloads && cd ~/spark-downloads
           for v in 4.1.4 4.2.1; do
-            [ -f spark-$v.tgz ] || curl -fsSL -o spark-$v.tgz https://archive.apache.org/dist/spark/spark-$v/spark-$v-bin-hadoop3.tgz
+            # Apache's CDN serves current releases in seconds; its archive, which keeps the old
+            # ones, can take hours.
+            [ -f spark-$v.tgz ] || curl -fsSL -o spark-$v.tgz https://dlcdn.apache.org/spark/spark-$v/spark-$v-bin-hadoop3.tgz \
+              || curl -fsSL -o spark-$v.tgz https://archive.apache.org/dist/spark/spark-$v/spark-$v-bin-hadoop3.tgz
             sudo tar -xzf spark-$v.tgz -C /opt && sudo chown -R "$USER" /opt/spark-$v-bin-hadoop3
           done
           jar=iceberg-spark-runtime-4.1_2.13-$ICEBERG_VERSION.jar
