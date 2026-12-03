@@ -613,11 +613,11 @@ mod tests {
         fn offer(&self, _offset: u64, _page: &Bytes) {}
     }
 
-    /// A factory whose scans keep pages in `0`, and which creates no readers.
+    /// A two-file lookahead factory whose scans keep pages in `0`.
     #[derive(Debug)]
-    struct PagesOnly(Arc<dyn PageCache>);
+    struct TestFactory(Arc<dyn PageCache>);
 
-    impl ParquetFileReaderFactory for PagesOnly {
+    impl ParquetFileReaderFactory for TestFactory {
         fn create_reader(
             &self,
             _partition_index: usize,
@@ -628,16 +628,21 @@ mod tests {
             datafusion_common::not_impl_err!("no readers")
         }
 
+        fn files_ahead(&self) -> usize {
+            2
+        }
+
         fn page_cache(&self, _partitioned_file: &PartitionedFile) -> Option<Arc<dyn PageCache>> {
             Some(Arc::clone(&self.0))
         }
     }
 
     #[test]
-    fn counted_scans_keep_the_page_cache() {
+    fn counted_scans_keep_the_page_cache_and_file_lookahead() {
         let pages: Arc<dyn PageCache> = Arc::new(NoPages);
         let config = SessionConfig::new().with_extension(Arc::new(ScanBytes::default()));
-        let factory = counted(&config, Arc::new(PagesOnly(Arc::clone(&pages))));
+        let factory = counted(&config, Arc::new(TestFactory(Arc::clone(&pages))));
+        assert_eq!(factory.files_ahead(), 2);
         let file = PartitionedFile::new("t.parquet", 0);
         assert!(
             factory
