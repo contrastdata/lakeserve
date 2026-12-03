@@ -25,29 +25,19 @@
   <a href="https://github.com/contrastdata/lakeserve/issues">Issues</a>
 </p>
 
-## Benchmarks
-
-Lakeserve against ClickHouse, Databricks and Snowflake on TPC-H, TPC-DS and ClickBench, from scale factor 1 to 1000,
-cold and warm, on one machine and on a cluster of about the same size:
-**[contrastdb.com/bench](https://contrastdb.com/bench)**. Warm, total time to run each suite once on one 64-vCPU
-machine (Databricks SQL Serverless Medium and Snowflake Large as the nearest sizes):
-
-| Benchmark | Lakeserve | ClickHouse on Iceberg | Databricks | Snowflake |
-|---|--:|--:|--:|--:|
-| TPC-H SF=100 | **6.3 s** | 24.8 s | 39.6 s | 26.6 s |
-| TPC-DS SF=100 | **26.8 s** | 190 s | 145 s | 114 s |
-| ClickBench | **3.8 s** | 5.6 s | 29.7 s | 19.3 s |
-
-Every scale factor, the multi-node results, the [methodology](https://contrastdb.com/bench/methodology.html) and
-[how to reproduce them](https://github.com/contrastdata/lakeserve-benchmarks/blob/main/REPRODUCE.md) are on the site
-and in [contrastdata/lakeserve-benchmarks](https://github.com/contrastdata/lakeserve-benchmarks).
-
 ## Overview
 
 Lakeserve is a SQL server for Iceberg tables. Query files from a shell with no server at all,
 run it on a laptop as a local database with one command, or as a coordinator with workers in
 front of a catalog and object storage. Clients connect over Apache Spark Connect, so PySpark and other Spark clients work
 unchanged, or send SQL over HTTP.
+
+## Benchmarks
+
+TPC-H, TPC-DS and ClickBench from scale factor 1 to 1000, on one machine and on a cluster:
+[contrastdb.com/bench](https://contrastdb.com/bench), with the
+[methodology](https://contrastdb.com/bench/methodology.html) and
+[how to reproduce them](https://github.com/contrastdata/lakeserve-benchmarks/blob/main/REPRODUCE.md).
 
 ## Quickstart
 
