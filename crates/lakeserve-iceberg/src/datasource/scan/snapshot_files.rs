@@ -195,6 +195,7 @@ impl CachedManifest {
             store_ctx,
             &self.key,
             &self.entry.manifest_path,
+            u64::try_from(self.entry.manifest_length).ok(),
             inline_small,
         )
         .await?;
@@ -212,16 +213,19 @@ pub(crate) async fn live_data_files(
     entry: &ManifestFile,
 ) -> Result<ResolvedManifest> {
     let key = ManifestKey::new(table_url, entry);
-    resolved_manifest(cache, store_ctx, &key, &entry.manifest_path, true).await
+    let length = u64::try_from(entry.manifest_length).ok();
+    resolved_manifest(cache, store_ctx, &key, &entry.manifest_path, length, true).await
 }
 
-/// The live files of the manifest at `path`, whose manifest list assigns it the values of `key`:
-/// from `cache`, or else read once for every caller that awaits them and kept there.
+/// The live files of the manifest at `path`, whose manifest list assigns it the values of `key`
+/// and says it holds `length` bytes: from `cache`, or else read once for every caller that
+/// awaits them and kept there.
 pub(crate) async fn resolved_manifest(
     cache: &ManifestCache,
     store_ctx: &StoreContext,
     key: &ManifestKey,
     path: &str,
+    length: Option<u64>,
     inline_small: bool,
 ) -> Result<ResolvedManifest> {
     cache
@@ -230,6 +234,7 @@ pub(crate) async fn resolved_manifest(
                 store_ctx.clone(),
                 path.to_owned(),
                 key.clone(),
+                length,
                 inline_small,
             )
         })
@@ -241,6 +246,7 @@ async fn resolve_manifest(
     store_ctx: StoreContext,
     path: String,
     key: ManifestKey,
+    length: Option<u64>,
     inline_small: bool,
 ) -> Result<ResolvedManifest> {
     let ManifestKey {
@@ -249,39 +255,47 @@ async fn resolve_manifest(
         first_row_id,
         ..
     } = key;
-    read_scan_manifest(&store_ctx, &path, inline_small, move |bytes, schemas| {
-        let mut files = Vec::new();
-        crate::spec::Manifest::visit_avro_with_schemas(bytes, schemas, |manifest_entry| {
-            if !matches!(
-                manifest_entry.status,
-                ManifestStatus::Added | ManifestStatus::Existing
-            ) {
-                return;
-            }
-            let mut data_file = manifest_entry.data_file;
-            data_file.partition_spec_id = partition_spec_id;
-            files.push(ResolvedDataFile {
-                data_file: Arc::new(data_file),
-                sequence_number: manifest_entry.sequence_number.unwrap_or(sequence_number),
-            });
-        })
-        .map_err(DataFusionError::Execution)?;
-        if let Some(mut next) = first_row_id {
-            for file in &mut files {
-                let data_file = Arc::make_mut(&mut file.data_file);
-                if data_file.first_row_id.is_none() {
-                    data_file.first_row_id = Some(next);
-                    let count = i64::try_from(data_file.record_count).map_err(|e| {
-                        datafusion::common::plan_datafusion_err!("Iceberg row count overflow: {e}")
-                    })?;
-                    next = next.checked_add(count).ok_or_else(|| {
-                        datafusion::common::plan_datafusion_err!("Iceberg row ID overflow")
-                    })?;
+    read_scan_manifest(
+        &store_ctx,
+        &path,
+        length,
+        inline_small,
+        move |bytes, schemas| {
+            let mut files = Vec::new();
+            crate::spec::Manifest::visit_avro_with_schemas(bytes, schemas, |manifest_entry| {
+                if !matches!(
+                    manifest_entry.status,
+                    ManifestStatus::Added | ManifestStatus::Existing
+                ) {
+                    return;
+                }
+                let mut data_file = manifest_entry.data_file;
+                data_file.partition_spec_id = partition_spec_id;
+                files.push(ResolvedDataFile {
+                    data_file: Arc::new(data_file),
+                    sequence_number: manifest_entry.sequence_number.unwrap_or(sequence_number),
+                });
+            })
+            .map_err(DataFusionError::Execution)?;
+            if let Some(mut next) = first_row_id {
+                for file in &mut files {
+                    let data_file = Arc::make_mut(&mut file.data_file);
+                    if data_file.first_row_id.is_none() {
+                        data_file.first_row_id = Some(next);
+                        let count = i64::try_from(data_file.record_count).map_err(|e| {
+                            datafusion::common::plan_datafusion_err!(
+                                "Iceberg row count overflow: {e}"
+                            )
+                        })?;
+                        next = next.checked_add(count).ok_or_else(|| {
+                            datafusion::common::plan_datafusion_err!("Iceberg row ID overflow")
+                        })?;
+                    }
                 }
             }
-        }
-        Ok(files.into())
-    })
+            Ok(files.into())
+        },
+    )
     .await
 }
 

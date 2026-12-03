@@ -167,6 +167,42 @@ async fn read_metadata_object(
         .map_err(external_error)
 }
 
+/// The bytes of the immutable object at `raw`, a location of the table or in its store, which
+/// its manifest list says holds `length` bytes: read as a range of that length, which a cache of
+/// the store's ranges keeps for later processes, if the store tells that the object holds just
+/// those bytes. Else, as without a length, it is read whole: a manifest list may give no length,
+/// or a wrong one, and a manifest cut short could still decode, without some of its files.
+async fn read_sized_object(
+    store_ctx: &StoreContext,
+    raw: &str,
+    length: Option<u64>,
+) -> Result<bytes::Bytes, DataFusionError> {
+    let Some(length) = length.filter(|length| *length > 0) else {
+        return read_metadata_object(store_ctx, raw).await;
+    };
+    let (store_ref, path) = store_ctx.resolve(raw)?;
+    let key = if Arc::ptr_eq(store_ref, &store_ctx.prefixed) {
+        format!("{}/{path}", store_ctx.prefix_path)
+    } else {
+        path.to_string()
+    };
+    if let Some(bytes) = (store_ctx.metadata_cache.as_ref()).and_then(|c| c.written_object(&key)) {
+        return Ok(bytes);
+    }
+    let options = object_store::GetOptions {
+        range: Some(object_store::GetRange::Bounded(0..length)),
+        ..Default::default()
+    };
+    if let Ok(result) = store_ref.get_opts(&path, options).await
+        && result.meta.size == length
+        && let Ok(bytes) = result.bytes().await
+        && bytes.len() as u64 == length
+    {
+        return Ok(bytes);
+    }
+    read_metadata_object(store_ctx, raw).await
+}
+
 pub async fn load_manifest_list(
     store_ctx: &StoreContext,
     manifest_list_str: &str,
@@ -196,10 +232,11 @@ pub async fn load_manifest(
 pub(crate) async fn read_scan_manifest<T: Send + 'static>(
     store: &StoreContext,
     path: &str,
+    length: Option<u64>,
     inline_small: bool,
     process: impl FnOnce(&[u8], &[crate::spec::Schema]) -> datafusion_common::Result<T> + Send + 'static,
 ) -> datafusion_common::Result<T> {
-    let bytes = read_metadata_object(store, path).await?;
+    let bytes = read_sized_object(store, path, length).await?;
     let schemas = Arc::clone(&store.manifest_schemas);
     // A single small decode can finish on its execution task before a CPU handoff pays off.
     // Check the actual byte count, since manifest-list sizes can be absent or inaccurate.
@@ -249,7 +286,36 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use url::Url;
 
-    use super::{StoreContext, absolute_location, read_metadata_object, remember_written};
+    use super::{
+        StoreContext, absolute_location, read_metadata_object, read_sized_object, remember_written,
+    };
+
+    /// An object read with the length its manifest list gives is read whole whatever the length:
+    /// as a range of it if the length is the object's, else as without one.
+    #[tokio::test]
+    async fn an_object_of_a_listed_length_is_read_whole_whatever_the_length() {
+        use object_store::ObjectStoreExt;
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table = url::Url::parse("memory:///warehouse/db.db/t").unwrap();
+        let bytes = bytes::Bytes::from(vec![7u8; 1000]);
+        store
+            .put(
+                &ObjectPath::from("warehouse/db.db/t/metadata/m.avro"),
+                bytes.clone().into(),
+            )
+            .await
+            .unwrap();
+        let ctx = StoreContext::new(store, &table).unwrap();
+        for length in [Some(1000), Some(999), Some(1), Some(1001), Some(0), None] {
+            let read = read_sized_object(&ctx, "metadata/m.avro", length).await;
+            assert_eq!(read.unwrap(), bytes, "{length:?}");
+        }
+        assert!(
+            read_sized_object(&ctx, "metadata/missing.avro", Some(10))
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn a_written_manifest_is_read_back_without_the_store() {

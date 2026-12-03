@@ -696,6 +696,7 @@ impl ManifestRead {
             &self.store_ctx,
             &key,
             &location.path,
+            None,
             inline_small,
         )
         .await?;
