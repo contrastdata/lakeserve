@@ -11,6 +11,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
   (Spark reading the rows as one partition), instead of the highest one, or the lowest string.
 
+### Faster
+
+- Without a block cache directory (`block_cache.disk.path = ""`), contiguous small Parquet pages
+  that one read asks for together are fetched with one request instead of one each, which cuts
+  the requests of a cold scan of files with large row groups by up to ten times.
+
 ## 0.2.0 (2026-12-03)
 
 ### Before you upgrade
