@@ -39,6 +39,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - A write to a file table whose first columns are named `_marker` and `_retracted` is no longer
   refused as streaming data.
+- A cold query on S3 no longer stalls for about 5 seconds now and then. A scan opens hundreds of
+  connections at once, and each looked the host up separately; on hosts whose DNS goes through
+  systemd-resolved, some lookups were dropped and retried 5 s later. The connections now share
+  one lookup.
 
 ### Added
 
@@ -61,7 +65,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   row, which slowed such queries on a cluster.
 - A filtered scan whose file selection answers its filters, such as a partition filter, takes its
   files from the planned scan of all of the snapshot's files instead of planning them again.
-- The S3 connections that a scan opens at once share one host name lookup.
 
 ## 0.1.10 (2026-12-02)
 
