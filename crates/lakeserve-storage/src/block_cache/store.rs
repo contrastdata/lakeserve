@@ -961,12 +961,84 @@ impl BlockCacheObjectStore {
         fetches
     }
 
+    /// Contiguous, individually uncached small pages that together fit one tiny
+    /// read. Retain the caller's range order and never fetch gaps between pages.
+    fn adjacent_tiny_reads(
+        &self,
+        object: &Object,
+        ranges: &[Range<u64>],
+    ) -> Option<Vec<Range<usize>>> {
+        let adjacent = |a: &Range<u64>, b: &Range<u64>| {
+            !a.is_empty() && !b.is_empty() && a.end == b.start && b.end - a.start <= TINY_READ_BYTES
+        };
+        if !ranges.windows(2).any(|pair| adjacent(&pair[0], &pair[1])) {
+            return None;
+        }
+        let cached = |r: &Range<u64>| {
+            self.cache
+                .tiny_reads
+                .contains_key(&(object.key.clone(), r.start, r.end))
+        };
+        let mut spans = Vec::new();
+        let mut start = 0;
+        while start < ranges.len() {
+            let mut end = start + 1;
+            if end < ranges.len()
+                && adjacent(&ranges[start], &ranges[end])
+                && !cached(&ranges[start])
+            {
+                while end < ranges.len()
+                    && adjacent(&ranges[end - 1], &ranges[end])
+                    && ranges[end].end - ranges[start].start <= TINY_READ_BYTES
+                    && !cached(&ranges[end])
+                {
+                    end += 1;
+                }
+            }
+            spans.push(start..end);
+            start = end;
+        }
+        (spans.len() < ranges.len()).then_some(spans)
+    }
+
     /// The ranges as [`ObjectStore::get_ranges`] reads them: see [`Self::get_ranges`].
     async fn read_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let Some(files) = &self.cache.files else {
             let known = self.cache.known(&self.location_key(location));
-            let read = self.get_uncached(location, known.as_ref(), ranges, false, HashMap::new());
-            return read.await;
+            if let Some(object) = &known
+                && let Some(spans) = self.adjacent_tiny_reads(object, ranges)
+            {
+                let joined = spans
+                    .iter()
+                    .map(|span| ranges[span.start].start..ranges[span.end - 1].end)
+                    .collect::<Vec<_>>();
+                let fetched = self
+                    .get_uncached(location, Some(object), &joined, false, HashMap::new())
+                    .await?;
+                let mut parts = Vec::with_capacity(ranges.len());
+                for (span, bytes) in spans.into_iter().zip(fetched) {
+                    if span.len() == 1 {
+                        parts.push(bytes);
+                        continue;
+                    }
+                    // The joined range qualified for read_tiny, which checked this
+                    // object's version and the full response length before returning.
+                    let start = ranges[span.start].start;
+                    for range in &ranges[span] {
+                        let part = Bytes::copy_from_slice(
+                            &bytes[(range.start - start) as usize..(range.end - start) as usize],
+                        );
+                        self.cache
+                            .tiny_reads
+                            .insert((object.key.clone(), range.start, range.end), part.clone());
+                        parts.push(part);
+                    }
+                }
+                return Ok(parts);
+            }
+            return self
+                .get_uncached(location, known.as_ref(), ranges, false, HashMap::new())
+                .await;
         };
         let Some(first) = ranges.iter().find(|range| !range.is_empty()) else {
             return Ok(vec![Bytes::new(); ranges.len()]);
