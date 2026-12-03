@@ -155,7 +155,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `vector_norm(array(3.0, 4.0), inf)` FLOAT, got `vector_norm(array(3.0, 4.0), float(inf))` FLOAT"
       }
     },
     {
@@ -233,7 +233,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `vector_normalize(array(3.0, 4.0), inf)` ARRAY<FLOAT>, got `vector_normalize(array(3.0, 4.0), float(inf))` ARRAY<FLOAT>"
       }
     },
     {

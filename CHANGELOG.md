@@ -6,6 +6,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ## Unreleased
 
+### Fixed
+
+- `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
+  (Spark reading the rows as one partition), instead of the highest one, or the lowest string.
+
 ### Faster
 
 - Without a block cache directory (`block_cache.disk.path = ""`), contiguous small Parquet pages

@@ -56,7 +56,7 @@ calling it fails as not supported.
 | `measure` | Not implemented | Spark's metric view measures. |
 | `approx_percentile`, `percentile_approx` | Stable | Matches Spark exactly for groups of up to `1 / (2 * relative error)` values. Larger groups use a t-digest: within the same error, but not always Spark's values. [`spark.lakeserve.sql.exactSparkCompatibility`](sql-settings.md) selects Spark's algorithm. |
 | `percentile_cont`, `percentile_disc` | Stable | Not as window functions (with `OVER`). `percentile_cont` rejects interval input. |
-| `mode` | Stable | Year-month interval input is rejected. |
+| `mode` | Stable | Year-month interval input is rejected. Without `deterministic`, a tie returns the value Spark returns when it reads the rows as one partition. |
 | `product` | Stable | Spark has it only in its DataFrame API. `SHOW FUNCTIONS` does not list it. |
 
 ## Window functions

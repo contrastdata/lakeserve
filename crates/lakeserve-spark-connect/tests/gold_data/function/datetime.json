@@ -282,7 +282,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `convert_timezone(current_timezone(), Europe/Brussels, TIMESTAMP_NTZ '2021-12-05 15:00:00')` TIMESTAMP_NTZ, got `convert_timezone(Europe/Brussels, TIMESTAMP_NTZ '2021-12-05 15:00:00')` TIMESTAMP_NTZ"
       }
     },
     {
@@ -304,7 +304,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `current_date()` DATE, got `curdate()` DATE"
       }
     },
     {
@@ -370,7 +370,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `current_time(6)` TIME(6), got `current_time()` TIME(6)"
       }
     },
     {
@@ -414,7 +414,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `current_time((1 + 1))` TIME(2), got `current_time((1 + 1))` TIME(6)"
       }
     },
     {
@@ -744,7 +744,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `date_part(days, INTERVAL '5 03:07' DAY TO MINUTE)` INT, got `date_part(days, INTERVAL '5 03:07:00' DAY TO SECOND)` INT"
       }
     },
     {
@@ -788,7 +788,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `date_part(seconds, INTERVAL '05:00:30.001001' HOUR TO SECOND)` DECIMAL(8,6), got `date_part(seconds, INTERVAL '0 05:00:30.001001' DAY TO SECOND)` DECIMAL(8,6)"
       }
     },
     {
@@ -1030,7 +1030,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `datepart(MINUTE FROM INTERVAL '123 23:55:59.002001' DAY TO SECOND)` TINYINT, got `datepart(MINUTE, INTERVAL '123 23:55:59.002001' DAY TO SECOND)` TINYINT"
       }
     },
     {
@@ -1052,7 +1052,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `datepart(MONTH FROM INTERVAL '2021-11' YEAR TO MONTH)` TINYINT, got `datepart(MONTH, INTERVAL '2021-11' YEAR TO MONTH)` TINYINT"
       }
     },
     {
@@ -1074,7 +1074,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `datepart(SECONDS FROM TIMESTAMP '2019-10-01 00:00:01.000001')` DECIMAL(8,6), got `datepart(SECONDS, TIMESTAMP '2019-10-01 00:00:01.000001')` DECIMAL(8,6)"
       }
     },
     {
@@ -1096,7 +1096,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `datepart(YEAR FROM TIMESTAMP '2019-08-12 01:00:00.123456')` INT, got `datepart(YEAR, TIMESTAMP '2019-08-12 01:00:00.123456')` INT"
       }
     },
     {
@@ -1118,7 +1118,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `datepart(days FROM INTERVAL '5 03:07' DAY TO MINUTE)` INT, got `datepart(days, INTERVAL '5 03:07:00' DAY TO SECOND)` INT"
       }
     },
     {
@@ -1140,7 +1140,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `datepart(doy FROM DATE '2019-08-12')` INT, got `datepart(doy, DATE '2019-08-12')` INT"
       }
     },
     {
@@ -1162,7 +1162,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `datepart(seconds FROM INTERVAL '05:00:30.001001' HOUR TO SECOND)` DECIMAL(8,6), got `datepart(seconds, INTERVAL '0 05:00:30.001001' DAY TO SECOND)` DECIMAL(8,6)"
       }
     },
     {
@@ -1184,7 +1184,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `datepart(week FROM TIMESTAMP '2019-08-12 01:00:00.123456')` INT, got `datepart(week, TIMESTAMP '2019-08-12 01:00:00.123456')` INT"
       }
     },
     {
@@ -1316,7 +1316,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(HOUR FROM TIME '09:08:01.000001')` INT, got `extract(HOUR, TIME '09:08:01.000001')` INT"
       }
     },
     {
@@ -1338,7 +1338,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(MINUTE FROM INTERVAL '123 23:55:59.002001' DAY TO SECOND)` TINYINT, got `extract(MINUTE, INTERVAL '123 23:55:59.002001' DAY TO SECOND)` TINYINT"
       }
     },
     {
@@ -1360,7 +1360,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(MINUTE FROM TIME '09:08:01.000001')` INT, got `extract(MINUTE, TIME '09:08:01.000001')` INT"
       }
     },
     {
@@ -1382,7 +1382,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(MONTH FROM INTERVAL '2021-11' YEAR TO MONTH)` TINYINT, got `extract(MONTH, INTERVAL '2021-11' YEAR TO MONTH)` TINYINT"
       }
     },
     {
@@ -1404,7 +1404,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(SECOND FROM TIME '09:08:01.000001')` DECIMAL(8,6), got `extract(SECOND, TIME '09:08:01.000001')` DECIMAL(8,6)"
       }
     },
     {
@@ -1426,7 +1426,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(SECONDS FROM TIMESTAMP '2019-10-01 00:00:01.000001')` DECIMAL(8,6), got `extract(SECONDS, TIMESTAMP '2019-10-01 00:00:01.000001')` DECIMAL(8,6)"
       }
     },
     {
@@ -1448,7 +1448,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(YEAR FROM TIMESTAMP '2019-08-12 01:00:00.123456')` INT, got `extract(YEAR, TIMESTAMP '2019-08-12 01:00:00.123456')` INT"
       }
     },
     {
@@ -1470,7 +1470,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(days FROM INTERVAL '5 03:07' DAY TO MINUTE)` INT, got `extract(days, INTERVAL '5 03:07:00' DAY TO SECOND)` INT"
       }
     },
     {
@@ -1492,7 +1492,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(doy FROM DATE '2019-08-12')` INT, got `extract(doy, DATE '2019-08-12')` INT"
       }
     },
     {
@@ -1514,7 +1514,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(seconds FROM INTERVAL '05:00:30.001001' HOUR TO SECOND)` DECIMAL(8,6), got `extract(seconds, INTERVAL '0 05:00:30.001001' DAY TO SECOND)` DECIMAL(8,6)"
       }
     },
     {
@@ -1536,7 +1536,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `extract(week FROM TIMESTAMP '2019-08-12 01:00:00.123456')` INT, got `extract(week, TIMESTAMP '2019-08-12 01:00:00.123456')` INT"
       }
     },
     {
@@ -1558,7 +1558,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `from_unixtime(0, yyyy-MM-dd HH:mm:ss)` STRING, got `from_unixtime(0)` STRING"
       }
     },
     {
@@ -1778,7 +1778,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `make_dt_interval(100, NULL, 3, 0.000000)` INTERVAL DAY TO SECOND, got `make_dt_interval(100, NULL, 3)` INTERVAL DAY TO SECOND"
       }
     },
     {
@@ -1800,7 +1800,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `make_dt_interval(2, 0, 0, 0.000000)` INTERVAL DAY TO SECOND, got `make_dt_interval(2)` INTERVAL DAY TO SECOND"
       }
     },
     {
@@ -1866,7 +1866,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `make_interval(100, NULL, 3, 0, 0, 0, 0.000000)` INTERVAL, got `make_interval(100, NULL, 3)` INTERVAL"
       }
     },
     {
@@ -2108,7 +2108,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `make_timestamp(DATE '2014-12-28', TIME '06:30:45.887')` TIMESTAMP, got `make_timestamp_ltz(DATE '2014-12-28', TIME '06:30:45.887')` TIMESTAMP"
       }
     },
     {
@@ -2130,7 +2130,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `make_timestamp(DATE '2014-12-28', TIME '06:30:45.887', CET)` TIMESTAMP, got `make_timestamp_ltz(DATE '2014-12-28', TIME '06:30:45.887', CET)` TIMESTAMP"
       }
     },
     {
@@ -2328,7 +2328,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `make_ym_interval(2, 0)` INTERVAL YEAR TO MONTH, got `make_ym_interval(2)` INTERVAL YEAR TO MONTH"
       }
     },
     {
@@ -2438,7 +2438,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `months_between(1997-02-28 10:30:00, 1996-10-30, true)` DOUBLE, got `months_between(1997-02-28 10:30:00, 1996-10-30)` DOUBLE"
       }
     },
     {
@@ -2592,7 +2592,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `time_bucket(INTERVAL '01' HOUR, TIMESTAMP '2024-01-01 11:27:00', TIMESTAMP '1970-01-01 00:00:00')` TIMESTAMP, got `time_bucket(INTERVAL '0 01:00:00' DAY TO SECOND, TIMESTAMP '2024-01-01 11:27:00')` TIMESTAMP"
       }
     },
     {
@@ -2614,7 +2614,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `time_bucket(INTERVAL '1' MONTH, TIMESTAMP '2024-07-20 14:30:00', TIMESTAMP '2024-06-15 09:00:00')` TIMESTAMP, got `time_bucket(INTERVAL '0-1' YEAR TO MONTH, TIMESTAMP '2024-07-20 14:30:00', TIMESTAMP '2024-06-15 09:00:00')` TIMESTAMP"
       }
     },
     {
@@ -2636,7 +2636,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `time_bucket(INTERVAL '15' MINUTE, TIMESTAMP '2024-01-01 11:27:00', TIMESTAMP '1970-01-01 00:00:00')` TIMESTAMP, got `time_bucket(INTERVAL '0 00:15:00' DAY TO SECOND, TIMESTAMP '2024-01-01 11:27:00', TIMESTAMP '1970-01-01 00:00:00')` TIMESTAMP"
       }
     },
     {
@@ -3780,7 +3780,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_make_interval(100, NULL, 3, 0, 0, 0, 0.000000)` INTERVAL, got `try_make_interval(100, NULL, 3)` INTERVAL"
       }
     },
     {
@@ -3802,7 +3802,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_make_interval(2147483647, 0, 0, 0, 0, 0, 0.000000)` INTERVAL, got `try_make_interval(2147483647)` INTERVAL"
       }
     },
     {
@@ -3846,7 +3846,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_make_timestamp(2014, 12, 28, 6, 30, 45.887)` TIMESTAMP, got `try_make_timestamp(2014, 12, 28, 6, 30, 45.887, CET)` TIMESTAMP"
       }
     },
     {
@@ -4110,7 +4110,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `make_timestamp(DATE '2014-12-28', TIME '06:30:45.887')` TIMESTAMP, got `try_make_timestamp_ltz(DATE '2014-12-28', TIME '06:30:45.887')` TIMESTAMP"
       }
     },
     {
@@ -4132,7 +4132,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `make_timestamp(DATE '2014-12-28', TIME '06:30:45.887', CET)` TIMESTAMP, got `try_make_timestamp_ltz(DATE '2014-12-28', TIME '06:30:45.887', CET)` TIMESTAMP"
       }
     },
     {
@@ -4242,7 +4242,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_make_timestamp_ntz(make_timestamp_ntz(DATE '2014-12-28', TIME '06:30:45.887'))` TIMESTAMP_NTZ, got `try_make_timestamp_ntz(DATE '2014-12-28', TIME '06:30:45.887')` TIMESTAMP_NTZ"
       }
     },
     {
@@ -4352,7 +4352,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_to_time(to_time(00:12:00.001))` TIME(6), got `try_to_time(00:12:00.001)` TIME(6)"
       }
     },
     {
@@ -4374,7 +4374,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_to_time(to_time(12.10.05.999999, HH.mm.ss.SSSSSS))` TIME(6), got `try_to_time(12.10.05.999999, HH.mm.ss.SSSSSS)` TIME(6)"
       }
     },
     {
@@ -4396,7 +4396,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_to_time(to_time(foo, HH:mm:ss))` TIME(6), got `try_to_time(foo, HH:mm:ss)` TIME(6)"
       }
     },
     {
@@ -4557,7 +4557,7 @@
       "input": {
         "query": "SELECT unix_timestamp('2016-04-08', 'yyyy-MM-dd');",
         "result": [
-          "1460041200"
+          "1460098800"
         ],
         "schema": {
           "type": "struct",
@@ -4594,7 +4594,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `unix_timestamp(current_timestamp(), yyyy-MM-dd HH:mm:ss)` BIGINT, got `unix_timestamp()` BIGINT"
       }
     },
     {

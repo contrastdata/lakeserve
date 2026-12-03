@@ -3,25 +3,28 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
+mod spark_order;
+
 /// [Credit]: <https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/mode.rs>
 use datafusion::arrow::array::{
     Array, ArrayAccessor, ArrayIter, ArrayRef, ArrowPrimitiveType, AsArray,
 };
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Field, FieldRef, Float16Type, Float32Type, Float64Type,
-    Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    ArrowNativeType, DataType, Date32Type, Date64Type, Field, FieldRef, Float16Type, Float32Type,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::common::cast::{as_list_array, as_primitive_array, as_string_array};
-use datafusion::common::{HashMap, exec_err, not_impl_err};
+use datafusion::common::{exec_err, not_impl_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
 use datafusion::physical_expr::aggregate::utils::Hashable;
 use datafusion::scalar::ScalarValue;
+use indexmap::IndexMap;
 
 use super::float_order;
 use super::utils::get_scalar_value;
@@ -29,7 +32,8 @@ use super::utils::get_scalar_value;
 /// The `ModeFunction` calculates the mode (most frequent value) from a set of values.
 ///
 /// - Null values are ignored during the calculation.
-/// - If multiple values have the same frequency, the MAX value with the highest frequency is returned.
+/// - If multiple values have the same frequency, the one Spark returns is returned: the first in
+///   the order of Spark's hash map (see [`spark_order`]).
 /// - If the optional second argument `deterministic` is true (Spark's `mode(col, deterministic)`),
 ///   the LOWEST value among the most frequent values is returned instead.
 /// - Spark's `mode() WITHIN GROUP (ORDER BY col)` SQL syntax is rewritten by the plan
@@ -211,7 +215,8 @@ impl AggregateUDFImpl for ModeFunction {
 /// How ties between equally frequent values are broken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TieBreak {
-    /// No particular value is required among the most frequent values.
+    /// Spark requires no particular value among the most frequent values, and returns the first
+    /// in the order of its hash map, as this does.
     Any,
     /// Return the lowest of the most frequent values.
     Lowest,
@@ -249,6 +254,30 @@ fn resolve_tie_break(args: &AccumulatorArgs) -> Result<TieBreak> {
     }
 }
 
+/// Of the values in `value_counts`, kept in the order first seen, the most frequent one that
+/// Spark returns: the only one, or of several, the first in the order of Spark's hash map, which
+/// `hash_code` (the value's Java `hashCode` in Spark) decides.
+fn spark_mode<K: Clone>(
+    value_counts: &IndexMap<K, i64>,
+    hash_code: impl Fn(&K) -> i32,
+) -> Option<K> {
+    let max_count = *value_counts.values().max()?;
+    let mut most_frequent = value_counts
+        .iter()
+        .filter(|(_, count)| **count == max_count);
+    let first = most_frequent.next()?.0;
+    if most_frequent.next().is_none() {
+        return Some(first.clone());
+    }
+    let hash_codes = value_counts.keys().map(hash_code).collect::<Vec<_>>();
+    spark_order::visit_order(&hash_codes)
+        .into_iter()
+        .find_map(|index| {
+            let (value, count) = value_counts.get_index(index)?;
+            (*count == max_count).then(|| value.clone())
+        })
+}
+
 /// [Credit]: <https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/common/mode/native.rs>
 #[derive(Debug)]
 pub struct PrimitiveModeAccumulator<T>
@@ -256,7 +285,7 @@ where
     T: ArrowPrimitiveType + Send,
     T::Native: Eq + Hash,
 {
-    value_counts: HashMap<T::Native, i64>,
+    value_counts: IndexMap<T::Native, i64>,
     data_type: DataType,
     tie_break: TieBreak,
 }
@@ -268,7 +297,7 @@ where
 {
     pub fn new(data_type: &DataType, tie_break: TieBreak) -> Self {
         Self {
-            value_counts: HashMap::default(),
+            value_counts: IndexMap::default(),
             data_type: data_type.clone(),
             tie_break,
         }
@@ -295,6 +324,13 @@ where
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        if self.tie_break == TieBreak::Any {
+            let mode = spark_mode(&self.value_counts, |value| {
+                let value = value.to_i64().unwrap_or_else(|| value.as_usize() as i64);
+                spark_order::integer_hash_code(&self.data_type, value)
+            });
+            return ScalarValue::new_primitive::<T>(mode, &self.data_type);
+        }
         let mut max_value: Option<T::Native> = None;
         let mut max_count: i64 = 0;
 
@@ -390,7 +426,7 @@ pub struct FloatModeAccumulator<T>
 where
     T: ArrowPrimitiveType,
 {
-    value_counts: HashMap<Hashable<T::Native>, i64>,
+    value_counts: IndexMap<Hashable<T::Native>, i64>,
     data_type: DataType,
     tie_break: TieBreak,
 }
@@ -401,7 +437,7 @@ where
 {
     pub fn new(data_type: &DataType, tie_break: TieBreak) -> Self {
         Self {
-            value_counts: HashMap::default(),
+            value_counts: IndexMap::default(),
             data_type: data_type.clone(),
             tie_break,
         }
@@ -429,6 +465,20 @@ where
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        if self.tie_break == TieBreak::Any {
+            let mode = spark_mode(
+                &self.value_counts,
+                |value| match ScalarValue::new_primitive::<T>(Some(value.0), &self.data_type) {
+                    Ok(ScalarValue::Float64(Some(value))) => spark_order::double_hash_code(value),
+                    Ok(ScalarValue::Float32(Some(value))) => spark_order::float_hash_code(value),
+                    Ok(ScalarValue::Float16(Some(value))) => {
+                        spark_order::float_hash_code(value.to_f32())
+                    }
+                    _ => 0,
+                },
+            );
+            return ScalarValue::new_primitive::<T>(mode.map(|value| value.0), &self.data_type);
+        }
         let mut max_value: Option<T::Native> = None;
         let mut max_count: i64 = 0;
 
@@ -530,7 +580,7 @@ where
 /// [Credit]: <https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/common/mode/bytes.rs>
 #[derive(Debug)]
 pub struct BytesModeAccumulator {
-    value_counts: HashMap<String, i64>,
+    value_counts: IndexMap<String, i64>,
     data_type: DataType,
     tie_break: TieBreak,
 }
@@ -538,7 +588,7 @@ pub struct BytesModeAccumulator {
 impl BytesModeAccumulator {
     pub fn new(data_type: &DataType, tie_break: TieBreak) -> Self {
         Self {
-            value_counts: HashMap::new(),
+            value_counts: IndexMap::new(),
             data_type: data_type.clone(),
             tie_break,
         }
@@ -587,18 +637,22 @@ impl Accumulator for BytesModeAccumulator {
             };
         }
 
-        let mode = self
-            .value_counts
-            .iter()
-            .max_by(|a, b| {
-                // First compare counts
-                a.1.cmp(b.1).then_with(|| match self.tie_break {
-                    TieBreak::Highest => a.0.cmp(b.0),
-                    // If counts are equal, compare keys in reverse order to get the maximum string
-                    TieBreak::Any | TieBreak::Lowest => b.0.cmp(a.0),
+        let mode = match self.tie_break {
+            TieBreak::Any => spark_mode(&self.value_counts, |value| {
+                spark_order::string_hash_code(value)
+            }),
+            TieBreak::Lowest | TieBreak::Highest => self
+                .value_counts
+                .iter()
+                .max_by(|a, b| {
+                    a.1.cmp(b.1).then_with(|| match self.tie_break {
+                        TieBreak::Highest => a.0.cmp(b.0),
+                        // Reversed, so that the lowest of equal counts is the maximum.
+                        TieBreak::Any | TieBreak::Lowest => b.0.cmp(a.0),
+                    })
                 })
-            })
-            .map(|(value, _)| value.to_string());
+                .map(|(value, _)| value.clone()),
+        };
 
         match mode {
             Some(result) => match &self.data_type {
@@ -709,7 +763,7 @@ mod tests {
         acc.update_batch(&[values])?;
         let result = acc.evaluate()?;
 
-        assert_eq!(result, ScalarValue::Utf8(Some("apple".to_string())));
+        assert_eq!(result, ScalarValue::Utf8(Some("banana".to_string())));
         Ok(())
     }
 
@@ -742,7 +796,7 @@ mod tests {
         acc.update_batch(&[values])?;
         let result = acc.evaluate()?;
 
-        assert_eq!(result, ScalarValue::Utf8(Some("apple".to_string())));
+        assert_eq!(result, ScalarValue::Utf8(Some("banana".to_string())));
         Ok(())
     }
 
@@ -779,7 +833,7 @@ mod tests {
         acc.update_batch(&[values])?;
         let result = acc.evaluate()?;
 
-        assert_eq!(result, ScalarValue::Utf8View(Some("apple".to_string())));
+        assert_eq!(result, ScalarValue::Utf8View(Some("banana".to_string())));
         Ok(())
     }
 
@@ -816,7 +870,47 @@ mod tests {
         acc.update_batch(&[values])?;
         let result = acc.evaluate()?;
 
-        assert_eq!(result, ScalarValue::Utf8View(Some("apple".to_string())));
+        assert_eq!(result, ScalarValue::Utf8View(Some("banana".to_string())));
+        Ok(())
+    }
+
+    /// Ties between equally frequent values, broken as Spark 4.1 breaks them for
+    /// `mode(col, false)` over one partition (`spark-sql --master 'local[1]'`).
+    #[test]
+    fn ties_are_broken_as_spark_breaks_them() -> Result<()> {
+        use datafusion::arrow::array::{Float64Array, Int32Array, Int64Array};
+
+        fn mode(accumulator: &mut dyn Accumulator, values: ArrayRef) -> Result<ScalarValue> {
+            accumulator.update_batch(&[values])?;
+            accumulator.evaluate()
+        }
+        let int = |values: Vec<i32>| -> Result<ScalarValue> {
+            let mut accumulator =
+                PrimitiveModeAccumulator::<Int32Type>::new(&DataType::Int32, TieBreak::Any);
+            mode(&mut accumulator, Arc::new(Int32Array::from(values)))
+        };
+        assert_eq!(int(vec![-10, 0, 10])?, ScalarValue::Int32(Some(0)));
+        assert_eq!(int(vec![1, 2, 3, 4, 5])?, ScalarValue::Int32(Some(4)));
+        assert_eq!(int(vec![7, 3, 100, -1])?, ScalarValue::Int32(Some(100)));
+
+        let mut longs = PrimitiveModeAccumulator::<Int64Type>::new(&DataType::Int64, TieBreak::Any);
+        let result = mode(&mut longs, Arc::new(Int64Array::from(vec![1, 2, 3])))?;
+        assert_eq!(result, ScalarValue::Int64(Some(1)));
+
+        let mut doubles =
+            FloatModeAccumulator::<Float64Type>::new(&DataType::Float64, TieBreak::Any);
+        let result = mode(
+            &mut doubles,
+            Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])),
+        )?;
+        assert_eq!(result, ScalarValue::Float64(Some(2.0)));
+
+        let mut strings = BytesModeAccumulator::new(&DataType::Utf8, TieBreak::Any);
+        let result = mode(
+            &mut strings,
+            Arc::new(StringArray::from(vec!["a", "b", "c"])),
+        )?;
+        assert_eq!(result, ScalarValue::Utf8(Some("b".to_string())));
         Ok(())
     }
 
@@ -838,7 +932,9 @@ mod tests {
 
     /// Of floats that are as frequent as each other, the mode is one value, to the bit,
     /// whatever the order of the rows and however they are split into partitions: values are
-    /// counted by their bits and ties broken in the order of `MIN` and `MAX`.
+    /// counted by their bits and ties broken in the order of `MIN` and `MAX`, or of Spark's hash
+    /// map. In that map NaNs of either sign share a slot, so which of them comes first depends on
+    /// the rows, and only that the mode is a NaN is checked.
     #[test]
     fn mode_of_floats_is_one_value_in_any_order() -> Result<()> {
         use datafusion::arrow::array::Float64Array;
@@ -847,9 +943,9 @@ mod tests {
         let negative_nan = -f64::NAN;
         // Rows, and the mode with ties broken any way, to the lowest and to the highest.
         let cases: &[(&[f64], [f64; 3])] = &[
-            (&[0.0, -0.0], [0.0, -0.0, 0.0]),
+            (&[0.0, -0.0], [-0.0, -0.0, 0.0]),
             (&[nan, negative_nan, 1.0], [nan, 1.0, nan]),
-            (&[nan, -0.0, 0.0, 0.0, -0.0], [0.0, -0.0, 0.0]),
+            (&[nan, -0.0, 0.0, 0.0, -0.0], [-0.0, -0.0, 0.0]),
         ];
         for (rows, modes) in cases {
             for rows in permutations(rows) {
@@ -872,8 +968,9 @@ mod tests {
                             merged.merge_batch(&state)?;
                         }
                         let result = merged.evaluate()?;
+                        let any_nan = tie_break == TieBreak::Any && expected.is_nan();
                         assert!(
-                            matches!(result, ScalarValue::Float64(Some(value)) if value.to_bits() == expected.to_bits()),
+                            matches!(result, ScalarValue::Float64(Some(value)) if value.to_bits() == expected.to_bits() || (any_nan && value.is_nan())),
                             "{tie_break:?} of {rows:?} split at {split}: {result:?}"
                         );
                     }

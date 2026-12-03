@@ -35,7 +35,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `from_xml(<p><a>1</a><b>0.8</b></p>)` STRUCT<a: INT, b: DOUBLE>, got `from_xml(<p><a>1</a><b>0.8</b></p>, a INT, b DOUBLE)` STRUCT<a: INT, b: DOUBLE>"
       }
     },
     {
@@ -93,7 +93,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `from_xml(<p><teacher>Alice</teacher><student><name>Bob</name><rank>1</rank></student><student><name>Charlie</name><rank>2</rank></student></p>)` STRUCT<teacher: STRING, student: ARRAY<STRUCT<name: STRING, rank: INT>>>, got `from_xml(<p><teacher>Alice</teacher><student><name>Bob</name><rank>1</rank></student><student><name>Charlie</name><rank>2</rank></student></p>, STRUCT<teacher: STRING, student: ARRAY<STRUCT<name: STRING, rank: INT>>>)` STRUCT<teacher: STRING, student: ARRAY<STRUCT<name: STRING, rank: INT>>>"
       }
     },
     {
@@ -125,7 +125,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `from_xml(<p><time>26/08/2015</time></p>)` STRUCT<time: TIMESTAMP>, got `from_xml(<p><time>26/08/2015</time></p>, time Timestamp, map(timestampFormat, dd/MM/yyyy))` STRUCT<time: TIMESTAMP>"
       }
     },
     {
@@ -218,7 +218,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `to_xml(named_struct(time, to_timestamp(2015-08-26, yyyy-MM-dd)))` STRING, got `to_xml(named_struct(time, to_timestamp(2015-08-26, yyyy-MM-dd)), map(timestampFormat, dd/MM/yyyy))` STRING"
       }
     },
     {

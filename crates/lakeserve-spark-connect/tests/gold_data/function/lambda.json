@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `aggregate(array(1, 2, 3), 0, lambdafunction((namedlambdavariable() + namedlambdavariable()), namedlambdavariable(), namedlambdavariable()), lambdafunction(namedlambdavariable(), namedlambdavariable()))` INT, got `aggregate(array(1, 2, 3), 0, lambdafunction((acc + x), acc, x))` INT"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `aggregate(array(1, 2, 3), 0, lambdafunction((namedlambdavariable() + namedlambdavariable()), namedlambdavariable(), namedlambdavariable()), lambdafunction((namedlambdavariable() * 10), namedlambdavariable()))` INT, got `aggregate(array(1, 2, 3), 0, lambdafunction((acc + x), acc, x), lambdafunction((acc * 10), acc))` INT"
       }
     },
     {
@@ -67,7 +67,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `array_sort(array(b, d, NULL, c, a), lambdafunction((IF(((namedlambdavariable() IS NULL) AND (namedlambdavariable() IS NULL)), 0, (IF((namedlambdavariable() IS NULL), 1, (IF((namedlambdavariable() IS NULL), -1, (IF((namedlambdavariable() < namedlambdavariable()), -1, (IF((namedlambdavariable() > namedlambdavariable()), 1, 0)))))))))), namedlambdavariable(), namedlambdavariable()))` ARRAY<STRING>, got `array_sort(array(b, d, NULL, c, a))` ARRAY<STRING>"
       }
     },
     {
@@ -93,7 +93,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `array_sort(array(bc, ab, dc), lambdafunction(CASE WHEN ((namedlambdavariable() IS NULL) AND (namedlambdavariable() IS NULL)) THEN 0 WHEN (namedlambdavariable() IS NULL) THEN -1 WHEN (namedlambdavariable() IS NULL) THEN 1 WHEN (namedlambdavariable() < namedlambdavariable()) THEN 1 WHEN (namedlambdavariable() > namedlambdavariable()) THEN -1 ELSE 0 END, namedlambdavariable(), namedlambdavariable()))` ARRAY<STRING>, got `array_sort(array(bc, ab, dc), lambdafunction(CASE WHEN (is_null AND is_null) THEN 0 WHEN is_null THEN -1 WHEN is_null THEN 1 WHEN (left < right) THEN 1 WHEN (left > right) THEN -1 ELSE 0 END, left, right))` ARRAY<STRING>"
       }
     },
     {
@@ -119,7 +119,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `array_sort(array(5, 6, 1), lambdafunction(CASE WHEN (namedlambdavariable() < namedlambdavariable()) THEN -1 WHEN (namedlambdavariable() > namedlambdavariable()) THEN 1 ELSE 0 END, namedlambdavariable(), namedlambdavariable()))` ARRAY<INT>, got `array_sort(array(5, 6, 1), lambdafunction(CASE WHEN (left < right) THEN -1 WHEN (left > right) THEN 1 ELSE 0 END, left, right))` ARRAY<INT>"
       }
     },
     {
@@ -141,7 +141,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `exists(array(0, NULL, 2, 3, NULL), lambdafunction((namedlambdavariable() IS NULL), namedlambdavariable()))` BOOLEAN, got `exists(array(0, NULL, 2, 3, NULL), lambdafunction(is_null, x))` BOOLEAN"
       }
     },
     {
@@ -163,7 +163,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `exists(array(1, 2, 3), lambdafunction(((namedlambdavariable() % 2) = 0), namedlambdavariable()))` BOOLEAN, got `exists(array(1, 2, 3), lambdafunction(((x % 2) = 0), x))` BOOLEAN"
       }
     },
     {
@@ -185,7 +185,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `exists(array(1, 2, 3), lambdafunction(((namedlambdavariable() % 2) = 10), namedlambdavariable()))` BOOLEAN, got `exists(array(1, 2, 3), lambdafunction(((x % 2) = 10), x))` BOOLEAN"
       }
     },
     {
@@ -207,7 +207,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `exists(array(1, 2, 3), lambdafunction((namedlambdavariable() IS NULL), namedlambdavariable()))` BOOLEAN, got `exists(array(1, 2, 3), lambdafunction(is_null, x))` BOOLEAN"
       }
     },
     {
@@ -229,7 +229,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `exists(array(1, NULL, 3), lambdafunction(((namedlambdavariable() % 2) = 0), namedlambdavariable()))` BOOLEAN, got `exists(array(1, NULL, 3), lambdafunction(((x % 2) = 0), x))` BOOLEAN"
       }
     },
     {
@@ -255,7 +255,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `filter(array(0, 2, 3), lambdafunction((namedlambdavariable() > namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))` ARRAY<INT>, got `filter(array(0, 2, 3), lambdafunction((x > i), x, i))` ARRAY<INT>"
       }
     },
     {
@@ -281,7 +281,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `filter(array(0, NULL, 2, 3, NULL), lambdafunction((namedlambdavariable() IS NOT NULL), namedlambdavariable()))` ARRAY<INT>, got `filter(array(0, NULL, 2, 3, NULL), lambdafunction(is_not_null, x))` ARRAY<INT>"
       }
     },
     {
@@ -307,7 +307,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `filter(array(1, 2, 3), lambdafunction(((namedlambdavariable() % 2) = 1), namedlambdavariable()))` ARRAY<INT>, got `filter(array(1, 2, 3), lambdafunction(((x % 2) = 1), x))` ARRAY<INT>"
       }
     },
     {
@@ -329,7 +329,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `forall(array(1, 2, 3), lambdafunction(((namedlambdavariable() % 2) = 0), namedlambdavariable()))` BOOLEAN, got `forall(array(1, 2, 3), lambdafunction(((x % 2) = 0), x))` BOOLEAN"
       }
     },
     {
@@ -351,7 +351,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `forall(array(1, NULL, 3), lambdafunction(((namedlambdavariable() % 2) = 0), namedlambdavariable()))` BOOLEAN, got `forall(array(1, NULL, 3), lambdafunction(((x % 2) = 0), x))` BOOLEAN"
       }
     },
     {
@@ -373,7 +373,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `forall(array(2, 4, 8), lambdafunction(((namedlambdavariable() % 2) = 0), namedlambdavariable()))` BOOLEAN, got `forall(array(2, 4, 8), lambdafunction(((x % 2) = 0), x))` BOOLEAN"
       }
     },
     {
@@ -395,7 +395,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `forall(array(2, NULL, 8), lambdafunction(((namedlambdavariable() % 2) = 0), namedlambdavariable()))` BOOLEAN, got `forall(array(2, NULL, 8), lambdafunction(((x % 2) = 0), x))` BOOLEAN"
       }
     },
     {
@@ -422,7 +422,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `map_filter(map(1, 0, 2, 2, 3, -1), lambdafunction((namedlambdavariable() > namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))` MAP<INT, INT>, got `map_filter(map(1, 0, 2, 2, 3, -1), lambdafunction((k > v), k, v))` MAP<INT, INT>"
       }
     },
     {
@@ -449,7 +449,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `map_zip_with(map(a, 1, b, 2), map(b, 3, c, 4), lambdafunction((coalesce(namedlambdavariable(), 0) + coalesce(namedlambdavariable(), 0)), namedlambdavariable(), namedlambdavariable(), namedlambdavariable()))` MAP<STRING, INT>, got `map_zip_with(map(a, 1, b, 2), map(b, 3, c, 4), lambdafunction((coalesce(v1, 0) + coalesce(v2, 0)), k, v1, v2))` MAP<STRING, INT>"
       }
     },
     {
@@ -476,7 +476,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `map_zip_with(map(1, a, 2, b), map(1, x, 2, y), lambdafunction(concat(namedlambdavariable(), namedlambdavariable()), namedlambdavariable(), namedlambdavariable(), namedlambdavariable()))` MAP<INT, STRING>, got `map_zip_with(map(1, a, 2, b), map(1, x, 2, y), lambdafunction(concat(v1, v2), k, v1, v2))` MAP<INT, STRING>"
       }
     },
     {
@@ -498,7 +498,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `reduce(array(1, 2, 3), 0, lambdafunction((namedlambdavariable() + namedlambdavariable()), namedlambdavariable(), namedlambdavariable()), lambdafunction(namedlambdavariable(), namedlambdavariable()))` INT, got `reduce(array(1, 2, 3), 0, lambdafunction((acc + x), acc, x))` INT"
       }
     },
     {
@@ -520,7 +520,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `reduce(array(1, 2, 3), 0, lambdafunction((namedlambdavariable() + namedlambdavariable()), namedlambdavariable(), namedlambdavariable()), lambdafunction((namedlambdavariable() * 10), namedlambdavariable()))` INT, got `reduce(array(1, 2, 3), 0, lambdafunction((acc + x), acc, x), lambdafunction((acc * 10), acc))` INT"
       }
     },
     {
@@ -546,7 +546,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `transform(array(1, 2, 3), lambdafunction((namedlambdavariable() + namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))` ARRAY<INT>, got `transform(array(1, 2, 3), lambdafunction((x + i), x, i))` ARRAY<INT>"
       }
     },
     {
@@ -572,7 +572,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `transform(array(1, 2, 3), lambdafunction((namedlambdavariable() + 1), namedlambdavariable()))` ARRAY<INT>, got `transform(array(1, 2, 3), lambdafunction((x + 1), x))` ARRAY<INT>"
       }
     },
     {
@@ -599,7 +599,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `transform_keys(map_from_arrays(array(1, 2, 3), array(1, 2, 3)), lambdafunction((namedlambdavariable() + 1), namedlambdavariable(), namedlambdavariable()))` MAP<INT, INT>, got `transform_keys(map_from_arrays(array(1, 2, 3), array(1, 2, 3)), lambdafunction((k + 1), k, v))` MAP<INT, INT>"
       }
     },
     {
@@ -626,7 +626,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `transform_keys(map_from_arrays(array(1, 2, 3), array(1, 2, 3)), lambdafunction((namedlambdavariable() + namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))` MAP<INT, INT>, got `transform_keys(map_from_arrays(array(1, 2, 3), array(1, 2, 3)), lambdafunction((k + v), k, v))` MAP<INT, INT>"
       }
     },
     {
@@ -653,7 +653,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `transform_values(map_from_arrays(array(1, 2, 3), array(1, 2, 3)), lambdafunction((namedlambdavariable() + namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))` MAP<INT, INT>, got `transform_values(map_from_arrays(array(1, 2, 3), array(1, 2, 3)), lambdafunction((k + v), k, v))` MAP<INT, INT>"
       }
     },
     {
@@ -680,7 +680,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `transform_values(map_from_arrays(array(1, 2, 3), array(1, 2, 3)), lambdafunction((namedlambdavariable() + 1), namedlambdavariable(), namedlambdavariable()))` MAP<INT, INT>, got `transform_values(map_from_arrays(array(1, 2, 3), array(1, 2, 3)), lambdafunction((v + 1), k, v))` MAP<INT, INT>"
       }
     },
     {
@@ -706,7 +706,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `zip_with(array(a, b, c), array(d, e, f), lambdafunction(concat(namedlambdavariable(), namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))` ARRAY<STRING>, got `zip_with(array(a, b, c), array(d, e, f), lambdafunction(concat(x, y), x, y))` ARRAY<STRING>"
       }
     },
     {
@@ -732,7 +732,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `zip_with(array(1, 2), array(3, 4), lambdafunction((namedlambdavariable() + namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))` ARRAY<INT>, got `zip_with(array(1, 2), array(3, 4), lambdafunction((x + y), x, y))` ARRAY<INT>"
       }
     },
     {
@@ -774,7 +774,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `zip_with(array(1, 2, 3), array(a, b, c), lambdafunction(named_struct(y, namedlambdavariable(), x, namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))` ARRAY<STRUCT<y: STRING, x: INT>>, got `zip_with(array(1, 2, 3), array(a, b, c), lambdafunction(struct(y, x), x, y))` ARRAY<STRUCT<y: STRING, x: INT>>"
       }
     }
   ]

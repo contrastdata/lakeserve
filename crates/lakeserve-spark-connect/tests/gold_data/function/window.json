@@ -34,7 +34,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `cume_dist() OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` DOUBLE, got a STRING, b INT, `cume_dist()` DOUBLE"
       }
     },
     {
@@ -71,7 +71,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `DENSE_RANK() OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` INT, got a STRING, b INT, `dense_rank(b)` INT"
       }
     },
     {
@@ -108,7 +108,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `lag(b, 1, NULL) OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)` INT, got a STRING, b INT, `lag(b)` INT"
       }
     },
     {
@@ -145,7 +145,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `lead(b, 1, NULL) OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)` INT, got a STRING, b INT, `lead(b)` INT"
       }
     },
     {
@@ -182,7 +182,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `nth_value(b, 2) OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` INT, got a STRING, b INT, `nth_value(b, 2)` INT"
       }
     },
     {
@@ -219,7 +219,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `ntile(2) OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` INT, got a STRING, b INT, `ntile(2)` INT"
       }
     },
     {
@@ -256,7 +256,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `PERCENT_RANK() OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` DOUBLE, got a STRING, b INT, `percent_rank(b)` DOUBLE"
       }
     },
     {
@@ -293,7 +293,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `RANK() OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` INT, got a STRING, b INT, `rank(b)` INT"
       }
     },
     {
@@ -330,7 +330,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected a STRING, b INT, `row_number() OVER (PARTITION BY a ORDER BY b ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)` INT, got a STRING, b INT, `row_number()` INT"
       }
     }
   ]

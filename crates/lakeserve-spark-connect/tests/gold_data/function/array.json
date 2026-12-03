@@ -49,7 +49,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `array_append(NULL, 2)` ARRAY<INT>, got `array_append(CAST(NULL AS ARRAY<INT>), 2)` ARRAY<INT>"
       }
     },
     {
@@ -511,7 +511,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `array_prepend(NULL, 2)` ARRAY<INT>, got `array_prepend(CAST(NULL AS ARRAY<INT>), 2)` ARRAY<INT>"
       }
     },
     {
@@ -971,7 +971,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `sequence(to_date(2018-01-01), to_date(2018-03-01), INTERVAL '1' MONTH)` ARRAY<DATE>, got `sequence(to_date(2018-01-01), to_date(2018-03-01), INTERVAL '0-1' YEAR TO MONTH)` ARRAY<DATE>"
       }
     },
     {

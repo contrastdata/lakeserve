@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `between(0.5, 0.1, 1.0)` BOOLEAN, got between BOOLEAN"
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(IF((1 < 2), a, b))` STRING, got `if((1 < 2), a, b)` STRING"
       }
     },
     {

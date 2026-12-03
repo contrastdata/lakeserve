@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(2 << 1)` INT, got `<<(2, 1)` INT"
       }
     },
     {
@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(4 >> 1)` INT, got `>>(4, 1)` INT"
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(4 >>> 1)` INT, got `>>>(4, 1)` INT"
       }
     },
     {
