@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/contrastdata/lakeserve/security/advisories/new
+    about: Report a vulnerability privately, not in an issue. See SECURITY.md.
+  - name: Ask a question
+    url: mailto:support@contrastdb.com
+    about: Questions about using or deploying Lakeserve.

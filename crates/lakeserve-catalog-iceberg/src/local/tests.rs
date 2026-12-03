@@ -1,0 +1,902 @@
+use std::collections::HashMap;
+use std::time::Duration;
+
+use arrow::datatypes::DataType;
+use datafusion::execution::object_store::DefaultObjectStoreRegistry;
+use lakeserve_catalog::provider::{CreateTableColumnOptions, PartitionTransform};
+use lakeserve_common::spec::CreateTableMode;
+use lakeserve_common_datafusion::catalog::{
+    CatalogPartitionField, CatalogProviderId, CatalogTableIdentity, LakehouseAuthority,
+    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ScanAuthority,
+};
+use lakeserve_iceberg::cache::IcebergMetadataCache;
+use object_store::local::LocalFileSystem;
+use tempfile::TempDir;
+
+use super::*;
+
+fn catalog(warehouse: &TempDir) -> IcebergLocalCatalogProvider {
+    IcebergLocalCatalogProvider::try_new(
+        "local".to_string(),
+        IcebergLocalCatalogOptions {
+            warehouse: warehouse.path().to_string_lossy().into_owned(),
+            table_state: TableStateOptions {
+                revalidate_after: Duration::from_secs(3600),
+                max_staleness: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            files: Arc::new(TableMetadataFiles {
+                prefetch_on_refresh: true,
+                object_stores: Arc::new(DefaultObjectStoreRegistry::new()),
+                cache: Arc::new(IcebergMetadataCache::new(&Default::default())),
+            }),
+        },
+    )
+    .unwrap()
+}
+
+fn namespace(parts: &[&str]) -> Namespace {
+    parts.to_vec().try_into().unwrap()
+}
+
+fn create_options(properties: Vec<(String, String)>) -> CreateTableOptions {
+    CreateTableOptions {
+        columns: vec![CreateTableColumnOptions {
+            name: "id".to_string(),
+            data_type: DataType::Int64,
+            nullable: false,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+        }],
+        comment: None,
+        constraints: vec![],
+        location: None,
+        format: "iceberg".to_string(),
+        partition_by: vec![CatalogPartitionField {
+            column: "id".to_string(),
+            transform: Some(PartitionTransform::Bucket(4)),
+        }],
+        sort_by: vec![],
+        bucket_by: None,
+        mode: CreateTableMode::Create,
+        properties,
+        is_external: false,
+        is_write_precondition: false,
+    }
+}
+
+async fn create_namespace(catalog: &IcebergLocalCatalogProvider, parts: &[&str]) {
+    catalog
+        .create_database(
+            &namespace(parts),
+            CreateDatabaseOptions {
+                if_not_exists: false,
+                comment: None,
+                location: None,
+                properties: vec![],
+            },
+        )
+        .await
+        .unwrap();
+}
+
+fn metadata_location(status: &TableStatus) -> String {
+    let TableKind::Table { properties, .. } = &status.kind else {
+        return String::new();
+    };
+    properties
+        .iter()
+        .find(|(key, _)| key == "metadata-location")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
+fn property(status: &TableStatus, name: &str) -> Option<String> {
+    let TableKind::Table { properties, .. } = &status.kind else {
+        return None;
+    };
+    properties
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+}
+
+fn set_property(key: &str, value: &str) -> Vec<TableUpdate> {
+    vec![TableUpdate::SetProperties {
+        updates: HashMap::from([(key.to_string(), value.to_string())]),
+    }]
+}
+
+fn commit_request(
+    requirements: Vec<TableRequirement>,
+    updates: Vec<TableUpdate>,
+) -> LakehouseCommitRequest {
+    LakehouseCommitRequest {
+        context: LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("local".to_string()),
+            vec!["local".to_string(), "db".to_string(), "t".to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: None,
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::PathManaged,
+            ScanAuthority::ClientLakeSource,
+        ),
+        format: "iceberg".to_string(),
+        requirements: requirements
+            .into_iter()
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect(),
+        updates: updates
+            .into_iter()
+            .map(|u| serde_json::to_value(u).unwrap())
+            .collect(),
+        payload: None,
+    }
+}
+
+async fn write(path: &std::path::Path, contents: &str) {
+    tokio::fs::create_dir_all(path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(path, contents).await.unwrap();
+}
+
+async fn current_version(dir: &TempDir) -> Option<String> {
+    let table = Path::from_filesystem_path(dir.path()).unwrap();
+    current_metadata_file(&LocalFileSystem::new(), &table)
+        .await
+        .unwrap()
+        .map(|file| file.location.filename().unwrap().to_string())
+}
+
+#[test]
+fn a_local_path_names_a_file_url() {
+    assert_eq!(
+        warehouse_url("/tmp/warehouse").unwrap().as_str(),
+        "file:///tmp/warehouse/"
+    );
+    assert_eq!(
+        warehouse_url("file:///tmp/warehouse/").unwrap().as_str(),
+        "file:///tmp/warehouse/"
+    );
+    assert_eq!(
+        warehouse_url("s3://bucket/prefix").unwrap().as_str(),
+        "s3://bucket/prefix/"
+    );
+    let relative = warehouse_url("warehouse").unwrap();
+    assert_eq!(relative.scheme(), "file");
+    assert!(relative.path().ends_with("/warehouse/"));
+    assert!(warehouse_url("").is_err());
+    let spaced = warehouse_url("/tmp/my warehouse").unwrap();
+    assert_eq!(spaced.as_str(), "file:///tmp/my%20warehouse/");
+    assert_eq!(
+        local_path(&subdirectory_url(&spaced, "default").unwrap()).unwrap(),
+        Some(std::path::PathBuf::from("/tmp/my warehouse/default"))
+    );
+    for path in ["/tmp/caf\u{e9}", "/tmp/100%", "/tmp/a#b", "/tmp/a%20b"] {
+        assert!(
+            matches!(warehouse_url(path), Err(CatalogError::InvalidArgument(_))),
+            "{path}"
+        );
+    }
+    // A `file` URL may escape a space and nothing else, as a path may contain only a space
+    // of the characters a URL escapes.
+    assert_eq!(warehouse_url("file:///tmp/my%20warehouse").unwrap(), spaced);
+    for url in [
+        "file:///tmp/caf%C3%A9/",
+        "file:///tmp/caf\u{e9}/",
+        "file:///tmp/100%25/",
+        "file:///tmp/100%/",
+        "file:///tmp/a%23b/",
+        "file:///tmp/a%2520b/",
+    ] {
+        let error = warehouse_url(url).unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::InvalidArgument(message)
+                if message.contains("a character that a URL escapes")),
+            "{url}: {error}"
+        );
+    }
+}
+
+#[test]
+fn names_are_directory_names() {
+    assert!(directory_name("sales_2024-v1").is_ok());
+    for name in ["", ".", "..", "a/b", "a b", "a.b", "café"] {
+        assert!(directory_name(name).is_err(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_current_version_follows_the_hint_to_the_last_version() {
+    let dir = TempDir::new().unwrap();
+    let metadata = dir.path().join("metadata");
+    assert_eq!(current_version(&dir).await, None);
+    for version in 1..=3 {
+        write(&metadata.join(format!("v{version}.metadata.json")), "{}").await;
+    }
+    write(&metadata.join("00007-uuid.metadata.json"), "{}").await;
+    assert_eq!(
+        current_version(&dir).await.as_deref(),
+        Some("v3.metadata.json")
+    );
+    write(&metadata.join("version-hint.text"), "1\n").await;
+    assert_eq!(
+        current_version(&dir).await.as_deref(),
+        Some("v3.metadata.json")
+    );
+    write(&metadata.join("version-hint.text"), "9").await;
+    assert_eq!(
+        current_version(&dir).await.as_deref(),
+        Some("v3.metadata.json")
+    );
+    write(&metadata.join("version-hint.text"), "not a version").await;
+    assert_eq!(
+        current_version(&dir).await.as_deref(),
+        Some("v3.metadata.json")
+    );
+    write(&metadata.join("v4.gz.metadata.json"), "{}").await;
+    write(&metadata.join("v5.metadata.json.gz"), "{}").await;
+    write(&metadata.join("version-hint.text"), "3").await;
+    assert_eq!(
+        current_version(&dir).await.as_deref(),
+        Some("v5.metadata.json.gz")
+    );
+}
+
+#[tokio::test]
+async fn tables_are_written_in_the_hadoop_layout() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    create_namespace(&catalog, &["db"]).await;
+    let status = catalog
+        .create_table(&namespace(&["db"]), "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let table = dir.path().join("db").join("t");
+    let location = Url::from_file_path(table.join("metadata/v1.metadata.json")).unwrap();
+    assert_eq!(metadata_location(&status), location.as_str());
+    assert_eq!(
+        std::fs::read_to_string(table.join("metadata/version-hint.text")).unwrap(),
+        "1"
+    );
+    let metadata =
+        TableMetadata::from_json(&std::fs::read(table.join("metadata/v1.metadata.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        metadata.location,
+        Url::from_directory_path(&table)
+            .unwrap()
+            .as_str()
+            .trim_end_matches('/')
+    );
+    assert_eq!(metadata.partition_specs[0].fields()[0].name, "id_bucket");
+    assert!(matches!(
+        catalog
+            .create_table(&namespace(&["db"]), "t", create_options(vec![]))
+            .await,
+        Err(CatalogError::AlreadyExists(..))
+    ));
+    let mut elsewhere = create_options(vec![]);
+    elsewhere.location = Some("/tmp/elsewhere".to_string());
+    assert!(matches!(
+        catalog
+            .create_table(&namespace(&["db"]), "u", elsewhere)
+            .await,
+        Err(CatalogError::InvalidArgument(..))
+    ));
+    assert!(matches!(
+        catalog
+            .create_table(&namespace(&["missing"]), "t", create_options(vec![]))
+            .await,
+        Err(CatalogError::NotFound(CatalogObject::Namespace, _))
+    ));
+}
+
+#[tokio::test]
+async fn commits_keep_previous_metadata_files_as_the_table_properties_say() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    let properties = vec![
+        (
+            "write.metadata.previous-versions-max".to_string(),
+            "2".to_string(),
+        ),
+        (
+            "write.metadata.delete-after-commit.enabled".to_string(),
+            "true".to_string(),
+        ),
+    ];
+    catalog
+        .create_table(&db, "t", create_options(properties))
+        .await
+        .unwrap();
+    for value in ["a", "b", "c", "d"] {
+        catalog
+            .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", value)))
+            .await
+            .unwrap();
+    }
+    let metadata = dir.path().join("db/t/metadata");
+    let mut files = std::fs::read_dir(&metadata)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "v3.metadata.json",
+            "v4.metadata.json",
+            "v5.metadata.json",
+            "version-hint.text"
+        ]
+    );
+    let current =
+        TableMetadata::from_json(&std::fs::read(metadata.join("v5.metadata.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        current
+            .metadata_log
+            .iter()
+            .map(|entry| entry.metadata_file.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["v3.metadata.json", "v4.metadata.json"]
+    );
+}
+
+#[tokio::test]
+async fn a_commit_is_seen_without_reading_the_table_again() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let before = catalog.get_table(&db, "t").await.unwrap();
+    let outcome = catalog
+        .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", "v")))
+        .await
+        .unwrap();
+    let LakehouseCommitOutcome::Committed { payload, .. } = outcome else {
+        unreachable!()
+    };
+    let committed = payload.unwrap()["metadata-location"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(committed.ends_with("/db/t/metadata/v2.metadata.json"));
+    let after = catalog.get_table(&db, "t").await.unwrap();
+    assert_ne!(metadata_location(&before), metadata_location(&after));
+    assert_eq!(metadata_location(&after), committed);
+    assert_eq!(property(&after, "k").as_deref(), Some("v"));
+    let metadata = TableMetadata::from_json(
+        &std::fs::read(dir.path().join("db/t/metadata/v2.metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(metadata.metadata_log.len(), 1);
+    assert_eq!(
+        metadata.metadata_log[0].metadata_file,
+        metadata_location(&before)
+    );
+}
+
+#[tokio::test]
+async fn another_writer_is_seen_once_the_state_is_revalidated() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    catalog.get_table(&db, "t").await.unwrap();
+    let other = catalog_with_shared_files(&dir, &catalog);
+    other
+        .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", "v")))
+        .await
+        .unwrap();
+    assert_eq!(
+        property(&catalog.get_table(&db, "t").await.unwrap(), "k"),
+        None
+    );
+    let current = catalog.get_table_for_commit(&db, "t").await.unwrap();
+    assert_eq!(property(&current, "k").as_deref(), Some("v"));
+}
+
+#[tokio::test]
+async fn refresh_table_reads_another_writer_at_once() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    catalog.get_table(&db, "t").await.unwrap();
+    catalog_with_shared_files(&dir, &catalog)
+        .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", "v")))
+        .await
+        .unwrap();
+    assert_eq!(
+        property(&catalog.get_table(&db, "t").await.unwrap(), "k"),
+        None
+    );
+    catalog.refresh_table(&db, "t").await.unwrap();
+    assert_eq!(
+        property(&catalog.get_table(&db, "t").await.unwrap(), "k").as_deref(),
+        Some("v")
+    );
+}
+
+fn catalog_with_shared_files(
+    dir: &TempDir,
+    catalog: &IcebergLocalCatalogProvider,
+) -> IcebergLocalCatalogProvider {
+    IcebergLocalCatalogProvider::try_new(
+        "other".to_string(),
+        IcebergLocalCatalogOptions {
+            warehouse: dir.path().to_string_lossy().into_owned(),
+            table_state: TableStateOptions::default(),
+            files: Arc::clone(&catalog.files),
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn of_two_commits_from_one_version_the_second_conflicts() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let base = catalog.current_metadata(&db, "t").await.unwrap();
+    let first = catalog
+        .commit(&db, "t", base.clone(), &[], &set_property("a", "1"))
+        .await
+        .unwrap();
+    assert!(
+        first
+            .metadata_location
+            .unwrap()
+            .ends_with("v2.metadata.json")
+    );
+    let second = catalog
+        .commit(&db, "t", base, &[], &set_property("b", "2"))
+        .await;
+    assert!(
+        matches!(second, Err(CatalogError::Conflict(_))),
+        "{second:?}"
+    );
+    let current = catalog.get_table_for_commit(&db, "t").await.unwrap();
+    assert_eq!(property(&current, "a").as_deref(), Some("1"));
+    assert_eq!(property(&current, "b"), None);
+    assert!(!dir.path().join("db/t/metadata/v3.metadata.json").exists());
+}
+
+#[tokio::test]
+async fn concurrent_commits_conflict_and_retried_alterations_all_succeed() {
+    let dir = TempDir::new().unwrap();
+    let catalog = Arc::new(catalog(&dir));
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    let retries = vec![
+        ("commit.retry.num-retries".to_string(), "50".to_string()),
+        ("commit.retry.min-wait-ms".to_string(), "1".to_string()),
+        ("commit.retry.max-wait-ms".to_string(), "20".to_string()),
+    ];
+    catalog
+        .create_table(&db, "t", create_options(retries))
+        .await
+        .unwrap();
+    let commits = (0..8).map(|i| {
+        let catalog = Arc::clone(&catalog);
+        let db = db.clone();
+        tokio::spawn(async move {
+            let request = commit_request(vec![], set_property(&format!("c{i}"), "v"));
+            catalog.commit_lakehouse_table(&db, "t", request).await
+        })
+    });
+    let mut committed = 0;
+    for result in futures::future::join_all(commits).await {
+        match result.unwrap() {
+            Ok(LakehouseCommitOutcome::Committed { .. }) => committed += 1,
+            Err(CatalogError::Conflict(_)) => {}
+            other => unreachable!("{other:?}"),
+        }
+    }
+    assert!(committed >= 1);
+    let alterations = (0..8).map(|i| {
+        let catalog = Arc::clone(&catalog);
+        let db = db.clone();
+        tokio::spawn(async move {
+            let options = AlterTableOptions::SetTableProperties {
+                properties: vec![(format!("a{i}"), "v".to_string())],
+            };
+            catalog.alter_table(&db, "t", options).await
+        })
+    });
+    for result in futures::future::join_all(alterations).await {
+        result.unwrap().unwrap();
+    }
+    let current = catalog.get_table_for_commit(&db, "t").await.unwrap();
+    for i in 0..8 {
+        assert_eq!(property(&current, &format!("a{i}")).as_deref(), Some("v"));
+    }
+    let version = 1 + committed + 8;
+    assert!(metadata_location(&current).ends_with(&format!("/v{version}.metadata.json")));
+}
+
+#[tokio::test]
+async fn requirements_are_checked_against_the_current_version() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let (_, metadata) = catalog.current_metadata(&db, "t").await.unwrap().unwrap();
+    for requirement in [
+        TableRequirement::NotExist,
+        TableRequirement::UuidMatch {
+            uuid: uuid::Uuid::new_v4(),
+        },
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".to_string(),
+            snapshot_id: Some(1),
+        },
+        TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: metadata.current_schema_id + 1,
+        },
+    ] {
+        let request = commit_request(vec![requirement], set_property("k", "v"));
+        let outcome = catalog.commit_lakehouse_table(&db, "t", request).await;
+        assert!(
+            matches!(outcome, Err(CatalogError::Conflict(_))),
+            "{outcome:?}"
+        );
+    }
+    let request = commit_request(
+        vec![
+            TableRequirement::UuidMatch {
+                uuid: metadata.table_uuid.unwrap(),
+            },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: "main".to_string(),
+                snapshot_id: None,
+            },
+        ],
+        set_property("k", "v"),
+    );
+    catalog
+        .commit_lakehouse_table(&db, "t", request)
+        .await
+        .unwrap();
+    let request = commit_request(vec![], set_property("k", "v"));
+    assert!(matches!(
+        catalog
+            .commit_lakehouse_table(&db, "missing", request)
+            .await,
+        Err(CatalogError::NotFound(CatalogObject::Table, _))
+    ));
+    let mut moved = set_property("k", "v");
+    moved.push(TableUpdate::SetLocation {
+        location: "file:///tmp/elsewhere".to_string(),
+    });
+    assert!(matches!(
+        catalog
+            .commit_lakehouse_table(&db, "t", commit_request(vec![], moved))
+            .await,
+        Err(CatalogError::NotSupported(_))
+    ));
+}
+
+#[tokio::test]
+async fn namespaces_and_tables_are_directories() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    assert!(catalog.list_databases(None).await.unwrap().is_empty());
+    create_namespace(&catalog, &["a"]).await;
+    create_namespace(&catalog, &["a", "b"]).await;
+    create_namespace(&catalog, &["c"]).await;
+    std::fs::create_dir_all(dir.path().join("spark_made")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+    catalog
+        .create_table(&namespace(&["a"]), "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let names = |databases: Vec<DatabaseStatus>| {
+        let mut names = databases
+            .into_iter()
+            .map(|database| database.database.join("."))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names(catalog.list_databases(None).await.unwrap()),
+        ["a", "c", "spark_made"]
+    );
+    assert_eq!(
+        names(
+            catalog
+                .list_databases(Some(&namespace(&["a"])))
+                .await
+                .unwrap()
+        ),
+        ["a.b"]
+    );
+    let tables = catalog.list_tables(&namespace(&["a"])).await.unwrap();
+    assert_eq!(
+        tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["t"]
+    );
+    assert!(
+        catalog
+            .list_tables(&namespace(&["c"]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        catalog.get_database(&namespace(&["a", "t"])).await,
+        Err(CatalogError::NotFound(..))
+    ));
+    assert!(matches!(
+        catalog.list_tables(&namespace(&["missing"])).await,
+        Err(CatalogError::NotFound(..))
+    ));
+    let status = catalog.get_database(&namespace(&["a", "b"])).await.unwrap();
+    assert_eq!(
+        status.location.unwrap(),
+        Url::from_directory_path(dir.path().join("a/b"))
+            .unwrap()
+            .as_str()
+            .trim_end_matches('/')
+    );
+    assert!(matches!(
+        catalog
+            .create_database(
+                &namespace(&["a"]),
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await,
+        Err(CatalogError::AlreadyExists(..))
+    ));
+    assert!(matches!(
+        catalog
+            .create_database(
+                &namespace(&["d"]),
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: Some("comment".to_string()),
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await,
+        Err(CatalogError::NotSupported(_))
+    ));
+}
+
+#[tokio::test]
+async fn drops_delete_directories_and_renames_are_not_supported() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let a = namespace(&["a"]);
+    create_namespace(&catalog, &["a"]).await;
+    create_namespace(&catalog, &["a", "b"]).await;
+    catalog
+        .create_table(&a, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    catalog
+        .create_table(&namespace(&["a", "b"]), "u", create_options(vec![]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog.rename_table(&a, "t", &a, "v").await,
+        Err(CatalogError::NotSupported(_))
+    ));
+    let keep = DropDatabaseOptions {
+        if_exists: false,
+        cascade: false,
+    };
+    assert!(matches!(
+        catalog.drop_database(&a, keep.clone()).await,
+        Err(CatalogError::InvalidArgument(_))
+    ));
+    let drop = DropTableOptions {
+        if_exists: false,
+        purge: false,
+    };
+    catalog.get_table(&a, "t").await.unwrap();
+    catalog.drop_table(&a, "t", drop.clone()).await.unwrap();
+    assert!(!dir.path().join("a/t").exists());
+    assert!(matches!(
+        catalog.get_table(&a, "t").await,
+        Err(CatalogError::NotFound(..))
+    ));
+    assert!(matches!(
+        catalog.drop_table(&a, "t", drop).await,
+        Err(CatalogError::NotFound(..))
+    ));
+    let drop_if_exists = DropTableOptions {
+        if_exists: true,
+        purge: false,
+    };
+    catalog.drop_table(&a, "t", drop_if_exists).await.unwrap();
+    assert_eq!(catalog.list_databases(None).await.unwrap().len(), 1);
+    let status = catalog
+        .create_table(&a, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    assert!(metadata_location(&status).ends_with("/a/t/metadata/v1.metadata.json"));
+    let cascade = DropDatabaseOptions {
+        if_exists: false,
+        cascade: true,
+    };
+    catalog.drop_database(&a, cascade).await.unwrap();
+    assert!(!dir.path().join("a").exists());
+    assert!(matches!(
+        catalog.drop_database(&a, keep).await,
+        Err(CatalogError::NotFound(..))
+    ));
+}
+
+#[tokio::test]
+async fn a_drop_deletes_the_table_directory_and_nothing_outside_it() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    for table in ["t", "t2"] {
+        catalog
+            .create_table(&db, table, create_options(vec![]))
+            .await
+            .unwrap();
+    }
+    write(&dir.path().join("db/t/data/a.parquet"), "").await;
+    write(&dir.path().join("db/notes.txt"), "").await;
+    write(&dir.path().join("elsewhere/b.parquet"), "").await;
+    let drop = DropTableOptions {
+        if_exists: false,
+        purge: false,
+    };
+    catalog.drop_table(&db, "t", drop).await.unwrap();
+    assert!(!dir.path().join("db/t").exists());
+    assert!(dir.path().join("db/notes.txt").exists());
+    assert!(dir.path().join("elsewhere/b.parquet").exists());
+    assert!(dir.path().join("db/t2/metadata/v1.metadata.json").exists());
+    let tables = catalog.list_tables(&db).await.unwrap();
+    assert_eq!(
+        tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["t2"]
+    );
+    assert!(catalog.list_databases(Some(&db)).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_purge_is_refused_for_a_table_whose_gc_is_disabled() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    let gc = vec![("gc.enabled".to_string(), "false".to_string())];
+    catalog
+        .create_table(&db, "t", create_options(gc))
+        .await
+        .unwrap();
+    catalog
+        .create_table(&db, "u", create_options(vec![]))
+        .await
+        .unwrap();
+    let purge = DropTableOptions {
+        if_exists: false,
+        purge: true,
+    };
+    assert!(matches!(
+        catalog.drop_table(&db, "t", purge.clone()).await,
+        Err(CatalogError::InvalidArgument(_))
+    ));
+    assert!(dir.path().join("db/t/metadata/v1.metadata.json").exists());
+    catalog.get_table_for_commit(&db, "t").await.unwrap();
+    catalog.drop_table(&db, "u", purge).await.unwrap();
+    assert!(!dir.path().join("db/u").exists());
+    let drop = DropTableOptions {
+        if_exists: false,
+        purge: false,
+    };
+    catalog.drop_table(&db, "t", drop).await.unwrap();
+    assert!(!dir.path().join("db/t").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_drop_that_fails_partway_leaves_no_table() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    for value in ["a", "b"] {
+        catalog
+            .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", value)))
+            .await
+            .unwrap();
+    }
+    let data = dir.path().join("db/t/data");
+    write(&data.join("a.parquet"), "").await;
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // A user whom permissions do not bind can delete the file, and no deletion fails.
+    let bound = std::fs::write(data.join("probe"), "").is_err();
+    let drop = DropTableOptions {
+        if_exists: false,
+        purge: false,
+    };
+    let dropped = catalog.drop_table(&db, "t", drop).await;
+    // The directory is gone when nothing stopped the deletion.
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).ok();
+    if !bound {
+        return;
+    }
+    assert!(matches!(dropped, Err(CatalogError::External(_))));
+    assert!(data.join("a.parquet").exists());
+    assert!(matches!(
+        catalog.get_table_for_commit(&db, "t").await,
+        Err(CatalogError::NotFound(..))
+    ));
+    assert!(catalog.list_tables(&db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn create_or_replace_keeps_the_table_uuid() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    let created = catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let mut options = create_options(vec![]);
+    options.mode = CreateTableMode::CreateOrReplace;
+    options.partition_by = vec![];
+    let replaced = catalog.create_table(&db, "t", options).await.unwrap();
+    assert_eq!(
+        property(&created, "metadata.table-uuid"),
+        property(&replaced, "metadata.table-uuid")
+    );
+    assert!(metadata_location(&replaced).ends_with("/v2.metadata.json"));
+    let TableKind::Table { partition_by, .. } = &replaced.kind else {
+        unreachable!()
+    };
+    assert!(partition_by.is_empty());
+}

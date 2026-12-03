@@ -1,0 +1,28 @@
+[package]
+name = "lakeserve-physical-optimizer"
+version = { workspace = true }
+description = "Physical optimizer rules: join reorder, pushdowns and partitioning"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-function = { path = "../lakeserve-function" }
+lakeserve-physical-plan = { path = "../lakeserve-physical-plan" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+
+datafusion = { workspace = true }
+datafusion-datasource = { workspace = true }
+datafusion-physical-expr = { workspace = true }
+libm = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+datafusion-proto = { workspace = true }

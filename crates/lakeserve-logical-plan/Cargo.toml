@@ -1,0 +1,26 @@
+[package]
+name = "lakeserve-logical-plan"
+version = { workspace = true }
+description = "Logical plan nodes for Spark operations that DataFusion lacks"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-source = { path = "../lakeserve-source" }
+lakeserve-function = { path = "../lakeserve-function" }
+
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-expr = { workspace = true }
+comfy-table = { workspace = true }
+html-escape = { workspace = true }
+log = { workspace = true }
+educe = { workspace = true }

@@ -1,0 +1,38 @@
+[package]
+name = "lakeserve-system-store"
+version = { workspace = true }
+description = "In-process storage for the system tables"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+
+chrono = { workspace = true }
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+fjall = { workspace = true }
+log = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[build-dependencies]
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+syn = { workspace = true }
+prettyplease = { workspace = true }
+regex = { workspace = true }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+lazy_static = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,586 @@
+//! Lakeserve's session options, under the `lakeserve` prefix. SQL `SET`, `spark.conf.set` and the
+//! server configuration's `session` settings set them by their dotted keys, as they set
+//! DataFusion's.
+
+use datafusion::common::{
+    Result, config_field, config_namespace, extensions_options, internal_err,
+};
+use datafusion::config::{ConfigExtension, ConfigOptions};
+use lakeserve_common_datafusion::history::PlanMode;
+
+/// Admission policy for deterministic hash-join build tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JoinBuildReuse {
+    #[default]
+    Adaptive,
+    Eager,
+    Off,
+}
+
+impl std::fmt::Display for JoinBuildReuse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Adaptive => "auto",
+            Self::Eager => "true",
+            Self::Off => "false",
+        })
+    }
+}
+
+config_field!(JoinBuildReuse, value => match value.to_ascii_lowercase().as_str() {
+    "auto" => Self::Adaptive, "true" => Self::Eager, "false" => Self::Off,
+    _ => return datafusion::common::config_err!("Expected auto, true or false for join_builds, got {value}"),
+});
+
+/// How a query plans with the rows that earlier queries observed of its scans and joins (see
+/// `optimizer.history_statistics` in the server's configuration).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HistoryPlan {
+    /// As the server's history decides: with `validate_plans`, a query's runs take turns at
+    /// planning with all of the history, without the joins it observed and without it, and then
+    /// keep the fastest, timing the others again now and then.
+    #[default]
+    Auto,
+    WithHistory,
+    WithoutObservedJoins,
+    WithoutHistory,
+}
+
+impl HistoryPlan {
+    /// The way every run of a query plans, if this pins one.
+    pub fn pinned(self) -> Option<PlanMode> {
+        match self {
+            Self::Auto => None,
+            Self::WithHistory => Some(PlanMode::WithHistory),
+            Self::WithoutObservedJoins => Some(PlanMode::WithoutObservedJoins),
+            Self::WithoutHistory => Some(PlanMode::WithoutHistory),
+        }
+    }
+}
+
+impl std::fmt::Display for HistoryPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::WithHistory => "with_history",
+            Self::WithoutObservedJoins => "without_observed_joins",
+            Self::WithoutHistory => "without_history",
+        })
+    }
+}
+
+config_field!(HistoryPlan, value => match value.to_ascii_lowercase().as_str() {
+    "auto" => Self::Auto,
+    "with_history" => Self::WithHistory,
+    "without_observed_joins" => Self::WithoutObservedJoins,
+    "without_history" => Self::WithoutHistory,
+    _ => return datafusion::common::config_err!(
+        "Expected auto, with_history, without_observed_joins or without_history for history_plan, got {value}"
+    ),
+});
+
+extensions_options! {
+    /// Lakeserve's options of a session.
+    pub struct LakeserveOptions {
+        pub distributed: DistributedOptions, default = DistributedOptions::default()
+        pub optimizer: OptimizerOptions, default = OptimizerOptions::default()
+        pub reuse: ReuseOptions, default = ReuseOptions::default()
+
+        /// The most seconds by which the tables that the queries of the session read may be
+        /// behind their catalogs. With none, a query reads a table as the server last saw it,
+        /// which each catalog bounds. With zero, every query asks the catalog for the table as
+        /// it is. With more, the sessions of the server that allow the same staleness read the
+        /// same state of a table, which changes once in that time however often the table
+        /// does: their queries read the same files for as long, and so reuse what was kept of
+        /// them. A session reads what it wrote itself at once, and statements that write read
+        /// their tables as they are.
+        pub max_staleness_secs: Option<u64>, default = None
+    }
+}
+
+impl ConfigExtension for LakeserveOptions {
+    const PREFIX: &'static str = "lakeserve";
+}
+
+config_namespace! {
+    /// Options of how queries are cut into stages, placed on workers and run there.
+    pub struct DistributedOptions {
+        /// Queries whose scans decode at most this many bytes run whole on one worker.
+        pub single_worker_threshold: u64, default = 128 << 20
+        /// The most bytes a stage may decode in scans that every worker of it reads whole.
+        pub replicated_scan_max_size: u64, default = 2 << 30
+        /// Whether a coordinator with workers chooses each inner hash join's distribution by
+        /// cost: building a collected side on every worker of the stage against exchanging both
+        /// sides, within the per-worker hash-table budget. Without it, the session's collection
+        /// thresholds alone decide.
+        pub costed_join_distribution: bool, default = true
+        /// The estimated hash-table bytes a collected build may take on each worker. Zero derives
+        /// the budget from the smallest memory limit the workers report (1/256 of it, and at
+        /// least the session's `hash_join_single_partition_threshold`).
+        pub costed_join_max_build_bytes: u64, default = 0
+        /// Whether a selective dimension of an inner join also removes the probe's groups before
+        /// a DISTINCT or grouping on its keys, when the estimated work saved outweighs building
+        /// its keys again and the key table fits each worker's budget.
+        pub costed_join_filter_groups: bool, default = true
+        /// Whether pricing also exchanges collected builds other than filtered scans
+        /// (aggregations, unions, joins), and those of right, right semi, right anti and right
+        /// mark joins: every worker of a stage runs whole each collected build it can read
+        /// within `replicated_scan_max_size`, whatever computes it.
+        pub costed_join_every_replicated_build: bool, default = true
+        /// How many times more repeating a collected build must be estimated to cost than
+        /// exchanging both sides before pricing exchanges it; 0 takes the built-in 2.
+        pub costed_join_demotion_margin: f64, default = 0.0
+        /// What pricing charges each exchanged input beyond its bytes, as bytes of reads and
+        /// builds (a stage boundary, its start on every worker, the pipeline it breaks); 0 takes
+        /// the built-in 128 MiB.
+        pub costed_join_exchange_bytes: u64, default = 0
+        /// The partitions a worker scans its share of a stage's files in, per core.
+        pub scan_partitions_per_core: usize, default = 4
+        /// The bytes that the streams of a Parquet scan reading through the block cache keep in
+        /// flight between them, in the files, or file ranges, that each plans ahead of the one
+        /// it reads: as many as hold its share, at least the block cache's
+        /// `prefetch.files_ahead` and at most `datafusion.execution.file_stream_max_lookahead`.
+        /// 0, the default, for what the block cache measures of its store: twice the rate at
+        /// which it delivers times the latency to a first byte, at least 16 MiB.
+        pub scan_bytes_in_flight: u64, default = 0
+        /// Whether hash joins send their build keys to the producers of their probe side, which
+        /// then keep rows without a match off the network.
+        pub enable_runtime_filters: bool, default = true
+        /// The most memory one runtime filter takes on a worker: the keys it collects of a
+        /// join's build side, or, on a producer of the join's probe side, the parts that every
+        /// worker sends it together. A larger build side's filter is not built.
+        pub runtime_filter_max_size: usize, default = 512 << 20
+        /// How long a producer waits, before it reads, for the runtime filter of a collected join
+        /// whose build side reads no exchange and at most `runtime_filter_scan_max_rows` rows:
+        /// with it, its scans prune row groups by the build's keys and skip the rows that cannot
+        /// match while they decode, as a scan under the join in one process does; without it by
+        /// then, they read every row and the writer drops what the filter rules out. 0 leaves
+        /// scans unfiltered.
+        pub runtime_filter_scan_wait_ms: u64, default = 500
+        /// The most rows, by the statistics of its leaves' files, that the build side of a
+        /// collected join reads for producers to wait for its runtime filter
+        /// (`runtime_filter_scan_wait_ms`): a larger build takes about as long as the producers'
+        /// scans. The build must also keep at most half of the rows it reads, by estimate: the
+        /// keys of a whole table rule out no row of a table that refers to it.
+        pub runtime_filter_scan_max_rows: usize, default = 1 << 20
+        /// How long producers wait, before their scans read, for the runtime filter of a
+        /// partitioned join whose build side is small (`runtime_filter_scan_partitioned_max_rows`),
+        /// to apply it in their scans as `runtime_filter_scan_wait_ms` does a collected join's; a
+        /// filter late by then is applied by the writer alone. 0 leaves such scans unfiltered.
+        pub runtime_filter_scan_partitioned_wait_ms: u64, default = 100
+        /// The most build rows, as estimated, of a partitioned join whose filter producers wait
+        /// for (`runtime_filter_scan_partitioned_wait_ms`): a larger build side is built too late
+        /// for the wait to pay.
+        pub runtime_filter_scan_partitioned_max_rows: usize, default = 1 << 23
+        /// Whether a runtime filter that producers apply in their scans goes into the scans its
+        /// keys come from when no dynamic filter of its join reached them, as the coordinator
+        /// places it there itself: a semi or anti join, or one above an aggregate or another
+        /// join, hands its scans none.
+        pub runtime_filter_scan_inject: bool, default = true
+        /// The parts in which a scan below a top-N reads each of its file ranges, which carry the
+        /// bounds of the ordered columns over their pages, so that the scan takes first those that
+        /// may hold the first rows and rules out the others by the top-N's filter as it opens
+        /// them; below 2, it reads its ranges whole.
+        pub top_n_scan_parts: usize, default = 8
+        /// How long a query that runs again after running out of memory may go without any of
+        /// its operators returning a batch before it fails with an error that clients retry,
+        /// giving back its memory and its exclusive run; 0 waits forever.
+        pub rerun_stall_timeout_secs: u64, default = 600
+        /// Whether a query evaluates the small build sides of its collected hash joins first, and
+        /// drops the files and row groups of the scans each join's filter reaches whose key bounds
+        /// or buckets hold none of the build's keys before its other scans are placed.
+        pub join_pruning: bool, default = false
+        /// On a coordinator with workers, whether a partitioned hash join whose probe side is
+        /// exchanged for at least `adaptive_join_min_probe_bytes` evaluates its build side first,
+        /// as join pruning does, and collects it in place of exchanging both sides when its rows
+        /// turn out within the session's collected-join thresholds and sending them to each worker
+        /// moves less than half the probe side would: the distribution of the join is decided on
+        /// the rows the build has, not on their estimate. A build past those caps is let go as
+        /// soon as it passes them, and the join runs as planned.
+        pub adaptive_join_distribution: bool, default = true
+        /// The least estimated bytes of a partitioned join's probe side for which
+        /// `adaptive_join_distribution` evaluates its build first.
+        pub adaptive_join_min_probe_bytes: u64, default = 1 << 30
+        /// The most rows of a build side that a query evaluates first; past it, the build is
+        /// abandoned and the join runs as planned. On a cluster with
+        /// `join_pruning_share_up_to_collected`, a build keeps its rows up to the larger of this
+        /// and the collected-join threshold
+        /// `datafusion.optimizer.hash_join_single_partition_threshold_rows`.
+        pub join_pruning_max_build_rows: usize, default = 1_000_000
+        /// The most Arrow bytes of a build side that a query evaluates first, which every task of
+        /// the join then carries. On a cluster with `join_pruning_share_up_to_collected`, a build
+        /// keeps its rows up to the larger of this and
+        /// `datafusion.optimizer.hash_join_single_partition_threshold`.
+        pub join_pruning_max_build_bytes: usize, default = 8 << 20
+        /// The most rows of a build side whose keys a query summarizes past the caps above: the
+        /// build's rows are let go, its keys' summary prunes, and its join builds as planned.
+        /// Past this, the build is abandoned.
+        pub join_pruning_max_summary_rows: usize, default = 64 << 20
+        /// On a cluster, the most Arrow bytes of rows held in memory that a stage's plan carries
+        /// to every worker that reads them whole: a `VALUES` list or a local relation on the build
+        /// side of a join, or the rows of a build that join pruning evaluated first. Larger
+        /// in-memory rows stay on the coordinator with the operators above them; a larger
+        /// evaluated build prunes by its keys, or is sent to each worker once
+        /// (`join_pruning_share_builds`).
+        pub replicated_rows_inline_max_size: usize, default = 256 << 10
+        /// On a cluster, whether an evaluated build above `replicated_rows_inline_max_size` (and
+        /// within the caps) goes to each worker of its query once, beside its tasks, which read it
+        /// by reference; else its workers build it as planned.
+        pub join_pruning_share_builds: bool, default = true
+        /// On a cluster with `join_pruning_share_builds`, whether a collected join whose build is
+        /// worth computing once is evaluated first, whether or not `join_pruning` is on: its build
+        /// runs once and its rows go to each worker, rather than every worker's task of the join
+        /// running it whole (a build that aggregates the rows of a large table into few, for
+        /// one). Worth it means the work saved, `build_once_min_bytes`, over the workers beyond
+        /// the first. A build selected for this alone is let go as soon as it passes the caps on
+        /// the rows a build keeps or `join_pruning_max_shared_bytes`, and its join builds as
+        /// planned.
+        pub build_once: bool, default = true
+        /// On a cluster with `join_pruning_share_builds`, whether builds keep their rows up to the
+        /// session's collected-join thresholds rather than `join_pruning_max_build_rows` and
+        /// `join_pruning_max_build_bytes` alone.
+        pub join_pruning_share_up_to_collected: bool, default = true
+        /// The least work a build selected only to be built once must save: the bytes its scans
+        /// decode, a quarter of them for a build that only scans and filters, times the workers
+        /// beyond the first that would run it. Its rows are let go as soon as sending them to
+        /// each worker would move more bytes than that.
+        pub build_once_min_bytes: u64, default = 256 << 20
+        /// The most bytes of shared builds a query sends its workers, all told: each build's rows
+        /// times the workers that may run it. A build that would pass it is kept to the summary of
+        /// its keys if they prune, else let go, as soon as it passes it.
+        pub join_pruning_max_shared_bytes: u64, default = 64 << 20
+        /// The most builds that join, aggregate, sort or window that join pruning evaluates at
+        /// once; each is a query of its own, and side by side they divide the workers' memory,
+        /// where a join builds its side after the joins below it have. 0 evaluates every build of
+        /// a wave at once.
+        pub join_pruning_computing_builds_at_once: usize, default = 0
+        /// Whether a build whose evaluation ran short of memory beside others is evaluated again
+        /// alone, once they are done, rather than left to its join.
+        pub join_pruning_retry_builds_alone: bool, default = true
+        /// Whether a build past `join_pruning_max_build_rows` or `join_pruning_max_build_bytes`
+        /// is read on into its keys' summary, which prunes, rather than abandoned.
+        pub join_pruning_summarize_past_caps: bool, default = true
+        /// Whether a build that is read only for what its keys prune stops as soon as the keys
+        /// read so far rule out no unit of the scans its join reaches (tested at 65,536 rows,
+        /// when it passes the caps, and every 1,048,576 rows): more keys cannot rule out more.
+        pub join_pruning_early_exit: bool, default = true
+        /// Whether joins are selected only for scans whose units' key bounds tell some units from
+        /// others, or that have buckets on a key: units that each span the whole range of the
+        /// key rule out none.
+        pub join_pruning_skip_unprunable: bool, default = true
+        /// Whether a query that join pruning cut is placed by the work its joins see, the scans
+        /// before pruning and the build rows it carries, rather than by what survives; and the
+        /// surviving ranges of a scan are divided at row groups to fill the workers' cores.
+        pub join_pruning_placement: bool, default = true
+        /// Whether a scan that join pruning cut is weighed by the bytes it read before when stages
+        /// decide whether every worker of one reads it whole (`replicated_scan_max_size`), so that
+        /// pruning does not turn a scan the workers split into one that a single worker reads.
+        pub join_pruning_replicate_by_bytes_before: bool, default = true
+        /// Whether a build selected only to be built once is let go as soon as sending its rows
+        /// to each worker would move more bytes than building it once saves.
+        pub build_once_weigh_sending: bool, default = true
+        /// Whether join pruning also tests the units its file bounds keep by the bounds of their
+        /// row groups, from the footers that planning cached; it reads nothing for them.
+        pub join_pruning_row_groups: bool, default = true
+        /// Whether join pruning, on a cluster, evaluates the build of a join that reads another
+        /// selected join's dynamic filter after that join's build, with the summaries of its keys
+        /// standing in for the filter, rather than leaving the join as planned. In one process with
+        /// `lakeserve.optimizer.predicate_transfer` on, that passes such filters instead.
+        pub join_pruning_chains: bool, default = true
+        /// On a coordinator with workers, whether the summaries of join keys
+        /// (`datafusion.optimizer.hash_join_key_summary_pushdown`) and the bounds their scans
+        /// prune by are kept only in the queries that join pruning acted on: elsewhere the joins
+        /// whose summaries would prune a scan run in a stage apart from it.
+        pub key_summary_follows_pruning: bool, default = true
+        /// Whether join pruning also takes partitioned inner and right-semi hash joins, which
+        /// then collect their evaluated build in place of partitioning it.
+        pub join_pruning_partitioned: bool, default = false
+        /// Whether join pruning also takes the joins of plans that write rows (such as INSERT
+        /// ... SELECT), which only read what they write.
+        pub join_pruning_writes: bool, default = false
+        /// Whether a grouped aggregation under a limit without an ordering that fans out to
+        /// several workers aggregates only the groups of the keys that a query run first returns
+        /// (`lakeserve.optimizer.group_limit_max_groups` of them at most), each over all of its
+        /// rows on every worker. The query reads at most `group_limit_key_rows` rows of each
+        /// partition of the aggregation's input; unless it finds four times as many groups as the
+        /// limit keeps, and 1,024 at least, every group is aggregated, as aggregating few groups
+        /// costs about what filtering the rows of some would. Without it, such an aggregation
+        /// builds every group on a cluster.
+        pub group_limit_key_query: bool, default = true
+        /// The rows of each partition of an aggregation's input that the query of the keys of
+        /// its groups reads at most (see `group_limit_key_query`): eight for each key it looks
+        /// for, over all the partitions of every worker, 256 at least and this many at most.
+        pub group_limit_key_rows: usize, default = 8192
+        /// The milliseconds the query of the keys of a group limit may run (see
+        /// `group_limit_key_query`), after which it stops and the aggregation builds every
+        /// group: a selective filter under the grouping can make it read much of its input for
+        /// few keys, which the query would then read again.
+        pub group_limit_key_query_ms: u64, default = 250
+        /// The seconds that a coordinator remembers that the query of the keys of a group limit
+        /// found too few keys, or no answer in its time, so that a later query that groups the
+        /// same rows the same way (the same scans of the same tables, filters and joins, and
+        /// grouped expressions, whatever its limit or the files of its tables) takes its limit
+        /// out without the query of keys. 0 remembers nothing.
+        pub group_limit_key_memory_secs: u64, default = 900
+    }
+}
+
+config_namespace! {
+    /// Options of Lakeserve's plan rewrites.
+    pub struct OptimizerOptions {
+        /// Whether aggregations are partly computed below joins that multiply their input.
+        pub enable_eager_aggregation: bool, default = true
+        /// The most rows of a top-N for which its scan reads only the columns the top-N orders
+        /// by or the scan filters on, and the other columns of the rows the top-N keeps after it;
+        /// 0 reads every column in the scan.
+        pub late_materialization_max_rows: usize, default = 100
+        /// The most groups of a grouped aggregation under a limit without an ordering for which
+        /// it aggregates only the first groups any of its partitions sees, each over all of its
+        /// rows; 0 aggregates every group.
+        pub group_limit_max_groups: usize, default = 1000
+        /// Whether a filter that keeps the first K rows of each window partition by
+        /// `ROW_NUMBER`, `RANK` or `DENSE_RANK` (`rn <= K`, `rn < K`, `rn = 1`, alone or ANDed with
+        /// other conditions, K at most 1000) has the rows that cannot be among them dropped
+        /// before the sort of the window and the exchange that feeds it. Each task holds the
+        /// ordering values of the K best rows of the keys it sees, in at most 16 MiB of the
+        /// query's memory, and lets every row through when its memory is refused or when it
+        /// drops little of its input. With `datafusion.optimizer.enable_window_topn` on, the
+        /// bounds that rule rewrites take its top-K operator instead.
+        pub window_group_limit: bool, default = true
+        /// Whether joins and aggregations on the bucket columns of bucket-partitioned tables
+        /// read each bucket in a partition of its own, instead of hashing their inputs into
+        /// partitions: two tables bucketed by the same function into counts with a common divisor
+        /// of at least a quarter of the target partitions meet in that many partitions, with no
+        /// shuffle between their scans and the join.
+        pub bucket_aware_joins: bool, default = true
+        /// Whether the inputs of a tree of inner and semi hash joins pass Bloom filters of their
+        /// keys to the inputs they join with before the joins run, along a spanning tree rooted
+        /// at the largest input, so that a join order chosen from a wrong estimate costs less.
+        /// It applies on servers without workers only.
+        pub predicate_transfer: bool, default = false
+        /// The most bytes of rows that one input of a predicate transfer holds for its join while
+        /// it builds its filter; past it, it passes no filter on.
+        pub predicate_transfer_max_held_bytes: usize, default = 1 << 30
+        /// The largest Bloom filter one input of a predicate transfer passes on; past it, its
+        /// filter holds the bounds of its keys only.
+        pub predicate_transfer_max_bloom_bytes: usize, default = 64 << 20
+        /// The largest share of the bytes of the input it joins with that an input of a predicate
+        /// transfer may have and still run ahead of its join to pass a filter on: a larger input
+        /// is read when its join asks for it, so that its whole scan does not go before the
+        /// other's for a filter that can remove little of it.
+        pub predicate_transfer_max_eager_share: f64, default = 0.3
+        /// Whether estimates of joins on several columns of one table, and of aggregations
+        /// grouped by them, take the distinct combinations of the columns that the table's
+        /// statistics count (`compute_table_stats(column_groups => ...)`, or the groups that
+        /// planning wanted) instead of taking the columns as independent. Scans read the option
+        /// when they are planned. Planning notes the groups it wanted either way.
+        pub column_group_statistics: bool, default = true
+        /// How the session's queries plan with the rows that earlier queries observed: `auto`, as
+        /// the server's history decides, which with `validate_plans` plans a query's runs in turn
+        /// with all of it, without the joins it observed and without it; or always
+        /// `with_history`, `without_observed_joins` or `without_history`, which plans every run
+        /// the same way and times none. EXPLAIN shows the plan the next run takes. Pinned, a test
+        /// or a benchmark sees each plan that a query may run with.
+        pub history_plan: HistoryPlan, default = HistoryPlan::Auto
+        /// Whether planning logs, once per scan it plans, each group of columns of the scanned
+        /// table that it estimates a join or an aggregation on without a count of exactly them:
+        /// `wanted column group: table=<location> columns=<a,b> use=<join|aggregate>`.
+        pub log_wanted_column_groups: bool, default = false
+    }
+}
+
+config_namespace! {
+    /// Options for the reuse, by later queries, of what parts of plans compute. They change no
+    /// row that a query returns.
+    pub struct ReuseOptions {
+        /// Whether the queries of the session keep what parts of their plans compute, such as
+        /// the tables that hash joins build, in the server's cache of artifacts, and take what
+        /// earlier queries of any session kept there for the same plan over the same data.
+        pub enabled: bool, default = true
+
+        /// Whether a query that takes an artifact computes it again and fails if the two
+        /// differ: for tests of reuse, as it saves no time, and counts as no use of what was
+        /// kept. Rows are compared whatever their order and their batches, by a digest of
+        /// their values: a column that cannot be hashed fails the query. Two things are not
+        /// compared. Of a result that is one of several valid ones, as the first rows of rows
+        /// that sort alike or a sum of floating-point numbers, only the number of rows is.
+        /// And the states of an aggregation that a worker would keep of a stage, for another
+        /// node to finish, are neither kept nor taken: the stage runs.
+        pub verify: bool, default = false
+
+        /// Whether hash joins reuse build tables. Auto admits recurring builds adaptively.
+        /// True offers each eligible build immediately. False disables join-table reuse.
+        pub join_builds: JoinBuildReuse, default = JoinBuildReuse::Adaptive
+
+        /// Whether build-first join pruning can reuse a deterministic build's keys across
+        /// queries when join-build reuse is on. Each probe tests its own files.
+        pub pruning_keys: bool, default = true
+
+        /// Whether scans of Iceberg tables keep and take the files they planned: a query whose
+        /// scan asks for the same files of the same snapshot, with the same filters, limit and
+        /// columns, takes them instead of planning them again.
+        pub scan_files: bool, default = true
+
+        /// The most bytes of the tables that a hash join keeps for later queries, those of all
+        /// its partitions together; a join that builds more keeps none. A join holds the
+        /// tables of the partitions that have ended until all are built, or are more than this.
+        pub join_builds_max_size: u64, default = 256 << 20
+
+        /// Whether the queries of a session that reuses artifacts keep and take the rows they
+        /// return: a query whose plan reads the same data as an earlier query's then runs
+        /// nothing.
+        pub rows: bool, default = true
+
+        /// The most bytes of rows that a query keeps for later queries; a query that returns
+        /// more keeps none. Rows that are those of a part of the plan as well are kept once,
+        /// as the part's, within the larger of this and `subplans_max_size`.
+        pub rows_max_size: u64, default = 8 << 20
+
+        /// Whether the queries of a session that reuses artifacts keep and take the rows of
+        /// parts of their plans, such as an aggregation that a join reads: a query that
+        /// differs from an earlier one elsewhere then runs only what differs.
+        pub subplans: bool, default = false
+
+        /// The most bytes of rows that a query keeps of one part of its plan; a part that
+        /// returns more keeps none.
+        pub subplans_max_size: u64, default = 16 << 20
+
+        /// Whether a query computes once the parts of its plan that it has more than one copy
+        /// of, such as a common table expression that it refers to twice, and returns those
+        /// rows for every copy. Unlike `subplans`, nothing is kept beyond the query.
+        pub shared_subplans: bool, default = true
+
+        /// The most bytes of rows that a query holds of one shared part of its plan; the
+        /// copies that start after the part returned more compute their own, and the rows are
+        /// held from then on only until the copies that read them have.
+        pub shared_subplans_max_size: u64, default = 64 << 20
+
+        /// The rows of the windows from which the queries of a session that keeps the rows of
+        /// parts of plans cut a page of rows (`LIMIT n OFFSET m`, in an order or not): the
+        /// page at offset `m` is cut from the rows that start at the multiple of this below
+        /// `m`, which are kept as a part, and the queries of the other pages of the window
+        /// take them. A page that is more than a window, or lies in two, is computed by
+        /// itself. 0 computes each page by itself.
+        pub pagination_window: usize, default = 100
+    }
+}
+
+impl LakeserveOptions {
+    /// The Lakeserve options of `config`; every session has them.
+    pub fn of(config: &ConfigOptions) -> Result<&Self> {
+        match config.extensions.get::<Self>() {
+            Some(options) => Ok(options),
+            None => internal_err!("the session has no Lakeserve options"),
+        }
+    }
+}
+
+/// DataFusion's options and Lakeserve's at their defaults: what every session starts from.
+pub fn default_session_options() -> ConfigOptions {
+    let mut options = ConfigOptions::default();
+    options.extensions.insert(LakeserveOptions::default());
+    options
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::time::Duration;
+
+    use lakeserve_common_datafusion::options::{MAX_STALENESS_OPTION, max_staleness};
+
+    use super::*;
+
+    #[test]
+    fn options_are_set_by_their_dotted_keys() {
+        let mut options = default_session_options();
+        options
+            .set("lakeserve.distributed.single_worker_threshold", "1024")
+            .unwrap();
+        options
+            .set("lakeserve.optimizer.enable_eager_aggregation", "false")
+            .unwrap();
+        options
+            .set("lakeserve.optimizer.column_group_statistics", "false")
+            .unwrap();
+        options
+            .set("lakeserve.optimizer.log_wanted_column_groups", "true")
+            .unwrap();
+        let lakeserve = LakeserveOptions::of(&options).unwrap();
+        assert_eq!(lakeserve.distributed.single_worker_threshold, 1024);
+        assert!(!lakeserve.optimizer.enable_eager_aggregation);
+        assert!(!lakeserve.optimizer.column_group_statistics);
+        assert!(lakeserve.optimizer.log_wanted_column_groups);
+        assert!(options.set("lakeserve.distributed.unknown", "1").is_err());
+    }
+
+    #[test]
+    fn a_session_reuses_artifacts_by_default_and_can_opt_out() {
+        let mut options = default_session_options();
+        let reuse = &LakeserveOptions::of(&options).unwrap().reuse;
+        assert!(reuse.enabled && !reuse.verify);
+        assert_eq!(reuse.pagination_window, 100);
+        assert_eq!(reuse.join_builds, JoinBuildReuse::Adaptive);
+        assert!(reuse.rows && !reuse.subplans);
+        assert_eq!(
+            (
+                reuse.join_builds_max_size,
+                reuse.rows_max_size,
+                reuse.subplans_max_size
+            ),
+            (256 << 20, 8 << 20, 16 << 20)
+        );
+        for (setting, policy) in [
+            ("false", JoinBuildReuse::Off),
+            ("TRUE", JoinBuildReuse::Eager),
+            ("auto", JoinBuildReuse::Adaptive),
+        ] {
+            options.set("lakeserve.reuse.join_builds", setting).unwrap();
+            assert_eq!(
+                LakeserveOptions::of(&options).unwrap().reuse.join_builds,
+                policy
+            );
+        }
+        assert!(
+            options
+                .set("lakeserve.reuse.join_builds", "sometimes")
+                .is_err()
+        );
+        assert_eq!(
+            LakeserveOptions::of(&options).unwrap().reuse.join_builds,
+            JoinBuildReuse::Adaptive
+        );
+        options.set("lakeserve.reuse.enabled", "false").unwrap();
+        options
+            .set("lakeserve.reuse.rows_max_size", "1024")
+            .unwrap();
+        let reuse = &LakeserveOptions::of(&options).unwrap().reuse;
+        assert!(!reuse.enabled);
+        assert_eq!(reuse.rows_max_size, 1024);
+        assert!(options.set("lakeserve.reuse.unknown", "1").is_err());
+    }
+
+    #[test]
+    fn the_staleness_of_a_session_is_none_until_it_is_set() {
+        let mut options = default_session_options();
+        assert_eq!(
+            LakeserveOptions::of(&options).unwrap().max_staleness_secs,
+            None
+        );
+        assert_eq!(max_staleness(&options).unwrap(), None);
+        options.set(MAX_STALENESS_OPTION, "300").unwrap();
+        assert_eq!(
+            LakeserveOptions::of(&options).unwrap().max_staleness_secs,
+            Some(300)
+        );
+        assert_eq!(
+            max_staleness(&options).unwrap(),
+            Some(Duration::from_secs(300))
+        );
+        options.set(MAX_STALENESS_OPTION, "0").unwrap();
+        assert_eq!(max_staleness(&options).unwrap(), Some(Duration::ZERO));
+        assert!(options.set(MAX_STALENESS_OPTION, "soon").is_err());
+        // A session without the options of Lakeserve allows none.
+        assert_eq!(max_staleness(&ConfigOptions::default()).unwrap(), None);
+    }
+}

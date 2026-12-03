@@ -1,0 +1,381 @@
+//! What a plan goes through after placement, wherever a piece of it runs: one ordered list of
+//! steps for every [`Role`].
+//!
+//! A query's operators run in one of four roles: the whole plan in the process that planned it
+//! ([`Role::Local`]), the whole plan on one worker ([`Role::WorkerWhole`]), one stage of a plan
+//! spread over several workers ([`Role::WorkerStage`]), or what a coordinator keeps above the
+//! gathers of a plan it placed ([`Role::CoordinatorRemainder`]). Every [`Step`] states, for every
+//! role, that it applies or why it does not ([`Step::applies`] matches every pair, so a new step or
+//! role does not compile until it is decided). A step that should apply to a role and does not yet
+//! is [`Applies::Pending`], with what the role goes without.
+//!
+//! Decoding a worker's stage comes before the steps, and the guard that shares repeated reads,
+//! which is not a plan, after them.
+//!
+//! EXPLAIN shows plans before these steps; EXPLAIN ANALYZE shows the plan that this process
+//! prepared and ran.
+
+use std::sync::Arc;
+
+use datafusion::common::Result;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryLimit;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::SessionConfig;
+use lakeserve_common_datafusion::session::topology::{Role, Site};
+use lakeserve_execution::options::LakeserveOptions;
+use lakeserve_execution::reuse_rows::reuse_stage;
+use lakeserve_mesh::proto::FileTable;
+
+use crate::large_scans::{files_ahead_by_size, large_scans_apart};
+use crate::orderings::restore_orderings;
+use crate::parts::{Cached, largest_part, overlap_remote_reads, scans_in_parts};
+use crate::planner::{Effects, effects};
+use crate::reports::attach_file_tables;
+use crate::runtime_filter::attach_filter_builds;
+use crate::shared_build::bind_shared_builds;
+use crate::shuffle::{TaskInputs, bind_inputs, reads_exchange};
+use crate::spilling::{ordered_join_budget, spilling_joins};
+use crate::worker::SharedBinding;
+
+/// Whether a step applies to a role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Applies {
+    Yes,
+    /// Deliberately not for this role, for this reason.
+    No(&'static str),
+    /// Should apply, and does not yet: what the role goes without meanwhile.
+    Pending(&'static str),
+}
+
+/// A step of preparation, in the order they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    BindSharedBuilds,
+    AttachFileTables,
+    LargeScansApart,
+    RankedDistinct,
+    ScansInParts,
+    OverlapRemoteReads,
+    BindInputs,
+    AttachFilterBuilds,
+    ReuseStage,
+    SpillingJoins,
+    RestoreOrderings,
+}
+
+impl Step {
+    /// Every step, in the order they run. The order is constrained:
+    /// - binding shared builds comes first, as every later step may read a leaf;
+    /// - a stage's scans know their table versions before they are split or reused, as both key on
+    ///   them;
+    /// - large scans are taken apart before scans are read in parts, and ranked-distinct pruning
+    ///   matches the scans as planned, so it comes before either splits them;
+    /// - remote reads overlap the parts that splitting made;
+    /// - runtime filters attach to the joins as planned, after inputs are bound and before the
+    ///   joins may spill;
+    /// - a stage is reused before its joins spill; orderings are restored last, right after the
+    ///   joins that may spill, as a join that spills does not keep its order.
+    pub(crate) const ORDER: [Step; 11] = [
+        Step::BindSharedBuilds,
+        Step::AttachFileTables,
+        Step::LargeScansApart,
+        Step::RankedDistinct,
+        Step::ScansInParts,
+        Step::OverlapRemoteReads,
+        Step::BindInputs,
+        Step::AttachFilterBuilds,
+        Step::ReuseStage,
+        Step::SpillingJoins,
+        Step::RestoreOrderings,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Step::BindSharedBuilds => "bind_shared_builds",
+            Step::AttachFileTables => "attach_file_tables",
+            Step::LargeScansApart => "large_scans_apart",
+            Step::RankedDistinct => "ranked_distinct",
+            Step::ScansInParts => "scans_in_parts",
+            Step::OverlapRemoteReads => "overlap_remote_reads",
+            Step::BindInputs => "bind_inputs",
+            Step::AttachFilterBuilds => "attach_filter_builds",
+            Step::ReuseStage => "reuse_stage",
+            Step::SpillingJoins => "spilling_joins",
+            Step::RestoreOrderings => "restore_orderings",
+        }
+    }
+
+    /// Whether the step applies to a piece of a plan in `role`.
+    pub(crate) fn applies(self, role: Role) -> Applies {
+        use Applies::*;
+        use Role::*;
+        match (self, role) {
+            (Step::BindSharedBuilds | Step::AttachFileTables, WorkerWhole | WorkerStage) => Yes,
+            (Step::BindSharedBuilds, Local | CoordinatorRemainder) => {
+                No("nothing was shipped: the plan holds its build rows")
+            }
+            (Step::AttachFileTables, Local | CoordinatorRemainder) => {
+                No("the scans carry their table versions as planned")
+            }
+            (
+                Step::LargeScansApart | Step::ScansInParts,
+                Local | WorkerWhole | WorkerStage | CoordinatorRemainder,
+            ) => Yes,
+            (Step::RankedDistinct, Local) => Yes,
+            (Step::RankedDistinct, WorkerWhole) => {
+                Pending("a plan that one worker runs whole aggregates every group, unpruned")
+            }
+            (Step::RankedDistinct, WorkerStage) => {
+                No("the shape spans the exchange between the partial and final aggregates")
+            }
+            (Step::RankedDistinct, CoordinatorRemainder) => {
+                No("the aggregate the rule replaces runs below the gathers")
+            }
+            (Step::OverlapRemoteReads, Local) => Yes,
+            (Step::OverlapRemoteReads, WorkerWhole | WorkerStage) => {
+                No("workers already read several partitions per core")
+            }
+            (Step::OverlapRemoteReads, CoordinatorRemainder) => {
+                No("the scans left here are small or cannot be split")
+            }
+            (
+                Step::BindInputs | Step::AttachFilterBuilds | Step::ReuseStage,
+                WorkerWhole | WorkerStage,
+            ) => Yes,
+            (Step::BindInputs | Step::AttachFilterBuilds, Local | CoordinatorRemainder) => {
+                No("no exchange feeds it; gathers bind their own inputs")
+            }
+            (Step::ReuseStage, Local | CoordinatorRemainder) => {
+                No("whole-plan subplan reuse runs after preparation on the coordinator")
+            }
+            (
+                Step::SpillingJoins | Step::RestoreOrderings,
+                Local | WorkerWhole | WorkerStage | CoordinatorRemainder,
+            ) => Yes,
+        }
+    }
+}
+
+/// What a worker's stage binds to.
+pub(crate) struct StageBinding<'a> {
+    /// The task's stage (0) or the stage producing this exchange.
+    pub(crate) stage: u32,
+    pub(crate) task: &'a Arc<TaskInputs>,
+    pub(crate) file_tables: &'a [FileTable],
+    pub(crate) shared: &'a SharedBinding<'a>,
+    pub(crate) ctx: &'a TaskContext,
+}
+
+/// What preparing a piece of a plan reads.
+pub(crate) struct PrepareEnv<'a> {
+    /// Where the piece runs.
+    pub(crate) site: Site,
+    pub(crate) config: &'a SessionConfig,
+    pub(crate) runtime: &'a Arc<RuntimeEnv>,
+    /// What a worker's stage binds to; `None` on a coordinator.
+    pub(crate) stage: Option<StageBinding<'a>>,
+}
+
+/// The names of the steps that run for `role`, in order.
+#[cfg(test)]
+pub(crate) fn steps_for(role: Role) -> Vec<&'static str> {
+    Step::ORDER
+        .iter()
+        .filter(|step| step.applies(role) == Applies::Yes)
+        .map(|step| step.name())
+        .collect()
+}
+
+/// `plan` prepared to run where `env` says.
+pub(crate) async fn prepare(
+    mut plan: Arc<dyn ExecutionPlan>,
+    env: &PrepareEnv<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    for step in Step::ORDER {
+        if step.applies(env.site.role) == Applies::Yes {
+            plan = run(step, plan, env).await?;
+        }
+    }
+    Ok(plan)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "preparation runs in the process that runs the piece of the plan"
+)]
+async fn run(
+    step: Step,
+    plan: Arc<dyn ExecutionPlan>,
+    env: &PrepareEnv<'_>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let stage = || {
+        env.stage.as_ref().ok_or_else(|| {
+            datafusion::common::DataFusionError::Internal(format!(
+                "the step {} needs a worker's stage",
+                step.name()
+            ))
+        })
+    };
+    match step {
+        Step::BindSharedBuilds => {
+            let stage = stage()?;
+            bind_shared_builds(
+                plan,
+                stage.shared.store,
+                &stage.shared.query,
+                &stage.shared.coordinator,
+                &stage.shared.ended,
+            )
+            .await
+        }
+        Step::AttachFileTables => attach_file_tables(plan, stage()?.file_tables),
+        // Each scan then plans as many files ahead as hold what its streams keep in flight.
+        Step::LargeScansApart => files_ahead_by_size(
+            env.config,
+            large_scans_apart(env.config, env.runtime, plan)?,
+        ),
+        Step::RankedDistinct => crate::runner::ranked_distinct::prune(plan),
+        Step::ScansInParts => {
+            let top_n_parts = LakeserveOptions::of(env.config.options())?
+                .distributed
+                .top_n_scan_parts;
+            // The process's room for ranged reads, which its block cache keeps, bounds the parts.
+            let largest_part = env
+                .config
+                .get_extension::<lakeserve_common_datafusion::scan::ParquetReaderFactoryProvider>()
+                .and_then(|provider| provider.read_room.as_ref().map(|room| room()))
+                .map(|room| largest_part(room, env.site.process.cores));
+            scans_in_parts(
+                env.runtime,
+                plan,
+                env.site.cores_for_query(),
+                top_n_parts,
+                largest_part,
+            )
+            .await
+        }
+        Step::OverlapRemoteReads => {
+            // A custom reader owns its I/O pipeline, unless it reads through a cache that tells
+            // what it holds: a partition's stream fetches a row group or so ahead of what it
+            // decodes, so the scans that fetch much of their store read in more partitions too.
+            let provider = env
+                .config
+                .get_extension::<lakeserve_common_datafusion::scan::ParquetReaderFactoryProvider>(
+            );
+            let cached_bytes = provider
+                .as_ref()
+                .map(|provider| provider.cached_bytes.clone());
+            let custom_reader = matches!(cached_bytes, Some(None));
+            let cached = cached_bytes.as_ref().and_then(|bytes| {
+                let bytes = bytes.as_deref()?;
+                Some(Cached {
+                    runtime: env.runtime,
+                    bytes,
+                })
+            });
+            let partitions_set = env
+                .config
+                .get_extension::<lakeserve_common_datafusion::session::parallelism::Parallelism>()
+                .is_some_and(|p| p.is_set());
+            let pool = &env.runtime.memory_pool;
+            match pool.memory_limit() {
+                MemoryLimit::Finite(limit)
+                    if !custom_reader
+                        && !partitions_set
+                        && env.site.concurrent == 1
+                        && effects(&plan)? == Effects::None =>
+                {
+                    overlap_remote_reads(
+                        plan,
+                        env.site.cores_for_query(),
+                        limit.saturating_sub(pool.reserved()),
+                        cached,
+                    )
+                }
+                _ => Ok(plan),
+            }
+        }
+        Step::BindInputs => bind_inputs(plan, stage()?.task),
+        Step::AttachFilterBuilds => {
+            let stage = stage()?;
+            attach_filter_builds(plan, stage.stage, stage.task, stage.ctx)
+        }
+        Step::ReuseStage => {
+            // What this worker keeps of the stage, and of parts of it, for the stages of later
+            // queries that compute the same of the same files and exchanges, and takes of earlier
+            // ones. No part of a stage that writes is kept or taken.
+            let reuse = &LakeserveOptions::of(env.config.options())?.reuse;
+            match reuse.enabled && reuse.subplans && effects(&plan)? == Effects::None {
+                true => reuse_stage(plan, env.config.options(), &reads_exchange),
+                false => Ok(plan),
+            }
+        }
+        Step::SpillingJoins => spilling_joins(
+            plan,
+            ordered_join_budget(
+                env.runtime,
+                env.config.options().execution.sort_spill_reservation_bytes,
+            ),
+        ),
+        Step::RestoreOrderings => restore_orderings(plan),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_role_runs_its_steps_in_order() {
+        assert_eq!(
+            steps_for(Role::Local),
+            [
+                "large_scans_apart",
+                "ranked_distinct",
+                "scans_in_parts",
+                "overlap_remote_reads",
+                "spilling_joins",
+                "restore_orderings"
+            ]
+        );
+        let worker = [
+            "bind_shared_builds",
+            "attach_file_tables",
+            "large_scans_apart",
+            "scans_in_parts",
+            "bind_inputs",
+            "attach_filter_builds",
+            "reuse_stage",
+            "spilling_joins",
+            "restore_orderings",
+        ];
+        assert_eq!(steps_for(Role::WorkerWhole), worker);
+        assert_eq!(steps_for(Role::WorkerStage), worker);
+        assert_eq!(
+            steps_for(Role::CoordinatorRemainder),
+            [
+                "large_scans_apart",
+                "scans_in_parts",
+                "spilling_joins",
+                "restore_orderings"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_exception_says_why() {
+        for step in Step::ORDER {
+            for role in Role::ALL {
+                match step.applies(role) {
+                    Applies::Yes => {}
+                    Applies::No(reason) => assert!(!reason.is_empty(), "{step:?} {role:?}"),
+                    Applies::Pending(without) => {
+                        assert!(!without.is_empty(), "{step:?} {role:?}")
+                    }
+                }
+            }
+        }
+    }
+}

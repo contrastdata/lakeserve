@@ -1,0 +1,237 @@
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The files of a write that no snapshot holds yet.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use datafusion::execution::runtime_env::RuntimeEnv;
+use futures::StreamExt;
+use lakeserve_object_store::cleanup::{self, Cleanups};
+use object_store::ObjectStore;
+use object_store::path::Path;
+
+use crate::io::StoreContext;
+use crate::spec::DataFile;
+
+/// A writer dropped while it uploads a file leaves the upload's last request in flight, and the
+/// file may land after it was deleted: it is deleted again after each of these.
+const DELETE_AGAIN_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(60)];
+
+/// Files a write has written, or started to, that nothing else will commit or delete: the
+/// writer's own until it hands them on, then the commit's until a snapshot may hold them. Dropped
+/// before that, as when the write fails or is cancelled, it deletes them, as Spark aborts the
+/// tasks of a failed write. A file that was never completed is not there to delete.
+pub struct UncommittedFiles {
+    files: Vec<(Arc<dyn ObjectStore>, Path)>,
+    /// Where the deletes run: the process's, which a server that stops waits for.
+    cleanups: &'static Cleanups,
+}
+
+impl Default for UncommittedFiles {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            cleanups: cleanup::process(),
+        }
+    }
+}
+
+impl UncommittedFiles {
+    pub(crate) fn push(&mut self, store: &Arc<dyn ObjectStore>, path: Path) {
+        self.files.push((Arc::clone(store), path));
+    }
+
+    /// Adds the data or delete files `files`, each in the store that `runtime` has for its
+    /// location.
+    pub fn add_located(&mut self, runtime: &RuntimeEnv, files: &[DataFile]) {
+        for file in files {
+            let location = file.file_path();
+            let located = crate::utils::parse_absolute_url(location)
+                .ok_or_else(|| "not an absolute location".to_string())
+                .and_then(|url| {
+                    let store = runtime
+                        .object_store_registry
+                        .get_store(&url)
+                        .map_err(|e| e.to_string())?;
+                    let path = crate::utils::url_to_object_path(&url).map_err(|e| e.to_string())?;
+                    Ok((store, path))
+                });
+            match located {
+                Ok((store, path)) => self.files.push((store, path)),
+                Err(error) => log::warn!("cannot locate Iceberg file {location}: {error}"),
+            }
+        }
+    }
+
+    /// Adds the data or delete files `files`, which `store` locates.
+    pub(crate) fn add(&mut self, store: &StoreContext, files: &[DataFile]) {
+        for file in files {
+            match store.resolve(file.file_path()) {
+                Ok((store, path)) => self.push(store, path),
+                Err(error) => {
+                    log::warn!("cannot locate Iceberg file {}: {error}", file.file_path());
+                }
+            }
+        }
+    }
+
+    /// Lets the files go: whoever they are handed to commits or deletes them.
+    pub fn hand_on(&mut self) {
+        self.files.clear();
+    }
+}
+
+impl Drop for UncommittedFiles {
+    fn drop(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        let files = std::mem::take(&mut self.files);
+        let count = files.len();
+        if !self
+            .cleanups
+            .spawn(delete_until_settled(self.cleanups, files))
+        {
+            log::warn!("cannot remove the {count} files of a failed Iceberg write: no runtime");
+        }
+    }
+}
+
+/// Deletes `files`, and again after each of [`DELETE_AGAIN_AFTER`], or once more soon if the
+/// server stops meanwhile.
+async fn delete_until_settled(cleanups: &Cleanups, files: Vec<(Arc<dyn ObjectStore>, Path)>) {
+    let failed = tokio::time::Instant::now();
+    log::info!(
+        "deleting the {} files of a failed Iceberg write",
+        files.len()
+    );
+    delete(&files).await;
+    for after in DELETE_AGAIN_AFTER {
+        let last = cleanups.pause(failed, after).await;
+        delete(&files).await;
+        if last {
+            break;
+        }
+    }
+}
+
+/// Deletes `files`, those of each store in one stream, which the store may batch.
+async fn delete(files: &[(Arc<dyn ObjectStore>, Path)]) {
+    let mut stores: Vec<&Arc<dyn ObjectStore>> = Vec::new();
+    for (store, _) in files {
+        if !stores.iter().any(|other| Arc::ptr_eq(other, store)) {
+            stores.push(store);
+        }
+    }
+    for store in stores {
+        let paths = files
+            .iter()
+            .filter(|(other, _)| Arc::ptr_eq(other, store))
+            .map(|(_, path)| Ok(path.clone()))
+            .collect::<Vec<_>>();
+        let mut results = store.delete_stream(futures::stream::iter(paths).boxed());
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => log::warn!("cannot remove a file of a failed Iceberg write: {error}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::memory::InMemory;
+    use object_store::{ObjectStoreExt, PutPayload};
+
+    use super::*;
+
+    async fn exists(store: &Arc<dyn ObjectStore>, path: &Path) -> bool {
+        store.head(path).await.is_ok()
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used)]
+    async fn files_dropped_before_they_are_handed_on_are_deleted() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let written = Path::from("data/written.parquet");
+        let kept = Path::from("data/kept.parquet");
+        for path in [&written, &kept] {
+            store
+                .put(path, PutPayload::from_static(b"x"))
+                .await
+                .unwrap();
+        }
+        let mut handed_on = UncommittedFiles::default();
+        handed_on.push(&store, kept.clone());
+        handed_on.hand_on();
+        drop(handed_on);
+        let mut files = UncommittedFiles::default();
+        files.push(&store, written.clone());
+        // A file whose upload was aborted is not there.
+        files.push(&store, Path::from("data/aborted.parquet"));
+        drop(files);
+        for _ in 0..100 {
+            if !exists(&store, &written).await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!exists(&store, &written).await);
+        assert!(exists(&store, &kept).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(clippy::unwrap_used)]
+    async fn a_file_that_lands_after_it_was_deleted_is_deleted_again() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let late = Path::from("data/late.parquet");
+        let mut files = UncommittedFiles::default();
+        files.push(&store, late.clone());
+        drop(files);
+        // The dropped writer's last upload lands after the first deletion.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        store
+            .put(&late, PutPayload::from_static(b"x"))
+            .await
+            .unwrap();
+        assert!(exists(&store, &late).await);
+        tokio::time::sleep(DELETE_AGAIN_AFTER[0]).await;
+        assert!(!exists(&store, &late).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(clippy::unwrap_used)]
+    async fn a_server_that_stops_deletes_a_late_file_before_it_exits() {
+        let cleanups: &'static Cleanups = Box::leak(Box::new(Cleanups::new()));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let late = Path::from("data/late.parquet");
+        let mut files = UncommittedFiles {
+            files: Vec::new(),
+            cleanups,
+        };
+        files.push(&store, late.clone());
+        let dropped = tokio::time::Instant::now();
+        drop(files);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        store
+            .put(&late, PutPayload::from_static(b"x"))
+            .await
+            .unwrap();
+        // The server stops before the next pass was due, and waits for one soon.
+        assert_eq!(cleanups.finish(Duration::from_secs(30)).await, 0);
+        assert!(!exists(&store, &late).await);
+        assert!(dropped.elapsed() < DELETE_AGAIN_AFTER[0]);
+    }
+}

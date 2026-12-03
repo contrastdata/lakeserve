@@ -1,0 +1,64 @@
+[package]
+name = "lakeserve-function"
+version = { workspace = true }
+description = "Spark SQL scalar, aggregate and window functions as DataFusion UDFs"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+smallvec = { workspace = true }
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
+
+arrow = { workspace = true }
+arrow-schema ={ workspace = true }
+chumsky = { workspace = true }
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-expr = { workspace = true }
+datafusion-expr-common = { workspace = true }
+datafusion-functions = { workspace = true }
+datafusion-functions-aggregate-common = { workspace = true }
+datafusion-functions-nested = { workspace = true }
+datafusion-physical-expr = { workspace = true }
+datafusion-spark = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+regex = { workspace = true }
+fancy-regex = { workspace = true }
+regex-syntax = { workspace = true }
+memchr = { workspace = true }
+rand = { workspace = true }
+rand_distr = { workspace = true }
+ordered-float = { workspace = true }
+lazy_static = { workspace = true }
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+cbc = { workspace = true }
+ecb = { workspace = true }
+base64 = { workspace = true }
+datasketches = { workspace = true }
+icu_casemap.workspace = true
+icu_locale_core.workspace = true
+indexmap = { workspace = true }
+hashbrown = { workspace = true }
+num = { workspace = true }
+half = { workspace = true }
+url = { workspace = true }
+parquet-variant = { workspace = true }
+parquet-variant-compute = { workspace = true }
+parquet-variant-json = { workspace = true }
+jiter = { workspace = true }
+recursive = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+xee-xpath = { workspace = true }
+xot = { workspace = true }

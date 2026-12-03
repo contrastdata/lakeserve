@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lakeserve</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='96' fill='%230e0c0a'/%3E%3Cpath transform='translate(96 124.3) scale(.4762)' fill='%23f7f3eb' d='M120 0h72v72h-72zM120 480h72v72h-72zM0 120h72v72H0zM600 120h72v72h-72zM0 360h72v72H0zM600 360h72v72h-72zM240 0h336v72H240zM240 480h336v72H240zM120 120h336v72H120zM120 360h336v72H120zM72 240h336v72H72z'/%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f7f3eb; --panel: #efeae0; --hover: #e9e3d7; --line: #d8d1c4; --ink: #2c2721; --muted: #7b7366; --bad: #b3261e;
+  font: 13px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0e0c0a; --panel: #171411; --hover: #201c18; --line: #2c2721; --ink: #f7f3eb; --muted: #958c7f; --bad: #f2887f; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; color: var(--ink); background: var(--bg); }
+::selection { color: var(--bg); background: var(--ink); }
+header, .bar { flex: none; display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header { height: 40px; }
+header svg { height: 20px; }
+#host, kbd, #status { color: var(--muted); font: inherit; font-size: 12px; }
+#host, #status { margin-left: auto; }
+#contrast { padding-left: 12px; border-left: 1px solid var(--line); color: var(--muted); font-size: 12px; text-decoration: none; white-space: nowrap; }
+#contrast:hover, #contrast:focus-visible { color: var(--ink); text-decoration: underline; }
+@media (max-width: 720px) { #contrast { display: none; } }
+textarea, #result { scrollbar-width: thin; scrollbar-color: var(--muted) transparent; }
+#editor { flex: none; display: flex; height: 34vh; min-height: 64px; max-height: calc(100vh - 160px); }
+#lines { flex: none; min-width: 44px; padding: 10px 10px 48px 12px; overflow: hidden; white-space: pre; text-align: right; color: var(--muted); background: var(--panel); border-right: 1px solid var(--line); user-select: none; }
+textarea { flex: 1; resize: none; border: 0; outline: 0; background: var(--bg); color: inherit; padding: 10px 12px; font: inherit; white-space: pre; overflow: auto; tab-size: 2; }
+.bar { border-top: 1px solid var(--line); cursor: row-resize; user-select: none; }
+button { border: 0; border-radius: 3px; padding: 2px 14px; font: inherit; font-weight: 600; color: var(--bg); background: var(--ink); cursor: pointer; }
+button:hover { opacity: 0.85; }
+button:active { opacity: 0.7; }
+button:disabled { opacity: 0.5; cursor: default; }
+button:focus-visible { outline: 2px solid var(--muted); outline-offset: 2px; }
+#result { flex: 1; min-height: 0; overflow: auto; background: var(--bg); }
+table { border-collapse: separate; border-spacing: 0; }
+th, td { padding: 2px 12px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); white-space: pre; text-align: left; max-width: 480px; overflow: hidden; text-overflow: ellipsis; }
+th { position: sticky; top: 0; background: var(--panel); font-weight: 600; }
+th small { margin-left: 8px; font-weight: 400; color: var(--muted); font-size: 11px; }
+td.n { text-align: right; }
+td.null { color: var(--muted); }
+tr:hover td { background: var(--hover); }
+.error, .empty, #result:empty::before { display: block; padding: 10px 12px; color: var(--muted); white-space: pre-wrap; }
+#result:empty::before { content: "Results appear here."; }
+.error { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <svg viewBox="0 0 672 552" role="img" aria-label="Contrast"><path fill="currentColor" d="M120 0h72v72h-72zM120 480h72v72h-72zM0 120h72v72H0zM600 120h72v72h-72zM0 360h72v72H0zM600 360h72v72h-72zM240 0h336v72H240zM240 480h336v72H240zM120 120h336v72H120zM120 360h336v72H120zM72 240h336v72H72z"/></svg>
+  <span id="host"></span>
+  <a id="contrast" href="https://calendly.com/d/dz7j-tw5-v79/contrast-meeting?utm_source=lakeserve&amp;utm_medium=webui&amp;utm_campaign=oss-launch" target="_blank" rel="noopener noreferrer" title="Contrast runs Lakeserve next to your data, with support and an SLA.">Already on Iceberg in S3? Run it on Contrast</a>
+</header>
+<section id="editor">
+  <div id="lines" aria-hidden="true">1</div>
+  <textarea id="sql" spellcheck="false" autofocus>SELECT 1 AS answer</textarea>
+</section>
+<div class="bar"><button id="run">Run</button><kbd id="keys"></kbd><span id="status"></span></div>
+<section id="result"></section>
+<script>
+const $ = (id) => document.getElementById(id);
+const sql = $("sql"), run = $("run"), status = $("status"), result = $("result"), editor = $("editor"), lines = $("lines");
+const bar = run.parentElement;
+const numeric = /^(U?Int|Float|Decimal)/;
+$("host").textContent = location.host;
+$("keys").textContent = /Mac|iP/.test(navigator.platform) ? "⌘ Enter" : "Ctrl Enter";
+sql.value = localStorage.getItem("lakeserve.sql") ?? sql.value;
+editor.style.height = localStorage.getItem("lakeserve.editor") ?? "";
+let session = sessionStorage.getItem("lakeserve.session"), lineCount = 1, plain = false;
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function number() {
+  const count = sql.value.split("\n").length;
+  if (count === lineCount) return;
+  lineCount = count;
+  lines.textContent = Array.from({ length: count }, (_, i) => i + 1).join("\n");
+}
+
+function render(data) {
+  result.replaceChildren();
+  if (!data.columns.length) return result.append(el("div", "Done.", "empty"));
+  const table = el("table"), head = el("tr"), body = el("tbody");
+  for (const column of data.columns) {
+    const th = el("th", column.name);
+    th.append(el("small", column.type));
+    head.append(th);
+  }
+  const isNumber = data.columns.map((column) => numeric.test(column.type));
+  const rows = document.createDocumentFragment();
+  for (const row of data.rows) {
+    const tr = el("tr");
+    row.forEach((value, i) => tr.append(value === null ? el("td", "NULL", "null") : el("td", value, isNumber[i] ? "n" : "")));
+    rows.append(tr);
+  }
+  body.append(rows);
+  table.append(el("thead"), body);
+  table.tHead.append(head);
+  result.append(table);
+}
+
+async function execute() {
+  const text = (sql.selectionStart !== sql.selectionEnd ? sql.value.slice(sql.selectionStart, sql.selectionEnd) : sql.value).trim();
+  if (!text || run.disabled) return;
+  localStorage.setItem("lakeserve.sql", sql.value);
+  run.disabled = true;
+  status.textContent = "Running…";
+  const started = performance.now();
+  try {
+    const response = await fetch("/v1/query", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql: text, session }) });
+    const data = await response.json();
+    if (data.session) sessionStorage.setItem("lakeserve.session", (session = data.session));
+    const elapsed = ((performance.now() - started) / 1000).toFixed(3) + " s";
+    if (data.error) {
+      result.replaceChildren(el("div", data.error, "error"));
+      status.textContent = "Failed · " + elapsed;
+    } else {
+      render(data);
+      const count = data.rows.length.toLocaleString();
+      status.textContent = (data.truncated ? "First " + count : count) + " row" + (data.rows.length === 1 ? "" : "s") + " · " + elapsed;
+    }
+  } catch (e) {
+    result.replaceChildren(el("div", String(e), "error"));
+    status.textContent = "";
+  } finally {
+    run.disabled = false;
+  }
+}
+
+number();
+run.onclick = execute;
+sql.onselect = () => (plain = false);
+sql.oninput = (e) => {
+  if (!plain || !e.data || e.data.includes("\n")) number();
+  plain = true;
+};
+sql.onscroll = () => (lines.scrollTop = sql.scrollTop);
+sql.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+    e.preventDefault();
+    execute();
+  } else if (e.key === "Tab" && !e.shiftKey) {
+    e.preventDefault();
+    sql.setRangeText("  ", sql.selectionStart, sql.selectionEnd, "end");
+  }
+});
+bar.onpointerdown = (e) => {
+  if (e.target === run) return;
+  const offset = e.clientY - editor.offsetHeight;
+  bar.setPointerCapture(e.pointerId);
+  bar.onpointermove = (move) => (editor.style.height = move.clientY - offset + "px");
+  bar.onpointerup = () => {
+    bar.onpointermove = null;
+    localStorage.setItem("lakeserve.editor", editor.style.height);
+  };
+};
+</script>
+</body>
+</html>

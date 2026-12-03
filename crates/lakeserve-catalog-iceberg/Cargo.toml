@@ -1,0 +1,61 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "lakeserve-catalog-iceberg"
+version = { workspace = true }
+description = "Iceberg REST catalog and local Hadoop-layout warehouse catalog"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-source = { path = "../lakeserve-source" }
+lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-object-store = { path = "../lakeserve-object-store" }
+
+async-trait = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true }
+aws-sigv4 = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+percent-encoding = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+moka = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+log = { workspace = true }
+datafusion = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+wiremock = { workspace = true }
+tempfile = { workspace = true }
+arrow = { workspace = true }
+uuid = { workspace = true }
+
+[build-dependencies]
+lakeserve-build-scripts = { path = "../lakeserve-build-scripts" }

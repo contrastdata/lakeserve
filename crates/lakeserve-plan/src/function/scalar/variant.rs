@@ -1,0 +1,24 @@
+use lakeserve_function::scalar::variant::spark_is_variant_null::SparkIsVariantNullUdf;
+use lakeserve_function::scalar::variant::spark_parse_json::SparkParseJson;
+use lakeserve_function::scalar::variant::spark_schema_of_variant::SparkSchemaOfVariantUdf;
+use lakeserve_function::scalar::variant::spark_to_variant_object::SparkToVariantObjectUdf;
+use lakeserve_function::scalar::variant::spark_variant_get::SparkVariantGet;
+use lakeserve_function::scalar::variant::spark_variant_to_json::SparkVariantToJsonUdf;
+
+use crate::function::common::ScalarFunction;
+
+pub(super) fn list_built_in_variant_functions() -> Vec<(&'static str, ScalarFunction)> {
+    use crate::function::common::ScalarFunctionBuilder as F;
+
+    vec![
+        ("is_variant_null", F::udf(SparkIsVariantNullUdf::new())),
+        ("parse_json", F::udf(SparkParseJson::new(false))),
+        ("schema_of_variant", F::udf(SparkSchemaOfVariantUdf::new())),
+        // schema_of_variant_agg is registered as an aggregate function
+        ("to_variant_object", F::udf(SparkToVariantObjectUdf::new())),
+        ("try_parse_json", F::udf(SparkParseJson::new(true))),
+        ("try_variant_get", F::udf(SparkVariantGet::new(true))),
+        ("variant_get", F::udf(SparkVariantGet::new(false))),
+        ("variant_to_json", F::udf(SparkVariantToJsonUdf::new())),
+    ]
+}

@@ -1,0 +1,34 @@
+[package]
+name = "lakeserve-execution"
+version = { workspace = true }
+description = "Query execution on one node: memory pools, admission, operators and rewrites"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-function = { path = "../lakeserve-function" }
+lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-memory = { path = "../lakeserve-memory" }
+lakeserve-telemetry = { path = "../lakeserve-telemetry" }
+
+async-trait = { workspace = true }
+datafusion = { workspace = true }
+futures = { workspace = true }
+hashbrown = { workspace = true }
+log = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+lakeserve-physical-optimizer = { path = "../lakeserve-physical-optimizer" }
+
+tokio = { workspace = true, features = ["test-util"] }

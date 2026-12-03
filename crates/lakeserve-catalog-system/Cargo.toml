@@ -1,0 +1,25 @@
+[package]
+name = "lakeserve-catalog-system"
+version = { workspace = true }
+description = "The read-only system catalog, read from the system store"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-system-store = { path = "../lakeserve-system-store" }
+lakeserve-execution = { path = "../lakeserve-execution" }
+
+chrono = { workspace = true }
+serde = { workspace = true }
+datafusion = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true }

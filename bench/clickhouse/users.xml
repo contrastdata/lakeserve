@@ -1,0 +1,13 @@
+<clickhouse>
+    <profiles>
+        <default>
+            <filesystem_cache_name>s3_cache</filesystem_cache_name>
+            <enable_filesystem_cache>1</enable_filesystem_cache>
+            <use_query_cache>0</use_query_cache>
+            <!-- Serve cached Iceberg metadata up to 60 s old, the bound Lakeserve also uses. -->
+            <iceberg_metadata_staleness_ms>60000</iceberg_metadata_staleness_ms>
+            <allow_experimental_database_glue_catalog>1</allow_experimental_database_glue_catalog>
+            <s3_allow_server_credentials_in_user_queries>1</s3_allow_server_credentials_in_user_queries>
+        </default>
+    </profiles>
+</clickhouse>

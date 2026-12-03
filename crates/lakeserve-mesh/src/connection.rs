@@ -1,0 +1,527 @@
+//! Persistent mesh connections, whose ends authenticate each other when they connect.
+//!
+//! Both ends prove knowledge of the mesh's shared secret with HMAC-SHA256 over fresh nonces of
+//! both sides before any other frame is accepted. Until then a peer may declare frames of at most
+//! 1 KiB, and a listener authenticates at most 1024 connections at once. The frames that follow
+//! are neither encrypted nor authenticated. A writer task sends queued frames, control frames
+//! ahead of data frames, and a reader task forwards incoming frames.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::runtime::Handle;
+use tokio::sync::{Semaphore, mpsc};
+use tokio_util::codec::Framed;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{MeshError, MeshResult};
+use crate::frame::{Frame, FrameCodec, FrameKind, MAX_FRAME_PAYLOAD};
+use crate::proto::{Hello, HelloAck};
+use crate::runtime::on_runtime;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The connections a listener authenticates at once; more wait in the listen backlog until one
+/// finishes. A handshake takes a round trip on a healthy network, so bursts of reconnecting peers
+/// pass quickly, while peers that never prove the secret hold at most this many tasks and small
+/// buffers, each for at most [`HANDSHAKE_TIMEOUT`]. The first exchange between every pair of a
+/// large cluster's workers opens a worker's share of connections at once, which this and the
+/// listen backlog must hold.
+const MAX_HANDSHAKES: usize = 1024;
+/// How long a listener pauses after a failed accept, such as one for want of file descriptors,
+/// so that a lasting failure neither spins a core nor floods the log; hyper pauses as long.
+const ACCEPT_ERROR_DELAY: Duration = Duration::from_secs(1);
+/// The OS would retry the SYN to a peer that is gone for minutes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A peer that vanishes without closing its connections is noticed after this much silence and
+/// `KEEPALIVE_PROBES` unanswered probes, `KEEPALIVE_INTERVAL` apart.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(5);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+const KEEPALIVE_PROBES: u32 = 3;
+/// How long sent data may stay unacknowledged; keepalive probes only run on idle connections.
+#[cfg(target_os = "linux")]
+const UNACKNOWLEDGED_TIMEOUT: Duration = Duration::from_secs(10);
+const NONCE_LEN: usize = 32;
+/// Frames queued per connection and direction before senders wait.
+pub(crate) const QUEUE_FRAMES: usize = 1024;
+
+/// The mesh's shared secret.
+#[derive(Clone)]
+pub struct Secret(Arc<hmac::Key>);
+
+impl Secret {
+    pub fn new(secret: &[u8]) -> Self {
+        Self(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, secret)))
+    }
+
+    fn proof(&self, role: &[u8], first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut context = hmac::Context::with_key(&self.0);
+        context.update(role);
+        context.update(first);
+        context.update(second);
+        context.sign().as_ref().to_vec()
+    }
+
+    fn verify(&self, role: &[u8], first: &[u8], second: &[u8], proof: &[u8]) -> MeshResult<()> {
+        let mut message = Vec::with_capacity(role.len() + first.len() + second.len());
+        message.extend_from_slice(role);
+        message.extend_from_slice(first);
+        message.extend_from_slice(second);
+        hmac::verify(&self.0, &message, proof)
+            .map_err(|_| MeshError::Authentication("the peer does not know the mesh secret".into()))
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+fn nonce() -> MeshResult<Vec<u8>> {
+    let mut nonce = vec![0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| MeshError::Authentication("no system randomness".into()))?;
+    Ok(nonce)
+}
+
+type Transport = Framed<TcpStream, FrameCodec>;
+
+/// Which end of the handshake a connection takes.
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    Client,
+    Server,
+}
+
+fn detect_lost_peers(stream: &TcpStream) -> MeshResult<()> {
+    let socket = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_PROBES);
+    socket.set_tcp_keepalive(&keepalive)?;
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(UNACKNOWLEDGED_TIMEOUT))?;
+    Ok(())
+}
+
+async fn next_frame(transport: &mut Transport, expected: FrameKind) -> MeshResult<Frame> {
+    let frame = transport.next().await.ok_or(MeshError::Closed)??;
+    if frame.kind != expected {
+        return Err(MeshError::Protocol(format!(
+            "expected {expected:?} during the handshake, got {:?}",
+            frame.kind
+        )));
+    }
+    Ok(frame)
+}
+
+async fn client_handshake(transport: &mut Transport, secret: &Secret) -> MeshResult<()> {
+    let client_nonce = nonce()?;
+    transport
+        .send(Frame::control(
+            FrameKind::Hello,
+            &Hello {
+                nonce: client_nonce.clone(),
+                proof: vec![],
+            },
+        ))
+        .await?;
+    let hello: Hello = next_frame(transport, FrameKind::Hello)
+        .await?
+        .decode_message()?;
+    secret.verify(b"server", &client_nonce, &hello.nonce, &hello.proof)?;
+    let proof = secret.proof(b"client", &hello.nonce, &client_nonce);
+    transport
+        .send(Frame::control(FrameKind::HelloAck, &HelloAck { proof }))
+        .await
+}
+
+async fn server_handshake(transport: &mut Transport, secret: &Secret) -> MeshResult<()> {
+    let hello: Hello = next_frame(transport, FrameKind::Hello)
+        .await?
+        .decode_message()?;
+    let server_nonce = nonce()?;
+    let proof = secret.proof(b"server", &hello.nonce, &server_nonce);
+    transport
+        .send(Frame::control(
+            FrameKind::Hello,
+            &Hello {
+                nonce: server_nonce.clone(),
+                proof,
+            },
+        ))
+        .await?;
+    let ack: HelloAck = next_frame(transport, FrameKind::HelloAck)
+        .await?
+        .decode_message()?;
+    secret.verify(b"client", &server_nonce, &hello.nonce, &ack.proof)
+}
+
+/// Sends frames on a connection; cheap to clone.
+#[derive(Clone, Debug)]
+pub(crate) struct Sender {
+    control: mpsc::Sender<Frame>,
+    data: mpsc::Sender<Frame>,
+    shutdown: CancellationToken,
+}
+
+impl Sender {
+    fn queue(&self, frame: &Frame) -> &mpsc::Sender<Frame> {
+        if frame.kind.is_control() {
+            &self.control
+        } else {
+            &self.data
+        }
+    }
+
+    pub(crate) async fn send(&self, frame: Frame) -> MeshResult<()> {
+        if self.shutdown.is_cancelled() {
+            return Err(MeshError::Closed);
+        }
+        self.queue(&frame)
+            .send(frame)
+            .await
+            .map_err(|_| MeshError::Closed)
+    }
+
+    /// Queues a frame without waiting; gives the frame back if the queue is full.
+    pub(crate) fn try_send(&self, frame: Frame) -> Result<(), Frame> {
+        match self.queue(&frame).try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(frame)) => Err(frame),
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+        }
+    }
+
+    /// Closes the connection, dropping the frames still queued.
+    pub(crate) fn close(&self) {
+        self.shutdown.cancel();
+    }
+}
+
+/// An authenticated connection to a peer.
+#[derive(Debug)]
+pub struct Connection {
+    pub(crate) peer: SocketAddr,
+    pub(crate) sender: Sender,
+    pub(crate) receiver: mpsc::Receiver<Frame>,
+    /// The mesh runtime, which drives the connection.
+    pub(crate) runtime: Handle,
+}
+
+impl Connection {
+    /// Connects to a peer and authenticates both ends; the mesh `runtime` drives the connection.
+    pub async fn connect(
+        address: impl ToSocketAddrs,
+        secret: &Secret,
+        runtime: &Handle,
+    ) -> MeshResult<Self> {
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host(address).await?.collect();
+        let (secret, driver) = (secret.clone(), runtime.clone());
+        on_runtime(runtime, async move {
+            let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addresses[..]))
+                .await
+                .map_err(|_| {
+                    MeshError::Timeout(format!("connecting after {CONNECT_TIMEOUT:?}"))
+                })??;
+            Self::establish(stream, &secret, Role::Client, driver).await
+        })
+        .await
+    }
+
+    /// Authenticates a connection that a listener driven by the mesh `runtime` accepted.
+    pub async fn accept(stream: TcpStream, secret: &Secret, runtime: &Handle) -> MeshResult<Self> {
+        Self::establish(stream, secret, Role::Server, runtime.clone()).await
+    }
+
+    async fn establish(
+        stream: TcpStream,
+        secret: &Secret,
+        role: Role,
+        runtime: Handle,
+    ) -> MeshResult<Self> {
+        // Small control and result frames must not wait for Nagle's algorithm.
+        stream.set_nodelay(true)?;
+        detect_lost_peers(&stream)?;
+        let peer = stream.peer_addr()?;
+        let mut transport = Framed::new(stream, FrameCodec::handshake());
+        let handshake = async {
+            match role {
+                Role::Client => client_handshake(&mut transport, secret).await,
+                Role::Server => server_handshake(&mut transport, secret).await,
+            }
+        };
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .map_err(|_| MeshError::Timeout(format!("handshake with {peer}")))??;
+        transport.codec_mut().max_payload = MAX_FRAME_PAYLOAD;
+
+        let (sink, stream) = transport.split();
+        let (control, control_rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
+        let (data, data_rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
+        let (incoming, receiver) = mpsc::channel::<Frame>(QUEUE_FRAMES);
+        let shutdown = CancellationToken::new();
+        runtime.spawn(write_frames(sink, control_rx, data_rx, shutdown.clone()));
+        runtime.spawn(read_frames(stream, incoming, peer, shutdown.clone()));
+        Ok(Self {
+            peer,
+            sender: Sender {
+                control,
+                data,
+                shutdown,
+            },
+            receiver,
+            runtime,
+        })
+    }
+}
+
+/// Accepts connections on `listener` forever, authenticating at most 1024 at once on the mesh
+/// `runtime`, and runs `serve` with the outcome of each handshake and the peer's address.
+pub async fn accept_connections<S, F>(
+    listener: TcpListener,
+    secret: Secret,
+    runtime: Handle,
+    serve: S,
+) where
+    S: Fn(MeshResult<Connection>, SocketAddr) -> F + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    accept_limited(listener, secret, runtime, MAX_HANDSHAKES, serve).await;
+}
+
+async fn accept_limited<S, F>(
+    listener: TcpListener,
+    secret: Secret,
+    runtime: Handle,
+    handshakes: usize,
+    serve: S,
+) where
+    S: Fn(MeshResult<Connection>, SocketAddr) -> F + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let slots = Arc::new(Semaphore::new(handshakes));
+    let serve = Arc::new(serve);
+    loop {
+        // Taken before accepting, so that connections beyond the limit wait in the backlog.
+        // The semaphore is never closed.
+        let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+            return;
+        };
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                log::warn!("mesh accept failed: {e}");
+                // A connection its peer reset before it was accepted says nothing of the listener.
+                if !is_connection_error(&e) {
+                    tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
+                }
+                continue;
+            }
+        };
+        let (secret, driver, serve) = (secret.clone(), runtime.clone(), Arc::clone(&serve));
+        runtime.spawn(async move {
+            let connection = Connection::accept(stream, &secret, &driver).await;
+            drop(slot);
+            serve(connection, peer).await;
+        });
+    }
+}
+
+/// Whether a failed accept concerns only the connection being accepted, as hyper judges it.
+fn is_connection_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Writes queued frames, control frames first, flushing once per batch of ready frames.
+async fn write_frames(
+    mut sink: futures::stream::SplitSink<Transport, Frame>,
+    mut control: mpsc::Receiver<Frame>,
+    mut data: mpsc::Receiver<Frame>,
+    shutdown: CancellationToken,
+) {
+    'write: loop {
+        let frame = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            Some(frame) = control.recv() => frame,
+            Some(frame) = data.recv() => frame,
+            else => break,
+        };
+        if sink.feed(frame).await.is_err() {
+            break;
+        }
+        while let Ok(frame) = control.try_recv().or_else(|_| data.try_recv()) {
+            if sink.feed(frame).await.is_err() {
+                break 'write;
+            }
+        }
+        if sink.flush().await.is_err() {
+            break;
+        }
+    }
+    shutdown.cancel();
+    let _ = sink.close().await;
+}
+
+/// Forwards incoming frames until either side ends the connection.
+async fn read_frames(
+    mut stream: futures::stream::SplitStream<Transport>,
+    incoming: mpsc::Sender<Frame>,
+    peer: SocketAddr,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let frame = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            frame = stream.next() => frame,
+        };
+        match frame {
+            Some(Ok(frame)) => {
+                if incoming.send(frame).await.is_err() {
+                    break;
+                }
+            }
+            Some(Err(e)) => {
+                log::warn!("mesh connection with {peer} failed: {e}");
+                break;
+            }
+            None => break,
+        }
+    }
+    shutdown.cancel();
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+    use crate::frame::HEADER_LEN;
+
+    async fn pair(
+        client_secret: &[u8],
+        server_secret: &[u8],
+    ) -> (MeshResult<Connection>, MeshResult<Connection>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_secret = Secret::new(server_secret);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            Connection::accept(stream, &server_secret, &Handle::current()).await
+        });
+        let client =
+            Connection::connect(address, &Secret::new(client_secret), &Handle::current()).await;
+        (client, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_after_its_data() {
+        let (client, server) = pair(b"secret", b"secret").await;
+        let (client, mut server) = (client.unwrap(), server.unwrap());
+        client
+            .sender
+            .send(Frame::new(FrameKind::Data, 1, vec![1u8]))
+            .await
+            .unwrap();
+        client
+            .sender
+            .send(Frame::new(FrameKind::End, 1, vec![]))
+            .await
+            .unwrap();
+        assert_eq!(server.receiver.recv().await.unwrap().kind, FrameKind::Data);
+        assert_eq!(server.receiver.recv().await.unwrap().kind, FrameKind::End);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_secret_is_refused_on_both_ends() {
+        let (client, server) = pair(b"secret", b"other").await;
+        assert!(matches!(client, Err(MeshError::Authentication(_))));
+        assert!(server.is_err());
+    }
+
+    #[tokio::test]
+    async fn frames_above_the_handshake_limit_pass_once_authenticated() {
+        let (client, server) = pair(b"secret", b"secret").await;
+        let (client, mut server) = (client.unwrap(), server.unwrap());
+        let payload = vec![1u8; 64 << 10];
+        client
+            .sender
+            .send(Frame::new(FrameKind::Data, 1, payload.clone()))
+            .await
+            .unwrap();
+        assert_eq!(server.receiver.recv().await.unwrap().payload, payload);
+    }
+
+    #[tokio::test]
+    async fn a_peer_declaring_an_oversized_handshake_frame_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let server = tokio::spawn(async move {
+            Connection::accept(stream, &Secret::new(b"secret"), &Handle::current()).await
+        });
+        // The header alone, declaring the largest payload a frame may have after the handshake.
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        header.extend_from_slice(&(MAX_FRAME_PAYLOAD as u32).to_le_bytes());
+        header.push(FrameKind::Hello as u8);
+        header.resize(HEADER_LEN, 0);
+        client.write_all(&header).await.unwrap();
+        let error = server.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, MeshError::Protocol(message) if message.contains("exceeds 1024")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listener_authenticates_a_limited_number_of_connections_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let secret = Secret::new(b"secret");
+        let (served, mut outcomes) = mpsc::unbounded_channel();
+        let serve = move |connection: MeshResult<Connection>, _: SocketAddr| {
+            let served = served.clone();
+            async move {
+                let _ = served.send(connection.is_ok());
+            }
+        };
+        tokio::spawn(accept_limited(
+            listener,
+            secret.clone(),
+            Handle::current(),
+            1,
+            serve,
+        ));
+        // A peer that never says hello holds the only handshake slot.
+        let silent = TcpStream::connect(address).await.unwrap();
+        let client =
+            tokio::spawn(
+                async move { Connection::connect(address, &secret, &Handle::current()).await },
+            );
+        let waited = tokio::time::timeout(Duration::from_millis(200), outcomes.recv()).await;
+        assert!(waited.is_err());
+        assert!(!client.is_finished());
+        // Its handshake fails once it leaves, and the waiting peer's goes ahead.
+        drop(silent);
+        assert_eq!(outcomes.recv().await, Some(false));
+        assert_eq!(outcomes.recv().await, Some(true));
+        assert!(client.await.unwrap().is_ok());
+    }
+}

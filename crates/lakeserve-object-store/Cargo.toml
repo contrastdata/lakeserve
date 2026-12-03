@@ -1,0 +1,45 @@
+[package]
+name = "lakeserve-object-store"
+version = { workspace = true }
+description = "Registry of S3, local and in-memory object stores, with the server's layers"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-memory = { path = "../lakeserve-memory" }
+lakeserve-common = { path = "../lakeserve-common" }
+
+object_store = { workspace = true }
+reqwest = { workspace = true }
+aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = { workspace = true }
+aws-smithy-async = { workspace = true }
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-stream = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+humantime = { workspace = true }
+bytes = { workspace = true }
+log = { workspace = true }
+url = { workspace = true }
+dashmap = { workspace = true }
+fastrace = { workspace = true }
+fastrace-futures = { workspace = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

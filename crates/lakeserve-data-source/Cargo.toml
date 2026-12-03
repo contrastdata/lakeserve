@@ -1,0 +1,44 @@
+[package]
+name = "lakeserve-data-source"
+version = { workspace = true }
+description = "File data sources: Parquet, CSV, JSON, text, binary and Arrow"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-source = { path = "../lakeserve-source" }
+lakeserve-physical-plan = { path = "../lakeserve-physical-plan" }
+
+async-trait = { workspace = true }
+futures = { workspace = true }
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-datasource = { workspace = true }
+datafusion-datasource-json = { workspace = true }
+datafusion-expr = { workspace = true }
+datafusion-session = { workspace = true }
+object_store = { workspace = true }
+chumsky = { workspace = true }
+glob = { workspace = true }
+url = { workspace = true }
+regex = { workspace = true }
+csv-core = { workspace = true }
+memchr = { workspace = true }
+percent-encoding = { workspace = true }
+log = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true }
+arrow = { workspace = true }
+arrow-schema = { workspace = true }
+thiserror = { workspace = true }
+educe = { workspace = true }
+
+[build-dependencies]
+lakeserve-build-scripts = { path = "../lakeserve-build-scripts" }

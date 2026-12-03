@@ -1,0 +1,7 @@
+# The Python packages of the nightly checks and their data: the Spark Connect client the suites
+# drive Lakeserve and Spark with, PyIceberg for bench/datagen/rewrite.py, and the TPC-H and TPC-DS
+# generators.
+pyspark-client==4.1.4
+pyiceberg==0.12.0
+duckdb==2.0.1
+tpchgen-cli==4.0.0

@@ -1,0 +1,342 @@
+use std::sync::Arc;
+
+use arrow::datatypes::DataType;
+use datafusion::functions::expr_fn;
+use datafusion_common::ScalarValue;
+use datafusion_common::tree_node::{TransformedResult, TreeNode, TreeNodeRewriter};
+use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit, when};
+use datafusion_spark::function::bitmap::expr_fn as bitmap_fn;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_catalog::utils::quote_namespace_if_needed;
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::input_file::{InputFileBlockLengthFunc, InputFileBlockStartFunc};
+use lakeserve_common_datafusion::session::plan::PlanService;
+use lakeserve_common_datafusion::utils::items::ItemTaker;
+use lakeserve_function::aggregate::approx_top_k::SparkApproxTopKEstimate;
+use lakeserve_function::aggregate::kll_sketch::{KllOperation, KllType, SparkKllFunction};
+use lakeserve_function::scalar::misc::hll_sketch::{HllSketchEstimateFunction, HllUnionFunction};
+use lakeserve_function::scalar::misc::monotonically_increasing_id::SparkMonotonicallyIncreasingId;
+use lakeserve_function::scalar::misc::raise_error::RaiseError;
+use lakeserve_function::scalar::misc::spark_aes::{
+    SparkAESDecrypt, SparkAESEncrypt, SparkTryAESDecrypt, SparkTryAESEncrypt,
+};
+use lakeserve_function::scalar::misc::spark_partition_id::SparkPartitionId;
+use lakeserve_function::scalar::misc::theta_sketch::{
+    ThetaDifferenceFunction, ThetaIntersectionFunction, ThetaSketchEstimateFunction,
+    ThetaUnionFunction,
+};
+use lakeserve_function::scalar::misc::version::SparkVersion;
+use lakeserve_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
+use lakeserve_logical_optimizer::type_coercion::TypeCoercionRewriter;
+
+use crate::error::{PlanError, PlanResult};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+
+/// Spark's `raise_error(message)`, a `USER_RAISED_EXCEPTION` error with the message.
+fn raise_error(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let message = input.arguments.one()?;
+    let message = expr_fn::concat(vec![
+        lit("[USER_RAISED_EXCEPTION] "),
+        expr_fn::coalesce(vec![cast(message, DataType::Utf8), lit("null")]),
+    ]);
+    Ok(ScalarUDF::from(RaiseError::new()).call(vec![message]))
+}
+
+fn assert_true(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput { arguments, .. } = input;
+    let (err_msg, col) = if arguments.len() == 1 {
+        let col = arguments.one()?;
+        (
+            // Need to do this order to avoid the "value used after being moved" error.
+            lit(ScalarValue::Utf8(Some(format!("'{}' is not true!", col)))),
+            col,
+        )
+    } else if arguments.len() == 2 {
+        let (col, err_msg) = arguments.two()?;
+        (err_msg, col)
+    } else {
+        return Err(PlanError::invalid(format!(
+            "assert_true expects at most two arguments, got {}",
+            arguments.len()
+        )));
+    };
+
+    Ok(expr::Expr::Case(expr::Case {
+        expr: None,
+        when_then_expr: vec![(
+            Box::new(expr::Expr::Not(Box::new(col.clone()))),
+            Box::new(expr::Expr::ScalarFunction(expr::ScalarFunction {
+                func: Arc::new(ScalarUDF::from(RaiseError::new())),
+                args: vec![err_msg],
+            })),
+        )],
+        else_expr: Some(Box::new(lit(ScalarValue::Null))),
+    }))
+}
+
+fn current_catalog(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    input.arguments.zero()?;
+    let catalog_manager = input
+        .function_context
+        .session_context
+        .extension::<CatalogManager>()?;
+    Ok(lit(catalog_manager.default_catalog()?.to_string()))
+}
+
+fn current_database(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    input.arguments.zero()?;
+    let catalog_manager = input
+        .function_context
+        .session_context
+        .extension::<CatalogManager>()?;
+    Ok(lit(quote_namespace_if_needed(
+        &catalog_manager.default_database()?,
+    )))
+}
+
+fn current_user(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    input.arguments.zero()?;
+    Ok(lit(input
+        .function_context
+        .plan_config
+        .session_user_id
+        .clone()))
+}
+
+fn input_file_name() -> expr::Expr {
+    // COALESCE gives the expression Spark's non-nullable string schema; it does not catch errors.
+    // RewriteInputFileMetadataFallback replaces the UDF with an empty string outside file scans
+    // before execution, since DataFusion's UDF cannot be evaluated directly.
+    expr_fn::coalesce(vec![expr_fn::input_file_name(), lit("")])
+}
+
+fn input_file_block_start() -> expr::Expr {
+    ScalarUDF::from(InputFileBlockStartFunc::new()).call(vec![])
+}
+
+fn input_file_block_length() -> expr::Expr {
+    ScalarUDF::from(InputFileBlockLengthFunc::new()).call(vec![])
+}
+
+fn type_of(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    // The type of an expression is the type it has once coerced: a CASE of a DATE and a TIMESTAMP
+    // is a TIMESTAMP, whose first branch is a DATE.
+    let mut rewriter = TypeCoercionRewriter::new(function_context.schema);
+    let expr = arguments.one()?.transform_up(|e| rewriter.f_up(e)).data()?;
+    let data_type = expr.get_type(function_context.schema)?;
+    let service = function_context
+        .session_context
+        .extension::<PlanService>()?;
+    let type_of = service
+        .plan_formatter()
+        .data_type_to_simple_string(&data_type)?;
+    Ok(lit(type_of))
+}
+
+fn bitmap_bit_position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput { arguments, .. } = input;
+    // Spark computes in and returns BIGINT.
+    let value = cast(arguments.one()?, DataType::Int64);
+    let num_bits = 8_i64 * 4 * 1024;
+    Ok(when(
+        value.clone().gt(lit(0_i64)),
+        (value.clone() - lit(1_i64)) % lit(num_bits),
+    )
+    .when(lit(true), (-value) % lit(num_bits))
+    .end()?)
+}
+
+fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput { arguments, .. } = input;
+    // Spark computes in and returns BIGINT.
+    let value = cast(arguments.one()?, DataType::Int64);
+    let num_bits = 8_i64 * 4 * 1024;
+    Ok(when(
+        value.clone().gt(lit(0_i64)),
+        lit(1_i64) + (value.clone() - lit(1_i64)) / lit(num_bits),
+    )
+    .when(lit(true), value / lit(num_bits))
+    .end()?)
+}
+
+fn theta_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput { arguments, .. } = input;
+    let arguments = match arguments.len() {
+        2 => {
+            let (first, second) = arguments.two()?;
+            vec![first, second, lit(DEFAULT_THETA_LG_NOM_ENTRIES)]
+        }
+        3 => {
+            let (first, second, lg_nom_entries) = arguments.three()?;
+            vec![first, second, cast(lg_nom_entries, DataType::Int32)]
+        }
+        count => {
+            return Err(PlanError::invalid(format!(
+                "theta_union requires 2 or 3 arguments, got {count}"
+            )));
+        }
+    };
+    Ok(ScalarUDF::from(ThetaUnionFunction::new()).call(arguments))
+}
+
+fn hll_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput { arguments, .. } = input;
+    let arguments = match arguments.len() {
+        2 => {
+            let (first, second) = arguments.two()?;
+            vec![first, second, lit(false)]
+        }
+        3 => {
+            let (first, second, allow_different_lg_config_k) = arguments.three()?;
+            vec![
+                first,
+                second,
+                cast(allow_different_lg_config_k, DataType::Boolean),
+            ]
+        }
+        count => {
+            return Err(PlanError::invalid(format!(
+                "hll_union requires 2 or 3 arguments, got {count}"
+            )));
+        }
+    };
+    Ok(ScalarUDF::from(HllUnionFunction::new()).call(arguments))
+}
+
+pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunction)> {
+    use crate::function::common::ScalarFunctionBuilder as F;
+
+    vec![
+        ("aes_decrypt", F::udf(SparkAESDecrypt::new())),
+        ("aes_encrypt", F::udf(SparkAESEncrypt::new())),
+        ("assert_true", F::custom(assert_true)),
+        (
+            "approx_top_k_estimate",
+            F::udf(SparkApproxTopKEstimate::new()),
+        ),
+        (
+            "kll_sketch_get_n_bigint",
+            F::udf(SparkKllFunction::new(KllType::Bigint, KllOperation::N)),
+        ),
+        (
+            "kll_sketch_get_n_double",
+            F::udf(SparkKllFunction::new(KllType::Double, KllOperation::N)),
+        ),
+        (
+            "kll_sketch_get_n_float",
+            F::udf(SparkKllFunction::new(KllType::Float, KllOperation::N)),
+        ),
+        (
+            "kll_sketch_get_quantile_bigint",
+            F::udf(SparkKllFunction::new(
+                KllType::Bigint,
+                KllOperation::Quantile,
+            )),
+        ),
+        (
+            "kll_sketch_get_quantile_double",
+            F::udf(SparkKllFunction::new(
+                KllType::Double,
+                KllOperation::Quantile,
+            )),
+        ),
+        (
+            "kll_sketch_get_quantile_float",
+            F::udf(SparkKllFunction::new(
+                KllType::Float,
+                KllOperation::Quantile,
+            )),
+        ),
+        (
+            "kll_sketch_get_rank_bigint",
+            F::udf(SparkKllFunction::new(KllType::Bigint, KllOperation::Rank)),
+        ),
+        (
+            "kll_sketch_get_rank_double",
+            F::udf(SparkKllFunction::new(KllType::Double, KllOperation::Rank)),
+        ),
+        (
+            "kll_sketch_get_rank_float",
+            F::udf(SparkKllFunction::new(KllType::Float, KllOperation::Rank)),
+        ),
+        (
+            "kll_sketch_merge_bigint",
+            F::udf(SparkKllFunction::new(KllType::Bigint, KllOperation::Merge)),
+        ),
+        (
+            "kll_sketch_merge_double",
+            F::udf(SparkKllFunction::new(KllType::Double, KllOperation::Merge)),
+        ),
+        (
+            "kll_sketch_merge_float",
+            F::udf(SparkKllFunction::new(KllType::Float, KllOperation::Merge)),
+        ),
+        (
+            "kll_sketch_to_string_bigint",
+            F::udf(SparkKllFunction::new(
+                KllType::Bigint,
+                KllOperation::ToString,
+            )),
+        ),
+        (
+            "kll_sketch_to_string_double",
+            F::udf(SparkKllFunction::new(
+                KllType::Double,
+                KllOperation::ToString,
+            )),
+        ),
+        (
+            "kll_sketch_to_string_float",
+            F::udf(SparkKllFunction::new(
+                KllType::Float,
+                KllOperation::ToString,
+            )),
+        ),
+        ("bitmap_bit_position", F::custom(bitmap_bit_position)),
+        ("bitmap_bucket_number", F::custom(bitmap_bucket_number)),
+        ("bitmap_count", F::unary(bitmap_fn::bitmap_count)),
+        ("current_catalog", F::custom(current_catalog)),
+        ("current_database", F::custom(current_database)),
+        ("current_schema", F::custom(current_database)),
+        ("current_user", F::custom(current_user)),
+        ("equal_null", F::binary_op(Operator::IsNotDistinctFrom)),
+        (
+            "hll_sketch_estimate",
+            F::udf(HllSketchEstimateFunction::new()),
+        ),
+        ("hll_union", F::custom(hll_union)),
+        ("theta_difference", F::udf(ThetaDifferenceFunction::new())),
+        (
+            "theta_intersection",
+            F::udf(ThetaIntersectionFunction::new()),
+        ),
+        (
+            "theta_sketch_estimate",
+            F::udf(ThetaSketchEstimateFunction::new()),
+        ),
+        ("theta_union", F::custom(theta_union)),
+        (
+            "input_file_block_length",
+            F::nullary(input_file_block_length),
+        ),
+        ("input_file_block_start", F::nullary(input_file_block_start)),
+        ("input_file_name", F::nullary(input_file_name)),
+        (
+            "monotonically_increasing_id",
+            F::udf(SparkMonotonicallyIncreasingId::new()),
+        ),
+        ("raise_error", F::custom(raise_error)),
+        ("session_user", F::custom(current_user)),
+        ("spark_partition_id", F::udf(SparkPartitionId::new())),
+        ("try_aes_encrypt", F::udf(SparkTryAESEncrypt::new())),
+        ("try_aes_decrypt", F::udf(SparkTryAESDecrypt::new())),
+        ("typeof", F::custom(type_of)),
+        ("user", F::custom(current_user)),
+        ("uuid", F::nullary(expr_fn::uuid)),
+        ("version", F::udf(SparkVersion::new())),
+    ]
+}

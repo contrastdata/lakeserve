@@ -1,0 +1,40 @@
+[package]
+name = "lakeserve-catalog-glue"
+version = { workspace = true }
+description = "Iceberg tables in the AWS Glue Data Catalog"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-object-store = { path = "../lakeserve-object-store" }
+lakeserve-session = { path = "../lakeserve-session" }
+
+async-trait = { workspace = true }
+aws-sigv4 = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+bytes = { workspace = true }
+datafusion = { workspace = true }
+log = { workspace = true }
+moka = { workspace = true, features = ["sync"] }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+aws-credential-types = { workspace = true }
+tempfile = { workspace = true }
+wiremock = { workspace = true }

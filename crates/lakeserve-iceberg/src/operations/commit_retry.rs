@@ -1,0 +1,181 @@
+//! Iceberg's commit retry policy: the `commit.retry.*` table properties and exponential backoff
+//! with jitter, as Iceberg's `Tasks` retries a commit.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use rand::{RngExt, rng};
+use tokio::time::Instant;
+
+const NUM_RETRIES: &str = "commit.retry.num-retries";
+const MIN_WAIT_MS: &str = "commit.retry.min-wait-ms";
+const MAX_WAIT_MS: &str = "commit.retry.max-wait-ms";
+const TOTAL_TIMEOUT_MS: &str = "commit.retry.total-timeout-ms";
+
+/// How often and how long a commit is retried after a conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitRetryPolicy {
+    pub num_retries: u32,
+    pub min_wait: Duration,
+    pub max_wait: Duration,
+    pub total_timeout: Duration,
+}
+
+impl Default for CommitRetryPolicy {
+    fn default() -> Self {
+        Self {
+            num_retries: 4,
+            min_wait: Duration::from_millis(100),
+            max_wait: Duration::from_secs(60),
+            total_timeout: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+impl CommitRetryPolicy {
+    /// Reads the policy from table properties, with Iceberg's defaults for absent ones.
+    pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self, String> {
+        let default = Self::default();
+        let millis = |key: &str, default: Duration| -> Result<Duration, String> {
+            match properties.get(key) {
+                Some(value) => value
+                    .trim()
+                    .parse::<u64>()
+                    .map(Duration::from_millis)
+                    .map_err(|e| format!("invalid Iceberg table property {key}={value}: {e}")),
+                None => Ok(default),
+            }
+        };
+        let num_retries = match properties.get(NUM_RETRIES) {
+            Some(value) => value.trim().parse::<u32>().map_err(|e| {
+                format!("invalid Iceberg table property {NUM_RETRIES}={value}: {e}")
+            })?,
+            None => default.num_retries,
+        };
+        Ok(Self {
+            num_retries,
+            min_wait: millis(MIN_WAIT_MS, default.min_wait)?,
+            max_wait: millis(MAX_WAIT_MS, default.max_wait)?,
+            total_timeout: millis(TOTAL_TIMEOUT_MS, default.total_timeout)?,
+        })
+    }
+
+    /// Starts counting the attempts of one commit.
+    pub fn start(self) -> CommitAttempts {
+        CommitAttempts {
+            policy: self,
+            failed: 0,
+            started: Instant::now(),
+        }
+    }
+
+    /// The wait after the `failed`-th failed attempt, before jitter.
+    fn backoff(&self, failed: u32) -> Duration {
+        let scale = 2u32
+            .checked_pow(failed.saturating_sub(1))
+            .unwrap_or(u32::MAX);
+        self.min_wait
+            .checked_mul(scale)
+            .unwrap_or(self.max_wait)
+            .min(self.max_wait)
+    }
+}
+
+/// The attempts of one commit under a [`CommitRetryPolicy`].
+#[derive(Debug)]
+pub struct CommitAttempts {
+    policy: CommitRetryPolicy,
+    failed: u32,
+    started: Instant,
+}
+
+impl CommitAttempts {
+    /// Records a failed attempt and waits before the next one, or returns false when the policy
+    /// allows no further attempt.
+    pub async fn retry(&mut self) -> bool {
+        self.failed += 1;
+        let exhausted = self.failed > self.policy.num_retries
+            || (self.failed > 1 && self.started.elapsed() > self.policy.total_timeout);
+        if exhausted {
+            return false;
+        }
+        let delay = self.policy.backoff(self.failed);
+        let jitter_bound = (delay.as_millis() / 10).max(1) as u64;
+        let jitter = Duration::from_millis(rng().random_range(0..jitter_bound));
+        tokio::time::sleep(delay + jitter).await;
+        true
+    }
+
+    /// The number of failed attempts.
+    pub fn failed(&self) -> u32 {
+        self.failed
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn properties_override_the_defaults() {
+        assert_eq!(
+            CommitRetryPolicy::from_properties(&HashMap::new()).unwrap(),
+            CommitRetryPolicy::default()
+        );
+        let properties = HashMap::from([
+            (NUM_RETRIES.to_string(), "2".to_string()),
+            (MIN_WAIT_MS.to_string(), "10".to_string()),
+            (MAX_WAIT_MS.to_string(), "15".to_string()),
+            (TOTAL_TIMEOUT_MS.to_string(), "1000".to_string()),
+        ]);
+        assert_eq!(
+            CommitRetryPolicy::from_properties(&properties).unwrap(),
+            CommitRetryPolicy {
+                num_retries: 2,
+                min_wait: Duration::from_millis(10),
+                max_wait: Duration::from_millis(15),
+                total_timeout: Duration::from_secs(1),
+            }
+        );
+        let invalid = HashMap::from([(NUM_RETRIES.to_string(), "many".to_string())]);
+        assert!(CommitRetryPolicy::from_properties(&invalid).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_back_off_exponentially_with_jitter_up_to_the_limit() {
+        let mut attempts = CommitRetryPolicy::default().start();
+        for expected in [100u64, 200, 400, 800] {
+            let before = Instant::now();
+            assert!(attempts.retry().await);
+            let waited = before.elapsed();
+            assert!(waited >= Duration::from_millis(expected), "{waited:?}");
+            assert!(
+                waited < Duration::from_millis(expected * 11 / 10),
+                "{waited:?}"
+            );
+        }
+        let before = Instant::now();
+        assert!(!attempts.retry().await);
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(attempts.failed(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_are_capped_and_retries_stop_after_the_total_timeout() {
+        let policy = CommitRetryPolicy {
+            num_retries: 10,
+            min_wait: Duration::from_secs(1),
+            max_wait: Duration::from_secs(2),
+            total_timeout: Duration::from_secs(4),
+        };
+        let mut attempts = policy.start();
+        assert!(attempts.retry().await);
+        assert!(attempts.retry().await);
+        let before = Instant::now();
+        assert!(attempts.retry().await);
+        assert!(before.elapsed() < Duration::from_millis(2200));
+        assert!(before.elapsed() >= Duration::from_secs(2));
+        assert!(!attempts.retry().await);
+    }
+}

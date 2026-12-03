@@ -1,0 +1,30 @@
+[package]
+name = "lakeserve-sql-parser"
+version = { workspace = true }
+description = "Spark SQL lexer, parser and syntax tree"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-sql-macro = { path = "../lakeserve-sql-macro" }
+
+chumsky = { workspace = true }
+phf = { workspace = true }
+either = { workspace = true }
+paste = { workspace = true }
+serde = { workspace = true }
+itertools = { workspace = true }
+
+[dev-dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+
+[build-dependencies]
+prettyplease = { workspace = true }
+syn = { workspace = true }
+quote = { workspace = true }

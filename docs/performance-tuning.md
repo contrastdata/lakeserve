@@ -1,0 +1,241 @@
+# Performance tuning
+
+Lakeserve sizes parallelism from the cores, distributes joins by cost and reuses what earlier
+queries computed, without tuning. [Session settings](sql-settings.md) lists every key.
+
+## Parallelism
+
+A query is planned in one partition per core of the processes that run it:
+
+- A coordinator without workers uses its own cores.
+- A coordinator with workers uses one worker's cores. Workers of a cluster should be alike.
+- A query the workers cannot take runs on the coordinator, in its cores.
+- Exchanges between workers hash rows into one partition per core of all the workers. Each worker
+  scans its share in `lakeserve.distributed.scan_partitions_per_core` (default 4) partitions per
+  core.
+
+To force a count, set `execution.default_parallelism` above 0 in the server configuration, set
+`datafusion.execution.target_partitions` in the `session` section, or `SET` that key in a session.
+Every query then uses exactly that many partitions, on the coordinator and the workers, until
+`RESET`. A `repartition(col)` or `REPARTITION` hint without a count also uses the query's
+partitions.
+
+Lakeserve accepts `spark.sql.shuffle.partitions` from Spark clients but ignores it.
+
+## Join distribution
+
+On a cluster, a hash join either collects its build side and runs it whole on every worker of its
+stage, or exchanges both inputs. A coordinator with workers sets the collected-join thresholds to
+128 MiB (`datafusion.optimizer.hash_join_single_partition_threshold`) and 2,000,000 rows
+(`..._rows`). The thresholds only propose which joins collect. The coordinator then prices each
+join:
+
+- It exchanges a collected join when repeating the build on every extra worker costs more than
+  exchanging both inputs. This holds for any build (aggregation, union, join or filtered scan) and
+  for right, right semi and right anti joins as well as inner ones.
+- It may collect an inner join's build above the thresholds when that is cheaper and the
+  estimated hash table fits a per-worker budget. The budget is 1/256 of the smallest memory limit
+  the workers report, and never below the byte threshold.
+- A selective dimension can also remove groups of a DISTINCT or grouping on its join keys before
+  they are grouped.
+
+Pricing uses estimates. With `lakeserve.distributed.adaptive_join_distribution` (on), a large
+partitioned inner or right semi join evaluates its build side first and collects it if its rows
+are small. A build that aggregates, sorts or windows is evaluated first only if its estimate is
+within the caps. `EXPLAIN ANALYZE` reports adapted joins under "Join pruning".
+
+Keys: [joins: distribution](sql-settings.md#joins-distribution).
+
+## Bucketed tables and window limits
+
+- **Bucket-aware joins** (`lakeserve.optimizer.bucket_aware_joins`) read each bucket of a table
+  partitioned by `bucket(n, column)` in a partition of its own. With workers, each worker reads
+  whole buckets. If a few large buckets leave too little parallelism, turn it off:
+  `SET lakeserve.optimizer.bucket_aware_joins = false`.
+- **Window group limits** (`lakeserve.optimizer.window_group_limit`) drop rows that cannot be
+  among the first K of their window partition, on workers too. A task does this only while the
+  query's memory is less than half used.
+
+See [optimizer rules](sql-settings.md#optimizer-rules) and
+[group and window limits](sql-settings.md#group-and-window-limits).
+
+## Reuse of computed results
+
+By default a session reuses the complete result of an earlier query over the same data, even
+one from another session, and hash joins reuse recurring build tables. Reuse of parts of plans is
+opt-in. Keys: [reuse of results](sql-settings.md#reuse-of-results).
+
+| To | Set |
+|---|---|
+| Stop reusing join builds, keep results | `lakeserve.reuse.join_builds = false` |
+| Turn off all reuse for a session | `lakeserve.reuse.enabled = false` |
+| Turn off all reuse for every session | `LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED=false`, or `enabled = false` under `[session.lakeserve.reuse]`, then restart |
+| Keep nothing on a server | `memory.reuse_fraction = 0` |
+
+For the fullest reuse:
+
+```toml
+[memory]
+reuse_fraction = 0.125
+
+[session.lakeserve.reuse]
+subplans = true
+join_builds = true
+rows_max_size = 67108864
+```
+
+### What is kept
+
+| Setting (default) | What is kept and taken |
+|---|---|
+| `lakeserve.reuse.rows` (`true`) | The rows a query returns, up to `lakeserve.reuse.rows_max_size` bytes (8 MiB). The same query over the same data then runs nothing. |
+| `lakeserve.reuse.subplans` (`false`) | Rows of plan parts (aggregations, a stage's output on a worker, a filter, limit or top-N over them), each up to `lakeserve.reuse.subplans_max_size` bytes (16 MiB). A query that differs only above a kept part runs only what differs. With `lakeserve.reuse.join_builds = true`, a join's build table is kept instead of its input rows. |
+| `lakeserve.reuse.join_builds` (`auto`) | Hash join build tables, all partitions together, up to `lakeserve.reuse.join_builds_max_size` bytes (256 MiB). A join that spills keeps none. `false` opts out, `true` offers eligible builds on first execution, `auto` admits recurring ones. Workers keep them even with `subplans` off. |
+
+Each size is also capped at a quarter of what the server may keep in all. On a server that may
+keep less than 1 GiB, no 256 MiB table is kept. A part at the top of the plan, or under nodes that
+only name, reorder or drop columns, counts against the larger of the two row sizes, with all its
+columns.
+
+### Join builds
+
+In `auto` mode the server tracks up to 4,096 build fingerprints, each for five minutes after
+its last lookup. It normally offers a build on its third execution, or its second when other
+builds of similar size recur. A changed probe side can use the same build. A change to the
+build's Iceberg inputs makes a new one. The coordinator can send an eligible single-worker query
+to a worker that holds its build.
+
+`lakeserve_reuse_bytes` counts builds in a compact form. A query that uses one decodes it in its
+own execution memory. A partitioned join that cannot restore every partition reads its build
+input again.
+
+### Join pruning keys
+
+With join pruning on (`lakeserve.distributed.join_pruning`) and an explicit
+`lakeserve.reuse.join_builds = true`, the coordinator also reuses a deterministic build's pruning
+keys across queries, keyed by the build plan, input files and deletes, schema and join keys. Each
+query still tests its own probe files. Builds that depend on another join's filter, and
+evaluations that stop early, are not reused. It uses the reuse memory budget and
+`lakeserve.reuse.join_builds_max_size`.
+
+`lakeserve.reuse.pruning_keys = false` turns off only this. Turning off join-build reuse, or
+turning on verification, also does. Reuse shows as `pruning_keys` entries in
+`system.reuse.entries`, `Reused` in the join-pruning section of `EXPLAIN ANALYZE`, and
+`lakeserve_join_pruning_builds_reused_total` on the coordinator.
+
+### Pagination
+
+With `lakeserve.reuse.pagination_window` set to `n` rows (default `100`; `0` turns it off), pages
+(`LIMIT m OFFSET o`, with or without `ORDER BY`) are cut from windows of `n` rows that start at
+multiples of `n`.
+
+- The first page of a window sorts the rows and keeps the window. Its other pages sort nothing.
+  On a cluster they start no task.
+- A page of more than `n` rows, or one that spans two windows, is computed by itself. Make `n` a
+  multiple of the page size.
+- `lakeserve.reuse.subplans` must be on. A window larger than
+  `lakeserve.reuse.subplans_max_size` is computed again for each page.
+- A page whose offset plus rows is at most `lakeserve.optimizer.late_materialization_max_rows`,
+  such as a first page of 100 rows, uses late materialization and keeps no window. The next page
+  sorts and keeps it.
+- Pages from one window never repeat or skip a row. Pages from two windows, or from a window
+  recomputed after eviction, may repeat or skip rows that sort alike.
+- A write to a table changes its windows. The next page sorts again.
+
+### What makes two queries match
+
+Kept results are found by a fingerprint of the plan and of the files it read, with their deletes.
+
+- **Files.** Iceberg snapshot scans identify data files by table and path. Other file scans need
+  an object version or ETag. A write to a table changes its queries' fingerprints.
+- **Sessions.** Sessions share kept results only if their settings are equal except
+  `datafusion.execution.batch_size`, `datafusion.execution.target_partitions`,
+  `lakeserve.reuse.*` and `lakeserve.max_staleness_secs`. Any other differing `datafusion.*` or
+  `lakeserve.*` setting keeps them apart, even one that changes no row. The time zone, ANSI mode,
+  current database and user are part of the plan where they change its rows.
+- **Writes.** A statement that writes always runs and keeps and takes no rows. Its hash joins
+  still take kept build tables.
+- **Non-deterministic parts.** A part keeps nothing if its rows can change between runs
+  (`rand()`, `uuid()`, `aes_encrypt`), or if it reads a filter filled outside the part as the
+  query runs, as a join's probe side does. The whole join is then the kept part.
+- **One of several valid results**, such as a `LIMIT` without an order, is kept only by the
+  process that runs the whole plan, never by a worker for its share. Rows a query asks for in an
+  order never match what a query without the order kept.
+
+In a session with `lakeserve.reuse.enabled` on, `EXPLAIN VERBOSE` prints each node's fingerprint
+and marks the nodes that return one of several valid results.
+
+### Where it is kept
+
+Each process keeps only what it computed. Processes do not share a cache.
+
+- A coordinator keeps the rows its queries return and the rows of parts it runs above its
+  workers' stages. A part it takes starts no worker task.
+- A worker keeps its joins' build tables and the rows of its stages.
+- On a coordinator with workers, a scalar subquery is kept as a query of its own.
+
+### Memory
+
+Kept results may use up to a sixteenth of the server's memory (`memory.reuse_fraction`). With the
+default `memory.fraction = 0.8`, that is 5% of the node's memory limit. The share is not set
+aside: queries take it when they need it. Entries that saved the least time per byte are evicted
+first. Under memory pressure the governor shrinks the decompressed-page cache, then the reuse
+cache.
+
+An entry that a running query uses is never evicted, so
+`lakeserve_reuse_bytes` can exceed `lakeserve_reuse_capacity_bytes` until such queries end.
+Monitor the two together. Queries can still spill or fail if their working sets exceed memory.
+
+### Inspecting reuse
+
+`system.reuse.entries` and `system.reuse.summary` show what the process that runs the query keeps
+(see [system tables](monitoring.md#system-tables)). Entries of kind `pruning_keys` hold join
+pruning keys. Reading these tables changes no entry. On a coordinator with workers they show only
+the coordinator's cache, not the workers' join tables and stage rows.
+
+In a session with `lakeserve.reuse.enabled`, `EXPLAIN ANALYZE` runs the query as usual, on the
+workers if there are any, so it keeps and takes what the query would. It shows these metrics
+where reuse acted:
+
+| Node, metric | What it counts |
+|---|---|
+| `ReuseRowsExec`, `rows_reused` / `rows_kept` | Rows of the part under it taken from an earlier query, or kept for later ones. |
+| `HashJoinExec`, `build_reused` / `build_kept` / `build_time_saved` | Build tables taken, build tables built and kept, and the time building the taken ones had taken. |
+| The first lines, `rows_reused` / `rows_kept` | Rows of the whole query taken or kept, as `lakeserve.reuse.rows` keeps them. |
+
+Nodes that did not run, such as those under a `ReuseRowsExec` that took its rows, show
+`metrics=[not run]`. With workers, the plan is the coordinator's, and what workers took or kept
+within a stage is not shown. Nor are scalar subqueries.
+
+`lakeserve.reuse.verify = true` is for tests. It computes again what a query takes and fails if
+the rows differ, by a digest of the rows in any order. It saves nothing and fails a query whose
+rows it cannot digest. For a result with several valid answers (a `LIMIT` without an order, ties,
+a floating-point aggregate) it compares only the row count.
+
+### Reading older table state
+
+A table written often changes its fingerprints as often. A session that sets
+`lakeserve.max_staleness_secs` reads each table in a state up to that many seconds old, without
+asking the catalog, even beyond the [catalog's limits](catalogs.md#table-freshness). Sessions
+that set it share that state, so they reuse each other's results.
+
+- A session still reads its own writes at once, under any spelling of the table name that
+  differs only in case. A statement that writes reads its tables as they are.
+- A read with `VERSION AS OF` or `TIMESTAMP AS OF` asks the catalog.
+- A table's held states are dropped when it is dropped or replaced, when its database is dropped,
+  and by any maintenance procedure on it.
+- This applies to catalogs that hold a table's current metadata (Glue, Iceberg REST,
+  `iceberg_local`). Tables whose catalog entry names no metadata file, and tables found by listing
+  storage, are never held.
+
+### Known limits
+
+- When one worker takes rows above a collected join, that join's runtime filter stays incomplete
+  for the other workers. Their probe-side rows pass unfiltered, and the query returns the same
+  rows.
+- A session that has written to a table asks the catalog on every read of it while another
+  session holds an older state of the table.
+- `now()` and similar functions are fixed at planning, so each run of a query that calls them
+  keeps rows that no later query takes, until they are evicted.
+- `lakeserve_reuse_declined_size_total` counts only entries larger than a quarter of the cache,
+  not those a session's own size settings turn away.

@@ -1,0 +1,23 @@
+name: Scoreboard PR label
+# A push to a pull request removes its `can be tested` label, so the scoreboard measures only
+# commits that a maintainer looked at (see scoreboard-pr-build.yml). This job never checks out or
+# runs the pull request's code: it only removes the label.
+on:
+  pull_request_target:
+    types: [synchronize, reopened]
+permissions: {}
+jobs:
+  unlabel:
+    if: contains(github.event.pull_request.labels.*.name, 'can be tested')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Remove the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: gh api -X DELETE "repos/$GH_REPO/issues/$NUMBER/labels/can%20be%20tested" > /dev/null

@@ -1,0 +1,14 @@
+[
+ ["select_1", "SELECT 1"],
+ ["metadata_count", "SELECT count(*) FROM tpch_sf10.lineitem"],
+ ["metadata_minmax", "SELECT min(l_shipdate), max(l_shipdate) FROM tpch_sf10.lineitem"],
+ ["describe", "DESCRIBE tpch_sf10.lineitem"],
+ ["show_tables", "SHOW TABLES IN tpch_sf10"],
+ ["tiny_scan", "SELECT * FROM tpch_sf1.nation"],
+ ["tiny_join", "SELECT n_name, r_name FROM tpch_sf1.nation JOIN tpch_sf1.region ON n_regionkey = r_regionkey"],
+ ["tiny_group", "SELECT n_regionkey, count(*) FROM tpch_sf1.nation GROUP BY n_regionkey ORDER BY 1"],
+ ["point_lookup", "SELECT * FROM tpch_sf10.orders WHERE o_orderkey = 1234567"],
+ ["preview_limit~", "SELECT * FROM tpch_sf10.lineitem LIMIT 10"],
+ ["small_aggregate", "SELECT o_orderstatus, count(*) FROM tpch_sf1.orders GROUP BY o_orderstatus ORDER BY 1"],
+ ["selective_filter", "SELECT count(*) FROM tpch_sf1.lineitem WHERE l_orderkey < 1000"]
+]

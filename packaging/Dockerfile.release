@@ -1,0 +1,39 @@
+# The image that a release publishes: the lakeserve binaries of the release's Linux archives, for
+# linux/amd64 and linux/arm64, in a minimal runtime image. Nothing is compiled here, so the image
+# holds exactly the binaries that the archives hold, and nothing in it runs for the target
+# platform while it is built: the one RUN is in a stage of the build host's own platform.
+# packaging/Dockerfile builds an image from source instead.
+#
+# The build context has one directory for each platform, named as Docker names its architecture,
+# with an archive's files in it:
+#
+#   amd64/lakeserve  amd64/LICENSE  amd64/NOTICE  amd64/THIRD-PARTY-LICENSES.txt
+#   arm64/...
+#
+#   docker buildx build --platform linux/amd64,linux/arm64 -f packaging/Dockerfile.release CONTEXT
+#
+# The Release workflow (.github/workflows/release.yml) lays the context out from its builds.
+
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS files
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir /data
+
+# The binaries need glibc 2.34 or later (the Release workflow builds them on Amazon Linux 2023);
+# this base has 2.36.
+FROM debian:bookworm-slim
+ARG TARGETARCH
+# The certificate authorities that object stores and catalogs are verified against.
+COPY --from=files /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+# The cache and spill directories; mount local NVMe here. Servers spill to /data/spill and keep
+# the block cache in /data/spill/block-cache unless configured otherwise, instead of the
+# container's /tmp.
+COPY --from=files --chown=65534:65534 /data /data
+ENV LAKESERVE_RUNTIME__TEMPORARY_FILES__PATHS="[\"/data/spill\"]"
+COPY ${TARGETARCH}/lakeserve /usr/local/bin/lakeserve
+COPY ${TARGETARCH}/LICENSE ${TARGETARCH}/NOTICE ${TARGETARCH}/THIRD-PARTY-LICENSES.txt /usr/share/doc/lakeserve/
+USER 65534:65534
+# Spark Connect, the coordinator's mesh, a worker's mesh, Prometheus metrics, HTTP.
+EXPOSE 15002 15010 15011 9464 15080
+ENTRYPOINT ["/usr/local/bin/lakeserve"]

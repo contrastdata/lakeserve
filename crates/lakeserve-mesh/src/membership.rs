@@ -1,0 +1,467 @@
+//! Worker membership: workers register with the coordinator and send heartbeats, and the
+//! coordinator publishes the live workers as a versioned snapshot.
+//!
+//! A worker leaves when its connection closes or after [`HEARTBEAT_TIMEOUT`] of silence. Queries
+//! notice lost workers sooner through connection errors; membership only decides where new work
+//! goes.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use tokio::net::{TcpListener, ToSocketAddrs};
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::connection::{Connection, Secret, accept_connections};
+use crate::error::{MeshError, MeshResult};
+use crate::frame::{Frame, FrameKind};
+use crate::proto::{Heartbeat, Register, Registered, WorkerRouting};
+use crate::runtime::on_runtime;
+use crate::stream::{ControlFrame, Mux};
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// Rides out a node whose threads query operators hold for seconds; a dead worker is noticed at
+/// once through its connection.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerInfo {
+    pub id: String,
+    /// Where other nodes reach the worker's mesh port.
+    pub address: String,
+    /// At least one.
+    pub cores: u32,
+    /// See `Register::build_fingerprint`.
+    pub build_fingerprint: u64,
+    /// How many coordinators the worker serves, at least one; each places a share of its work.
+    pub coordinators: u32,
+    /// The bytes of the worker's query memory pool, if it has a limit.
+    pub memory_limit: Option<u64>,
+    /// The bytes its queries may spill, if they spill.
+    pub spill_bytes: Option<u64>,
+    /// The bytes of its disk block cache, if it has one.
+    pub disk_cache_bytes: Option<u64>,
+}
+
+impl From<Register> for WorkerInfo {
+    fn from(r: Register) -> Self {
+        Self {
+            id: r.worker_id,
+            address: r.address,
+            cores: r.cores.max(1),
+            build_fingerprint: r.build_fingerprint,
+            coordinators: r.coordinators.max(1),
+            memory_limit: (r.memory_limit > 0).then_some(r.memory_limit),
+            spill_bytes: (r.spill_bytes > 0).then_some(r.spill_bytes),
+            disk_cache_bytes: (r.disk_cache_bytes > 0).then_some(r.disk_cache_bytes),
+        }
+    }
+}
+
+/// A worker's latest placement hints, and when they arrived.
+#[derive(Debug, Clone)]
+pub struct RoutingReport {
+    /// Distinguishes this report from the worker's earlier ones.
+    pub received: Instant,
+    pub routing: Arc<WorkerRouting>,
+}
+
+/// The live workers at one version, sorted by id.
+#[derive(Debug, Clone, Default)]
+pub struct Membership {
+    pub version: u64,
+    pub workers: Arc<[WorkerInfo]>,
+}
+
+struct Registry {
+    version: u64,
+    workers: HashMap<String, (WorkerInfo, Mux)>,
+    routing: HashMap<String, (Instant, Arc<WorkerRouting>)>,
+}
+
+impl Registry {
+    fn snapshot(&self) -> Membership {
+        let mut workers: Vec<WorkerInfo> = self.workers.values().map(|(w, _)| w.clone()).collect();
+        workers.sort_by(|a, b| a.id.cmp(&b.id));
+        Membership {
+            version: self.version,
+            workers: workers.into(),
+        }
+    }
+}
+
+/// What the coordinator does with the reports workers send it, such as what their stages observed:
+/// the frame, and the id of the worker that sent it.
+pub type ReportSink = Arc<dyn Fn(&str, Frame) + Send + Sync>;
+
+/// The coordinator's side of the mesh.
+#[derive(Clone)]
+pub struct Coordinator {
+    registry: Arc<Mutex<Registry>>,
+    membership: watch::Sender<Membership>,
+    reports: Arc<Mutex<Option<ReportSink>>>,
+}
+
+impl Coordinator {
+    /// Listens for workers on the mesh `runtime`.
+    pub async fn bind(
+        address: impl ToSocketAddrs,
+        secret: Secret,
+        runtime: Handle,
+    ) -> MeshResult<(Self, SocketAddr)> {
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host(address).await?.collect();
+        let listener = on_runtime(&runtime, async move {
+            Ok(TcpListener::bind(&addresses[..]).await?)
+        })
+        .await?;
+        let local = listener.local_addr()?;
+        let coordinator = Self {
+            registry: Arc::new(Mutex::new(Registry {
+                version: 0,
+                workers: HashMap::new(),
+                routing: HashMap::new(),
+            })),
+            membership: watch::channel(Membership::default()).0,
+            reports: Arc::default(),
+        };
+        let this = coordinator.clone();
+        let serve = move |connection: MeshResult<Connection>, peer: SocketAddr| {
+            let this = this.clone();
+            async move {
+                if let Err(e) = this.serve_worker(connection).await {
+                    log::info!("mesh worker at {peer} left: {e}");
+                }
+            }
+        };
+        runtime
+            .clone()
+            .spawn(accept_connections(listener, secret, runtime, serve));
+        Ok((coordinator, local))
+    }
+
+    /// Hands the reports workers send, frames of kinds [`FrameKind::Observations`] and
+    /// [`FrameKind::StageMetrics`], to `sink`.
+    pub fn on_reports(&self, sink: ReportSink) {
+        if let Ok(mut reports) = self.reports.lock() {
+            *reports = Some(sink);
+        }
+    }
+
+    pub fn membership(&self) -> watch::Receiver<Membership> {
+        self.membership.subscribe()
+    }
+
+    /// The connection to a live worker.
+    pub fn worker(&self, worker: &str) -> Option<Mux> {
+        let registry = self.registry();
+        registry.workers.get(worker).map(|(_, mux)| mux.clone())
+    }
+
+    /// Recent placement hints. Their expiry and publication are independent of membership.
+    pub fn routing(&self) -> HashMap<String, RoutingReport> {
+        self.registry()
+            .routing
+            .iter()
+            .filter(|(_, (at, _))| at.elapsed() < 3 * HEARTBEAT_INTERVAL)
+            .map(|(id, (at, report))| {
+                let report = RoutingReport {
+                    received: *at,
+                    routing: Arc::clone(report),
+                };
+                (id.clone(), report)
+            })
+            .collect()
+    }
+
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        // No update of the registry can panic halfway.
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Applies `change`, publishing a new version if it changed the workers.
+    fn update(&self, change: impl FnOnce(&mut Registry) -> bool) {
+        let mut registry = self.registry();
+        if change(&mut registry) {
+            registry.version += 1;
+            self.membership.send_replace(registry.snapshot());
+        }
+    }
+
+    async fn serve_worker(&self, connection: MeshResult<Connection>) -> MeshResult<()> {
+        let (mux, mut control) = Mux::new(connection?);
+        let outcome = self.serve_registered(&mux, &mut control).await;
+        mux.close();
+        outcome
+    }
+
+    async fn serve_registered(
+        &self,
+        mux: &Mux,
+        control: &mut mpsc::Receiver<ControlFrame>,
+    ) -> MeshResult<()> {
+        let info = WorkerInfo::from(
+            expect_frame(control, FrameKind::Register)
+                .await?
+                .decode_message::<Register>()?,
+        );
+        let id = info.id.clone();
+        self.update(|r| {
+            r.routing.remove(&id);
+            // A worker that reconnected leaves a stale connection behind.
+            if let Some((_, previous)) = r.workers.insert(id.clone(), (info, mux.clone())) {
+                previous.close();
+            }
+            true
+        });
+        let version = self.membership.borrow().version;
+        let registered = Registered {
+            membership_version: version,
+        };
+        mux.send(Frame::control(FrameKind::Registered, &registered))
+            .await?;
+        log::info!("mesh worker {id} registered (membership version {version})");
+        let outcome = loop {
+            match tokio::time::timeout(HEARTBEAT_TIMEOUT, control.recv()).await {
+                Err(_) => break Err(MeshError::Timeout("heartbeat".into())),
+                Ok(None) => break Err(MeshError::Closed),
+                Ok(Some(frame)) if frame.frame.kind == FrameKind::Heartbeat => {
+                    let heartbeat = match frame.frame.decode_message::<Heartbeat>() {
+                        Ok(heartbeat) => heartbeat,
+                        Err(err) => break Err(err),
+                    };
+                    if let Some(report) = heartbeat.routing {
+                        let mut registry = self.registry();
+                        if registry
+                            .workers
+                            .get(&id)
+                            .is_some_and(|(_, current)| current.same_connection(mux))
+                        {
+                            registry
+                                .routing
+                                .insert(id.clone(), (Instant::now(), Arc::new(report)));
+                        }
+                    }
+                }
+                Ok(Some(frame))
+                    if matches!(
+                        frame.frame.kind,
+                        FrameKind::Observations | FrameKind::StageMetrics
+                    ) =>
+                {
+                    let sink = self.reports.lock().ok().and_then(|sink| sink.clone());
+                    if let Some(sink) = sink {
+                        sink(&id, frame.frame);
+                    }
+                }
+                Ok(Some(frame)) => {
+                    log::debug!("ignoring a {:?} frame from worker {id}", frame.frame.kind);
+                }
+            }
+        };
+        // Only while this connection is still the one registered for the worker.
+        self.update(|r| match r.workers.get(&id) {
+            Some((_, current)) if current.same_connection(mux) => {
+                r.routing.remove(&id);
+                r.workers.remove(&id).is_some()
+            }
+            _ => false,
+        });
+        outcome
+    }
+}
+
+/// The first frame on `control`, which must be of kind `expected`.
+async fn expect_frame(
+    control: &mut mpsc::Receiver<ControlFrame>,
+    expected: FrameKind,
+) -> MeshResult<Frame> {
+    let frame = tokio::time::timeout(HEARTBEAT_TIMEOUT, control.recv())
+        .await
+        .map_err(|_| MeshError::Timeout(format!("waiting for {expected:?}")))?
+        .ok_or(MeshError::Closed)?
+        .frame;
+    if frame.kind != expected {
+        return Err(MeshError::Protocol(format!(
+            "expected {expected:?}, got {:?}",
+            frame.kind
+        )));
+    }
+    Ok(frame)
+}
+
+/// A worker's registration, kept alive by heartbeats until it is dropped. The coordinator's
+/// requests arrive on `control`.
+#[derive(Debug)]
+pub struct Registration {
+    pub mux: Mux,
+    pub control: mpsc::Receiver<ControlFrame>,
+    pub membership_version: u64,
+    heartbeats: JoinHandle<()>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.heartbeats.abort();
+        self.mux.close();
+    }
+}
+
+/// Registers a worker with the coordinator, over a connection that the mesh `runtime` drives, and
+/// keeps it registered with heartbeats.
+pub async fn register(
+    coordinator: impl ToSocketAddrs,
+    secret: &Secret,
+    info: WorkerInfo,
+    runtime: &Handle,
+) -> MeshResult<Registration> {
+    let (mux, mut control) = Mux::new(Connection::connect(coordinator, secret, runtime).await?);
+    let register = Register {
+        worker_id: info.id,
+        address: info.address,
+        cores: info.cores,
+        build_fingerprint: info.build_fingerprint,
+        coordinators: info.coordinators,
+        memory_limit: info.memory_limit.unwrap_or(0),
+        spill_bytes: info.spill_bytes.unwrap_or(0),
+        disk_cache_bytes: info.disk_cache_bytes.unwrap_or(0),
+    };
+    mux.send(Frame::control(FrameKind::Register, &register))
+        .await?;
+    let membership_version = expect_frame(&mut control, FrameKind::Registered)
+        .await?
+        .decode_message::<Registered>()?
+        .membership_version;
+    let heartbeats = runtime.spawn(send_heartbeats(mux.clone()));
+    Ok(Registration {
+        mux,
+        control,
+        membership_version,
+        heartbeats,
+    })
+}
+
+async fn send_heartbeats(mux: Mux) {
+    let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+    loop {
+        tick.tick().await;
+        if mux
+            .send(Frame::control(FrameKind::Heartbeat, &Heartbeat::default()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn worker(id: &str) -> WorkerInfo {
+        WorkerInfo {
+            id: id.to_string(),
+            address: format!("{id}:7000"),
+            cores: 4,
+            build_fingerprint: 0,
+            coordinators: 1,
+            memory_limit: Some(1 << 30),
+            spill_bytes: Some(1 << 32),
+            disk_cache_bytes: None,
+        }
+    }
+
+    async fn wait_for(membership: &mut watch::Receiver<Membership>, count: usize) -> Membership {
+        membership
+            .wait_for(|current| current.workers.len() == count)
+            .await
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_worker_drops_old_load_and_cache_hints() {
+        let secret = Secret::new(b"mesh-hints");
+        let runtime = Handle::current();
+        let (coordinator, address) =
+            Coordinator::bind("127.0.0.1:0", secret.clone(), runtime.clone())
+                .await
+                .unwrap();
+        let registration = register(address, &secret, worker("a"), &runtime)
+            .await
+            .unwrap();
+        let version = coordinator.membership().borrow().version;
+        let report = WorkerRouting {
+            other_running: 3,
+            builds: vec![],
+        };
+        let frame = Heartbeat {
+            routing: Some(report),
+        };
+        registration
+            .mux
+            .send(Frame::control(FrameKind::Heartbeat, &frame))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !coordinator.routing().contains_key("a") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(coordinator.routing()["a"].routing.other_running, 3);
+        assert_eq!(coordinator.membership().borrow().version, version);
+        {
+            let mut registry = coordinator.registry();
+            registry.routing.get_mut("a").unwrap().0 -= 3 * HEARTBEAT_INTERVAL;
+        }
+        assert!(coordinator.routing().is_empty());
+        assert!(coordinator.worker("a").is_some());
+        // Even a fresh report from the old connection must disappear on replacement.
+        coordinator.registry().routing.get_mut("a").unwrap().0 = Instant::now();
+        let _replacement = register(address, &secret, worker("a"), &runtime)
+            .await
+            .unwrap();
+        assert!(coordinator.routing().is_empty());
+    }
+
+    #[tokio::test]
+    async fn workers_join_and_leave_the_membership() {
+        let secret = Secret::new(b"mesh");
+        let runtime = Handle::current();
+        let (coordinator, address) =
+            Coordinator::bind("127.0.0.1:0", secret.clone(), runtime.clone())
+                .await
+                .unwrap();
+        let mut membership = coordinator.membership();
+        let a = register(address, &secret, worker("a"), &runtime)
+            .await
+            .unwrap();
+        let unbounded = WorkerInfo {
+            memory_limit: None,
+            ..worker("b")
+        };
+        let _b = register(address, &secret, unbounded, &runtime)
+            .await
+            .unwrap();
+        let both = wait_for(&mut membership, 2).await;
+        assert_eq!(
+            both.workers
+                .iter()
+                .map(|w| (w.id.as_str(), w.memory_limit))
+                .collect::<Vec<_>>(),
+            [("a", Some(1 << 30)), ("b", None)]
+        );
+        assert!(coordinator.worker("a").is_some());
+        // Closing a worker's connection removes it.
+        drop(a);
+        let one = wait_for(&mut membership, 1).await;
+        assert_eq!(one.workers[0].id, "b");
+        assert!(one.version > both.version);
+    }
+}

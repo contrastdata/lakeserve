@@ -1,0 +1,56 @@
+name: Scoreboard PR build
+# Builds a pull request's lakeserve for the scoreboard when a maintainer adds the `can be tested`
+# label, as ClickHouse gates its checks; Scoreboard PR (scoreboard-pr.yml) then measures the build
+# against main and comments on the pull request. See bench/scoreboard/README.md.
+#
+# This workflow runs the pull request's code, which may come from a fork, so it gets no secrets, a
+# read-only token and no AWS role, and saves no cache. Everything it produces is data to the
+# workflow that measures it. A push removes the label (scoreboard-pr-label.yml), so each commit is
+# built only after a maintainer adds the label again.
+on:
+  pull_request:
+    types: [labeled]
+permissions:
+  contents: read
+concurrency:
+  group: scoreboard-pr-build-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  build:
+    if: github.repository == 'contrastdata/lakeserve' && github.event.label.name == 'can be tested'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      PROFILE: fast-release
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake protobuf-compiler libprotobuf-dev
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+        with:
+          toolchain: '1.99.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Install cargo-about
+        run: cargo install --locked --features cli cargo-about@0.9.3
+      - name: Build
+        run: OUT=dist packaging/release.sh
+      - name: Name the pull request
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          printf '{"number": %d}\n' "$NUMBER" > dist/pr.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scoreboard-pr
+          path: |
+            dist/lakeserve-linux-aarch64.tar.gz
+            dist/pr.json
+          if-no-files-found: error
+          retention-days: 7

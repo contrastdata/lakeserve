@@ -1,0 +1,170 @@
+# SQL reference
+
+Lakeserve runs Spark SQL statements, for example from `spark.sql()` over Spark Connect. The tables
+below list every statement the parser recognises and its [Status](README.md#status). Built-in
+functions are on [their own page](sql-functions.md).
+
+A Not implemented statement is parsed and rejected, unless its notes say it is accepted. Some
+statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local` or `glue`).
+
+## Data definition statements
+
+| Statement | Status | Notes |
+|---|---|---|
+| `CREATE DATABASE`, `CREATE SCHEMA`, `CREATE NAMESPACE` | Stable | `IF NOT EXISTS`, `COMMENT`, `LOCATION` and `WITH DBPROPERTIES` are accepted. An `iceberg_local` catalog rejects a comment, properties or a location other than its own directory. |
+| `ALTER DATABASE ... SET DBPROPERTIES`, `SET LOCATION` | Not implemented | Parsed and rejected. |
+| `DROP DATABASE` | Stable | `IF EXISTS`, `CASCADE` and `RESTRICT` work. `RESTRICT`, the default, refuses a non-empty database. `CASCADE` drops each table as `DROP TABLE` without `PURGE`. |
+| `CREATE TABLE` | Stable | `USING`, `PARTITIONED BY` (columns or Iceberg transforms), `LOCATION`, `COMMENT`, `OPTIONS`, `TBLPROPERTIES`, `IF NOT EXISTS` and `OR REPLACE` work. `iceberg_rest`, `iceberg_local` and `glue` catalogs create only Iceberg tables. Only `UTF8_BINARY` collation. Iceberg tables reject `DEFAULT`, `GENERATED` and `IDENTITY` columns. |
+| `CREATE TABLE ... AS SELECT` | Stable | As `CREATE TABLE`. A column list, `SORTED BY`, bucketing and constraints are rejected. |
+| `REPLACE TABLE`, `CREATE OR REPLACE TABLE` | Stable | With or without `AS SELECT`. |
+| `CREATE TEMPORARY TABLE` | Not implemented | Rejected with an error that suggests `CREATE TEMPORARY VIEW`, which Lakeserve runs. |
+| `CREATE TABLE ... LIKE` | Not implemented | |
+| `CREATE TABLE ... ROW FORMAT`, `CREATE TABLE ... CLUSTER BY` | Not implemented | |
+| `ALTER TABLE ... ADD`, `DROP`, `RENAME`, `ALTER COLUMN`, `REPLACE COLUMNS` | Stable | Column type, comment, nullability, position and default (Iceberg tables reject a default). `CHANGE COLUMN` means `ALTER COLUMN`. Hive's `CHANGE COLUMN old new type` is not parsed. Renaming needs a format with column IDs (Iceberg). CSV tables cannot add, drop, reorder or replace columns. |
+| `ALTER TABLE ... SET TBLPROPERTIES`, `UNSET TBLPROPERTIES` | Stable | |
+| `ALTER TABLE ... DEFAULT COLLATION` | Stable | `UTF8_BINARY` only. |
+| `ALTER TABLE ... RENAME TO` | Stable | Works in `glue`, in `iceberg_rest` catalogs whose server implements it (not the Glue Iceberg REST endpoint), and within one database in `memory`. Not in `iceberg_local`. |
+| `ALTER TABLE ... SET LOCATION` | Experimental | Not with a `PARTITION` clause. An `iceberg_local` catalog keeps a table at its own directory. |
+| `ALTER TABLE ... ADD`, `DROP`, `REPLACE PARTITION FIELD` | Stable | Iceberg tables. |
+| `ALTER TABLE ... WRITE ORDERED BY`, `WRITE DISTRIBUTED BY`, `WRITE UNORDERED` | Stable | Iceberg tables. |
+| `ALTER TABLE ... SET IDENTIFIER FIELDS`, `DROP IDENTIFIER FIELDS` | Stable | Iceberg tables. |
+| `ALTER TABLE ... CREATE`, `REPLACE`, `DROP BRANCH` or `TAG` | Stable | Iceberg tables with a location, with Iceberg's retention clauses. |
+| `ALTER TABLE ... ADD`, `DROP`, `RENAME PARTITION`, `RECOVER PARTITIONS`, `SET FILEFORMAT`, `PARTITION ... SET LOCATION` | Not implemented | Hive partition management. |
+| `ALTER TABLE ... ADD CONSTRAINT`, `DROP CONSTRAINT` | Not implemented | CHECK constraints. |
+| `DROP TABLE` | Stable | `IF EXISTS` works. `PURGE` (Experimental) also deletes the files the metadata reaches, and fails with `gc.enabled=false`. In `iceberg_local` (the default of `lakeserve start`), `DROP TABLE` deletes the table's directory and data even without `PURGE`. See [file deletion](iceberg.md#maintenance-and-file-deletion). |
+| `TRUNCATE TABLE` | Stable | Iceberg tables: removes every row in one commit. Other tables must be managed (not external) and on a local file system. Not on views. |
+| `CREATE TEMPORARY VIEW`, `CREATE GLOBAL TEMPORARY VIEW` | Stable | `AS` a query, or `USING` a format with a `path` option. `OR REPLACE` works. |
+| `CREATE VIEW` | Experimental | In `memory` catalogs and `iceberg_rest` catalogs whose server lists the view endpoints. Not in `iceberg_local` or `glue`. In `iceberg_rest`, `CREATE OR REPLACE VIEW` over an existing view is rejected. |
+| `ALTER VIEW` | Not implemented | Every form: `RENAME TO`, `SET`/`UNSET TBLPROPERTIES`, `AS` a query. |
+| `DROP VIEW` | Stable | Temporary or persistent views, with `IF EXISTS`. |
+| `CREATE FUNCTION`, `CREATE TEMPORARY FUNCTION` | Work in progress | Not yet parsed. See [user-defined functions](sql-functions.md#user-defined-functions). |
+| `DROP FUNCTION`, `DROP TEMPORARY FUNCTION` | Work in progress | Runs, but there are no user-defined functions to drop. |
+| `REFRESH FUNCTION` | Not implemented | |
+| `REFRESH TABLE` | Stable | Drops what the server holds of the table. Fails if the table does not exist. |
+| `ANALYZE TABLE ... COMPUTE STATISTICS FOR COLUMNS`, `FOR ALL COLUMNS` | Experimental | Iceberg tables: runs the `compute_table_stats` procedure. A `PARTITION` clause is rejected. |
+| `ANALYZE TABLE ... COMPUTE STATISTICS [NOSCAN]`, `ANALYZE TABLES` | Not implemented | Accepted and does nothing, since Iceberg metadata holds row counts and sizes. `ANALYZE TABLES` checks that the database exists. |
+| `COMMENT ON TABLE`, `COMMENT ON COLUMN` | Experimental | |
+| `COMMENT ON CATALOG`, `COMMENT ON DATABASE` | Not implemented | |
+| `CREATE INDEX`, `DROP INDEX` | Not implemented | Rejected with Spark's error for tables without indexes. |
+
+## Data manipulation statements
+
+| Statement | Status | Notes |
+|---|---|---|
+| `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)` (Iceberg tables only), a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. |
+| `INSERT OVERWRITE` | Stable | As `INSERT INTO`. Static or dynamic partition overwrite (`spark.sql.sources.partitionOverwriteMode`). `IF NOT EXISTS` is rejected. |
+| `INSERT INTO ... REPLACE WHERE` | Stable | Replaces the rows that match the condition. |
+| `INSERT OVERWRITE [LOCAL] DIRECTORY` | Experimental | `USING` a format with `OPTIONS`, or `STORED AS` a format. `ROW FORMAT` and `STORED AS INPUTFORMAT` are rejected. |
+| `DELETE FROM` | Stable | Iceberg tables. |
+| `UPDATE` | Stable | Iceberg tables. |
+| `MERGE INTO` | Stable | Iceberg tables. `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, `WHEN NOT MATCHED BY SOURCE` and `WITH SCHEMA EVOLUTION` work. Tables with identity columns are rejected. |
+| `LOAD DATA` | Not implemented | |
+
+## Queries
+
+`SELECT` follows Spark: joins of every kind, subqueries, `VALUES`, `FROM`-first queries (`FROM t
+SELECT ...`), `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `SORT BY`, `DISTRIBUTE BY`, `CLUSTER
+BY`, `LIMIT` and `OFFSET`. Notable features:
+
+| Feature | Status | Notes |
+|---|---|---|
+| Common table expressions (`WITH`) | Stable | Column lists and shadowing work. |
+| Recursive common table expressions (`WITH RECURSIVE`) | Not implemented | A recursive definition (a set operation) is rejected. |
+| Set operations | Stable | `UNION`, `INTERSECT`, `EXCEPT` and `MINUS`, with `ALL`, `DISTINCT` and `BY NAME`. |
+| Window functions | Stable | `OVER`, named windows (`WINDOW`), frames and `IGNORE NULLS`. See [window functions](sql-functions.md#window-functions). |
+| `GROUPING SETS`, `ROLLUP`, `CUBE` | Stable | Also `WITH ROLLUP`, `WITH CUBE`, and Hive's `GROUP BY a, b GROUPING SETS (...)` when the sets name the listed expressions in order. |
+| `PIVOT`, `UNPIVOT` | Experimental | `UNPIVOT` with `INCLUDE NULLS` or `EXCLUDE NULLS` and single or multiple value columns. |
+| `LATERAL VIEW [OUTER]` | Experimental | With the built-in generator functions. |
+| Lateral joins (`LATERAL` subquery or table function) | Experimental | `USING` in a lateral join, and an `ON` condition on a lateral table function, are rejected. |
+| `TABLESAMPLE (n PERCENT)`, `TABLESAMPLE (BUCKET x OUT OF y)`, `TABLESAMPLE BERNOULLI` | Stable | A row sample. `REPEATABLE (seed)` gives the same rows for the same seed. |
+| `TABLESAMPLE SYSTEM (n PERCENT)` | Experimental | Keeps whole data files, each with the sample's probability. Only on a direct table reference. Not with `REPEATABLE`, `ROWS` or `BUCKET`. |
+| `TABLESAMPLE (n ROWS)` | Not implemented | |
+| `VERSION AS OF`, `FOR SYSTEM_VERSION AS OF` | Stable | Iceberg tables: a snapshot ID, or a branch or tag name. |
+| `TIMESTAMP AS OF`, `FOR SYSTEM_TIME AS OF` | Experimental | Iceberg tables. The value is a constant expression. |
+| Table-valued functions | Stable | `range` and the generator functions (`explode`, `inline`, `stack`, ...) in `FROM`. Named arguments are rejected except for generator functions. |
+| `REPARTITION` and `COALESCE` hints | Stable | `/*+ REPARTITION(n, col, ...) */` and `/*+ COALESCE(n) */`. Without a count, `REPARTITION` uses the query's partitions. |
+| Other hints | Not implemented | `BROADCAST`, `MERGE`, `SHUFFLE_HASH`, `SHUFFLE_REPLICATE_NL`, `REBALANCE`, `REPARTITION_BY_RANGE` and all others are accepted and ignored. |
+| `SELECT TRANSFORM (...) USING 'script'` | Not implemented | Lakeserve does not run scripts named in queries. |
+
+## Auxiliary statements
+
+| Statement | Status | Notes |
+|---|---|---|
+| `SHOW CATALOGS` | Experimental | With `LIKE`. |
+| `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW NAMESPACES` | Stable | With `FROM`/`IN` and `LIKE`. |
+| `SHOW TABLES` | Stable | With `FROM`/`IN` and `LIKE`. Lists views too. |
+| `SHOW TABLE EXTENDED` | Experimental | With `LIKE`. |
+| `SHOW VIEWS` | Experimental | Persistent views depend on the catalog, as for `CREATE VIEW`. |
+| `SHOW COLUMNS` | Experimental | A qualified table name together with a different `IN` database is rejected. |
+| `SHOW TBLPROPERTIES` | Experimental | One property or all. |
+| `SHOW FUNCTIONS` | Stable | `USER`, `SYSTEM` or `ALL`, with `FROM`/`IN` and `LIKE`. Lists functions that have Spark metadata ([functions](sql-functions.md)). |
+| `SHOW CREATE TABLE` | Not implemented | |
+| `DESCRIBE TABLE` | Stable | With `EXTENDED`. |
+| `DESCRIBE TABLE ... PARTITION (...)`, `DESCRIBE TABLE ... column` | Not implemented | |
+| `DESCRIBE DATABASE`, `DESCRIBE SCHEMA`, `DESCRIBE NAMESPACE` | Experimental | With `EXTENDED`. |
+| `DESCRIBE FUNCTION` | Stable | With `EXTENDED`. |
+| `DESCRIBE CATALOG` | Not implemented | |
+| `DESCRIBE QUERY` | Not implemented | |
+| `EXPLAIN` | Stable | Modes below. |
+| `SET key = value` | Stable | Sets a session setting. |
+| `SET TIME ZONE` | Stable | `LOCAL`, a zone name or an interval. |
+| `SET`, `SET key`, `SET -v` | Not implemented | Listing or showing settings. |
+| `RESET`, `RESET key` | Stable | |
+| `USE database`, `USE DATABASE` | Stable | |
+| `USE CATALOG`, `SET CATALOG` | Experimental | |
+| `CACHE TABLE`, `UNCACHE TABLE`, `CLEAR CACHE` | Not implemented | |
+| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `fast_forward` and `compute_table_stats`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
+
+### EXPLAIN modes
+
+`EXPLAIN` returns one row with a `plan` column. It shows Lakeserve's plan with DataFusion
+operators, so no mode reproduces Spark's text. A query that runs on workers gets a final
+`Distributed Plan` section (not in `COST` mode). See [EXPLAIN output](monitoring.md#explain-output).
+
+| Mode | Status | Output |
+|---|---|---|
+| (none) | Stable | The physical plan. |
+| `EXTENDED` | Stable | The parsed, analyzed and optimized logical plans and the physical plan. |
+| `ANALYZE` | Stable | Runs the query and shows the physical plan with the metrics of the run. |
+| `VERBOSE` | Stable | The physical plan, again with statistics and with schemas, and the plan's fingerprints where it has them. Spark has no such mode. |
+| `COST` | Experimental | The optimized logical plan and the physical plan with statistics, where Spark shows the logical plan with statistics. |
+| `FORMATTED` | Experimental | The full physical plan, without Spark's outline and node details sections. |
+| `CODEGEN` | Not implemented | A notice that whole-stage code generation does not exist, then the physical plan. |
+
+## Statements that are not recognised
+
+These Spark statements fail with a syntax error:
+
+- `CREATE`, `ALTER` and `DROP CATALOG`. Catalogs come from the server configuration.
+- `CREATE FUNCTION` (see above).
+- `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
+- `MSCK REPAIR TABLE`, `SHOW PARTITIONS`, `SHOW CURRENT NAMESPACE`, and `REFRESH` of a path.
+- `DECLARE VARIABLE` and `EXECUTE IMMEDIATE`.
+- Multi-insert queries (`FROM t INSERT ... INSERT ...`).
+- `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
+- Change queries (`CHANGES FROM VERSION ...`).
+
+## Data types
+
+Spark SQL types and how each is stored in an Iceberg table.
+
+| Type | Status | Notes |
+|---|---|---|
+| `BOOLEAN` | Stable | Iceberg `boolean`. |
+| `TINYINT`, `SMALLINT` | Stable | Stored as Iceberg `int`. |
+| `INT`, `BIGINT` | Stable | Iceberg `int` and `long`. |
+| `FLOAT`, `DOUBLE` | Stable | Iceberg `float` and `double`. |
+| `DECIMAL(p, s)` | Stable | Iceberg `decimal(p, s)`, precision up to 38. |
+| `STRING` | Stable | Iceberg `string`. |
+| `CHAR(n)`, `VARCHAR(n)` | Not implemented | Accepted as `STRING`. The length is neither checked nor padded. |
+| `BINARY` | Stable | Iceberg `binary`. |
+| `DATE` | Stable | Iceberg `date`. |
+| `TIMESTAMP`, `TIMESTAMP_LTZ` | Stable | Iceberg `timestamptz`. `TIMESTAMP` is `TIMESTAMP_NTZ` when `spark.sql.timestampType` is `TIMESTAMP_NTZ`. |
+| `TIMESTAMP_NTZ` | Stable | Iceberg `timestamp`. |
+| `TIME`, `TIME(6)` | Experimental | Iceberg `time`. `TIME(0)` and `TIME(3)` cannot be stored in Iceberg, and precisions 1, 2, 4 and 5 are rejected. |
+| `INTERVAL YEAR TO MONTH`, `INTERVAL DAY TO SECOND` | Stable | Queries only. Iceberg has no interval type. |
+| `ARRAY<T>`, `MAP<K, V>`, `STRUCT<...>` | Stable | Iceberg `list`, `map` and `struct`. |
+| `VARIANT` | Experimental | Iceberg `variant`. Needs a table with `'format-version' = '3'`. |
+| `GEOMETRY`, `GEOGRAPHY` | Not implemented | In queries, WKB with the SRID. A table column is stored as Iceberg `binary` and loses its type. Iceberg `geometry` and `geography` columns read as `BINARY`. |
+| `VOID` | Experimental | Iceberg `unknown`. Needs a table with `'format-version' = '3'`. |
+| User-defined types | Work in progress | A PySpark or Scala user-defined type is planned as its `sqlType`. A client sees the user-defined type only if its own session supplied that type. Otherwise, as for columns from files, tables or other sessions' views, it sees the `sqlType`. |

@@ -1,0 +1,29 @@
+[package]
+name = "lakeserve-logical-optimizer"
+version = { workspace = true }
+description = "Logical analyzer and optimizer rules for Spark semantics"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-function = { path = "../lakeserve-function" }
+lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
+
+arrow = { workspace = true }
+chrono = { workspace = true }
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-expr = { workspace = true }
+itertools = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,394 @@
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Encodings of a data file's integer and byte array columns, chosen from the file's first batch.
+//!
+//! Each Parquet INT32 and INT64 column without a configured encoding takes whichever of
+//! dictionary, delta and plain encoding is smallest for the first batch, so a column of unique
+//! ordered values never starts its row groups with a dictionary it then abandons. Columns the
+//! batch cannot tell about, and all of them without one, fall back from the dictionary to
+//! DELTA_BINARY_PACKED, which readers decode inside v1 data pages.
+//!
+//! A byte array column keeps its dictionary unless its first batch is no larger plain before
+//! compression: a column of mostly distinct strings would otherwise fill the dictionary to its
+//! size limit in every row group before falling back, where parquet-java gives up after the first
+//! page.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, Int64Type, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
+use parquet::basic::{Compression, Encoding, Type as PhysicalType};
+use parquet::file::properties::WriterProperties;
+use parquet::schema::types::SchemaDescriptor;
+
+use crate::operations::write::compression::written_size;
+
+/// Rows of the first batch the choice reads, bounding its cost per file.
+const SAMPLE_ROWS: usize = 1 << 16;
+/// Rows of the first batch a byte array column is written out of, with and without a dictionary,
+/// bounding the choice's cost per file.
+const TRIAL_ROWS: usize = 1 << 14;
+/// The rows of a first batch below which byte array columns keep their dictionary: too few values
+/// to tell how many distinct ones a row group holds.
+const MIN_TRIAL_ROWS: usize = 4096;
+
+/// `props` with an encoding for every integer column of `schema` that has none, chosen from
+/// `sample` if given.
+pub(crate) fn integer_encodings(
+    props: WriterProperties,
+    schema: &SchemaDescriptor,
+    sample: Option<&RecordBatch>,
+) -> WriterProperties {
+    let sample = sample.map(|batch| batch.slice(0, batch.num_rows().min(SAMPLE_ROWS)));
+    let columns = schema
+        .columns()
+        .iter()
+        .filter(|column| props.encoding(column.path()).is_none())
+        .filter_map(|column| match column.physical_type() {
+            PhysicalType::INT32 => Some((column, 4)),
+            PhysicalType::INT64 => Some((column, 8)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if columns.is_empty() {
+        return props;
+    }
+    let mut builder = props.into_builder();
+    for (column, width) in columns {
+        let path = column.path().clone();
+        let values = match path.parts() {
+            [name] if column.max_rep_level() == 0 => sample
+                .as_ref()
+                .and_then(|batch| batch.column_by_name(name))
+                .and_then(|array| integer_values(array.as_ref()))
+                .filter(|values| !values.is_empty()),
+            _ => None,
+        };
+        builder = match values {
+            Some(values) => {
+                let sizes = EncodedSizes::of(&values, width);
+                builder
+                    .set_column_dictionary_enabled(path.clone(), sizes.prefers_dictionary())
+                    .set_column_encoding(path, sizes.fallback())
+            }
+            None => builder.set_column_encoding(path, Encoding::DELTA_BINARY_PACKED),
+        };
+    }
+    builder.build()
+}
+
+/// `props` without a dictionary for each top-level byte array column of `schema` whose first
+/// [`TRIAL_ROWS`] values in `sample` are no larger plain than dictionary-encoded, before
+/// compression.
+pub(crate) fn byte_array_dictionaries(
+    props: WriterProperties,
+    schema: &SchemaDescriptor,
+    sample: Option<&RecordBatch>,
+) -> WriterProperties {
+    let Some(sample) = sample.filter(|batch| batch.num_rows() >= MIN_TRIAL_ROWS) else {
+        return props;
+    };
+    let plain = schema
+        .columns()
+        .iter()
+        .filter(|column| {
+            column.physical_type() == PhysicalType::BYTE_ARRAY
+                && column.max_rep_level() == 0
+                && props.dictionary_enabled(column.path())
+        })
+        .filter_map(|column| {
+            let path = column.path();
+            let [name] = path.parts() else {
+                return None;
+            };
+            let field = sample.schema().field_with_name(name).ok()?.clone();
+            let trial = trial_batch(field, sample.column_by_name(name)?)?;
+            let size = |dictionary: bool| {
+                let props = props
+                    .clone()
+                    .into_builder()
+                    .set_column_dictionary_enabled(path.clone(), dictionary)
+                    .set_column_compression(path.clone(), Compression::UNCOMPRESSED)
+                    .build();
+                written_size(props, &trial)
+            };
+            (size(true)? >= size(false)?).then(|| path.clone())
+        })
+        .collect::<Vec<_>>();
+    if plain.is_empty() {
+        return props;
+    }
+    plain
+        .into_iter()
+        .fold(props.into_builder(), |builder, path| {
+            builder.set_column_dictionary_enabled(path, false)
+        })
+        .build()
+}
+
+/// A batch of the first [`TRIAL_ROWS`] values of `array`, the column `field`.
+fn trial_batch(field: Field, array: &ArrayRef) -> Option<RecordBatch> {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![field])),
+        vec![array.slice(0, array.len().min(TRIAL_ROWS))],
+    )
+    .ok()
+}
+
+/// The non-null values of an array stored as a Parquet integer, as `i64`.
+fn integer_values(array: &dyn Array) -> Option<Vec<i64>> {
+    let values: Int64Array = match array.data_type() {
+        DataType::Decimal128(..) => array
+            .as_primitive::<Decimal128Type>()
+            .unary(|value| value as i64),
+        _ => cast(array, &DataType::Int64)
+            .ok()?
+            .as_primitive::<Int64Type>()
+            .clone(),
+    };
+    Some(values.iter().flatten().collect())
+}
+
+/// Bytes of a run of integer values under each encoding, before compression.
+#[derive(Debug, PartialEq, Eq)]
+struct EncodedSizes {
+    dictionary: usize,
+    delta: usize,
+    plain: usize,
+}
+
+impl EncodedSizes {
+    fn of(values: &[i64], width: usize) -> Self {
+        let distinct = values.iter().collect::<HashSet<_>>().len();
+        let index_bits = bit_width(distinct.saturating_sub(1) as u64);
+        Self {
+            dictionary: distinct * width + (values.len() * index_bits).div_ceil(8),
+            delta: delta_size(values),
+            plain: values.len() * width,
+        }
+    }
+
+    /// Whether the dictionary is no larger than either alternative.
+    fn prefers_dictionary(&self) -> bool {
+        self.dictionary <= self.delta.min(self.plain)
+    }
+
+    /// The encoding of values the dictionary does not take.
+    fn fallback(&self) -> Encoding {
+        if self.delta <= self.plain {
+            Encoding::DELTA_BINARY_PACKED
+        } else {
+            Encoding::PLAIN
+        }
+    }
+}
+
+/// Bytes of DELTA_BINARY_PACKED for `values`: blocks of 128 deltas in miniblocks of 32, each
+/// miniblock packed at the bit width of its largest delta above the block's minimum.
+fn delta_size(values: &[i64]) -> usize {
+    let deltas = values
+        .windows(2)
+        .map(|pair| pair[1].wrapping_sub(pair[0]))
+        .collect::<Vec<_>>();
+    let blocks = deltas
+        .chunks(128)
+        .map(|block| {
+            let min = block.iter().copied().min().unwrap_or_default();
+            let miniblocks = block
+                .chunks(32)
+                .map(|miniblock| {
+                    let max = miniblock
+                        .iter()
+                        .map(|delta| delta.wrapping_sub(min) as u64)
+                        .max()
+                        .unwrap_or_default();
+                    32 * bit_width(max) / 8
+                })
+                .sum::<usize>();
+            // The block's minimum delta as a varint and one bit width per miniblock.
+            miniblocks + 10 + 4
+        })
+        .sum::<usize>();
+    blocks + 20
+}
+
+fn bit_width(value: u64) -> usize {
+    (u64::BITS - value.leading_zeros()) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{
+        ArrayRef, Date32Array, Decimal128Array, Int32Array, StringArray,
+    };
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion_common::Result;
+    use parquet::arrow::ArrowSchemaConverter;
+    use parquet::schema::types::ColumnPath;
+
+    use super::*;
+
+    fn choose(column: ArrayRef) -> Result<(bool, Option<Encoding>)> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "c",
+            column.data_type().clone(),
+            true,
+        )]));
+        let descriptor = ArrowSchemaConverter::new().convert(&schema)?;
+        let batch = RecordBatch::try_new(schema, vec![column])?;
+        let props = integer_encodings(WriterProperties::default(), &descriptor, Some(&batch));
+        let path = ColumnPath::from("c");
+        Ok((props.dictionary_enabled(&path), props.encoding(&path)))
+    }
+
+    #[test]
+    fn ordered_unique_values_skip_the_dictionary() -> Result<()> {
+        let ids = Int64Array::from_iter_values((0..10_000).map(|i| 1_000 + i * 1_827));
+        assert_eq!(
+            choose(Arc::new(ids))?,
+            (false, Some(Encoding::DELTA_BINARY_PACKED))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn few_distinct_values_keep_the_dictionary() -> Result<()> {
+        let values = Int32Array::from_iter_values((0..10_000).map(|i| (i * 7_919) % 100));
+        assert_eq!(
+            choose(Arc::new(values))?,
+            (true, Some(Encoding::DELTA_BINARY_PACKED))
+        );
+        Ok(())
+    }
+
+    /// SplitMix64, for values without order or repetition.
+    fn mix(i: u64) -> i64 {
+        let z = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as i64
+    }
+
+    #[test]
+    fn random_values_stay_plain() -> Result<()> {
+        let values = Int64Array::from_iter_values((0..10_000).map(mix));
+        assert_eq!(choose(Arc::new(values))?, (false, Some(Encoding::PLAIN)));
+        Ok(())
+    }
+
+    #[test]
+    fn dates_and_decimals_are_integers() -> Result<()> {
+        let dates = Date32Array::from_iter_values(0..10_000);
+        assert_eq!(
+            choose(Arc::new(dates))?,
+            (false, Some(Encoding::DELTA_BINARY_PACKED))
+        );
+        let amounts = Decimal128Array::from_iter_values((0..10_000).map(|i| i * 100))
+            .with_precision_and_scale(18, 2)?;
+        assert_eq!(
+            choose(Arc::new(amounts))?,
+            (false, Some(Encoding::DELTA_BINARY_PACKED))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn integers_without_values_fall_back_to_delta() -> Result<()> {
+        let nulls = Int64Array::from(vec![None; 100]);
+        assert_eq!(
+            choose(Arc::new(nulls))?,
+            (true, Some(Encoding::DELTA_BINARY_PACKED))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_sample_integers_fall_back_to_delta() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("c", DataType::Int64, false)]);
+        let descriptor = ArrowSchemaConverter::new().convert(&schema)?;
+        let props = integer_encodings(WriterProperties::default(), &descriptor, None);
+        let path = ColumnPath::from("c");
+        assert!(props.dictionary_enabled(&path));
+        assert_eq!(props.encoding(&path), Some(Encoding::DELTA_BINARY_PACKED));
+        Ok(())
+    }
+
+    #[test]
+    fn configured_encodings_are_kept() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("c", DataType::Int64, false)]);
+        let descriptor = ArrowSchemaConverter::new().convert(&schema)?;
+        let props = WriterProperties::builder()
+            .set_encoding(Encoding::PLAIN)
+            .build();
+        let props = integer_encodings(props, &descriptor, None);
+        assert_eq!(
+            props.encoding(&ColumnPath::from("c")),
+            Some(Encoding::PLAIN)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_strings_skip_the_dictionary_and_repeated_ones_keep_it() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("comment", DataType::Utf8, false),
+            Field::new("clerk", DataType::Utf8, false),
+        ]));
+        let comments = StringArray::from_iter_values(
+            (0..20_000u64)
+                .map(|i| format!("{:x} carefully final deposits {:x}", mix(i), mix(i + 1))),
+        );
+        let clerks = StringArray::from_iter_values(
+            (0..20_000u64).map(|i| format!("Clerk#{:09}", mix(i) as u64 % 1_000)),
+        );
+        let descriptor = ArrowSchemaConverter::new().convert(&schema)?;
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(comments), Arc::new(clerks)])?;
+        let props = byte_array_dictionaries(WriterProperties::default(), &descriptor, Some(&batch));
+        assert!(!props.dictionary_enabled(&ColumnPath::from("comment")));
+        assert!(props.dictionary_enabled(&ColumnPath::from("clerk")));
+        Ok(())
+    }
+
+    #[test]
+    fn few_distinct_strings_keep_the_dictionary_however_well_they_compress() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "status",
+            DataType::Utf8,
+            false,
+        )]));
+        let statuses = StringArray::from_iter_values(
+            (0..20_000u64).map(|i| ["F", "O"][(i / 7_000) as usize % 2]),
+        );
+        let descriptor = ArrowSchemaConverter::new().convert(&schema)?;
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(statuses)])?;
+        let zstd = WriterProperties::builder()
+            .set_compression(parquet::basic::Compression::ZSTD(
+                parquet::basic::ZstdLevel::try_new(3)?,
+            ))
+            .build();
+        let props = byte_array_dictionaries(zstd, &descriptor, Some(&batch));
+        assert!(props.dictionary_enabled(&ColumnPath::from("status")));
+        Ok(())
+    }
+
+    #[test]
+    fn nulls_are_not_values() {
+        let values = Int64Array::from(vec![Some(1), None, Some(2), None, Some(3)]);
+        assert_eq!(integer_values(&values), Some(vec![1, 2, 3]));
+    }
+}

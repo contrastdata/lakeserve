@@ -1,0 +1,393 @@
+// Control messages of the Lakeserve mesh. Data frames carry Arrow IPC messages directly.
+syntax = "proto3";
+
+package lakeserve.mesh;
+
+message Hello {
+  bytes nonce = 1;
+  // HMAC-SHA256 over ("server" | client nonce | server nonce); empty in the client's hello.
+  bytes proof = 2;
+}
+
+message HelloAck {
+  // HMAC-SHA256 over ("client" | server nonce | client nonce).
+  bytes proof = 1;
+}
+
+message Register {
+  string worker_id = 1;
+  // Where other nodes reach this worker's mesh port.
+  string address = 2;
+  uint32 cores = 3;
+  // A digest of how this build hashes rows and talks to peers; workers exchange rows only if
+  // theirs agree.
+  uint64 build_fingerprint = 4;
+  // How many coordinators the worker serves; read as at least one.
+  uint32 coordinators = 5;
+  // The bytes of the worker's query memory pool; zero if it has no limit, or the worker does not
+  // say.
+  uint64 memory_limit = 6;
+  // The bytes its queries may spill; zero if they do not spill, or the worker does not say.
+  uint64 spill_bytes = 7;
+  // The bytes of its disk block cache; zero without one.
+  uint64 disk_cache_bytes = 8;
+}
+
+message Registered {
+  uint64 membership_version = 1;
+}
+
+message Heartbeat {
+  // Absent on a liveness-only heartbeat.
+  WorkerRouting routing = 1;
+}
+
+message WorkerRouting {
+  // Outstanding core-equivalents from other coordinators. The recipient counts its own dispatches.
+  uint32 other_running = 1;
+  repeated CachedBuild builds = 2;
+}
+
+message CachedBuild {
+  bytes key = 1;
+  uint64 build_micros = 2;
+  uint64 resident_bytes = 3;
+}
+
+message ErrorMessage {
+  // Whether the work may run elsewhere: the producer or its node was lost.
+  bool retryable = 1;
+  string message = 2;
+  ErrorKind kind = 3;
+}
+
+// What failed work ran into, where its consumer acts on it.
+enum ErrorKind {
+  ERROR_KIND_UNSPECIFIED = 0;
+  // The work ran out of memory.
+  ERROR_KIND_RESOURCES_EXHAUSTED = 1;
+}
+
+// Asks a worker to run a task, streaming its output on the frame's stream, and the stages that
+// feed other workers through exchanges. One per worker per query.
+message StartTask {
+  string query_id = 1;
+  // The task's stage, encoded with the remote physical plan codec, its extension nodes as
+  // StageNodes. It has one output partition.
+  bytes plan = 2;
+  // 0 for the first run, 1 for a rerun.
+  uint32 attempt = 3;
+  // Stages whose output this worker partitions and sends to other workers.
+  repeated ShuffleStage producers = 4;
+  // For each exchange read by the plans of this request: which partitions this worker reads.
+  repeated ShuffleInput inputs = 5;
+  // Where to reach the workers of the query.
+  repeated Peer peers = 6;
+  // Runtime filters this worker builds from what it reads of an exchange.
+  repeated RuntimeFilterBuild filter_builds = 7;
+  // Runtime filters this worker's producer stages apply.
+  repeated RuntimeFilterUse filter_uses = 8;
+  // What planning read of the few files a narrowed lookup scans.
+  repeated PlannedFile planned_files = 9;
+  // The session options that differ from their defaults, by key, and those without a value
+  // whose defaults have one; the worker runs the query with them.
+  map<string, string> options = 10;
+  repeated string unset_options = 11;
+  // The table versions of the files the task's own stage scans, so that it observes the rows
+  // its scans and joins output for the coordinator's history; none if the coordinator keeps
+  // none.
+  repeated FileTable file_tables = 12;
+  // The rows of the build sides that join pruning evaluated first and that the plans of this
+  // query on this worker read by reference (SharedBuildNode): sent with the first request of the
+  // query to each worker that reads them, and kept there until the query ends.
+  repeated SharedBuild shared_builds = 13;
+  // Coordinator identities of hash builds, in stage traversal order. Empty slots are unknown.
+  repeated bytes routing_builds = 14;
+  // How the query runs, which the worker runs the request's stages with.
+  QueryPolicy policy = 15;
+  // What the task's own stage is of the query.
+  TaskRole role = 16;
+}
+
+// How a query runs, wherever its operators run: the coordinator's QueryPolicy.
+message QueryPolicy {
+  // The query runs again, alone, after running out of memory: its operators spill what they
+  // would otherwise fail for.
+  bool memory_retry = 1;
+  // The worker runs the query in the background, at a lower priority than short ones.
+  bool background = 2;
+  // The query runs for EXPLAIN ANALYZE: each stage of the request reports what its operators
+  // measured to the coordinator once it ends, as a StageMetrics frame.
+  bool analyze = 3;
+}
+
+// What a task's own stage is of its query.
+enum TaskRole {
+  TASK_ROLE_UNSPECIFIED = 0;
+  // The whole query, on this worker alone: it accounts for one core of the worker.
+  TASK_ROLE_WHOLE = 1;
+  // One stage of a query spread over workers: it occupies the worker.
+  TASK_ROLE_STAGE = 2;
+}
+
+// The rows of a build side evaluated first, keyed within its query.
+message SharedBuild {
+  uint64 id = 1;
+  // An Arrow IPC stream of the rows.
+  bytes rows = 2;
+}
+
+// The Iceberg snapshot or object identity of a file in a worker scan.
+message FileTable {
+  string location = 1;
+  TableVersion table = 2;
+  string store = 3;
+  optional string e_tag = 4;
+  optional string version = 5;
+}
+
+message TableVersion {
+  // The table's identity: its UUID, or its location.
+  string table = 1;
+  int64 snapshot = 2;
+  optional uint64 rows = 3;
+}
+
+// What a stage that a worker ran observed of the rows of its scans and joins, for the
+// coordinator's history of row counts.
+message StageObservations {
+  string query_id = 1;
+  uint32 attempt = 2;
+  // The exchange the stage produces, or 0 for a task's own stage.
+  uint32 exchange = 3;
+  // Whether the stage ran to its end; if not, its rows are lower bounds.
+  bool complete = 4;
+  repeated StageObservation observations = 5;
+}
+
+// What the operators of a stage that a worker ran measured, for EXPLAIN ANALYZE.
+message StageMetrics {
+  string query_id = 1;
+  uint32 attempt = 2;
+  // The exchange the stage produces, or 0 for a task's own stage.
+  uint32 exchange = 3;
+  // Whether the stage ran to its end; if not, it was stopped, as at a limit.
+  bool complete = 4;
+  // The stage as it ran on the worker, with its operators' metrics.
+  string plan = 5;
+}
+
+message StageObservation {
+  uint64 key = 1;
+  uint64 rows = 2;
+  bool exact = 3;
+  repeated TableVersion tables = 4;
+  // A digest of the file ranges the operator read: tasks that read the same ones ran the same
+  // work, such as a broadcast join's build side, and count once.
+  uint64 files = 5;
+  // The keys of the leaves the key joins: one for a leaf.
+  repeated uint64 leaves = 6;
+}
+
+// A node of a stage's plan that DataFusion's plan encoding leaves to its extension codec.
+message StageNode {
+  oneof kind {
+    // A node of the remote physical plan codec, as it encodes it.
+    bytes remote = 1;
+    RowFetchNode row_fetch = 2;
+    WindowGroupLimitNode window_group_limit = 3;
+    SharedBuildNode shared_build = 4;
+    GroupLimitNode group_limit = 5;
+  }
+}
+
+// Passes on the rows of the first groups of an aggregation under a limit without an ordering:
+// those that a query of their keys returned before the stage ran, or in a plan that runs whole on
+// one worker, those its partitions see first.
+message GroupLimitNode {
+  // The grouped expressions, each an encoded DataFusion `PhysicalExprNode`.
+  repeated bytes groups = 1;
+  // The most groups whose rows it passes on.
+  uint64 limit = 2;
+  // The keys of the admitted groups, a column per grouped expression, as an Arrow IPC stream;
+  // absent in a plan that EXPLAIN shows before the query of the keys runs, and with `as_seen`.
+  optional bytes keys = 3;
+  // Whether it admits the groups its partitions see, in the one process that runs them all.
+  bool as_seen = 4;
+  // With `as_seen`, the dynamic filters it hands the scans below, each an encoded DataFusion
+  // `PhysicalExprNode`, which decode as the scans' own.
+  repeated bytes scan_filters = 5;
+}
+
+// Drops the rows that cannot be among the first `limit` of their window partition.
+message WindowGroupLimitNode {
+  // The PARTITION BY expressions, each an encoded DataFusion `PhysicalExprNode`.
+  repeated bytes partition_by = 1;
+  // The ORDER BY, each an encoded DataFusion `PhysicalSortExprNode`.
+  repeated bytes order_by = 2;
+  uint64 limit = 3;
+  // Whether the bound counts distinct ordering values (DENSE_RANK) rather than rows.
+  bool distinct_values = 4;
+  // Whether it sits below the exchange that feeds the window's sort, rather than below the sort.
+  bool below_exchange = 5;
+  // The input rows each stream sees before it may give up for dropping too little.
+  uint64 probe_rows = 6;
+}
+
+// Reads the rows of a build side that the worker received beside the query's tasks
+// (StartTask.shared_builds), by its id.
+message SharedBuildNode {
+  uint64 id = 1;
+  // The scan of the rows as the plan declares it, without its rows: its schema and orderings.
+  bytes placeholder = 2;
+}
+
+// Reads the columns its input left out of the rows of its input.
+message RowFetchNode {
+  // The Parquet scan of the columns to read, as a stage's plan.
+  bytes source = 1;
+  // The positions in the output of the input's columns.
+  repeated uint64 kept = 2;
+}
+
+// A file planning read: its object, its Parquet metadata and byte ranges.
+message PlannedFile {
+  // The object store's URL and the object's location in it.
+  string url = 1;
+  string location = 2;
+  uint64 size = 3;
+  // The modification time in nanoseconds since the epoch.
+  int64 last_modified_nanos = 4;
+  optional string e_tag = 5;
+  // The Parquet footer metadata, page index included.
+  bytes metadata = 6;
+  repeated PlannedRead reads = 7;
+}
+
+message PlannedRead {
+  uint64 start = 1;
+  bytes data = 2;
+}
+
+// A runtime filter this worker builds from its partitions of a hash join's build side, for the
+// producers of the probe side's `exchange`. The join is the `join`-th hash join, in pre-order, of
+// the task's stage (`stage` 0) or of the stage producing exchange `stage`.
+message RuntimeFilterBuild {
+  uint32 exchange = 1;
+  repeated string producers = 2;
+  // This worker's index among the workers that own the exchanges' partitions.
+  uint32 owner = 3;
+  // How many workers own the exchanges' partitions.
+  uint32 owners = 4;
+  uint32 stage = 5;
+  uint32 join = 6;
+  // The most keys a filter worth sending holds.
+  uint64 max_keys = 7;
+  // The filter's number among the filters of `exchange`.
+  uint32 filter = 8;
+  // The join collects its whole build side on every worker, so only this worker's producers
+  // apply the filter.
+  bool local = 9;
+  // The producers apply the filter in their scans (`RuntimeFilterUse.scan_filter`), which test
+  // the summaries of its keys against their row groups: the build summarizes its keys.
+  bool summarize = 10;
+}
+
+// A runtime filter the producers of `exchange` apply once the parts of all its `owners` have
+// arrived, each row against the part of its partition's owner.
+message RuntimeFilterUse {
+  uint32 exchange = 1;
+  uint32 owners = 2;
+  uint32 filter = 3;
+  // The columns of the exchange's rows the filter checks; none for the exchange's hash keys.
+  repeated uint32 key_columns = 4;
+  // The id of the dynamic filter of the join, in the producer's scans, that the filter fills
+  // before they read: the join's keys as the scans see them. None for none.
+  optional uint64 scan_filter = 5;
+  // How long the producer waits for the filter before its scans read, in milliseconds.
+  uint64 scan_wait_ms = 6;
+}
+
+// One owner's part of a runtime filter: a Bloom filter of the build keys it read.
+message RuntimeFilterPart {
+  string query_id = 1;
+  uint32 attempt = 2;
+  // The probe side's exchange.
+  uint32 exchange = 3;
+  uint32 owner = 4;
+  uint32 owners = 5;
+  uint32 bits_log2 = 6;
+  // The filter's bits, as little-endian 64-bit words: those of chunk `chunk` of `chunks` equal
+  // chunks, since a frame carries a large filter only in parts. 0 chunks means 1.
+  bytes words = 7;
+  uint32 filter = 8;
+  uint32 chunk = 9;
+  uint32 chunks = 10;
+}
+
+message ShuffleStage {
+  uint32 exchange = 1;
+  // The stage, encoded like StartTask.plan; its output partitions are all sent.
+  bytes plan = 2;
+  // The hash partitioning expressions over the stage's output, each encoded.
+  repeated bytes hash_exprs = 3;
+  uint32 partition_count = 4;
+  // As StartTask.file_tables, for this stage.
+  repeated FileTable file_tables = 5;
+  // As StartTask.routing_builds, for this producer.
+  repeated bytes routing_builds = 6;
+}
+
+message ShuffleInput {
+  uint32 exchange = 1;
+  // The exchange partitions this worker reads, in the order of its reader's partitions.
+  repeated uint32 partitions = 2;
+  // The workers that produce the exchange.
+  repeated string producers = 3;
+  uint32 partition_count = 4;
+  // The fingerprint of the exchange's rows, by the plan that feeds it over all the files it
+  // reads and by how they are partitioned, or empty if they have none: a worker keys by it what
+  // it keeps of what it computes from its partitions, for later queries.
+  bytes fingerprint = 5;
+  // Whether the rows are the states of an aggregation that a stage reading them finishes.
+  bool partial = 6;
+  // The runtime filters that the producers apply to the rows, each by the id that tells it
+  // from the others of its query. A reader of filtered rows has a fingerprint only under the
+  // join that builds the filter: which rows pass depends on when the filter arrives.
+  repeated uint64 filters = 7;
+}
+
+message Peer {
+  string worker_id = 1;
+  string address = 2;
+}
+
+// Stops whatever a worker still runs for a query that ended on the coordinator; stages can
+// outlive their task.
+message EndQuery {
+  string query_id = 1;
+}
+
+// Asks a worker to fill its block cache with the ranges it owns of data files that a commit
+// added, so that the first scans of them read from its cache.
+message WarmFiles {
+  repeated WarmFile files = 1;
+}
+
+message WarmFile {
+  // The URL of the object store, such as `s3://bucket`.
+  string store = 1;
+  string location = 2;
+  uint64 size = 3;
+  // The byte ranges to read, as start and end pairs.
+  repeated uint64 bounds = 4;
+}
+
+// Opens a stream for one partition of an exchange, from its producer to the reading worker.
+message ShuffleRead {
+  string query_id = 1;
+  uint32 attempt = 2;
+  uint32 exchange = 3;
+  uint32 partition = 4;
+  uint32 partition_count = 5;
+}

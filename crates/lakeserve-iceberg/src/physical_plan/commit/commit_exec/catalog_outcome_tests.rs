@@ -1,0 +1,551 @@
+//! A commit that the catalog refuses deletes the files its write wrote only once the table, read
+//! again, is known not to have the commit's snapshot: a catalog can refuse a resend whose first
+//! request took effect. Only a catalog without the table tells that; a table that cannot be read,
+//! or whose catalog answers without its metadata location, keeps the files, and the error says
+//! that the write may have been committed.
+#![expect(clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bytes::Bytes;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::TryStreamExt;
+use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
+use lakeserve_catalog::lakehouse::{LakehouseCommitOutcome, LakehouseCommitRequest};
+use lakeserve_catalog::manager::{CatalogManager, CatalogManagerOptions};
+use lakeserve_catalog::provider::{
+    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
+    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+};
+use lakeserve_common_datafusion::catalog::{
+    CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus, LakehouseAuthority,
+    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
+    ScanAuthority, TableKind, TableStatus,
+};
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use url::Url;
+
+use super::IcebergCommitExec;
+use crate::io::StoreContext;
+use crate::operations::SnapshotUpdateKind;
+use crate::operations::bootstrap::{NewTableMetadataStyle, bootstrap_empty_table_metadata};
+use crate::operations::staged::StagedTable;
+use crate::physical_plan::action_schema::{
+    CommitMeta, encode_add_data_files, encode_commit_meta, iceberg_action_schema,
+};
+use crate::spec::metadata::table_metadata::SnapshotLog;
+use crate::spec::snapshots::{MAIN_BRANCH, SnapshotBuilder, SnapshotReference, SnapshotRetention};
+use crate::spec::types::{NestedField, PrimitiveType, Type};
+use crate::spec::{
+    DataContentType, DataFile, DataFileFormat, Operation, PartitionSpec, Schema as IcebergSchema,
+    TableMetadata, TableRequirement,
+};
+use crate::table::metadata_loader::encode_metadata_file;
+
+const TABLE: &str = "s3://bucket/table/";
+const DATA_FILE: &str = "s3://bucket/table/data/a.parquet";
+
+/// How the catalog answers about the table once it has refused a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterRefusal {
+    /// As before, with the table's metadata location.
+    Answers,
+    /// With the table, but not its metadata location.
+    AnswersWithoutLocation,
+    /// That it cannot load tables.
+    NotSupported,
+    /// That it has no such table.
+    NotFound,
+    /// Not at all.
+    Fails,
+}
+
+impl AfterRefusal {
+    /// Whether the answer tells whether the table has the commit's snapshot.
+    fn tells(self) -> bool {
+        matches!(self, Self::Answers | Self::NotFound)
+    }
+}
+
+/// A catalog of table `c.d.t`, which refuses every commit to it as a conflict, and then answers
+/// about the table as `after_refusal` says.
+struct RefusingCatalog {
+    metadata_location: String,
+    after_refusal: AfterRefusal,
+    refused: AtomicBool,
+}
+
+impl RefusingCatalog {
+    fn status(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+        let answer = if self.refused.load(Ordering::SeqCst) {
+            self.after_refusal
+        } else {
+            AfterRefusal::Answers
+        };
+        let properties = match answer {
+            AfterRefusal::Answers => vec![(
+                "metadata_location".to_string(),
+                self.metadata_location.clone(),
+            )],
+            AfterRefusal::AnswersWithoutLocation => vec![],
+            AfterRefusal::NotSupported => {
+                return Err(CatalogError::NotSupported(
+                    "loading a table for a commit".to_string(),
+                ));
+            }
+            AfterRefusal::NotFound => {
+                return Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ));
+            }
+            AfterRefusal::Fails => {
+                return Err(CatalogError::External(
+                    "the catalog did not answer".to_string(),
+                ));
+            }
+        };
+        Ok(TableStatus {
+            catalog: Some("c".to_string()),
+            database: database.clone().into(),
+            name: table.to_string(),
+            kind: TableKind::Table {
+                columns: vec![],
+                comment: None,
+                constraints: vec![],
+                location: Some(TABLE.to_string()),
+                format: "iceberg".to_string(),
+                partition_by: vec![],
+                sort_by: vec![],
+                bucket_by: None,
+                properties,
+                is_external: true,
+            },
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl CatalogProvider for RefusingCatalog {
+    fn get_name(&self) -> &str {
+        "c"
+    }
+
+    async fn create_database(
+        &self,
+        _database: &Namespace,
+        _options: CreateDatabaseOptions,
+    ) -> CatalogResult<DatabaseStatus> {
+        unreachable!()
+    }
+
+    async fn get_database(&self, _database: &Namespace) -> CatalogResult<DatabaseStatus> {
+        unreachable!()
+    }
+
+    async fn list_databases(
+        &self,
+        _prefix: Option<&Namespace>,
+    ) -> CatalogResult<Vec<DatabaseStatus>> {
+        unreachable!()
+    }
+
+    async fn drop_database(
+        &self,
+        _database: &Namespace,
+        _options: DropDatabaseOptions,
+    ) -> CatalogResult<()> {
+        unreachable!()
+    }
+
+    async fn create_table(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _options: CreateTableOptions,
+    ) -> CatalogResult<TableStatus> {
+        unreachable!()
+    }
+
+    async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+        self.status(database, table)
+    }
+
+    async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+        unreachable!()
+    }
+
+    async fn drop_table(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _options: DropTableOptions,
+    ) -> CatalogResult<()> {
+        unreachable!()
+    }
+
+    /// Refuses a metadata location update, as a catalog whose pointer moved does.
+    async fn alter_table(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _options: AlterTableOptions,
+    ) -> CatalogResult<()> {
+        self.refused.store(true, Ordering::SeqCst);
+        Err(CatalogError::Conflict(
+            "the metadata location moved".to_string(),
+        ))
+    }
+
+    async fn commit_lakehouse_table(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _request: LakehouseCommitRequest,
+    ) -> CatalogResult<LakehouseCommitOutcome> {
+        self.refused.store(true, Ordering::SeqCst);
+        Ok(LakehouseCommitOutcome::RetryableConflict {
+            message: "the table changed".to_string(),
+        })
+    }
+
+    async fn create_view(
+        &self,
+        _database: &Namespace,
+        _view: &str,
+        _options: CreateViewOptions,
+    ) -> CatalogResult<TableStatus> {
+        unreachable!()
+    }
+
+    async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
+        unreachable!()
+    }
+
+    async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+        unreachable!()
+    }
+
+    async fn drop_view(
+        &self,
+        _database: &Namespace,
+        _view: &str,
+        _options: DropViewOptions,
+    ) -> CatalogResult<()> {
+        unreachable!()
+    }
+}
+
+/// Table `TABLE` in a store, with a data file that a write wrote to it.
+struct Fixture {
+    store: Arc<dyn ObjectStore>,
+    /// The location of the table's metadata file.
+    metadata_location: String,
+    metadata: TableMetadata,
+    properties: Vec<(String, String)>,
+}
+
+/// The table, which has a current snapshot if `with_snapshot`, and retries a commit `retries`
+/// times.
+async fn table(with_snapshot: bool, retries: u32) -> Fixture {
+    let properties = table_properties(retries);
+    let table_url = Url::parse(TABLE).expect("table URL");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store_ctx = StoreContext::new(Arc::clone(&store), &table_url).expect("store context");
+    let schema = IcebergSchema::builder()
+        .with_fields([Arc::new(NestedField::required(
+            1,
+            "id",
+            Type::Primitive(PrimitiveType::Int),
+        ))])
+        .build()
+        .expect("schema");
+    let bootstrap = bootstrap_empty_table_metadata(
+        &table_url,
+        &store_ctx,
+        schema.clone(),
+        PartitionSpec::unpartitioned_spec(),
+        &properties,
+        NewTableMetadataStyle::Hadoop,
+    )
+    .await
+    .expect("table metadata");
+    let mut metadata = bootstrap.table_metadata;
+    if with_snapshot {
+        let snapshot = SnapshotBuilder::new()
+            .with_snapshot_id(17)
+            .with_sequence_number(1)
+            .with_timestamp_ms(123)
+            .with_manifest_list("")
+            .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
+            .with_schema_id(schema.schema_id())
+            .build()
+            .expect("current snapshot");
+        metadata.last_sequence_number = snapshot.sequence_number();
+        metadata.current_snapshot_id = Some(snapshot.snapshot_id());
+        metadata.snapshot_log = vec![SnapshotLog {
+            timestamp_ms: snapshot.timestamp_ms,
+            snapshot_id: snapshot.snapshot_id(),
+        }];
+        metadata.refs.insert(
+            MAIN_BRANCH.to_string(),
+            SnapshotReference {
+                snapshot_id: snapshot.snapshot_id(),
+                retention: SnapshotRetention::Branch {
+                    min_snapshots_to_keep: None,
+                    max_snapshot_age_ms: None,
+                    max_ref_age_ms: None,
+                },
+            },
+        );
+        metadata.snapshots = vec![snapshot];
+        let json = metadata.to_json().expect("metadata JSON");
+        let bytes = Bytes::from(
+            encode_metadata_file(&bootstrap.metadata_file, &json).expect("metadata bytes"),
+        );
+        store_ctx
+            .prefixed
+            .put(
+                &Path::from(bootstrap.metadata_file.as_str()),
+                PutPayload::from(bytes),
+            )
+            .await
+            .expect("metadata with a snapshot");
+    }
+    store
+        .put(
+            &Path::from("table/data/a.parquet"),
+            PutPayload::from_static(b"parquet"),
+        )
+        .await
+        .expect("data file");
+    Fixture {
+        store,
+        metadata_location: format!("{TABLE}{}", bootstrap.metadata_file),
+        metadata,
+        properties,
+    }
+}
+
+fn table_properties(retries: u32) -> Vec<(String, String)> {
+    vec![
+        ("format-version".to_string(), "2".to_string()),
+        ("commit.retry.num-retries".to_string(), retries.to_string()),
+        ("commit.retry.min-wait-ms".to_string(), "1".to_string()),
+        ("commit.retry.max-wait-ms".to_string(), "1".to_string()),
+    ]
+}
+
+fn data_file() -> DataFile {
+    DataFile {
+        content: DataContentType::Data,
+        file_path: DATA_FILE.to_string(),
+        file_format: DataFileFormat::Parquet,
+        partition: vec![],
+        record_count: 1,
+        file_size_in_bytes: 7,
+        column_sizes: HashMap::new(),
+        value_counts: HashMap::new(),
+        null_value_counts: HashMap::new(),
+        nan_value_counts: HashMap::new(),
+        lower_bounds: HashMap::new(),
+        upper_bounds: HashMap::new(),
+        block_size_in_bytes: None,
+        key_metadata: None,
+        split_offsets: vec![],
+        equality_ids: vec![],
+        sort_order_id: None,
+        first_row_id: None,
+        partition_spec_id: 0,
+        referenced_data_file: None,
+        content_offset: None,
+        content_size_in_bytes: None,
+    }
+}
+
+/// The context of table `c.d.t` for a write that `commit` commits.
+fn lakehouse_table(
+    pointer: MetadataPointerAuthority,
+    commit: CommitAuthority,
+) -> LakehouseExecutionContext {
+    let mut context = LakehouseExecutionContext::catalog_table_context(
+        CatalogProviderId("c".to_string()),
+        vec!["c".to_string(), "d".to_string(), "t".to_string()],
+        CatalogTableIdentity {
+            table_id: None,
+            table_uri: Some(TABLE.to_string()),
+        },
+        LakehouseOperation::Write,
+        LakehouseFormat::Iceberg,
+        LakehouseAuthority::PathManaged,
+        ScanAuthority::ClientLakeSource,
+    );
+    context.pointer = pointer;
+    context.commit = commit;
+    context
+}
+
+/// Writes the data file to the fixture's table through a catalog that refuses the commit, as a
+/// staged create if `staged`, and returns whether the data file is still there afterwards, with
+/// the error of the write.
+async fn refused_write(
+    fixture: Fixture,
+    after_refusal: AfterRefusal,
+    lakehouse_table: LakehouseExecutionContext,
+    staged: bool,
+) -> (bool, String) {
+    let catalog: Arc<dyn CatalogProvider> = Arc::new(RefusingCatalog {
+        metadata_location: fixture.metadata_location,
+        after_refusal,
+        refused: AtomicBool::new(false),
+    });
+    let manager = CatalogManager::try_new(CatalogManagerOptions {
+        catalogs: HashMap::from([("c".to_string(), catalog)]),
+        default_catalog: "c".to_string(),
+        default_database: vec!["d".to_string()],
+        global_temporary_database: vec!["global_temp".to_string()],
+        global_temporary_views: Arc::default(),
+    })
+    .expect("catalog manager");
+    let session =
+        SessionContext::new_with_config(SessionConfig::new().with_extension(Arc::new(manager)));
+    let table_url = Url::parse(TABLE).expect("table URL");
+    session
+        .runtime_env()
+        .register_object_store(&table_url, Arc::clone(&fixture.store));
+
+    let action_schema = iceberg_action_schema().expect("action schema");
+    let actions = datafusion::arrow::compute::concat_batches(
+        &action_schema,
+        &[
+            encode_add_data_files(vec![data_file()]).expect("data file action"),
+            encode_commit_meta(CommitMeta {
+                table_uri: TABLE.to_string(),
+                row_count: 1,
+                table_properties: fixture.properties,
+                writer_partitions: 1,
+                writer_id: "test".into(),
+                writer_partition: 0,
+                ..Default::default()
+            })
+            .expect("commit metadata action"),
+        ],
+    )
+    .expect("writer output");
+    let input = MemorySourceConfig::try_new_exec(&[vec![actions]], action_schema, None)
+        .expect("memory input");
+    let staged = staged.then(|| StagedTable {
+        metadata: fixture.metadata,
+        requirements: vec![TableRequirement::NotExist],
+        updates: vec![],
+        base_metadata_location: None,
+    });
+    let commit = IcebergCommitExec::new(
+        input,
+        table_url,
+        Some(lakehouse_table),
+        SnapshotUpdateKind::FastAppend,
+    )
+    .with_staged_table(staged);
+    let result = commit
+        .execute(0, session.task_ctx())
+        .expect("commit stream")
+        .try_collect::<Vec<_>>()
+        .await;
+    let error = result.expect_err("a refused commit fails").to_string();
+    let kept = fixture
+        .store
+        .head(&Path::from("table/data/a.parquet"))
+        .await
+        .is_ok();
+    (kept, error)
+}
+
+/// Whether `error` says that the write may have been committed.
+fn may_have_committed(error: &str) -> bool {
+    error.contains("cannot be read to tell whether the commit took effect")
+}
+
+const AFTER_REFUSAL: [AfterRefusal; 5] = [
+    AfterRefusal::Answers,
+    AfterRefusal::AnswersWithoutLocation,
+    AfterRefusal::NotSupported,
+    AfterRefusal::NotFound,
+    AfterRefusal::Fails,
+];
+
+#[tokio::test]
+async fn a_refused_catalog_commit_deletes_its_files_only_when_the_table_lacks_its_snapshot() {
+    for with_snapshot in [false, true] {
+        for after_refusal in AFTER_REFUSAL {
+            let (kept, error) = refused_write(
+                table(with_snapshot, 0).await,
+                after_refusal,
+                lakehouse_table(
+                    MetadataPointerAuthority::IcebergRest,
+                    CommitAuthority::IcebergRestCommit,
+                ),
+                false,
+            )
+            .await;
+            let context = format!("with a snapshot: {with_snapshot}, {after_refusal:?}: {error}");
+            assert_eq!(kept, !after_refusal.tells(), "{context}");
+            assert_eq!(may_have_committed(&error), kept, "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retry_that_cannot_read_the_table_says_the_refused_commit_may_have_taken_effect() {
+    for with_snapshot in [false, true] {
+        let (kept, error) = refused_write(
+            table(with_snapshot, 1).await,
+            AfterRefusal::Fails,
+            lakehouse_table(
+                MetadataPointerAuthority::IcebergRest,
+                CommitAuthority::IcebergRestCommit,
+            ),
+            false,
+        )
+        .await;
+        assert!(kept, "with a snapshot: {with_snapshot}: {error}");
+        assert!(
+            may_have_committed(&error) && error.contains("the catalog did not answer"),
+            "with a snapshot: {with_snapshot}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_staged_create_deletes_its_files_only_when_the_table_lacks_its_snapshot() {
+    for (pointer, commit) in [
+        (
+            MetadataPointerAuthority::IcebergRest,
+            CommitAuthority::IcebergRestCommit,
+        ),
+        (
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+    ] {
+        for after_refusal in AFTER_REFUSAL {
+            let (kept, error) = refused_write(
+                table(false, 0).await,
+                after_refusal,
+                lakehouse_table(pointer, commit),
+                true,
+            )
+            .await;
+            let context = format!("{commit:?}, {after_refusal:?}: {error}");
+            // A create refused by a catalog that then has no such table did not happen.
+            assert_eq!(kept, !after_refusal.tells(), "{context}");
+            assert_eq!(may_have_committed(&error), kept, "{context}");
+        }
+    }
+}

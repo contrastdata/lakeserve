@@ -1,0 +1,41 @@
+[package]
+name = "lakeserve-storage"
+version = { workspace = true }
+description = "Object store reads: local block cache, Parquet prefetch and metadata caches"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-object-store = { path = "../lakeserve-object-store" }
+lakeserve-memory = { path = "../lakeserve-memory" }
+
+async-trait = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+crc32fast = { workspace = true }
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+futures = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+moka = { workspace = true }
+object_store = { workspace = true }
+quick_cache = { workspace = true }
+serde = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+twox-hash = { workspace = true }
+url = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+lakeserve-memory = { path = "../lakeserve-memory", features = ["mimalloc"] }
+tokio = { workspace = true, features = ["test-util"] }

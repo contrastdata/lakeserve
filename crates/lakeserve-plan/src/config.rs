@@ -1,0 +1,126 @@
+use std::borrow::Cow;
+use std::fmt::Debug;
+use std::hash::Hash;
+use std::sync::Arc;
+
+use lakeserve_common_datafusion::utils::datetime::arrow_timezone_label;
+
+use crate::error::PlanResult;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
+pub enum DefaultTimestampType {
+    TimestampLtz,
+    TimestampNtz,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
+pub enum StoreAssignmentPolicy {
+    Ansi,
+    Strict,
+    Legacy,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
+pub enum MapKeyDedupPolicy {
+    #[default]
+    Exception,
+    LastWin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
+pub struct PlanConfig {
+    /// The time zone of the session.
+    pub session_timezone: Arc<str>,
+    /// The locale of the session.
+    pub session_locale: Arc<str>,
+    /// The default timestamp type.
+    pub default_timestamp_type: DefaultTimestampType,
+    /// Whether to use large variable types in Arrow.
+    pub arrow_use_large_var_types: bool,
+    /// The default table file format.
+    pub default_table_file_format: String,
+    /// The default location for managed databases and tables.
+    pub default_warehouse_directory: String,
+    pub session_user_id: String,
+    pub ansi_mode: bool,
+    /// Whether legacy non-ANSI ordering comparisons cast date/timestamp values to strings.
+    pub legacy_type_coercion_datetime_to_string: bool,
+    /// Whether size/cardinality return -1 for null input when ANSI mode is disabled.
+    pub legacy_size_of_null: bool,
+    /// Type coercion policy for values written into table columns.
+    pub store_assignment_policy: StoreAssignmentPolicy,
+    /// Policy for duplicate keys created by map functions.
+    pub map_key_dedup_policy: MapKeyDedupPolicy,
+    /// Whether to allow cartesian products (cross joins) without explicit `CROSS JOIN` syntax.
+    pub cross_join_enabled: bool,
+    /// Whether identifiers (e.g. column names) are matched case-sensitively.
+    /// Spark defaults to case-insensitive matching (`spark.sql.caseSensitive=false`).
+    pub case_sensitive: bool,
+    pub group_by_aliases: bool,
+    pub group_by_ordinal: bool,
+    pub order_by_ordinal: bool,
+    /// Default for partition overwrite writes; operation options take precedence.
+    pub dynamic_partition_overwrite: bool,
+    /// Patterns used to redact sensitive table property keys and values.
+    pub redaction_options_regex: String,
+    pub redaction_regex: String,
+    /// The maximum number of distinct values collected for a pivot without an explicit
+    /// value list (`spark.sql.pivotMaxValues`, default 10000). Exceeding it is an error.
+    pub pivot_max_values: usize,
+    /// Whether functions that have a faster algorithm than Spark's use Spark's instead, so that
+    /// their answers are Spark's exactly (`spark.lakeserve.sql.exactSparkCompatibility`, default
+    /// false). It applies to approximate aggregates such as `approx_percentile`, whose fast
+    /// algorithm answers within the same error but not always with the same value. It also
+    /// selects Spark 4.1 decimal abs rounding for negative values wider than 34 digits.
+    pub exact_spark_compatibility: bool,
+    /// Whether `COUNT()` is accepted with no arguments. Spark's legacy behavior returns zero;
+    /// it does not interpret the call as `COUNT(*)`.
+    pub legacy_allow_parameterless_count: bool,
+}
+
+impl PlanConfig {
+    pub fn new() -> PlanResult<Self> {
+        Ok(Self::default())
+    }
+
+    /// The time zone label of the TIMESTAMP values that Lakeserve creates in the session time zone.
+    /// The session time zone is spelled as Spark accepts it, which Arrow may not parse.
+    pub fn session_timezone_label(&self) -> Arc<str> {
+        match arrow_timezone_label(&self.session_timezone) {
+            Cow::Borrowed(label) if label == self.session_timezone.as_ref() => {
+                Arc::clone(&self.session_timezone)
+            }
+            label => Arc::from(label.as_ref()),
+        }
+    }
+}
+
+impl Default for PlanConfig {
+    fn default() -> Self {
+        Self {
+            session_timezone: Arc::from("UTC"),
+            session_locale: Arc::from("en-US"),
+            default_timestamp_type: DefaultTimestampType::TimestampLtz,
+            arrow_use_large_var_types: false,
+            default_table_file_format: "PARQUET".to_string(),
+            default_warehouse_directory: "spark-warehouse".to_string(),
+            session_user_id: "".to_string(),
+            ansi_mode: true,
+            legacy_type_coercion_datetime_to_string: false,
+            legacy_size_of_null: true,
+            store_assignment_policy: StoreAssignmentPolicy::Ansi,
+            map_key_dedup_policy: MapKeyDedupPolicy::Exception,
+            cross_join_enabled: true,
+            case_sensitive: false,
+            group_by_aliases: true,
+            group_by_ordinal: true,
+            order_by_ordinal: true,
+            dynamic_partition_overwrite: false,
+            redaction_options_regex: "(?i)url".to_string(),
+            redaction_regex: "(?i)secret|password|token|access[.]?key".to_string(),
+            pivot_max_values: 10000,
+            legacy_allow_parameterless_count: false,
+            exact_spark_compatibility: false,
+        }
+    }
+}

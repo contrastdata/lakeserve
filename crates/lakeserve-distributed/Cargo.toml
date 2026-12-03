@@ -1,0 +1,59 @@
+[package]
+name = "lakeserve-distributed"
+version = { workspace = true }
+description = "Distributed execution: stages, placement on workers, shuffles and gathers"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-execution = { path = "../lakeserve-execution" }
+lakeserve-memory = { path = "../lakeserve-memory" }
+lakeserve-mesh = { path = "../lakeserve-mesh" }
+lakeserve-storage = { path = "../lakeserve-storage" }
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-source = { path = "../lakeserve-source" }
+lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-catalog-system = { path = "../lakeserve-catalog-system" }
+lakeserve-data-source = { path = "../lakeserve-data-source" }
+lakeserve-function = { path = "../lakeserve-function" }
+lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
+lakeserve-system-store = { path = "../lakeserve-system-store" }
+lakeserve-telemetry = { path = "../lakeserve-telemetry" }
+lakeserve-physical-optimizer = { path = "../lakeserve-physical-optimizer" }
+lakeserve-physical-plan = { path = "../lakeserve-physical-plan" }
+lakeserve-session = { path = "../lakeserve-session" }
+
+async-trait = { workspace = true }
+datasketches = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+datafusion = { workspace = true }
+datafusion-datasource = { workspace = true }
+datafusion-proto = { workspace = true }
+datafusion-spark = { workspace = true }
+futures = { workspace = true }
+log = { workspace = true }
+object_store = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+twox-hash = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[build-dependencies]
+prost-build = { workspace = true }

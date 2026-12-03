@@ -1,0 +1,42 @@
+{
+  "tests": [
+    {
+      "input": "DROP index IF EXISTS i1 ON a.b.c",
+      "output": {
+        "success": {
+          "command": {
+            "dropIndex": {
+              "table": [
+                "a",
+                "b",
+                "c"
+              ],
+              "index": "i1",
+              "ifExists": true
+            },
+            "planId": null
+          }
+        }
+      }
+    },
+    {
+      "input": "DROP index i1 ON a.b.c",
+      "output": {
+        "success": {
+          "command": {
+            "dropIndex": {
+              "table": [
+                "a",
+                "b",
+                "c"
+              ],
+              "index": "i1",
+              "ifExists": false
+            },
+            "planId": null
+          }
+        }
+      }
+    }
+  ]
+}

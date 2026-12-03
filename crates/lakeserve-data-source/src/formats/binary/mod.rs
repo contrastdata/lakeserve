@@ -1,0 +1,68 @@
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::catalog::Session;
+use datafusion_common::arrow::datatypes::SchemaRef;
+use datafusion_common::{DataFusionError, Result, internal_err};
+use lakeserve_source::datasource::OptionLayer;
+
+use crate::listing::source::{FormatFactory, ListingDataSource};
+use crate::options::ResolveOptions;
+use crate::options::r#gen::BinaryReadOptions;
+
+pub mod options;
+mod read;
+pub mod reader;
+pub mod source;
+mod write;
+
+pub use read::BinaryReadFormat;
+pub use write::BinaryWriteFormat;
+
+pub type BinaryDataSource = ListingDataSource<BinaryFormatFactory>;
+
+#[derive(Debug, Default)]
+pub struct BinaryFormatFactory;
+
+impl FormatFactory for BinaryFormatFactory {
+    type Read = BinaryReadFormat;
+    type Write = BinaryWriteFormat;
+
+    fn name() -> &'static str {
+        "binaryFile"
+    }
+
+    fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read> {
+        Ok(BinaryReadFormat {
+            options: BinaryReadOptions::resolve(ctx, options).map_err(DataFusionError::from)?,
+        })
+    }
+
+    fn write(_ctx: &dyn Session, _options: Vec<OptionLayer>) -> Result<Self::Write> {
+        Ok(BinaryWriteFormat)
+    }
+}
+
+fn read_schema(tz: Arc<str>) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("path", DataType::Utf8, false),
+        Field::new(
+            "modificationTime",
+            DataType::Timestamp(TimeUnit::Microsecond, Some(tz)),
+            false,
+        ),
+        Field::new("length", DataType::Int64, false),
+        Field::new("content", DataType::Binary, false),
+    ]))
+}
+
+fn time_zone_from_read_schema(schema: &Schema) -> Result<Arc<str>> {
+    let Ok(field) = schema.field_with_name("modificationTime") else {
+        return internal_err!("schema must contain a 'modificationTime' field");
+    };
+    if let DataType::Timestamp(_, Some(tz)) = field.data_type() {
+        Ok(tz.clone())
+    } else {
+        internal_err!("'modificationTime' field must be of type Timestamp with time zone")
+    }
+}

@@ -1,0 +1,153 @@
+name: Scoreboard PR
+# Measures a pull request's build from Scoreboard PR build (scoreboard-pr-build.yml) against main
+# on the scoreboard's host, and comments the table on the pull request, as ClickHouse's
+# performance check does. See bench/scoreboard/README.md.
+#
+# A workflow_run workflow runs this file and the scripts it calls as main has them, never as the
+# pull request has them: it alone has the AWS role. It takes nothing from the build but its
+# archive and the pull request's number, checks with GitHub that a maintainer labelled the commit
+# that was built (bench/scoreboard/approved.py), and runs the build only on a host whose instance
+# profile reaches nothing but untrusted-runs/ in the bucket (bench/scoreboard/aws). The run records
+# nothing in the scoreboard's history.
+on:
+  workflow_run:
+    workflows: [Scoreboard PR build]
+    types: [completed]
+permissions: {}
+concurrency:
+  group: scoreboard-pr-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+jobs:
+  run:
+    if: >-
+      github.repository == 'contrastdata/lakeserve' && github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      issues: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: pr-${{ github.event.workflow_run.id }}-${{ github.run_attempt }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+      SCOREBOARD_AWS: ${{ secrets.SCOREBOARD_AWS || vars.SCOREBOARD_AWS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Data, not code: nothing from it runs on this runner.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scoreboard-pr
+          path: pr
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Check that a maintainer labelled the commit that was built
+        id: pr
+        run: |
+          # Before any credentials: the build's files must be plain files of a sane size, so that
+          # nothing on this runner is read in their place.
+          for f in pr/pr.json pr/lakeserve-linux-aarch64.tar.gz; do
+            if [ -L "$f" ] || [ ! -f "$f" ] || [ "$(stat -c %s "$f")" -gt 314572800 ]; then
+              echo "::error::$f is not a plain file of at most 300 MiB"; exit 1
+            fi
+          done
+          python3 bench/scoreboard/approved.py pr/pr.json >> "$GITHUB_OUTPUT"
+      - name: Read the configuration
+        id: config
+        env:
+          ROLE: ${{ secrets.SCOREBOARD_ROLE || vars.SCOREBOARD_ROLE }}
+        run: |
+          if [ -z "$ROLE" ] || [ -z "$SCOREBOARD_AWS" ]; then
+            echo "::error::set the repository secrets SCOREBOARD_ROLE and SCOREBOARD_AWS"; exit 1
+          fi
+          # The account's role, ID, bucket, security group and subnets stay out of the public logs.
+          python3 - << 'EOF'
+          import json, os, re
+          aws = json.loads(os.environ['SCOREBOARD_AWS'])
+          values = [os.environ['ROLE'], *re.findall(r'\d{12}', os.environ['ROLE'])]
+          values += [v for k, v in aws.items() if isinstance(v, str)]
+          values += [x for v in aws.values() if isinstance(v, list) for x in v if isinstance(x, str)]
+          for value in values:
+              print('::add-mask::' + value)
+          if not aws.get('untrusted_instance_profile'):
+              print('::error::SCOREBOARD_AWS names no untrusted_instance_profile: see bench/scoreboard/aws/README.md')
+              raise SystemExit(1)
+          EOF
+          python3 - >> "$GITHUB_OUTPUT" << 'EOF'
+          import json, os
+          config = json.load(open('bench/scoreboard/config.json'))
+          print('role=' + os.environ['ROLE'])
+          print('region=' + config['aws']['region'])
+          EOF
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.config.outputs.role }}
+          aws-region: ${{ steps.config.outputs.region }}
+          role-duration-seconds: 14400
+      - name: Gather the arms
+        env:
+          NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          # The fork commits as main's Cargo.lock resolves them: only the TPC-DS query texts come from there.
+          forks=$(ci/fork-pins.sh | awk '{ printf "%s\"%s\": \"%s\"", (NR > 1 ? ", " : ""), $1, $3 }')
+          python3 bench/scoreboard/nightly.py prepare --untrusted --run "$RUN" --plan nightly --sha "$HEAD_SHA" \
+            --main pr/lakeserve-linux-aarch64.tar.gz --name "#$NUMBER ${HEAD_SHA:0:9}" --forks "{$forks}"
+      - name: Start the host
+        run: python3 bench/scoreboard/nightly.py launch --untrusted --run "$RUN"
+      - name: Wait for the host
+        run: python3 bench/scoreboard/nightly.py wait --untrusted --run "$RUN"
+      - name: Score
+        id: score
+        run: |
+          cp work/input/meta.json work/output/meta.json
+          python3 - << 'EOF'
+          import json
+          meta = json.load(open('work/output/meta.json'))
+          host = json.load(open('work/output/host.json'))
+          for label, text in json.load(open('work/output/versions.json')).items():
+              meta['arms'][label]['version'] = str(text)
+          meta['host'] = (f'{host["instance_type"]} ({host["lifecycle"]}), {host["cores"]} cores, '
+                          f'{host["memory_gib"]} GiB, kernel {host["kernel"]}, tables of data '
+                          f'{host["data_version"]} written by {host["data"]}')
+          json.dump(meta, open('work/output/meta.json', 'w'), indent=1)
+          EOF
+          status=0
+          python3 bench/scoreboard/score.py work/output --summary work/summary.md --json work/score.json || status=$?
+          cat work/summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - name: Comment on the pull request
+        env:
+          NUMBER: ${{ steps.pr.outputs.number }}
+          STATUS: ${{ steps.score.outputs.status }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # The host's output came from the build, so the comment mentions no one and stays short.
+          python3 - << 'EOF'
+          import os, pathlib
+          summary = pathlib.Path('work/summary.md').read_text()[:60000].replace('@', '@​')
+          verdict = {'0': 'no regression against main', '1': 'slower than main somewhere: see the table'}
+          head = (f'**Scoreboard** for {os.environ["HEAD_SHA"][:9]}: '
+                  f'{verdict.get(os.environ["STATUS"], "the score could not be computed")} '
+                  f'([run]({os.environ["URL"]})).\n\n')
+          pathlib.Path('work/comment.md').write_text(head + summary)
+          EOF
+          gh pr comment "$NUMBER" --body-file work/comment.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: scoreboard-pr-${{ github.event.workflow_run.id }}-${{ github.run_attempt }}
+          path: |
+            work/output
+            work/summary.md
+            work/score.json
+          if-no-files-found: warn
+      - name: Terminate the host
+        if: always()
+        run: python3 bench/scoreboard/nightly.py terminate --run "$RUN"

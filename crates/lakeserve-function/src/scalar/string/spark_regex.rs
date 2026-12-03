@@ -1,0 +1,629 @@
+use std::sync::Arc;
+
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanBuilder, Int32Builder, StringViewBuilder, UInt32Array,
+};
+use datafusion::arrow::compute::{cast, interleave, take};
+use datafusion::arrow::datatypes::DataType;
+use datafusion_common::cast::as_string_view_array;
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_expr::function::Hint;
+use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_functions::regex::regexpreplace::RegexpReplaceFunc;
+use fancy_regex::{Captures, Regex};
+use regex_syntax::hir::Look;
+
+use crate::functions_utils::{StrMemo, make_scalar_function};
+use crate::scalar::string::java_regex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SparkRegexKind {
+    Replace,
+    Count,
+    Substr,
+    Like,
+    Instr,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct SparkRegex {
+    kind: SparkRegexKind,
+    signature: Signature,
+}
+
+impl SparkRegex {
+    pub fn new(kind: SparkRegexKind) -> Self {
+        Self {
+            kind,
+            signature: Signature::string(
+                if kind == SparkRegexKind::Replace {
+                    3
+                } else {
+                    2
+                },
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkRegex {
+    fn name(&self) -> &str {
+        match self.kind {
+            SparkRegexKind::Replace => "spark_regexp_replace",
+            SparkRegexKind::Count => "spark_regexp_count",
+            SparkRegexKind::Substr => "spark_regexp_substr",
+            SparkRegexKind::Like => "spark_rlike",
+            SparkRegexKind::Instr => "spark_regexp_search_position",
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(match self.kind {
+            SparkRegexKind::Replace | SparkRegexKind::Substr => DataType::Utf8View,
+            SparkRegexKind::Count | SparkRegexKind::Instr => DataType::Int32,
+            SparkRegexKind::Like => DataType::Boolean,
+        })
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let expected = if self.kind == SparkRegexKind::Replace {
+            3
+        } else {
+            2
+        };
+        if args.args.len() != expected {
+            return exec_err!("{} requires {expected} arguments", self.name());
+        }
+        let kind = self.kind;
+        let fallback = make_scalar_function(
+            move |args| evaluate(kind, args),
+            vec![Hint::Pad, Hint::AcceptsSingular, Hint::AcceptsSingular],
+        );
+        if kind != SparkRegexKind::Replace || !can_extract(&args.args)? {
+            return fallback(&args.args);
+        }
+        let terminated = match &args.args[0] {
+            ColumnarValue::Scalar(s) if s.try_as_str().flatten().is_some_and(has_terminator) => {
+                return fallback(&args.args);
+            }
+            ColumnarValue::Scalar(_) => None,
+            ColumnarValue::Array(a) => {
+                let values = cast(a, &DataType::Utf8View)?;
+                let rows = as_string_view_array(&values)?
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_some_and(has_terminator))
+                    .map(|(i, _)| i as u32)
+                    .collect::<Vec<_>>();
+                (!rows.is_empty()).then_some((values, rows))
+            }
+        };
+        let slow = terminated
+            .map(|(values, rows)| {
+                let values = take(&values, &UInt32Array::from(rows.clone()), None)?;
+                let mut slow_args = args.args.clone();
+                slow_args[0] = ColumnarValue::Array(values);
+                Ok::<_, datafusion_common::DataFusionError>((
+                    fallback(&slow_args)?.into_array(rows.len())?,
+                    rows,
+                ))
+            })
+            .transpose()?;
+        args.args[2] = ColumnarValue::Scalar(match args.args[0].data_type() {
+            DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some("${1}".to_owned())),
+            DataType::Utf8View => ScalarValue::Utf8View(Some("${1}".to_owned())),
+            _ => ScalarValue::Utf8(Some("${1}".to_owned())),
+        });
+        let fast = match RegexpReplaceFunc::new().invoke_with_args(args)? {
+            ColumnarValue::Array(array) => cast(&array, &DataType::Utf8View)?,
+            ColumnarValue::Scalar(value) => {
+                return Ok(ColumnarValue::Scalar(value.cast_to(&DataType::Utf8View)?));
+            }
+        };
+        let Some((slow, rows)) = slow else {
+            return Ok(ColumnarValue::Array(fast));
+        };
+        let mut rows = rows.into_iter().enumerate().peekable();
+        let indices = (0..fast.len())
+            .map(|i| match rows.next_if(|&(_, row)| row as usize == i) {
+                Some((k, _)) => (1, k),
+                None => (0, i),
+            })
+            .collect::<Vec<_>>();
+        Ok(ColumnarValue::Array(interleave(
+            &[fast.as_ref(), slow.as_ref()],
+            &indices,
+        )?))
+    }
+}
+
+/// Java's `.` and `$` treat `\r`, `\u{85}`, `\u{2028}` and `\u{2029}` as line terminators
+/// besides `\n`, so only values without them may take the Rust regex extraction path.
+fn has_terminator(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    memchr::memchr2(b'\n', b'\r', bytes).is_some()
+        || memchr::memchr2_iter(0xc2, 0xe2, bytes).any(|i| {
+            matches!(
+                &bytes[i..],
+                [0xc2, 0x85, ..] | [0xe2, 0x80, 0xa8 | 0xa9, ..]
+            )
+        })
+}
+
+fn can_extract(args: &[ColumnarValue]) -> Result<bool> {
+    let (ColumnarValue::Scalar(pattern), ColumnarValue::Scalar(replacement)) = (&args[1], &args[2])
+    else {
+        return Ok(false);
+    };
+    let (Some(Some(pattern)), Some(Some("$1"))) = (pattern.try_as_str(), replacement.try_as_str())
+    else {
+        return Ok(false);
+    };
+    let Some(short) = pattern.strip_suffix(".*$") else {
+        return Ok(false);
+    };
+    if !pattern.starts_with('^')
+        || !regex_syntax::parse(short).is_ok_and(|p| {
+            p.properties().look_set_prefix().contains(Look::Start)
+                && p.properties().explicit_captures_len() == 1
+        })
+    {
+        return Ok(false);
+    }
+    java_regex::translate(pattern)?;
+    Ok(true)
+}
+
+pub(crate) fn evaluate(kind: SparkRegexKind, args: &[ArrayRef]) -> Result<ArrayRef> {
+    let arrays = args
+        .iter()
+        .map(|a| cast(a, &DataType::Utf8View))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let values = as_string_view_array(&arrays[0])?;
+    let patterns = as_string_view_array(&arrays[1])?;
+    let replacements = arrays
+        .get(2)
+        .map(|a| as_string_view_array(a.as_ref()))
+        .transpose()?;
+    let mut strings = StringViewBuilder::with_capacity(values.len());
+    let mut integers = Int32Builder::with_capacity(values.len());
+    let mut booleans = BooleanBuilder::with_capacity(values.len());
+    let mut memo = StrMemo::new();
+    for row in 0..values.len() {
+        let p = if patterns.len() == 1 { 0 } else { row };
+        let r = replacements
+            .map(|a| if a.len() == 1 { 0 } else { row })
+            .unwrap_or(0);
+        if values.is_null(row) || patterns.is_null(p) || replacements.is_some_and(|a| a.is_null(r))
+        {
+            match kind {
+                SparkRegexKind::Replace | SparkRegexKind::Substr => strings.append_null(),
+                SparkRegexKind::Count | SparkRegexKind::Instr => integers.append_null(),
+                SparkRegexKind::Like => booleans.append_null(),
+            }
+            continue;
+        }
+        let regex = memo.get_or_try_insert_ref(patterns.value(p), java_regex::compile)?;
+        let value = values.value(row);
+        match kind {
+            SparkRegexKind::Replace => {
+                let replacement = replacements
+                    .ok_or_else(|| exec_datafusion_err!("regexp_replace requires a replacement"))?
+                    .value(r);
+                strings.append_value(replace_all(regex, value, replacement)?);
+            }
+            SparkRegexKind::Substr => {
+                let found = regex.find(value).map_err(|e| exec_datafusion_err!("{e}"))?;
+                strings.append_option(found.filter(|m| m.start() != m.end()).map(|m| m.as_str()));
+            }
+            SparkRegexKind::Like => booleans.append_value(
+                regex
+                    .is_match(value)
+                    .map_err(|e| exec_datafusion_err!("{e}"))?,
+            ),
+            SparkRegexKind::Count => {
+                let count =
+                    java_regex::captures_iter(regex, value).try_fold(0i32, |count, found| {
+                        found?;
+                        count
+                            .checked_add(1)
+                            .ok_or_else(|| exec_datafusion_err!("regexp_count overflow"))
+                    })?;
+                integers.append_value(count);
+            }
+            SparkRegexKind::Instr => {
+                let found = regex.find(value).map_err(|e| exec_datafusion_err!("{e}"))?;
+                let position = found.map_or(0, |m| value[..m.start()].encode_utf16().count() + 1);
+                integers.append_value(
+                    i32::try_from(position).map_err(|e| exec_datafusion_err!("{e}"))?,
+                );
+            }
+        }
+    }
+    Ok(match kind {
+        SparkRegexKind::Replace | SparkRegexKind::Substr => Arc::new(strings.finish()) as ArrayRef,
+        SparkRegexKind::Count | SparkRegexKind::Instr => Arc::new(integers.finish()),
+        SparkRegexKind::Like => Arc::new(booleans.finish()),
+    })
+}
+
+fn replace_all(regex: &Regex, value: &str, replacement: &str) -> Result<String> {
+    let mut output = String::with_capacity(value.len());
+    let mut end = 0;
+    for captures in java_regex::captures_iter(regex, value) {
+        let captures = captures?;
+        let matched = captures
+            .get(0)
+            .ok_or_else(|| exec_datafusion_err!("missing regex match"))?;
+        output.push_str(&value[end..matched.start()]);
+        append_replacement(&mut output, replacement, regex, &captures)?;
+        end = matched.end();
+    }
+    output.push_str(&value[end..]);
+    Ok(output)
+}
+
+fn append_replacement(
+    output: &mut String,
+    replacement: &str,
+    regex: &Regex,
+    captures: &Captures<'_, str>,
+) -> Result<()> {
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => output.push(
+                chars
+                    .next()
+                    .ok_or_else(|| exec_datafusion_err!("trailing escape in regex replacement"))?,
+            ),
+            '$' => {
+                let first = chars
+                    .next()
+                    .ok_or_else(|| exec_datafusion_err!("missing group in regex replacement"))?;
+                let group = if first == '{' {
+                    let mut name = String::new();
+                    loop {
+                        match chars.next() {
+                            Some('}') => break,
+                            Some(c) => name.push(c),
+                            None => return exec_err!("unclosed group name in regex replacement"),
+                        }
+                    }
+                    if !regex.capture_names().flatten().any(|n| n == name) {
+                        return exec_err!("unknown replacement group {name}");
+                    }
+                    captures.name(&name)
+                } else {
+                    let mut index = first
+                        .to_digit(10)
+                        .filter(|_| first.is_ascii_digit())
+                        .ok_or_else(|| exec_datafusion_err!("invalid group in regex replacement"))?
+                        as usize;
+                    if index >= regex.captures_len() {
+                        return exec_err!("unknown replacement group {index}");
+                    }
+                    while let Some(digit) = chars
+                        .peek()
+                        .and_then(|c| c.to_digit(10).filter(|_| c.is_ascii_digit()))
+                    {
+                        let Some(next) = index
+                            .checked_mul(10)
+                            .and_then(|i| i.checked_add(digit as usize))
+                        else {
+                            break;
+                        };
+                        if next >= regex.captures_len() {
+                            break;
+                        }
+                        index = next;
+                        chars.next();
+                    }
+                    captures.get(index)
+                };
+                if let Some(group) = group {
+                    output.push_str(group.as_str());
+                }
+            }
+            c => output.push(c),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{StringArray, StringViewArray};
+    use datafusion::arrow::datatypes::Field;
+    use datafusion_common::cast::{as_boolean_array, as_int32_array};
+
+    use super::*;
+
+    fn strings(values: Vec<Option<&str>>) -> ArrayRef {
+        Arc::new(StringArray::from(values))
+    }
+
+    fn invoke(kind: SparkRegexKind, args: Vec<ColumnarValue>) -> Result<ColumnarValue> {
+        let udf = SparkRegex::new(kind);
+        let arg_fields = args
+            .iter()
+            .map(|a| Arc::new(Field::new("", a.data_type(), true)))
+            .collect();
+        let number_rows = args
+            .iter()
+            .find_map(|a| match a {
+                ColumnarValue::Array(a) => Some(a.len()),
+                _ => None,
+            })
+            .unwrap_or(1);
+        udf.invoke_with_args(ScalarFunctionArgs {
+            args,
+            arg_fields,
+            number_rows,
+            return_field: Arc::new(Field::new("", udf.return_type(&[])?, true)),
+            config_options: Default::default(),
+        })
+    }
+
+    #[test]
+    fn spark_regex_line_terminators() -> Result<()> {
+        for terminator in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let value = format!("a{terminator}");
+            let values = strings(vec![Some(&value), None]);
+            let pattern = strings(vec![Some("^a$")]);
+            let like = evaluate(SparkRegexKind::Like, &[values.clone(), pattern.clone()])?;
+            let like = as_boolean_array(&like)?;
+            assert!(like.value(0));
+            assert!(like.is_null(1));
+            let count = evaluate(
+                SparkRegexKind::Count,
+                &[values.clone(), strings(vec![Some(".")])],
+            )?;
+            assert_eq!(as_int32_array(&count)?.value(0), 1);
+            let substring = evaluate(SparkRegexKind::Substr, &[values.clone(), pattern.clone()])?;
+            assert_eq!(as_string_view_array(&substring)?.value(0), "a");
+            let replaced = evaluate(
+                SparkRegexKind::Replace,
+                &[values.clone(), pattern.clone(), strings(vec![Some("x")])],
+            )?;
+            assert_eq!(
+                as_string_view_array(&replaced)?.value(0),
+                format!("x{terminator}")
+            );
+            let position = evaluate(SparkRegexKind::Instr, &[values, pattern])?;
+            assert_eq!(as_int32_array(&position)?.value(0), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_regex_url_host_preserves_final_terminator_and_unmatched_urls() -> Result<()> {
+        let pattern = r"^https?://(?:www\.)?([^/]+).*$";
+        let inputs = [
+            "https://google.ru/path\r",
+            "http://go.mail/path\u{85}tail",
+            "https://google.ru/path",
+        ];
+        let expected = ["google.ru\r", inputs[1], "google.ru"];
+        for (value, expected) in inputs.into_iter().zip(expected) {
+            let output = invoke(
+                SparkRegexKind::Replace,
+                vec![
+                    ColumnarValue::Scalar(ScalarValue::Utf8View(Some(value.to_owned()))),
+                    ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
+                    ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
+                ],
+            )?;
+            let ColumnarValue::Scalar(output) = output else {
+                return exec_err!("expected scalar output");
+            };
+            assert_eq!(output, ScalarValue::Utf8View(Some(expected.to_owned())));
+        }
+        let values: ArrayRef = Arc::new(StringViewArray::from(vec![Some(inputs[2]), None]));
+        let args = vec![
+            ColumnarValue::Array(values),
+            ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
+            ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
+        ];
+        assert!(can_extract(&args)?);
+        let output = invoke(SparkRegexKind::Replace, args)?.into_array(2)?;
+        assert_eq!(as_string_view_array(&output)?.value(0), "google.ru");
+        assert!(output.is_null(1));
+        let values = StringViewArray::from(vec!["https://a-very-long-example-domain.example/path"]);
+        let buffers = values.data_buffers().to_vec();
+        let output = invoke(
+            SparkRegexKind::Replace,
+            vec![
+                ColumnarValue::Array(Arc::new(values)),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
+            ],
+        )?
+        .into_array(1)?;
+        let output = as_string_view_array(&output)?;
+        assert_eq!(output.value(0), "a-very-long-example-domain.example");
+        assert!(
+            output
+                .data_buffers()
+                .iter()
+                .any(|out| buffers.iter().any(|input| out.as_ptr() == input.as_ptr()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spark_regex_url_host_unicode_fast_path() -> Result<()> {
+        let pattern = r"^https?://(?:www.)?([^/]+)/.*$";
+        let inputs = [
+            Some("https://www.a-very-long-example-domain.example/€"),
+            Some("https://www.a-very-long-example-domain.example/\u{a0}“text”—…"),
+            Some("https://www.a-very-long-example-domain.example/普通😀"),
+            Some("not a URL/€"),
+            None,
+        ];
+        let values = StringViewArray::from(inputs.to_vec());
+        let buffers = values.data_buffers().to_vec();
+        let args = vec![
+            ColumnarValue::Array(Arc::new(values)),
+            ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
+            ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
+        ];
+        assert!(can_extract(&args)?);
+        for input in inputs {
+            let mut scalar_args = args.clone();
+            scalar_args[0] = ColumnarValue::Scalar(ScalarValue::Utf8View(input.map(str::to_owned)));
+            assert!(can_extract(&scalar_args)?);
+        }
+        let output = invoke(SparkRegexKind::Replace, args)?.into_array(inputs.len())?;
+        let output = as_string_view_array(&output)?;
+        assert_eq!(
+            output.iter().collect::<Vec<_>>(),
+            vec![
+                Some("a-very-long-example-domain.example"),
+                Some("a-very-long-example-domain.example"),
+                Some("a-very-long-example-domain.example"),
+                inputs[3],
+                None,
+            ]
+        );
+        assert!(
+            output
+                .data_buffers()
+                .iter()
+                .any(|out| { buffers.iter().any(|input| out.as_ptr() == input.as_ptr()) })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spark_regex_url_host_mixed_terminators() -> Result<()> {
+        let pattern = r"^https?://(?:www.)?([^/]+)/.*$";
+        for terminator in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let final_terminator = format!("https://www.google.ru/path{terminator}");
+            let internal_terminator = format!("https://www.go.mail/path{terminator}tail");
+            let expected_final = format!("google.ru{terminator}");
+            let inputs = vec![
+                Some("https://www.google.ru/€\u{a0}—"),
+                Some(final_terminator.as_str()),
+                Some(internal_terminator.as_str()),
+                Some("not a URL"),
+                None,
+            ];
+            let args = vec![
+                ColumnarValue::Array(Arc::new(StringViewArray::from(inputs.clone()))),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
+            ];
+            assert!(can_extract(&args)?);
+            assert_eq!(
+                inputs
+                    .iter()
+                    .map(|s| s.is_some_and(has_terminator))
+                    .collect::<Vec<_>>(),
+                vec![false, true, true, false, false]
+            );
+            let expected = vec![
+                Some("google.ru"),
+                Some(expected_final.as_str()),
+                inputs[2],
+                inputs[3],
+                None,
+            ];
+            for (input, expected) in inputs.iter().zip(&expected) {
+                let mut scalar_args = args.clone();
+                scalar_args[0] =
+                    ColumnarValue::Scalar(ScalarValue::Utf8View(input.map(str::to_owned)));
+                let ColumnarValue::Scalar(output) = invoke(SparkRegexKind::Replace, scalar_args)?
+                else {
+                    return exec_err!("expected scalar output");
+                };
+                assert_eq!(output, ScalarValue::Utf8View(expected.map(str::to_owned)));
+            }
+            let output = invoke(SparkRegexKind::Replace, args)?.into_array(inputs.len())?;
+            assert_eq!(
+                as_string_view_array(&output)?.iter().collect::<Vec<_>>(),
+                expected
+            );
+            let sliced = invoke(
+                SparkRegexKind::Replace,
+                vec![
+                    ColumnarValue::Array(Arc::new(
+                        StringViewArray::from(inputs.clone()).slice(1, 3),
+                    )),
+                    ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
+                    ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
+                ],
+            )?
+            .into_array(3)?;
+            assert_eq!(
+                as_string_view_array(&sliced)?.iter().collect::<Vec<_>>(),
+                expected[1..4]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_regex_column_patterns_and_nulls() -> Result<()> {
+        let result = evaluate(
+            SparkRegexKind::Like,
+            &[
+                strings(vec![Some("a\r"), Some("a\r"), Some("b"), None]),
+                strings(vec![Some("^a$"), Some("(?d)^a$"), None, Some("[")]),
+            ],
+        )?;
+        let result = as_boolean_array(&result)?;
+        assert_eq!(
+            result.iter().collect::<Vec<_>>(),
+            vec![Some(true), Some(false), None, None]
+        );
+        assert!(
+            evaluate(
+                SparkRegexKind::Like,
+                &[strings(vec![Some("a")]), strings(vec![Some("[")])]
+            )
+            .is_err()
+        );
+        let empty = evaluate(
+            SparkRegexKind::Count,
+            &[strings(vec![]), strings(vec![Some(".")])],
+        )?;
+        assert_eq!(empty.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn spark_regex_java_replacement_groups_and_empty_matches() -> Result<()> {
+        let regex = java_regex::compile("(?<letter>a)(b)?")?;
+        assert_eq!(
+            replace_all(&regex, "a", "$10-${letter}-$2-\\$-\\\\")?,
+            "a0-a--$-\\"
+        );
+        assert!(replace_all(&regex, "a", "$3").is_err());
+        assert!(replace_all(&regex, "a", "${missing}").is_err());
+        assert!(replace_all(&regex, "a", "\\").is_err());
+        assert_eq!(replace_all(&regex, "z", "$3")?, "z");
+        assert_eq!(replace_all(&java_regex::compile("a*")?, "a", "x")?, "xx");
+        let count = evaluate(
+            SparkRegexKind::Count,
+            &[strings(vec![Some("a")]), strings(vec![Some("a*")])],
+        )?;
+        assert_eq!(as_int32_array(&count)?.value(0), 2);
+        let substring = evaluate(
+            SparkRegexKind::Substr,
+            &[strings(vec![Some("a")]), strings(vec![Some("^")])],
+        )?;
+        assert!(substring.is_null(0));
+        let position = evaluate(
+            SparkRegexKind::Instr,
+            &[strings(vec![Some("😀a\r")]), strings(vec![Some("a$")])],
+        )?;
+        assert_eq!(as_int32_array(&position)?.value(0), 3);
+        Ok(())
+    }
+}

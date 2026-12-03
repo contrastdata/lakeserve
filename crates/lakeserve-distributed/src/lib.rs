@@ -1,0 +1,50 @@
+//! Distributed execution on the Lakeserve mesh: the coordinator cuts each physical plan into
+//! stages, places them on workers by where their data is cached, and gathers the workers' output
+//! into the rest of the plan.
+
+mod analyze;
+mod cluster;
+mod codec;
+mod error;
+mod fingerprint;
+mod gather;
+mod history;
+mod ipc;
+mod key_outcomes;
+mod large_scans;
+mod load;
+mod options;
+mod orderings;
+mod partitioned_union;
+mod parts;
+mod peers;
+mod placements;
+mod planner;
+mod prepare;
+mod priority;
+mod proto;
+mod query;
+mod repeated_reads;
+mod reports;
+mod resize;
+mod runner;
+mod runtime_filter;
+mod shared_build;
+mod shuffle;
+mod spilling;
+mod stage_input;
+#[cfg(test)]
+pub(crate) mod test;
+mod topology;
+mod warm;
+mod worker;
+mod write_output;
+
+pub use cluster::Cluster;
+pub use options::CLUSTERED_SESSION_DEFAULTS;
+pub use placements::{PlacementCounts, Placements, Unplaced};
+pub use planner::join_distribution::CostedJoinDistribution;
+pub use runner::{
+    BackgroundOptions, DistributedJobRunnerFactory, JOIN_PRUNING, JoinPruningCounters,
+};
+pub use worker::{WorkerOptions, run_worker, run_worker_until};

@@ -1,0 +1,33 @@
+# The licenses of the crates a lakeserve binary links, for the THIRD-PARTY-LICENSES.txt that
+# packaging/licenses.sh writes into release archives and the container image with cargo-about.
+# A crate under a license that is not listed here fails the generation.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "0BSD",
+    "bzip2-1.0.6",
+    "CDLA-Permissive-2.0",
+]
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# rustfs-mimalloc-sys declares Apache-2.0, but it bundles Microsoft's mimalloc C sources, which are
+# MIT: their license and copyright notice have to go with the binary too.
+[rustfs-mimalloc-sys.clarify]
+license = "Apache-2.0 AND MIT"
+
+[[rustfs-mimalloc-sys.clarify.files]]
+path = "c_src/mimalloc/LICENSE"
+license = "MIT"
+checksum = "82ade5d7d9b029044b5fbbc326207fc47c2d44ee4dd71e8a559c36d728217de9"

@@ -1,0 +1,605 @@
+{
+  "tests": [
+    {
+      "input": {
+        "query": "SELECT explode(array(10, 20));",
+        "result": [
+          "10",
+          "20"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT explode(collection => array(10, 20));",
+        "result": [
+          "10",
+          "20"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT explode_outer(array(10, 20));",
+        "result": [
+          "10",
+          "20"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT explode_outer(collection => array(10, 20));",
+        "result": [
+          "10",
+          "20"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT inline(array(struct(1, 'a'), struct(2, 'b')));",
+        "result": [
+          "1\ta",
+          "2\tb"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col1",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col2",
+              "nullable": false,
+              "type": "string",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT inline(input => array(struct(1, 'a'), struct(2, 'b')));",
+        "result": [
+          "1\ta",
+          "2\tb"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col1",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col2",
+              "nullable": false,
+              "type": "string",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT inline_outer(array(struct(1, 'a'), struct(2, 'b')));",
+        "result": [
+          "1\ta",
+          "2\tb"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col1",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col2",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT inline_outer(input => array(struct(1, 'a'), struct(2, 'b')));",
+        "result": [
+          "1\ta",
+          "2\tb"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col1",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col2",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT posexplode(array(10,20));",
+        "result": [
+          "0\t10",
+          "1\t20"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "pos",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT posexplode(collection => array(10,20));",
+        "result": [
+          "0\t10",
+          "1\t20"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "pos",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT posexplode_outer(array(10,20));",
+        "result": [
+          "0\t10",
+          "1\t20"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "pos",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT posexplode_outer(collection => array(10,20));",
+        "result": [
+          "0\t10",
+          "1\t20"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "pos",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT stack(2, 1, 2, 3);",
+        "result": [
+          "1\t2",
+          "3\tNULL"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "col0",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "col1",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT explode(map('a', 1, 'b', 2));",
+        "result": [
+          "a\t1",
+          "b\t2"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "key",
+              "nullable": false,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "value",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT explode_outer(map('a', 1, 'b', 2));",
+        "result": [
+          "a\t1",
+          "b\t2"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "key",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "value",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT posexplode(map('a', 1, 'b', 2));",
+        "result": [
+          "0\ta\t1",
+          "1\tb\t2"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "pos",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "key",
+              "nullable": false,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "value",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT posexplode_outer(map('a', 1, 'b', 2));",
+        "result": [
+          "0\ta\t1",
+          "1\tb\t2"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "pos",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            },
+            {
+              "name": "key",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "value",
+              "nullable": true,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT * FROM explode(map('a', 1, 'b', 2));",
+        "result": [
+          "a\t1",
+          "b\t2"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "key",
+              "nullable": false,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "value",
+              "nullable": false,
+              "type": "integer",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT * FROM json_tuple('{\"a\":1, \"b\":2}', 'a', 'b');",
+        "result": [
+          "1\t2"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "c0",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "c1",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT t.k, j.* FROM VALUES ('x', '{\"a\":1}') AS t(k, v) LATERAL VIEW json_tuple(t.v, 'a', 'b') j;",
+        "result": [
+          "x\t1\tNULL"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "k",
+              "nullable": false,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "c0",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "c1",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    },
+    {
+      "input": {
+        "query": "SELECT k, c0 FROM VALUES ('x', '{\"a\":1}'), ('y', NULL) AS t(k, v) LATERAL VIEW OUTER json_tuple(v, 'a') j;",
+        "result": [
+          "x\t1",
+          "y\tNULL"
+        ],
+        "schema": {
+          "type": "struct",
+          "fields": [
+            {
+              "name": "k",
+              "nullable": false,
+              "type": "string",
+              "metadata": {}
+            },
+            {
+              "name": "c0",
+              "nullable": true,
+              "type": "string",
+              "metadata": {}
+            }
+          ]
+        }
+      },
+      "output": {
+        "success": "ok"
+      }
+    }
+  ]
+}

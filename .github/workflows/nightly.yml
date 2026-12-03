@@ -1,0 +1,132 @@
+name: Nightly
+# Every night, runs ci/nightly.sh on main: a fast-release build, then the validation suites of
+# bench/verify against one server and a local cluster of two, with Spark as the reference, over
+# TPC-H and TPC-DS at scale factor 1 that the run writes into a local Iceberg REST catalog
+# (ci/local-catalog.sh, ci/nightly-data.sh). Nothing runs outside the runner. A night that fails
+# opens (or adds to) the issue labelled `nightly`; the next night that passes closes it.
+#
+# Started by hand (`gh workflow run nightly.yml --ref BRANCH`), it checks that branch and leaves
+# the issue alone. The repository variable NIGHTLY_RUNNER names a larger runner than ubuntu-24.04.
+on:
+  schedule:
+    # Off the hour: GitHub starts schedules late when many are due, and those of the hour by hours.
+    - cron: '41 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  nightly:
+    if: github.repository == 'contrastdata/lakeserve' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ vars.NIGHTLY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      issues: write
+    env:
+      SCRATCH: /mnt/nightly
+      NIGHTLY_OUT: /mnt/nightly/out
+      CARGO_INCREMENTAL: '0'
+      SPARK_HOME: /opt/spark-4.1.4-bin-hadoop3
+      SPARK42_HOME: /opt/spark-4.2.1-bin-hadoop3
+      ICEBERG_VERSION: 1.12.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: lakeserve
+          persist-credentials: false
+      - name: Check out the TPC-DS queries of the DataFusion fork
+        run: |
+          read -r _ url commit < <(lakeserve/ci/fork-pins.sh lakeserve/Cargo.lock | grep '^datafusion ')
+          git init -q datafusion
+          git -C datafusion sparse-checkout set datafusion/core/tests/tpc-ds
+          git -C datafusion fetch -q --depth 1 "$url" "$commit"
+          git -C datafusion checkout -q FETCH_HEAD
+      - name: Size the run to the runner
+        run: |
+          sudo mkdir -p "$SCRATCH" && sudo chown "$USER" "$SCRATCH"
+          df -h / /mnt; nproc; free -g
+          gib=$(awk '/MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
+          echo "REFERENCE_MEM_GB=$(( gib / 4 > 2 ? gib / 4 : 2 ))" >> "$GITHUB_ENV"
+          echo "SPARK42_MEM_GB=2" >> "$GITHUB_ENV"
+          echo "MEM_GB=$(( gib / 2 ))" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$SCRATCH/target" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake lld protobuf-compiler libprotobuf-dev
+      - name: Install the Rust toolchain that Lakeserve pins
+        working-directory: lakeserve
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: lakeserve -> /mnt/nightly/target
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/spark-downloads
+          key: spark-4.1.4-4.2.1-iceberg-${{ env.ICEBERG_VERSION }}
+      - name: Install Spark 4.1 with Iceberg, and Spark 4.2
+        run: |
+          mkdir -p ~/spark-downloads && cd ~/spark-downloads
+          for v in 4.1.4 4.2.1; do
+            [ -f spark-$v.tgz ] || curl -fsSL -o spark-$v.tgz https://archive.apache.org/dist/spark/spark-$v/spark-$v-bin-hadoop3.tgz
+            sudo tar -xzf spark-$v.tgz -C /opt && sudo chown -R "$USER" /opt/spark-$v-bin-hadoop3
+          done
+          jar=iceberg-spark-runtime-4.1_2.13-$ICEBERG_VERSION.jar
+          [ -f $jar ] || curl -fsSL -o $jar https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/$ICEBERG_VERSION/$jar
+          cp $jar "$SPARK_HOME/jars/"
+      - name: Install the Python packages
+        run: |
+          python -m venv "$SCRATCH/venv"
+          "$SCRATCH/venv/bin/pip" install -q -r lakeserve/ci/requirements.txt
+          echo "$SCRATCH/venv/bin" >> "$GITHUB_PATH"
+          echo "PYTHON=$SCRATCH/venv/bin/python" >> "$GITHUB_ENV"
+      - name: Start the local Iceberg REST catalog
+        working-directory: lakeserve
+        run: ci/local-catalog.sh
+      - name: Nightly checks
+        id: nightly
+        working-directory: lakeserve
+        run: ci/nightly.sh
+      - name: Collect the logs
+        if: always()
+        run: |
+          mkdir -p "$NIGHTLY_OUT"
+          cp /tmp/mc-*.log "$SCRATCH"/data-server.log "$NIGHTLY_OUT"/ 2> /dev/null || true
+          docker logs lakeserve-bench-catalog > "$NIGHTLY_OUT/catalog.log" 2>&1 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: nightly-${{ github.run_id }}
+          path: /mnt/nightly/out
+          retention-days: 30
+      - name: Record the night
+        # Only scheduled runs of main open or close the issue.
+        if: always() && github.event_name == 'schedule' && steps.nightly.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OUTCOME: ${{ steps.nightly.outcome }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create nightly --color B60205 --description "The nightly checks failed" 2> /dev/null || true
+          open=$(gh issue list --label nightly --state open --json number --jq '.[0].number')
+          if [ "$OUTCOME" = failure ]; then
+            body="The nightly checks failed at $GITHUB_SHA: [run]($URL), whose log lists each check and whose artifact has the servers' logs."
+            if [ -n "$open" ]; then
+              gh issue comment "$open" --body "$body"
+            else
+              gh issue create --label nightly --title "Nightly checks fail on main" --body "$body"
+            fi
+          elif [ "$OUTCOME" = success ] && [ -n "$open" ]; then
+            gh issue close "$open" --comment "The nightly checks pass at $GITHUB_SHA: [run]($URL)."
+          fi

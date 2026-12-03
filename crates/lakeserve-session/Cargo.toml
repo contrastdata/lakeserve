@@ -1,0 +1,60 @@
+[package]
+name = "lakeserve-session"
+version = { workspace = true }
+description = "Server sessions: building their DataFusion state and keeping them"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-source = { path = "../lakeserve-source" }
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-catalog-memory = { path = "../lakeserve-catalog-memory" }
+lakeserve-catalog-system = { path = "../lakeserve-catalog-system" }
+lakeserve-catalog-iceberg = { path = "../lakeserve-catalog-iceberg" }
+lakeserve-data-source = { path = "../lakeserve-data-source" }
+lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
+lakeserve-logical-optimizer = { path = "../lakeserve-logical-optimizer" }
+lakeserve-physical-plan = { path = "../lakeserve-physical-plan" }
+lakeserve-physical-optimizer = { path = "../lakeserve-physical-optimizer" }
+lakeserve-plan = { path = "../lakeserve-plan" }
+lakeserve-telemetry = { path = "../lakeserve-telemetry" }
+lakeserve-system-store = { path = "../lakeserve-system-store" }
+lakeserve-object-store = { path = "../lakeserve-object-store" }
+lakeserve-storage = { path = "../lakeserve-storage" }
+lakeserve-execution = { path = "../lakeserve-execution" }
+
+async-trait = { workspace = true }
+readonly = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-datasource = { workspace = true }
+datafusion-expr = { workspace = true }
+datafusion-spark = { workspace = true }
+datafusion-physical-expr = { workspace = true }
+secrecy = { workspace = true }
+tokio = { workspace = true }
+chrono = { workspace = true }
+indexmap = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
+object_store = { workspace = true }
+url = { workspace = true }
+futures = { workspace = true }
+wiremock = { workspace = true }

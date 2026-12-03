@@ -1,0 +1,12 @@
+//! File data sources for Parquet, CSV, JSON, text, binary and Arrow files: [`listing`] resolves
+//! paths and globs to files, plans their scans and writes, and deletes files; [`formats`] holds
+//! each format and [`options`] their read and write options.
+
+pub mod error;
+pub mod formats;
+pub mod listing;
+pub mod options;
+mod url;
+mod utils;
+
+pub use url::{resolve_listing_urls, resolve_table_url};

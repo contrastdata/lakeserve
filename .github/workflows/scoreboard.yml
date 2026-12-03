@@ -1,0 +1,218 @@
+name: Scoreboard
+# Every night, measures main against the last release and the last main that passed, on a
+# dedicated host that it starts and terminates: see bench/scoreboard/README.md. A run that fails
+# opens (or adds to) the issue labelled `scoreboard`; the run's summary has the table.
+#
+# Started by hand on a branch (`gh workflow run scoreboard.yml --ref BRANCH`), it measures that
+# branch in main's place, against the same references, and records nothing. A pull request that
+# changes the scoreboard itself runs the short `smoke` plan with the last release standing in for
+# main, which tests the scoreboard and not the engine.
+#
+# The account it runs in comes from SCOREBOARD_ROLE (the role it assumes) and SCOREBOARD_AWS (the
+# bucket, security group and subnets, as JSON: see nightly.py), kept as repository secrets so that
+# the public logs never show them (repository variables of those names still work, but a log shows
+# a variable's value before it can be masked). It runs only in contrastdata/lakeserve, and not for
+# pull requests from forks, which have neither the secrets nor the role.
+on:
+  schedule:
+    # Off the hour: GitHub starts schedules late when many are due, and those of the hour by hours.
+    - cron: '23 8 * * *'
+  workflow_dispatch:
+    inputs:
+      plan:
+        description: The plan of bench/scoreboard/config.json to run
+        type: choice
+        options: [nightly, smoke]
+        default: nightly
+      anchors:
+        description: Releases to run as extra arms, such as v0.1.5 (comma-separated)
+        default: ''
+  pull_request:
+    paths:
+      - .github/workflows/scoreboard.yml
+      - bench/scoreboard/**
+permissions:
+  contents: read
+# One run at a time for a branch, each on a host of its own: a branch's run does not hold up main's.
+concurrency:
+  group: scoreboard-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    # Tonight's main, built as the release workflow builds it.
+    if: github.repository == 'contrastdata/lakeserve' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      PROFILE: fast-release
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: lakeserve
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: lakeserve
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake protobuf-compiler libprotobuf-dev
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+        with:
+          toolchain: '1.99.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: lakeserve -> target
+      - name: Install cargo-about
+        run: cargo install --locked --features cli cargo-about@0.9.3
+      - name: Build
+        run: OUT=dist packaging/release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lakeserve-linux-aarch64
+          path: lakeserve/dist/*
+          if-no-files-found: error
+
+  run:
+    needs: build
+    if: >-
+      ${{ !cancelled() && github.repository == 'contrastdata/lakeserve'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      SCOREBOARD_AWS: ${{ secrets.SCOREBOARD_AWS || vars.SCOREBOARD_AWS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.build.result == 'success'
+        with:
+          name: lakeserve-linux-aarch64
+          path: dist
+      - name: Read the configuration
+        id: config
+        env:
+          ROLE: ${{ secrets.SCOREBOARD_ROLE || vars.SCOREBOARD_ROLE }}
+        run: |
+          if [ -z "$ROLE" ] || [ -z "$SCOREBOARD_AWS" ]; then
+            echo "::error::set the repository secrets SCOREBOARD_ROLE and SCOREBOARD_AWS"; exit 1
+          fi
+          # The account's role, ID, bucket, security group and subnets stay out of the public logs.
+          python3 - << 'EOF'
+          import json, os, re
+          aws = json.loads(os.environ['SCOREBOARD_AWS'])
+          values = [os.environ['ROLE'], *re.findall(r'\d{12}', os.environ['ROLE'])]
+          values += [v for k, v in aws.items() if isinstance(v, str)]
+          values += [x for v in aws.values() if isinstance(v, list) for x in v if isinstance(x, str)]
+          for value in values:
+              print('::add-mask::' + value)
+          EOF
+          python3 - >> "$GITHUB_OUTPUT" << 'EOF'
+          import json, os
+          config = json.load(open('bench/scoreboard/config.json'))
+          print('role=' + os.environ['ROLE'])
+          print('region=' + config['aws']['region'])
+          print('weekly=' + ','.join(config['anchors_weekly']))
+          print('bucket=' + json.loads(os.environ['SCOREBOARD_AWS'])['bucket'])
+          EOF
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.config.outputs.role }}
+          aws-region: ${{ steps.config.outputs.region }}
+          role-duration-seconds: 14400
+      - name: Gather the arms
+        env:
+          EVENT: ${{ github.event_name }}
+          PLAN_INPUT: ${{ inputs.plan }}
+          ANCHORS_INPUT: ${{ inputs.anchors }}
+          WEEKLY: ${{ steps.config.outputs.weekly }}
+        run: |
+          plan=nightly anchors=$ANCHORS_INPUT main=
+          case $EVENT in
+            pull_request) plan=smoke ;;
+            workflow_dispatch) plan=$PLAN_INPUT ;;
+          esac
+          # On Sundays the older releases of config.json run too.
+          if [ "$EVENT" = schedule ] && [ "$(date -u +%u)" = 7 ]; then anchors=$WEEKLY; fi
+          if [ -f dist/lakeserve-linux-aarch64.tar.gz ]; then main=dist/lakeserve-linux-aarch64.tar.gz; fi
+          # The fork commits the binary was built against, as Cargo.lock resolves them.
+          forks=$(ci/fork-pins.sh | awk '{ printf "%s\"%s\": \"%s\"", (NR > 1 ? ", " : ""), $1, $3 }')
+          echo "PLAN=$plan" >> "$GITHUB_ENV"
+          python3 bench/scoreboard/nightly.py prepare --run "$RUN" --plan "$plan" --sha "$GITHUB_SHA" \
+            --main "$main" --anchors "$anchors" --forks "{$forks}"
+      - name: Start the host
+        run: python3 bench/scoreboard/nightly.py launch --run "$RUN"
+      - name: Wait for the host
+        run: python3 bench/scoreboard/nightly.py wait --run "$RUN"
+      - name: Score
+        id: score
+        env:
+          BUCKET: ${{ steps.config.outputs.bucket }}
+        run: |
+          cp work/input/meta.json work/output/meta.json
+          python3 - << 'EOF'
+          import json
+          meta = json.load(open('work/output/meta.json'))
+          host = json.load(open('work/output/host.json'))
+          for label, text in json.load(open('work/output/versions.json')).items():
+              meta['arms'][label]['version'] = text
+          meta['host'] = (f'{host["instance_type"]} ({host["lifecycle"]}), {host["cores"]} cores, '
+                          f'{host["memory_gib"]} GiB, kernel {host["kernel"]}, tables of data '
+                          f'{host["data_version"]} written by {host["data"]}')
+          json.dump(meta, open('work/output/meta.json', 'w'), indent=1)
+          EOF
+          status=0
+          python3 bench/scoreboard/score.py work/output --summary work/summary.md --json work/score.json || status=$?
+          cat work/summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          aws s3 cp --quiet work/summary.md "s3://$BUCKET/runs/$RUN/summary.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: scoreboard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            work/output
+            work/summary.md
+            work/score.json
+          if-no-files-found: warn
+      - name: Record the run
+        # Only nightly runs of main move the last main that passed, and open or close the issue.
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && env.PLAN == 'nightly'
+        env:
+          STATUS: ${{ steps.score.outputs.status }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 bench/scoreboard/nightly.py publish --run "$RUN" --score work/score.json
+          gh label create scoreboard --color B60205 --description "The nightly scoreboard failed" 2> /dev/null || true
+          open=$(gh issue list --label scoreboard --state open --json number --jq '.[0].number')
+          { cat work/summary.md; echo; echo "[Run]($URL)"; } > work/issue.md
+          if [ "$STATUS" = 1 ]; then
+            if [ -n "$open" ]; then
+              gh issue comment "$open" --body-file work/issue.md
+            else
+              gh issue create --label scoreboard --title "Scoreboard: main is slower than its references" \
+                --body-file work/issue.md
+            fi
+          elif [ "$STATUS" = 0 ] && [ -n "$open" ]; then
+            gh issue comment "$open" --body-file work/issue.md
+            gh issue close "$open" --comment "The scoreboard passes at $GITHUB_SHA."
+          fi
+      - name: Terminate the host
+        if: always()
+        run: python3 bench/scoreboard/nightly.py terminate --run "$RUN"
+      - name: Fail a run that did not pass
+        if: steps.score.outputs.status == '1'
+        run: |
+          echo "::error::the scoreboard failed: see the summary"
+          exit 1

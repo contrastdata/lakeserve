@@ -1,0 +1,246 @@
+# Session settings
+
+Session settings control how a session's queries are planned and run. Keys are Lakeserve's
+(`lakeserve.*`), Apache DataFusion's (`datafusion.*`) or Spark's (`spark.*`).
+
+```sql
+SET lakeserve.reuse.enabled = false;
+RESET lakeserve.reuse.enabled;
+```
+
+In SQL, including over HTTP, use `SET key = value`, `RESET key`, or `RESET` for all keys. Spark
+clients use `spark.conf.set` and `spark.conf.unset`. To set them for every session, use the
+`session` section of the [server configuration](configuration.md):
+
+```toml
+[session.lakeserve.reuse]
+enabled = false
+```
+
+```sh
+LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED=false
+```
+
+In the Applies to column, "One process" means `lakeserve start` or a coordinator without a mesh
+secret. "Cluster" means a coordinator with a mesh secret, whose queries run on workers. Keys for
+developers' testing and tuning are on [internal settings](internal-settings.md).
+
+## How settings are applied
+
+- A session starts from DataFusion's defaults, then the server's `execution.*`, `parquet.*` and
+  `optimizer.*` keys, then its `session` section. A coordinator with a mesh secret also presets the
+  two collected-join thresholds, unless the `session` section sets them.
+- The `session` section takes only `datafusion.*` and `lakeserve.*` keys. Startup fails on an
+  unknown key, a bad value or a `spark.*` key.
+- `SET` lasts until `RESET` or the session ends. A query uses the settings in force when it is
+  planned.
+- `RESET key` returns a `datafusion.*` or `lakeserve.*` key to the server's preset, not the built-in
+  default. `RESET` alone also unsets every Spark key and restores the server's time zone.
+- Workers run each query with the coordinator's settings, not their own `session` section.
+- Keys are case-sensitive. An unknown `datafusion.*` or `lakeserve.*` key fails the statement
+  (`Config value "foo" not found on DistributedOptions`), as does a value of the wrong type
+  (`Error parsing 'soon' as u64`); the setting keeps its value. Booleans accept any case. String
+  values may be quoted.
+- A key whose first part differs from `datafusion` or `lakeserve` only in case
+  (`Lakeserve.reuse.enabled`) fails with `... is not a setting: setting names are case-sensitive`.
+- Any other key is stored as a Spark setting; only the [Spark keys listed below](#spark-settings)
+  have an effect. Reading a key never set and not defined by Spark fails with
+  `configuration not found`.
+- A `spark.conf.set` of several keys sets all its Spark keys or none. Its `datafusion.*` and
+  `lakeserve.*` keys are set one by one after the Spark values are checked. A silent set (PySpark
+  uses one for session builder options) skips keys that cannot be set, as Spark does.
+- A session cannot set or reset `datafusion.runtime.*` keys (`... is a setting of the server and
+  cannot be changed by a session`). Set them in the server configuration.
+
+## Parallelism and placement
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.distributed.single_worker_threshold` | `128 MiB` (134217728) | Cluster | A query whose scans decode at most this many bytes runs whole on one worker, as does one of up to 4x this with no more file ranges than a worker has cores. A write of at most this many bytes runs on the coordinator. | Stable |
+| `lakeserve.distributed.replicated_scan_max_size` | `2 GiB` (2147483648) | Cluster | Most bytes a stage may decode in scans that every worker reads whole, such as a collected join's build side. Larger parts of a plan do not run that way. | Stable |
+| `lakeserve.distributed.scan_partitions_per_core` | `4` | Cluster | Partitions per core for a worker's share of a stage's files. A stage that writes uses one per core. | Stable |
+
+`datafusion.execution.target_partitions` sets how many partitions a query is planned in; see
+[DataFusion settings](#datafusion-settings-that-lakeserve-changes).
+
+## Joins: distribution
+
+On a cluster, the collected-join thresholds
+(`datafusion.optimizer.hash_join_single_partition_threshold` and `..._rows`, see
+[below](#datafusion-settings-that-lakeserve-changes)) propose which hash joins collect their build
+side, which then runs whole on every worker. The coordinator then prices each join. It partitions
+a collected join when repeating the build costs more than exchanging both sides. It collects a
+partitioned inner join when that is cheaper and the build fits a per-worker budget.
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.distributed.costed_join_distribution` | `true` | Cluster | Whether the coordinator prices each hash join's distribution. With `false`, or either threshold `0`, the thresholds alone decide. | Stable |
+| `lakeserve.distributed.adaptive_join_distribution` | `true` | Cluster | Whether a partitioned inner or right semi hash join with an estimated probe side of at least `adaptive_join_min_probe_bytes` runs its build first. The build is collected if it stays within the collected-join thresholds and sending it moves less than half what exchanging the probe would; otherwise the join runs as planned. | Stable |
+| `lakeserve.distributed.build_once` | `true` | Cluster | Whether a collected build that saves at least `build_once_min_bytes` is run once before placement and its rows sent to each worker, instead of every worker building it. Needs `join_pruning_share_builds`; works with or without `join_pruning`. | Stable |
+
+## Joins: runtime filters
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.distributed.enable_runtime_filters` | `true` | Cluster | Whether hash joins send their build keys to the workers producing their probe side, so unmatched rows stay off the network. In one process, DataFusion's dynamic filters do this. | Stable |
+| `lakeserve.distributed.runtime_filter_max_size` | `512 MiB` (536870912) | Cluster | Most memory one runtime filter takes on a worker. No filter is built for a larger build side. | Stable |
+
+## Joins: pruning
+
+Join pruning runs the small build sides of collected hash joins first. It then skips files and
+row groups whose key bounds or buckets hold none of the build's keys. It is off by default.
+
+It helps when a filter selects few keys and the large table keeps those keys together. It can add
+latency when most files must still be read. To try it, compare a query with these settings off
+and on:
+
+```sql
+SET lakeserve.distributed.join_pruning=true;
+SET datafusion.optimizer.hash_join_key_summary_pushdown=true;
+```
+
+With join pruning off, `build_once` and `adaptive_join_distribution` still use
+`join_pruning_max_build_rows`, `join_pruning_max_build_bytes`, `join_pruning_share_builds`,
+`join_pruning_share_up_to_collected`, `join_pruning_max_shared_bytes`,
+`join_pruning_computing_builds_at_once` and `join_pruning_retry_builds_alone`.
+`join_pruning_placement` affects every query on a cluster. The internal ones among these are on
+[internal settings](internal-settings.md#joins-pruning).
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.distributed.join_pruning` | `false` | Both | Whether queries run the small build sides of their collected hash joins first and prune the scans their filters reach. `EXPLAIN ANALYZE` shows the builds run and scan units kept under "Join pruning". | Experimental |
+| `lakeserve.distributed.join_pruning_partitioned` | `false` | Both | With `join_pruning`, whether partitioned inner and right semi hash joins are pruned too, collecting their build instead of partitioning it. | Experimental |
+| `lakeserve.distributed.join_pruning_writes` | `false` | Both | With `join_pruning`, whether joins in statements that write rows (such as `INSERT ... SELECT`) are pruned too. | Experimental |
+| `lakeserve.distributed.join_pruning_max_build_rows` | `1000000` | Both | Most rows of a build run first; past it the build is abandoned and the join runs as planned. On a cluster with `join_pruning_share_up_to_collected`, the larger of this and `hash_join_single_partition_threshold_rows`. | Experimental |
+| `lakeserve.distributed.join_pruning_max_build_bytes` | `8 MiB` (8388608) | Both | Most Arrow bytes of a build run first. On a cluster with `join_pruning_share_up_to_collected`, the larger of this and `hash_join_single_partition_threshold`. | Experimental |
+
+## Reuse of results
+
+By default, a query reuses the complete result of an earlier query over the same data, and hash
+joins reuse recurring build tables. A session takes what another kept only if all their settings
+match except `datafusion.execution.batch_size`, `datafusion.execution.target_partitions`,
+`lakeserve.reuse.*` and `lakeserve.max_staleness_secs`. Each process reuses only what it computed.
+Statements that write neither keep nor take rows. Memory for reuse is set in the server
+configuration.
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.reuse.enabled` | `true` | Both | Whether queries keep what their plans compute (results, join tables, planned files) and reuse what earlier queries kept for the same plan and data. `false` turns off every other `lakeserve.reuse.*` key except `shared_subplans`. | Stable |
+| `lakeserve.reuse.rows` | `true` | Both | Whether queries keep and reuse their result rows, so a repeat over the same data runs nothing. | Stable |
+| `lakeserve.reuse.rows_max_size` | `8 MiB` (8388608) | Both | Most bytes of rows a query keeps; a query returning more keeps none. | Stable |
+| `lakeserve.reuse.scan_files` | `true` | Both | Whether Iceberg scans reuse their planned files when the snapshot, files, filters, limit and columns are the same. | Stable |
+| `lakeserve.reuse.shared_subplans` | `true` | Both | Whether a query computes repeated parts of its plan once, such as a CTE referred to twice. Nothing is kept beyond the query. Works even with `enabled = false`. | Stable |
+| `lakeserve.reuse.shared_subplans_max_size` | `64 MiB` (67108864) | Both | Most bytes of rows a query holds of one shared part; copies that start after it returned more compute their own. | Stable |
+| `lakeserve.reuse.join_builds` | `auto` | Both | Whether hash joins keep and reuse build tables: `auto` once a build has recurred, `true` every eligible build at once, `false` none. | Experimental |
+| `lakeserve.reuse.join_builds_max_size` | `256 MiB` (268435456) | Both | Most bytes of tables one hash join keeps, all partitions together; a join building more keeps none. | Experimental |
+| `lakeserve.reuse.subplans` | `false` | Both | Whether queries keep and reuse rows of plan parts, such as an aggregation a join reads, so a query that differs elsewhere runs only what differs. | Experimental |
+| `lakeserve.reuse.subplans_max_size` | `16 MiB` (16777216) | Both | Most bytes of rows a query keeps of one part of its plan. | Experimental |
+| `lakeserve.reuse.pagination_window` | `100` | Both | With `subplans` on, pages (`LIMIT n OFFSET m`) are cut from a shared window of this many rows starting at the multiple below `m`. `0` computes each page alone. | Experimental |
+
+## Group and window limits
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.optimizer.window_group_limit` | `true` | Both | Whether a filter keeping the first K rows per window partition by `ROW_NUMBER`, `RANK` or `DENSE_RANK` (`rn <= K`, `rn < K`, `rn = 1`, alone or ANDed, K at most 1000) drops non-qualifying rows before the sort and exchange. Uses at most 16 MiB per task and passes rows through when it cannot get memory. With `datafusion.optimizer.enable_window_topn` on, that rule's top-K takes over. | Stable |
+| `lakeserve.optimizer.group_limit_max_groups` | `1000` | Both | For a grouped aggregation under `LIMIT` without `ORDER BY`, the most groups for which only the first groups seen are aggregated (each over all its rows). `0` aggregates every group. On a cluster it bounds `group_limit_key_query`. | Experimental |
+| `lakeserve.distributed.group_limit_key_query` | `true` | Cluster | Whether such an aggregation across several workers first queries for its group keys and aggregates only those. It aggregates every group unless the key query finds at least 4x as many groups as the limit keeps, and at least 1,024. When off, every group is built. | Experimental |
+
+## Staleness and consistency
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.max_staleness_secs` | (none) | Both | Most seconds the session's tables may lag their catalogs. With none, the catalog's limits apply. `0` asks the catalog on every read. | Stable |
+
+With this key set, a session reads each table in a state at most that many seconds old without
+asking the catalog, even past the catalog entry's limits (see
+[configuration](configuration.md#table-state-limits)). Sessions with the same value share one
+state per table, which changes at most once per interval, so they read the same files and share
+reused results. Exceptions: a session sees its own writes at once, a writing
+statement reads its tables as they are, and `VERSION AS OF` or `TIMESTAMP AS OF` asks the catalog.
+No value means unset; run `RESET lakeserve.max_staleness_secs` to return to the catalog's limits.
+
+## Optimizer rules
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.optimizer.enable_eager_aggregation` | `true` | Both | Whether aggregations are partly computed below joins that multiply their input. | Stable |
+| `lakeserve.optimizer.late_materialization_max_rows` | `100` | Both | Most rows of a top-N (`ORDER BY ... LIMIT`) over a Parquet scan for which the scan first reads only the sort and filter columns, then the other columns for the kept rows. `0` reads every column in the scan. | Stable |
+| `lakeserve.optimizer.bucket_aware_joins` | `true` | Both | Whether joins and aggregations on the bucket columns of `bucket(n, column)` tables read each bucket in its own partition instead of hashing. Different bucket counts meet in their greatest common divisor when that is at least a quarter of the target partitions. Turn it off if a few large buckets leave too little parallelism. | Stable |
+| `lakeserve.optimizer.column_group_statistics` | `true` | Both | Whether estimates on several columns of one table use the joint distinct counts in the table's statistics (`compute_table_stats(column_groups => ...)`) instead of treating the columns as independent. | Stable |
+| `lakeserve.optimizer.predicate_transfer` | `false` | One process | Whether inputs of a tree of inner and semi hash joins pass Bloom filters of their keys to each other before the joins run, so a join order chosen from a wrong estimate costs less. No effect on a cluster. | Experimental |
+
+## Diagnostics and failure handling
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.distributed.rerun_stall_timeout_secs` | `600` | Both | How long a query rerun alone after running out of memory may go without any operator returning a batch. It then fails with a retryable error, releasing its memory and exclusive run. `0` waits forever. | Stable |
+
+## DataFusion settings that Lakeserve changes
+
+Lakeserve runs on its own branch of Apache DataFusion 55.2. Every `datafusion.*` session setting
+works as in DataFusion's
+[configuration settings](https://datafusion.apache.org/user-guide/configs.html). This table lists
+only those whose default or behaviour Lakeserve changes. A server configuration key named in a row
+presets the setting for every session (see [configuration](configuration.md)), and the `session`
+section overrides it.
+
+| Property | DataFusion default | Lakeserve default | Meaning | Status |
+|---|---|---|---|---|
+| `datafusion.execution.target_partitions` | the cores of the process | the cores of the processes that run the query | Unset, a query uses the cores of the process running it: a worker's on a cluster, the coordinator's for a query it runs whole. Set by `SET`, the `session` section or `execution.default_parallelism` above 0, every query uses exactly that many, on workers too, until `RESET`. | Stable |
+| `datafusion.optimizer.hash_join_single_partition_threshold` | `1 MiB` (1048576) | `128 MiB` (134217728) on a cluster, else `1 MiB` | Estimated build-side bytes below which a hash join collects its build. On a cluster it proposes joins for pricing; `0` turns pricing off. | Stable |
+| `datafusion.optimizer.hash_join_single_partition_threshold_rows` | `131072` | `2000000` on a cluster, else `131072` | The same in rows, used when the byte estimate is missing. | Stable |
+| `datafusion.optimizer.enable_single_distinct_to_group_by` | `true` | automatic | With `optimizer.enable_single_distinct_to_group_by = "auto"`, Lakeserve decides per query whether to rewrite a distinct aggregate into a grouping. A session value applies to every query until `RESET`. | Stable |
+| `datafusion.execution.time_zone` | none | the server's time zone | Follows `spark.sql.session.timeZone`. Setting it sets the session time zone; `RESET` returns to the server's. | Stable |
+| `datafusion.optimizer.use_statistics_registry` | `false` | `true` | Join reordering and join input selection use Lakeserve's statistics. Preset by `optimizer.use_statistics_registry`. | Stable |
+| `datafusion.optimizer.expand_views_at_output` | `false` | `true` | Results return `Utf8View` and `BinaryView` columns as `LargeUtf8` and `LargeBinary`. Preset by `optimizer.expand_views_at_output`. | Stable |
+| `datafusion.optimizer.hash_join_key_summary_pushdown` | `false` | `false` | Added in Lakeserve's DataFusion branch: scans prune by summaries of join keys as the joins build them. See [join pruning](#joins-pruning). | Experimental |
+| `datafusion.execution.meta_fetch_concurrency` | `32` | `512` | Files whose metadata a scan reads at once while planning. Preset by `execution.meta_fetch_concurrency`. | Stable |
+| `datafusion.execution.spill_compression` | `uncompressed` | `lz4_frame` | Preset by `runtime.temporary_files.compression`. | Stable |
+| `datafusion.execution.listing_table_ignore_subdirectory` | `true` | `false` | Listing a directory of files reads its subdirectories too. | Stable |
+| `datafusion.execution.parquet.metadata_size_hint` | `512 KiB` (524288) | `64 KiB` (65536) | Preset by `parquet.metadata_size_hint`. | Stable |
+| `datafusion.execution.parquet.max_predicate_cache_size` | none | `100 MiB` (104857600) | Preset by `parquet.max_predicate_cache_size`. | Stable |
+| `datafusion.execution.parquet.coerce_int96` | none | `us` | Parquet INT96 timestamps are read as microseconds. | Stable |
+| `datafusion.execution.parquet.bloom_filter_fpp` | none | `0.05` | Preset by `parquet.bloom_filter_fpp`. | Stable |
+| `datafusion.execution.parquet.maximum_parallel_row_group_writers` | `1` | `2` | Preset by `parquet.maximum_parallel_row_group_writers`. | Stable |
+| `datafusion.execution.parquet.maximum_buffered_record_batches_per_stream` | `2` | `16` | Preset by `parquet.maximum_buffered_record_batches_per_stream`. | Stable |
+| `datafusion.execution.parquet.created_by` | `datafusion version ...` | `lakeserve version ...` | The writer name recorded in Parquet files. | Stable |
+| `datafusion.execution.parquet.adaptive_row_filters` | `false` | `true` | Added in Lakeserve's DataFusion branch: the Parquet reader filters while decoding only where measured to pay. Preset by `parquet.adaptive_row_filters`. | Experimental |
+| `datafusion.execution.parquet.verified_join_probe` | `true` | `false` | Added in Lakeserve's DataFusion branch: a scan with adaptive row filters may test a completed hash join's build keys exactly. Preset by `parquet.verified_join_probe`. | Experimental |
+| `datafusion.runtime.*` | | | Server settings: a session cannot set or reset them. | Stable |
+
+## Spark settings
+
+Spark keys set with `spark.conf.set` or `SET spark...` are kept per session. `spark.conf.get`
+returns them, with Spark 4.2's defaults for unset keys. Only the keys below have an effect; others
+are stored and returned as given.
+
+A value of the wrong form for a key below fails the `SET` or `spark.conf.set`, and the key keeps
+its value: `SET spark.sql.ansi.enabled = maybe` fails with
+`spark.sql.ansi.enabled should be boolean, but was maybe`. Booleans and named values (`ANSI`,
+`STRICT`, ...) are accepted in any case.
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `spark.sql.session.timeZone` | the server's time zone | The session time zone, as in Spark; an invalid zone fails the `SET` or `spark.conf.set`. `SET TIME ZONE` and `datafusion.execution.time_zone` set it too. | Stable |
+| `spark.sql.ansi.enabled` | `true` | ANSI mode: errors on overflow, invalid casts and the like, as in Spark. | Stable |
+| `spark.sql.storeAssignmentPolicy` | `ANSI` | How values are coerced when written into table columns: `ANSI`, `STRICT` or `LEGACY`. | Stable |
+| `spark.sql.sources.partitionOverwriteMode` | `STATIC` | Whether `INSERT OVERWRITE` of a partitioned table replaces all partitions (`STATIC`) or only those it writes (`DYNAMIC`); a write's own option takes precedence. | Stable |
+| `spark.sql.sources.default` | `parquet` | The data source format used when a read or write names none. | Stable |
+| `spark.sql.mapKeyDedupPolicy` | `EXCEPTION` | What map functions do with duplicate keys: `EXCEPTION` or `LAST_WIN`. | Stable |
+| `spark.sql.groupByAliases` | `true` | Whether `GROUP BY` may name select-list aliases. | Stable |
+| `spark.sql.groupByOrdinal` | `true` | Whether `GROUP BY 1` refers to the first select-list item. | Stable |
+| `spark.sql.legacy.allowParameterlessCount` | `false` | Whether `COUNT()` with no argument is accepted. | Stable |
+| `spark.sql.legacy.sizeOfNull` | `true` | Whether `size` and `cardinality` of NULL return -1 when ANSI mode is off. | Stable |
+| `spark.sql.execution.arrow.useLargeVarTypes` | `false` | Whether string and binary columns use Arrow's large types. | Stable |
+| `spark.sql.caseSensitive` | `false` | Whether column names are matched case-sensitively. | Experimental |
+| `spark.sql.timestampType` | `TIMESTAMP_LTZ` | The type of `TIMESTAMP` without a qualifier: `TIMESTAMP_LTZ` or `TIMESTAMP_NTZ`. | Experimental |
+| `spark.sql.crossJoin.enabled` | `true` | Whether a join without a condition is allowed without `CROSS JOIN`. | Experimental |
+| `spark.sql.orderByOrdinal` | `true` | Whether `ORDER BY 1` refers to the first select-list item. | Experimental |
+| `spark.sql.pivotMaxValues` | `10000` | The most distinct values a `PIVOT` without a value list collects; more is an error. A negative count fails the `SET`. | Experimental |
+| `spark.sql.legacy.typeCoercion.datetimeToString.enabled` | `false` | Whether non-ANSI comparisons of dates or timestamps with strings cast them to strings. | Experimental |
+| `spark.sql.warehouse.dir` | (none; `spark-warehouse` is used) | The default location of managed databases and tables. Unlike Spark, a session may set it. | Experimental |
+| `spark.sql.redaction.options.regex` | `(?i)url` | Table property keys whose values are redacted when shown. | Experimental |
+| `spark.redaction.regex` | `(?i)secret\|password\|token\|access[.]?key` | Property keys and values that are redacted when shown. | Experimental |
+| `spark.lakeserve.sql.exactSparkCompatibility` | `false` | Whether functions with a faster algorithm than Spark's use Spark's, to match exactly: `approx_percentile` uses Spark's quantile summaries instead of a t-digest, and `abs` of negative decimals wider than 34 digits rounds as Spark 4.1 does. | Experimental |
+| `spark.sql.shuffle.partitions` | `200` | Accepted and checked to be a positive integer, but unused: joins and aggregations need no shuffle partition count. See `datafusion.execution.target_partitions`. | Not implemented |
+| `lakeserve.capabilities.view_storage_credentials` | `true` | Read-only: reports that `CREATE TEMPORARY VIEW ... USING iceberg OPTIONS (...)` reads with the storage credentials its options give. Setting or unsetting it fails. | Stable |

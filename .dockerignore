@@ -1,0 +1,10 @@
+.git
+target
+# Local configuration, credentials and tooling that the image build does not need.
+.env
+.env.*
+*.pem
+.cargo/
+.claude/
+CLAUDE.md
+AGENTS.md

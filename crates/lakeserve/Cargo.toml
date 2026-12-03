@@ -1,0 +1,60 @@
+[package]
+name = "lakeserve"
+version = { workspace = true }
+description = "The Lakeserve server binary: coordinator, worker, local database and client"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "lakeserve"
+path = "src/main.rs"
+
+[features]
+mimalloc = ["lakeserve-memory/mimalloc"]
+default = ["mimalloc"]
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-telemetry = { path = "../lakeserve-telemetry" }
+lakeserve-spark-connect = { path = "../lakeserve-spark-connect" }
+lakeserve-session = { path = "../lakeserve-session" }
+lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-object-store = { path = "../lakeserve-object-store" }
+lakeserve-catalog-glue = { path = "../lakeserve-catalog-glue" }
+lakeserve-execution = { path = "../lakeserve-execution" }
+lakeserve-memory = { path = "../lakeserve-memory" }
+lakeserve-mesh = { path = "../lakeserve-mesh" }
+lakeserve-storage = { path = "../lakeserve-storage" }
+lakeserve-distributed = { path = "../lakeserve-distributed" }
+lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
+
+clap = { workspace = true }
+datafusion = { workspace = true }
+figment = { workspace = true }
+serde = { workspace = true }
+libc = { workspace = true }
+tokio = { workspace = true }
+log = { workspace = true }
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["server", "tokio"] }
+rustix = { workspace = true, features = ["fs", "param", "process", "termios"] }
+comfy-table = { workspace = true }
+rustyline = { workspace = true }
+serde_json = { workspace = true }
+tonic = { workspace = true }
+uuid = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+figment = { workspace = true, features = ["test"] }
+futures = { workspace = true }
+tonic = { workspace = true }

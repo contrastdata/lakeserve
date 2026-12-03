@@ -1,0 +1,56 @@
+use datafusion::logical_expr::LogicalPlan;
+use lakeserve_common::spec;
+use lakeserve_common_datafusion::options::max_staleness;
+
+use crate::error::PlanResult;
+use crate::resolver::PlanResolver;
+use crate::resolver::state::PlanResolverState;
+
+#[derive(Debug)]
+pub struct NamedPlan {
+    pub plan: LogicalPlan,
+    /// The user-facing fields for query plan,
+    /// or `None` for a non-query plan (e.g. a DDL statement).
+    pub fields: Option<Vec<String>>,
+}
+
+impl PlanResolver<'_> {
+    /// The staleness that the session allows the tables its queries read, if any.
+    pub(super) fn max_staleness(&self) -> PlanResult<Option<std::time::Duration>> {
+        let state = self.ctx.state_ref();
+        let state = state.read();
+        Ok(max_staleness(state.config().options())?)
+    }
+
+    /// Resolves a plan into a named plan.
+    pub async fn resolve_named_plan(&self, plan: spec::Plan) -> PlanResult<NamedPlan> {
+        self.resolve_plan_to_run(plan, &mut PlanResolverState::new())
+            .await
+    }
+
+    /// The named plan that `plan` runs, which `EXPLAIN` of it describes too.
+    pub(super) async fn resolve_plan_to_run(
+        &self,
+        plan: spec::Plan,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<NamedPlan> {
+        match plan {
+            spec::Plan::Query(query) => {
+                state.read_only_query = true;
+                state.set_max_staleness(self.max_staleness()?);
+                self.look_up_tables_ahead(&query, state).await;
+                let plan = self.resolve_query_plan(query, state).await?;
+                let plan = Self::preserve_order_sensitive_aggregate_sorts(plan)?;
+                let plan = Self::remove_empty_input_grand_totals(plan)?;
+                let fields = Some(Self::get_field_names(plan.schema(), state)?);
+                Ok(NamedPlan { plan, fields })
+            }
+            spec::Plan::Command(command) => {
+                let plan = self.resolve_command_plan(command, state).await?;
+                let plan = Self::preserve_order_sensitive_aggregate_sorts(plan)?;
+                let plan = Self::remove_empty_input_grand_totals(plan)?;
+                Ok(NamedPlan { plan, fields: None })
+            }
+        }
+    }
+}

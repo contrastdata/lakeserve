@@ -1,0 +1,499 @@
+mod actor;
+mod session;
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use datafusion::prelude::SessionContext;
+use lakeserve_common::actor::{ActorHandle, ActorSystem};
+use lakeserve_common::config::AppConfig;
+use lakeserve_common::runtime::RuntimeHandle;
+use lakeserve_common::telemetry::{SpanAttribute, span_with_parent_or_root};
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::session::activity::ActivityTracker;
+use lakeserve_telemetry::telemetry::global_system_event_reporter;
+use tokio::sync::oneshot;
+
+use crate::error::{SessionError, SessionResult};
+use crate::session_factory::{ServerSessionInfo, SessionFactory, SessionJobRunnerFactory};
+pub(crate) use crate::session_manager::actor::{SessionManagerActor, SessionManagerMessage};
+pub use crate::session_manager::actor::{SessionManagerComponents, SessionManagerOptions};
+use crate::session_manager::session::{Evicted, Sessions};
+
+/// The sessions of a server. A request creates the session it needs in its own task, so that
+/// sessions are created side by side, and the actor keeps them from then on. At most
+/// `max_sessions` run at once: a new session beyond them closes the one idle the longest, if it
+/// has been idle for a minute with no operation running.
+#[derive(Clone)]
+pub struct SessionManager {
+    handle: ActorHandle<SessionManagerActor>,
+    sessions: Sessions,
+    max_sessions: usize,
+    session_factory: Arc<dyn SessionFactory<ServerSessionInfo>>,
+    job_runner_factory: Arc<dyn SessionJobRunnerFactory>,
+}
+
+impl fmt::Debug for SessionManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionManager").finish()
+    }
+}
+
+impl SessionManager {
+    pub fn try_new(
+        options: SessionManagerOptions,
+        components: SessionManagerComponents,
+        system: &mut ActorSystem,
+    ) -> SessionResult<Self> {
+        let SessionManagerComponents {
+            session_factory,
+            job_runner_factory,
+            event_reporter,
+        } = components;
+        let sessions = Sessions::default();
+        let max_sessions = options.max_sessions;
+        let handle =
+            system.spawn::<SessionManagerActor>((options, event_reporter, Arc::clone(&sessions)));
+        Ok(Self {
+            handle,
+            sessions,
+            max_sessions,
+            session_factory: Arc::from(session_factory),
+            job_runner_factory: Arc::from(job_runner_factory),
+        })
+    }
+
+    /// The context of the session, created if there is none. Requests that race to create the
+    /// same session all get the one that is kept first. A session that fails to be created leaves
+    /// nothing behind, and none is created for the ID of a session that was closed and is still
+    /// remembered, or while `max_sessions` run and none of them may be closed to make room.
+    pub async fn get_or_create_session_context(
+        &self,
+        session_id: String,
+        user_id: String,
+    ) -> SessionResult<SessionContext> {
+        {
+            let sessions = self.sessions.lock()?;
+            if let Some(context) = sessions.use_context(&session_id) {
+                return context;
+            }
+            sessions.check_room(self.max_sessions)?;
+        }
+        // TODO: The session ID is used in various storage paths, so it is assumed to be unique
+        //   across all session managers, and it should contain only valid characters for a
+        //   path segment. Right now the session ID is generated as a UUID by the Spark client,
+        //   so this is true in practice, but we may still want some validation here.
+        let context = {
+            let span = span_with_parent_or_root("SessionManager::create_session_context")
+                .with_property(|| (SpanAttribute::SESSION_ID, session_id.clone()));
+            let _guard = span.set_local_parent();
+            let info = ServerSessionInfo {
+                session_id: session_id.clone(),
+                user_id: user_id.clone(),
+                session_manager: self.handle.clone(),
+                job_runner: Some(self.job_runner_factory.create(session_id.clone())?),
+            };
+            self.session_factory.create(info)?
+        };
+        let created_at = Utc::now();
+        let (active_at, evicted) = {
+            let mut sessions = self.sessions.lock()?;
+            if let Some(context) = sessions.use_context(&session_id) {
+                return context;
+            }
+            let evicted = sessions.make_room(self.max_sessions)?;
+            sessions.insert(session_id.clone(), context.clone());
+            let active_at = context
+                .extension::<ActivityTracker>()
+                .and_then(|tracker| tracker.track_activity())
+                .ok();
+            (active_at, evicted)
+        };
+        // Sent from a task of its own, so that a request cancelled meanwhile, as when its client
+        // goes away, still has the evicted session closed and the new one recorded and probed.
+        let handle = self.handle.clone();
+        tokio::spawn(async move {
+            if let Some(Evicted {
+                session_id,
+                context,
+                forgotten,
+            }) = evicted
+            {
+                handle
+                    .send(SessionManagerMessage::SessionEvicted {
+                        session_id,
+                        context,
+                        forgotten,
+                    })
+                    .await?;
+            }
+            handle
+                .send(SessionManagerMessage::SessionCreated {
+                    session_id,
+                    user_id,
+                    created_at,
+                    active_at,
+                })
+                .await?;
+            SessionResult::Ok(())
+        })
+        .await
+        .map_err(|e| SessionError::internal(format!("failed to record session: {e}")))??;
+        Ok(context)
+    }
+
+    /// Closes the session, whose ID the server then remembers, so that a later request that names
+    /// it is refused. Succeeds without effect for a session that is not running.
+    pub async fn delete_session(&self, session_id: String) -> SessionResult<()> {
+        let (tx, rx) = oneshot::channel();
+        let message = SessionManagerMessage::DeleteSession {
+            session_id,
+            result: tx,
+        };
+        self.handle.send(message).await?;
+        rx.await
+            .map_err(|e| SessionError::internal(format!("failed to delete session: {e}")))?
+    }
+
+    /// The contexts of the sessions that are running.
+    pub fn running_contexts(&self) -> SessionResult<Vec<SessionContext>> {
+        Ok(self.sessions.lock()?.contexts().cloned().collect())
+    }
+
+    /// Shut down the session manager and all resources it owns.
+    pub async fn shutdown(&self) -> SessionResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.handle
+            .send(SessionManagerMessage::Shutdown { result: tx })
+            .await?;
+        rx.await.map_err(|e| {
+            SessionError::internal(format!("failed to shut down session manager: {e}"))
+        })?;
+        Ok(())
+    }
+}
+
+/// Creates the session manager. Sessions execute plans with job runners from
+/// `job_runner_factory`.
+pub fn create_session_manager(
+    config: &AppConfig,
+    runtime: RuntimeHandle,
+    session_factory: Box<dyn SessionFactory<ServerSessionInfo>>,
+    job_runner_factory: Box<dyn SessionJobRunnerFactory>,
+    system: &mut ActorSystem,
+) -> SessionResult<SessionManager> {
+    let options = SessionManagerOptions::new(runtime)
+        .with_session_timeout(Duration::from_secs(config.spark.session_timeout_secs))
+        .with_max_sessions(config.spark.max_sessions)
+        .with_options(
+            config
+                .raw()
+                .map_err(|e| SessionError::internal(e.to_string()))?,
+        );
+    let components = SessionManagerComponents {
+        session_factory,
+        job_runner_factory,
+        event_reporter: global_system_event_reporter().ok_or_else(|| {
+            SessionError::internal("telemetry is not initialized for system store")
+        })?,
+    };
+    SessionManager::try_new(options, components, system)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use datafusion::common::{Result, internal_err};
+    use datafusion::execution::SendableRecordBatchStream;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::SessionConfig;
+    use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+    use lakeserve_common_datafusion::session::activity::ActivityTracker;
+    use lakeserve_common_datafusion::session::job::{JobAnalysis, JobRunner};
+    use lakeserve_common_datafusion::session::topology::{
+        Classification, ProcessResources, Topology,
+    };
+    use lakeserve_telemetry::events::SystemEventReporter;
+    use opentelemetry::logs::LoggerProvider;
+    use opentelemetry_sdk::logs::SdkLoggerProvider;
+    use tokio::runtime::Handle;
+
+    use super::*;
+    use crate::session_manager::session::{CLOSED_SESSIONS_KEPT, EVICTABLE_AFTER_IDLE};
+
+    const TIMEOUT: Duration = Duration::from_secs(900);
+
+    struct Sessions;
+
+    impl SessionFactory<ServerSessionInfo> for Sessions {
+        fn create(&self, _: ServerSessionInfo) -> Result<SessionContext> {
+            Ok(SessionContext::new_with_config(
+                SessionConfig::new().with_extension(Arc::new(ActivityTracker::new())),
+            ))
+        }
+    }
+
+    /// Fails to create the first session, and creates the others.
+    #[derive(Default)]
+    struct FailingOnce {
+        failed: AtomicBool,
+    }
+
+    impl SessionFactory<ServerSessionInfo> for FailingOnce {
+        fn create(&self, info: ServerSessionInfo) -> Result<SessionContext> {
+            if self.failed.swap(true, Ordering::SeqCst) {
+                Sessions.create(info)
+            } else {
+                internal_err!("no session in this test")
+            }
+        }
+    }
+
+    struct Runners;
+
+    impl SessionJobRunnerFactory for Runners {
+        fn create(&self, _: String) -> SessionResult<Box<dyn JobRunner>> {
+            Ok(Box::new(Idle))
+        }
+    }
+
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl JobRunner for Idle {
+        async fn execute(
+            &self,
+            _: &SessionContext,
+            _: Arc<dyn ExecutionPlan>,
+        ) -> Result<SendableRecordBatchStream> {
+            internal_err!("no execution in this test")
+        }
+
+        async fn execute_analyzed(
+            &self,
+            _: &SessionContext,
+            _: Arc<dyn ExecutionPlan>,
+            _: Arc<JobAnalysis>,
+        ) -> Result<SendableRecordBatchStream> {
+            internal_err!("no execution in this test")
+        }
+
+        fn explain(&self, _: &SessionContext, _: Arc<dyn ExecutionPlan>) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn topology(&self) -> Arc<Topology> {
+            Arc::new(Topology::local(ProcessResources::with_cores(4), 0))
+        }
+
+        fn classify(
+            &self,
+
+            _: &Arc<dyn ExecutionPlan>,
+
+            _: &SessionConfig,
+        ) -> Result<Classification> {
+            Ok(Classification::local())
+        }
+
+        async fn stop(&self) {}
+    }
+
+    fn manager(system: &mut ActorSystem) -> SessionManager {
+        manager_with(system, Box::new(Sessions), usize::MAX)
+    }
+
+    fn manager_with(
+        system: &mut ActorSystem,
+        session_factory: Box<dyn SessionFactory<ServerSessionInfo>>,
+        max_sessions: usize,
+    ) -> SessionManager {
+        let runtime = RuntimeHandle::new(Handle::current(), Handle::current());
+        let options = SessionManagerOptions::new(runtime)
+            .with_session_timeout(TIMEOUT)
+            .with_max_sessions(max_sessions);
+        let components = SessionManagerComponents {
+            session_factory,
+            job_runner_factory: Box::new(Runners),
+            event_reporter: SystemEventReporter::new(
+                SdkLoggerProvider::builder().build().logger("test"),
+            ),
+        };
+        SessionManager::try_new(options, components, system).unwrap()
+    }
+
+    async fn session(manager: &SessionManager) -> SessionResult<SessionContext> {
+        named(manager, "session").await
+    }
+
+    async fn named(manager: &SessionManager, session_id: &str) -> SessionResult<SessionContext> {
+        manager
+            .get_or_create_session_context(session_id.to_string(), "user".to_string())
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_in_use_stays_and_goes_once_idle_for_the_timeout() {
+        let mut system = ActorSystem::new();
+        let manager = manager(&mut system);
+        let created = session(&manager).await.unwrap();
+        for _ in 0..3 {
+            tokio::time::sleep(TIMEOUT / 2).await;
+            let used = session(&manager).await.unwrap();
+            assert!(Arc::ptr_eq(&created.state_ref(), &used.state_ref()));
+        }
+        tokio::time::sleep(TIMEOUT - Duration::from_secs(1)).await;
+        assert!(session(&manager).await.is_ok());
+        tokio::time::sleep(TIMEOUT + Duration::from_secs(1)).await;
+        let error = session(&manager).await.err().unwrap().to_string();
+        assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
+        assert!(manager.running_contexts().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_has_one_idle_probe_however_often_it_is_used() {
+        let mut system = ActorSystem::new();
+        let manager = manager(&mut system);
+        let metrics = Handle::current().metrics();
+        session(&manager).await.unwrap();
+        let tasks = metrics.num_alive_tasks();
+        for _ in 0..100 {
+            session(&manager).await.unwrap();
+        }
+        assert_eq!(metrics.num_alive_tasks(), tasks);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_that_race_to_create_a_session_get_the_same_one() {
+        let mut system = ActorSystem::new();
+        let manager = manager(&mut system);
+        let requests: Vec<_> = (0..16)
+            .map(|_| {
+                let manager = manager.clone();
+                tokio::spawn(async move { session(&manager).await.unwrap() })
+            })
+            .collect();
+        let mut sessions = vec![];
+        for request in requests {
+            sessions.push(request.await.unwrap());
+        }
+        for used in &sessions {
+            assert!(Arc::ptr_eq(&sessions[0].state_ref(), &used.state_ref()));
+        }
+        assert!(Arc::ptr_eq(
+            &sessions[0].state_ref(),
+            &session(&manager).await.unwrap().state_ref()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_session_that_failed_to_be_created_leaves_nothing_behind() {
+        let mut system = ActorSystem::new();
+        let manager = manager_with(&mut system, Box::<FailingOnce>::default(), usize::MAX);
+        let error = session(&manager).await.err().unwrap().to_string();
+        assert!(error.contains("no session in this test"), "{error}");
+        assert!(manager.running_contexts().unwrap().is_empty());
+        assert!(session(&manager).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_is_refused_while_the_server_remembers_it() {
+        let mut system = ActorSystem::new();
+        let manager = manager(&mut system);
+        for n in 0..=CLOSED_SESSIONS_KEPT {
+            let session_id = n.to_string();
+            named(&manager, &session_id).await.unwrap();
+            manager.delete_session(session_id).await.unwrap();
+        }
+        assert!(manager.running_contexts().unwrap().is_empty());
+        // The most recently closed are refused.
+        for n in [1, CLOSED_SESSIONS_KEPT] {
+            let error = named(&manager, &n.to_string())
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
+        }
+        // As in Spark Connect, releasing a closed or unknown session succeeds and creates none.
+        manager.delete_session("1".to_string()).await.unwrap();
+        manager.delete_session("unknown".to_string()).await.unwrap();
+        assert!(manager.running_contexts().unwrap().is_empty());
+        let error = named(&manager, "1").await.err().unwrap().to_string();
+        assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
+        // The oldest is forgotten, and its ID starts a new session.
+        assert!(named(&manager, "0").await.is_ok());
+    }
+
+    /// Whether `error` refuses a new session because every one that runs is in use.
+    fn is_full(error: &SessionError) -> bool {
+        matches!(error, SessionError::Unavailable(message)
+            if message.contains("spark.max_sessions") && message.contains("in the last minute"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_session_beyond_the_most_that_may_run_closes_the_one_idle_the_longest() {
+        let mut system = ActorSystem::new();
+        let manager = manager_with(&mut system, Box::new(Sessions), 2);
+        named(&manager, "a").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        named(&manager, "b").await.unwrap();
+        tokio::time::sleep(EVICTABLE_AFTER_IDLE).await;
+        named(&manager, "c").await.unwrap();
+        assert_eq!(manager.running_contexts().unwrap().len(), 2);
+        let error = named(&manager, "a").await.err().unwrap().to_string();
+        assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
+        assert!(named(&manager, "b").await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_used_in_the_last_minute_is_not_closed_for_a_new_one() {
+        let mut system = ActorSystem::new();
+        let manager = manager_with(&mut system, Box::new(Sessions), 2);
+        named(&manager, "a").await.unwrap();
+        named(&manager, "b").await.unwrap();
+        tokio::time::sleep(EVICTABLE_AFTER_IDLE - Duration::from_secs(1)).await;
+        let error = named(&manager, "c").await.err().unwrap();
+        assert!(is_full(&error), "{error}");
+        assert_eq!(manager.running_contexts().unwrap().len(), 2);
+        // A session that was closed makes room as well.
+        manager.delete_session("b".to_string()).await.unwrap();
+        assert!(named(&manager, "c").await.is_ok());
+        let error = named(&manager, "d").await.err().unwrap();
+        assert!(is_full(&error), "{error}");
+        // Once idle for a minute, the one idle the longest is closed for the next.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(named(&manager, "d").await.is_ok());
+        let error = named(&manager, "a").await.err().unwrap().to_string();
+        assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_with_an_operation_running_is_neither_closed_for_a_new_one_nor_idle() {
+        let mut system = ActorSystem::new();
+        let manager = manager_with(&mut system, Box::new(Sessions), 1);
+        let context = named(&manager, "a").await.unwrap();
+        let tracker = context.extension::<ActivityTracker>().unwrap();
+        let operation = tracker.begin_operation();
+        tokio::time::sleep(TIMEOUT * 3).await;
+        let error = named(&manager, "b").await.err().unwrap();
+        assert!(is_full(&error), "{error}");
+        assert_eq!(manager.running_contexts().unwrap().len(), 1);
+        assert_eq!(tracker.running_operations(), 1);
+        // Its idle time counts from when the operation ends.
+        drop(operation);
+        tokio::time::sleep(EVICTABLE_AFTER_IDLE - Duration::from_secs(1)).await;
+        let error = named(&manager, "b").await.err().unwrap();
+        assert!(is_full(&error), "{error}");
+        tokio::time::sleep(TIMEOUT).await;
+        assert!(manager.running_contexts().unwrap().is_empty());
+        let error = named(&manager, "a").await.err().unwrap().to_string();
+        assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
+        assert!(named(&manager, "b").await.is_ok());
+    }
+}

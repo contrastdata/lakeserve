@@ -1,0 +1,374 @@
+name: Release
+# Builds lakeserve for macOS on Apple silicon and Linux on x86-64 and ARM64, against the commits of
+# the DataFusion and arrow-rs forks that Cargo.toml pins, installs each build with
+# packaging/install.sh and checks that it serves queries and that its archive holds the license
+# files (packaging/smoke-test.sh). The Linux builds run on Amazon Linux 2023, so that the binaries
+# need no newer glibc than its 2.34 and run on it, on RHEL 9, Debian 12 and Ubuntu 22.04 and later.
+# Each run also builds the container image from the Linux archives (packaging/Dockerfile.release)
+# and checks that it serves queries (packaging/smoke-test-image.sh); a version tag pushes the image
+# to ghcr.io/contrastdata/lakeserve. A version tag also publishes the builds to the bucket that
+# https://lakeserve.contrastdb.com serves, in the layout packaging/install.sh downloads from,
+# through the role in LAKESERVE_RELEASE_ROLE and LAKESERVE_BUCKET (required in
+# contrastdata/lakeserve), and as a GitHub release. Those, and LAKESERVE_DISTRIBUTION, are read from
+# repository secrets, so that the logs never show them; repository variables of the same names
+# still work, but a log shows a variable's value before it can be masked. A version's files are write-once
+# in the bucket (packaging/publish.sh), and this workflow never replaces a GitHub release asset
+# either: rerunning the failed jobs of a run, which reuses its builds, finishes a publication, and
+# a file that differs from the one already published fails the run, so a correction is a new
+# version. latest/ and index.html, the installer's mutable pointer, always move to the newest
+# published stable release, one run at a time.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+      - crates/lakeserve/**
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, target: macos-aarch64 }
+          - { runner: ubuntu-24.04, target: linux-x86_64, container: 'amazonlinux:2023' }
+          - { runner: ubuntu-24.04-arm, target: linux-aarch64, container: 'amazonlinux:2023' }
+    runs-on: ${{ matrix.runner }}
+    # A binary runs on hosts whose glibc is at least that of the host it was built on: the Linux
+    # builds run in the oldest distribution they should run on. macOS builds run on the runner.
+    container: ${{ matrix.container }}
+    timeout-minutes: 180
+    # The release profile's fat LTO needs more memory than hosted runners have; fast-release's
+    # thin LTO is what the benchmarks measure.
+    env:
+      PROFILE: fast-release
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: lakeserve
+    steps:
+      # Before the checkout: the container has neither git nor tar, which the actions below use.
+      - name: Install build dependencies
+        working-directory: /
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install protobuf
+          else
+            dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng \
+              python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: lakeserve
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+        with:
+          toolchain: '1.99.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: lakeserve -> target
+          # Build scripts and proc macros of another distribution's glibc do not run here.
+          key: ${{ matrix.container && 'glibc-2.34' || 'host' }}
+      - name: Install cargo-about
+        run: cargo install --locked --features cli cargo-about@0.9.3
+      - name: Build
+        run: OUT=dist packaging/release.sh
+      - name: Test the lakeserve crate
+        if: runner.os == 'macOS'
+        run: cargo test --profile "$PROFILE" -p lakeserve
+      - name: Install and serve queries
+        run: SERVICE=${{ runner.os == 'macOS' && '1' || '0' }} packaging/smoke-test.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lakeserve-${{ matrix.target }}
+          path: lakeserve/dist/*
+          if-no-files-found: error
+
+  publish-script:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test packaging/publish.sh
+        run: packaging/test-publish.sh
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, publish-script]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      publishes: ${{ steps.release-role.outputs.set }}
+    env:
+      TAG: ${{ github.ref_name }}
+      RELEASE_ROLE: ${{ secrets.LAKESERVE_RELEASE_ROLE || vars.LAKESERVE_RELEASE_ROLE }}
+      BUCKET: ${{ secrets.LAKESERVE_BUCKET || vars.LAKESERVE_BUCKET }}
+      FILES: >-
+        dist/lakeserve-macos-aarch64.tar.gz dist/lakeserve-macos-aarch64.tar.gz.sha256
+        dist/lakeserve-linux-x86_64.tar.gz dist/lakeserve-linux-x86_64.tar.gz.sha256
+        dist/lakeserve-linux-aarch64.tar.gz dist/lakeserve-linux-aarch64.tar.gz.sha256
+    steps:
+      # The account's role, bucket and distribution stay out of the logs.
+      - name: Mask the release account's identifiers
+        run: |
+          account=$(grep -oE '[0-9]{12}' <<< "$RELEASE_ROLE" | head -n 1 || true)
+          for value in "$RELEASE_ROLE" "$account" "$BUCKET" "${DISTRIBUTION:-}"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      # Records which run of this workflow built each archive, so that a download can be checked
+      # with `gh attestation verify`. A private repository's plan may not have attestations, so
+      # this runs once the repository is public, and its failure does not hold a release.
+      - name: Attest the archives' provenance
+        if: github.event.repository.visibility == 'public'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/lakeserve-*.tar.gz
+      - name: Match the tag and the workspace version
+        run: |
+          version=${TAG#v}
+          workspace=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$version" != "$workspace" ]; then
+            echo "::error::tag $TAG does not match workspace version $workspace"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Require the release bucket
+        if: github.repository == 'contrastdata/lakeserve'
+        run: |
+          if [ -z "$RELEASE_ROLE" ] || [ -z "$BUCKET" ]; then
+            echo "::error::set the repository secrets LAKESERVE_RELEASE_ROLE and LAKESERVE_BUCKET"; exit 1
+          fi
+      # A job's condition cannot read secrets, so promote reads this instead.
+      - name: Tell whether the bucket is published to
+        id: release-role
+        run: if [ -n "$RELEASE_ROLE" ]; then echo set=true; else echo set=false; fi >> "$GITHUB_OUTPUT"
+      - if: env.RELEASE_ROLE != ''
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ env.RELEASE_ROLE }}
+          aws-region: ${{ vars.LAKESERVE_REGION || 'us-east-1' }}
+      # Before the GitHub release, so that a rebuilt file that differs from the published one fails
+      # the run before anything else is published.
+      - name: Publish the version to lakeserve.contrastdb.com
+        if: env.RELEASE_ROLE != ''
+        run: packaging/publish.sh "$VERSION" $FILES
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files="$FILES packaging/install.sh"
+          if ! release=$(gh release view "$TAG" --json isDraft,assets 2> /dev/null); then
+            prerelease=
+            case "$VERSION" in *-*) prerelease=--prerelease ;; esac
+            gh release create "$TAG" $files --generate-notes $prerelease
+            exit 0
+          fi
+          # A rerun, or a release that an interrupted run left as a draft.
+          draft=$(echo "$release" | jq -r .isDraft)
+          for file in $files; do
+            name=$(basename "$file")
+            asset=$(echo "$release" | jq -r --arg name "$name" '.assets[] | select(.name == $name) | "\(.state) \(.digest)"')
+            # An upload that was cut off leaves a placeholder without content in the draft.
+            if [ "$draft" = true ] && [ "${asset%% *}" = starter ]; then
+              gh release delete-asset "$TAG" "$name" --yes
+              asset=
+            fi
+            digest=${asset#* }
+            if [ -z "$asset" ]; then
+              gh release upload "$TAG" "$file"
+            elif [ "$digest" != "sha256:$(sha256sum "$file" | cut -d ' ' -f 1)" ]; then
+              echo "::error::release $TAG already has another $name; a published version is never replaced, so publish a new version"; exit 1
+            fi
+          done
+          if [ "$draft" = true ]; then
+            gh release edit "$TAG" --draft=false
+          fi
+
+  # The container image, from the Linux archives of this run. Every run builds it for both
+  # platforms and checks that the one for this host serves queries. A version tag pushes it once
+  # the archives are published: VERSION always, the release's MAJOR.MINOR if it is the newest
+  # stable release of that line, and latest if it is the newest stable release of all, so that
+  # runs that finish out of order still leave the tags at the newest releases.
+  image:
+    needs: [build, publish]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      PUSH: ${{ startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lakeserve-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Lay out the image's files
+        run: |
+          set -euo pipefail
+          for pair in amd64:x86_64 arm64:aarch64; do
+            mkdir -p "image/${pair%%:*}"
+            tar -xzf "dist/lakeserve-linux-${pair##*:}.tar.gz" -C "image/${pair%%:*}"
+          done
+      # The default builder keeps one platform; this one builds both and pushes them as one image.
+      - name: Create the builder
+        run: docker buildx create --name lakeserve --use
+      - name: Build the image for this host and check that it serves queries
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --load -t lakeserve:smoke \
+            -f packaging/Dockerfile.release image
+          packaging/smoke-test-image.sh lakeserve:smoke
+      # A version's tag is pushed once and never moved: a rerun finds it and leaves it. The tags of
+      # the release's line and `latest` are then pointed at that same image, without building again.
+      - name: Push the image for a version tag
+        if: env.PUSH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          version=${GITHUB_REF_NAME#v}
+          source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
+          description="A SQL server for Apache Iceberg tables"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$image:$version" > /dev/null 2>&1; then
+            echo "$image:$version is already published; leaving it as it is"
+          else
+            docker buildx build --platform linux/amd64,linux/arm64 --push --tag "$image:$version" \
+              --label "org.opencontainers.image.title=Lakeserve" \
+              --label "org.opencontainers.image.description=$description" \
+              --label "org.opencontainers.image.source=$source" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$version" \
+              --label "org.opencontainers.image.licenses=Apache-2.0" \
+              --annotation "index:org.opencontainers.image.description=$description" \
+              --annotation "index:org.opencontainers.image.source=$source" \
+              --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
+              -f packaging/Dockerfile.release image
+          fi
+          # A pre-release has its version alone.
+          if [[ "$version" != *-* ]]; then
+            stable=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq '.[] | select(.draft | not) | select(.prerelease | not) | .tag_name' \
+              | sed -nE '/^v[0-9]+\.[0-9]+\.[0-9]+$/p' | sort -V)
+            line=${version%.*}
+            if [ "v$version" = "$(echo "$stable" | grep "^v${line//./\\.}\\." | tail -n 1)" ]; then
+              docker buildx imagetools create --tag "$image:$line" "$image:$version"
+            fi
+            if [ "v$version" = "$(echo "$stable" | tail -n 1)" ]; then
+              docker buildx imagetools create --tag "$image:latest" "$image:$version"
+            fi
+          fi
+          digest=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+      # Without a version tag: both platforms are built and neither is kept, which checks that the
+      # image for the other platform builds.
+      - name: Build the image for both platforms
+        if: env.PUSH != 'true'
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            -f packaging/Dockerfile.release image
+      # As for the archives: once the repository is public, and without holding a release.
+      - name: Attest the image's provenance
+        if: env.PUSH == 'true' && github.event.repository.visibility == 'public'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+
+  # latest/ and index.html are the installer's mutable pointer. Each run points them at the newest
+  # published stable release, whatever tag started it, by copying that version's write-once files in
+  # the bucket, so promotions that run out of order, or that the concurrency group drops while they
+  # wait, still end at the newest release.
+  promote:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && needs.publish.outputs.publishes == 'true'
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-promote
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_ROLE: ${{ secrets.LAKESERVE_RELEASE_ROLE || vars.LAKESERVE_RELEASE_ROLE }}
+      BUCKET: ${{ secrets.LAKESERVE_BUCKET || vars.LAKESERVE_BUCKET }}
+      DISTRIBUTION: ${{ secrets.LAKESERVE_DISTRIBUTION || vars.LAKESERVE_DISTRIBUTION }}
+    steps:
+      # The account's role, bucket and distribution stay out of the logs.
+      - name: Mask the release account's identifiers
+        run: |
+          account=$(grep -oE '[0-9]{12}' <<< "$RELEASE_ROLE" | head -n 1 || true)
+          for value in "$RELEASE_ROLE" "$account" "$BUCKET" "${DISTRIBUTION:-}"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+      - name: Find the newest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft | not) | select(.prerelease | not) | .tag_name')
+          newest=$(echo "$tags" | sed -nE '/^v[0-9]+\.[0-9]+\.[0-9]+$/p' | sort -V | tail -n 1)
+          if [ -z "$newest" ]; then
+            echo "::error::no published stable release"; exit 1
+          fi
+          echo "NEWEST=$newest" >> "$GITHUB_ENV"
+      # The installer as the newest release's tagged commit has it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.NEWEST }}
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ env.RELEASE_ROLE }}
+          aws-region: ${{ vars.LAKESERVE_REGION || 'us-east-1' }}
+      - name: Point latest/ and the installer at the newest stable release
+        run: |
+          set -euo pipefail
+          version=${NEWEST#v}
+          for target in macos-aarch64 linux-x86_64 linux-aarch64; do
+            aws s3 cp "s3://$BUCKET/$version/lakeserve-$target.tar.gz" "s3://$BUCKET/latest/lakeserve-$target.tar.gz" \
+              --copy-props none --content-type application/x-tar --cache-control max-age=300
+            aws s3 cp "s3://$BUCKET/$version/lakeserve-$target.tar.gz.sha256" "s3://$BUCKET/latest/lakeserve-$target.tar.gz.sha256" \
+              --copy-props none --content-type text/plain --cache-control max-age=300
+          done
+          aws s3 cp packaging/install.sh "s3://$BUCKET/index.html" \
+            --content-type "text/plain; charset=utf-8" --cache-control max-age=300
+          if [ -n "$DISTRIBUTION" ]; then
+            aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths '/' '/index.html' '/latest/*' > /dev/null
+          fi
+          echo "latest/ is $version"

@@ -1,0 +1,20 @@
+[package]
+name = "lakeserve-catalog-memory"
+version = { workspace = true }
+description = "In-memory catalog of databases, tables and views"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+
+arrow = { workspace = true }
+async-trait = { workspace = true }
+dashmap = { workspace = true }

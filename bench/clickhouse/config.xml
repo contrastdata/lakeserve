@@ -1,0 +1,14 @@
+<clickhouse>
+    <!-- Metadata on a durable volume so database definitions survive instance-store loss; caches
+         on local NVMe: replace /data with where it is mounted. -->
+    <path>/var/lib/clickhouse/</path>
+    <tmp_path>/data/clickhouse/tmp/</tmp_path>
+    <user_files_path>/var/lib/clickhouse/user_files/</user_files_path>
+    <filesystem_caches>
+        <s3_cache>
+            <path>/data/clickhouse-cache/</path>
+            <max_size>200Gi</max_size>
+        </s3_cache>
+    </filesystem_caches>
+    <listen_host>0.0.0.0</listen_host>
+</clickhouse>

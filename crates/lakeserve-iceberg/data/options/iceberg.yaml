@@ -1,0 +1,1424 @@
+# References:
+#   TableProperties:    https://raw.githubusercontent.com/apache/iceberg/apache-iceberg-1.10.1/core/src/main/java/org/apache/iceberg/TableProperties.java
+#   SparkReadOptions:   https://raw.githubusercontent.com/apache/iceberg/apache-iceberg-1.10.1/spark/v3.5/spark/src/main/java/org/apache/iceberg/spark/SparkReadOptions.java
+#   SparkWriteOptions:  https://raw.githubusercontent.com/apache/iceberg/apache-iceberg-1.10.1/spark/v3.5/spark/src/main/java/org/apache/iceberg/spark/SparkWriteOptions.java
+#
+# `supported: true` entries are fields of the generated `IcebergReadOptions` and
+# `IcebergWriteOptions`. A `supported: false` entry generates no field. With `reject`, a read or
+# write that sets one of its `option` keys fails with `reject` as the cause: that is for options
+# that would change which rows are read or written, or what a write does, if ignored. Other
+# unsupported option keys, and option keys not listed here, are ignored, as in Iceberg's Spark
+# source. Table properties are never rejected: a property stored on a table is kept whether
+# Lakeserve reads it or not.
+
+### Read-Only Options ###
+
+- key: use_ref
+  description: |
+    Select a snapshot reference (tag or branch) to time-travel when reading.
+    If unset, the current snapshot is used.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - use_ref
+        - ref
+        - branch
+        - tag
+        - iceberg.ref
+      parser: crate::options::parsers::parse_optional_string
+
+- key: snapshot_id
+  description: |
+    Select a specific snapshot id to time-travel when reading.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - snapshot_id
+        - snapshot-id
+        - snapshotId
+        - version_as_of
+        - versionAsOf
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: timestamp_as_of
+  description: |
+    Select snapshot as of the given timestamp. Accepts RFC3339 or 'yyyy-MM-dd HH:mm:ss.SSS'.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - timestamp_as_of
+        - timestampAsOf
+      parser: crate::options::parsers::parse_optional_string
+
+- key: metadata_as_data_read
+  description: |
+    Enable the metadata-as-data read path: avoid eagerly loading file metadata on the coordinator;
+    use manifest scanning in the physical plan instead. When false (default), use the
+    coordinator path with pre-loaded file list. Streaming reads manifests while their files are
+    scanned, spreading the files of large manifests over partitions and workers, which suits
+    cold scans that read most of a large table's files. It is off by default because the
+    coordinator path costs less for filters that leave few files, answers `COUNT(*)`, `MIN` and
+    `MAX` from metadata, and gives the optimizer the scan's statistics. Tables with delete files
+    or identity partitions always use the coordinator path.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - metadata_as_data_read
+        - metadataAsDataRead
+      parser: crate::options::parsers::parse_bool
+    - type: table_property
+      keys:
+        - option.metadata_as_data_read
+        - option.metadataAsDataRead
+      parser: crate::options::parsers::parse_bool
+
+- key: as_of_timestamp
+  description: |
+    Select the snapshot current at the given time, in milliseconds since the epoch, as Iceberg's
+    `as-of-timestamp` read option does.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [as-of-timestamp]
+      parser: crate::options::parsers::parse_optional_i64
+
+### Write-Only Options ###
+
+- key: overwrite_mode
+  description: Select overwrite mode.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [overwrite-mode]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: overwrite_schema
+  description: |
+    If `true`, allows overwriting the schema of the table when using overwrite mode.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - overwrite_schema
+        - overwriteSchema
+      parser: crate::options::parsers::parse_bool
+
+- key: merge_schema
+  description: |
+    If `true`, allows automatic schema merging during an append or overwrite operation.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - merge_schema
+        - merge-schema
+        - mergeSchema
+      parser: crate::options::parsers::parse_bool
+
+- key: shred_variants
+  description: |
+    If `true`, write Iceberg Variant columns using Parquet variant shredding when
+    a shredding schema can be inferred from buffered rows.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - shred-variants
+        - shred_variants
+        - shredVariants
+      parser: crate::options::parsers::parse_bool
+    - type: table_property
+      keys:
+        - write.parquet.shred-variants
+      case_sensitive: true
+      parser: crate::options::parsers::parse_bool
+
+- key: variant_inference_buffer_size
+  description: |
+    Number of rows to buffer before inferring the Parquet variant shredding schema.
+  default:
+    value: "100"
+    parser: crate::options::parsers::parse_usize
+  supported: true
+  rust_type: usize
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - variant-inference-buffer-size
+        - variant_inference_buffer_size
+        - variantInferenceBufferSize
+      parser: crate::options::parsers::parse_usize
+    - type: table_property
+      keys:
+        - write.parquet.variant-inference-buffer-size
+      case_sensitive: true
+      parser: crate::options::parsers::parse_usize
+
+### Iceberg Read Options Not Implemented ###
+# Incremental and changelog reads and scan task sets are rejected. Split planning, vectorization,
+# locality and aggregate pushdown only tune performance, and the streaming options apply only to
+# streaming reads; those are ignored.
+
+- key: start_snapshot_id
+  description: Start snapshot id for incremental scans.
+  supported: false
+  reject: Lakeserve does not implement Iceberg incremental reads; read one snapshot with snapshot-id or as-of-timestamp
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [start-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: end_snapshot_id
+  description: End snapshot id for incremental scans.
+  supported: false
+  reject: Lakeserve does not implement Iceberg incremental reads; read one snapshot with snapshot-id or as-of-timestamp
+  rust_type: "Option<i64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [end-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: start_timestamp
+  description: Start timestamp for changelog scans.
+  supported: false
+  reject: Lakeserve does not implement Iceberg changelog reads; read one snapshot with snapshot-id or as-of-timestamp
+  rust_type: "Option<String>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [start-timestamp]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: end_timestamp
+  description: End timestamp for changelog scans.
+  supported: false
+  reject: Lakeserve does not implement Iceberg changelog reads; read one snapshot with snapshot-id or as-of-timestamp
+  rust_type: "Option<String>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [end-timestamp]
+      parser: crate::options::parsers::parse_optional_string
+
+
+- key: split_size
+  description: Override the read split target size.
+  supported: false
+  rust_type: "Option<u64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [split-size]
+      parser: crate::options::parsers::parse_optional_u64
+
+- key: lookback
+  description: Override split planning lookback.
+  supported: false
+  rust_type: "Option<usize>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [lookback]
+      parser: crate::options::parsers::parse_optional_usize
+
+- key: file_open_cost
+  description: Override split open file cost.
+  supported: false
+  rust_type: "Option<u64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [file-open-cost]
+      parser: crate::options::parsers::parse_optional_u64
+
+- key: vectorization_enabled
+  description: Control vectorized reads.
+  supported: false
+  rust_type: "Option<bool>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [vectorization-enabled]
+      parser: crate::options::parsers::parse_optional_bool
+
+- key: vectorization_batch_size
+  description: Override vectorized reader batch size.
+  supported: false
+  rust_type: "Option<usize>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [batch-size]
+      parser: crate::options::parsers::parse_optional_usize
+
+- key: scan_task_set_id
+  description: Fetch a planned scan task set by id.
+  supported: false
+  reject: Lakeserve does not implement Iceberg scan task sets
+  rust_type: "Option<String>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [scan-task-set-id]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: streaming_skip_delete_snapshots
+  description: Skip delete snapshots in streaming reads.
+  supported: false
+  rust_type: bool
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [streaming-skip-delete-snapshots]
+      parser: crate::options::parsers::parse_bool
+
+- key: streaming_skip_overwrite_snapshots
+  description: Skip overwrite snapshots in streaming reads.
+  supported: false
+  rust_type: bool
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [streaming-skip-overwrite-snapshots]
+      parser: crate::options::parsers::parse_bool
+
+- key: locality
+  description: Control locality reporting.
+  supported: false
+  rust_type: "Option<bool>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [locality]
+      parser: crate::options::parsers::parse_optional_bool
+
+- key: stream_from_timestamp
+  description: Starting timestamp for streaming reads.
+  supported: false
+  rust_type: "Option<String>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [stream-from-timestamp]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: streaming_max_files_per_micro_batch
+  description: Limit files per streaming micro-batch.
+  supported: false
+  rust_type: "Option<usize>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [streaming-max-files-per-micro-batch]
+      parser: crate::options::parsers::parse_optional_usize
+
+- key: streaming_max_rows_per_micro_batch
+  description: Limit rows per streaming micro-batch.
+  supported: false
+  rust_type: "Option<usize>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [streaming-max-rows-per-micro-batch]
+      parser: crate::options::parsers::parse_optional_usize
+
+- key: async_micro_batch_planning_enabled
+  description: Enable async streaming micro-batch planning.
+  supported: false
+  rust_type: bool
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [async-micro-batch-planning-enabled]
+      parser: crate::options::parsers::parse_bool
+
+- key: streaming_snapshot_polling_interval_ms
+  description: Snapshot polling interval for streaming reads.
+  supported: false
+  rust_type: "Option<u64>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [streaming-snapshot-polling-interval-ms]
+      parser: crate::options::parsers::parse_optional_u64
+
+- key: async_queue_preload_file_limit
+  description: Limit async preload files for streaming reads.
+  supported: false
+  rust_type: "Option<usize>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [async-queue-preload-file-limit]
+      parser: crate::options::parsers::parse_optional_usize
+
+- key: async_queue_preload_row_limit
+  description: Limit async preload rows for streaming reads.
+  supported: false
+  rust_type: "Option<usize>"
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [async-queue-preload-row-limit]
+      parser: crate::options::parsers::parse_optional_usize
+
+- key: aggregate_push_down_enabled
+  description: Control aggregate pushdown.
+  supported: false
+  rust_type: bool
+  scopes: [read]
+  origins:
+    - type: option
+      keys: [aggregate-push-down-enabled]
+      parser: crate::options::parsers::parse_bool
+
+### Iceberg Write Options Not Implemented ###
+# Writes to a branch, write-audit-publish, snapshot summary properties, file rewrites and a chosen
+# output partition spec are rejected. The format, file size, compression, distribution and
+# ordering options only shape the files written, and the check options only relax checks that
+# Lakeserve keeps; those are ignored.
+
+- key: write_branch
+  description: Select a branch for writes.
+  supported: false
+  reject: Lakeserve does not implement writes to Iceberg branches
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [branch]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: wap_id
+  description: Stage the write for write-audit-publish under this id.
+  supported: false
+  reject: Lakeserve does not implement Iceberg write-audit-publish
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [wap-id]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: write_format
+  description: Override the write file format.
+  supported: false
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [write-format]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: target_file_size_bytes
+  description: Override data file target size.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_u64
+  supported: true
+  rust_type: "Option<u64>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [target-file-size-bytes]
+      parser: crate::options::parsers::parse_optional_u64
+
+    - type: table_property
+      keys: [write.target-file-size-bytes]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_u64
+
+- key: delete_format
+  description: Override delete file format.
+  supported: false
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [delete-format]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: target_delete_file_size_bytes
+  description: Override delete file target size.
+  supported: false
+  rust_type: "Option<u64>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [target-delete-file-size-bytes]
+      parser: crate::options::parsers::parse_optional_u64
+
+- key: check_nullability
+  description: Control nullability checks.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [check-nullability]
+      parser: crate::options::parsers::parse_bool
+
+- key: snapshot_property
+  description: Prefix for custom snapshot summary properties.
+  supported: false
+  reject: Lakeserve does not implement custom Iceberg snapshot summary properties
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [snapshot-property.]
+      prefix: true
+      parser: crate::options::parsers::parse_string
+
+- key: fanout_enabled
+  description: Keep a file open for every partition a writer sees instead of requiring input clustered by partition.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_bool
+  supported: true
+  rust_type: "Option<bool>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [fanout-enabled]
+      parser: crate::options::parsers::parse_optional_bool
+
+- key: check_ordering
+  description: Control field order checks.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [check-ordering]
+      parser: crate::options::parsers::parse_bool
+
+- key: rewritten_file_scan_task_set_id
+  description: Identify files to replace.
+  supported: false
+  reject: Lakeserve does not implement Iceberg file rewrites
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [rewritten-file-scan-task-set-id]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: output_spec_id
+  description: Override output partition spec id.
+  supported: false
+  reject: Lakeserve writes files with the table's default partition spec only
+  rust_type: "Option<i64>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [output-spec-id]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: output_sort_order_id
+  description: Override output sort order id.
+  supported: false
+  rust_type: "Option<i64>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [output-sort-order-id]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: distribution_mode
+  description: Override write distribution mode (none, hash or range).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [distribution-mode]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: use_table_distribution_and_ordering
+  description: Control whether table distribution and ordering are used for writes.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [use-table-distribution-and-ordering]
+      parser: crate::options::parsers::parse_bool
+
+- key: validate_from_snapshot_id
+  description: Select the snapshot validation start point.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [validate-from-snapshot-id]
+      parser: crate::options::parsers::parse_optional_i64
+
+- key: isolation_level
+  description: Select isolation level.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [isolation-level]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: compression_codec
+  description: Override compression codec.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [compression-codec]
+      parser: crate::options::parsers::parse_optional_string
+
+    - type: table_property
+      keys: [write.parquet.compression-codec]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_string
+
+- key: compression_level
+  description: Override compression level.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [compression-level]
+      parser: crate::options::parsers::parse_optional_string
+
+    - type: table_property
+      keys: [write.parquet.compression-level]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_string
+
+- key: compression_strategy
+  description: Override compression strategy.
+  supported: false
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [compression-strategy]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: advisory_partition_size
+  description: Override advisory partition size.
+  supported: false
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [advisory-partition-size]
+      parser: crate::options::parsers::parse_optional_string
+
+- key: delete_granularity
+  description: Override delete granularity.
+  supported: false
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [delete-granularity]
+      parser: crate::options::parsers::parse_optional_string
+
+### Iceberg Table Properties ###
+# These entries are `supported: false` because they generate no options field. Entries marked
+# "Read by" are honoured by a direct lookup in the named code; entries marked "Reserved" are
+# metadata fields, not stored properties; the others are stored and have no effect in Lakeserve.
+
+- key: table_format_version
+  description: Iceberg format version. Reserved, as it sets the format version (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read, write]
+  origins:
+    - type: table_property
+      keys: [format-version]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: table_uuid
+  description: Iceberg reserved table property for table UUID. Reserved, as a metadata field rather than a stored property (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read, write]
+  origins:
+    - type: table_property
+      keys: [uuid]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: snapshot_count
+  description: Iceberg reserved table property exposing the snapshot count. Reserved, as a metadata field rather than a stored property (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [snapshot-count]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: current_snapshot_summary
+  description: Iceberg reserved table property exposing the current snapshot summary. Reserved, as a metadata field rather than a stored property (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [current-snapshot-summary]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: current_snapshot_id_property
+  description: Iceberg reserved table property exposing the current snapshot id. Reserved, as a metadata field rather than a stored property (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [current-snapshot-id]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: current_snapshot_timestamp_ms
+  description: Iceberg reserved table property exposing the current snapshot timestamp. Reserved, as a metadata field rather than a stored property (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [current-snapshot-timestamp-ms]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: current_schema_property
+  description: Iceberg reserved table property exposing the current schema JSON. Reserved, as a metadata field rather than a stored property (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [current-schema]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: default_partition_spec_property
+  description: Iceberg reserved table property exposing the default partition spec JSON. Reserved, as a metadata field rather than a stored property (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [default-partition-spec]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: default_sort_order_property
+  description: Iceberg reserved table property exposing the default sort order JSON. Reserved, as a metadata field rather than a stored property (properties.rs).
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [default-sort-order]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: comment
+  description: Iceberg table property documenting table usage. Read by the catalogs as the table comment.
+  supported: false
+  rust_type: String
+  scopes: [read, write]
+  origins:
+    - type: table_property
+      keys: [comment]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: commit_retry_num_retries
+  description: Iceberg table property controlling commit retry count. Read by operations/commit_retry.rs.
+  supported: false
+  rust_type: usize
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.retry.num-retries]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_usize
+
+- key: commit_retry_min_wait_ms
+  description: Iceberg table property controlling minimum commit retry wait. Read by operations/commit_retry.rs.
+  supported: false
+  rust_type: u64
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.retry.min-wait-ms]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_u64
+
+- key: commit_retry_max_wait_ms
+  description: Iceberg table property controlling maximum commit retry wait. Read by operations/commit_retry.rs.
+  supported: false
+  rust_type: u64
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.retry.max-wait-ms]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_u64
+
+- key: commit_retry_total_timeout_ms
+  description: Iceberg table property controlling total commit retry timeout. Read by operations/commit_retry.rs.
+  supported: false
+  rust_type: u64
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.retry.total-timeout-ms]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_u64
+
+- key: commit_status_check_num_retries
+  description: Iceberg table property controlling commit status-check retries. No effect in Lakeserve.
+  supported: false
+  rust_type: usize
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.status-check.num-retries]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_usize
+
+- key: commit_status_check_min_wait_ms
+  description: Iceberg table property controlling minimum status-check wait. No effect in Lakeserve.
+  supported: false
+  rust_type: u64
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.status-check.min-wait-ms]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_u64
+
+- key: commit_status_check_max_wait_ms
+  description: Iceberg table property controlling maximum status-check wait. No effect in Lakeserve.
+  supported: false
+  rust_type: u64
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.status-check.max-wait-ms]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_u64
+
+- key: commit_status_check_total_timeout_ms
+  description: Iceberg table property controlling total status-check timeout. No effect in Lakeserve.
+  supported: false
+  rust_type: u64
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.status-check.total-timeout-ms]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_u64
+
+- key: commit_manifest_target_size_bytes
+  description: Iceberg table property controlling manifest target size. Read by operations/manifest_merge.rs.
+  supported: false
+  rust_type: u64
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.manifest.target-size-bytes]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_u64
+
+- key: commit_manifest_min_count_to_merge
+  description: Iceberg table property controlling manifest merge threshold. Read by operations/manifest_merge.rs.
+  supported: false
+  rust_type: usize
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.manifest.min-count-to-merge]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_usize
+
+- key: commit_manifest_merge_enabled
+  description: Iceberg table property controlling manifest merge. Read by operations/manifest_merge.rs.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [commit.manifest-merge.enabled]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_bool
+
+- key: write_format_default
+  description: Iceberg table property for the default data file format. No effect on writes, which are Parquet; shown by DESCRIBE (lake_source.rs).
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.format.default]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_delete_format_default
+  description: Iceberg table property for the default delete file format. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.delete.format.default]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_parquet_properties
+  description: Iceberg table properties controlling Parquet data file writes. Read by physical_plan/writer_options.rs.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.parquet.row-group-size-bytes
+        - write.parquet.page-size-bytes
+        - write.parquet.page-row-limit
+        - write.parquet.dict-size-bytes
+        - write.parquet.bloom-filter-max-bytes
+        - write.parquet.bloom-filter-fpp.column.
+        - write.parquet.bloom-filter-enabled.column.
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_parquet_properties_without_effect
+  description: Iceberg table properties controlling Parquet delete file writes, row group checks, Bloom filter sizing by distinct values and column statistics. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.delete.parquet.row-group-size-bytes
+        - write.delete.parquet.page-size-bytes
+        - write.delete.parquet.page-row-limit
+        - write.delete.parquet.dict-size-bytes
+        - write.delete.parquet.compression-codec
+        - write.delete.parquet.compression-level
+        - write.parquet.row-group-check-min-record-count
+        - write.delete.parquet.row-group-check-min-record-count
+        - write.parquet.row-group-check-max-record-count
+        - write.delete.parquet.row-group-check-max-record-count
+        - write.parquet.bloom-filter-ndv.column.
+        - write.parquet.stats-enabled.column.
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_avro_properties
+  description: Iceberg table properties controlling Avro data and delete file writes. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.avro.compression-codec
+        - write.delete.avro.compression-codec
+        - write.avro.compression-level
+        - write.delete.avro.compression-level
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_manifest_properties
+  description: Iceberg table properties controlling manifest writes. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.manifest.compression-codec
+        - write.manifest.compression-level
+        - write.manifest-lists.enabled
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_orc_properties
+  description: Iceberg table properties controlling ORC data and delete file writes. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.orc.stripe-size-bytes
+        - write.delete.orc.stripe-size-bytes
+        - write.orc.block-size-bytes
+        - write.delete.orc.block-size-bytes
+        - write.orc.vectorized.batch-size
+        - write.delete.orc.vectorized.batch-size
+        - write.orc.compression-codec
+        - write.delete.orc.compression-codec
+        - write.orc.compression-strategy
+        - write.delete.orc.compression-strategy
+        - write.orc.bloom.filter.columns
+        - write.orc.bloom.filter.fpp
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: read_split_properties
+  description: Iceberg table properties controlling scan split planning. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys:
+        - read.split.target-size
+        - read.split.metadata-target-size
+        - read.split.planning-lookback
+        - read.split.open-file-cost
+        - read.split.adaptive-size.enabled
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: read_vectorization_properties
+  description: Iceberg table properties controlling vectorized reads. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys:
+        - read.parquet.vectorization.enabled
+        - read.parquet.vectorization.batch-size
+        - read.orc.vectorization.enabled
+        - read.orc.vectorization.batch-size
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: read_planning_mode_properties
+  description: Iceberg table properties controlling data and delete planning mode. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys:
+        - read.data-planning-mode
+        - read.delete-planning-mode
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: identifier_fields_rely
+  description: Iceberg table property marking identifier fields as reliable for optimization. No effect in Lakeserve.
+  supported: false
+  rust_type: bool
+  scopes: [read]
+  origins:
+    - type: table_property
+      keys: [identifier-fields.rely]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_bool
+
+- key: write_object_storage_properties
+  description: Iceberg table properties controlling object-storage write layout. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.object-storage.enabled
+        - write.object-storage.partitioned-paths
+        - write.object-storage.path
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_location_provider_impl
+  description: Iceberg table property selecting a write location provider implementation. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.location-provider.impl]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_data_path
+  description: Iceberg table property overriding the data file write location.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.data.path]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_string
+
+- key: write_folder_storage_path
+  description: Legacy Iceberg table property alias for the data file write location.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.folder-storage.path]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_optional_string
+
+- key: write_metadata_path
+  description: Iceberg table property overriding the metadata file write location. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.path]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_summary_partition_limit
+  description: Iceberg table property limiting partition summaries in snapshot metadata. No effect in Lakeserve.
+  supported: false
+  rust_type: usize
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.summary.partition-limit]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_usize
+
+- key: write_metadata_properties
+  description: Iceberg table properties controlling metadata files. Read by operations/metadata_commit.rs and table/metadata_loader.rs.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.metadata.compression-codec
+        - write.metadata.previous-versions-max
+        - write.metadata.delete-after-commit.enabled
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_metrics_default
+  description: Default Iceberg file metrics mode (none, counts, full, or truncate(n)).
+  default:
+    value: "truncate(16)"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.metrics.default]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_metrics_column
+  description: Iceberg file metrics mode overrides by column name, resolved from table properties.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.metrics.column.]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_metrics_max_inferred_columns
+  description: Maximum number of fields receiving inferred default metrics when no default mode is set.
+  default:
+    value: "100"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.metadata.metrics.max-inferred-column-defaults]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: schema_name_mapping_default
+  description: Iceberg table property containing the default schema name mapping JSON. Read by spec/name_mapping.
+  supported: false
+  rust_type: String
+  scopes: [read, write]
+  origins:
+    - type: table_property
+      keys: [schema.name-mapping.default]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_wap_enabled
+  description: Iceberg table property enabling write-audit-publish behavior. Read by properties.rs, which rejects writes to a table that sets it.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.wap.enabled]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_bool
+
+- key: write_delete_target_file_size_bytes
+  description: Iceberg table property controlling delete file target size. Read by physical_plan/writer_options.rs.
+  supported: false
+  rust_type: u64
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.delete.target-file-size-bytes]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_u64
+
+- key: write_spark_fanout_enabled
+  description: Iceberg table property keeping a file open for every partition a writer sees. Read by physical_plan/write_requirements.rs.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.spark.fanout.enabled]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_bool
+
+- key: write_engine_properties
+  description: Iceberg table properties controlling engine-specific write behavior. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.spark.accept-any-schema
+        - write.spark.auto-schema-evolution.enabled
+        - write.spark.advisory-partition-size-bytes
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: compatibility_snapshot_id_inheritance_enabled
+  description: Iceberg compatibility property enabling snapshot id inheritance. No effect in Lakeserve.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [compatibility.snapshot-id-inheritance.enabled]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_bool
+
+- key: engine_hive_properties
+  description: Iceberg table properties controlling Hive engine integration. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [read, write]
+  origins:
+    - type: table_property
+      keys:
+        - engine.hive.enabled
+        - engine.hive.lock-enabled
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_distribution_mode
+  description: Iceberg table property controlling write distribution mode. Read by physical_plan/write_requirements.rs.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.distribution-mode]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: gc_enabled
+  description: Iceberg table property controlling garbage collection behavior. Read by operations/purge.rs and the catalogs.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [gc.enabled]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_bool
+
+- key: history_expire_properties
+  description: Iceberg table properties controlling snapshot and ref retention. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - history.expire.max-snapshot-age-ms
+        - history.expire.min-snapshots-to-keep
+        - history.expire.max-ref-age-ms
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: row_level_delete_properties
+  description: Iceberg table properties controlling row-level delete behavior. Read by logical/row_level.rs, physical_plan/write_requirements.rs and physical_plan/position_delete_writer.rs.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.delete.granularity
+        - write.delete.isolation-level
+        - write.delete.mode
+        - write.delete.distribution-mode
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: row_level_update_properties
+  description: Iceberg table properties controlling row-level update behavior. Read by logical/row_level.rs, physical_plan/write_requirements.rs and physical_plan/position_delete_writer.rs.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.update.isolation-level
+        - write.update.mode
+        - write.update.distribution-mode
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: row_level_merge_properties
+  description: Iceberg table properties controlling row-level merge behavior. Read by logical/row_level.rs, physical_plan/write_requirements.rs and physical_plan/position_delete_writer.rs.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - write.merge.isolation-level
+        - write.merge.mode
+        - write.merge.distribution-mode
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string
+
+- key: write_upsert_enabled
+  description: Iceberg table property enabling upsert behavior. No effect in Lakeserve.
+  supported: false
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys: [write.upsert.enabled]
+      case_sensitive: true
+      parser: crate::options::parsers::parse_bool
+
+- key: encryption_properties
+  description: Iceberg table properties controlling file encryption. No effect in Lakeserve.
+  supported: false
+  rust_type: String
+  scopes: [write]
+  origins:
+    - type: table_property
+      keys:
+        - encryption.key-id
+        - encryption.data-key-length
+      case_sensitive: true
+      parser: crate::options::parsers::parse_string

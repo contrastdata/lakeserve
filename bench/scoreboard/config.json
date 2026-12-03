@@ -1,0 +1,45 @@
+{
+  "aws": {
+    "region": "us-east-1",
+    "instance_type": "m8gd.2xlarge",
+    "market": "spot",
+    "watchdog_minutes": 240
+  },
+  "data": {
+    "version": "v1",
+    "writer": "v0.1.8"
+  },
+  "anchors_weekly": ["v0.1.5"],
+  "memory_mib": {
+    "local": 20480,
+    "coordinator": 4096,
+    "worker": 9216
+  },
+  "plans": {
+    "nightly": [
+      {"suite": "small", "modes": ["local", "cluster"], "rounds": 8, "passes": 12, "drop_caches": true},
+      {"suite": "tpch", "modes": ["local", "cluster"], "rounds": 5, "passes": 4, "drop_caches": true},
+      {"suite": "tpcds", "modes": ["local", "cluster"], "rounds": 3, "passes": 3, "drop_caches": true},
+      {"suite": "clickbench", "modes": ["local", "cluster"], "rounds": 3, "passes": 3, "drop_caches": true}
+    ],
+    "smoke": [
+      {"suite": "small", "modes": ["local", "cluster"], "rounds": 6, "passes": 8, "drop_caches": true},
+      {"suite": "tpch", "modes": ["local", "cluster"], "rounds": 3, "passes": 3, "drop_caches": true}
+    ]
+  },
+  "gate": {
+    "cell_tolerance": 0.015,
+    "cell_tolerance_by_suite": {
+      "small": 0.06,
+      "clickbench": 0.02
+    },
+    "significance": 3.0,
+    "query_tolerance": 0.1,
+    "query_floor_ms": 5,
+    "query_spread_factor": 3.0,
+    "second_run_factor": 2.0,
+    "second_run_floor_ms": 50,
+    "unsteady_factor": 1.5,
+    "unsteady_share": 0.25
+  }
+}

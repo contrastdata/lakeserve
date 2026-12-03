@@ -1,0 +1,37 @@
+[package]
+name = "lakeserve-telemetry"
+version = { workspace = true }
+description = "Logs, traces and system events of the server"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-system-store = { path = "../lakeserve-system-store" }
+
+thiserror = { workspace = true }
+env_logger = { workspace = true }
+fastrace = { workspace = true }
+fastrace-opentelemetry = { workspace = true }
+fastrace-futures = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry-appender-log = { workspace = true }
+log = { workspace = true }
+datafusion = { workspace = true }
+datafusion-proto = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+

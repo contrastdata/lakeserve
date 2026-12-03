@@ -1,0 +1,121 @@
+Lakeserve
+Copyright 2026 Deepslate Inc. DBA Contrast
+
+The following crates are derived from Sail v0.7.3 by LakeSail, Inc.
+(https://github.com/lakehq/sail), licensed under the Apache License, Version 2.0, and have been
+modified for Lakeserve. They were named sail-* in Sail.
+
+lakeserve-build-scripts, lakeserve-catalog, lakeserve-catalog-iceberg, lakeserve-catalog-memory,
+lakeserve-catalog-system, lakeserve-common, lakeserve-common-datafusion, lakeserve-data-source,
+lakeserve-function, lakeserve-iceberg, lakeserve-logical-optimizer, lakeserve-logical-plan,
+lakeserve-object-store, lakeserve-physical-optimizer, lakeserve-physical-plan, lakeserve-plan,
+lakeserve-session, lakeserve-spark-connect, lakeserve-sql-analyzer, lakeserve-sql-macro,
+lakeserve-sql-parser, lakeserve-system-store, lakeserve-telemetry
+
+The code derived from three more of Sail's crates is now part of other crates:
+
+- sail-execution: crates/lakeserve-distributed/src/proto,
+  crates/lakeserve-distributed/src/stage_input.rs and crates/lakeserve-execution/src/job_runner.rs
+- sail-mimalloc: crates/lakeserve-memory/src/mimalloc.rs
+- sail-cache: crates/lakeserve-storage/src/file_listing_cache.rs, file_metadata_cache.rs,
+  file_statistics_cache.rs and remote_checkpoint.rs
+
+Lakeserve also includes source from these projects of The Apache Software Foundation, licensed
+under the Apache License, Version 2.0, and modified for Lakeserve where it is not a specification:
+
+- Apache Spark (https://github.com/apache/spark): the Spark Connect protocol in
+  crates/lakeserve-spark-connect/proto/spark/connect, the descriptions of Spark's functions and
+  configuration in crates/lakeserve-plan/data and crates/lakeserve-spark-connect/data, the
+  descriptions of the data source options in crates/lakeserve-data-source/data/options, and the
+  ports of Spark's algorithms that source comments name in crates/lakeserve-function
+  (XORShiftRandom, NumericHistogram, QuantileSummaries, NumberConverter, ToNumberParser and
+  SparkDateTimeUtils.stringToTimestamp).
+- Apache Iceberg (https://github.com/apache/iceberg): the REST catalog specification in
+  crates/lakeserve-catalog-iceberg/spec, and the descriptions of table properties and read and
+  write options in crates/lakeserve-iceberg/data/options/iceberg.yaml.
+- Apache Iceberg Rust (https://github.com/apache/iceberg-rust): the files under
+  crates/lakeserve-iceberg/src/spec that carry its license header.
+- Apache DataFusion (https://github.com/apache/datafusion) and Apache Arrow
+  (https://github.com/apache/arrow-rs): the code that source comments credit to them in
+  crates/lakeserve-common, crates/lakeserve-common-datafusion, crates/lakeserve-data-source,
+  crates/lakeserve-function, crates/lakeserve-logical-optimizer, crates/lakeserve-plan and
+  crates/lakeserve-sql-analyzer. The lakeserve binary also links Lakeserve's forks of both
+  (https://github.com/contrastdata/contrast-datafusion and https://github.com/contrastdata/contrast-arrow-rs).
+- Apache DataFusion Comet (https://github.com/apache/datafusion-comet): the code that source
+  comments credit to it in crates/lakeserve-function/src/scalar (math/spark_unhex.rs,
+  array/array_position.rs and json/from_json.rs).
+- Apache DataFusion sqlparser-rs (https://github.com/apache/datafusion-sqlparser-rs): the keyword
+  list in crates/lakeserve-sql-parser/src/token.rs.
+- Apache DataSketches Java (https://github.com/apache/datasketches-java): the KLL, frequent-items
+  and tuple sketches in crates/lakeserve-function/src (kll.rs, frequent_items.rs and
+  tuple_sketch.rs), which follow its algorithms and serialized forms.
+
+Lakeserve includes source from these projects of the datafusion-contrib organization as well,
+licensed under the Apache License, Version 2.0, and modified for Lakeserve, in the files of
+crates/lakeserve-function whose source comments credit them:
+
+- datafusion-functions-json (https://github.com/datafusion-contrib/datafusion-functions-json):
+  src/scalar/json.
+- datafusion-variant (https://github.com/datafusion-contrib/datafusion-variant):
+  src/scalar/variant.
+- datafusion-functions-extra (https://github.com/datafusion-contrib/datafusion-functions-extra):
+  src/aggregate/mode.rs and src/aggregate/max_min_by.rs.
+
+Their notices:
+
+Apache Spark
+Copyright 2014 and onwards The Apache Software Foundation.
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Apache Iceberg
+Copyright 2017-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Apache Iceberg Rust
+Copyright 2023-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Apache DataFusion
+Copyright 2019-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Apache Arrow
+Copyright 2016-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+This product includes software from the chronoutil crate (MIT)
+ * Copyright (c) 2020-2022 Oliver Margetts
+ * https://github.com/olliemath/chronoutil
+
+This product includes software from the compact-thrift project (Apache 2.0)
+ * Copyright Jörn Horstmann
+ * https://github.com/jhorstmann/compact-thrift
+
+Apache DataFusion Comet
+Copyright 2024-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Apache DataSketches Java
+Copyright 2019-2026 The Apache Software Foundation
+
+Copyright 2015-2018 Yahoo Inc.
+Copyright 2019-2020 Verizon Media
+Copyright 2021-2025 Yahoo Inc.
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Prior to moving to ASF, the software for this project was developed at
+Yahoo Inc. (https://developer.yahoo.com).

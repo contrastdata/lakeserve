@@ -1,0 +1,56 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CreateVersionFiles",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-macos-aarch64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-macos-aarch64.tar.gz.sha256",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-linux-x86_64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-linux-x86_64.tar.gz.sha256",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-linux-aarch64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-linux-aarch64.tar.gz.sha256"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "s3:if-none-match": "*"
+        }
+      }
+    },
+    {
+      "Sid": "ReadVersionFiles",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-macos-aarch64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-macos-aarch64.tar.gz.sha256",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-linux-x86_64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-linux-x86_64.tar.gz.sha256",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-linux-aarch64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/*/lakeserve-linux-aarch64.tar.gz.sha256"
+      ]
+    },
+    {
+      "Sid": "MovePointer",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::${BUCKET}/index.html",
+        "arn:aws:s3:::${BUCKET}/latest/lakeserve-macos-aarch64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/latest/lakeserve-macos-aarch64.tar.gz.sha256",
+        "arn:aws:s3:::${BUCKET}/latest/lakeserve-linux-x86_64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/latest/lakeserve-linux-x86_64.tar.gz.sha256",
+        "arn:aws:s3:::${BUCKET}/latest/lakeserve-linux-aarch64.tar.gz",
+        "arn:aws:s3:::${BUCKET}/latest/lakeserve-linux-aarch64.tar.gz.sha256"
+      ]
+    },
+    {
+      "Sid": "InvalidatePointer",
+      "Effect": "Allow",
+      "Action": "cloudfront:CreateInvalidation",
+      "Resource": "arn:aws:cloudfront::${ACCOUNT_ID}:distribution/${DISTRIBUTION_ID}"
+    }
+  ]
+}

@@ -1,0 +1,134 @@
+//! How large the decompressed pages should be: the memory they save the most time with, against
+//! the compressed blocks the OS page cache would hold in it instead.
+//!
+//! The target is the knee of the curve of the decompression time each size would save, as
+//! miniature simulations of the cache measure it (see [`super::curve`]). It stays below a ceiling
+//! that halves while rereading files the OS page cache dropped (file refaults) costs more than
+//! the pages save, and recovers step by step otherwise. An evicted page is only demoted, as its
+//! compressed bytes stay in the block cache, so halving is cheap. This is InnoDB's choice between
+//! keeping pages compressed or uncompressed, as I/O or CPU bounds the system.
+
+use std::time::Duration;
+
+/// A refaulted byte costs about as long to read again from NVMe as to decompress (~1 GB/s).
+const REREAD_NANOS_PER_BYTE: f64 = 1.0;
+/// Less than this share of a core lost per interval is noise.
+const MIN_SHARE_OF_CORE: f64 = 0.002;
+
+/// What happened in one interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Signals {
+    pub(super) interval: Duration,
+    /// Decompression time the pages save per interval at their current capacity.
+    pub(super) saved: f64,
+    /// The smallest capacity that saves most of what the best would; zero if none saves.
+    pub(super) knee: u64,
+    /// Bytes of files the OS page cache dropped and read again.
+    pub(super) refault_bytes: u64,
+    /// The most the pages may hold now.
+    pub(super) capacity: u64,
+}
+
+/// The target size of the cache, between a floor that keeps small hot sets and its limit.
+#[derive(Debug)]
+pub(super) struct Sizer {
+    floor: u64,
+    limit: u64,
+    /// The most the target may be: halved by refaults, recovering step by step.
+    ceiling: u64,
+    target: u64,
+}
+
+impl Sizer {
+    /// Starts at the floor, `floor` or the limit if lower.
+    pub(super) fn new(floor: u64, limit: u64) -> Self {
+        let floor = floor.min(limit);
+        Self {
+            floor,
+            limit,
+            ceiling: limit,
+            target: floor,
+        }
+    }
+
+    pub(super) fn target(&self) -> u64 {
+        self.target
+    }
+
+    /// The target after an interval with `signals`.
+    pub(super) fn update(&mut self, signals: &Signals) -> u64 {
+        let noise = signals.interval.as_nanos() as f64 * MIN_SHARE_OF_CORE;
+        let lost = signals.refault_bytes as f64 * REREAD_NANOS_PER_BYTE;
+        self.ceiling = if lost > noise && lost > signals.saved {
+            (self.ceiling.min(signals.capacity) / 2).max(self.floor)
+        } else {
+            (self.ceiling + self.step(self.ceiling)).min(self.limit)
+        };
+        self.target = signals.knee.clamp(self.floor, self.ceiling);
+        self.target
+    }
+
+    /// What the ceiling recovers by from `capacity`: a quarter of it, and at least the floor.
+    fn step(&self, capacity: u64) -> u64 {
+        (capacity / 4).max(self.floor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn second(saved: f64, knee: u64, refault_bytes: u64, capacity: u64) -> Signals {
+        Signals {
+            interval: Duration::from_secs(1),
+            saved,
+            knee,
+            refault_bytes,
+            capacity,
+        }
+    }
+
+    #[test]
+    fn the_target_is_the_knee_between_the_floor_and_the_limit() {
+        let mut sizer = Sizer::new(64 * MIB, 1024 * MIB);
+        assert_eq!(sizer.target(), 64 * MIB);
+        assert_eq!(
+            sizer.update(&second(0.0, 300 * MIB, 0, 64 * MIB)),
+            300 * MIB
+        );
+        assert_eq!(sizer.update(&second(0.0, 0, 0, 300 * MIB)), 64 * MIB);
+        assert_eq!(
+            sizer.update(&second(0.0, 4096 * MIB, 0, 64 * MIB)),
+            1024 * MIB
+        );
+    }
+
+    #[test]
+    fn refaults_that_cost_more_than_the_pages_save_halve_the_ceiling() {
+        let mut sizer = Sizer::new(64 * MIB, 1024 * MIB);
+        assert_eq!(
+            sizer.update(&second(1e8, 1024 * MIB, 200 * MIB, 1024 * MIB)),
+            512 * MIB
+        );
+        for _ in 0..10 {
+            sizer.update(&second(0.0, 1024 * MIB, 200 * MIB, 1024 * MIB));
+        }
+        assert_eq!(sizer.target(), 64 * MIB);
+        // Without them the ceiling recovers by a quarter, or the floor, each interval.
+        assert_eq!(
+            sizer.update(&second(0.0, 1024 * MIB, 0, 64 * MIB)),
+            128 * MIB
+        );
+        assert_eq!(
+            sizer.update(&second(0.0, 1024 * MIB, 0, 128 * MIB)),
+            192 * MIB
+        );
+        // Refaults that cost less than the pages save leave it.
+        assert_eq!(
+            sizer.update(&second(1e9, 1024 * MIB, 100 * MIB, 192 * MIB)),
+            256 * MIB
+        );
+    }
+}

@@ -1,0 +1,1022 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use datafusion::common::stats::Precision;
+use datafusion::error::{DataFusionError, Result};
+use lakeserve_common_datafusion::history::Feedback;
+use log::{trace, warn};
+
+use crate::join_reorder::cardinality_estimator::CardinalityEstimator;
+use crate::join_reorder::corrections::{Corrections, Observed};
+use crate::join_reorder::cost_model::CostModel;
+use crate::join_reorder::dp_plan::{DPPlan, PlanType};
+use crate::join_reorder::graph::QueryGraph;
+use crate::join_reorder::history::HistoryLookup;
+use crate::join_reorder::join_set::{JoinSet, JoinSetMap};
+use crate::join_reorder::{JoinReorderOptions, memo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinReorderFallbackReason {
+    EmitThresholdExceeded,
+    FullPlanMissing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinReorderStatus {
+    DpCompleted,
+    FallbackRequired(JoinReorderFallbackReason),
+}
+
+#[derive(Debug, Clone)]
+pub struct JoinReorderSolveResult {
+    pub plan: Option<Arc<DPPlan>>,
+    pub status: JoinReorderStatus,
+    pub emit_count: usize,
+}
+
+/// Plan enumerator that implements dynamic programming algorithm to find optimal join order.
+pub struct PlanEnumerator {
+    pub query_graph: QueryGraph,
+    pub dp_table: JoinSetMap<Arc<DPPlan>>,
+    cardinality_estimator: CardinalityEstimator,
+    cost_model: CostModel,
+    /// The width of each relation's rows relative to the mean, by relation id.
+    widths: Vec<f64>,
+    /// Counter for tracking the number of plans generated/evaluated
+    emit_count: usize,
+    options: JoinReorderOptions,
+    /// Relations considered "fact anchors" in skewed star/snowflake shapes.
+    anchor_relations: JoinSet,
+    /// Whether guarded anchor penalties should participate in DP costing.
+    enable_fact_anchor_heuristic: bool,
+    /// What earlier queries observed of the rows of the graph's sets, if planning keeps it and
+    /// it may know a join of them.
+    history: Option<HistoryLookup>,
+    /// The corrections of the graph's edges from the joins of it the history observed.
+    corrections: Option<Corrections>,
+    /// The rows of each set considered so far.
+    cardinalities: JoinSetMap<f64>,
+    /// The enumerator of the same graph without the history, which costs every pair this one
+    /// emits in a table of its own: the join order planning picks without the history, found
+    /// in the same enumeration.
+    twin: Option<Box<PlanEnumerator>>,
+    /// CSG-CMP pairs emitted by the enumerator; used as an exact-enumeration oracle in tests.
+    #[cfg(test)]
+    emitted_pairs: Vec<(JoinSet, JoinSet, Vec<usize>)>,
+}
+
+impl PlanEnumerator {
+    fn derive_anchor_relations(
+        query_graph: &QueryGraph,
+        options: &JoinReorderOptions,
+    ) -> (JoinSet, bool) {
+        let relation_count = query_graph.relation_count();
+        if relation_count == 0 {
+            return (JoinSet::new(), false);
+        }
+
+        let max_base = query_graph
+            .relations
+            .iter()
+            .map(|relation| {
+                if relation.base_cardinality.is_finite() && relation.base_cardinality > 0.0 {
+                    relation.base_cardinality
+                } else {
+                    0.0
+                }
+            })
+            .fold(0.0, f64::max);
+        if max_base <= 0.0 {
+            return (JoinSet::new(), false);
+        }
+
+        let threshold = max_base * options.fact_anchor_relative_threshold;
+        let mut anchor_bits = 0u64;
+        let mut anchor_total = 0.0;
+        let mut total = 0.0;
+        let mut anchor_count = 0usize;
+
+        for relation in &query_graph.relations {
+            let base = if relation.base_cardinality.is_finite() && relation.base_cardinality > 0.0 {
+                relation.base_cardinality
+            } else {
+                0.0
+            };
+            total += base;
+
+            if base >= threshold {
+                anchor_bits |= 1u64 << relation.relation_id;
+                anchor_total += base;
+                anchor_count += 1;
+            }
+        }
+
+        // Defensive fallback: always keep at least one anchor candidate.
+        if anchor_bits == 0
+            && let Some(relation) = query_graph
+                .relations
+                .iter()
+                .max_by(|left, right| left.base_cardinality.total_cmp(&right.base_cardinality))
+        {
+            anchor_bits |= 1u64 << relation.relation_id;
+            anchor_total = relation.base_cardinality.max(0.0);
+            anchor_count = 1;
+        }
+
+        let anchors = JoinSet::from_bits(anchor_bits);
+        let anchor_share = if total > 0.0 {
+            anchor_total / total
+        } else {
+            0.0
+        };
+        let max_allowed_anchor_count = (relation_count / 2).max(1);
+        let enabled = options.enable_fact_anchor_heuristic
+            && relation_count >= options.fact_anchor_min_relations
+            && anchor_count > 0
+            && anchor_count <= max_allowed_anchor_count
+            && anchor_share >= options.fact_anchor_min_share;
+
+        (anchors, enabled)
+    }
+
+    fn relation_has_distinct_stat(&self, relation_id: usize, column_index: usize) -> bool {
+        self.query_graph
+            .get_relation(relation_id)
+            .and_then(|relation| relation.statistics.column_statistics.get(column_index))
+            .is_some_and(|stats| !matches!(stats.distinct_count, Precision::Absent))
+    }
+
+    /// Returns true when join-key NDV confidence is low for this edge.
+    ///
+    /// We only treat an edge as low confidence when at least one equi-key pair lacks
+    /// distinct-count stats on both sides.
+    fn edge_is_low_confidence(&self, edge_index: usize) -> bool {
+        let Some(edge) = self.query_graph.edges.get(edge_index) else {
+            return false;
+        };
+
+        if edge.equi_pairs.is_empty() {
+            return false;
+        }
+
+        edge.equi_pairs.iter().any(|(left, right)| {
+            !self.relation_has_distinct_stat(left.relation_id, left.column_index)
+                && !self.relation_has_distinct_stat(right.relation_id, right.column_index)
+        })
+    }
+
+    fn should_apply_fact_anchor_penalty(&self, parent: JoinSet, edge_indices: &[usize]) -> bool {
+        if !self.enable_fact_anchor_heuristic {
+            return false;
+        }
+        if !parent.is_disjoint(&self.anchor_relations) {
+            return false;
+        }
+
+        edge_indices
+            .iter()
+            .copied()
+            .any(|edge_index| self.edge_is_low_confidence(edge_index))
+    }
+
+    /// Visit every distinct non-empty union of the neighbor hypernodes.
+    fn for_each_neighbor_subset_union<F>(neighbors: &[JoinSet], mut f: F) -> Result<bool>
+    where
+        F: FnMut(JoinSet) -> Result<bool>,
+    {
+        if neighbors.is_empty() {
+            return Ok(true);
+        }
+        if neighbors.len() >= usize::BITS as usize {
+            return Err(DataFusionError::Internal(format!(
+                "Too many neighbor hypernodes to enumerate exactly: {}",
+                neighbors.len()
+            )));
+        }
+
+        let subset_count = 1usize << neighbors.len();
+        let mut seen = HashSet::with_capacity(subset_count.saturating_sub(1));
+        for mask in 1..subset_count {
+            let mut union = JoinSet::new();
+            for (idx, neighbor) in neighbors.iter().enumerate() {
+                if (mask & (1usize << idx)) != 0 {
+                    union |= *neighbor;
+                }
+            }
+
+            if union.is_empty() || !seen.insert(union.bits()) {
+                continue;
+            }
+            if !f(union)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn union_join_sets(join_sets: &[JoinSet]) -> JoinSet {
+        join_sets
+            .iter()
+            .copied()
+            .fold(JoinSet::new(), |acc, join_set| acc | join_set)
+    }
+
+    /// Creates a new plan enumerator.
+    pub fn new(query_graph: QueryGraph, options: JoinReorderOptions) -> Self {
+        // A graph none of whose joins the history knows plans as without it.
+        let history = options
+            .history
+            .clone()
+            .map(|history| HistoryLookup::new(history, &query_graph))
+            .filter(HistoryLookup::knows_scans)
+            .filter(|lookup| {
+                lookup
+                    .observed_joins()
+                    .is_none_or(|joins| !joins.is_empty())
+            });
+        if options.history.is_some() {
+            log::debug!(
+                "history: {} of {} relations are scans it may know",
+                history.as_ref().map_or(0, HistoryLookup::scan_count),
+                query_graph.relations.len()
+            );
+        }
+        let (anchor_relations, enable_fact_anchor_heuristic) =
+            Self::derive_anchor_relations(&query_graph, &options);
+        let cardinality_estimator = CardinalityEstimator::new(query_graph.clone());
+        let corrections = history
+            .as_ref()
+            .and_then(HistoryLookup::observed_joins)
+            .map(|joins| {
+                let observed = joins
+                    .into_iter()
+                    .map(|(set, feedback)| {
+                        let (rows, exact) = match feedback {
+                            Feedback::Exact(rows) => (rows, true),
+                            Feedback::AtLeast(rows) => (rows, false),
+                        };
+                        Observed {
+                            set,
+                            rows,
+                            estimate: cardinality_estimator.set_cardinality(set),
+                            exact,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let edges = query_graph.edges.iter().map(|edge| edge.join_set).collect();
+                Corrections::solve(edges, &observed)
+            });
+        let (widths, row_width) = relative_widths(&query_graph);
+        let cost_model = CostModel::new(&options, row_width);
+
+        Self {
+            query_graph,
+            dp_table: JoinSetMap::default(),
+            cardinality_estimator,
+            cost_model,
+            widths,
+            emit_count: 0,
+            options,
+            anchor_relations,
+            enable_fact_anchor_heuristic,
+            history,
+            corrections,
+            cardinalities: JoinSetMap::default(),
+            twin: None,
+            #[cfg(test)]
+            emitted_pairs: Vec::new(),
+        }
+    }
+
+    /// This enumerator, with `twin` costing every pair it emits as well; `twin` enumerates the
+    /// same graph, without the history.
+    pub fn with_twin(mut self, twin: PlanEnumerator) -> Self {
+        self.twin = Some(Box::new(twin));
+        self
+    }
+
+    /// The twin, with the join orders it found of the pairs this enumerator emitted.
+    pub fn take_twin(&mut self) -> Option<PlanEnumerator> {
+        self.twin.take().map(|twin| *twin)
+    }
+
+    /// The plan of all relations in the DP table, if enumeration found one.
+    pub fn full_plan(&self) -> Option<Arc<DPPlan>> {
+        let all = self.create_all_relations_set().ok()?;
+        self.dp_table.get(&all).cloned()
+    }
+
+    /// The key of this enumeration in the memo of join orders (see [`memo`]), if it is one the
+    /// memo may keep: one that found all it may know of the graph's joins before planning.
+    pub fn memo_key(&self, options: &JoinReorderOptions) -> Option<u64> {
+        match &self.history {
+            None => Some(memo::key(&self.query_graph, options, None)),
+            Some(history) => history
+                .observed_joins()
+                .map(|observed| memo::key(&self.query_graph, options, Some(&observed))),
+        }
+    }
+
+    /// The plans of `plan` and of each set it joins, from `table`.
+    pub fn plans_of(
+        plan: &Arc<DPPlan>,
+        table: &JoinSetMap<Arc<DPPlan>>,
+    ) -> Vec<(JoinSet, Arc<DPPlan>)> {
+        let mut plans = vec![];
+        let mut pending = vec![plan.join_set];
+        while let Some(set) = pending.pop() {
+            let Some(plan) = table.get(&set) else {
+                continue;
+            };
+            if let PlanType::Join {
+                left_set,
+                right_set,
+                ..
+            } = &plan.plan_type
+            {
+                pending.push(*left_set);
+                pending.push(*right_set);
+            }
+            plans.push((set, Arc::clone(plan)));
+        }
+        plans
+    }
+
+    /// Whether planning found what earlier queries observed of the relations.
+    pub fn uses_history(&self) -> bool {
+        self.history.is_some()
+    }
+
+    /// The joins of `plan`, a join order of `table`, by the relations each joins and the edges it
+    /// joins them on.
+    pub fn joins_of(plan: &DPPlan, table: &JoinSetMap<Arc<DPPlan>>) -> Vec<(JoinSet, Vec<usize>)> {
+        let mut joins = vec![];
+        let mut pending = vec![plan.join_set];
+        while let Some(set) = pending.pop() {
+            if let Some(PlanType::Join {
+                left_set,
+                right_set,
+                edge_indices,
+            }) = table.get(&set).map(|plan| &plan.plan_type)
+            {
+                joins.push((set, edge_indices.clone()));
+                pending.push(*left_set);
+                pending.push(*right_set);
+            }
+        }
+        joins
+    }
+
+    /// Whether the rows of `set`, joined on `edges`, are a guess: no query observed them, and an
+    /// edge joins on no key, whose estimate is a constant rather than a model of the data.
+    pub fn guessed(&mut self, set: JoinSet, edges: &[usize]) -> bool {
+        let observed = match &mut self.history {
+            Some(history) => history.feedback(set, &self.query_graph).is_some(),
+            None => false,
+        };
+        !observed
+            && edges.iter().any(|&edge| {
+                self.query_graph
+                    .edges
+                    .get(edge)
+                    .is_none_or(|e| e.equi_pairs.is_empty())
+            })
+    }
+
+    /// `plan`, a join order of `table`'s (another enumerator's, over the same graph), with the
+    /// cardinalities and costs this enumerator estimates for it: to compare join orders that
+    /// different estimates chose by the same estimates.
+    pub fn costed(
+        &mut self,
+        plan: &DPPlan,
+        table: &JoinSetMap<Arc<DPPlan>>,
+    ) -> Result<Arc<DPPlan>> {
+        self.ensure_leaf_plans()?;
+        match &plan.plan_type {
+            PlanType::Leaf { .. } => self.dp_table.get(&plan.join_set).cloned().ok_or_else(|| {
+                DataFusionError::Internal("leaf plan missing from the DP table".to_string())
+            }),
+            PlanType::Join {
+                left_set,
+                right_set,
+                edge_indices,
+            } => {
+                let child = |set: &JoinSet| {
+                    table.get(set).cloned().ok_or_else(|| {
+                        DataFusionError::Internal("join subplan missing from its table".to_string())
+                    })
+                };
+                let left = self.costed(child(left_set)?.as_ref(), table)?;
+                let right = self.costed(child(right_set)?.as_ref(), table)?;
+                let parent = *left_set | *right_set;
+                let cardinality = self.cardinality_of(parent);
+                let mut cost = self.cost_model.compute_cost(&left, &right, cardinality);
+                if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
+                    cost += cardinality * self.options.fact_anchor_penalty_multiplier;
+                }
+                Ok(Arc::new(
+                    DPPlan::new_join(
+                        *left_set,
+                        *right_set,
+                        edge_indices.clone(),
+                        cost,
+                        cardinality,
+                    )
+                    .with_width(left.width + right.width),
+                ))
+            }
+        }
+    }
+
+    /// Main method that solves for the optimal join order using DPhyp-style enumeration.
+    /// Returns Ok(Some(plan)) if successful, Ok(None) if threshold exceeded.
+    #[cfg(test)]
+    pub fn solve(&mut self) -> Result<Option<Arc<DPPlan>>> {
+        Ok(self.solve_with_status()?.plan)
+    }
+
+    /// Solve the join order and return structured status describing whether DP completed or
+    /// a greedy fallback is required.
+    pub fn solve_with_status(&mut self) -> Result<JoinReorderSolveResult> {
+        let relation_count = self.query_graph.relation_count();
+
+        if relation_count == 0 {
+            return Err(datafusion::error::DataFusionError::Internal(
+                "Cannot solve empty query graph".to_string(),
+            ));
+        }
+
+        self.init_leaf_plans()?;
+        if let Some(twin) = &mut self.twin {
+            twin.init_leaf_plans()?;
+        }
+
+        // Run DPhyp join enumeration
+        let completed = self.join_reorder_by_dphyp()?;
+
+        // Return the plan containing all relations if found; otherwise fallback to greedy.
+        let all_relations_set = self.create_all_relations_set()?;
+        if let Some(result) = self.dp_table.get(&all_relations_set).cloned() {
+            Ok(JoinReorderSolveResult {
+                plan: Some(result),
+                status: JoinReorderStatus::DpCompleted,
+                emit_count: self.emit_count,
+            })
+        } else if !completed {
+            Ok(JoinReorderSolveResult {
+                plan: None,
+                status: JoinReorderStatus::FallbackRequired(
+                    JoinReorderFallbackReason::EmitThresholdExceeded,
+                ),
+                emit_count: self.emit_count,
+            })
+        } else {
+            warn!(
+                "JoinReorder: DPhyp enumeration completed but did not produce a full plan \
+                 (relations={}, edges={}, emits={}); falling back to greedy",
+                relation_count,
+                self.query_graph.edges.len(),
+                self.emit_count
+            );
+            Ok(JoinReorderSolveResult {
+                plan: None,
+                status: JoinReorderStatus::FallbackRequired(
+                    JoinReorderFallbackReason::FullPlanMissing,
+                ),
+                emit_count: self.emit_count,
+            })
+        }
+    }
+
+    /// Ensure leaf plans exist for all single relations without overwriting existing entries.
+    ///
+    /// This is used by greedy fallback so it can reuse any DP results that already exist.
+    fn ensure_leaf_plans(&mut self) -> Result<()> {
+        for relation in &self.query_graph.relations {
+            let relation_id = relation.relation_id;
+            let join_set = JoinSet::new_singleton(relation_id)?;
+
+            if self.dp_table.contains_key(&join_set) {
+                continue;
+            }
+
+            // Estimate cardinality for single relation
+            let cardinality = self.cardinality_estimator.estimate_cardinality(join_set)?;
+
+            // Create leaf plan (cost is set to cardinality in DPPlan::new_leaf)
+            let plan = Arc::new(
+                DPPlan::new_leaf(relation_id, cardinality)?.with_width(self.widths[relation_id]),
+            );
+
+            // Insert into DP table
+            self.dp_table.insert(join_set, plan);
+        }
+
+        Ok(())
+    }
+
+    /// Initialize leaf plans for all single relations.
+    fn init_leaf_plans(&mut self) -> Result<()> {
+        for relation in &self.query_graph.relations {
+            let relation_id = relation.relation_id;
+            let join_set = JoinSet::new_singleton(relation_id)?;
+
+            // Estimate cardinality for single relation
+            let cardinality = self.cardinality_estimator.estimate_cardinality(join_set)?;
+
+            // Create leaf plan (cost is set to cardinality in DPPlan::new_leaf)
+            let plan = Arc::new(
+                DPPlan::new_leaf(relation_id, cardinality)?.with_width(self.widths[relation_id]),
+            );
+
+            // Insert into DP table
+            self.dp_table.insert(join_set, plan);
+        }
+
+        Ok(())
+    }
+
+    /// Compute neighbor hypernodes of a connected subgraph `nodes`, excluding `forbidden`.
+    fn neighbors(&mut self, nodes: JoinSet, forbidden: JoinSet) -> Vec<JoinSet> {
+        self.query_graph.get_neighbors(nodes, forbidden)
+    }
+
+    /// Start enumeration from a single relation index.
+    fn process_node_as_start(&mut self, idx: usize) -> Result<bool> {
+        let nodes = JoinSet::new_singleton(idx)?;
+
+        // Emit CSG for the starting node
+        if !self.emit_csg(nodes)? {
+            return Ok(false);
+        }
+
+        // Create forbidden set: all ids < min(nodes) plus nodes itself
+        let forbidden = JoinSet::from_iter(0..idx)? | nodes;
+
+        // Enlarge recursively
+        if !self.enumerate_csg_rec(nodes, forbidden)? {
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
+    /// DPhyp join enumeration over connected subgraphs.
+    fn join_reorder_by_dphyp(&mut self) -> Result<bool> {
+        // Start from all single relations in descending order
+        for idx in (0..self.query_graph.relation_count()).rev() {
+            if !self.process_node_as_start(idx)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Emit CSG for a connected subgraph `nodes`, and enumerate its CMPs.
+    fn emit_csg(&mut self, nodes: JoinSet) -> Result<bool> {
+        // If nodes already include all relations, nothing to do
+        if nodes.cardinality() as usize == self.query_graph.relation_count() {
+            return Ok(true);
+        }
+
+        // Build initial forbidden set
+        let min_idx = nodes.iter().min().unwrap_or(0);
+        let forbidden = nodes | JoinSet::from_iter(0..min_idx)?;
+
+        let neighbors = self.neighbors(nodes, forbidden);
+        if neighbors.is_empty() {
+            return Ok(true);
+        }
+
+        // Grow the exclusion set monotonically while walking neighbors in canonical order.
+        // This keeps each complement assigned to the first neighbor hypernode that can seed it.
+        let mut processed_neighbors = JoinSet::new();
+        for &nbr_set in &neighbors {
+            let edge_indices = self.query_graph.get_connecting_edge_indices(nodes, nbr_set);
+
+            if !edge_indices.is_empty() && !self.try_emit_csg_cmp(nodes, nbr_set, edge_indices)? {
+                return Ok(false);
+            }
+
+            let cmp_forbidden = forbidden | processed_neighbors;
+            if !self.enumerate_cmp_rec(nodes, nbr_set, cmp_forbidden)? {
+                return Ok(false);
+            }
+
+            processed_neighbors |= nbr_set;
+        }
+
+        Ok(true)
+    }
+
+    /// Enumerate CSG recursively by extending `nodes` with neighbors not in `forbidden`.
+    fn enumerate_csg_rec(&mut self, nodes: JoinSet, forbidden: JoinSet) -> Result<bool> {
+        let neighbors = self.neighbors(nodes, forbidden);
+        if neighbors.is_empty() {
+            return Ok(true);
+        }
+
+        // Generate all non-empty neighbor subsets and union with current nodes
+        if !Self::for_each_neighbor_subset_union(&neighbors, |subset_join_set| {
+            let new_set = nodes | subset_join_set;
+            if self.dp_table.contains_key(&new_set)
+                && new_set.cardinality() > nodes.cardinality()
+                && !self.emit_csg(new_set)?
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        })? {
+            return Ok(false);
+        }
+
+        // Forbidden set includes current neighbors to avoid duplicates
+        let neighbors_set = Self::union_join_sets(&neighbors);
+        let new_forbidden = forbidden | neighbors_set;
+
+        // Recurse on each union set under updated forbidden set
+        if !Self::for_each_neighbor_subset_union(&neighbors, |subset_join_set| {
+            let set = nodes | subset_join_set;
+            if !self.enumerate_csg_rec(set, new_forbidden)? {
+                return Ok(false);
+            }
+            Ok(true)
+        })? {
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
+    /// Enumerate CMP recursively: extend `right` until valid CSG-CMP pairs are reached.
+    fn enumerate_cmp_rec(
+        &mut self,
+        left: JoinSet,
+        right: JoinSet,
+        forbidden: JoinSet,
+    ) -> Result<bool> {
+        let neighbors = self.neighbors(right, forbidden);
+        if neighbors.is_empty() {
+            return Ok(true);
+        }
+
+        // Generate all non-empty neighbor subsets and union with current right set
+        if !Self::for_each_neighbor_subset_union(&neighbors, |subset_join_set| {
+            let combined = right | subset_join_set;
+            if combined.cardinality() > right.cardinality() && self.dp_table.contains_key(&combined)
+            {
+                let edge_indices = self.query_graph.get_connecting_edge_indices(left, combined);
+                if !edge_indices.is_empty()
+                    && !self.try_emit_csg_cmp(left, combined, edge_indices)?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })? {
+            return Ok(false);
+        }
+
+        // Forbidden set includes current neighbors to avoid duplicates
+        let neighbors_set = Self::union_join_sets(&neighbors);
+        let new_forbidden = forbidden | neighbors_set;
+
+        // Recurse on each combined set under updated forbidden set
+        if !Self::for_each_neighbor_subset_union(&neighbors, |subset_join_set| {
+            let set = right | subset_join_set;
+            if !self.enumerate_cmp_rec(left, set, new_forbidden)? {
+                return Ok(false);
+            }
+            Ok(true)
+        })? {
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
+    /// Attempt to emit a CSG-CMP pair, respecting the emit threshold.
+    fn try_emit_csg_cmp(
+        &mut self,
+        left: JoinSet,
+        right: JoinSet,
+        edge_indices: Vec<usize>,
+    ) -> Result<bool> {
+        self.emit_count += 1;
+        if self.emit_count > self.options.emit_threshold {
+            trace!(
+                "JoinReorder: DPhyp emit threshold exceeded at {} emits",
+                self.emit_count
+            );
+            return Ok(false);
+        }
+        #[cfg(test)]
+        self.emitted_pairs.push((left, right, edge_indices.clone()));
+        let _ = self.emit_csg_cmp(left, right, &edge_indices)?;
+        if let Some(twin) = &mut self.twin {
+            let _ = twin.emit_csg_cmp(left, right, &edge_indices)?;
+        }
+        Ok(true)
+    }
+
+    /// Join two subplans and record the best plan for their union in the DP table.
+    fn emit_csg_cmp(
+        &mut self,
+        left: JoinSet,
+        right: JoinSet,
+        edge_indices: &[usize],
+    ) -> Result<f64> {
+        let parent = left | right;
+
+        // Both subplans must exist in the DP table
+        let left_plan = match self.dp_table.get(&left) {
+            Some(p) => p.clone(),
+            None => return Ok(f64::INFINITY),
+        };
+        let right_plan = match self.dp_table.get(&right) {
+            Some(p) => p.clone(),
+            None => return Ok(f64::INFINITY),
+        };
+
+        if !self
+            .query_graph
+            .is_join_pair_legal(left, right, edge_indices)
+        {
+            return Ok(f64::INFINITY);
+        }
+
+        // Estimate join cardinality and cost
+        let new_cardinality = self.cardinality_of(parent);
+        let (physical_left, physical_right, mut new_cost) =
+            if self.query_graph.can_swap_physical_order(edge_indices) {
+                let forward_cost =
+                    self.cost_model
+                        .compute_cost(&left_plan, &right_plan, new_cardinality);
+                let reverse_cost =
+                    self.cost_model
+                        .compute_cost(&right_plan, &left_plan, new_cardinality);
+                if reverse_cost < forward_cost {
+                    (right, left, reverse_cost)
+                } else {
+                    (left, right, forward_cost)
+                }
+            } else {
+                (
+                    left,
+                    right,
+                    self.cost_model
+                        .compute_cost(&left_plan, &right_plan, new_cardinality),
+                )
+            };
+        if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
+            new_cost += new_cardinality * self.options.fact_anchor_penalty_multiplier;
+        }
+
+        let new_plan = Arc::new(
+            DPPlan::new_join(
+                physical_left,
+                physical_right,
+                edge_indices.to_vec(),
+                new_cost,
+                new_cardinality,
+            )
+            .with_width(left_plan.width + right_plan.width),
+        );
+
+        // Update DP table if cost is better
+        let should_update = match self.dp_table.get(&parent) {
+            Some(existing) => new_plan.cost < existing.cost,
+            None => true,
+        };
+
+        if should_update {
+            self.dp_table.insert(parent, new_plan);
+        }
+
+        Ok(new_cost)
+    }
+
+    /// Create a JoinSet containing all relations.
+    fn create_all_relations_set(&self) -> Result<JoinSet> {
+        let relation_count = self.query_graph.relation_count();
+        JoinSet::from_iter(0..relation_count)
+    }
+
+    /// The rows of `set`: what the history observed of them, else its estimate without the
+    /// history corrected by the factors of its edges, whichever pair joins it.
+    fn cardinality_of(&mut self, set: JoinSet) -> f64 {
+        if let Some(&rows) = self.cardinalities.get(&set) {
+            return rows;
+        }
+        let estimate = self.cardinality_estimator.set_cardinality(set);
+        let estimate = self
+            .corrections
+            .as_ref()
+            .map_or(estimate, |corrections| estimate * corrections.factor(set));
+        let rows = self.observed(set, estimate);
+        self.cardinalities.insert(set, rows);
+        rows
+    }
+
+    /// `estimate` of the rows of `set` joined, or what earlier queries observed of them.
+    fn observed(&mut self, set: JoinSet, estimate: f64) -> f64 {
+        match &mut self.history {
+            Some(history) => history.adjust(set, &self.query_graph, estimate),
+            None => estimate,
+        }
+    }
+
+    /// Greedy join reorder algorithm as fallback when DP exceeds threshold.
+    ///
+    /// This fallback constructs a strict left-deep tree to avoid catastrophic bushy plans on
+    /// large star/snowflake schemas.
+    pub fn solve_greedy(&mut self) -> Result<Arc<DPPlan>> {
+        let relation_count = self.query_graph.relation_count();
+
+        if relation_count == 0 {
+            return Err(DataFusionError::Internal(
+                "Cannot solve empty query graph".to_string(),
+            ));
+        }
+
+        // Ensure leaf plans exist so greedy can run even when called standalone.
+        self.ensure_leaf_plans()?;
+
+        // If DP (even partial) already produced a full plan, prefer it directly.
+        let all_relations_set = self.create_all_relations_set()?;
+        if let Some(plan) = self.dp_table.get(&all_relations_set).cloned() {
+            return Ok(plan);
+        }
+
+        if relation_count == 1 {
+            let relation_id = self
+                .query_graph
+                .relations
+                .first()
+                .map(|relation| relation.relation_id)
+                .ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "Expected one relation but query graph is empty".to_string(),
+                    )
+                })?;
+            let single_relation_set = JoinSet::new_singleton(relation_id)?;
+            return self
+                .dp_table
+                .get(&single_relation_set)
+                .cloned()
+                .ok_or_else(|| DataFusionError::Internal("Single relation not found".to_string()));
+        }
+
+        // Start from the largest base relation (typically fact table in star/snowflake schemas).
+        let start_relation = self
+            .query_graph
+            .relations
+            .iter()
+            .max_by(|left, right| {
+                left.initial_cardinality
+                    .total_cmp(&right.initial_cardinality)
+            })
+            .map(|relation| relation.relation_id)
+            .ok_or_else(|| {
+                DataFusionError::Internal("Failed to determine greedy start relation".to_string())
+            })?;
+
+        let mut current_set = JoinSet::new_singleton(start_relation)?;
+        let mut current_plan = self.dp_table.get(&current_set).cloned().ok_or_else(|| {
+            DataFusionError::Internal("Start relation plan not found in DP table".to_string())
+        })?;
+        let mut remaining = all_relations_set - current_set;
+
+        // Grow the plan one relation at a time to preserve left-deep shape.
+        while remaining.bits() != 0 {
+            let mut best_next_rel: Option<usize> = None;
+            let mut best_edges = Vec::new();
+            let mut best_cardinality = f64::INFINITY;
+            let mut best_cost = f64::INFINITY;
+
+            // Prefer connected extensions first.
+            for next_rel in remaining.iter() {
+                let next_set = JoinSet::new_singleton(next_rel)?;
+                let next_plan = self.dp_table.get(&next_set).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "Leaf plan for relation {} not found in DP table",
+                        next_rel
+                    ))
+                })?;
+
+                let edge_indices = self
+                    .query_graph
+                    .get_connecting_edge_indices(current_set, next_set);
+                if edge_indices.is_empty() {
+                    continue;
+                }
+
+                let next_plan = Arc::clone(next_plan);
+                let new_cardinality = self.cardinality_of(current_set | next_set);
+                let next_plan = &next_plan;
+                let new_cost =
+                    self.cost_model
+                        .compute_cost(&current_plan, next_plan, new_cardinality);
+
+                if new_cardinality < best_cardinality
+                    || (new_cardinality == best_cardinality && new_cost < best_cost)
+                {
+                    best_next_rel = Some(next_rel);
+                    best_edges = edge_indices;
+                    best_cardinality = new_cardinality;
+                    best_cost = new_cost;
+                }
+            }
+
+            // If no connected relation exists, use a penalized cross join fallback.
+            if best_next_rel.is_none() {
+                for next_rel in remaining.iter() {
+                    let next_set = JoinSet::new_singleton(next_rel)?;
+                    let next_plan = self.dp_table.get(&next_set).ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "Leaf plan for relation {} not found in DP table",
+                            next_rel
+                        ))
+                    })?;
+
+                    let new_cardinality = current_plan.cardinality * next_plan.cardinality;
+                    let new_cost =
+                        self.cost_model
+                            .compute_cost(&current_plan, next_plan, new_cardinality)
+                            + 1_000_000.0;
+
+                    if new_cardinality < best_cardinality
+                        || (new_cardinality == best_cardinality && new_cost < best_cost)
+                    {
+                        best_next_rel = Some(next_rel);
+                        best_edges = Vec::new();
+                        best_cardinality = new_cardinality;
+                        best_cost = new_cost;
+                    }
+                }
+            }
+
+            let next_rel = best_next_rel.ok_or_else(|| {
+                DataFusionError::Internal(
+                    "Failed to select next relation in greedy algorithm".to_string(),
+                )
+            })?;
+
+            let next_set = JoinSet::new_singleton(next_rel)?;
+            let next_join_set = current_set | next_set;
+            let next_width = self.widths[next_rel];
+            let new_plan = Arc::new(
+                DPPlan::new_join(
+                    current_set,
+                    next_set,
+                    best_edges,
+                    best_cost,
+                    best_cardinality,
+                )
+                .with_width(current_plan.width + next_width),
+            );
+
+            self.dp_table.insert(next_join_set, new_plan.clone());
+            current_set = next_join_set;
+            current_plan = new_plan;
+            remaining -= next_set;
+        }
+
+        Ok(current_plan)
+    }
+}
+
+/// The width of each relation's rows, by relation id, relative to the mean width of those whose
+/// statistics tell it, and that mean in bytes, if any tell it. Relations without it count as of
+/// mean width.
+fn relative_widths(query_graph: &QueryGraph) -> (Vec<f64>, Option<f64>) {
+    let widths = query_graph
+        .relations
+        .iter()
+        .map(|relation| {
+            let statistics = &relation.statistics;
+            match (
+                statistics.total_byte_size.get_value(),
+                statistics.num_rows.get_value(),
+            ) {
+                (Some(&bytes), Some(&rows)) if bytes > 0 && rows > 0 => {
+                    Some(bytes as f64 / rows as f64)
+                }
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let known = widths.iter().flatten().copied().collect::<Vec<_>>();
+    let mean = known.iter().sum::<f64>() / known.len().max(1) as f64;
+    let mut relative = vec![1.0; query_graph.relations.len()];
+    for (relation, width) in query_graph.relations.iter().zip(widths) {
+        if let Some(width) = width {
+            relative[relation.relation_id] = width / mean;
+        }
+    }
+    (relative, (!known.is_empty()).then_some(mean))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests;

@@ -1,0 +1,86 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "lakeserve-iceberg"
+version = { workspace = true }
+description = "Apache Iceberg tables in DataFusion: scans, writes, row-level changes, commits"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[dependencies]
+twox-hash.workspace = true
+lakeserve-memory = { path = "../lakeserve-memory" }
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-source = { path = "../lakeserve-source" }
+lakeserve-function = { path = "../lakeserve-function" }
+lakeserve-data-source = { path = "../lakeserve-data-source" }
+lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
+lakeserve-object-store = { path = "../lakeserve-object-store" }
+lakeserve-physical-plan = { path = "../lakeserve-physical-plan" }
+lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
+
+# DataFusion dependencies
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-datasource = { workspace = true }
+datafusion-expr = { workspace = true }
+datafusion-pruning = { workspace = true }
+arrow-schema = { workspace = true }
+parquet-variant-compute = { workspace = true }
+
+# Essential utilities
+async-trait = { workspace = true }
+async-stream = { workspace = true }
+object_store = { workspace = true }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+futures = { workspace = true }
+moka = { workspace = true }
+flate2 = { workspace = true }
+serde = { workspace = true }
+datasketches = { workspace = true }
+serde_bytes = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+parquet = { workspace = true }
+bytes = { workspace = true }
+log = { workspace = true }
+once_cell = { workspace = true }
+serde_arrow = { workspace = true }
+ordered-float = { workspace = true }
+apache-avro = { workspace = true }
+rust_decimal = { workspace = true }
+base64 = { workspace = true }
+murmur3 = { workspace = true }
+educe = { workspace = true }
+roaring = { workspace = true }
+crc32fast = { workspace = true }
+
+[build-dependencies]
+lakeserve-build-scripts = { path = "../lakeserve-build-scripts" }
+
+[dev-dependencies]
+lakeserve-physical-optimizer = { path = "../lakeserve-physical-optimizer" }
+lakeserve-telemetry = { path = "../lakeserve-telemetry" }
+tokio = { workspace = true, features = ["test-util"] }
+insta = { workspace = true }
+
+[lints]
+workspace = true

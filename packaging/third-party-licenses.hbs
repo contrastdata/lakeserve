@@ -1,0 +1,21 @@
+The crates in the lakeserve binary and their licenses
+
+The lakeserve binary is built from the crates below, Lakeserve's own among them. Lakeserve's
+license is in LICENSE, and the notices of the projects whose source it derives from are in NOTICE.
+
+{{#each overview}}
+{{{name}}} ({{{id}}}): {{{count}}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

@@ -1,0 +1,358 @@
+# File data sources
+
+Lakeserve reads and writes plain files, outside Iceberg tables, in the formats below. For Iceberg
+tables, see [Iceberg](iceberg.md). See [Status](README.md#status) for the Status column.
+
+```python
+df = spark.read.format("csv").option("header", "true").load("s3://bucket/dir/")
+df.write.format("parquet").save("s3://bucket/out/")
+```
+
+```sql
+SELECT * FROM parquet.`s3://bucket/dir`;
+SELECT * FROM 'trips/*.parquet';
+SELECT * FROM read_csv('s3://bucket/export.csv', sep => ';');
+```
+
+You can also use `CREATE TABLE ... USING <format> OPTIONS (...)`. Pass options with
+`option(key, value)` or SQL `OPTIONS`. Keys are case-insensitive. Most have a camelCase key and a
+snake_case alias.
+
+> **Unknown and unsupported option keys are silently ignored.** This includes keys listed as Not
+> implemented, misspelled keys and Spark options Lakeserve lacks (such as JSON `multiLine` or CSV
+> `dateFormat`). The read uses the default behaviour. An invalid value for an implemented option
+> is an error.
+
+## Reading files by path
+
+A query reads files without a table in any of these ways. [Querying files](querying-files.md)
+shows them in use with `lakeserve local`. Each takes a file, a directory or a
+glob, on the local file system or S3 (see [where files are read from](#where-files-are-read-from)).
+
+| Form | Example | Status |
+|---|---|---|
+| A path in quotes, whose extension names the format | `SELECT * FROM 'data/*.parquet'` | Experimental |
+| `read_files(path, ...)`, with the format from `format => '...'` or the extension | `read_files('data/', format => 'json')` | Experimental |
+| `read_parquet`, `read_csv`, `read_json`, `read_iceberg` | `read_csv('a.csv', 'b.csv', header => false)` | Experimental |
+| ``<format>.`path` `` | ``SELECT * FROM csv.`data/a.csv` `` | Stable |
+
+- The extension names the format: `.parquet` and `.pq` Parquet, `.csv` CSV, `.tsv` CSV separated by
+  tabs, `.json`, `.jsonl` and `.ndjson` JSON, `.arrow`, `.feather` and `.ipc` Arrow,
+  and `.txt`, `.text` and `.log` text. A compression suffix such as `.gz` is passed over
+  (`events.csv.gz` is CSV). A path without one of these, such as a directory, needs
+  `read_files(path, format => '...')`.
+- Each further string argument is another path. Named arguments (`key => value`) are the format's
+  read options below, with constant values.
+- Unlike ``<format>.`path` `` and `spark.read`, the functions and quoted paths read CSV with
+  `header` and `inferSchema` on, unless their arguments say otherwise.
+- `read_iceberg(path)` reads the Iceberg table at `path`, as `spark.read.format("iceberg")` does.
+
+## Formats
+
+| Format name | Read | Write | Status |
+|---|---|---|---|
+| `parquet` | Yes | Yes | Stable |
+| `csv` | Yes | Yes | Stable |
+| `json` | Yes, newline-delimited only | Yes, newline-delimited | Experimental |
+| `text` | Yes | Yes | Stable |
+| `binaryFile` | Yes | No (error) | Stable |
+| `avro` | No (error) | No (error) | Not implemented |
+| `arrow` | Yes | Yes | Experimental |
+| `noop` | No (error) | Yes, discards the rows | Experimental |
+
+Format names are case-insensitive. Spark's legacy JSON provider names, such as
+`org.apache.spark.sql.json`, mean `json`. Use `binaryFile`, not `binary`.
+
+## Where files are read from
+
+A path is a URL or a file system path. A path without a scheme, absolute or relative, is a local
+server file.
+
+| Location | Example | Status |
+|---|---|---|
+| Amazon S3 and S3-compatible stores | `s3://bucket/dir/`, `s3a://bucket/dir/`, `https://bucket.s3.us-east-1.amazonaws.com/dir/`, `https://<account>.r2.cloudflarestorage.com/bucket/dir/` | Stable |
+| Local files of the server | `file:///data/dir/`, `/data/dir/`, `data/dir` | Stable |
+| Google Cloud Storage | `gs://bucket/dir/` | Not implemented |
+| Azure Blob Storage and ADLS | `abfss://...`, `az://...`, `https://<account>.blob.core.windows.net/...` | Not implemented |
+| Other HTTP and HTTPS URLs, one file each | `https://example.com/file.csv` | Experimental |
+
+Google Cloud Storage and Azure fail with "unsupported object store URL". S3 credentials and
+endpoints come from the server's environment, not read options.
+
+### HTTP and HTTPS URLs
+
+A read of a web server's URL takes one file per path, with `GET` and `HEAD` requests, and Range
+requests for Parquet: a web server lists no files, so a directory or a glob fails, as does a URL
+that answers 404. Redirects are followed. A query string or fragment is not sent, and no
+credentials are, so the file must be public. Reads are not kept in the block cache.
+
+```sql
+SELECT * FROM 'https://raw.githubusercontent.com/apache/parquet-testing/master/data/alltypes_plain.parquet';
+SELECT * FROM read_csv('https://example.com/a.csv', 'https://example.com/b.csv');
+```
+
+Because they let any client make the server request any URL it reaches, including private
+addresses and cloud metadata endpoints, these reads need `runtime.read_http_urls = true`.
+`lakeserve local`, and `lakeserve start` while it listens on this host only, set it; a
+coordinator does not. Iceberg reads can reach Google Cloud Storage and Azure with
+[storage credentials](iceberg.md#storage-credentials).
+
+This location is for tests only and may change without notice:
+
+| Location | Example | Status |
+|---|---|---|
+| Server memory | `memory:///dir/` | Internal |
+
+### Local paths on the server
+
+The `file` scheme and paths without a scheme use the server's file system with the server
+process's permissions. Any client that can run a query can read any file the server can read
+(``SELECT * FROM text.`/etc/passwd` ``) and write into any directory the server can write. An
+`overwrite` first deletes everything under the target path, whatever its format. Run the server
+as a user whose file access is limited to what clients may see and change.
+
+## Paths, partitions and writes
+
+- A read takes one or more paths: directories, files or Hadoop-style globs (`*`, `?`, `[abc]`,
+  `[^abc]`, `{a,b}`). Names starting with `.`, or with `_` and no `=`, are skipped, except
+  `_metadata` and `_common_metadata`.
+- Schema, compression and partition columns are inferred from at most the first 10 non-empty
+  files under each path. `key=value` directories become partition columns, typed as strings
+  unless a user-supplied schema says otherwise.
+- A user-supplied schema matches file columns case-insensitively unless the session is
+  case-sensitive.
+- A write takes exactly one path, without a glob, and writes a directory of files. `partitionBy`
+  writes `key=value` directories. `bucketBy` and partition transforms are rejected.
+- Save modes: `errorifexists` (default) fails if the path exists, `ignore` writes nothing if it
+  exists, `append` adds files, and `overwrite` deletes everything under the path, then writes.
+  Overwrite is not atomic: a failed write leaves the path empty or partly written.
+- `CREATE TABLE ... USING <format> OPTIONS (k v)` stores each option as the table property
+  `option.k`. Options given at read time win.
+
+## Parquet
+
+Option defaults come from the server's `parquet.*` settings. These options apply to Parquet
+files used as a data source, not to Iceberg tables.
+
+### Read options
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Stable |
+| `pruning` | `true` | Skips row groups whose minimum and maximum statistics cannot match the query's filter. | Stable |
+| `enablePageIndex` (`enable_page_index`) | `true` | Reads the page index, when present, to skip pages that cannot match. | Stable |
+| `bloomFilterOnRead` (`bloom_filter_on_read`) | `true` | Uses Bloom filters in the files to skip row groups. | Stable |
+| `pushdownFilters` (`pushdown_filters`) | `false` | Evaluates filters while decoding, so non-matching rows are not materialized. | Stable |
+| `reorderFilters` (`reorder_filters`) | `false` | With `pushdownFilters`, evaluates the cheapest filters first. `false` keeps the query's order. | Stable |
+| `maxPredicateCacheSize` (`max_predicate_cache_size`) | `100 MiB` (104857600) | With `pushdownFilters`, bytes for caching filter results. `0` turns the cache off. | Stable |
+| `metadataSizeHint` (`metadata_size_hint`) | `64 KiB` (65536) | Bytes read from each file's end in the first request, to get the footer in one read. `0` or empty reads the footer length first. | Stable |
+| `skipMetadata` (`skip_metadata`) | `true` | Ignores key-value metadata in the file schema, so files whose schemas differ only in metadata read together. | Stable |
+| `schemaForceViewTypes` (`schema_force_view_types`) | `true` | Reads string and binary columns as Arrow view types. | Stable |
+| `binaryAsString` (`binary_as_string`) | `false` | Reads binary columns as strings, for writers that do not mark strings as UTF-8. | Stable |
+| `coerceInt96` (`coerce_int96`) | `us` | Unit of INT96 timestamps, read as UTC: `ns`, `us`, `ms` or `s`. Empty turns coercion off. | Stable |
+
+### Write options
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `compression` (`codec`) | `zstd(3)` | `uncompressed`, `snappy`, `gzip(level)`, `lzo`, `brotli(level)`, `lz4`, `zstd(level)` or `lz4_raw`, case-insensitive. Without a level, the codec's default level. | Stable |
+| `maxRowGroupSize` (`max_row_group_size`) | `1048576` | Target maximum number of rows per row group. | Stable |
+| `dataPageSizeLimit` (`data_page_size_limit`) | `1 MiB` (1048576) | Best-effort maximum size of a data page, in bytes. | Stable |
+| `dataPageRowCountLimit` (`data_page_row_count_limit`) | `20000` | Best-effort maximum number of rows per data page. | Stable |
+| `dictionaryEnabled` (`dictionary_enabled`) | `true` | Writes dictionary-encoded columns. | Stable |
+| `dictionaryPageSizeLimit` (`dictionary_page_size_limit`) | `1 MiB` (1048576) | Best-effort maximum size of a dictionary page, in bytes. | Stable |
+| `encoding` | empty | Encoding of every column: `plain`, `plain_dictionary`, `rle`, `bit_packed`, `delta_binary_packed`, `delta_length_byte_array`, `delta_byte_array`, `rle_dictionary` or `byte_stream_split`. Empty lets the writer choose. | Stable |
+| `statisticsEnabled` (`statistics_enabled`) | `page` | Statistics written for each column: `none`, `chunk` or `page`. | Stable |
+| `statisticsTruncateLength` (`statistics_truncate_length`) | `64` | Maximum length of minimum and maximum statistics values. `0` turns truncation off. | Stable |
+| `columnIndexTruncateLength` (`column_index_truncate_length`) | `64` | Maximum length of column index values. `0` turns truncation off. | Stable |
+| `writerVersion` (`writer_version`) | `1.0` | Parquet format version of the writer: `1.0` or `2.0`. | Stable |
+| `skipArrowMetadata` (`skip_arrow_metadata`) | `false` | Leaves the embedded Arrow schema out of the file metadata. | Stable |
+| `bloomFilterOnWrite` (`bloom_filter_on_write`) | `false` | Writes a Bloom filter for every column. | Stable |
+| `bloomFilterFpp` (`bloom_filter_fpp`) | `0.05` | With `bloomFilterOnWrite`, the filters' false positive probability. | Experimental |
+| `bloomFilterNdv` (`bloom_filter_ndv`) | `0` | With `bloomFilterOnWrite`, expected distinct values per row group. `0` sizes from the maximum rows per row group. | Experimental |
+| `writeBatchSize` (`write_batch_size`) | `1024` | Number of rows the writer encodes at a time. | Stable |
+| `allowSingleFileParallelism` (`allow_single_file_parallelism`) | `true` | Serializes the columns of each file in parallel. | Stable |
+| `maximumParallelRowGroupWriters` (`maximum_parallel_row_group_writers`) | `2` | With `allowSingleFileParallelism`, row groups written at once per file. More uses more memory. | Stable |
+| `maximumBufferedRecordBatchesPerStream` (`maximum_buffered_record_batches_per_stream`) | `16` | With `allowSingleFileParallelism`, batches buffered per stream. More uses more memory. | Stable |
+| `contentDefinedChunkingEnabled` (`content_defined_chunking_enabled`) | `false` | Places data page boundaries by a rolling hash of the values (content-defined chunking). | Experimental |
+| `contentDefinedChunkingMinChunkSize` (`content_defined_chunking_min_chunk_size`) | `256 KiB` (262144) | With content-defined chunking, bytes before a boundary may be placed. | Experimental |
+| `contentDefinedChunkingMaxChunkSize` (`content_defined_chunking_max_chunk_size`) | `1 MiB` (1048576) | With content-defined chunking, bytes after which a boundary is forced. | Experimental |
+| `contentDefinedChunkingNormLevel` (`content_defined_chunking_norm_level`) | `0` | With content-defined chunking, normalization level from `-3` to `3`. Higher deduplicates better and fragments more. | Experimental |
+
+### Not implemented
+
+These options are accepted and ignored.
+
+| Property | Meaning in Spark | Status |
+|---|---|---|
+| `mergeSchema` (`merge_schema`) | Merges the schemas of all files. Lakeserve always merges the sampled files' schemas. | Not implemented |
+| `int96RebaseMode` (`int96_rebase_mode`) | Calendar rebasing of INT96 timestamps. | Not implemented |
+| `datetimeRebaseMode` (`datetime_rebase_mode`) | Calendar rebasing of dates and timestamps. | Not implemented |
+
+## CSV
+
+- Without `inferSchema`, every column is a string. Without a header, columns are named `_c0`,
+  `_c1`, and so on.
+- Empty fields are always read as null.
+- Invalid UTF-8 is replaced with U+FFFD.
+- Blank lines are skipped unless `multiLine` is set.
+- Compressed files are recognized by extension (`.gz`, `.bz2`, `.xz`, `.zst`), as in Spark,
+  whatever `compression` says. Mixed compression in one read fails.
+
+### Read options
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `sep` (`delimiter`) | `,` | Field separator, a single character. | Stable |
+| `header` | `false` | Uses the first line of each file as the column names. | Stable |
+| `inferSchema` (`infer_schema`) | `false` | Infers column types from up to `schemaInferMaxRecords` rows. `false` reads every column as a string. | Stable |
+| `schemaInferMaxRecords` (`schema_infer_max_records`) | `1000` | With `inferSchema`, rows read to infer types, across the sampled files. | Stable |
+| `quote` | `"` | Quote character, a single character. Empty turns quoting off (the quote becomes NUL, `\u0000`, as in Spark). | Stable |
+| `escape` | `\` | In a quoted value, escapes a quote or itself. Elsewhere it is data: `"C:\dir"` reads as `C:\dir`, `"a\"b"` as `a"b`, `"a\\b"` as `a\b`. A doubled quote in a quoted value always reads as one quote (Spark does this only when `escape` is `"`). For RFC 4180 files, set `escape` to `"`. Empty turns escaping off. | Stable |
+| `comment` | none | Lines that start with this character are skipped. | Stable |
+| `nullValue` (`null_value`) | empty | Values equal to this string read as null, for every type and during inference. Empty values are null too. Cannot be combined with `nullRegex`. | Experimental |
+| `nullRegex` (`null_regex`) | none | Lakeserve extension. Values this regular expression matches anywhere read as null (anchor with `^` and `$`). Empty values are null too. Cannot be combined with `nullValue`. An invalid expression is an error. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | none | Line separator, a single character. By default `\r`, `\r\n` and `\n` all end a line. | Stable |
+| `multiLine` (`multi_line`) | `false` | `true` lets quoted values contain line breaks and reads each file in one piece. Otherwise each line is a row, as in Spark: an open quoted value ends at the line end, and an escape right before it is dropped (`"a\",x` reads as `a",x`, `"abc` as `abc`). | Stable |
+| `allowTruncatedRows` (`allow_truncated_rows`) | `true` | In `PERMISSIVE` mode, fills missing columns of short rows with nulls. `false` fails the read on such a row. | Stable |
+| `mode` | `PERMISSIVE` | `PERMISSIVE` (or any unknown value) fills short rows with nulls and fails on other malformed rows, such as extra fields or unparsable values. `FAILFAST` fails on any malformed row. `DROPMALFORMED` is an error. | Experimental |
+| `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Stable |
+
+### Write options
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `sep` (`delimiter`) | `,` | Field separator, a single character. | Stable |
+| `header` | `false` | Writes the column names as the first line. | Stable |
+| `nullValue` (`null_value`) | empty | String written for null values. | Stable |
+| `quote` | `"` | Quote character, a single character. Empty writes NUL (`\u0000`) as the quote, as Spark does. Read such files with an empty `quote`. | Stable |
+| `escape` | `\` | Written before a quote or itself in a quoted value: `a"b` becomes `"a\"b"`, `a\"b` becomes `"a\\\"b"`. Any value containing it is quoted (Spark writes `C:\dir`, Lakeserve `"C:\\dir"`, which read back the same). Header names and `nullValue` containing it are quoted but it is not doubled, so a column name ending with it cannot be read back. Set to `"` or empty, quotes are doubled instead (Spark writes NUL as the escape when empty). | Stable |
+| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed`. | Stable |
+
+### Not implemented
+
+These options are accepted and ignored.
+
+| Property | Scope | Meaning in Spark | Status |
+|---|---|---|---|
+| `dateFormat` (`date_format`) | Read, write | Date pattern. | Not implemented |
+| `timestampFormat` (`timestamp_format`) | Read, write | Timestamp pattern. | Not implemented |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | Read, write | Timestamp without time zone pattern. | Not implemented |
+| `timeZone` (`time_zone`) | Read, write | Time zone for timestamps. | Not implemented |
+| `locale` | Read | Locale for dates and timestamps. | Not implemented |
+| `enableDateTimeParsingFallback` (`enable_date_time_parsing_fallback`) | Read | Legacy date and timestamp parsing. | Not implemented |
+| `preferDate` (`prefer_date`) | Read | Infers dates rather than timestamps. | Not implemented |
+| `nanValue` (`nan_value`) | Read | String read as NaN. | Not implemented |
+| `positiveInf` (`positive_inf`) | Read | String read as positive infinity. | Not implemented |
+| `negativeInf` (`negative_inf`) | Read | String read as negative infinity. | Not implemented |
+| `emptyValue` (`empty_value`) | Read, write | String for empty values. | Not implemented |
+| `ignoreLeadingWhiteSpace` (`ignore_leading_white_space`) | Read, write | Trims leading white space. | Not implemented |
+| `ignoreTrailingWhiteSpace` (`ignore_trailing_white_space`) | Read, write | Trims trailing white space. | Not implemented |
+| `enforceSchema` (`enforce_schema`) | Read | Applies the schema without checking the header. | Not implemented |
+| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | Read | Column that receives malformed rows. | Not implemented |
+| `unescapedQuoteHandling` (`unescaped_quote_handling`) | Read | Handling of unescaped quotes. | Not implemented |
+| `charToEscapeQuoteEscaping` (`char_to_escape_quote_escaping`) | Read, write | Escape for the escape character. | Not implemented |
+| `maxColumns` (`max_columns`) | Read | Maximum number of columns. | Not implemented |
+| `maxCharsPerColumn` (`max_chars_per_column`) | Read | Maximum length of a value. | Not implemented |
+| `samplingRatio` (`sampling_ratio`) | Read | Fraction of rows used for inference. | Not implemented |
+| `encoding` (`charset`) | Read, write | Character set of the files. Files are read and written as UTF-8. | Not implemented |
+| `lineSep` (`line_sep`, `terminator`) | Write | Line separator of written files. Lines end with `\n`. | Not implemented |
+| `compression` (`codec`) | Read | Ignored: each file's extension gives its compression. Any value is accepted, where Spark rejects unknown codecs. | Not implemented |
+| `quoteAll` (`quote_all`) | Write | Quotes every value. | Not implemented |
+| `escapeQuotes` (`escape_quotes`) | Write | `false` leaves values with a quote unquoted. Lakeserve always quotes them. To double quotes instead, set `escape` to `"`. | Not implemented |
+| `extension` | Write | File extension of written files. | Not implemented |
+
+## JSON
+
+Reads and writes newline-delimited JSON, one object per line. Multi-line documents are not
+supported. A malformed line fails the read. Compressed files are recognized as for CSV.
+
+### Read options
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `schemaInferMaxRecords` (`schema_infer_max_records`) | `1000` | Number of lines read to infer the schema, across the sampled files. | Stable |
+| `dropFieldIfAllNull` (`drop_field_if_all_null`) | `false` | Drops fields whose values are all null or empty arrays from the inferred schema. | Stable |
+| `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Stable |
+
+### Write options
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed`. | Stable |
+
+### Not implemented
+
+These options are accepted and ignored.
+
+| Property | Scope | Meaning in Spark | Status |
+|---|---|---|---|
+| `compression` (`codec`) | Read | Ignored: each file's extension gives its compression. Any value is accepted, where Spark rejects unknown codecs. | Not implemented |
+| `multiLine` (`multi_line`) | Read | Reads one JSON document per file, spanning lines. | Not implemented |
+| `mode` | Read | Handling of malformed records. Malformed lines always fail the read. | Not implemented |
+| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | Read | Column that receives malformed records. | Not implemented |
+| `primitivesAsString` (`primitives_as_string`) | Read | Infers every primitive value as a string. | Not implemented |
+| `prefersDecimal` (`prefers_decimal`) | Read | Infers floating-point values as decimals. | Not implemented |
+| `allowComments` (`allow_comments`) | Read | Allows Java and C++ comments. | Not implemented |
+| `allowUnquotedFieldNames` (`allow_unquoted_field_names`) | Read | Allows unquoted field names. | Not implemented |
+| `allowSingleQuotes` (`allow_single_quotes`) | Read | Allows single quotes. | Not implemented |
+| `allowNumericLeadingZeros` (`allow_numeric_leading_zeros`) | Read | Allows leading zeros in numbers. | Not implemented |
+| `allowBackslashEscapingAnyCharacter` (`allow_backslash_escaping_any_character`) | Read | Allows a backslash before any character. | Not implemented |
+| `allowUnquotedControlChars` (`allow_unquoted_control_chars`) | Read | Allows unescaped control characters in strings. | Not implemented |
+| `allowNonNumericNumbers` (`allow_non_numeric_numbers`) | Read | Allows `NaN` and `Infinity` tokens. | Not implemented |
+| `dateFormat` (`date_format`) | Read, write | Date pattern. | Not implemented |
+| `timestampFormat` (`timestamp_format`) | Read, write | Timestamp pattern. | Not implemented |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | Read, write | Timestamp without time zone pattern. | Not implemented |
+| `timeZone` (`time_zone`) | Read, write | Time zone for timestamps. | Not implemented |
+| `locale` | Read | Locale for dates and timestamps. | Not implemented |
+| `enableDateTimeParsingFallback` (`enable_date_time_parsing_fallback`) | Read | Legacy date and timestamp parsing. | Not implemented |
+| `encoding` | Read, write | Character set of the files. | Not implemented |
+| `lineSep` (`line_sep`, `terminator`) | Read, write | Line separator. | Not implemented |
+| `samplingRatio` (`sampling_ratio`) | Read | Fraction of records used for inference. | Not implemented |
+| `ignoreNullFields` (`ignore_null_fields`) | Write | Leaves null fields out of written objects. | Not implemented |
+| `useUnsafeRow` (`use_unsafe_row`) | Read | Spark-internal row representation. | Not implemented |
+
+## Text
+
+Reads each line as a row with one string column, `value`. Writes a single string column as
+lines. More columns fail. Compressed files are recognized as for CSV.
+
+| Property | Scope | Default | Meaning | Status |
+|---|---|---|---|---|
+| `wholeText` (`whole_text`) | Read | `false` | Reads each file as one row. | Stable |
+| `lineSep` (`line_sep`, `terminator`) | Read | none | Line separator, a single character. By default `\r`, `\r\n` and `\n` all end a line. | Stable |
+| `pathGlobFilter` (`path_glob_filter`) | Read | none | Reads only files whose names match this glob pattern. | Stable |
+| `lineSep` (`line_sep`, `terminator`) | Write | `\n` | Line separator written after each row, a single character. | Stable |
+| `compression` (`codec`) | Write | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`), `uncompressed` or `none`. | Stable |
+
+## Binary file
+
+`binaryFile` reads each file as one row with columns `path` (string), `modificationTime`
+(timestamp in the session time zone), `length` (bigint) and `content` (binary). It cannot write.
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Stable |
+
+## Avro
+
+Lakeserve does not read or write Avro files. These fail with "Avro files are not supported as a
+data source":
+
+- `spark.read.format("avro")` and `df.write.format("avro")`, also with Spark's other Avro
+  provider names (`org.apache.spark.sql.avro`, `com.databricks.spark.avro`).
+- Any read or write of a table created with `USING avro`.
+
+A path-style name such as ``avro.`s3://bucket/dir` `` is looked up as a table and fails because
+no such table exists. `from_avro`, `to_avro` and `schema_of_avro` are not implemented
+([SQL functions](sql-functions.md)). Avro manifests in Iceberg tables are unaffected.
+
+## Arrow
+
+Reads Arrow IPC files (file or stream format) and writes Arrow IPC files. Every option,
+including `pathGlobFilter`, is ignored.
+
+## noop
+
+A write-only sink that runs the query and discards the rows, to measure a query. It takes no
+options. Reads, and writes with `partitionBy` or `bucketBy`, fail as not implemented.

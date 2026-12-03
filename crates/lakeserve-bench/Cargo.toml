@@ -1,0 +1,27 @@
+[package]
+name = "lakeserve-bench"
+version = { workspace = true }
+description = "Open-loop load generator for Spark Connect and ClickHouse HTTP endpoints"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "lakeserve-bench"
+path = "src/main.rs"
+
+[dependencies]
+lakeserve-spark-connect = { path = "../lakeserve-spark-connect" }
+
+clap = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+reqwest = { workspace = true }
+uuid = { workspace = true }
+hdrhistogram = { workspace = true }
+futures = { workspace = true }

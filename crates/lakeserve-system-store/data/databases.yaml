@@ -1,0 +1,203 @@
+- name: session
+  description: The database containing user session data.
+  tables:
+    - name: options
+      row_name: option
+      description: The table containing current application configuration options.
+      columns:
+        - name: key
+          description: The configuration key.
+          rust_type: String
+          sql_type: STRING
+          arrow_type: crate::types::string()
+          nullable: false
+        - name: value
+          description: The configuration value as a string that can be interpreted as a TOML value.
+          rust_type: String
+          sql_type: STRING
+          arrow_type: crate::types::string()
+          nullable: false
+
+    - name: sessions
+      row_name: session
+      description: The table containing user session information.
+      columns:
+        - name: session_id
+          description: The unique identifier for the session.
+          rust_type: String
+          sql_type: STRING
+          arrow_type: crate::types::string()
+          nullable: false
+        - name: user_id
+          description: |
+            The identifier for the user associated with the session.
+            This can be an arbitrary string that identifies the user,
+            or empty if the user is not known.
+          rust_type: String
+          sql_type: STRING
+          arrow_type: crate::types::string()
+          nullable: false
+        - name: status
+          description: The current status of the session.
+          rust_type: String
+          sql_type: STRING
+          arrow_type: crate::types::string()
+          nullable: false
+        - name: created_at
+          description: The timestamp when the session was created.
+          rust_type: chrono::DateTime<chrono::Utc>
+          sql_type: TIMESTAMP_LTZ(6)
+          arrow_type: crate::types::timestamp()
+          nullable: false
+        - name: deleted_at
+          description: The timestamp when the session was deleted.
+          rust_type: Option<chrono::DateTime<chrono::Utc>>
+          sql_type: TIMESTAMP_LTZ(6)
+          arrow_type: crate::types::timestamp()
+          nullable: true
+
+- name: reuse
+  description: |
+    The database containing what this process keeps of what queries compute, for later queries
+    that compute the same, and takes in their place. It shows the cache of the process that runs
+    the query: on a coordinator with workers, the coordinator's own, which holds the rows of
+    queries and of the parts of plans that the coordinator runs above the stages, and not those
+    of its workers, which keep the tables of their joins and the rows of their stages.
+  tables:
+    - name: entries
+      row_name: entry
+      description: The table containing an entry for each artifact that the cache holds.
+      columns:
+        - name: kind
+          description: |
+            What the artifact is: `result` for the rows of a query, `part` for those of a part
+            of a plan, `join_table` for the table that a hash join built of a build side that it
+            collected, and `join_tables` for those of all the partitions of a partitioned hash
+            join.
+          rust_type: String
+          sql_type: STRING
+          arrow_type: crate::types::string()
+          nullable: false
+        - name: fingerprint
+          description: |
+            The key that the artifact is kept by, in hexadecimal: a fingerprint of the part of a
+            plan that computed it, of the files that the part read, and of what kind of artifact
+            it is.
+          rust_type: String
+          sql_type: STRING
+          arrow_type: crate::types::string()
+          nullable: false
+        - name: bytes
+          description: The bytes that the entry takes of the cache, its artifact and itself.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: cost_seconds
+          description: The time that computing the artifact took, which each use of it saves.
+          rust_type: f64
+          sql_type: DOUBLE
+          arrow_type: crate::types::float64()
+          nullable: false
+        - name: hits
+          description: The times that queries took the artifact.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: last_used
+          description: When a query last took the artifact, or when it was kept if none has.
+          rust_type: chrono::DateTime<chrono::Utc>
+          sql_type: TIMESTAMP_LTZ(6)
+          arrow_type: crate::types::timestamp()
+          nullable: false
+        - name: benefit
+          description: |
+            The seconds that the artifact saved per byte that it holds: counted once when it was
+            kept and again for each use, and halved every five minutes. The cache evicts the
+            entries of the least benefit first.
+          rust_type: f64
+          sql_type: DOUBLE
+          arrow_type: crate::types::float64()
+          nullable: false
+
+    - name: summary
+      row_name: summary
+      description: |
+        The table containing one row on the cache as a whole: its bounds, what it holds, and the
+        counts that the metrics endpoint shows as `lakeserve_reuse_*`. All are zero on a server
+        that keeps nothing.
+      columns:
+        - name: limit_bytes
+          description: The most that the cache holds.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: capacity_bytes
+          description: The most that the memory governor lets the cache hold now.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: held_bytes
+          description: |
+            What the cache holds: more than its capacity while queries use what it would evict.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: entries
+          description: The number of entries.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: hits
+          description: The artifacts that queries took from the cache.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: misses
+          description: The artifacts that queries asked for and the cache did not hold.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: stored
+          description: The artifacts that the cache stored.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: evicted
+          description: The artifacts that the cache evicted.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: declined_size
+          description: The artifacts not stored for being larger than a quarter of the limit.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: declined_room
+          description: The artifacts not stored for being of less benefit than what they would evict.
+          rust_type: i64
+          sql_type: BIGINT
+          arrow_type: crate::types::int64()
+          nullable: false
+        - name: saved_seconds
+          description: The time that the artifacts that queries took had taken to compute.
+          rust_type: f64
+          sql_type: DOUBLE
+          arrow_type: crate::types::float64()
+          nullable: false
+        - name: stored_seconds
+          description: The time that the artifacts that the cache stored had taken to compute.
+          rust_type: f64
+          sql_type: DOUBLE
+          arrow_type: crate::types::float64()
+          nullable: false
