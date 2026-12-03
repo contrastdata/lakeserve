@@ -3143,6 +3143,68 @@ fn without_a_directory_reads_go_to_the_store_but_tiny_reads_are_kept() {
 }
 
 #[test]
+fn contiguous_tiny_pages_share_reads_and_remain_independently_cached() {
+    run(async {
+        let (store, data) = store_with(16_384, &BlockCacheConfig::default(), None).await;
+        let path = Path::from("f");
+        // Establish the version and preload one page between two runs of misses.
+        store.get_range(&path, 80..120).await.unwrap();
+        let before = store.requests();
+        let ranges = [0..40, 40..80, 80..120, 120..160, 160..200, 11..11];
+        let parts = store.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(store.requests() - before, 2);
+        for (range, bytes) in ranges.iter().zip(parts) {
+            assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        }
+        // Memory keeps the pages, not the spans that were fetched for them.
+        let object = store.cache.known(&store.location_key(&path)).unwrap();
+        for span in [0..80, 120..200] {
+            let extent = (object.key.clone(), span.start, span.end);
+            assert!(!store.cache.tiny_reads.contains_key(&extent));
+        }
+        let before = store.requests();
+        for range in ranges.iter().rev().filter(|r| !r.is_empty()) {
+            let got = store.get_range(&path, range.clone()).await.unwrap();
+            assert_eq!(&got[..], &data[range.start as usize..range.end as usize]);
+        }
+        assert_eq!(store.requests(), before);
+        // The existing per-read byte limit bounds each joined request.
+        let ranges = [1000..3000, 3000..5000, 5000..7000];
+        store.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(store.requests() - before, 2);
+    })
+}
+
+#[test]
+fn joined_tiny_pages_fail_together_if_the_object_changes() {
+    run(async {
+        let (store, data) = store_with(1024, &BlockCacheConfig::default(), None).await;
+        let path = Path::from("f");
+        store.get_range(&path, 0..10).await.unwrap();
+        let new = other_bytes(data.len());
+        store.objects.put(&path, new.clone().into()).await.unwrap();
+        let ranges = [0..10, 20..50, 50..80];
+        let read = store.get_ranges(&path, &ranges).await;
+        assert!(matches!(
+            read,
+            Err(object_store::Error::Precondition { .. })
+        ));
+        for (r, part) in ranges
+            .iter()
+            .zip(store.get_ranges(&path, &ranges).await.unwrap())
+        {
+            assert_eq!(&part[..], &new[r.start as usize..r.end as usize]);
+        }
+        assert!(
+            store
+                .get_ranges(&path, &[1000..1020, 1020..1040])
+                .await
+                .is_err()
+        );
+    })
+}
+
+#[test]
 fn without_a_directory_the_store_coalesces_ranges() {
     run(async {
         let config = BlockCacheConfig::default();

@@ -4,6 +4,14 @@ What changed for people who run or query Lakeserve, newest release first. Each r
 needs action before upgrading, then what was fixed and added. Changes that only move code are not
 listed. [docs/README.md](docs/README.md#versions) says what a version number promises.
 
+## Unreleased
+
+### Faster
+
+- Without a block cache directory (`block_cache.disk.path = ""`), contiguous small Parquet pages
+  that one read asks for together are fetched with one request instead of one each, which cuts
+  the requests of a cold scan of files with large row groups by up to ten times.
+
 ## 0.2.0 (2026-12-03)
 
 ### Before you upgrade

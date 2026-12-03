@@ -50,7 +50,8 @@ without local NVMe that runs queries that spill, turn the cache off
 (`block_cache.disk.path` and `runtime.temporary_files.paths`).
 
 `block_cache.disk.path = ""` turns the cache off except for tiny reads, such as Bloom filter
-probes. Repeated queries then fetch the objects again and run slower.
+probes, which are kept in memory; contiguous tiny reads that a scan asks for together are fetched
+with one request. Repeated queries then fetch the objects again and run slower.
 
 ## Size and eviction
 

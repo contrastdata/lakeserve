@@ -961,12 +961,67 @@ impl BlockCacheObjectStore {
         fetches
     }
 
+    /// Without a directory, `ranges` in runs, in their order: each run of more than one range is
+    /// of contiguous ranges that are not in memory and that one tiny read can fetch together.
+    /// None if no ranges join.
+    fn tiny_runs(&self, object: &Object, ranges: &[Range<u64>]) -> Option<Vec<Range<usize>>> {
+        let missing = |range: &Range<u64>| {
+            !range.is_empty()
+                && !self.cache.tiny_reads.contains_key(&(
+                    object.key.clone(),
+                    range.start,
+                    range.end,
+                ))
+        };
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        for (i, range) in ranges.iter().enumerate() {
+            if let Some(run) = runs.last_mut() {
+                let (first, last) = (&ranges[run.start], &ranges[run.end - 1]);
+                if last.end == range.start
+                    && missing(range)
+                    && (run.len() > 1 || missing(first))
+                    && range.end - first.start <= TINY_READ_BYTES
+                {
+                    run.end = i + 1;
+                    continue;
+                }
+            }
+            runs.push(i..i + 1);
+        }
+        (runs.len() < ranges.len()).then_some(runs)
+    }
+
     /// The ranges as [`ObjectStore::get_ranges`] reads them: see [`Self::get_ranges`].
     async fn read_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let Some(files) = &self.cache.files else {
             let known = self.cache.known(&self.location_key(location));
-            let read = self.get_uncached(location, known.as_ref(), ranges, false, HashMap::new());
-            return read.await;
+            let Some(runs) = known
+                .as_ref()
+                .and_then(|object| self.tiny_runs(object, ranges))
+            else {
+                let read =
+                    self.get_uncached(location, known.as_ref(), ranges, false, HashMap::new());
+                return read.await;
+            };
+            // Ranges on their own are read as before, together; a run with one request.
+            let alone = (runs.iter().filter(|run| run.len() == 1))
+                .map(|run| ranges[run.start].clone())
+                .collect::<Vec<_>>();
+            let joined = (runs.iter().filter(|run| run.len() > 1))
+                .map(|run| self.read_tiny_run(location, known.as_ref(), &ranges[run.clone()]));
+            let (alone, joined) = futures::try_join!(
+                self.get_uncached(location, known.as_ref(), &alone, false, HashMap::new()),
+                try_join_all(joined),
+            )?;
+            let (mut alone, mut joined) = (alone.into_iter(), joined.into_iter());
+            let mut read = Vec::with_capacity(ranges.len());
+            for run in &runs {
+                match run.len() {
+                    1 => read.extend(alone.next()),
+                    _ => read.extend(joined.next().into_iter().flatten()),
+                }
+            }
+            return Ok(read);
         };
         let Some(first) = ranges.iter().find(|range| !range.is_empty()) else {
             return Ok(vec![Bytes::new(); ranges.len()]);
@@ -1191,6 +1246,46 @@ impl BlockCacheObjectStore {
         {
             return Ok(bytes);
         }
+        let (object, fetched) = self.fetch_tiny(location, known.as_ref(), &range).await?;
+        // A copy of its own, so that the cache does not hold the response's buffer.
+        let bytes = Bytes::copy_from_slice(&fetched);
+        self.cache.tiny_reads.insert(extent(&object), bytes.clone());
+        Ok(bytes)
+    }
+
+    /// Reads `run`, contiguous tiny ranges of blocks that no file holds, of `known` if the cache
+    /// knows the object, with one exact request for the range that they span; each is then in
+    /// memory on its own.
+    async fn read_tiny_run(
+        &self,
+        location: &Path,
+        known: Option<&Arc<Object>>,
+        run: &[Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        let (Some(first), Some(last)) = (run.first(), run.last()) else {
+            return Ok(vec![]);
+        };
+        let start = first.start;
+        let (object, fetched) = self.fetch_tiny(location, known, &(start..last.end)).await?;
+        let read = run.iter().map(|range| {
+            let at = (range.start - start) as usize..(range.end - start) as usize;
+            // Each a copy of its own, for the cache to weigh and release on its own.
+            let bytes = Bytes::copy_from_slice(&fetched[at]);
+            let extent = (object.key.clone(), range.start, range.end);
+            self.cache.tiny_reads.insert(extent, bytes.clone());
+            bytes
+        });
+        Ok(read.collect())
+    }
+
+    /// Exactly `range` of the object under `location`, at the version of `known` if the cache
+    /// knows it, and the object as the cache then knows it.
+    async fn fetch_tiny(
+        &self,
+        location: &Path,
+        known: Option<&Arc<Object>>,
+        range: &Range<u64>,
+    ) -> Result<(Arc<Object>, Bytes)> {
         let _fetch = self
             .cache
             .tiny_fetches
@@ -1199,22 +1294,20 @@ impl BlockCacheObjectStore {
             .map_err(cache_error)?;
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
-            if_match: known.as_ref().and_then(|object| object.meta.e_tag.clone()),
+            if_match: known.and_then(|object| object.meta.e_tag.clone()),
             ..Default::default()
         };
         let result = self
             .inner
             .get_opts(location, options)
             .await
-            .inspect_err(|e| self.failed(known.as_deref(), e))?;
-        let object = self.checked(location, known.as_ref(), &result.meta)?;
-        // A copy of its own, so that the cache does not hold the response's buffer.
-        let bytes = Bytes::copy_from_slice(&result.bytes().await?);
+            .inspect_err(|e| self.failed(known.map(|object| &**object), e))?;
+        let object = self.checked(location, known, &result.meta)?;
+        let bytes = result.bytes().await?;
         if bytes.len() as u64 != range.end - range.start {
-            return Err(out_of_range(location, &range));
+            return Err(out_of_range(location, range));
         }
-        self.cache.tiny_reads.insert(extent(&object), bytes.clone());
-        Ok(bytes)
+        Ok((object, bytes))
     }
 
     /// Forgets `known` if a request for a part of it failed because it changed.
