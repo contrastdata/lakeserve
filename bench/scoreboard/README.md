@@ -27,7 +27,9 @@ The arms of a run, each on fresh servers, in an order that rotates by round:
 
 - `main` and `main_b`: tonight's main, twice: twice the starts for the binary every check is
   about, and a look at how far one binary differs from itself.
-- `release`: the last release.
+- `release`: the last release: the newest GitHub release of this repository, or `latest_release` of
+  `config.json` while it has none. Release archives come from `downloads`, where
+  `packaging/install.sh` gets them, checked against their checksums.
 - `prev`: the last main whose run passed, once there is one.
 - on Sundays, the older releases of `anchors_weekly`, shown beside the others and not judged.
 
