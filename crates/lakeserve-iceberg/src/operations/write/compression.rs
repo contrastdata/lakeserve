@@ -258,20 +258,26 @@ mod tests {
         x ^ (x >> 31)
     }
 
-    /// 16 incompressible bytes for value `id`.
-    fn random_value(id: u64) -> Vec<u8> {
-        [mix(id), mix(id ^ 0xFFFF)]
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
+    /// `len` incompressible bytes for value `id`.
+    fn random_value(id: u64, len: usize) -> Vec<u8> {
+        (0..len.div_ceil(8) as u64)
+            .flat_map(|word| mix(id * 1000 + word).to_le_bytes())
+            .take(len)
             .collect()
     }
 
-    /// `rows` incompressible values, each block of `block` rows drawing `per_block` values in a
-    /// random order; `fresh` blocks draw values no earlier block had.
-    fn binary_column(rows: u64, block: u64, per_block: u64, fresh: bool) -> RecordBatch {
+    /// `rows` incompressible values of `len` bytes, each block of `block` rows drawing `per_block`
+    /// values in a random order; `fresh` blocks draw values no earlier block had.
+    fn binary_column(
+        rows: u64,
+        block: u64,
+        per_block: u64,
+        fresh: bool,
+        len: usize,
+    ) -> RecordBatch {
         let values = (0..rows).map(|row| {
             let base = if fresh { row / block * per_block } else { 0 };
-            random_value(base + mix(row) % per_block)
+            random_value(base + mix(row) % per_block, len)
         });
         let array = BinaryArray::from_iter_values(values);
         let schema = Schema::new(vec![Field::new("v", DataType::Binary, false)]);
@@ -296,10 +302,10 @@ mod tests {
 
     #[test]
     fn a_dictionary_that_fills_within_a_row_group_keeps_its_codec() {
-        // As in a copy in key order: every 2,000 rows bring 256 new values. The codec saves next
+        // As in a copy in key order: every 2,000 rows bring 128 new values. The codec saves next
         // to nothing on the first batch, but at that rate the dictionary would fill within a row
         // group, and the plain values after it would be written uncompressed.
-        let batch = binary_column(20_000, 2_000, 256, true);
+        let batch = binary_column(20_000, 2_000, 128, true, 100);
         assert!(saving(&batch, zstd()) < MIN_SAVING);
         let props = WriterProperties::builder().set_compression(zstd()).build();
         let props = column_compressions(props, &batch);
@@ -309,7 +315,7 @@ mod tests {
     #[test]
     fn few_distinct_values_still_go_uncompressed() {
         // 32 values in any order: all of them are in the first half, so the dictionary stays small.
-        let batch = binary_column(20_000, 20_000, 32, false);
+        let batch = binary_column(20_000, 20_000, 32, false, 16);
         assert!(saving(&batch, zstd()) < MIN_SAVING);
         let props = WriterProperties::builder().set_compression(zstd()).build();
         let props = column_compressions(props, &batch);
@@ -323,11 +329,11 @@ mod tests {
     fn dictionary_growth_counts_distinct_values_and_those_new_in_the_second_half() {
         let text: ArrayRef = Arc::new(StringArray::from(vec![
             Some("ab"),
-            Some("ab"),
-            None,
             Some("c"),
+            None,
             Some("ab"),
             Some("dddd"),
+            Some("ab"),
         ]));
         let growth = DictionaryGrowth::of(&text).unwrap();
         // "ab" and "c" in the first three rows, "dddd" in the last three; 4 bytes of length each.
@@ -341,7 +347,7 @@ mod tests {
             }
         );
         // 8 new bytes every 3 rows.
-        assert_eq!(growth.projected(36), 19.0 + 8.0 * 10.0);
+        assert!((growth.projected(36) - (19.0 + 8.0 * 10.0)).abs() < 1e-9);
         let keys = vec![0, 0, 1, 0, 2, 2]
             .into_iter()
             .map(Some)
