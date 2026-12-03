@@ -5,6 +5,8 @@
     "market": "spot",
     "watchdog_minutes": 240
   },
+  "downloads": "https://lakeserve.contrastdb.com",
+  "latest_release": "v0.1.10",
   "data": {
     "version": "v1",
     "writer": "v0.1.8"

@@ -28,7 +28,7 @@ Needs the `aws` and `gh` commands with credentials, GH_REPO naming Lakeserve's r
 SCOREBOARD_AWS (the account's bucket, security_group, subnets, image and instance_profile, as JSON)
 and runs from the repository root.
 """
-import argparse, base64, json, os, pathlib, shutil, subprocess, sys, tarfile, time
+import argparse, base64, hashlib, json, os, pathlib, shutil, subprocess, sys, tarfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 CONFIG = json.load(open(HERE / 'config.json'))
@@ -63,8 +63,19 @@ def exists(key):
 
 
 def release_archive(tag, into):
+    """The Linux ARM64 archive of release TAG, from where packaging/install.sh downloads it."""
     into.mkdir(parents=True, exist_ok=True)
-    sh('gh', 'release', 'download', tag, '--pattern', ARCHIVE, '--dir', str(into), '--clobber')
+    url = f'{CONFIG["downloads"]}/{tag.removeprefix("v")}/{ARCHIVE}'
+    sh('curl', '-fsSL', '--retry', '3', url, '-o', str(into / ARCHIVE))
+    expected = sh('curl', '-fsSL', '--retry', '3', f'{url}.sha256').stdout.split()[0]
+    if hashlib.sha256((into / ARCHIVE).read_bytes()).hexdigest() != expected:
+        raise SystemExit(f'{url} does not match its checksum')
+
+
+def latest_release():
+    """The newest release of this repository, or config.json's latest_release while it has none."""
+    r = sh('gh', 'release', 'view', '--json', 'tagName', check=False)
+    return json.loads(r.stdout)['tagName'] if r.returncode == 0 else CONFIG['latest_release']
 
 
 def prefix(a):
@@ -78,7 +89,7 @@ def prepare(a):
         raise SystemExit('--forks must name the DataFusion fork commit, as Cargo.lock resolves it')
     inputs = WORK / 'input'
     arms = inputs / 'arms'
-    latest = json.loads(sh('gh', 'release', 'view', '--json', 'tagName').stdout)['tagName']
+    latest = latest_release()
     release_archive(latest, arms / 'release')
     meta_arms = {}
     if a.main:
