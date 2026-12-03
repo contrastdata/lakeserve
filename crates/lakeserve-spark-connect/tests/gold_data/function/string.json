@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `character_length(Spark SQL )` INT, got `CHARACTER_LENGTH(Spark SQL )` INT"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `char_length(Spark SQL )` INT, got `CHAR_LENGTH(Spark SQL )` INT"
       }
     },
     {
@@ -85,7 +85,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `locate(bar, foobarbar, 1)` INT, got `strpos(foobarbar, bar)` INT"
       }
     },
     {
@@ -1051,7 +1051,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `hex(lpad(unhex(aabb), 5, X'00'))` STRING, got `hex(lpad(unhex(aabb), 5))` STRING"
       }
     },
     {
@@ -1095,7 +1095,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `hex(rpad(unhex(aabb), 5, X'00'))` STRING, got `hex(rpad(unhex(aabb), 5))` STRING"
       }
     },
     {
@@ -1557,7 +1557,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `lpad(hi, 5,  )` STRING, got `lpad(hi, 5)` STRING"
       }
     },
     {
@@ -1777,7 +1777,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `mask(AbCD123-@$#, X, x, n, NULL)` STRING, got `mask(AbCD123-@$#)` STRING"
       }
     },
     {
@@ -1799,7 +1799,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `mask(AbCD123-@$#, Q, x, n, NULL)` STRING, got `mask(AbCD123-@$#, Q)` STRING"
       }
     },
     {
@@ -1821,7 +1821,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `mask(AbCD123-@$#, Q, q, n, NULL)` STRING, got `mask(AbCD123-@$#, Q, q)` STRING"
       }
     },
     {
@@ -1843,7 +1843,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `mask(AbCD123-@$#, Q, q, d, NULL)` STRING, got `mask(AbCD123-@$#, Q, q, d)` STRING"
       }
     },
     {
@@ -1975,7 +1975,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `mask(abcd-EFGH-8765-4321, X, x, n, NULL)` STRING, got `mask(abcd-EFGH-8765-4321)` STRING"
       }
     },
     {
@@ -1997,7 +1997,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `mask(abcd-EFGH-8765-4321, Q, x, n, NULL)` STRING, got `mask(abcd-EFGH-8765-4321, Q)` STRING"
       }
     },
     {
@@ -2019,7 +2019,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `mask(NULL, X, x, n, NULL)` STRING, got `mask(NULL)` STRING"
       }
     },
     {
@@ -2129,7 +2129,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `overlay(Spark SQL, CORE, 7, -1)` STRING, got `overlay(Spark SQL, CORE, 7)` STRING"
       }
     },
     {
@@ -2151,7 +2151,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `overlay(Spark SQL, _, 6, -1)` STRING, got `overlay(Spark SQL, _, 6)` STRING"
       }
     },
     {
@@ -2217,7 +2217,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `overlay(encode(Spark SQL, utf-8), encode(CORE, utf-8), 7, -1)` BINARY, got `overlay(encode(Spark SQL, utf-8), encode(CORE, utf-8), 7)` BINARY"
       }
     },
     {
@@ -2239,7 +2239,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `overlay(encode(Spark SQL, utf-8), encode(_, utf-8), 6, -1)` BINARY, got `overlay(encode(Spark SQL, utf-8), encode(_, utf-8), 6)` BINARY"
       }
     },
     {
@@ -2753,7 +2753,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `rpad(hi, 5,  )` STRING, got `rpad(hi, 5)` STRING"
       }
     },
     {
@@ -2827,7 +2827,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `sentences(Hi there! Good morning., , )` ARRAY<ARRAY<STRING>>, got `sentences(Hi there! Good morning.)` ARRAY<ARRAY<STRING>>"
       }
     },
     {
@@ -2857,7 +2857,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `sentences(Hi there! Good morning., en, )` ARRAY<ARRAY<STRING>>, got `sentences(Hi there! Good morning., en)` ARRAY<ARRAY<STRING>>"
       }
     },
     {
@@ -2935,7 +2935,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `split(oneAtwoBthreeC, [ABC], -1)` ARRAY<STRING>, got `split(oneAtwoBthreeC, [ABC])` ARRAY<STRING>"
       }
     },
     {
@@ -3603,7 +3603,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `date_format(DATE '2016-04-08', y)` STRING, got `to_char(DATE '2016-04-08', y)` STRING"
       }
     },
     {
@@ -3625,7 +3625,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `decode(encode(abc, utf-8), utf-8)` STRING, got `to_char(encode(abc, utf-8), utf-8)` STRING"
       }
     },
     {
@@ -3647,7 +3647,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `base64(X'537061726B2053514C')` STRING, got `to_char(X'537061726B2053514C', base64)` STRING"
       }
     },
     {
@@ -3669,7 +3669,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `hex(X'537061726B2053514C')` STRING, got `to_char(X'537061726B2053514C', hex)` STRING"
       }
     },
     {
@@ -3801,7 +3801,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `to_char(-12454.8, 99G999D9S)` STRING, got `to_varchar(-12454.8, 99G999D9S)` STRING"
       }
     },
     {
@@ -3823,7 +3823,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `to_char(12454, 99G999)` STRING, got `to_varchar(12454, 99G999)` STRING"
       }
     },
     {
@@ -3845,7 +3845,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `to_char(454, 999)` STRING, got `to_varchar(454, 999)` STRING"
       }
     },
     {
@@ -3867,7 +3867,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `to_char(454.00, 000D00)` STRING, got `to_varchar(454.00, 000D00)` STRING"
       }
     },
     {
@@ -3889,7 +3889,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `to_char(78.12, $99.99)` STRING, got `to_varchar(78.12, $99.99)` STRING"
       }
     },
     {
@@ -3911,7 +3911,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `date_format(DATE '2016-04-08', y)` STRING, got `to_varchar(DATE '2016-04-08', y)` STRING"
       }
     },
     {
@@ -3955,7 +3955,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `to_varchar(X'537061726B2053514C')` STRING, got `to_varchar(X'537061726B2053514C', base64)` STRING"
       }
     },
     {
@@ -3977,7 +3977,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `to_varchar(X'537061726B2053514C')` STRING, got `to_varchar(X'537061726B2053514C', hex)` STRING"
       }
     },
     {

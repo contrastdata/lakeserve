@@ -97,10 +97,11 @@ uses DataFusion's and `datafusion-spark`'s functions directly where they match S
 5. **Add metadata.** Add the entry to the matching YAML in `lakeserve-plan/data/functions/`, kept
    sorted by name. Use Spark's text for a Spark function. Use `scope: "lakeserve_extension"` for
    one Spark lacks.
-6. **Test end to end.** Add a SQL query to the category's file in
-   `lakeserve-spark-connect/tests/gold_data/function/`. For checked values, add a test in the
-   registry file that calls `execute_sql` or `execute_sql_error` from
-   `lakeserve-plan/src/testing.rs`, with ANSI mode on and off where it matters.
+6. **Test end to end.** Add the query, Spark's result rows and Spark's schema to the category's
+   file in `lakeserve-spark-connect/tests/gold_data/function/`, then rewrite the file's outputs
+   (below). For more cases, add a test in the registry file that calls `execute_sql` or
+   `execute_sql_error` from `lakeserve-plan/src/testing.rs`, with ANSI mode on and off where it
+   matters.
 7. **Document it.** List the name in [docs/sql-functions.md](../../docs/sql-functions.md), update
    the section's count and the total, and add a note for any difference from Spark.
 
@@ -111,9 +112,12 @@ uses DataFusion's and `datafusion-spark`'s functions directly where they match S
   `cargo test -p lakeserve-function`.
 - Resolution and SQL results: `cargo test -p lakeserve-plan`, using `lakeserve-plan/src/testing.rs`.
 - Gold data: `test_sql_function` in `lakeserve-spark-connect/src/proto/function.rs` runs every
-  query in `lakeserve-spark-connect/tests/gold_data/function/*.json`. It checks that the query
-  runs or the error it returns, not the result rows. Rewrite the files with
-  `LAKESERVE_UPDATE_GOLD_DATA=1 cargo test -p lakeserve-spark-connect test_sql_function`.
+  example in `lakeserve-spark-connect/tests/gold_data/function/*.json` and compares its rows,
+  printed as Spark prints them, and its column names and types with Spark's. Each example's
+  `output` records `ok`, the error, or how the result differs from Spark's, so a fix or a
+  regression changes the file. Rewrite the outputs with
+  `LAKESERVE_UPDATE_GOLD_DATA=1 cargo test -p lakeserve-spark-connect test_sql_function` and
+  review the diff.
 - Codec: `cargo test -p lakeserve-distributed` runs the round trips in
   `src/proto/codec/tests.rs`.
 

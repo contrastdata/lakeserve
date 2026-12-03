@@ -518,7 +518,7 @@ pub(crate) fn parse_spark_json_data_type(schema: &str) -> SparkResult<sc::DataTy
     from_spark_json_data_type(schema)
 }
 
-fn from_spark_json_data_type(data_type: JsonDataType) -> SparkResult<sc::DataType> {
+pub(crate) fn from_spark_json_data_type(data_type: JsonDataType) -> SparkResult<sc::DataType> {
     let out = match data_type {
         JsonDataType::Null => sc::DataType {
             kind: Some(dt::Kind::Null(dt::Null::default())),

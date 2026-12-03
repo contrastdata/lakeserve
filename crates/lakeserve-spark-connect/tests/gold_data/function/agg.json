@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(length(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col))) > 0)` BOOLEAN"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(length(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col, 400))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col, 400))) > 0)` BOOLEAN"
       }
     },
     {
@@ -63,7 +63,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(length(kll_sketch_to_string_double(kll_sketch_agg_double(col))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_double(kll_sketch_agg_double(col))) > 0)` BOOLEAN"
       }
     },
     {
@@ -85,7 +85,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(length(kll_sketch_to_string_double(kll_sketch_agg_double(col, 400))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_double(kll_sketch_agg_double(col, 400))) > 0)` BOOLEAN"
       }
     },
     {
@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(length(kll_sketch_to_string_float(kll_sketch_agg_float(col))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_float(kll_sketch_agg_float(col))) > 0)` BOOLEAN"
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(length(kll_sketch_to_string_float(kll_sketch_agg_float(col, 400))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_float(kll_sketch_agg_float(col, 400))) > 0)` BOOLEAN"
       }
     },
     {
@@ -657,7 +657,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `collect_list(col)` ARRAY<INT>, got `array_agg(col)` ARRAY<INT>"
       }
     },
     {
@@ -1083,7 +1083,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `count_if((col IS NULL))` BIGINT, got `count_if(is_null)` BIGINT"
       }
     },
     {
@@ -1825,7 +1825,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `listagg(col, NULL) WITHIN GROUP (ORDER BY col DESC NULLS LAST)` STRING, got `listagg(col, NULL)` STRING"
       }
     },
     {
@@ -2355,7 +2355,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `percentile(col, 0.3, 1)` DOUBLE, got `percentile(col, 0.3)` DOUBLE"
       }
     },
     {
@@ -2377,7 +2377,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `percentile(col, 0.5, 1)` INTERVAL YEAR TO MONTH, got `percentile(col, 0.5)` INTERVAL YEAR TO MONTH"
       }
     },
     {
@@ -2403,7 +2403,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `percentile(col, array(0.2, 0.5), 1)` ARRAY<INTERVAL DAY TO SECOND>, got `percentile(col, array(0.2, 0.5))` ARRAY<INTERVAL DAY TO SECOND>"
       }
     },
     {
@@ -2429,7 +2429,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `percentile(col, array(0.25, 0.75), 1)` ARRAY<DOUBLE>, got `percentile(col, array(0.25, 0.75))` ARRAY<DOUBLE>"
       }
     },
     {
@@ -2547,7 +2547,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `percentile_cont(0.25) WITHIN GROUP (ORDER BY col)` DOUBLE, got `percentile_cont(0.25)` DOUBLE"
       }
     },
     {
@@ -2591,7 +2591,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `percentile_disc(0.25) WITHIN GROUP (ORDER BY col)` DOUBLE, got `percentile_disc(0.25)` DOUBLE"
       }
     },
     {
@@ -2613,7 +2613,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `percentile_disc(0.25) WITHIN GROUP (ORDER BY col)` INTERVAL YEAR TO MONTH, got `percentile_disc(0.25)` INTERVAL YEAR TO MONTH"
       }
     },
     {
@@ -3933,7 +3933,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `listagg(col, NULL) WITHIN GROUP (ORDER BY col DESC NULLS LAST)` STRING, got `string_agg(col, NULL)` STRING"
       }
     },
     {
@@ -4395,7 +4395,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `tuple_sketch_estimate_double(tuple_intersection_agg_double(sketch, sum))` DOUBLE, got `tuple_sketch_estimate_double(tuple_intersection_agg_double(sketch))` DOUBLE"
       }
     },
     {
@@ -4439,7 +4439,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `tuple_sketch_estimate_double(tuple_union_agg_double(sketch, 12, sum))` DOUBLE, got `tuple_sketch_estimate_double(tuple_union_agg_double(sketch))` DOUBLE"
       }
     },
     {
@@ -4461,7 +4461,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `tuple_sketch_estimate_integer(tuple_intersection_agg_integer(sketch, sum))` DOUBLE, got `tuple_sketch_estimate_integer(tuple_intersection_agg_integer(sketch))` DOUBLE"
       }
     },
     {
@@ -4505,7 +4505,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `tuple_sketch_estimate_integer(tuple_union_agg_integer(sketch, 12, sum))` DOUBLE, got `tuple_sketch_estimate_integer(tuple_union_agg_integer(sketch))` DOUBLE"
       }
     },
     {

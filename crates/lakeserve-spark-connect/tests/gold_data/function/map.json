@@ -270,7 +270,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `str_to_map(a, ,, :)` MAP<STRING, STRING>, got `str_to_map(a)` MAP<STRING, STRING>"
       }
     },
     {

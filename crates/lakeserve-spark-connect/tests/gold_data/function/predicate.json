@@ -85,7 +85,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `ilike(%SystemDrive%/Users/John, /%SYSTEMDrive/%//Users%)` BOOLEAN, got `ilike(%SystemDrive%/Users/John, /%SYSTEMDrive/%//Users%, /)` BOOLEAN"
       }
     },
     {
@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `%SystemDrive%/Users/John LIKE /%SystemDrive/%//Users% ESCAPE '/'` BOOLEAN, got `like(%SystemDrive%/Users/John, /%SystemDrive/%//Users%, /)` BOOLEAN"
       }
     },
     {
@@ -195,7 +195,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `%SystemDrive%\\Users\\John LIKE %SystemDrive%\\\\Users%` BOOLEAN, got `like(%SystemDrive%\\Users\\John, %SystemDrive%\\\\Users%)` BOOLEAN"
       }
     },
     {
@@ -229,7 +229,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected S STRING, `ilike(lateralAliasReference(S), \\\\abc)` BOOLEAN, `ilike(lateralAliasReference(S), \\\\abc)` BOOLEAN, got S STRING, `ilike(S, \\\\abc)` BOOLEAN, `ilike(S, \\\\abc)` BOOLEAN"
       }
     },
     {
@@ -263,7 +263,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected S STRING, `lateralAliasReference(S) LIKE \\\\abc` BOOLEAN, `lateralAliasReference(S) LIKE \\\\abc` BOOLEAN, got S STRING, `like(S, \\\\abc)` BOOLEAN, `like(S, \\\\abc)` BOOLEAN"
       }
     },
     {
@@ -461,7 +461,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(1 IN (1, 2, 3))` BOOLEAN, got in_list BOOLEAN"
       }
     },
     {
@@ -483,7 +483,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(1 IN (2, 3, 4))` BOOLEAN, got in_list BOOLEAN"
       }
     },
     {
@@ -637,7 +637,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(2 > 1)` BOOLEAN, got `(2 > 1.1)` BOOLEAN"
       }
     },
     {
@@ -1055,7 +1055,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `Spark LIKE _park` BOOLEAN, got `like(Spark, _park)` BOOLEAN"
       }
     },
     {
@@ -1077,7 +1077,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(named_struct(a, 1, b, 2) IN (named_struct(a, 1, b, 1), named_struct(a, 1, b, 3)))` BOOLEAN, got in_list BOOLEAN"
       }
     },
     {
@@ -1099,7 +1099,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(named_struct(a, 1, b, 2) IN (named_struct(a, 1, b, 2), named_struct(a, 1, b, 3)))` BOOLEAN, got in_list BOOLEAN"
       }
     },
     {

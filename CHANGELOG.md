@@ -4,6 +4,13 @@ What changed for people who run or query Lakeserve, newest release first. Each r
 needs action before upgrading, then what was fixed and added. Changes that only move code are not
 listed. [docs/README.md](docs/README.md#versions) says what a version number promises.
 
+## Unreleased
+
+### Fixed
+
+- `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
+  (Spark reading the rows as one partition), instead of the highest one, or the lowest string.
+
 ## 0.2.0 (2026-12-03)
 
 ### Before you upgrade

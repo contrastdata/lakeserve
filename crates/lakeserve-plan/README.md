@@ -105,7 +105,8 @@ call in `LakeProcedureNode`. The procedures themselves belong to the lake source
    `source`, `signatures`, `usage` and Spark's `examples`. Without a `sql_builtin` entry the
    function works but `SHOW FUNCTIONS` leaves it out. `build.rs` fails the build if a file is not
    sorted by name, a name is not lowercase or appears in two files.
-4. Add example queries to `crates/lakeserve-spark-connect/tests/gold_data/function/<group>.json`.
+4. Add example queries, with Spark's results and schemas, to
+   `crates/lakeserve-spark-connect/tests/gold_data/function/<group>.json`.
 5. If the UDF says it is immutable, add it to
    `crates/lakeserve-session/src/tests/reviewed_functions.txt` after the checks that
    `functions.rs` describes. Result reuse trusts that flag.
@@ -127,8 +128,8 @@ A new spec node is the other common change: add the variant in
   `cargo test -p lakeserve-spark-connect` runs the gold-data tests in
   `crates/lakeserve-spark-connect/tests/gold_data/` (`function/`, `expression/`, `plan/`), and
   `cargo test -p lakeserve-session` runs `src/tests/`, including `functions.rs`.
-- Set `LAKESERVE_UPDATE_GOLD_DATA=1` to rewrite the gold files. The function gold test only
-  checks that each query runs; it does not compare results.
+- Set `LAKESERVE_UPDATE_GOLD_DATA=1` to rewrite the gold files. The function gold test compares
+  each example's rows, column names and types with Spark's, and records any difference.
 
 ## Links
 

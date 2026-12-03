@@ -437,7 +437,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_variant_get(parse_json([1, \"2\"]), $[1])` STRING, got `try_variant_get(parse_json([1, \"2\"]), $[1], string)` STRING"
       }
     },
     {
@@ -459,7 +459,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_variant_get(parse_json([1, \"2\"]), $[2])` STRING, got `try_variant_get(parse_json([1, \"2\"]), $[2], string)` STRING"
       }
     },
     {
@@ -503,7 +503,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_variant_get(parse_json([1, \"hello\"]), $[1])` INT, got `try_variant_get(parse_json([1, \"hello\"]), $[1], int)` INT"
       }
     },
     {
@@ -525,7 +525,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_variant_get(parse_json({\"a\": 1}), $.a)` INT, got `try_variant_get(parse_json({\"a\": 1}), $.a, int)` INT"
       }
     },
     {
@@ -547,7 +547,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_variant_get(parse_json({\"a\": 1}), $.b)` INT, got `try_variant_get(parse_json({\"a\": 1}), $.b, int)` INT"
       }
     },
     {
@@ -569,7 +569,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `variant_get(parse_json([1, \"2\"]), $[1])` STRING, got `variant_get(parse_json([1, \"2\"]), $[1], string)` STRING"
       }
     },
     {
@@ -591,7 +591,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `variant_get(parse_json([1, \"2\"]), $[2])` STRING, got `variant_get(parse_json([1, \"2\"]), $[2], string)` STRING"
       }
     },
     {
@@ -635,7 +635,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `variant_get(parse_json({\"a\": 1}), $.a)` INT, got `variant_get(parse_json({\"a\": 1}), $.a, int)` INT"
       }
     },
     {
@@ -657,7 +657,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `variant_get(parse_json({\"a\": 1}), $.b)` INT, got `variant_get(parse_json({\"a\": 1}), $.b, int)` INT"
       }
     }
   ]

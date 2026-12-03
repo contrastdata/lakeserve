@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `aes_decrypt(unbase64(2NYmDCjgXTbbxGA3/SnJEfFC/JQ7olk2VQWReIAAFKo=), 1234567890abcdef, CBC, DEFAULT, )` BINARY, got `aes_decrypt(unbase64(2NYmDCjgXTbbxGA3/SnJEfFC/JQ7olk2VQWReIAAFKo=), 1234567890abcdef, CBC)` BINARY"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `aes_decrypt(unbase64(3lmwu+Mw0H3fi5NDvcu9lg==), 1234567890abcdef, ECB, PKCS, )` BINARY, got `aes_decrypt(unbase64(3lmwu+Mw0H3fi5NDvcu9lg==), 1234567890abcdef, ECB, PKCS)` BINARY"
       }
     },
     {
@@ -63,7 +63,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `aes_decrypt(unbase64(AAAAAAAAAAAAAAAAAAAAAPSd4mWyMZ5mhvjiAPQJnfg=), abcdefghijklmnop12345678ABCDEFGH, CBC, DEFAULT, )` BINARY, got `aes_decrypt(unbase64(AAAAAAAAAAAAAAAAAAAAAPSd4mWyMZ5mhvjiAPQJnfg=), abcdefghijklmnop12345678ABCDEFGH, CBC, DEFAULT)` BINARY"
       }
     },
     {
@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `aes_decrypt(unhex(6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223333, GCM, DEFAULT, )` BINARY, got `aes_decrypt(unhex(6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223333, GCM)` BINARY"
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `aes_decrypt(unhex(83F16B2AA704794132802D248E6BFD4E380078182D1544813898AC97E709B28A94), 0000111122223333, GCM, DEFAULT, )` BINARY, got `aes_decrypt(unhex(83F16B2AA704794132802D248E6BFD4E380078182D1544813898AC97E709B28A94), 0000111122223333)` BINARY"
       }
     },
     {
@@ -173,7 +173,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `base64(aes_encrypt(Apache Spark, 1234567890abcdef, CBC, DEFAULT, , ))` STRING, got `base64(aes_encrypt(Apache Spark, 1234567890abcdef, CBC, DEFAULT))` STRING"
       }
     },
     {
@@ -195,7 +195,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `base64(aes_encrypt(Spark SQL, 1234567890abcdef, ECB, PKCS, , ))` STRING, got `base64(aes_encrypt(Spark SQL, 1234567890abcdef, ECB, PKCS))` STRING"
       }
     },
     {
@@ -217,7 +217,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `base64(aes_encrypt(Spark, abcdefghijklmnop12345678ABCDEFGH, CBC, DEFAULT, unhex(00000000000000000000000000000000), ))` STRING, got `base64(aes_encrypt(Spark, abcdefghijklmnop12345678ABCDEFGH, CBC, DEFAULT, unhex(00000000000000000000000000000000)))` STRING"
       }
     },
     {
@@ -525,7 +525,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `hex(aes_encrypt(Spark SQL, 0000111122223333, GCM, DEFAULT, , ))` STRING, got `hex(aes_encrypt(Spark SQL, 0000111122223333, GCM))` STRING"
       }
     },
     {
@@ -547,7 +547,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `hex(aes_encrypt(Spark, 0000111122223333, GCM, DEFAULT, , ))` STRING, got `hex(aes_encrypt(Spark, 0000111122223333))` STRING"
       }
     },
     {
@@ -699,7 +699,7 @@
         }
       },
       "output": {
-        "failure": "error in DataFusion: Execution error: [USER_RAISED_EXCEPTION] custom error message"
+        "success": "ok"
       }
     },
     {
@@ -809,7 +809,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_aes_decrypt(unhex(----------468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223333, GCM, DEFAULT, )` BINARY, got `try_aes_decrypt(unhex(----------468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223333, GCM)` BINARY"
       }
     },
     {
@@ -831,7 +831,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_aes_decrypt(unhex(6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223333, GCM, DEFAULT, )` BINARY, got `try_aes_decrypt(unhex(6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223333, GCM)` BINARY"
       }
     },
     {

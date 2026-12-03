@@ -151,7 +151,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(3 div 2)` BIGINT, got `div(3, 2)` BIGINT"
       }
     },
     {
@@ -173,7 +173,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `(INTERVAL '1-1' YEAR TO MONTH div INTERVAL '-1' MONTH)` BIGINT, got `div(INTERVAL '1-1' YEAR TO MONTH, INTERVAL '-0-1' YEAR TO MONTH)` BIGINT"
       }
     },
     {
@@ -195,7 +195,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `mod(2, 1.8)` DECIMAL(2,1), got `MOD(2, 1.8)` DECIMAL(2,1)"
       }
     },
     {
@@ -1691,7 +1691,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `rand()` DOUBLE, got `random()` DOUBLE"
       }
     },
     {
@@ -1713,7 +1713,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `rand(0)` DOUBLE, got `random(0)` DOUBLE"
       }
     },
     {
@@ -1735,7 +1735,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `rand(NULL)` DOUBLE, got `random(NULL)` DOUBLE"
       }
     },
     {
@@ -1845,7 +1845,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `sign(INTERVAL '-100' YEAR)` DOUBLE, got `sign(INTERVAL '-100-0' YEAR TO MONTH)` DOUBLE"
       }
     },
     {
@@ -1889,7 +1889,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `SIGNUM(INTERVAL '-100' YEAR)` DOUBLE, got `SIGNUM(INTERVAL '-100-0' YEAR TO MONTH)` DOUBLE"
       }
     },
     {
@@ -2087,7 +2087,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_add(DATE '2021-01-01', INTERVAL '1' YEAR)` DATE, got `try_add(DATE '2021-01-01', INTERVAL '1-0' YEAR TO MONTH)` DATE"
       }
     },
     {
@@ -2109,7 +2109,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_add(INTERVAL '1' YEAR, INTERVAL '2' YEAR)` INTERVAL YEAR, got `try_add(INTERVAL '1-0' YEAR TO MONTH, INTERVAL '2-0' YEAR TO MONTH)` INTERVAL YEAR TO MONTH"
       }
     },
     {
@@ -2131,7 +2131,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_add(TIMESTAMP '2021-01-01 00:00:00', INTERVAL '1' DAY)` TIMESTAMP, got `try_add(TIMESTAMP '2021-01-01 00:00:00', INTERVAL '1 00:00:00' DAY TO SECOND)` TIMESTAMP"
       }
     },
     {
@@ -2219,7 +2219,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_divide(INTERVAL '2' MONTH, 0)` INTERVAL YEAR TO MONTH, got `try_divide(INTERVAL '0-2' YEAR TO MONTH, 0)` INTERVAL YEAR TO MONTH"
       }
     },
     {
@@ -2241,7 +2241,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_divide(INTERVAL '2' MONTH, 2)` INTERVAL YEAR TO MONTH, got `try_divide(INTERVAL '0-2' YEAR TO MONTH, 2)` INTERVAL YEAR TO MONTH"
       }
     },
     {
@@ -2395,7 +2395,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_multiply(INTERVAL '2' YEAR, 3)` INTERVAL YEAR TO MONTH, got `try_multiply(INTERVAL '2-0' YEAR TO MONTH, 3)` INTERVAL YEAR TO MONTH"
       }
     },
     {
@@ -2461,7 +2461,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_subtract(DATE '2021-01-01', INTERVAL '1' YEAR)` DATE, got `try_subtract(DATE '2021-01-01', INTERVAL '1-0' YEAR TO MONTH)` DATE"
       }
     },
     {
@@ -2505,7 +2505,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_subtract(INTERVAL '2' YEAR, INTERVAL '1' YEAR)` INTERVAL YEAR, got `try_subtract(INTERVAL '2-0' YEAR TO MONTH, INTERVAL '1-0' YEAR TO MONTH)` INTERVAL YEAR TO MONTH"
       }
     },
     {
@@ -2527,7 +2527,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `try_subtract(TIMESTAMP '2021-01-02 00:00:00', INTERVAL '1' DAY)` TIMESTAMP, got `try_subtract(TIMESTAMP '2021-01-02 00:00:00', INTERVAL '1 00:00:00' DAY TO SECOND)` TIMESTAMP"
       }
     },
     {
@@ -2659,7 +2659,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `width_bucket(INTERVAL '0' DAY, INTERVAL '0' DAY, INTERVAL '10' DAY, 10)` BIGINT, got `width_bucket(INTERVAL '0 00:00:00' DAY TO SECOND, INTERVAL '0 00:00:00' DAY TO SECOND, INTERVAL '10 00:00:00' DAY TO SECOND, 10)` BIGINT"
       }
     },
     {
@@ -2681,7 +2681,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `width_bucket(INTERVAL '0' YEAR, INTERVAL '0' YEAR, INTERVAL '10' YEAR, 10)` BIGINT, got `width_bucket(INTERVAL '0-0' YEAR TO MONTH, INTERVAL '0-0' YEAR TO MONTH, INTERVAL '10-0' YEAR TO MONTH, 10)` BIGINT"
       }
     },
     {
@@ -2703,7 +2703,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `width_bucket(INTERVAL '1' DAY, INTERVAL '0' DAY, INTERVAL '10' DAY, 10)` BIGINT, got `width_bucket(INTERVAL '1 00:00:00' DAY TO SECOND, INTERVAL '0 00:00:00' DAY TO SECOND, INTERVAL '10 00:00:00' DAY TO SECOND, 10)` BIGINT"
       }
     },
     {
@@ -2725,7 +2725,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "different schema: expected `width_bucket(INTERVAL '1' YEAR, INTERVAL '0' YEAR, INTERVAL '10' YEAR, 10)` BIGINT, got `width_bucket(INTERVAL '1-0' YEAR TO MONTH, INTERVAL '0-0' YEAR TO MONTH, INTERVAL '10-0' YEAR TO MONTH, 10)` BIGINT"
       }
     }
   ]
