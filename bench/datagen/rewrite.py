@@ -13,8 +13,8 @@ Lakeserve must run with ci/glue-catalog.env (Glue's REST endpoint cannot keep ca
 column names such as ClickBench's) or ci/local-catalog.env, with REST_URI set here too.
 
 Usage: python rewrite.py SRC_DB DST_DB TABLE...
-Environment: AWS_REGION (the Glue catalog's), LAKESERVE (sc://localhost:15002), CHUNK_ROWS
-(100000000).
+Environment: REST_URI (an Iceberg REST catalog) or AWS_REGION (the Glue catalog's), LAKESERVE
+(sc://localhost:15002), CHUNK_ROWS (100000000).
 """
 
 import math
@@ -25,7 +25,6 @@ import time
 from pyiceberg.catalog import load_catalog
 from pyspark.sql import SparkSession
 
-REGION = os.environ["AWS_REGION"]
 CHUNK_ROWS = int(os.environ.get("CHUNK_ROWS", "100000000"))
 
 
@@ -83,7 +82,7 @@ def main():
     if os.environ.get("REST_URI"):
         catalog = load_catalog("bench", **{"type": "rest", "uri": os.environ["REST_URI"]})
     else:
-        catalog = load_catalog("bench", **{"type": "glue", "glue.region": REGION})
+        catalog = load_catalog("bench", **{"type": "glue", "glue.region": os.environ["AWS_REGION"]})
     spark = SparkSession.builder.remote(os.environ.get("LAKESERVE", "sc://localhost:15002")).getOrCreate()
     for table in tables:
         source_name, target_name = f"{source_db}.{table}", f"{target_db}.{table}"
