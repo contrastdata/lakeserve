@@ -178,6 +178,8 @@ def launch(a, market=None):
             r = aws(*cmd, check=False)
             if r.returncode == 0:
                 instance = r.stdout.strip()
+                # The host's id stays out of the public log, as the account's values do.
+                print(f'::add-mask::{instance}', flush=True)
                 WORK.mkdir(exist_ok=True)
                 (WORK / 'instance.json').write_text(json.dumps(dict(id=instance, market=kind, subnet=subnet)))
                 print(f'started {instance} ({kind}) in {subnet}', flush=True)
@@ -249,6 +251,8 @@ def terminate(a):
             f'Name=tag:Run,Values={a.run}', 'Name=instance-state-name,Values=pending,running,stopping,stopped',
             '--query', 'Reservations[].Instances[].InstanceId', '--output', 'text', check=False)
     ids = r.stdout.split()
+    for instance in ids:
+        print(f'::add-mask::{instance}', flush=True)
     if ids:
         aws('ec2', 'terminate-instances', '--instance-ids', *ids)
         print('terminated', *ids, flush=True)
