@@ -1,5 +1,6 @@
 //! Keep locality already present in an Iceberg input when writing an unpartitioned copy.
-//! Group whole source files into writers by file bounds. This reads no rows or extra metadata.
+//! Each writer reads a run of row groups adjacent in the order of their files' bounds, each file's
+//! in file order, as a Spark task writes the splits it reads. This reads no rows or extra metadata.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -12,8 +13,10 @@ use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning, replace_children_if_necessary};
 use datafusion_common::{Result, ScalarValue};
-use datafusion_datasource::PartitionedFile;
-use lakeserve_common_datafusion::scan::{FileBounds, parquet_scan, scan_table};
+use datafusion_datasource::{FileRange, PartitionedFile};
+use lakeserve_common_datafusion::scan::{
+    FileBounds, ParquetScanMetadata, parquet_scan, scan_table,
+};
 use lakeserve_physical_plan::coalesce::CoalesceExec;
 
 /// Apply only to whole-column, whole-input copies (allow renaming) with no distribution
@@ -47,10 +50,11 @@ pub(super) fn group_scan(
         };
         // CoalesceExec starts its inputs concurrently with a bounded two-batch buffer, then
         // drains them in partition order. Preserve that scan concurrency for small writer counts
-        // while keeping all of a writer's files contiguous in the chosen key.
-        let lanes = (cores.min(files.len()) / writers).max(1);
-        // A small count of large files in one interval must not cut read concurrency for
-        // every other writer. The stock scan can instead subdivide input row groups.
+        // while keeping all of a writer's row groups contiguous in the chosen key.
+        let units = groups.iter().map(FileGroup::len).sum::<usize>();
+        let lanes = (cores.min(units) / writers).max(1);
+        // A few large row groups in one interval must not cut read concurrency for every
+        // other writer.
         if groups.iter().any(|group| group.len() < lanes) {
             return Ok(None);
         }
@@ -163,22 +167,45 @@ fn separated(bounds: &[Bounds<'_>]) -> Option<u128> {
     (pairs * 8 >= 3 * count * (count - 1)).then_some(pairs)
 }
 
+/// The row groups of `files` dealt to `writers` in runs of adjacent ones, balanced by size.
 fn locality_groups(files: &[&PartitionedFile], writers: usize) -> Option<Vec<FileGroup>> {
-    if writers < 2 || files.len() < writers || files.iter().any(|f| f.range.is_some()) {
+    if writers < 2 || files.iter().any(|f| f.range.is_some()) {
         return None;
     }
-    let n = files.len();
-    let total = files
+    let units = key_order(files)?
+        .into_iter()
+        .flat_map(|i| row_groups(files[i]))
+        .collect::<Vec<_>>();
+    let total = units.iter().map(|(_, size)| *size).sum::<u128>();
+    let largest = units.iter().map(|(_, size)| *size).max()?;
+    // Require room for at least two typical units per writer.
+    if units.len() < writers || total == 0 || largest * writers as u128 * 2 > total {
+        return None;
+    }
+    let mut groups = vec![Vec::new(); writers];
+    let mut loads = vec![0u128; writers];
+    let mut prior = 0u128;
+    for (unit, size) in units {
+        let writer = (((prior + size / 2) * writers as u128 / total) as usize).min(writers - 1);
+        groups[writer].push(unit);
+        loads[writer] += size;
+        prior += size;
+    }
+    // A contiguous grouping must also deliver a reasonably balanced write.
+    if loads
         .iter()
-        .map(|f| u128::from(f.object_meta.size))
-        .sum::<u128>();
-    let largest = files.iter().map(|f| u128::from(f.object_meta.size)).max()?;
-    // Oversized files benefit from row-group splitting. Require room for at least two
-    // typical work units per writer and bound the cost of keeping each file intact.
-    if total == 0 || largest * writers as u128 * 2 > total {
+        .any(|&load| load == 0 || load * writers as u128 * 4 > total * 5)
+    {
         return None;
     }
-    let columns = files[0]
+    Some(groups.into_iter().map(FileGroup::new).collect())
+}
+
+/// The indices of `files` in the order of their bounds on the column that best separates them.
+fn key_order(files: &[&PartitionedFile]) -> Option<Vec<usize>> {
+    let n = files.len();
+    let columns = files
+        .first()?
         .extensions
         .get::<FileBounds>()?
         .0
@@ -217,24 +244,39 @@ fn locality_groups(files: &[&PartitionedFile], writers: usize) -> Option<Vec<Fil
                     .cmp(&files[b].object_meta.location)
             })
     });
-    let mut groups = vec![Vec::new(); writers];
-    let mut loads = vec![0u128; writers];
-    let mut prior = 0u128;
-    for i in indices {
-        let size = u128::from(files[i].object_meta.size);
-        let writer = (((prior + size / 2) * writers as u128 / total) as usize).min(writers - 1);
-        groups[writer].push(files[i].clone());
-        loads[writer] += size;
-        prior += size;
-    }
-    // A contiguous grouping must also deliver a reasonably balanced write.
-    if loads
-        .iter()
-        .any(|&load| load == 0 || load * writers as u128 * 4 > total * 5)
+    Some(indices)
+}
+
+/// The row groups of `file` as ranges in file order with their compressed sizes, or the whole
+/// file if planning attached no row groups that ranges can select.
+fn row_groups(file: &PartitionedFile) -> Vec<(PartitionedFile, u128)> {
+    let whole = || vec![(file.clone(), u128::from(file.object_meta.size))];
+    let Some(metadata) = file.extensions.get::<ParquetScanMetadata>() else {
+        return whole();
+    };
+    let groups = &metadata.row_groups;
+    let end = i64::try_from(file.object_meta.size).unwrap_or(i64::MAX);
+    // Parquet assigns a row group to the range that holds its first column's first page.
+    if groups.len() < 2
+        || groups.iter().any(|g| g.offset < 0 || g.offset >= end)
+        || groups.windows(2).any(|g| g[0].offset >= g[1].offset)
     {
-        return None;
+        return whole();
     }
-    Some(groups.into_iter().map(FileGroup::new).collect())
+    groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| {
+            let mut unit = file.clone();
+            unit.range = Some(FileRange {
+                start: group.offset,
+                end: groups.get(index + 1).map_or(end, |next| next.offset),
+            });
+            // The file's statistics do not hold for one of its row groups.
+            unit.statistics = None;
+            (unit, u128::from(group.compressed_size))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -247,7 +289,7 @@ mod tests {
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion_common::stats::Precision;
     use datafusion_common::{ColumnStatistics, Statistics};
-    use lakeserve_common_datafusion::scan::ScanTable;
+    use lakeserve_common_datafusion::scan::{ParquetRowGroup, ScanTable};
 
     use super::*;
 
@@ -278,6 +320,52 @@ mod tests {
             .map(|g| g.iter().map(|f| f.object_meta.location.as_ref()).collect())
             .collect();
         assert_eq!(names, vec![vec!["d", "b"], vec!["c", "a"]]);
+    }
+
+    /// `file` with two row groups of ten bytes each.
+    fn two_row_groups(file: PartitionedFile) -> PartitionedFile {
+        let row_groups = [4, 14]
+            .map(|offset| ParquetRowGroup {
+                offset,
+                compressed_size: 10,
+                num_rows: 10,
+                column_sizes: vec![10],
+            })
+            .into();
+        file.with_extension(ParquetScanMetadata {
+            row_groups,
+            columns: vec!["k".to_string()].into(),
+        })
+    }
+
+    #[test]
+    fn splits_files_at_row_groups_to_balance_adjacent_runs() {
+        let files = [
+            file("c", 20, 29, 30),
+            file("a", 0, 9, 30),
+            file("b", 10, 19, 30),
+        ]
+        .map(two_row_groups);
+        let groups = locality_groups(&files.iter().collect::<Vec<_>>(), 2)
+            .expect("disjoint files of two row groups");
+        let units: Vec<Vec<_>> = groups
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .map(|f| {
+                        let range = f.range.as_ref().expect("a row group");
+                        (f.object_meta.location.as_ref(), range.start, range.end)
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            units,
+            [
+                vec![("a", 4, 14), ("a", 14, 30), ("b", 4, 14)],
+                vec![("b", 14, 30), ("c", 4, 14), ("c", 14, 30)],
+            ]
+        );
     }
 
     #[test]

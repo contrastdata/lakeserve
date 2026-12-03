@@ -16,18 +16,23 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Date32Array, Int64Array, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::array::{ArrayRef, AsArray, Date32Array, Int64Array, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::physical_plan::{ExecutionPlan, displayable};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_common::Result;
+use datafusion_common::config::ConfigNonZeroUsize;
+use datafusion_common::stats::Precision;
+use datafusion_common::{ColumnStatistics, Result, ScalarValue, Statistics};
 use datafusion_datasource::PartitionedFile;
 use lakeserve_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
+use lakeserve_common_datafusion::scan::{
+    FileBounds, ParquetPlanning, ScanTable, file_metadata_cache_for, plan_parquet_files,
+};
 use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
 use lakeserve_common_datafusion::session::parallelism::Parallelism;
 use lakeserve_common_datafusion::session::topology::{Classification, ProcessResources, Topology};
@@ -39,6 +44,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::properties::WriterProperties;
 use url::Url;
 
@@ -196,13 +202,127 @@ impl Fixture {
             .unwrap()
     }
 
-    /// The optimized plan of an insert into `metadata`'s table.
+    /// A scan of `files` Parquet files of 2,000 ascending `id`s each, in row groups of 1,000,
+    /// planned as an Iceberg table's that lists them in descending `id` order, dealt to four
+    /// file groups.
+    async fn clustered_scan(&self, files: usize) -> Arc<dyn ExecutionPlan> {
+        let schema = Self::schema();
+        let table = ScanTable {
+            table: Arc::from("source"),
+            snapshot: 1,
+            rows: None,
+        };
+        let mut groups = vec![vec![]; 4];
+        for (index, file) in (0..files as i64).rev().enumerate() {
+            let ids = file * 2_000..(file + 1) * 2_000;
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from_iter_values(ids.clone())),
+                Arc::new(Date32Array::from_iter_values(
+                    ids.clone().map(|id| 19_000 + (id % 10) as i32),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    ids.map(|id| format!("https://example.com/{id}")),
+                )),
+            ];
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+            let mut bytes = vec![];
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(1_000))
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let path = format!("source/clustered-{file}.parquet");
+            let size = bytes.len() as u64;
+            self.store
+                .put(&Path::from(path.as_str()), PutPayload::from(bytes))
+                .await
+                .unwrap();
+            let mut statistics = Statistics::new_unknown(&schema);
+            statistics.column_statistics[0] = ColumnStatistics {
+                min_value: Precision::Inexact(ScalarValue::Int64(Some(file * 2_000))),
+                max_value: Precision::Inexact(ScalarValue::Int64(Some((file + 1) * 2_000 - 1))),
+                ..ColumnStatistics::new_unknown()
+            };
+            groups[index % 4].push(
+                PartitionedFile::new(path, size)
+                    .with_extension(FileBounds(Arc::new(statistics)))
+                    .with_extension(table.clone()),
+            );
+        }
+        let url = ObjectStoreUrl::parse("file://").unwrap();
+        let groups = plan_parquet_files(
+            groups.into_iter().map(FileGroup::new).collect(),
+            &(Arc::clone(&self.store) as Arc<dyn ObjectStore>),
+            &file_metadata_cache_for(&self.session.runtime_env().cache_manager, &url),
+            None,
+            ConfigNonZeroUsize::try_new(4).unwrap(),
+            ParquetPlanning::default(),
+        )
+        .await
+        .unwrap();
+        let config = FileScanConfigBuilder::new(url, Arc::new(ParquetSource::new(schema)))
+            .with_file_groups(groups)
+            .build();
+        DataSourceExec::from_data_source(config)
+    }
+
+    /// The `id`s of each data file written into the table, in the order of its rows.
+    async fn written_ids(&self) -> Vec<Vec<i64>> {
+        use futures::TryStreamExt;
+        let files: Vec<_> = self
+            .store
+            .list(Some(&Path::from("warehouse/db/t")))
+            .try_collect()
+            .await
+            .unwrap();
+        let mut written = vec![];
+        for file in files
+            .iter()
+            .filter(|f| f.location.as_ref().ends_with(".parquet"))
+        {
+            let bytes = self
+                .store
+                .get(&file.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut ids = vec![];
+            for batch in reader {
+                let batch = batch.unwrap();
+                let column = batch.column(0).as_primitive::<Int64Type>();
+                ids.extend(column.values().iter().copied());
+            }
+            written.push(ids);
+        }
+        written
+    }
+
+    /// The optimized plan of an insert into `metadata`'s table, displayed.
     async fn insert(
         &self,
         input: Arc<dyn ExecutionPlan>,
         metadata: &TableMetadata,
         partition_columns: Vec<CatalogPartitionField>,
     ) -> String {
+        let plan = self.insert_plan(input, metadata, partition_columns).await;
+        displayable(plan.as_ref()).indent(true).to_string()
+    }
+
+    /// The optimized plan of an insert into `metadata`'s table.
+    async fn insert_plan(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        metadata: &TableMetadata,
+        partition_columns: Vec<CatalogPartitionField>,
+    ) -> Arc<dyn ExecutionPlan> {
         let table_url = Url::parse(TABLE).unwrap();
         let options = IcebergWriterExecOptions::default();
         let write_context = prepare_iceberg_write_context(
@@ -225,15 +345,21 @@ impl Fixture {
             .build(&self.session.state())
             .await
             .unwrap();
-        self.optimize(plan)
+        self.optimized(plan)
     }
 
-    fn optimize(&self, mut plan: Arc<dyn ExecutionPlan>) -> String {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>) -> String {
+        displayable(self.optimized(plan).as_ref())
+            .indent(true)
+            .to_string()
+    }
+
+    fn optimized(&self, mut plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
         let state = self.session.state();
         for rule in lakeserve_physical_optimizer::get_physical_optimizers(Default::default()) {
             plan = rule.optimize(plan, state.config_options()).unwrap();
         }
-        displayable(plan.as_ref()).indent(true).to_string()
+        plan
     }
 }
 
@@ -384,6 +510,35 @@ async fn split_scan_coalesces_into_its_writers() -> Result<()> {
           CoalesceExec: partitions=2
             DataSourceExec: file_groups={4 groups: [[source/part-0.parquet:0..1682], [source/part-0.parquet:1682..3364], [source/part-0.parquet:3364..5046], [source/part-0.parquet:5046..6725]]}, projection=[id, event_date, url], file_type=parquet
     ");
+    Ok(())
+}
+
+/// A copy of sorted files that its table lists out of key order writes every data file in key
+/// order: each writer reads adjacent row groups, those of a file in the file's order.
+#[tokio::test]
+async fn copy_writes_adjacent_row_groups_in_key_order() -> Result<()> {
+    let fixture = Fixture::new();
+    let input = fixture.clustered_scan(6).await;
+    let mut metadata = fixture
+        .table(PartitionSpec::unpartitioned_spec(), false, "2")
+        .await;
+    let bytes = fixture.scan_bytes().await;
+    metadata.properties.insert(
+        "write.target-file-size-bytes".to_string(),
+        (bytes / 4).to_string(),
+    );
+    let plan = fixture.insert_plan(input, &metadata, vec![]).await;
+    let mut writer = &plan;
+    while !writer.is::<IcebergWriterExec>() {
+        writer = writer.children()[0];
+    }
+    assert_eq!(writer.output_partitioning().partition_count(), 4);
+    collect(Arc::clone(writer), fixture.session.task_ctx()).await?;
+    let written = fixture.written_ids().await;
+    assert_eq!(written.iter().map(Vec::len).sum::<usize>(), 12_000);
+    for ids in &written {
+        assert!(ids.is_sorted(), "{ids:?}");
+    }
     Ok(())
 }
 
