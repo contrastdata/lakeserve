@@ -3156,6 +3156,12 @@ fn contiguous_tiny_pages_share_reads_and_remain_independently_cached() {
         for (range, bytes) in ranges.iter().zip(parts) {
             assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
         }
+        // Memory keeps the pages, not the spans that were fetched for them.
+        let object = store.cache.known(&store.location_key(&path)).unwrap();
+        for span in [0..80, 120..200] {
+            let extent = (object.key.clone(), span.start, span.end);
+            assert!(!store.cache.tiny_reads.contains_key(&extent));
+        }
         let before = store.requests();
         for range in ranges.iter().rev().filter(|r| !r.is_empty()) {
             let got = store.get_range(&path, range.clone()).await.unwrap();
