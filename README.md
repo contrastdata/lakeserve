@@ -25,6 +25,14 @@
   <a href="https://github.com/contrastdata/lakeserve/issues">Issues</a>
 </p>
 
+<p align="center"><sub>
+  We like building things for the data community, and Lakeserve is one of them. If
+  it's useful to you, star the repo so more people find it. We post what we're
+  working on at <a href="https://contrastdb.com/">contrastdb.com</a>, on
+  <a href="https://x.com/contrastdata">X</a> and on
+  <a href="https://www.linkedin.com/company/embrasure/">LinkedIn</a>.
+</sub></p>
+
 ## Overview
 
 Lakeserve is a SQL server for Iceberg tables. Query files from a shell with no server at all,
