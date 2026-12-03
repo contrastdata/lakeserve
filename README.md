@@ -35,7 +35,8 @@ unchanged, or send SQL over HTTP.
 ## Benchmarks
 
 TPC-H, TPC-DS and ClickBench from scale factor 1 to 1000, on one machine and on a cluster:
-[contrastdb.com/bench](https://contrastdb.com/bench), with the
+[contrastdb.com/bench](https://contrastdb.com/bench)
+([contrastdata/lakeserve-benchmarks](https://github.com/contrastdata/lakeserve-benchmarks)), with the
 [methodology](https://contrastdb.com/bench/methodology.html) and
 [how to reproduce them](https://github.com/contrastdata/lakeserve-benchmarks/blob/main/REPRODUCE.md).
 
