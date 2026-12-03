@@ -4225,7 +4225,7 @@ checksum = "078e285eafdfb6c4b434e0d31e8cfcb5115b651496faca5749b88fafd4f23bfd"
 
 [[package]]
 name = "lakeserve"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "clap",
@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-bench"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "clap",
  "futures",
@@ -4278,7 +4278,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-build-scripts"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "lazy_static",
  "prettyplease 0.3.0",
@@ -4293,7 +4293,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-catalog"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-catalog-glue"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-credential-types",
@@ -4345,7 +4345,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-catalog-iceberg"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4380,7 +4380,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-catalog-memory"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4391,7 +4391,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-catalog-system"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4407,7 +4407,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-common"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -4434,7 +4434,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-common-datafusion"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -4467,7 +4467,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-data-source"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -4500,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-distributed"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4545,7 +4545,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-execution"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-function"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4621,7 +4621,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-iceberg"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "apache-avro",
  "arrow-schema",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-logical-optimizer"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "chrono",
@@ -4696,7 +4696,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-logical-plan"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "comfy-table 8.0.1",
  "datafusion",
@@ -4713,7 +4713,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-memory"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "futures",
  "libc",
@@ -4726,7 +4726,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-mesh"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures",
@@ -4743,7 +4743,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-object-store"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -4774,7 +4774,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-physical-optimizer"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "datafusion",
  "datafusion-datasource",
@@ -4791,7 +4791,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-physical-plan"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "datafusion",
  "datafusion-common",
@@ -4813,7 +4813,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-plan"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -4862,7 +4862,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-session"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4910,7 +4910,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-source"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4929,7 +4929,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-spark-connect"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "arrow-schema",
  "async-stream",
@@ -4982,7 +4982,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-sql-analyzer"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chumsky 0.13.0",
@@ -4996,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-sql-macro"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5005,7 +5005,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-sql-parser"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "chumsky 0.13.0",
  "either",
@@ -5022,7 +5022,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-storage"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5050,7 +5050,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-system-store"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "datafusion",
@@ -5074,7 +5074,7 @@ dependencies = [
 
 [[package]]
 name = "lakeserve-telemetry"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "datafusion",
  "datafusion-proto",

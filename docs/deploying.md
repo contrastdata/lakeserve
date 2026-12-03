@@ -112,8 +112,8 @@ marked retryable: the client has part of the result, and a write may have taken 
 Each release publishes `ghcr.io/contrastdata/lakeserve` for linux/amd64 and linux/arm64, with the
 binary from that release's Linux archive. Tags:
 
-- `0.1.10`: one version. It never moves. Pin this in deployments so every node runs the same build.
-- `0.1`: the newest stable release of that line.
+- `0.2.0`: one version. It never moves. Pin this in deployments so every node runs the same build.
+- `0.2`: the newest stable release of that line.
 - `latest`: the newest stable release.
 
 The entry point is `lakeserve`, so pass the command's arguments. The image runs as user 65534 and
@@ -126,7 +126,7 @@ beside a configured block cache directory. A worker:
 
 ```sh
 docker run --network host -v /path/to/nvme:/data -v $PWD/mesh-secret:/mesh-secret:ro \
-  --env-file lakeserve.env ghcr.io/contrastdata/lakeserve:0.1.10 worker \
+  --env-file lakeserve.env ghcr.io/contrastdata/lakeserve:0.2.0 worker \
   --coordinator <coordinator>:15010 \
   --mesh-secret-file /mesh-secret --id w1 --metrics-address 0.0.0.0:9464
 ```
@@ -136,7 +136,7 @@ in the environment:
 
 ```sh
 docker run -e LAKESERVE_PASSWORD=<password> -v lakeserve-data:/data \
-  -p 15002:15002 -p 15080:15080 ghcr.io/contrastdata/lakeserve:0.1.10 \
+  -p 15002:15002 -p 15080:15080 ghcr.io/contrastdata/lakeserve:0.2.0 \
   start --data-dir /data --address 0.0.0.0:15002 --http-address 0.0.0.0:15080
 ```
 
