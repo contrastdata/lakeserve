@@ -4,7 +4,14 @@ What changed for people who run or query Lakeserve, newest release first. Each r
 needs action before upgrading, then what was fixed and added. Changes that only move code are not
 listed. [docs/README.md](docs/README.md#versions) says what a version number promises.
 
-## Unreleased
+## 0.2.0 (2026-12-03)
+
+### Before you upgrade
+
+- **Usage stats.** Lakeserve no longer asks to share usage stats or sends anything at startup. A
+  configuration file that still has a `usage_stats` section stops the start with "unknown
+  configuration section": remove the section. `usage_stats.json` in the data directory can be
+  deleted.
 
 ### Behaviour that changed
 
@@ -54,6 +61,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   row, which slowed such queries on a cluster.
 - A filtered scan whose file selection answers its filters, such as a partition filter, takes its
   files from the planned scan of all of the snapshot's files instead of planning them again.
+- The S3 connections that a scan opens at once share one host name lookup.
 
 ## 0.1.10 (2026-12-02)
 
