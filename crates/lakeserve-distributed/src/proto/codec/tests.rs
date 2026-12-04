@@ -954,6 +954,47 @@ fn test_parquet_codec_probe_preserves_schema_evolution_modes() -> Result<()> {
     Ok(())
 }
 
+/// A Parquet scan with Lakeserve's schema evolution adapter, as every table scan has one, goes to
+/// a worker with its adapter: DataFusion refuses to serialize the factory itself, and a scan that
+/// does not encode stays on the coordinator.
+#[test]
+fn test_round_trip_parquet_scan_keeps_its_schema_evolution_adapter() -> Result<()> {
+    let table_schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int64,
+        true,
+    )]));
+    let adapter_factory =
+        SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new_relaxed_timezone(
+            StructFieldMatching::FieldId,
+        );
+    let file_scan = FileScanConfigBuilder::new(
+        datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+        Arc::new(ParquetSource::new(table_schema)),
+    )
+    .with_expr_adapter(Some(Arc::new(adapter_factory)))
+    .build();
+    let plan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
+    let codec = RemoteExecutionCodec;
+
+    let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+    let decoded =
+        crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+    let (file_scan, _) = decoded
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.downcast_to_file_source::<ParquetSource>())
+        .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet scan"))?;
+
+    assert_eq!(
+        RemoteExecutionCodec::parquet_schema_evolution_modes(file_scan)?,
+        (
+            StructFieldMatching::FieldId,
+            SchemaEvolutionTimezoneMode::Relaxed
+        )
+    );
+    Ok(())
+}
+
 #[test]
 fn test_round_trip_csv_source_preserves_compression_and_options() -> Result<()> {
     let table_schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
