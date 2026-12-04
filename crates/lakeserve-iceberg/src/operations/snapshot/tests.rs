@@ -1387,3 +1387,101 @@ fn carried_delete_files_are_removed_by_name() {
         ])
     );
 }
+
+/// Appends one file to a table whose `main` was `base_main`, returning the commit's `main`.
+fn main_after_append(base_main: Option<SnapshotReference>) -> Result<SnapshotReference, String> {
+    futures::executor::block_on(async {
+        let table_url = url::Url::parse("file:///tmp/iceberg-main-retention/").expect("table URL");
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store_ctx = StoreContext::new(store, &table_url).expect("store context");
+        let schema = Schema::builder().build().expect("schema");
+        let partition_spec = PartitionSpec::builder().with_spec_id(0).build();
+        let manifest_metadata = ManifestMetadata::new(
+            Arc::new(schema),
+            0,
+            partition_spec.clone(),
+            FormatVersion::V2,
+            ManifestContentType::Data,
+        );
+        let parent_snapshot = SnapshotBuilder::new()
+            .with_snapshot_id(10)
+            .with_sequence_number(1)
+            .with_manifest_list("")
+            .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
+            .build()
+            .expect("parent snapshot");
+        let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 1);
+        let action_commit = SnapshotProducer::new(
+            &transaction,
+            vec![data_file("data/added.parquet", 1)],
+            Some(store_ctx),
+            Some(manifest_metadata),
+        )
+        .with_partition_specs(vec![partition_spec])
+        .with_base_main_reference(base_main.as_ref())
+        .commit(SnapshotUpdateKind::FastAppend)
+        .await?;
+        let snapshot_id = action_commit
+            .updates()
+            .iter()
+            .find_map(|update| match update {
+                TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id()),
+                _ => None,
+            })
+            .expect("new snapshot");
+        let main = action_commit
+            .updates()
+            .iter()
+            .find_map(|update| match update {
+                TableUpdate::SetSnapshotRef {
+                    ref_name,
+                    reference,
+                } if ref_name == MAIN_BRANCH => Some(reference.clone()),
+                _ => None,
+            })
+            .expect("main update");
+        assert_eq!(main.snapshot_id, snapshot_id);
+        Ok(main)
+    })
+}
+
+#[test]
+fn commit_keeps_the_retention_of_main() {
+    let retention = SnapshotRetention::Branch {
+        min_snapshots_to_keep: Some(30),
+        max_snapshot_age_ms: Some(7 * 24 * 60 * 60 * 1000),
+        max_ref_age_ms: Some(30 * 24 * 60 * 60 * 1000),
+    };
+    let main = main_after_append(Some(SnapshotReference {
+        snapshot_id: 10,
+        retention: retention.clone(),
+    }))
+    .expect("append");
+    assert_eq!(main.retention, retention);
+}
+
+#[test]
+fn commit_without_main_sets_no_retention() {
+    let main = main_after_append(None).expect("append");
+    assert_eq!(
+        main.retention,
+        SnapshotRetention::Branch {
+            min_snapshots_to_keep: None,
+            max_snapshot_age_ms: None,
+            max_ref_age_ms: None,
+        }
+    );
+}
+
+#[test]
+fn commit_refuses_main_that_is_a_tag() {
+    let error = main_after_append(Some(SnapshotReference {
+        snapshot_id: 10,
+        retention: SnapshotRetention::Tag {
+            max_ref_age_ms: None,
+        },
+    }))
+    .expect_err("main is a tag");
+    assert!(error.contains("is a tag"), "{error}");
+}

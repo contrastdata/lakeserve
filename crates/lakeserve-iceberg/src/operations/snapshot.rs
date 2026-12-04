@@ -290,6 +290,8 @@ pub struct SnapshotProducer<'a> {
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
     /// The sketches of the snapshot's columns, for its statistics file.
     statistics: Option<super::statistics_file::SnapshotSketches>,
+    /// The table's `main` reference before the commit, whose retention the commit keeps.
+    base_main_reference: Option<SnapshotReference>,
 }
 
 /// One attempt's snapshot: the catalog updates that add it and the objects it references.
@@ -421,7 +423,16 @@ impl<'a> SnapshotProducer<'a> {
             manifest_merge: Default::default(),
             action_summary_properties: Default::default(),
             statistics: None,
+            base_main_reference: None,
         }
+    }
+
+    /// Sets the table's `main` reference before the commit. As in Iceberg, moving `main` to the
+    /// new snapshot keeps the branch's retention settings, which other engines'
+    /// `expire_snapshots` read; without it the branch gets none.
+    pub fn with_base_main_reference(mut self, reference: Option<&SnapshotReference>) -> Self {
+        self.base_main_reference = reference.cloned();
+        self
     }
 
     /// Reads how the snapshot merges manifests from the table properties.
@@ -563,6 +574,11 @@ impl<'a> SnapshotProducer<'a> {
         update_kind: SnapshotUpdateKind,
         statement: &mut super::CommitStatement,
     ) -> Result<PreparedSnapshotCommit, String> {
+        if let Some(reference) = &self.base_main_reference
+            && !reference.is_branch()
+        {
+            return Err(format!("Ref {MAIN_BRANCH} is a tag, not a branch"));
+        }
         let removed_data_file_paths = self
             .removed_data_file_paths
             .iter()
@@ -874,6 +890,14 @@ impl<'a> SnapshotProducer<'a> {
                 .with_added_rows(snapshot_added_rows);
         }
         let new_snapshot = snapshot_builder.build()?;
+        let retention = match &self.base_main_reference {
+            Some(reference) => reference.retention.clone(),
+            None => SnapshotRetention::Branch {
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
+        };
         let mut updates = vec![
             TableUpdate::AddSnapshot {
                 snapshot: new_snapshot.clone(),
@@ -882,11 +906,7 @@ impl<'a> SnapshotProducer<'a> {
                 ref_name: MAIN_BRANCH.to_string(),
                 reference: SnapshotReference {
                     snapshot_id,
-                    retention: SnapshotRetention::Branch {
-                        min_snapshots_to_keep: None,
-                        max_snapshot_age_ms: None,
-                        max_ref_age_ms: None,
-                    },
+                    retention,
                 },
             },
         ];
