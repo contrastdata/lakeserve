@@ -272,7 +272,8 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 
 ## Telemetry
 
-These keys export traces and logs to an OpenTelemetry collector (see [monitoring](monitoring.md)).
+These keys export traces and logs to an OpenTelemetry collector, and log the reads of object
+stores (see [monitoring](monitoring.md)).
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
@@ -285,6 +286,7 @@ These keys export traces and logs to an OpenTelemetry collector (see [monitoring
 | `telemetry.logs_export_interval_secs` | `1` | Seconds between log exports. | Experimental |
 | `telemetry.logs_export_max_queue_size` | `65536` | Log records queued between exports; more are dropped. Must be positive. | Experimental |
 | `telemetry.logs_export_batch_size` | `512` | Log records per export request; must be positive. | Experimental |
+| `telemetry.object_store_request_log` | `""` | A CSV file that each read of a remote object store that the block cache does not serve is appended to, for profiling ([monitoring](monitoring.md#object-store-request-log)); empty logs nothing. Each process needs a file of its own. | Experimental |
 
 ## Session
 

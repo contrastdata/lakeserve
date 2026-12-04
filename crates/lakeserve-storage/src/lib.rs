@@ -15,6 +15,7 @@ pub mod file_metadata_cache;
 pub mod file_statistics_cache;
 mod parquet;
 pub mod remote_checkpoint;
+mod request_log;
 
 use std::sync::Arc;
 
@@ -29,12 +30,15 @@ pub use crate::block_cache::{
 pub use crate::counting::{CountingObjectStore, ObjectStoreCounters};
 pub use crate::decompressed_pages::{DecompressedPages, DecompressedPagesStats};
 pub use crate::parquet::parquet_reader_factory;
+pub use crate::request_log::{LoggedRequestsObjectStore, RequestLog};
 
 /// The layers of a server's object stores: `counters` count the requests that S3 stores send,
-/// and `cache` serves their reads. Other stores stay as they are.
+/// `requests`, if any, logs their reads, and `cache` serves their reads. Other stores stay as
+/// they are.
 pub fn object_store_layers(
     cache: Arc<BlockCache>,
     counters: Arc<ObjectStoreCounters>,
+    requests: Option<Arc<RequestLog>>,
 ) -> ObjectStoreLayers {
     ObjectStoreLayers {
         remote: Some(Arc::new(
@@ -42,7 +46,15 @@ pub fn object_store_layers(
                 if !is_s3(url) {
                     return store;
                 }
-                Arc::new(CountingObjectStore::new(store, Arc::clone(&counters)))
+                let counted = Arc::new(CountingObjectStore::new(store, Arc::clone(&counters)));
+                match &requests {
+                    Some(log) => Arc::new(LoggedRequestsObjectStore::new(
+                        counted,
+                        Arc::clone(log),
+                        url,
+                    )),
+                    None => counted,
+                }
             },
         )),
         outer: Some(Arc::new(

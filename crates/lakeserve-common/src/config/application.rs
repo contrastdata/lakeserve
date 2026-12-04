@@ -854,6 +854,12 @@ pub struct TelemetryConfig {
     pub logs_export_interval_secs: u64,
     pub logs_export_max_queue_size: u64,
     pub logs_export_batch_size: u64,
+    /// The file that reads of remote object stores are logged to, if any.
+    #[serde(
+        serialize_with = "serialize_non_empty_string",
+        deserialize_with = "deserialize_non_empty_string"
+    )]
+    pub object_store_request_log: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

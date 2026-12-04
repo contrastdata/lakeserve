@@ -29,7 +29,8 @@ use lakeserve_object_store::{ObjectStoreLayers, cleanup};
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
 use lakeserve_storage::{
-    BlockCache, BlockCacheConfig, DecompressedPages, object_store_layers, parquet_reader_factory,
+    BlockCache, BlockCacheConfig, DecompressedPages, RequestLog, object_store_layers,
+    parquet_reader_factory,
 };
 use lakeserve_telemetry::DefaultJoinSetTracer;
 use lakeserve_telemetry::telemetry::{init_telemetry_with_tracer, shutdown_telemetry};
@@ -295,6 +296,16 @@ impl Node {
             .map(|pages| PageTuner::start(Arc::clone(pages)))
             .transpose()?;
         let object_store_counters = Arc::default();
+        let request_log = match &config.telemetry.object_store_request_log {
+            Some(path) => {
+                let log = RequestLog::open(Path::new(path)).map_err(|e| {
+                    format!("telemetry.object_store_request_log: cannot open {path}: {e}")
+                })?;
+                info!("logging reads of remote object stores to {path}");
+                Some(Arc::new(log))
+            }
+            None => None,
+        };
         if let Some(address) = metrics_address {
             let metrics = Arc::new(Metrics {
                 cache: Arc::clone(&cache),
@@ -317,7 +328,7 @@ impl Node {
                 memory_pool: pool,
                 object_store_layers: ObjectStoreLayers {
                     http: config.runtime.read_http_urls,
-                    ..object_store_layers(Arc::clone(&cache), object_store_counters)
+                    ..object_store_layers(Arc::clone(&cache), object_store_counters, request_log)
                 },
                 // Prefetches fill the block cache, so a node without one does not. A scan larger
                 // than the cache would only evict what it holds: it reads without filling it.

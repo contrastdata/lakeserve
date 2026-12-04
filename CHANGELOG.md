@@ -11,6 +11,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
   (Spark reading the rows as one partition), instead of the highest one, or the lowest string.
 
+### Added
+
+- `telemetry.object_store_request_log` logs each read of a remote object store that the block
+  cache does not serve to a CSV file: when it was sent, its time to first byte and to its end,
+  its outcome, object and byte range. For profiling what a cold query waits for
+  ([monitoring](docs/monitoring.md#object-store-request-log)).
+
 ### Faster
 
 - Without a block cache directory (`block_cache.disk.path = ""`), contiguous small Parquet pages

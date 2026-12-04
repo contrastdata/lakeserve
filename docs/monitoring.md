@@ -228,6 +228,39 @@ Every role logs to standard error, one line per record: `[TIMESTAMP LEVEL target
 | `RUST_LOG=info,lakeserve::query=debug` | Also every finished query, with its operation ID, session, time and row count. |
 | `RUST_LOG=info,lakeserve_distributed=debug` | Also where a coordinator with workers placed each query, and why. |
 
+## Object store request log
+
+`telemetry.object_store_request_log` names a file that each read of a remote (S3) object store
+is appended to, one CSV line per GET, HEAD or LIST, written when the request ends. It sits below
+the block cache, so it holds only the reads that reached the store: what a cold query waited
+for, and in which order. Nothing is logged by default. A coordinator and its workers each need a
+file of their own; a file that exists is appended to.
+
+```toml
+[telemetry]
+object_store_request_log = "/var/tmp/lakeserve-requests.csv"
+```
+
+The file starts with a header line. The columns:
+
+| Column | Meaning |
+|---|---|
+| `start_unix_us` | When the request was sent, in microseconds since the Unix epoch. |
+| `first_byte_us` | Microseconds from then to the response's headers; 0 for `LIST`. |
+| `end_us` | Microseconds from then to the end of the response's body, to when its reader dropped it, or to the error. |
+| `method` | `GET`, `HEAD` or `LIST`. |
+| `status` | `ok`; `error` if the request failed; `body_error` if the body failed after its headers; `dropped` if its reader dropped the body before its end, as a scan that stops early does. |
+| `bytes` | The bytes of the response's range; for `LIST`, the objects listed. |
+| `store` | The store, such as `s3://bucket`. |
+| `path` | The object; for `LIST`, the prefix. |
+| `range_start`, `range_end` | The byte range of the object read; empty for `HEAD`, `LIST` and failed whole-object reads. |
+
+Each request takes a lock and a write to the file, which is fine for profiling and not meant to
+stay on in production. To see what one query waited for, take the lines whose `start_unix_us`
+falls between the query's start and end: the requests in flight over time, their time to first
+byte and when the last one ended. A Parquet file's footer tells which column, page index or
+Bloom filter each range read.
+
 ## OpenTelemetry export
 
 Nothing is exported by default. Traces and logs go to an OTLP collector when the matching

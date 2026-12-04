@@ -1059,6 +1059,16 @@
     if the number of queued log records exceeds the batch size. It must be positive.
   experimental: true
 
+- key: telemetry.object_store_request_log
+  type: string
+  default: ""
+  description: |
+    A file that every read of a remote object store that the block cache does not serve is
+    appended to, one CSV line each: when it was sent, how long it took to its first byte and
+    to its end, its method, outcome, bytes, object and byte range. For profiling; empty logs
+    nothing. Each process needs a file of its own.
+  experimental: true
+
 - key: session
   type: map
   default: "{}"
