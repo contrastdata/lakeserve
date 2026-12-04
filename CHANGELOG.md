@@ -24,6 +24,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- An aggregate over an inner join whose inputs both have many rows per join key, as in
+  `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
+  aggregates each input by its join key first and multiplies each side's sums and counts by the
+  other side's count, where statistics show the join would make many more rows than its inputs
+  hold. That query on 6 million and 3.6 million rows of 1,000 keys ran in 30 ms instead of 62 s.
+  Sums of `BIGINT` columns are aggregated below joins as other sums are.
 - An aggregation of facts joined to a filtered dimension grouped by fixed-width columns and to a
   dimension of strings, such as sales per customer name in one year, sums the facts per customer
   and year before it joins the customers, as it did when no dimension was filtered: the strings

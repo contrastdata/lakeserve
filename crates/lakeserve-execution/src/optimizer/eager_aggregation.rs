@@ -43,10 +43,13 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+use lakeserve_function::aggregate::checked_sum::CheckedSum;
 use lakeserve_iceberg::IcebergTableSource;
 
 use crate::options::LakeserveOptions;
 
+mod cardinality;
+mod double_eager;
 mod fact_joins;
 mod join_extrema;
 
@@ -89,12 +92,15 @@ impl OptimizerRule for EagerAggregation {
             return Ok(Transformed::no(plan));
         }
         let bounds = Bounds::new(&options);
-        let rewritten = match rewrite_aggregate(aggregate, &bounds)? {
-            Some(rewritten) => Some(rewritten),
-            None => match join_extrema::rewrite(aggregate, &bounds)? {
-                Some(rewritten) => Some(rewritten),
-                None => fact_joins::rewrite(aggregate)?,
-            },
+        // A join that multiplies rows is collapsed on both sides before one side alone is.
+        let rewritten = if let Some(rewritten) = double_eager::rewrite(aggregate)? {
+            Some(rewritten)
+        } else if let Some(rewritten) = rewrite_aggregate(aggregate, &bounds)? {
+            Some(rewritten)
+        } else if let Some(rewritten) = join_extrema::rewrite(aggregate, &bounds)? {
+            Some(rewritten)
+        } else {
+            fact_joins::rewrite(aggregate)?
         };
         match rewritten {
             Some(rewritten) => Ok(Transformed::yes(rewritten)),
@@ -106,7 +112,7 @@ impl OptimizerRule for EagerAggregation {
 /// How each aggregate is split into a partial and a final step.
 #[derive(Clone, Copy)]
 enum Split {
-    /// SUM(x) then SUM; MIN then MIN; MAX then MAX.
+    /// SUM(x) then SUM, checked as the sum is; MIN then MIN; MAX then MAX.
     Same,
     /// COUNT(x) then SUM, with 0 for no input.
     CountThenSum,
@@ -380,7 +386,7 @@ fn restore_output(
     )?))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     Left,
     Right,
@@ -392,6 +398,14 @@ impl Side {
         match self {
             Side::Left => &join.left,
             Side::Right => &join.right,
+        }
+    }
+
+    /// 0 for the left input, 1 for the right.
+    fn index(self) -> usize {
+        match self {
+            Side::Left => 0,
+            Side::Right => 1,
         }
     }
 
@@ -442,7 +456,11 @@ fn pushable_aggregates<'a>(
             return None;
         }
         let udaf = func.func.inner();
-        let split = if udaf.is::<Sum>() || udaf.is::<Min>() || udaf.is::<Max>() {
+        let split = if udaf.is::<Sum>()
+            || udaf.is::<CheckedSum>()
+            || udaf.is::<Min>()
+            || udaf.is::<Max>()
+        {
             Split::Same
         } else if udaf.is::<Count>() {
             Split::CountThenSum
