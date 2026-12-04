@@ -777,4 +777,45 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_parquet_scan_keeps_nan_that_a_filter_above_its_bounds_takes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Float64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        // Parquet's bounds of `x` leave out NaN: 1 to 1. NaN orders above every value and equals
+        // none, as in Spark, so each of these filters keeps the NaN row though the bounds hold no
+        // value that passes it.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Float64Array::from(vec![1.0, f64::NAN, 1.0]))],
+        )?;
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let session = create_session()?;
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(crate::formats::create_data_source_registry()?);
+        let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
+        for filter in ["x > 5", "x >= 5", "x <> 1"] {
+            let plan = from_ast_statement(parse_one_statement(&format!(
+                "SELECT x FROM parquet.`{}` WHERE {filter}",
+                path.display()
+            ))?)?;
+            let plan = resolver.resolve_named_plan(plan).await?.plan;
+            let batches = session.execute_logical_plan(plan).await?.collect().await?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 1, "{filter}");
+        }
+        Ok(())
+    }
 }

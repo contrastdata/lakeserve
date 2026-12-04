@@ -21,6 +21,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   value of the file passes it, such as `x < 5` over a file of 1.0, NaN and 2.0. With
   `parquet.adaptive_row_filters` (on by default), the scan skipped such a filter, which the file's
   bounds seemed to prove for every row, but Parquet's bounds leave out NaN.
+- A `>`, `>=` or `<>` filter on a floating-point column no longer loses NaN rows of a file, row
+  group or page whose other values fail it, such as `x > 5` over a row group of 1.0 and NaN.
+  Parquet's bounds leave out NaN, which orders above every value, so the scan skipped the rows by
+  their bounds. These filters now skip nothing by the bounds of a floating-point column; `<`, `<=`
+  and `=` still do.
 
 ### Faster
 
