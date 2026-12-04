@@ -24,6 +24,8 @@ struct Process {
     server: &'static ServerMemory,
     anonymous: Arc<AtomicUsize>,
     swapped: Arc<AtomicUsize>,
+    /// The resident bytes of freed memory that allocations took for reuse, ever.
+    reused: Arc<AtomicUsize>,
 }
 
 impl Process {
@@ -34,6 +36,7 @@ impl Process {
             server,
             anonymous: Arc::new(AtomicUsize::new(anonymous)),
             swapped: Arc::new(AtomicUsize::new(0)),
+            reused: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -70,10 +73,12 @@ impl Process {
                 swapped: swapped.load(Ordering::Relaxed),
             })
         };
+        let reused = Arc::clone(&self.reused);
         let shared = Shared::new(
             options,
             self.server,
             Box::new(read),
+            Box::new(move || reused.load(Ordering::Relaxed)),
             metadata,
             elastic.into_iter().collect(),
         );
@@ -184,11 +189,12 @@ fn what_the_allocator_counts_takes_effect_before_any_measurement() {
     // Scans now hold 512 MiB of what they read, which no query reserved.
     process.server.add((512 * MIB).cast_signed());
     assert!(!arbiter.admit(Held::reserved(512 * MIB), 256 * MIB, true));
-    // What they free counts once a measurement shows where it went.
+    // What they free counts until a measurement shows where it went, which a request that does
+    // not fit takes before it is refused.
     process.server.add(-(512 * MIB).cast_signed());
-    assert!(!arbiter.admit(Held::reserved(512 * MIB), 256 * MIB, true));
-    shared.measure();
+    assert_eq!(shared.used(Held::reserved(512 * MIB)), 1024 * MIB);
     assert!(arbiter.admit(Held::reserved(512 * MIB), 256 * MIB, true));
+    assert_eq!(shared.used(Held::reserved(512 * MIB)), 512 * MIB);
 }
 
 #[test]
@@ -225,6 +231,95 @@ fn memory_counted_before_it_is_written_does_not_hide_the_slack() {
     process.server.add((512 * MIB).cast_signed());
     shared.measure();
     assert_eq!(shared.slack.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_refusal_measures_the_process_before_it_returns_freed_memory() {
+    static FORCED: AtomicUsize = AtomicUsize::new(0);
+    fn release(force: bool) {
+        if force {
+            FORCED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // The process holds 3072 MiB, all of it allocated.
+    let process = Process::new(3072 * MIB, 3072 * MIB);
+    let shared = process.shared(options(), Box::new(|| 0));
+    let arbiter = Arbiter {
+        shared: Arc::clone(&shared),
+        release,
+    };
+    // A query frees 2048 MiB, and the next allocates as much in the pages it left: the process
+    // holds what it held, while the count, until a measurement, holds the 2048 MiB twice.
+    process.server.add(-(2048 * MIB).cast_signed());
+    process.server.add((2048 * MIB).cast_signed());
+    assert_eq!(shared.used(Held::reserved(0)), 5120 * MIB);
+    // Within the budget as the process measures, without returning what it freed, which the
+    // allocations reuse.
+    assert!(arbiter.admit(Held::reserved(0), 256 * MIB, false));
+    assert_eq!(FORCED.load(Ordering::Relaxed), 0);
+    assert_eq!(shared.used(Held::reserved(0)), 3072 * MIB);
+}
+
+#[test]
+fn a_refusal_returns_freed_memory_when_a_measurement_leaves_no_room() {
+    static ANONYMOUS: AtomicUsize = AtomicUsize::new(3584 * MIB);
+    static FORCED: AtomicUsize = AtomicUsize::new(0);
+    fn release(force: bool) {
+        if force {
+            FORCED.fetch_add(1, Ordering::Relaxed);
+            // Of the 3584 MiB the process holds, it allocated 1536: the rest it had freed.
+            ANONYMOUS.store(1536 * MIB, Ordering::Relaxed);
+        }
+    }
+    let server: &'static ServerMemory = Box::leak(Box::new(ServerMemory::new()));
+    server.add((1536 * MIB).cast_signed());
+    let read = || {
+        let anonymous = ANONYMOUS.load(Ordering::Relaxed);
+        Some(ProcessMemory {
+            resident: anonymous,
+            anonymous,
+            swapped: 0,
+        })
+    };
+    let shared = Arc::new(Shared::new(
+        options(),
+        server,
+        Box::new(read),
+        Box::new(|| 0),
+        Box::new(|| 0),
+        vec![],
+    ));
+    shared.measure();
+    let arbiter = Arbiter {
+        shared: Arc::clone(&shared),
+        release,
+    };
+    // The process holds 3584 MiB of its budget of 4096: a measurement shows no room for 1024
+    // more, and returning what it freed makes it.
+    assert!(arbiter.admit(Held::reserved(0), 1024 * MIB, true));
+    assert_eq!(FORCED.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn freed_memory_that_allocations_take_again_leaves_the_slack() {
+    // The process holds 3584 MiB, of which it allocated 3072: 512 MiB of slack.
+    let process = Process::new(3072 * MIB, 3584 * MIB);
+    let shared = process.shared(options(), Box::new(|| 0));
+    assert_eq!(shared.slack.load(Ordering::Relaxed), 512 * MIB);
+    // A query frees a table of 2048 MiB, whose pages wait for an allocation to reuse them: the
+    // process holds them beyond what it allocated.
+    process.server.add(-(2048 * MIB).cast_signed());
+    shared.measure();
+    assert_eq!(shared.slack.load(Ordering::Relaxed), 2560 * MIB);
+    // The next query takes them again, and a table of 1024 MiB that it has not written yet.
+    process.server.add((2048 * MIB).cast_signed());
+    process.reused.fetch_add(2048 * MIB, Ordering::Relaxed);
+    process.server.add((1024 * MIB).cast_signed());
+    shared.measure();
+    // The slack is what it was before the table was freed, and the count is what the process
+    // holds once it writes the new table: no part of the reused table is counted twice.
+    assert_eq!(shared.slack.load(Ordering::Relaxed), 512 * MIB);
+    assert_eq!(shared.used(Held::reserved(0)), 4608 * MIB);
 }
 
 #[test]
@@ -315,6 +410,7 @@ fn above_the_hard_limit_the_governor_returns_freed_memory_at_once() {
         options(),
         server,
         Box::new(read),
+        Box::new(|| 0),
         Box::new(|| 0),
         vec![],
     ));
@@ -531,6 +627,7 @@ fn with_pages_and_artifacts(pages: &Arc<Pages>, artifacts: &Arc<ArtifactCache>) 
         Box::leak(Box::new(ServerMemory::new())),
         Box::new(read),
         Box::new(|| 0),
+        Box::new(|| 0),
         vec![
             Arc::clone(pages) as Arc<dyn ElasticMemory>,
             Arc::clone(artifacts) as Arc<dyn ElasticMemory>,
@@ -625,6 +722,7 @@ fn artifacts_that_hold_nothing_change_nothing_for_the_pages() {
             Box::leak(Box::new(ServerMemory::new())),
             Box::new(|| None),
             Box::new(|| 0),
+            Box::new(|| 0),
             elastic,
         ));
         let watch = Watch::new(Arc::clone(&shared), pool(), Instant::now());
@@ -684,6 +782,7 @@ fn artifacts_that_queries_use_stay_and_the_others_give_their_memory() {
         Box::leak(Box::new(ServerMemory::new())),
         Box::new(read),
         Box::new(|| 0),
+        Box::new(|| 0),
         vec![Arc::clone(&artifacts) as Arc<dyn ElasticMemory>],
     ));
     shared.measure();
@@ -740,6 +839,7 @@ fn artifacts_give_the_memory_they_hold_back_to_a_query_that_needs_it() {
         options,
         &lakeserve_memory::SERVER,
         Box::new(ProcessMemory::read),
+        Box::new(|| 0),
         Box::new(|| 0),
         vec![Arc::clone(&artifacts) as Arc<dyn ElasticMemory>],
     )));
