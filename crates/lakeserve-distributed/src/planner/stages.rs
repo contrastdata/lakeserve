@@ -11,10 +11,13 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
 use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr::{Partitioning, PhysicalExpr, PhysicalExprRef};
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::fingerprint::{
     Fingerprint, Fingerprinter, PlanFingerprint, PlanFingerprints,
 };
+use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
 use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::topology::Role;
@@ -26,7 +29,8 @@ use lakeserve_mesh::proto::{
 use super::placement::planned_files;
 use super::qualify::PartitionedScan;
 use super::runtime_filters::{
-    PlannedFilter, ScanFilters, keyed_scans, runtime_filters, size_filters,
+    PlannedFilter, ScanFilters, build_rows, keyed_scans, runtime_filters, size_filters,
+    small_selective_build,
 };
 use super::write::{resize_leaf_writer, size_writer_assignments, writer_partitions};
 use super::{Reason, StagePlanner, WhyNot};
@@ -298,7 +302,7 @@ impl StagePlanner<'_> {
             // scans stay there, for the producers to fill; the others go, as nothing fills them.
             // A filter traced to an exchange whose scans do not read its join's dynamic filter
             // is applied by the writer alone.
-            let scans = stage_scans(&exchange.input)?;
+            let scans = stage_scans(&exchange.input, self.options.runtime_filter_scan_max_rows)?;
             let mut filled = HashSet::new();
             let mut waits = false;
             let mut injected = vec![];
@@ -308,30 +312,35 @@ impl StagePlanner<'_> {
                 .filter(|filter| filter.probe == exchange.id)
             {
                 // A partitioned join's filter needs a part from every worker, which only a worker
-                // that owns a partition of the exchange builds; a stage that its own joins gate
-                // waits for none.
-                if !filter.local && (partitions < self.workers.len() || scans.gated) {
+                // that owns a partition of the exchange builds.
+                if !filter.local && partitions < self.workers.len() {
                     filter.not_in_scans();
                     continue;
                 }
                 match filter.scan_filter {
-                    Some(id) if scans.read.contains(&id) && enabled => {
+                    Some(id)
+                        if scans.read.contains(&id)
+                            && enabled
+                            && (filter.local || scans.wait_in(&scans.reading(id))) =>
+                    {
                         filled.insert(id);
                         waits |= filter.waited_for();
                     }
                     // No dynamic filter of the join reached the scans: the coordinator places one
-                    // in the scans that the filter's keys come from, unless the stage's own joins
-                    // gate them.
-                    _ if filter.inject && enabled && !scans.gated => {
+                    // in the scans that the filter's keys come from, but not a collected join's
+                    // in a stage that its own joins gate.
+                    _ if filter.inject && enabled && (!filter.local || !scans.gated) => {
                         match Injection::of(filter, exchange)? {
-                            Some(injection) => {
+                            Some(injection)
+                                if filter.local || scans.wait_in(&injection.places()) =>
+                            {
                                 let id = injection.id();
                                 filter.scan_filter = Some(id);
                                 filled.insert(id);
                                 waits |= filter.waited_for();
                                 injected.push(injection);
                             }
-                            None => filter.not_in_scans(),
+                            _ => filter.not_in_scans(),
                         }
                     }
                     _ => filter.not_in_scans(),
@@ -659,6 +668,11 @@ impl Injection {
     fn id(&self) -> u64 {
         PhysicalExpr::expression_id(self.filter.as_ref()).unwrap_or_default()
     }
+
+    /// The places, in [`scan_order`], of the scans the filter goes into.
+    fn places(&self) -> Vec<usize> {
+        self.scans.iter().map(|(place, _)| *place).collect()
+    }
 }
 
 /// The table columns that `columns` of the output of `scan`, a Parquet scan, are, which its
@@ -734,28 +748,65 @@ fn inject_scan_filters(
     .map(|t| t.data)
 }
 
-/// The ids of the dynamic filters that the scans of a stage read, not those of the stages under it.
-fn stage_scans(stage: &StagePlan<'_>) -> Result<StageScans> {
+/// The dynamic filters that the scans of a stage read, not those of the stages under it; a join
+/// of the stage builds a side of at most `max_rows` rows quickly (see [`small_selective_build`]).
+fn stage_scans(stage: &StagePlan<'_>, max_rows: usize) -> Result<StageScans> {
     let (plan, inputs) = match stage {
         StagePlan::Leaf { plan, .. } => (*plan, &[][..]),
         StagePlan::Intermediate { plan, inputs, .. } => (*plan, inputs.as_slice()),
     };
-    let mut read = HashSet::new();
+    let mut reads = vec![];
     let mut produced = HashSet::new();
+    let mut slow = HashSet::new();
     plan.apply(|node| {
         if inputs.iter().any(|input| input.node == node_id(node)) {
             return Ok(TreeNodeRecursion::Jump);
         }
-        produced.extend(
-            node.dynamic_expressions_produced()
-                .iter()
-                .filter_map(|expr| expr.expression_id()),
-        );
-        read.extend(super::node_scan_dynamic_filters(node));
+        let ids = node
+            .dynamic_expressions_produced()
+            .iter()
+            .filter_map(|expr| expr.expression_id())
+            .collect::<Vec<_>>();
+        let quick = node
+            .downcast_ref::<HashJoinExec>()
+            .is_some_and(|join| small_selective_build(join, &build_rows(join), max_rows));
+        if !quick {
+            slow.extend(ids.iter().copied());
+        }
+        produced.extend(ids);
+        if parquet_scan(node).is_some() {
+            reads.push(super::node_scan_dynamic_filters(node));
+        }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    let gated = read.iter().any(|id| produced.contains(id));
-    Ok(StageScans { read, gated })
+    let scans: Vec<(Vec<u64>, bool)> = reads
+        .into_iter()
+        .map(|read| {
+            let gated = read.iter().any(|id| produced.contains(id));
+            (read, gated)
+        })
+        .collect();
+    let read: HashSet<u64> = scans
+        .iter()
+        .flat_map(|(read, _)| read.iter().copied())
+        .collect();
+    Ok(StageScans {
+        gated: scans.iter().any(|(_, gated)| *gated),
+        waits_though_gated: inputs.is_empty()
+            && ends_in_partial_aggregate(plan)
+            && !read.iter().any(|id| slow.contains(id)),
+        read,
+        scans,
+    })
+}
+
+/// Whether `plan` ends in a partial aggregate, under projections.
+fn ends_in_partial_aggregate(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        return ends_in_partial_aggregate(projection.input());
+    }
+    plan.downcast_ref::<AggregateExec>()
+        .is_some_and(|aggregate| *aggregate.mode() == AggregateMode::Partial)
 }
 
 /// The dynamic filters that the scans of a stage read.
@@ -767,6 +818,35 @@ struct StageScans {
     /// waits for another stage's filter holds it back, and has it test every row against the
     /// stage's own filters from the start, which costs more than the wait saves.
     gated: bool,
+    /// Whether the stage waits for partitioned joins' filters though its own joins gate its scans:
+    /// it reads no exchange, whose producers would then no longer wait for theirs; its own joins
+    /// build small, selective sides, so that holding them back costs little; and it ends in a
+    /// partial aggregate, which its writer's filters follow.
+    waits_though_gated: bool,
+    /// Each Parquet scan, in the order [`scan_order`] meets them: the ids of the dynamic filters
+    /// it reads, and whether one of them is filled by a node of the stage.
+    scans: Vec<(Vec<u64>, bool)>,
+}
+
+impl StageScans {
+    /// The places, in [`scan_order`], of the scans that read the dynamic filter `id`.
+    fn reading(&self, id: u64) -> Vec<usize> {
+        (0..self.scans.len())
+            .filter(|&place| self.scans[place].0.contains(&id))
+            .collect()
+    }
+
+    /// Whether the producers wait for a partitioned join's filter in the scans at `places`: in a
+    /// stage that its own joins gate, which the wait holds back, only if the stage
+    /// [waits though gated](Self::waits_though_gated) and the scans are ones its joins gate, so
+    /// that the filter drops rows of its largest inputs.
+    fn wait_in(&self, places: &[usize]) -> bool {
+        !self.gated
+            || (self.waits_though_gated
+                && places
+                    .iter()
+                    .all(|&place| self.scans.get(place).is_some_and(|(_, gated)| *gated)))
+    }
 }
 
 /// The partitions of each exchange that worker `index` of `workers` reads.
@@ -1254,7 +1334,7 @@ mod tests {
             plan,
             partitioned: vec![],
         };
-        let scans = stage_scans(&stage).unwrap();
+        let scans = stage_scans(&stage, 1 << 20).unwrap();
         (scans.read, scans.gated)
     }
 
@@ -1290,6 +1370,65 @@ mod tests {
             &unread,
         ));
         assert_eq!(scans_of(&join), (HashSet::from([id]), false));
+    }
+
+    #[test]
+    fn a_gated_stage_waits_only_if_it_aggregates_reads_no_exchange_and_builds_quickly() {
+        let own = filter_of_a();
+        let scan = parquet_scan_with(Arc::clone(&own) as Arc<dyn PhysicalExpr>);
+        let join: Arc<dyn ExecutionPlan> = Arc::new(join_filling(
+            &ten_rows(),
+            &scan,
+            PartitionMode::CollectLeft,
+            &own,
+        ));
+        let groups = PhysicalGroupBy::new_single(vec![(
+            Arc::new(Column::new("k", 0)) as PhysicalExprRef,
+            "k".to_string(),
+        )]);
+        let aggregated: Arc<dyn ExecutionPlan> = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                groups,
+                vec![],
+                vec![],
+                Arc::clone(&join),
+                join.schema(),
+            )
+            .unwrap(),
+        );
+        let leaf = StagePlan::Leaf {
+            plan: &aggregated,
+            partitioned: vec![],
+        };
+        let scans = stage_scans(&leaf, 1 << 20).unwrap();
+        assert!(scans.gated && scans.waits_though_gated);
+        assert!(scans.wait_in(&[0]));
+        // Not if its own join builds more rows than producers wait for.
+        let scans = stage_scans(&leaf, 5).unwrap();
+        assert!(scans.gated && !scans.waits_though_gated);
+        assert!(!scans.wait_in(&[0]));
+        // The same stage reading an exchange too: waiting would take the waits for their filters
+        // from the producers of that exchange.
+        let (keys, input) = (a(), ten_rows());
+        let reading = StagePlan::Intermediate {
+            plan: &aggregated,
+            inputs: vec![PlannedExchange {
+                id: 1,
+                rows: None,
+                node: node_id(&input),
+                hash_exprs: &keys,
+                schema: input.schema(),
+                input: StagePlan::Leaf {
+                    plan: &input,
+                    partitioned: vec![],
+                },
+            }],
+            partitions: 4,
+        };
+        let scans = stage_scans(&reading, 1 << 20).unwrap();
+        assert!(scans.gated && !scans.waits_though_gated);
+        assert!(!scans.wait_in(&[0]));
     }
 
     /// The runtime filters of a partitioned join of ten rows in memory, exchanged as exchange 1,
@@ -1400,6 +1539,46 @@ mod tests {
         assert_eq!(gated.schema().field(0).name(), "a");
         assert!(scans_of(&gated).1);
         let filters = partitioned_join_filters(&planner, &gated, &filter, Some(4));
+        assert_eq!(filters[0].scan_filter, None);
+        assert!(!filters[0].waited_for());
+        // Unless the stage aggregates its rows by the key, which the writers would drop only once
+        // they are aggregated, and the filter goes into the scans its own join gates.
+        let aggregated = |plan: &Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+            let groups = PhysicalGroupBy::new_single(vec![(a()[0].clone(), "a".to_string())]);
+            Arc::new(
+                AggregateExec::try_new(
+                    AggregateMode::Partial,
+                    groups,
+                    vec![],
+                    vec![],
+                    Arc::clone(plan),
+                    plan.schema(),
+                )
+                .unwrap(),
+            )
+        };
+        let filters = partitioned_join_filters(&planner, &aggregated(&gated), &filter, Some(4));
+        assert_eq!(filters[0].scan_filter, Some(id));
+        assert!(filters[0].waited_for());
+        // A filter that would go into the build side of the stage's own join, which the scans it
+        // gates wait for, is not waited for.
+        let own = filter_of_a();
+        let build_side = HashJoinExecBuilder::new(
+            parquet_scan_with(Arc::clone(&filter) as Arc<dyn PhysicalExpr>),
+            parquet_scan_with(Arc::clone(&own) as Arc<dyn PhysicalExpr>),
+            vec![(a()[0].clone(), a()[0].clone())],
+            JoinType::Inner,
+        )
+        .with_partition_mode(PartitionMode::CollectLeft)
+        .with_projection(Some(vec![0]))
+        .build()
+        .unwrap()
+        .with_dynamic_filter_expr(own)
+        .unwrap();
+        let build_side: Arc<dyn ExecutionPlan> = Arc::new(build_side);
+        assert!(scans_of(&build_side).1);
+        let filters =
+            partitioned_join_filters(&planner, &aggregated(&build_side), &filter, Some(4));
         assert_eq!(filters[0].scan_filter, None);
         assert!(!filters[0].waited_for());
     }
