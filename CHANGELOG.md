@@ -17,6 +17,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   uncompressed, and when later rows filled its dictionary, its plain values were too: ClickBench's
   `Title` came out up to 49% larger in some writes. Text that the codec barely shrinks even
   plain, such as random tokens, is still written uncompressed.
+- A filter on a floating-point column no longer returns NaN rows that it rejects when every other
+  value of the file passes it, such as `x < 5` over a file of 1.0, NaN and 2.0. With
+  `parquet.adaptive_row_filters` (on by default), the scan skipped such a filter, which the file's
+  bounds seemed to prove for every row, but Parquet's bounds leave out NaN.
 
 ### Faster
 
