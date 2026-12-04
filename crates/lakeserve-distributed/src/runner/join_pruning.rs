@@ -761,6 +761,7 @@ fn candidate(
     selection: Selection,
     uses: &HashMap<usize, usize>,
     replicated: &HashSet<usize>,
+    join_filters: &HashSet<u64>,
     statistics: &StatisticsContext,
 ) -> Result<Option<Candidate>> {
     // DataFusion decided where the join's filter may drop probe rows when it pushed it; the
@@ -847,12 +848,19 @@ fn candidate(
         return Ok(None);
     }
     // A build that reads other joins' filters is evaluated after their builds, with their keys
-    // standing in for them; that waits for selection to find those joins.
-    let Some(needs) = outside_filters(build)? else {
+    // standing in for them; that waits for selection to find those joins. Without chains, a
+    // build selected to be built once is evaluated without the filters of joins above its own,
+    // which DataFusion 56 pushes through the joins of their probe side into those joins' builds:
+    // unfilled while it runs first, they would drop rows those joins drop anyway. Other filters,
+    // such as a TopK's, which may drop most of what the build computes, still keep it out.
+    let Some(mut needs) = outside_filters(build)? else {
         return Ok(None);
     };
-    if !chains && !needs.is_empty() {
-        return Ok(None);
+    if !chains {
+        if !(build_once && needs.is_subset(join_filters)) && !needs.is_empty() {
+            return Ok(None);
+        }
+        needs.clear();
     }
     let rows = statistics
         .compute(build.as_ref(), &StatisticsArgs::new())
@@ -903,13 +911,32 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
         Some(build_once) => replicated_scans(plan, build_once.rows_inline_max),
         None => HashSet::new(),
     };
+    // The dynamic filters that the plan's hash joins produce.
+    let mut join_filters = HashSet::new();
+    plan.apply(|node| {
+        if node.is::<HashJoinExec>() {
+            join_filters.extend(
+                node.dynamic_expressions_produced()
+                    .iter()
+                    .filter_map(|expr| expr.expression_id()),
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
     let mut candidates = vec![];
     // One context for every join's estimates: each subtree's statistics are computed once.
     let statistics = StatisticsContext::new();
     plan.apply(|node| {
         if let Some(join) = node.downcast_ref::<HashJoinExec>()
-            && let Some(candidate) =
-                candidate(node, join, selection, &uses, &replicated, &statistics)?
+            && let Some(candidate) = candidate(
+                node,
+                join,
+                selection,
+                &uses,
+                &replicated,
+                &join_filters,
+                &statistics,
+            )?
         {
             candidates.push(candidate);
         }
