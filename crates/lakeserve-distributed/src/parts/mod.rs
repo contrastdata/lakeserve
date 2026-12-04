@@ -13,7 +13,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, Result};
@@ -561,8 +561,7 @@ async fn scan_in_parts(
     };
     let pages = page_filter(config, source);
     let pruned = pages.is_some() && files_prune_as_planned(config, source, &footers);
-    let file_schema = Arc::clone(config.file_schema());
-    let layouts = page_layouts(pages, file_schema, read_columns(config), &footers, cores)
+    let layouts = page_layouts(pages, read_columns(config), &footers, cores)
         .await
         .ok()?;
     let mut planned: Vec<(&PartitionedFile, usize, ParquetAccessPlan)> = files
@@ -649,7 +648,7 @@ async fn scan_in_parts(
 }
 
 /// Whether each of `footers`, of the files of `config`'s scan, prunes when it opens the pages
-/// that its predicate rules out by the page index as [`kept_rows`] does by the scan's schema: the
+/// that its predicate rules out by the page index as [`kept_rows`] does: the
 /// predicate has no dynamic filter, which only an opening file sees, and each file column it
 /// reads is the field of the same place, name and field ID in every file as in the scan's file
 /// schema, of the same type but for the encoding of strings and binaries. Both then evaluate
@@ -791,17 +790,16 @@ struct PageLayout {
     starts: Vec<Option<Vec<u128>>>,
 }
 
-/// The [`PageLayout`] of each of `footers`, for a scan of files of `file_schema` that reads
-/// `columns` and keeps the rows of its `pages` filter, planned on up to `cores` tasks.
+/// The [`PageLayout`] of each of `footers`, for a scan that reads `columns` and keeps the rows of
+/// its `pages` filter, planned on up to `cores` tasks.
 async fn page_layouts(
     pages: Option<PagePruningAccessPlanFilter>,
-    file_schema: SchemaRef,
     columns: Option<Vec<String>>,
     footers: &[Arc<ParquetMetaData>],
     cores: usize,
 ) -> Result<Vec<PageLayout>> {
     plan_each(footers.to_vec(), cores, move |footer| PageLayout {
-        kept: kept_rows(pages.as_ref(), &file_schema, footer),
+        kept: kept_rows(pages.as_ref(), footer),
         starts: page_starts(footer, columns.as_deref()),
     })
     .await
@@ -818,26 +816,32 @@ fn page_filter(
 }
 
 /// The rows of each row group of a file with metadata `footer` that the scan's predicate keeps,
-/// as its `pages` filter finds them from the page index over the scan's `file_schema`; `None`
-/// for one it keeps whole.
+/// as its `pages` filter finds them from the page index; `None` for one it keeps whole.
 ///
+/// The filter finds a column's chunk by the place of its name in the schema it is given, so it is
+/// given the file's own schema: a file may order or type its columns unlike the scan's schema.
 /// Unless the files prune their pages as planned (see [`files_prune_as_planned`]), this is an
 /// estimate that only places the parts' edges: each part prunes its pages again when it opens
-/// the file, by the file's own schema.
+/// the file, matching its columns by field ID where this matches them by name.
 fn kept_rows(
     pages: Option<&PagePruningAccessPlanFilter>,
-    file_schema: &SchemaRef,
     footer: &ParquetMetaData,
 ) -> Vec<Option<RowSelection>> {
     let groups = footer.num_row_groups();
     let Some(pages) = pages else {
         return vec![None; groups];
     };
+    let metadata = footer.file_metadata();
+    let Ok(file_schema) =
+        parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())
+    else {
+        return vec![None; groups];
+    };
     let metrics = ParquetFileMetrics::new(0, "parts", &ExecutionPlanMetricsSet::new());
     let plan = pages.prune_plan_with_page_index(
         ParquetAccessPlan::new_all(groups),
-        file_schema,
-        footer.file_metadata().schema_descr(),
+        &file_schema,
+        metadata.schema_descr(),
         footer,
         &metrics,
     );
