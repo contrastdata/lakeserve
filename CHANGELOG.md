@@ -13,7 +13,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - With adaptive compression (`write.parquet.adaptive-compression.enabled`, on by default), a text
   column whose first batch holds few distinct values keeps the table's codec. It could be written
   uncompressed, and when later rows filled its dictionary, its plain values were too: ClickBench's
-  `Title` came out up to 45% larger in some writes. Text that the codec barely shrinks even
+  `Title` came out up to 49% larger in some writes. Text that the codec barely shrinks even
   plain, such as random tokens, is still written uncompressed.
 
 ### Faster
