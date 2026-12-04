@@ -35,6 +35,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   min(ps_supplycost) ... WHERE p_partkey = ps_partkey)`, aggregates only the groups that the outer
   query's rows have, where it aggregated every group and joined them after: Q2 runs nearly twice as
   fast at SF=100 and over three times as fast at SF=1000.
+- A partitioned hash join whose build side has more distinct keys than an IN list holds
+  (`optimizer.hash_join_inlist_pushdown_max_distinct_values`, 150) checks the probe side's rows in a
+  Bloom filter, as a collected build side would, where it checked them in an IN list of up to 150
+  keys for each partition: TPC-DS q59 runs a quarter faster at SF=100.
 - A filter that a join or a `LIMIT` pushes into a scan while it runs no longer reads Bloom filters
   from object storage for the row groups whose column chunks the block cache holds. ClickBench's
   `GROUP BY UserID, SearchPhrase LIMIT 10` on S3 ran 64 to 81% faster in a first pass, with about
