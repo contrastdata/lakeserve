@@ -13,6 +13,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a cluster, an inner join whose probe side reads an exchange no longer runs the whole probe
+  side on the workers that hold its build side's files. When the probe side is the larger input,
+  its scans are split between all the workers and read where they are cached, instead of every
+  file going to the one worker that holds a single-file dimension.
 - Without a block cache directory (`block_cache.disk.path = ""`), contiguous small Parquet pages
   that one read asks for together are fetched with one request instead of one each, which cuts
   the requests of a cold scan of files with large row groups by up to ten times.
