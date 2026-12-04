@@ -151,18 +151,25 @@ impl RuntimeFilter {
 
     /// Waits until the filter is complete or abandoned, for at most `timeout`.
     pub(crate) async fn settled_within(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
+        let _ = tokio::time::timeout(timeout, self.until_settled()).await;
+    }
+
+    /// Waits until the filter is complete or abandoned.
+    pub(crate) async fn until_settled(&self) {
         loop {
             let settled = self.settled.notified();
             tokio::pin!(settled);
             settled.as_mut().enable();
-            if self.ready.get().is_some() || self.abandoned.load(Ordering::Relaxed) {
+            if self.is_settled() {
                 return;
             }
-            if tokio::time::timeout_at(deadline, settled).await.is_err() {
-                return;
-            }
+            settled.await;
         }
+    }
+
+    /// Whether the filter is complete or abandoned.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.ready.get().is_some() || self.abandoned.load(Ordering::Relaxed)
     }
 
     /// Whether one part holds every key, so that rows are checked before they are partitioned.
