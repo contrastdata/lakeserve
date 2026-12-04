@@ -12,7 +12,13 @@ use rustfs_mimalloc_sys::{
 mod large;
 
 #[cfg(target_os = "linux")]
-pub use large::{large_allocation_ranges, map_large_allocations};
+pub use large::{large_allocation_ranges, map_large_allocations, reused_resident_bytes};
+
+/// The resident bytes of freed memory that allocations took for reuse, ever; only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn reused_resident_bytes() -> usize {
+    0
+}
 
 /// Gives allocations of at least `bytes` bytes mappings of their own, which ask for transparent
 /// huge pages; only on Linux.

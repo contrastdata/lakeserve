@@ -23,9 +23,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   groups, also when its files are large next to the number of writers. Queries on the copy then
   skip row groups on that column: on 400 million rows copied by 64 writers, each row group spans
   about 2 million keys instead of 149 million.
+- On a cluster, an inner join whose probe side reads an exchange no longer runs the whole probe
+  side on the workers that hold its build side's files. When the probe side is the larger input,
+  its scans are split between all the workers and read where they are cached, instead of every
+  file going to the one worker that holds a single-file dimension.
 - Without a block cache directory (`block_cache.disk.path = ""`), contiguous small Parquet pages
   that one read asks for together are fetched with one request instead of one each, which cuts
   the requests of a cold scan of files with large row groups by up to ten times.
+- A filter on a dimension of more than 131,072 rows, such as items of a few colours, reaches the
+  facts below an aggregation or a semi join, as it did for smaller dimensions, when reading the
+  dimension again costs less than the rows it removes. TPC-DS q64 at SF=100 ran 7x faster on its
+  first run, where it waited on which of two scans finished first.
 
 ## 0.2.0 (2026-12-03)
 

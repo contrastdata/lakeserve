@@ -92,6 +92,9 @@ pub(crate) struct GovernorOptions {
 type MetadataRoom = Box<dyn Fn() -> usize + Send + Sync>;
 /// Measures the process: [`ProcessMemory::read`] in a server.
 type ReadMemory = Box<dyn Fn() -> Option<ProcessMemory> + Send + Sync>;
+/// The resident bytes of freed memory that allocations took for reuse, ever, wrapping around:
+/// [`reused_memory`] in a server.
+type ReusedMemory = Box<dyn Fn() -> usize + Send + Sync>;
 
 /// Memory the server holds for itself that it gives back to queries that need it: the
 /// decompressed Parquet pages, and the artifacts kept for later queries.
@@ -130,6 +133,9 @@ struct Shared {
     /// What the allocator counts the process holding.
     server: &'static ServerMemory,
     read_memory: ReadMemory,
+    reused_memory: ReusedMemory,
+    /// What `reused_memory` returned at the last measurement.
+    reused_seen: AtomicUsize,
     metadata: MetadataRoom,
     /// What gives memory back to queries, in the order it does: what costs least to compute
     /// again first.
@@ -156,15 +162,19 @@ impl Shared {
         options: GovernorOptions,
         server: &'static ServerMemory,
         read_memory: ReadMemory,
+        reused_memory: ReusedMemory,
         metadata: MetadataRoom,
         elastic: Vec<Arc<dyn ElasticMemory>>,
     ) -> Self {
         let metadata_room = metadata().min(options.metadata_room);
+        let reused_seen = AtomicUsize::new(reused_memory());
         Self {
             gate: ScanGate::new(server),
             options,
             server,
             read_memory,
+            reused_memory,
+            reused_seen,
             metadata,
             elastic,
             slack: AtomicUsize::new(0),
@@ -270,6 +280,26 @@ impl Shared {
         excess
     }
 
+    /// Measures the process again, without returning freed memory to the OS first, unless it was
+    /// measured within [`MIN_INTERVAL`] and has freed nothing since; returns whether it measured.
+    ///
+    /// Between measurements the count holds what the process freed as if it were still held, and
+    /// what it allocates on top: the allocations that follow a free reuse the pages it left,
+    /// which the count then holds twice. As one query frees its tables and the next builds its
+    /// own, or an aggregation's final stage builds what its partial stage freed, the count runs
+    /// gigabytes ahead of the process. A measurement settles it at what the process holds.
+    fn refresh(&self) -> bool {
+        let recent = self
+            .measured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < MIN_INTERVAL);
+        if recent && self.server.uncredited() == 0 {
+            return false;
+        }
+        self.measure().is_some()
+    }
+
     /// Measures the slack again once freed memory is returned to the OS, unless another refusal
     /// just did.
     fn remeasure(&self, release: fn(bool)) {
@@ -290,7 +320,8 @@ impl Shared {
     /// written: a hash table being filled, counted in full, makes the process look as if it held
     /// less beyond the count than it does. So a measurement lowers the slack only by what the
     /// process freed, how far its anonymous memory fell from its highest of the last
-    /// [`SLACK_MEMORY`], as after a query ends.
+    /// [`SLACK_MEMORY`], as after a query ends, and by what allocations took again of the freed
+    /// memory it held: the allocator counts that now.
     fn measure(&self) -> Option<ProcessMemory> {
         // What was freed before this measurement shows in it: either the pages went, or the slack
         // has them.
@@ -310,7 +341,13 @@ impl Shared {
         recent.push_back((now, memory.charged()));
         let highest = recent.iter().map(|(_, anonymous)| *anonymous).max();
         let freed = highest.map_or(0, |highest| highest.saturating_sub(memory.charged()));
-        let kept = self.slack.load(Ordering::Relaxed).saturating_sub(freed);
+        let reused = (self.reused_memory)();
+        let reused = reused.wrapping_sub(self.reused_seen.swap(reused, Ordering::Relaxed));
+        let kept = self
+            .slack
+            .load(Ordering::Relaxed)
+            .saturating_sub(freed)
+            .saturating_sub(reused);
         self.slack.store(fresh.max(kept), Ordering::Relaxed);
         Some(memory)
     }
@@ -399,6 +436,11 @@ impl MemoryArbiter for Arbiter {
         if shared.fits(held, additional) {
             return true;
         }
+        // Measured before anything returns to the OS: the growth asked for reuses the pages the
+        // process freed, which it would only fault in again.
+        if shared.refresh() && shared.fits(held, additional) {
+            return true;
+        }
         shared.remeasure(self.release);
         if shared.fits(held, additional) || shared.make_room(held, additional) {
             return true;
@@ -447,6 +489,7 @@ impl MemoryGovernor {
             options,
             server,
             Box::new(ProcessMemory::read),
+            Box::new(reused_memory),
             metadata,
             elastic,
         );
@@ -758,6 +801,14 @@ fn give_up_huge_pages() {
     if let Err(e) = spawned {
         warn!("cannot give huge pages up: {e}");
     }
+}
+
+/// The resident bytes of freed memory that allocations took for reuse, ever, wrapping around.
+fn reused_memory() -> usize {
+    #[cfg(feature = "mimalloc")]
+    return lakeserve_memory::mimalloc::reused_resident_bytes();
+    #[cfg(not(feature = "mimalloc"))]
+    0
 }
 
 /// Returns freed memory to the OS; with `force`, all of it now.
