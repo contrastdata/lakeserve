@@ -1,4 +1,6 @@
-use datafusion::arrow::array::{ArrayRef, AsArray, Int32Array, RecordBatch};
+use datafusion::arrow::array::{
+    ArrayRef, AsArray, Decimal128Array, Int32Array, RecordBatch, StringArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::config::ConfigOptions;
@@ -1123,4 +1125,53 @@ async fn a_filter_the_parts_prove_for_some_rows_keeps_the_others_out() {
             assert_eq!(read, expected, "a {op} {value}, projection {projection:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn the_kept_rows_of_a_file_come_from_its_own_columns_page_indexes() {
+    // Longer than the 16 bytes of a Decimal128, so reading this column's page index as `key`'s
+    // would fail.
+    let comment: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..100_000).map(|i| format!("a comment longer than sixteen bytes {i}")),
+    ));
+    let key: ArrayRef = Arc::new(
+        Decimal128Array::from_iter_values(0..100_000)
+            .with_precision_and_scale(8, 0)
+            .unwrap(),
+    );
+    let batch = RecordBatch::try_from_iter([("comment", comment), ("key", key)]).unwrap();
+    let store = Arc::new(InMemory::new());
+    write_parquet(&store, "f.parquet", &batch, true).await;
+    let ctx = TaskContext::default();
+    let url = ObjectStoreUrl::parse("memory://").unwrap();
+    ctx.runtime_env()
+        .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+    let size = store.head(&Path::from("f.parquet")).await.unwrap().size;
+    let file = PartitionedFile::new("f.parquet", size);
+    // Iceberg matches a file's columns to the table's by field ID, so the table's schema may place
+    // `key` first and widen it.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Decimal128(38, 0), false),
+        Field::new("comment", DataType::Utf8, false),
+    ]));
+    let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("key", 0)),
+        Operator::Lt,
+        Arc::new(Literal::new(ScalarValue::Decimal128(Some(100), 38, 0))),
+    ));
+    let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(Arc::clone(&predicate));
+    let config = FileScanConfigBuilder::new(url, Arc::new(source.clone()))
+        .with_file_groups(vec![FileGroup::new(vec![file.clone()])])
+        .build();
+    let (footers, _) = footers(&ctx.runtime_env(), &config, &[&file])
+        .await
+        .unwrap();
+    assert!(!files_prune_as_planned(&config, &source, &footers));
+    let kept = kept_rows(page_filter(&config, &source).as_ref(), &footers[0]);
+    assert_eq!(kept.len(), 1);
+    let rows = kept[0].as_ref().map(RowSelection::row_count);
+    assert!(
+        rows.is_some_and(|rows| (100..100_000).contains(&rows)),
+        "{kept:?}"
+    );
 }
