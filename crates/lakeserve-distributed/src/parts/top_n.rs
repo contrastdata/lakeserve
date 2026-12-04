@@ -295,18 +295,13 @@ impl TopNScan {
         };
         let pages = page_filter(config, source);
         let schema = Arc::clone(file_schema);
-        let layouts: Vec<Arc<PageLayout>> = page_layouts(
-            pages,
-            Arc::clone(&schema),
-            read_columns(config),
-            &footers,
-            cores,
-        )
-        .await
-        .ok()?
-        .into_iter()
-        .map(Arc::new)
-        .collect();
+        let layouts: Vec<Arc<PageLayout>> =
+            page_layouts(pages, read_columns(config), &footers, cores)
+                .await
+                .ok()?
+                .into_iter()
+                .map(Arc::new)
+                .collect();
         let planner = FileParts {
             schema,
             ordered_by: self.ordered_by.clone(),
