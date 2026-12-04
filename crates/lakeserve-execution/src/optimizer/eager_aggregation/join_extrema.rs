@@ -4,19 +4,18 @@
 
 use std::sync::Arc;
 
-use datafusion::common::{Column, Result, ScalarValue};
+use datafusion::common::{Column, Result};
 use datafusion::functions::expr_fn::{coalesce, greatest, least};
 use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::functions_aggregate::min_max::{Max, Min};
-use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
-    Aggregate, Expr, Join, JoinType, LogicalPlan, Operator, Projection, col, lit,
+    Aggregate, Expr, Join, JoinType, LogicalPlan, Projection, col, lit,
 };
 use lakeserve_function::scalar::math::spark_checked_arithmetic::SparkCheckedArithmetic;
 
 use super::{
-    Bounds, MIN_REDUCTION, Pushable, Side, Split, join_input, pre_aggregation_groups,
-    pushable_aggregates, table_scan,
+    Bounds, MIN_REDUCTION, Pushable, Side, Split, filtered_domain, join_input,
+    pre_aggregation_groups, pushable_aggregates, table_scan,
 };
 
 pub(super) fn rewrite(agg: &Aggregate, bounds: &Bounds) -> Result<Option<LogicalPlan>> {
@@ -213,51 +212,11 @@ fn pays(input: &LogicalPlan, keys: &[Column], bounds: &Bounds) -> bool {
     groups <= bounds.max_groups && groups.saturating_mul(MIN_REDUCTION) <= rows / bounds.partitions
 }
 
-// Iceberg snapshots can carry row counts without column statistics. A bounded
-// integer scan predicate then supplies an upper bound on the number of keys.
-fn filtered_domain(mut input: &LogicalPlan, index: usize) -> Option<u64> {
-    let scan = loop {
-        match input {
-            LogicalPlan::SubqueryAlias(a) => input = &a.input,
-            LogicalPlan::Projection(p) => input = &p.input,
-            LogicalPlan::Filter(f) => input = &f.input,
-            LogicalPlan::TableScan(s) => break s,
-            _ => return None,
-        }
-    };
-    let schema = scan.source.schema();
-    let name = schema.field(index).name();
-    let mut lo: Option<&ScalarValue> = None;
-    let mut hi: Option<&ScalarValue> = None;
-    for predicate in scan.filters.iter().flat_map(split_conjunction) {
-        let Expr::BinaryExpr(e) = predicate else {
-            continue;
-        };
-        let (Expr::Column(c), Expr::Literal(v, _)) = (e.left.as_ref(), e.right.as_ref()) else {
-            continue;
-        };
-        if c.name != *name || !v.data_type().is_integer() {
-            continue;
-        }
-        match e.op {
-            Operator::Eq => return Some(1),
-            Operator::GtEq | Operator::Gt => {
-                lo = Some(lo.map_or(v, |old| if old > v { old } else { v }))
-            }
-            Operator::LtEq | Operator::Lt => {
-                hi = Some(hi.map_or(v, |old| if old < v { old } else { v }))
-            }
-            _ => {}
-        }
-    }
-    lo?.distance_u64(hi?)?.checked_add(1)
-}
-
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
     use datafusion::common::internal_err;
-    use datafusion::logical_expr::ScalarUDF;
+    use datafusion::logical_expr::{Operator, ScalarUDF};
     use datafusion::prelude::SessionContext;
 
     use super::*;

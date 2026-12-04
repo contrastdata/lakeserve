@@ -13,11 +13,14 @@
 //! ```
 //!
 //! The facts are the join inputs that hold the aggregated columns, joined to the inputs that hold
-//! no group column through the keys among them; the dimensions are the other inputs. The facts
-//! are aggregated by the keys that join them to the dimensions, so that the dimensions join
-//! groups instead of rows and the aggregate above groups by its wide columns once per group. As
-//! the single-join rewrite, it is exact for SUM, COUNT, MIN and MAX; an aggregate's argument may
-//! be an expression that cannot fail on the fact rows the dimensions would have dropped.
+//! no group column other than fixed-width ones through the keys among them; the dimensions are
+//! the other inputs. The facts are aggregated by the keys that join them to the dimensions and by
+//! the group columns they hold, so that the dimensions join groups instead of rows and the
+//! aggregate above groups by its wide columns once per group. A filtered date table grouped by
+//! year, say, stays joined to the sales it filters, and the year becomes a key of the
+//! pre-aggregation. As the single-join rewrite, it is exact for SUM, COUNT, MIN and MAX; an
+//! aggregate's argument may be an expression that cannot fail on the fact rows the dimensions
+//! would have dropped.
 //!
 //! It applies where it saves the aggregate above work and costs the joins none, by statistics:
 //! - the aggregate above groups by a string into many groups;
@@ -36,7 +39,9 @@ use datafusion::logical_expr::{
     Projection,
 };
 
-use super::{MIN_ROWS, final_aggregate, pushable_aggregates, restore_output, table_scan};
+use super::{
+    MIN_ROWS, filtered_domain, final_aggregate, pushable_aggregates, restore_output, table_scan,
+};
 
 /// The fewest groups, by statistics, of the aggregate above that make it costly enough to repay a
 /// pre-aggregation of its facts.
@@ -87,12 +92,15 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
             }
         }
     }
+    // The inputs that hold a group column the facts cannot hold as a key of fixed width.
     let mut grouped = HashSet::new();
     for group in &groups {
         let Some(input) = input_of(group) else {
             return Ok(None);
         };
-        grouped.insert(input);
+        if !fixed_width(group, input_schema.as_ref()) {
+            grouped.insert(input);
+        }
     }
     if aggregated.is_empty() || !aggregated.is_disjoint(&grouped) {
         return Ok(None);
@@ -117,6 +125,12 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     }
     if keys.is_empty() {
         return Ok(None);
+    }
+    // Then the group columns that the facts hold.
+    for group in &groups {
+        if input_of(group).is_some_and(|input| facts.contains(&input)) && !keys.contains(group) {
+            keys.push(group.clone());
+        }
     }
     if !pays(
         &graph,
@@ -262,8 +276,8 @@ fn is_join(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// The facts: the inputs `aggregated` holds and the inputs without group columns joined to them,
-/// if they are connected and leave a dimension.
+/// The facts: the inputs `aggregated` holds and the inputs not `grouped` joined to them, if they
+/// are connected and leave a dimension.
 fn facts(
     graph: &JoinGraph,
     aggregated: &HashSet<usize>,
@@ -358,14 +372,15 @@ fn pays(
 }
 
 /// The combinations of values of `columns` by the distinct counts of the tables they come from,
-/// if each has one.
+/// if each has one, and the values their filters keep.
 fn distinct_values(
     graph: &JoinGraph,
     columns: &[Column],
     input_of: &impl Fn(&Column) -> Option<usize>,
 ) -> Option<u64> {
     columns.iter().try_fold(1u64, |product, column| {
-        let scan = table_scan(graph.inputs[input_of(column)?].as_ref())?;
+        let input = graph.inputs[input_of(column)?].as_ref();
+        let scan = table_scan(input)?;
         let &index = scan.columns.get(&column.name)?;
         let &ndv = scan
             .statistics
@@ -373,8 +388,16 @@ fn distinct_values(
             .get(index)?
             .distinct_count
             .get_value()?;
-        Some(product.saturating_mul((ndv as u64).max(1)))
+        let values = filtered_domain(input, index).map_or(ndv as u64, |kept| kept.min(ndv as u64));
+        Some(product.saturating_mul(values.max(1)))
     })
+}
+
+/// Whether `column` of `schema` is of a fixed width, as the keys of a pre-aggregation must be.
+fn fixed_width(column: &Column, schema: &DFSchema) -> bool {
+    schema
+        .qualified_field_from_column(column)
+        .is_ok_and(|(_, field)| field.data_type().is_primitive())
 }
 
 /// `inputs` joined in order on the pairs of `graph` between each and those before it, if each
@@ -489,9 +512,18 @@ fn widens(from: &DataType, to: &DataType) -> bool {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use datafusion::arrow::datatypes::{Field, Schema};
-    use datafusion::common::ScalarValue;
-    use datafusion::logical_expr::{cast, col, lit};
+    use async_trait::async_trait;
+    use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::catalog::{Session, TableProvider};
+    use datafusion::common::stats::Precision;
+    use datafusion::common::{ScalarValue, Statistics};
+    use datafusion::datasource::{MemTable, TableType, provider_as_source};
+    use datafusion::functions_aggregate::expr_fn::sum;
+    use datafusion::logical_expr::{LogicalPlanBuilder, TableSource, cast, col, lit};
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::SessionContext;
 
     use super::*;
 
@@ -546,5 +578,162 @@ mod tests {
         .unwrap();
         assert!(!cannot_fail(&(col("a") * col("b")), &schema));
         assert!(cannot_fail(&(col("a") + col("b")), &schema));
+    }
+
+    /// A table in memory with the statistics of a larger one.
+    #[derive(Debug)]
+    struct CountedTable {
+        table: MemTable,
+        statistics: Statistics,
+    }
+
+    #[async_trait]
+    impl TableProvider for CountedTable {
+        fn schema(&self) -> SchemaRef {
+            self.table.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.table.scan(state, projection, filters, limit).await
+        }
+
+        fn statistics(&self) -> Option<Statistics> {
+            Some(self.statistics.clone())
+        }
+    }
+
+    /// A table of `columns` whose statistics count `rows` rows and `ndv` distinct values of each
+    /// column.
+    fn counted(columns: Vec<(&str, ArrayRef)>, rows: usize, ndv: &[usize]) -> Arc<dyn TableSource> {
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let mut statistics = Statistics::new_unknown(&batch.schema());
+        statistics.num_rows = Precision::Inexact(rows);
+        for (column, &n) in statistics.column_statistics.iter_mut().zip(ndv) {
+            column.distinct_count = Precision::Inexact(n);
+        }
+        let table = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        provider_as_source(Arc::new(CountedTable { table, statistics }))
+    }
+
+    fn ints(values: &[i64]) -> ArrayRef {
+        Arc::new(Int64Array::from(values.to_vec()))
+    }
+
+    /// The sales of each customer name in `year`, from ten million sales of ten thousand
+    /// customers on days of a date table filtered to the year, whose `year` column is `years`.
+    fn sales_by_name(years: ArrayRef, year: Expr) -> LogicalPlan {
+        let names: ArrayRef = Arc::new(StringArray::from(vec!["ann", "bob", "ann"]));
+        let customers = counted(
+            vec![("c_key", ints(&[1, 2, 3])), ("name", names)],
+            200_000,
+            &[200_000, 150_000],
+        );
+        let sales = counted(
+            vec![
+                ("customer", ints(&[1, 1, 2, 3, 3, 1])),
+                ("day", ints(&[10, 11, 10, 20, 11, 20])),
+                ("amount", ints(&[1, 2, 3, 4, 5, 6])),
+            ],
+            10_000_000,
+            &[10_000, 1_000, 1_000],
+        );
+        let dates = counted(
+            vec![("d_key", ints(&[10, 11, 20])), ("year", years)],
+            73_049,
+            &[73_049, 200],
+        );
+        let condition = col("dates.year").eq(year);
+        let dates =
+            LogicalPlanBuilder::scan_with_filters("dates", dates, None, vec![condition.clone()])
+                .unwrap()
+                .filter(condition)
+                .unwrap()
+                .build()
+                .unwrap();
+        // A condition that simplified to `true` filters no customer.
+        LogicalPlanBuilder::scan_with_filters("customers", customers, None, vec![lit(true)])
+            .unwrap()
+            .join(
+                LogicalPlanBuilder::scan("sales", sales, None)
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                JoinType::Inner,
+                (vec!["customers.c_key"], vec!["sales.customer"]),
+                None,
+            )
+            .unwrap()
+            .join(
+                dates,
+                JoinType::Inner,
+                (vec!["sales.day"], vec!["dates.d_key"]),
+                None,
+            )
+            .unwrap()
+            .aggregate(
+                vec![col("customers.name"), col("dates.year")],
+                vec![sum(col("sales.amount")).alias("total")],
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    async fn sorted_rows(plan: LogicalPlan) -> String {
+        let plan = LogicalPlanBuilder::from(plan)
+            .sort(vec![col("name").sort(true, false)])
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches = SessionContext::new()
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        pretty_format_batches(&batches).unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_filtered_dimension_grouped_by_fixed_width_columns_joins_the_facts() {
+        let plan = sales_by_name(ints(&[2001, 2001, 2002]), lit(2001_i64));
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            unreachable!("built as an aggregate");
+        };
+        let rewritten = rewrite(aggregate).unwrap().unwrap();
+        // The sales of the year are aggregated by customer, and the year is one value of the key.
+        assert!(
+            rewritten
+                .display_indent()
+                .to_string()
+                .contains("Aggregate: groupBy=[[sales.customer, dates.year]]"),
+            "{}",
+            rewritten.display_indent()
+        );
+        let expected = sorted_rows(plan.clone()).await;
+        assert_eq!(sorted_rows(rewritten).await, expected);
+        assert!(expected.contains("| ann  | 2001 | 8     |"), "{expected}");
+    }
+
+    #[test]
+    fn a_filtered_dimension_grouped_by_strings_stays_a_dimension() {
+        let years: ArrayRef = Arc::new(StringArray::from(vec!["2001", "2001", "2002"]));
+        let plan = sales_by_name(years, lit("2001"));
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            unreachable!("built as an aggregate");
+        };
+        // Pre-aggregated by its join key, the dates would no longer filter the sales.
+        assert!(rewrite(aggregate).unwrap().is_none());
     }
 }

@@ -13,6 +13,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- An aggregation of facts joined to a filtered dimension grouped by fixed-width columns and to a
+  dimension of strings, such as sales per customer name in one year, sums the facts per customer
+  and year before it joins the customers, as it did when no dimension was filtered: the strings
+  are grouped once per customer instead of once per sale.
 - Without a block cache directory (`block_cache.disk.path = ""`), contiguous small Parquet pages
   that one read asks for together are fetched with one request instead of one each, which cuts
   the requests of a cold scan of files with large row groups by up to ten times.

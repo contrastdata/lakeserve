@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, Result, Statistics};
+use datafusion::common::{Column, Result, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::source_as_provider;
 use datafusion::functions::expr_fn::coalesce;
@@ -585,7 +585,9 @@ fn table_scan(plan: &LogicalPlan) -> Option<Scan> {
         LogicalPlan::SubqueryAlias(alias) => table_scan(&alias.input),
         LogicalPlan::Filter(filter) => {
             let mut scan = table_scan(&filter.input)?;
-            scan.filters.push(filter.predicate.clone());
+            if !keeps_all(&filter.predicate) {
+                scan.filters.push(filter.predicate.clone());
+            }
             Some(scan)
         }
         LogicalPlan::Projection(projection) => {
@@ -627,11 +629,65 @@ fn table_scan(plan: &LogicalPlan) -> Option<Scan> {
             Some(Scan {
                 statistics,
                 columns,
-                filters: scan.filters.clone(),
+                filters: scan
+                    .filters
+                    .iter()
+                    .filter(|filter| !keeps_all(filter))
+                    .cloned()
+                    .collect(),
             })
         }
         _ => None,
     }
+}
+
+/// Whether `condition` keeps every row, as a filter that simplified to `true` does.
+fn keeps_all(condition: &Expr) -> bool {
+    matches!(
+        condition,
+        Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+    )
+}
+
+/// The most values that the integer column at `index` of the table `input` scans keeps under the
+/// scan's filters, if they bound it: one for an equality with a literal, else the width of a range
+/// between literals.
+fn filtered_domain(mut input: &LogicalPlan, index: usize) -> Option<u64> {
+    let scan = loop {
+        match input {
+            LogicalPlan::SubqueryAlias(a) => input = &a.input,
+            LogicalPlan::Projection(p) => input = &p.input,
+            LogicalPlan::Filter(f) => input = &f.input,
+            LogicalPlan::TableScan(s) => break s,
+            _ => return None,
+        }
+    };
+    let schema = scan.source.schema();
+    let name = schema.field(index).name();
+    let mut lo: Option<&ScalarValue> = None;
+    let mut hi: Option<&ScalarValue> = None;
+    for predicate in scan.filters.iter().flat_map(split_conjunction) {
+        let Expr::BinaryExpr(e) = predicate else {
+            continue;
+        };
+        let (Expr::Column(c), Expr::Literal(v, _)) = (e.left.as_ref(), e.right.as_ref()) else {
+            continue;
+        };
+        if c.name != *name || !v.data_type().is_integer() {
+            continue;
+        }
+        match e.op {
+            Operator::Eq => return Some(1),
+            Operator::GtEq | Operator::Gt => {
+                lo = Some(lo.map_or(v, |old| if old > v { old } else { v }))
+            }
+            Operator::LtEq | Operator::Lt => {
+                hi = Some(hi.map_or(v, |old| if old < v { old } else { v }))
+            }
+            _ => {}
+        }
+    }
+    lo?.distance_u64(hi?)?.checked_add(1)
 }
 
 #[cfg(test)]
