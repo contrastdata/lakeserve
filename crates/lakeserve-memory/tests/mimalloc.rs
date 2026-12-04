@@ -202,6 +202,30 @@ fn large_allocations_have_mappings_of_their_own() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+/// An allocation that takes a freed mapping for reuse counts the pages of it that were resident:
+/// those its last allocation wrote, and none it never touched.
+#[cfg(target_os = "linux")]
+#[test]
+fn reused_mappings_count_the_pages_they_held() -> Result<(), Box<dyn Error>> {
+    let _large = LargeMappings::from(8 << 20);
+    let layout = Layout::from_size_align(16 << 20, 64)?;
+    // SAFETY: each allocation is checked, written within its layout and freed once.
+    unsafe {
+        let ptr = GLOBAL.alloc(layout);
+        assert!(!ptr.is_null());
+        // Half of it written, the other half never touched.
+        ptr.write_bytes(0xa5, layout.size() / 2);
+        GLOBAL.dealloc(ptr, layout);
+        let before = lakeserve_memory::mimalloc::reused_resident_bytes();
+        let again = GLOBAL.alloc(layout);
+        assert_eq!(again, ptr);
+        let reused = lakeserve_memory::mimalloc::reused_resident_bytes().wrapping_sub(before);
+        assert_eq!(reused, layout.size() / 2);
+        GLOBAL.dealloc(again, layout);
+    }
+    Ok(())
+}
+
 /// A large allocation keeps its contents and a mapping on a huge page as it grows, and moves to
 /// mimalloc when it shrinks below the size for a mapping of its own.
 #[cfg(target_os = "linux")]

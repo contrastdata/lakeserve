@@ -19,17 +19,16 @@
 //! the codec for every column: the fixed overhead of a page and a file hides what the codec
 //! saves on so few values, and a file that small costs little to read either way.
 //!
-//! A byte array column with a dictionary keeps its codec, however little the codec saves on the
-//! first batch, if new values arrive in the batch fast enough to fill the dictionary within a row
-//! group. Its row groups would then fall back to plain values, which the first batch does not show
-//! and which the codec does shrink: a copy written in key order, whose first batch covers a narrow
-//! range of keys and so few distinct values, would otherwise store a text column uncompressed.
+//! A byte array column with a dictionary is measured on its plain values. Its first batch shows
+//! only the dictionary and its indices, which a codec barely shrinks when the batch holds few
+//! distinct values, but the batch does not show whether later rows bring more: a copy written in
+//! key order starts each file in a narrow range of keys, and the text of later keys fills the
+//! dictionary, after which the row group holds plain values. Plain values that repeat compress
+//! and keep the codec; a column of distinct random values goes uncompressed. The indices of a
+//! column with few distinct values take a few bits a row, so keeping its codec costs little.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
@@ -53,7 +52,6 @@ pub(crate) fn column_compressions(
     if sample.num_rows() < MIN_SAMPLE_ROWS {
         return props;
     }
-    let group_rows = row_group_rows(&props, sample);
     let sample = sample.slice(0, sample.num_rows().min(SAMPLE_ROWS));
     let uncompressed = sample
         .schema()
@@ -67,26 +65,21 @@ pub(crate) fn column_compressions(
             if codec == Compression::UNCOMPRESSED {
                 return None;
             }
-            if props.dictionary_enabled(&path)
-                && DictionaryGrowth::of(array).is_some_and(|growth| {
-                    growth.projected(group_rows)
-                        > props.column_dictionary_page_size_limit(&path) as f64
-                })
-            {
-                return None;
-            }
+            let plain_values = props.dictionary_enabled(&path) && is_byte_array(field.data_type());
             let column = RecordBatch::try_new(
                 Arc::new(Schema::new(vec![Arc::clone(field)])),
                 vec![Arc::clone(array)],
             )
             .ok()?;
             let with_codec = |codec| {
-                let props = props
+                let mut builder = props
                     .clone()
                     .into_builder()
-                    .set_column_compression(path.clone(), codec)
-                    .build();
-                written_size(props, &column)
+                    .set_column_compression(path.clone(), codec);
+                if plain_values {
+                    builder = builder.set_column_dictionary_enabled(path.clone(), false);
+                }
+                written_size(builder.build(), &column)
             };
             let plain = with_codec(Compression::UNCOMPRESSED)?;
             let compressed = with_codec(codec)?;
@@ -104,82 +97,17 @@ pub(crate) fn column_compressions(
         .build()
 }
 
-/// The rows a row group of `props` holds, estimated from the bytes per row of `batch` where a byte
-/// limit bounds it; `usize::MAX` if nothing does.
-fn row_group_rows(props: &WriterProperties, batch: &RecordBatch) -> usize {
-    let by_bytes = props.max_row_group_bytes().map(|bytes| {
-        let row_bytes = batch.get_array_memory_size() as f64 / batch.num_rows().max(1) as f64;
-        (bytes as f64 / row_bytes.max(1.0)) as usize
-    });
-    match (props.max_row_group_row_count(), by_bytes) {
-        (Some(rows), Some(by_bytes)) => rows.min(by_bytes),
-        (rows, by_bytes) => rows.or(by_bytes).unwrap_or(usize::MAX),
-    }
-}
-
-/// How a byte array column's dictionary grows over a batch: the bytes of its distinct values, and
-/// of those that first appear in the batch's second half.
-#[derive(Debug, PartialEq)]
-struct DictionaryGrowth {
-    rows: usize,
-    bytes: usize,
-    late_rows: usize,
-    late_bytes: usize,
-}
-
-impl DictionaryGrowth {
-    /// The growth of `array`'s dictionary, if `array` is stored as a Parquet byte array.
-    fn of(array: &ArrayRef) -> Option<Self> {
-        let values: Vec<Option<&[u8]>> = match array.data_type() {
-            DataType::Utf8 => array
-                .as_string::<i32>()
-                .iter()
-                .map(|v| v.map(str::as_bytes))
-                .collect(),
-            DataType::LargeUtf8 => array
-                .as_string::<i64>()
-                .iter()
-                .map(|v| v.map(str::as_bytes))
-                .collect(),
-            DataType::Utf8View => array
-                .as_string_view()
-                .iter()
-                .map(|v| v.map(str::as_bytes))
-                .collect(),
-            DataType::Binary => array.as_binary::<i32>().iter().collect(),
-            DataType::LargeBinary => array.as_binary::<i64>().iter().collect(),
-            DataType::BinaryView => array.as_binary_view().iter().collect(),
-            DataType::Dictionary(_, value) => return Self::of(&cast(array, value).ok()?),
-            _ => return None,
-        };
-        let half = values.len() / 2;
-        let mut seen = HashSet::new();
-        let (mut bytes, mut late_bytes) = (0, 0);
-        for (row, value) in values.iter().enumerate() {
-            if let Some(value) = value
-                && seen.insert(*value)
-            {
-                // A dictionary page stores each value after its 4-byte length.
-                let size = value.len() + 4;
-                bytes += size;
-                if row >= half {
-                    late_bytes += size;
-                }
-            }
-        }
-        Some(Self {
-            rows: values.len(),
-            bytes,
-            late_rows: values.len() - half,
-            late_bytes,
-        })
-    }
-
-    /// The dictionary bytes of a row group of `rows` rows, if new values keep arriving at the rate
-    /// of the batch's second half.
-    fn projected(&self, rows: usize) -> f64 {
-        let rate = self.late_bytes as f64 / self.late_rows.max(1) as f64;
-        self.bytes as f64 + rate * rows.saturating_sub(self.rows) as f64
+/// Whether Parquet stores `data_type` as a variable-length byte array.
+fn is_byte_array(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => true,
+        DataType::Dictionary(_, value) => is_byte_array(value),
+        _ => false,
     }
 }
 
@@ -193,8 +121,8 @@ pub(crate) fn written_size(props: WriterProperties, column: &RecordBatch) -> Opt
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use datafusion::arrow::array::{BinaryArray, DictionaryArray, Int64Array, StringArray};
-    use datafusion::arrow::datatypes::{Field, Int32Type};
+    use datafusion::arrow::array::{BinaryArray, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::Field;
     use parquet::basic::ZstdLevel;
 
     use super::*;
@@ -300,66 +228,41 @@ mod tests {
         1.0 - size(codec) / size(Compression::UNCOMPRESSED)
     }
 
+    fn chosen(batch: &RecordBatch) -> Compression {
+        let props = WriterProperties::builder().set_compression(zstd()).build();
+        column_compressions(props, batch).compression(&ColumnPath::from("v"))
+    }
+
     #[test]
-    fn a_dictionary_that_fills_within_a_row_group_keeps_its_codec() {
+    fn text_whose_first_batch_has_few_values_keeps_its_codec() {
         // As in a copy in key order: every 2,000 rows bring 128 new values. The codec saves next
-        // to nothing on the first batch, but at that rate the dictionary would fill within a row
-        // group, and the plain values after it would be written uncompressed.
+        // to nothing on the first batch's dictionary and indices, but later rows fill the
+        // dictionary, and the plain values after it, which repeat, would be written uncompressed.
         let batch = binary_column(20_000, 2_000, 128, true, 100);
         assert!(saving(&batch, zstd()) < MIN_SAVING);
-        let props = WriterProperties::builder().set_compression(zstd()).build();
-        let props = column_compressions(props, &batch);
-        assert_eq!(props.compression(&ColumnPath::from("v")), zstd());
+        assert_eq!(chosen(&batch), zstd());
     }
 
     #[test]
-    fn few_distinct_values_still_go_uncompressed() {
-        // 32 values in any order: all of them are in the first half, so the dictionary stays small.
+    fn few_distinct_values_keep_their_codec() {
+        // 32 values in any order: the indices barely compress, but whether later rows hold only
+        // these values the first batch cannot tell.
         let batch = binary_column(20_000, 20_000, 32, false, 16);
         assert!(saving(&batch, zstd()) < MIN_SAVING);
-        let props = WriterProperties::builder().set_compression(zstd()).build();
-        let props = column_compressions(props, &batch);
-        assert_eq!(
-            props.compression(&ColumnPath::from("v")),
-            Compression::UNCOMPRESSED
-        );
+        assert_eq!(chosen(&batch), zstd());
     }
 
     #[test]
-    fn dictionary_growth_counts_distinct_values_and_those_new_in_the_second_half() {
-        let text: ArrayRef = Arc::new(StringArray::from(vec![
-            Some("ab"),
-            Some("c"),
-            None,
-            Some("ab"),
-            Some("dddd"),
-            Some("ab"),
-        ]));
-        let growth = DictionaryGrowth::of(&text).unwrap();
-        // "ab" and "c" in the first three rows, "dddd" in the last three; 4 bytes of length each.
-        assert_eq!(
-            growth,
-            DictionaryGrowth {
-                rows: 6,
-                bytes: 6 + 5 + 8,
-                late_rows: 3,
-                late_bytes: 8,
-            }
-        );
-        // 8 new bytes every 3 rows.
-        assert!((growth.projected(36) - (19.0 + 8.0 * 10.0)).abs() < 1e-9);
-        let keys = vec![0, 0, 1, 0, 2, 2]
-            .into_iter()
-            .map(Some)
-            .collect::<Vec<_>>();
-        let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
-            keys.into(),
-            Arc::new(StringArray::from(vec!["ab", "c", "dddd"])),
-        ));
-        assert_eq!(DictionaryGrowth::of(&dictionary).unwrap().bytes, 19);
-        assert_eq!(
-            DictionaryGrowth::of(&(Arc::new(hashed_keys(4)) as ArrayRef)),
-            None
-        );
+    fn distinct_random_values_go_uncompressed() {
+        // Every row a new random value: the plain values do not compress.
+        let batch = binary_column(20_000, 1, 1, true, 64);
+        assert_eq!(chosen(&batch), Compression::UNCOMPRESSED);
+    }
+
+    #[test]
+    fn dictionary_arrays_of_text_are_byte_arrays() {
+        let text = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        assert!(is_byte_array(&text));
+        assert!(!is_byte_array(&DataType::Int64));
     }
 }

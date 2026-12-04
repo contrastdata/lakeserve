@@ -127,6 +127,9 @@ pub(crate) enum Reason {
     KeyGroups,
     /// Every worker would read more than `replicated_scan_max_size` whole.
     ReplicatedBytes,
+    /// An inner join would run its larger side whole on every worker that holds a share of the
+    /// other side.
+    LargerSideRepeated,
     /// The exchanges of a stage do not partition equal keys alike.
     NotCoPartitioned,
     /// A write has fewer writers than workers.
@@ -149,6 +152,7 @@ impl Reason {
             Self::OverlappingScans => "overlapping_scans",
             Self::KeyGroups => "key_groups",
             Self::ReplicatedBytes => "replicated_bytes",
+            Self::LargerSideRepeated => "larger_side_repeated",
             Self::NotCoPartitioned => "not_co_partitioned",
             Self::FewWriters => "few_writers",
             Self::Unencodable => "unencodable",
@@ -480,10 +484,9 @@ fn collected_join_qualifies<'a>(
     let (build, probe) = (children[0], children[1]);
     // Usually the build side is small: every worker reads it whole and its share of the probe.
     let mut tried = inputs.clone();
-    if join_type.is_none_or(|t| build_side_not_preserved(&t))
-        && replicated(build, &mut tried)
-        && split_side(probe, &mut tried)
-    {
+    let build_repeatable =
+        join_type.is_none_or(|t| build_side_not_preserved(&t)) && replicated(build, &mut tried);
+    if build_repeatable && split_side(probe, &mut tried) {
         *inputs = tried;
         return true;
     }
@@ -492,22 +495,86 @@ fn collected_join_qualifies<'a>(
     // subquery: every worker reads the probe side whole and joins its share of the build side.
     // Each worker then holds part of every key group of the probe, so the join cannot pass the
     // probe's key groups on to the operators above.
+    //
+    // An inner join whose build side every worker could run whole, but whose probe side cannot
+    // be split here, as when it reads an exchange, is placed so only if that repeats the smaller
+    // side: see [`repeats_smaller_side`].
     let mut tried = inputs.clone();
     if join_type.is_some_and(|t| probe_side_not_preserved(&t))
         && !matches!(plan.output_partitioning(), Partitioning::KeyGrouped(_))
         && split_side(without_coalesce(build), &mut tried)
         && replicated(probe, &mut tried)
+        && (!build_repeatable
+            || repeats_smaller_side(probe, build)
+            || tried.refuse(Reason::LargerSideRepeated, plan))
     {
         *inputs = tried;
         return true;
     }
-    match first.or(tried.refused) {
+    // An inner join refused only because its probe side is the larger reports that, not the
+    // operator of the probe side that the first placement could not split.
+    let why = tried
+        .refused
+        .clone()
+        .filter(|why| why.reason == Reason::LargerSideRepeated)
+        .or(first)
+        .or(tried.refused);
+    match why {
         Some(why) if inputs.refused.is_none() => {
             inputs.refused = Some(why);
             false
         }
         _ => inputs.refuse(Reason::Operator, plan),
     }
+}
+
+/// Whether a stage that runs `repeated` whole on every worker and splits `split` between them
+/// repeats the smaller input of a join whose two sides could each be the one repeated.
+///
+/// Distributed joins replicate their smaller side (Spark's broadcast build side, Trino's
+/// replicated join distribution). An inner join whose probe side cannot be split in its stage
+/// would otherwise split a build side that is often a dimension's only file, and run on as many
+/// workers as that has splits, each reading the whole probe side, mostly where other workers
+/// cache it. Refused, the join's inputs are cut into stages of their own, the probe side's scans
+/// split between the workers below an exchange, and the join runs above them; on a cluster whose
+/// workers cannot exchange rows, where they are gathered.
+///
+/// The sides are weighed by the bytes a worker decodes to run each whole
+/// ([`decoded_input_bytes`]), as `replicated_scan_max_size` weighs what a stage reads whole; a
+/// tie repeats either.
+fn repeats_smaller_side(repeated: &Arc<dyn ExecutionPlan>, split: &Arc<dyn ExecutionPlan>) -> bool {
+    decoded_input_bytes(repeated) <= decoded_input_bytes(split)
+}
+
+/// The bytes a worker decodes to run `plan` whole, as [`replicated`] counts them: those of each of
+/// its Parquet scans ([`whole_scan_bytes`]) and of the rows held in memory that its plan carries.
+fn decoded_input_bytes(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+    let mut bytes = 0u64;
+    let _ = plan.apply(|node| {
+        if let Some((config, _)) = parquet_scan(node) {
+            bytes = bytes.saturating_add(whole_scan_bytes(config));
+        } else if let Some(rows) = in_memory_rows_bytes(node) {
+            bytes = bytes.saturating_add(rows);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    bytes
+}
+
+/// The bytes a worker decodes to read `config` whole, as a stage that replicates it counts them.
+///
+/// A scan that join pruning cut weighs what it read before, as placement does: the stages are cut
+/// as they would be without pruning, rather than every worker of a stage reading whole a scan
+/// that pruning only brought under the limit.
+fn whole_scan_bytes(config: &FileScanConfig) -> u64 {
+    config
+        .file_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .find_map(|unit| unit.extensions.get::<JoinPruned>())
+        .filter(|pruned| pruned.replicate_by_before)
+        .map(|pruned| pruned.bytes_before)
+        .unwrap_or_else(|| replicated_scan_bytes(config, &scan_files(config)))
 }
 
 /// Whether every worker can run `plan` whole, reading its scans in full, and return the same
@@ -543,17 +610,7 @@ pub(super) fn replicated(plan: &Arc<dyn ExecutionPlan>, inputs: &mut StageInputs
         }
         if let Some((config, _)) = parquet_scan(plan) {
             inputs.replicated.push(node_id(plan));
-            // A scan that join pruning cut weighs what it read before, as placement does: the
-            // stages are cut as they would be without pruning, rather than every worker of a
-            // stage reading whole a scan that pruning only brought under the limit.
-            inputs.replicated_bytes += config
-                .file_groups
-                .iter()
-                .flat_map(|group| group.iter())
-                .find_map(|unit| unit.extensions.get::<JoinPruned>())
-                .filter(|pruned| pruned.replicate_by_before)
-                .map(|pruned| pruned.bytes_before)
-                .unwrap_or_else(|| replicated_scan_bytes(config, &scan_files(config)));
+            inputs.replicated_bytes += whole_scan_bytes(config);
         }
         return is_shippable_leaf(plan) || inputs.refuse(Reason::Operator, plan);
     }
@@ -826,6 +883,107 @@ mod tests {
             replicated_scan_bytes(&config, &scan_files(&config)),
             30 * 12
         );
+    }
+
+    /// A scan of an `a` column over one file of `bytes` per path, in one group.
+    fn sized_scan(paths: &[&str], bytes: u64) -> Arc<dyn ExecutionPlan> {
+        let files = paths
+            .iter()
+            .map(|path| PartitionedFile::new(*path, bytes))
+            .collect();
+        parquet_scan_of(files, None)
+    }
+
+    /// `input` hashed by its first column, as a partitioned join or aggregation reads it: a leaf
+    /// stage cannot split it, though every worker can run it whole.
+    fn hashed(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let key: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        Arc::new(RepartitionExec::try_new(input, Partitioning::Hash(vec![key], 4)).unwrap())
+    }
+
+    #[test]
+    fn an_inner_join_runs_its_probe_side_whole_on_every_worker_only_if_it_is_the_smaller() {
+        let join = |build, probe, join_type| -> Arc<dyn ExecutionPlan> {
+            hash_join(build, probe, join_type, PartitionMode::CollectLeft)
+                .build_exec()
+                .unwrap()
+        };
+        let small = || sized_scan(&["dim.parquet"], 1000);
+        let large = || sized_scan(&["fact/0.parquet", "fact/1.parquet"], 1 << 30);
+        // A large probe side that a leaf stage cannot split, under a small build side: every
+        // worker holding a share of the build side would run the whole probe side.
+        let inner = join(small(), hashed(large()), JoinType::Inner);
+        let mut inputs = StageInputs::default();
+        assert!(!leaf_qualifies(&inner, &mut inputs));
+        assert_eq!(inputs.refused.unwrap().reason, Reason::LargerSideRepeated);
+        // A join that preserves its build side cannot run it whole on every worker: it still
+        // splits its build side, whatever the sizes.
+        for join_type in [JoinType::LeftSemi, JoinType::LeftAnti, JoinType::Left] {
+            let preserving = join(small(), hashed(large()), join_type);
+            let mut inputs = StageInputs::default();
+            assert!(leaf_qualifies(&preserving, &mut inputs));
+            assert_eq!((inputs.partitioned.len(), inputs.replicated.len()), (1, 1));
+        }
+        // A build side that every worker would compute differently, as one with a volatile
+        // expression, cannot be repeated: its inner join still splits it, whatever the sizes.
+        let schema = small().schema();
+        let random: PhysicalExprRef = Arc::new(
+            datafusion::physical_expr::ScalarFunctionExpr::try_new(
+                datafusion::functions::math::random(),
+                vec![],
+                &schema,
+                Arc::new(datafusion::config::ConfigOptions::default()),
+            )
+            .unwrap(),
+        );
+        let volatile: Arc<dyn ExecutionPlan> = Arc::new(
+            datafusion::physical_plan::projection::ProjectionExec::try_new(
+                vec![
+                    (
+                        Arc::new(Column::new("a", 0)) as PhysicalExprRef,
+                        "a".to_string(),
+                    ),
+                    (random, "r".to_string()),
+                ],
+                small(),
+            )
+            .unwrap(),
+        );
+        let unrepeatable = join(volatile, hashed(large()), JoinType::Inner);
+        let mut inputs = StageInputs::default();
+        assert!(leaf_qualifies(&unrepeatable, &mut inputs));
+        assert_eq!((inputs.partitioned.len(), inputs.replicated.len()), (1, 1));
+        // The smaller probe side of an inner join, or one as large as its build side, runs
+        // whole on every worker that holds a share of the build side.
+        for (build, probe) in [(large(), hashed(small())), (small(), hashed(small()))] {
+            let built = node_id(&build);
+            let inner = join(build, probe, JoinType::Inner);
+            let mut inputs = StageInputs::default();
+            assert!(leaf_qualifies(&inner, &mut inputs));
+            let split: Vec<usize> = inputs.partitioned.iter().map(|scan| scan.node).collect();
+            assert_eq!(split, [built]);
+            assert_eq!(inputs.replicated.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_side_is_weighed_by_the_bytes_a_worker_reads_to_run_it_whole() {
+        let probe = hashed(sized_scan(&["fact/0.parquet", "fact/1.parquet"], 1 << 30));
+        assert_eq!(decoded_input_bytes(&probe), 2 << 30);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                1, 2, 3,
+            ]))],
+        )
+        .unwrap();
+        let values: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![rows]], schema, None).unwrap();
+        let held = in_memory_rows_bytes(&values).unwrap();
+        let union: Arc<dyn ExecutionPlan> =
+            UnionExec::try_new(vec![values, sized_scan(&["dim.parquet"], 1000)]).unwrap();
+        assert_eq!(decoded_input_bytes(&union), held + 1000);
     }
 
     #[test]
