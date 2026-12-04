@@ -68,7 +68,7 @@ use crate::physical_plan::commit::validation::{CommitValidation, PendingCommit};
 use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
 use crate::spec::{
-    DataContentType, DataFile, DataFileFormat, Literal, PartitionKey, PartitionSpec,
+    DataContentType, DataFile, DataFileFormat, Literal, MAIN_BRANCH, PartitionKey, PartitionSpec,
     Schema as IcebergSchema, StructType, TableMetadata, TableRequirement, Type,
 };
 use crate::table::metadata_loader::{
@@ -1655,6 +1655,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 .with_partition_specs(table_meta.partition_specs.clone())
                 .with_row_lineage_start_row_id(row_lineage_start_row_id)
                 .mark_dynamic_partition_overwrite(dynamic_partition_overwrite)
+                .with_base_main_reference(table_meta.refs.get(MAIN_BRANCH))
                 .with_table_properties(&table_meta.properties)
                 .map_err(DataFusionError::Plan)?
                 .prepare(commit_info.snapshot_update_kind, &mut statement)
@@ -1669,17 +1670,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     prepared_snapshot.cleanup(&mut statement).await;
                     return Err(error);
                 }
-                let mut action_updates = prepared_snapshot.action_commit().updates().to_vec();
-                for update in &mut action_updates {
-                    if let TableUpdate::SetSnapshotRef {
-                        ref_name,
-                        reference,
-                    } = update
-                        && let Some(previous) = table_meta.refs.get(ref_name)
-                    {
-                        reference.retention = previous.retention.clone();
-                    }
-                }
+                let action_updates = prepared_snapshot.action_commit().updates().to_vec();
                 if let Some(catalog_table) = catalog_commit_table {
                     let requirements = catalog_requirements(
                         &table_meta,

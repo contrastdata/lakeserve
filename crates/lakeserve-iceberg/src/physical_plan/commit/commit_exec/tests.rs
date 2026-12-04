@@ -923,15 +923,17 @@ async fn metadata_conflict_refreshes_listing_and_commits_the_next_version() {
             timestamp_ms: current_snapshot.timestamp_ms,
             snapshot_id: current_snapshot.snapshot_id(),
         }];
+        // The table owner's retention of `main`, which the commit keeps.
+        let main_retention = SnapshotRetention::Branch {
+            min_snapshots_to_keep: Some(30),
+            max_snapshot_age_ms: Some(7 * 24 * 60 * 60 * 1000),
+            max_ref_age_ms: None,
+        };
         current_metadata.refs.insert(
             MAIN_BRANCH.to_string(),
             SnapshotReference {
                 snapshot_id: current_snapshot.snapshot_id(),
-                retention: SnapshotRetention::Branch {
-                    min_snapshots_to_keep: None,
-                    max_snapshot_age_ms: None,
-                    max_ref_age_ms: None,
-                },
+                retention: main_retention.clone(),
             },
         );
         let metadata_json = current_metadata.to_json().expect("metadata JSON");
@@ -1086,6 +1088,9 @@ async fn metadata_conflict_refreshes_listing_and_commits_the_next_version() {
             .expect("committed metadata");
         let metadata = TableMetadata::from_json(&bytes).expect("metadata");
         assert_eq!(metadata.current_snapshot_id, Some(snapshot_id));
+        let main = metadata.refs.get(MAIN_BRANCH).expect("main");
+        assert_eq!(main.snapshot_id, snapshot_id);
+        assert_eq!(main.retention, main_retention);
         let list = load_manifest_list(
             &store_ctx,
             metadata

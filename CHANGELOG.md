@@ -8,6 +8,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A write to an Iceberg table whose `main` is a tag fails, as in Iceberg, instead of moving the
+  tag to the new snapshot.
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
   (Spark reading the rows as one partition), instead of the highest one, or the lowest string.
 - With adaptive compression (`write.parquet.adaptive-compression.enabled`, on by default), a text
