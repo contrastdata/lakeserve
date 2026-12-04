@@ -229,9 +229,7 @@ fn join_filters(
         .iter()
         .map(|(left, _)| left.data_type(&join.left().schema()))
         .collect::<Result<Vec<_>>>()?;
-    let rows = StatisticsContext::new()
-        .compute(join.left().as_ref(), &StatisticsArgs::new())
-        .map_or(Precision::Absent, |statistics| statistics.num_rows);
+    let rows = build_rows(join);
     let keys: Vec<PhysicalExprRef> = join.on().iter().map(|(_, r)| Arc::clone(r)).collect();
     // The scans hash the join's probe keys as the producers hash the exchange's columns.
     let probe_types = keys
@@ -258,8 +256,7 @@ fn join_filters(
     let quick = local
         && scans.wait_ms > 0
         && !inputs.iter().any(|input| under_build.contains(&input.node))
-        && read_by_leaves(join.left())
-            .is_some_and(|read| read.0 <= scans.max_rows && selective(&rows, read));
+        && small_selective_build(join, &rows, scans.max_rows);
     // A partitioned join's filter needs the parts of every worker; producers wait for it when
     // its build side is small, so that the workers build it soon.
     let small_partitioned = !local
@@ -352,6 +349,24 @@ fn started_late(
             }
         }
     }
+}
+
+/// Whether the build side of `join`, of about `rows` rows, reads at most `max_rows` rows by
+/// [`read_by_leaves`] and is [`selective`]: one that every worker builds soon, and whose filter
+/// rules out enough rows of the scans under its join.
+pub(super) fn small_selective_build(
+    join: &HashJoinExec,
+    rows: &Precision<usize>,
+    max_rows: usize,
+) -> bool {
+    read_by_leaves(join.left()).is_some_and(|read| read.0 <= max_rows && selective(rows, read))
+}
+
+/// The estimated rows of the build side of `join`.
+pub(super) fn build_rows(join: &HashJoinExec) -> Precision<usize> {
+    StatisticsContext::new()
+        .compute(join.left().as_ref(), &StatisticsArgs::new())
+        .map_or(Precision::Absent, |statistics| statistics.num_rows)
 }
 
 /// The rows that the leaves of `plan` read, by their statistics, if they all have estimates: all
