@@ -93,13 +93,11 @@ fn visit(
             continue;
         };
         // Each reduction executes the source independently. A small filtered
-        // result bounds the hash table, but does not make a large scan cheap.
-        // TODO: This also caps the dimension itself: a dimension of more rows than the
-        //   default (131072) gets no reductions.
+        // result bounds the hash table, but does not make a large scan cheap:
+        // `benefit::worthwhile` charges the scan's rows against the work the
+        // reduction saves, so a dimension of any size qualifies when its filter
+        // keeps few enough rows and the target is large enough to repay its scan.
         let max_rows = config.optimizer.hash_join_single_partition_threshold_rows;
-        if scan_rows > max_rows {
-            continue;
-        }
         let Some(rows) = row_count(source)? else {
             continue;
         };
@@ -919,6 +917,103 @@ mod tests {
             )?
             .is_none()
         );
+        Ok(())
+    }
+
+    /// A grouping of `fact_rows` rows of keys 0 to 199,999, joined with the dimension rows of
+    /// `dimension_rows` whose `kind` is 7, one in 20,000: whether a copy of their keys reduces the
+    /// grouped rows.
+    fn reduces_grouped_fact(dimension_rows: usize, fact_rows: usize) -> Result<bool> {
+        use datafusion::common::stats::Precision;
+        use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_expr::expressions::{Literal, binary};
+
+        let scan = |file: &str, rows: usize, columns: &[(&str, i64)]| {
+            let schema = Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .map(|(name, _)| Field::new(*name, DataType::Int64, true))
+                    .collect::<Vec<_>>(),
+            ));
+            let stats = Statistics {
+                num_rows: Precision::Exact(rows),
+                total_byte_size: Precision::Exact(rows * 8 * columns.len()),
+                column_statistics: columns
+                    .iter()
+                    .map(|&(_, high)| ColumnStatistics {
+                        min_value: Precision::Exact(ScalarValue::from(0i64)),
+                        max_value: Precision::Exact(ScalarValue::from(high)),
+                        null_count: Precision::Exact(0),
+                        ..ColumnStatistics::new_unknown()
+                    })
+                    .collect(),
+            };
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            )
+            .with_file(
+                PartitionedFile::new(file, (rows * 8) as u64)
+                    .with_statistics(Arc::new(stats.clone())),
+            )
+            .with_statistics(stats)
+            .build();
+            let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+            plan
+        };
+        let dimension = scan("d", dimension_rows, &[("id", 199_999), ("kind", 19_999)]);
+        let predicate = binary(
+            column(&dimension, 1),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::from(7i64))),
+            &dimension.schema(),
+        )?;
+        let dimension: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate, dimension)?);
+        let fact = scan("f", fact_rows, &[("id", 199_999)]);
+        let group: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(column(&fact, 0), "id".to_string())]),
+            vec![],
+            vec![],
+            Arc::clone(&fact),
+            fact.schema(),
+        )?);
+        let on = vec![(column(&dimension, 0), column(&group, 0))];
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            dimension,
+            group,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let plan = propagate(
+            join,
+            &ConfigOptions::default(),
+            &super::super::JoinReorderOptions::default(),
+        )?;
+        plan.exists(|node| {
+            Ok(node
+                .downcast_ref::<HashJoinExec>()
+                .is_some_and(|join| join.join_type() == &JoinType::RightSemi))
+        })
+    }
+
+    #[test]
+    fn a_dimension_of_any_size_reduces_a_fact_that_repays_its_scan() -> Result<()> {
+        // A dimension of more rows than a collected join builds from, of which the filter keeps
+        // 10, reduces 10 million grouped rows.
+        assert!(reduces_grouped_fact(200_000, 10_000_000)?);
+        // Scanning 200 million dimension rows to reduce the same grouping costs more than it
+        // saves.
+        assert!(!reduces_grouped_fact(200_000_000, 10_000_000)?);
         Ok(())
     }
 
