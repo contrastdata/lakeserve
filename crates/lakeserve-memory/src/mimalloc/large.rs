@@ -9,8 +9,8 @@
 //!
 //! A freed mapping waits for the purge delay for an allocation that fits in it, then returns to the
 //! OS at the next [`super::collect`]: a query that frees and allocates large buffers in turn reuses
-//! their pages rather than faulting them in again. Growing an allocation moves its pages
-//! (`mremap`) rather than copying them.
+//! their pages rather than faulting them in again, which [`reused_resident_bytes`] counts. Growing
+//! an allocation moves its pages (`mremap`) rather than copying them.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -27,6 +27,9 @@ static FLOOR: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// How long a freed mapping waits for reuse, in milliseconds: mimalloc's purge delay.
 static DELAY_MS: AtomicU64 = AtomicU64::new(1000);
+
+/// See [`reused_resident_bytes`].
+static REUSED: AtomicUsize = AtomicUsize::new(0);
 
 static MAPPINGS: Mutex<Mappings> = Mutex::new(Mappings::new());
 
@@ -56,6 +59,14 @@ pub fn large_allocation_ranges() -> Vec<(usize, usize)> {
     }
 }
 
+/// The bytes of the freed mappings that allocations have taken for reuse, as far as they were
+/// resident when taken, ever, wrapping around. A freed mapping is resident memory that no
+/// allocation accounts for until one takes it, which then holds it at no cost in memory: the
+/// memory governor takes it out of what it counts beyond the allocations.
+pub fn reused_resident_bytes() -> usize {
+    REUSED.load(Ordering::Relaxed)
+}
+
 pub(super) fn set_delay(milliseconds: i32) {
     DELAY_MS.store(u64::try_from(milliseconds).unwrap_or(0), Ordering::Relaxed);
 }
@@ -83,7 +94,11 @@ fn map_allocation(size: usize, zeroed: bool) -> Option<*mut u8> {
     // Pages reused are not zero: a zeroed allocation takes fresh ones, which fault in as zeros.
     let reused = if zeroed { None } else { lock().take(len) };
     let (start, len) = match reused {
-        Some((start, waiting)) => (start, os::shrink(start, waiting, len)),
+        Some((start, waiting)) => {
+            let kept = os::shrink(start, waiting, len);
+            REUSED.fetch_add(os::resident(start, kept), Ordering::Relaxed);
+            (start, kept)
+        }
         None => (os::map(len)?, len),
     };
     if lock().insert(start, len, Room::Within) {
@@ -346,6 +361,30 @@ mod os {
         // SAFETY: sysconf takes no pointers.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         usize::try_from(page).unwrap_or(4096)
+    }
+
+    /// The bytes of the `len` bytes at `start`, a mapping of this allocator's, that are resident.
+    pub(super) fn resident(start: usize, len: usize) -> usize {
+        // One byte a page, for this many pages at a time: nothing in the allocator may allocate.
+        const PAGES: usize = 4096;
+        let page = page();
+        let mut flags = [0u8; PAGES];
+        let mut resident = 0;
+        let mut at = start;
+        let end = start + len;
+        while at < end {
+            let chunk = (end - at).min(PAGES * page);
+            let pages = chunk.div_ceil(page);
+            // SAFETY: the range lies within a mapping of this allocator's, and `flags` holds a byte
+            // for each of its pages.
+            let done = unsafe { libc::mincore(at as *mut libc::c_void, chunk, flags.as_mut_ptr()) };
+            if done != 0 {
+                return resident;
+            }
+            resident += flags[..pages].iter().filter(|flag| **flag & 1 != 0).count() * page;
+            at += chunk;
+        }
+        resident
     }
 
     pub(super) fn round_to_page(size: usize) -> usize {
