@@ -1303,6 +1303,7 @@ mod tests {
     }
 
     /// A hash join of `build` and `probe` on their first columns, in `mode`, that fills `filter`.
+    #[expect(deprecated)]
     fn join_filling(
         build: &Arc<dyn ExecutionPlan>,
         probe: &Arc<dyn ExecutionPlan>,
@@ -1496,6 +1497,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(deprecated)]
     async fn producers_wait_for_a_partitioned_joins_filter_only_where_every_worker_builds_a_part() {
         let workers = [worker("a", 4), worker("b", 4)];
         let options = DistributedOptions::default();
