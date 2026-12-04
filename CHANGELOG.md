@@ -16,6 +16,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Without a block cache directory (`block_cache.disk.path = ""`), contiguous small Parquet pages
   that one read asks for together are fetched with one request instead of one each, which cuts
   the requests of a cold scan of files with large row groups by up to ten times.
+- A filter on a dimension of more than 131,072 rows, such as items of a few colours, reaches the
+  facts below an aggregation or a semi join, as it did for smaller dimensions, when reading the
+  dimension again costs less than the rows it removes. TPC-DS q64 at SF=100 ran 7x faster on its
+  first run, where it waited on which of two scans finished first.
 
 ## 0.2.0 (2026-12-03)
 
