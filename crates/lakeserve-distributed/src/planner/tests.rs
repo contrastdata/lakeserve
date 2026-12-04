@@ -839,6 +839,137 @@ fn scans_here_and_gathers(placed: &Arc<dyn ExecutionPlan>) -> (usize, usize) {
     (scans, gathers)
 }
 
+/// `SELECT a, count(a) FROM input GROUP BY a`, its partial counts hashed by `a` over
+/// `partitions` partitions, as a partitioned aggregation reads them.
+fn grouped_count_of(input: Arc<dyn ExecutionPlan>, partitions: usize) -> Arc<dyn ExecutionPlan> {
+    use datafusion::physical_plan::repartition::RepartitionExec;
+
+    let key = || -> Arc<dyn PhysicalExpr> { Arc::new(Column::new("a", 0)) };
+    let count = Arc::new(
+        AggregateExprBuilder::new(count_udaf(), vec![key()])
+            .schema(input.schema())
+            .alias("n")
+            .build()
+            .unwrap(),
+    );
+    let group = || PhysicalGroupBy::new_single(vec![(key(), "a".to_string())]);
+    let partial: Arc<dyn ExecutionPlan> = Arc::new(
+        AggregateExec::try_new(
+            AggregateMode::Partial,
+            group(),
+            vec![Arc::clone(&count)],
+            vec![None],
+            Arc::clone(&input),
+            input.schema(),
+        )
+        .unwrap(),
+    );
+    let hashed: Arc<dyn ExecutionPlan> = Arc::new(
+        RepartitionExec::try_new(
+            Arc::clone(&partial),
+            Partitioning::Hash(vec![key()], partitions),
+        )
+        .unwrap(),
+    );
+    Arc::new(
+        AggregateExec::try_new(
+            AggregateMode::FinalPartitioned,
+            group(),
+            vec![count],
+            vec![None],
+            hashed,
+            partial.schema(),
+        )
+        .unwrap(),
+    )
+}
+
+/// A small dimension joined to a large probe side that only an exchange splits, such as an
+/// aggregation by other keys: the stage that holds the join reads the dimension whole on every
+/// worker, and the probe side's scans are split between the workers below an exchange, rather
+/// than the one worker holding the dimension's only file running the whole probe side.
+#[tokio::test]
+async fn an_inner_join_splits_its_larger_side_between_the_workers() {
+    let workers = [worker("a", 4), worker("b", 4)].map(|mut worker| {
+        worker.address = format!("{}:1", worker.id);
+        worker
+    });
+    let options = DistributedOptions::default();
+    let mut planner = planner(&workers, &options).await;
+    let dimension = parquet_scan_of(files(&["dim.parquet"]), None);
+    // 1.75 GiB: within what every worker of a stage may read whole, so that only the choice of
+    // the side to repeat keeps the fact scan from being read whole.
+    let fact = fact_scan("fact", 7);
+    let (dimension_id, fact_id) = (node_id(&dimension), node_id(&fact));
+    let join: Arc<dyn ExecutionPlan> = Arc::new(
+        hash_join(
+            dimension,
+            grouped_count_of(fact, 8),
+            JoinType::Inner,
+            PartitionMode::CollectLeft,
+        )
+        .build()
+        .unwrap(),
+    );
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::clone(&join)));
+    assert!(planner.single_worker_plan(&plan).unwrap().is_none());
+    assert_eq!(
+        replicated_scans(&plan, 0),
+        HashSet::from([dimension_id]),
+        "only the dimension is read whole by every worker"
+    );
+    let placed = planner
+        .cut_checked(Arc::clone(&plan), &ConfigOptions::default())
+        .unwrap()
+        .unwrap();
+    assert!(coordinator_residue(&placed).unwrap().is_empty());
+    assert_eq!(scans_here_and_gathers(&placed).0, 0);
+    // The fact scan's files are split between the workers of its stage.
+    let Some(StagePlan::Intermediate { inputs, .. }) = planner.stage_plan(&join).unwrap() else {
+        panic!("the join runs above an exchange of the aggregation's input");
+    };
+    let [input] = inputs.as_slice() else {
+        panic!("one exchanged input");
+    };
+    let StagePlan::Leaf { partitioned, .. } = &input.input else {
+        panic!("the fact scan is a leaf stage");
+    };
+    let split: Vec<usize> = partitioned.iter().map(|scan| scan.node).collect();
+    assert_eq!(split, [fact_id]);
+    assert!(planner.place_leaf(partitioned).len() > 1);
+}
+
+/// A join that keeps its build side's rows has no other placement in a stage than splitting its
+/// build side and running its probe side whole on each worker, whatever their sizes.
+#[tokio::test]
+async fn a_join_that_keeps_its_build_side_splits_it_whatever_the_sizes() {
+    let workers = [worker("a", 4), worker("b", 4)].map(|mut worker| {
+        worker.address = format!("{}:1", worker.id);
+        worker
+    });
+    let options = DistributedOptions::default();
+    let mut planner = planner(&workers, &options).await;
+    for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
+        let dimension = parquet_scan_of(files(&["dim.parquet"]), None);
+        let dimension_id = node_id(&dimension);
+        let join: Arc<dyn ExecutionPlan> = Arc::new(
+            hash_join(
+                dimension,
+                grouped_count_of(fact_scan("fact", 7), 8),
+                join_type,
+                PartitionMode::CollectLeft,
+            )
+            .build()
+            .unwrap(),
+        );
+        let Some(StagePlan::Leaf { partitioned, .. }) = planner.stage_plan(&join).unwrap() else {
+            panic!("{join_type} splits its build side in a leaf stage");
+        };
+        let split: Vec<usize> = partitioned.iter().map(|scan| scan.node).collect();
+        assert_eq!(split, [dimension_id]);
+    }
+}
+
 /// A join of aggregations too large for every worker of a stage to read whole, as a cross
 /// join of several aggregating subqueries, stays here; each of its sides runs as a stage of
 /// its own, its build side as its probe side, and the coordinator reads no files.

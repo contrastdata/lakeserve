@@ -38,6 +38,12 @@ join:
   the workers report, and never below the byte threshold.
 - A selective dimension can also remove groups of a DISTINCT or grouping on its join keys before
   they are grouped.
+- A stage repeats an inner join's smaller input. When the probe side cannot be split in the
+  join's stage, as when it reads an exchange, the stage splits the build side and runs the probe
+  side whole on every worker only if the probe side reads no more bytes than the build side.
+  Otherwise the probe side's scans are split between the workers below the join. Joins that keep
+  their build side's rows (left, semi, anti), and builds that every worker would compute
+  differently, still split the build side.
 
 Pricing uses estimates. With `lakeserve.distributed.adaptive_join_distribution` (on), a large
 partitioned inner or right semi join evaluates its build side first and collects it if its rows
