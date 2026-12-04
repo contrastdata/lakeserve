@@ -454,7 +454,7 @@ fn pairs_between(graph: &JoinGraph, left: &LogicalPlan, right: &LogicalPlan) -> 
 
 /// Whether evaluating `expr` cannot fail on any row: columns, literals, casts that widen a number
 /// and sums, differences and products of decimals whose exact results fit 38 digits, or of floats.
-fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
+pub(super) fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(..) => true,
         // A literal's cast too: the facts the dimensions drop may be all the rows it would see.
