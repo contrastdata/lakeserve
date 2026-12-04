@@ -10,9 +10,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
   (Spark reading the rows as one partition), instead of the highest one, or the lowest string.
+- With adaptive compression (`write.parquet.adaptive-compression.enabled`, on by default), a text
+  column whose first batch holds few distinct values keeps the table's codec. It could be written
+  uncompressed, and when later rows filled its dictionary, its plain values were too: ClickBench's
+  `Title` came out up to 49% larger in some writes. Text that the codec barely shrinks even
+  plain, such as random tokens, is still written uncompressed.
 
 ### Faster
 
+- A whole-table copy (`CREATE TABLE ... AS SELECT * FROM t`, `INSERT INTO ... SELECT * FROM t`) of
+  an Iceberg table whose files hold separate ranges of a column keeps that order down to row
+  groups, also when its files are large next to the number of writers. Queries on the copy then
+  skip row groups on that column: on 400 million rows copied by 64 writers, each row group spans
+  about 2 million keys instead of 149 million.
 - On a cluster, an inner join whose probe side reads an exchange no longer runs the whole probe
   side on the workers that hold its build side's files. When the probe side is the larger input,
   its scans are split between all the workers and read where they are cached, instead of every
