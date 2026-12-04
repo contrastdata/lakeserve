@@ -18,6 +18,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- An aggregation of facts joined to a filtered dimension grouped by fixed-width columns and to a
+  dimension of strings, such as sales per customer name in one year, sums the facts per customer
+  and year before it joins the customers, as it did when no dimension was filtered: the strings
+  are grouped once per customer instead of once per sale.
 - A whole-table copy (`CREATE TABLE ... AS SELECT * FROM t`, `INSERT INTO ... SELECT * FROM t`) of
   an Iceberg table whose files hold separate ranges of a column keeps that order down to row
   groups, also when its files are large next to the number of writers. Queries on the copy then
