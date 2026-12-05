@@ -18,10 +18,10 @@ impl RemoteExecutionCodec {
     pub(super) fn decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
         // Coordinator-local tasks do not have the worker's default function registry.
         // Empty definitions use the same built-ins as a default DataFusion session.
-        if buf.is_empty() {
-            if let Some(udf) = DEFAULT_FUNCTIONS.get(name) {
-                return Ok(Arc::clone(udf));
-            }
+        if buf.is_empty()
+            && let Some(udf) = DEFAULT_FUNCTIONS.get(name)
+        {
+            return Ok(Arc::clone(udf));
         }
         let udf = ExtendedScalarUdf::decode(buf)
             .map_err(|e| plan_datafusion_err!("failed to decode udf: {e}"))?;

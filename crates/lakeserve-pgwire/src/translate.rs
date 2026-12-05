@@ -1060,8 +1060,7 @@ fn explain_options(tokens: &[Token<'_>]) -> Result<Option<(&'static str, usize)>
     };
     let mut analyze = false;
     let mut verbose = false;
-    let start;
-    if tokens.get(1).is_some_and(|t| t.kind == Kind::LeftParen) {
+    let start = if tokens.get(1).is_some_and(|t| t.kind == Kind::LeftParen) {
         let close = matching(tokens, 1)
             .ok_or_else(|| PgError::syntax("unbalanced parentheses after EXPLAIN"))?;
         let mut k = 2;
@@ -1130,7 +1129,7 @@ fn explain_options(tokens: &[Token<'_>]) -> Result<Option<(&'static str, usize)>
             }
             k = value_end + 1;
         }
-        start = close + 1;
+        close + 1
     } else {
         // `EXPLAIN [ANALYZE] [VERBOSE] statement`.
         let mut k = 1;
@@ -1148,8 +1147,8 @@ fn explain_options(tokens: &[Token<'_>]) -> Result<Option<(&'static str, usize)>
         if k == 1 || (k == 2 && !analyze) {
             return Ok(None);
         }
-        start = k;
-    }
+        k
+    };
     Ok(Some((
         match (analyze, verbose) {
             (true, _) => "EXPLAIN ANALYZE ",
