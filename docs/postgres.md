@@ -20,8 +20,16 @@ for the server's default database, and so does a database named like the user wh
 exist (libpq names it when the client gives none). Any other database that does not exist is
 refused with `3D000`.
 
+The database is selected before the settings of the startup packet and of `options` (such as
+`options='-c search_path=analytics'`) are applied, so a `search_path` there has the last word.
+A setting that is not valid, or not known, fails the startup with its SQLSTATE, as in PostgreSQL.
+
 Each connection is one Lakeserve session: what `USE`, `SET` and temporary views change lasts
-until it closes.
+until it closes. A connection whose session the server closed is ended with `57P01` rather than
+continued in a new, empty session.
+
+The endpoint speaks protocol 3.0. A client that asks for 3.2 (libpq 18 with
+`max_protocol_version=3.2`) is told so and continues with 3.0.
 
 | Client | Notes |
 |---|---|
@@ -43,8 +51,9 @@ the other endpoints' and refused with `28P01`.
 
 | Setting | Default | Meaning | Status |
 |---|---|---|---|
-| `pg.password_auth` | `scram` | `scram` for SCRAM-SHA-256; `password` to take the password in clear, for old clients without SCRAM. Use `password` only with TLS. | Experimental |
-| `pg.max_connections` | `256` | The most PostgreSQL connections open at once; more are refused with `53300`. | Experimental |
+| `pg.password_auth` | `scram` | `scram` for SCRAM-SHA-256; `password` to take the password in clear, for old clients without SCRAM. The password in clear is taken only over TLS or from a loopback address; other clients are refused with `28000` before they send it. | Experimental |
+| `pg.max_connections` | `256` | The most PostgreSQL connections open at once, which `SHOW max_connections` reports; more are refused with `53300`, after TLS for clients that ask for it. Cancel requests need no place, so they work when every place is taken. | Experimental |
+| `pg.require_tls` | `false` | Refuse clients that do not connect over TLS, with `28000`. Needs `--pg-tls-cert` and `--pg-tls-key`. | Experimental |
 
 > **The password file is a credential for PostgreSQL clients.** SCRAM's server key is derived from
 > the same PBKDF2-SHA256 hash that the password file holds, so anyone who can read that file can
@@ -97,17 +106,27 @@ Statements fail with `0A000` (feature not supported) for what Lakeserve has no e
 `RETURNING`, `INSERT ... ON CONFLICT` (use `MERGE INTO`), `SELECT ... FOR UPDATE`, `CREATE INDEX`,
 sequences, triggers, user-defined types, roles, `GRANT`, PL/pgSQL (`DO`, `CREATE FUNCTION ...
 LANGUAGE`), temporary tables (use `CREATE TEMPORARY VIEW`), cursors (`DECLARE`), `LISTEN` and
-`NOTIFY`, `COPY`, `PREPARE` and `EXECUTE` in SQL (drivers' prepared statements work), two-phase
-commit and the function call protocol.
+`NOTIFY`, `COPY`, `PREPARE` and `EXECUTE` in SQL (drivers' prepared statements work), savepoints,
+two-phase commit and the function call protocol.
+
+A prepared statement keeps the result types that describing it told the client. If what it reads
+changes so that an execution would return other types, as when a table is replaced, the execution
+fails with `0A000` (`cached plan must not change result type`) before sending any row; prepare it
+again. Describing a statement never runs it, `EXPLAIN ANALYZE` included; only a command that lists
+something, such as `SHOW TABLES`, runs to tell its columns. A connection keeps at most 10,000 named
+prepared statements and 1,000 open portals (`54000` past them), and parameters are numbered `$1` to
+`$65535` (`42P02` otherwise).
 
 ### Transactions
 
 Lakeserve commits each write as it runs, with Iceberg's optimistic concurrency. `BEGIN`, `COMMIT`
 and `ROLLBACK` are accepted so that drivers and ORMs work, and a transaction block may hold any
 number of reads and **one** write; a second write fails with `0A000` instead of committing apart
-from the first. `ROLLBACK` after a write warns that it was already committed. Several writes in
-one simple query fail the same way. After an error, a block refuses statements with `25P02` until
-`ROLLBACK`, as in PostgreSQL.
+from the first. A write is told by what Lakeserve parses, so `WITH ... INSERT` counts as one.
+`ROLLBACK` after a write warns that it was already committed. Several writes in one simple query
+fail the same way. After an error, a block refuses statements with `25P02` until `ROLLBACK`, as in
+PostgreSQL. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` fail with `0A000`: there is nothing a savepoint
+could roll back to. The end of a transaction closes its portals, as PostgreSQL's does.
 
 ### Affected rows
 
@@ -126,7 +145,9 @@ change nothing. These change behaviour:
 | Setting | Effect |
 |---|---|
 | `TimeZone` | The session's time zone (`spark.sql.session.timeZone`), and the zone `timestamptz` values are written in. |
-| `statement_timeout` | Cancels a statement that runs longer, with `57014`. `0` turns it off. |
+| `statement_timeout` | Cancels a statement that runs longer, with `57014`, including the planning of a `Parse` or `Describe`. `0` turns it off. |
+| `idle_in_transaction_session_timeout` | Closes a connection that waits longer than this inside a transaction block, with `25P03`. `0` (the default) turns it off. |
+| `idle_session_timeout` | Closes a connection that waits longer than this outside a transaction block, with `57P05`. `0` (the default) turns it off. |
 | `search_path` | Its first schema other than `public` and `pg_catalog` becomes the current database. |
 
 ### Cancellation
@@ -135,6 +156,10 @@ A cancel request (`Ctrl-C` in `psql`, `pg_cancel_backend`-style client calls) st
 that the connection runs and fails it with `57014`. A cancelled write may still commit if it was
 already committing, as with any write that stops partway; see
 [Consistency and durability](consistency.md).
+
+A client that goes away without terminating, as when its process is killed, has the statement it
+runs stopped at once, and its session closed, rather than when the statement would next send rows.
+A connection reads at most 1 MiB of pipelined messages ahead of the one it handles.
 
 ## Types
 
