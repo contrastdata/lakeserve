@@ -17,6 +17,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   uncompressed, and when later rows filled its dictionary, its plain values were too: ClickBench's
   `Title` came out up to 49% larger in some writes. Text that the codec barely shrinks even
   plain, such as random tokens, is still written uncompressed.
+- A filter on a floating-point column no longer returns NaN rows that it rejects when every other
+  value of the file passes it, such as `x < 5` over a file of 1.0, NaN and 2.0. With
+  `parquet.adaptive_row_filters` (on by default), the scan skipped such a filter, which the file's
+  bounds seemed to prove for every row, but Parquet's bounds leave out NaN.
+- A `>`, `>=` or `<>` filter on a floating-point column no longer loses NaN rows of a file, row
+  group or page whose other values fail it, such as `x > 5` over a row group of 1.0 and NaN.
+  Parquet's bounds leave out NaN, which orders above every value, so the scan skipped the rows by
+  their bounds. These filters now skip nothing by the bounds of a floating-point column; `<`, `<=`
+  and `=` still do.
 
 ### Added
 
@@ -38,6 +47,24 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- `date_add`, `date_sub`, `add_days`, `add_months` and `add_years` with a count from an integer
+  column add it as a number instead of making an interval from text for each row:
+  `date_add(DATE '1970-01-01', x)` over 10 million rows took as long as `date_from_unix_date(x)`,
+  0.01 s more than reading `x`, where it took 3.3 s more. A count of days whose sum overflows an
+  `INT` wraps, as in Spark, where it failed with "Date arithmetic overflow".
+- Iceberg files whose columns are stored narrower than the table's type, in another order or under
+  other names, such as Snowflake's (a `NUMBER` key of `decimal(38, 0)` stored in the fewest digits
+  its values take), keep the optimizations that read their Parquet statistics: a join's keys rule
+  out their row groups, a top-N bounds the pages its parts read, and a scan in parts reads only
+  the pages its filter keeps. These were skipped unless a file's column had the table's exact type
+  and place. Bounds are read as the scan reads the column, by field ID, and widened to the
+  table's type where the widening keeps values and order.
+- An aggregate over an inner join whose inputs both have many rows per join key, as in
+  `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
+  aggregates each input by its join key first and multiplies each side's sums and counts by the
+  other side's count, where statistics show the join would make many more rows than its inputs
+  hold. That query on 6 million and 3.6 million rows of 1,000 keys ran in 30 ms instead of 62 s.
+  Sums of `BIGINT` columns are aggregated below joins as other sums are.
 - An aggregation of facts joined to a filtered dimension grouped by fixed-width columns and to a
   dimension of strings, such as sales per customer name in one year, sums the facts per customer
   and year before it joins the customers, as it did when no dimension was filtered: the strings

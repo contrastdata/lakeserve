@@ -1703,16 +1703,28 @@ async fn the_pass_is_off_by_default_and_skips_joins_that_keep_probe_rows() {
 /// A file of four row groups of 100 keys each, 0..400, its footer in `ctx`'s metadata cache
 /// if `cached`, as units of one row group each.
 async fn row_group_units(ctx: &SessionContext, cached: bool) -> Vec<PartitionedFile> {
-    use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
-    use datafusion::parquet::file::properties::WriterProperties;
     let k: ArrayRef = Arc::new(Int64Array::from_iter_values(0..400));
     let batch = RecordBatch::try_from_iter([("k", k)]).unwrap();
+    let bounds = (ScalarValue::Int64(Some(0)), ScalarValue::Int64(Some(399)));
+    row_group_units_of(ctx, cached, &batch, bounds).await
+}
+
+/// A file of `batch` in four row groups of 100 rows each, its footer in `ctx`'s metadata cache
+/// if `cached`, as units of one row group each, which the file's `bounds` of the key bound.
+async fn row_group_units_of(
+    ctx: &SessionContext,
+    cached: bool,
+    batch: &RecordBatch,
+    bounds: (ScalarValue, ScalarValue),
+) -> Vec<PartitionedFile> {
+    use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
+    use datafusion::parquet::file::properties::WriterProperties;
     let mut bytes = vec![];
     let properties = WriterProperties::builder()
         .set_max_row_group_row_count(Some(100))
         .build();
     let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
-    writer.write(&batch).unwrap();
+    writer.write(batch).unwrap();
     writer.close().unwrap();
     let store = Arc::new(InMemory::new());
     let size = bytes.len() as u64;
@@ -1746,7 +1758,13 @@ async fn row_group_units(ctx: &SessionContext, cached: bool) -> Vec<PartitionedF
     let offsets: Vec<i64> = groups.iter().map(|g| g.offset).collect();
     let metadata = Arc::new(ParquetScanMetadata {
         row_groups: groups,
-        columns: vec!["k".to_string()].into(),
+        columns: batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>()
+            .into(),
     });
     (0..4)
         .map(|index| {
@@ -1757,8 +1775,8 @@ async fn row_group_units(ctx: &SessionContext, cached: bool) -> Vec<PartitionedF
                 num_rows: Precision::Exact(400),
                 total_byte_size: Precision::Absent,
                 column_statistics: vec![ColumnStatistics {
-                    min_value: Precision::Inexact(ScalarValue::Int64(Some(0))),
-                    max_value: Precision::Inexact(ScalarValue::Int64(Some(399))),
+                    min_value: Precision::Inexact(bounds.0.clone()),
+                    max_value: Precision::Inexact(bounds.1.clone()),
                     ..ColumnStatistics::new_unknown()
                 }],
             })));
@@ -1769,6 +1787,77 @@ async fn row_group_units(ctx: &SessionContext, cached: bool) -> Vec<PartitionedF
             unit
         })
         .collect()
+}
+
+#[tokio::test]
+async fn row_groups_of_keys_stored_narrower_are_dropped_by_their_bounds() {
+    use datafusion::arrow::array::Decimal128Array;
+    use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+    // As Snowflake writes an Iceberg table: a `NUMBER` key of `decimal(38, 0)` in the fewest
+    // digits its values take, after a column the table places later, under another name,
+    // matched by field ID.
+    let with_id = |field: Field, id: &str| {
+        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into())
+    };
+    let comment: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..400).map(|i| format!("a comment longer than sixteen bytes {i}")),
+    ));
+    let key: ArrayRef = Arc::new(
+        Decimal128Array::from_iter_values(0..400)
+            .with_precision_and_scale(8, 0)
+            .unwrap(),
+    );
+    let written = Arc::new(Schema::new(vec![
+        with_id(Field::new("O_COMMENT", DataType::Utf8, false), "9"),
+        with_id(
+            Field::new("O_ORDERKEY", key.data_type().clone(), false),
+            "1",
+        ),
+    ]));
+    let batch = RecordBatch::try_new(written, vec![comment, key]).unwrap();
+    let ctx = context(&[]);
+    let decimal = |value: i128| ScalarValue::Decimal128(Some(value), 38, 0);
+    let units = row_group_units_of(&ctx, true, &batch, (decimal(0), decimal(399))).await;
+    let table = Arc::new(Schema::new(vec![with_id(
+        Field::new("o_orderkey", DataType::Decimal128(38, 0), true),
+        "1",
+    )]));
+    let config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::local_filesystem(),
+        Arc::new(ParquetSource::new(Arc::clone(&table))),
+    )
+    .with_file_groups(vec![FileGroup::new(units)])
+    .build();
+    let keys: ArrayRef = Arc::new(
+        Decimal128Array::from(vec![Some(150), Some(160), Some(399)])
+            .with_precision_and_scale(38, 0)
+            .unwrap(),
+    );
+    let set = KeySet::try_new(&DataType::Decimal128(38, 0), &[keys])
+        .unwrap()
+        .unwrap();
+    let tests = vec![KeyTest {
+        column: 0,
+        name: "o_orderkey".to_string(),
+        set: Arc::new(set),
+    }];
+    let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+    let mut levels = RowGroupBounds::new(cache.as_ref());
+    let (pruned, counts) = prune_scan(&config, &tests, false, Some(&mut levels));
+    let mut ranges: Vec<i64> = pruned
+        .unwrap()
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .map(|u| u.range.as_ref().unwrap().start)
+        .collect();
+    ranges.sort();
+    let units: Vec<i64> = config.file_groups[0]
+        .iter()
+        .map(|u| u.range.as_ref().unwrap().start)
+        .collect();
+    assert_eq!(ranges, vec![units[1], units[3]]);
+    assert_eq!((counts.by_bounds, counts.by_row_groups), (0, 2));
 }
 
 #[tokio::test]
