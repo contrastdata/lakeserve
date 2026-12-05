@@ -37,6 +37,19 @@ const MAX_INDEX_BYTES: usize = 8 << 20;
 /// The frequent items sketches of a statistics file, by the field ID of their column.
 pub(crate) type FrequentItems = HashMap<i32, ColumnSketch>;
 
+/// Values of a column with the rows of a table that hold each.
+pub(crate) type ColumnValues = Arc<[(ScalarValue, f64)]>;
+
+/// The frequent items sketches of a snapshot's columns, with the snapshot's rows for each row the
+/// statistics were taken of, and the values of those columns that planning asked for, decoded
+/// once for every copy of the scan.
+#[derive(Debug)]
+pub(crate) struct FrequentColumns {
+    sketches: Arc<FrequentItems>,
+    scale: f64,
+    decoded: std::sync::Mutex<HashMap<i32, Option<ColumnValues>>>,
+}
+
 /// A frequent items sketch of a column, and every how many values it counted one.
 #[derive(Debug)]
 pub(crate) struct ColumnSketch {
@@ -84,6 +97,96 @@ impl FrequencyStatistics {
 }
 
 impl IcebergScan {
+    /// Reads the frequent items sketches of the snapshot's columns from its statistics file, if it
+    /// has one, for [`IcebergScan::column_frequent_values`]: the values that each holds most
+    /// often, which estimates of joins take where a few keys hold many of a table's rows. The
+    /// metadata cache keeps them for the queries after. Statistics that cannot be read leave the
+    /// scan without them.
+    pub(crate) async fn load_frequent_values(&mut self, session: &dyn Session) {
+        let Some(statistics) = self.frequency_statistics.clone() else {
+            return;
+        };
+        let sketches = async {
+            let cache = self.metadata_cache(session).ok()?;
+            if let Some(sketches) = cache.frequent_items(&statistics.path) {
+                return Some(sketches);
+            }
+            let url = Url::parse(&self.table_uri).ok()?;
+            let store = get_object_store_from_session(session, &url).ok()?;
+            let store_ctx = StoreContext::new(store, &url).ok()?;
+            match read_frequent_items(&store_ctx, &statistics).await {
+                Ok(sketches) => {
+                    let sketches = Arc::new(sketches);
+                    cache.insert_frequent_items(statistics.path.clone(), Arc::clone(&sketches));
+                    Some(sketches)
+                }
+                Err(error) => {
+                    log::warn!(
+                        "cannot read the frequent values in {}: {error}",
+                        statistics.path
+                    );
+                    None
+                }
+            }
+        }
+        .await;
+        let Some(sketches) = sketches else {
+            return;
+        };
+        let Some(table_rows) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.summary.additional_properties.get("total-records"))
+            .and_then(|rows| rows.parse::<u64>().ok())
+        else {
+            return;
+        };
+        // The snapshot's rows may since have outgrown those the statistics were taken of.
+        let scale = table_rows as f64 / statistics.rows.max(1) as f64;
+        self.frequent_items = Some(Arc::new(FrequentColumns {
+            sketches,
+            scale,
+            decoded: Default::default(),
+        }));
+    }
+
+    /// The values of column `name` of the snapshot that its statistics count among the most
+    /// frequent, with the rows of the snapshot that hold each, once
+    /// [`IcebergScan::load_frequent_values`] read their sketch.
+    pub fn column_frequent_values(&self, name: &str) -> Option<ColumnValues> {
+        let columns = self.frequent_items.as_ref()?;
+        let field = self.arrow_schema.field_with_name(name).ok()?;
+        let field_id = iceberg_field_id(field).ok().flatten()?;
+        if let Ok(decoded) = columns.decoded.lock()
+            && let Some(values) = decoded.get(&field_id)
+        {
+            return values.clone();
+        }
+        let values = self.decode_frequent_values(columns, field_id);
+        if let Ok(mut decoded) = columns.decoded.lock() {
+            decoded.insert(field_id, values.clone());
+        }
+        values
+    }
+
+    /// The frequent values of field `field_id` that `columns` count, with the rows of the
+    /// snapshot that hold each by the sketch's estimates: it counted every `stride`-th value.
+    fn decode_frequent_values(
+        &self,
+        columns: &FrequentColumns,
+        field_id: i32,
+    ) -> Option<ColumnValues> {
+        let ColumnSketch { sketch, stride } = columns.sketches.get(&field_id)?;
+        let name = &self.schema.field_by_id(field_id)?.name;
+        let frequent = self
+            .frequent_values(field_id, name, sketch, true)?
+            .into_iter()
+            .filter(|(value, _)| !value.is_null())
+            .map(|(value, count)| (value, count as f64 * *stride as f64 * columns.scale))
+            .collect::<Arc<[_]>>();
+        (!frequent.is_empty()).then_some(frequent)
+    }
+
     /// The snapshot frequencies for a logical predicate even when manifest
     /// bounds prove it for every file and the Parquet scan drops it.
     pub async fn filter_value_frequencies(
@@ -155,7 +258,7 @@ impl IcebergScan {
             let Some(ColumnSketch { sketch, stride }) = sketches.get(&field_id) else {
                 continue;
             };
-            let Some(frequent) = self.frequent_values(field_id, &name, sketch) else {
+            let Some(frequent) = self.frequent_values(field_id, &name, sketch, false) else {
                 continue;
             };
             let files = match self
@@ -185,12 +288,14 @@ impl IcebergScan {
     }
 
     /// The values that `sketch` counted in column `name` at least as often as its error, as values
-    /// of the column's type, with their counts.
+    /// of the column's type, with their counts: the least each may have, or with `estimated`, the
+    /// sketch's estimates of them.
     fn frequent_values(
         &self,
         field_id: i32,
         name: &str,
         sketch: &FrequentItemsSketch<ValueBytes>,
+        estimated: bool,
     ) -> Option<Vec<(ScalarValue, u64)>> {
         let field = self.schema.field_by_id(field_id)?;
         let Type::Primitive(primitive) = field.field_type.as_ref() else {
@@ -205,7 +310,12 @@ impl IcebergScan {
                 let value = to_scalar(&Literal::Primitive(literal), field.field_type.as_ref())
                     .and_then(|value| value.cast_to(data_type))
                     .ok()?;
-                Some((value, row.lower_bound()))
+                let count = if estimated {
+                    row.estimate()
+                } else {
+                    row.lower_bound()
+                };
+                Some((value, count))
             })
             .collect()
     }

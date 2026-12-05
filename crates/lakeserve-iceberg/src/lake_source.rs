@@ -1677,11 +1677,12 @@ pub(crate) async fn build_iceberg_scan(
         .execution
         .parquet
         .schema_force_view_types;
-    let scan = table
+    let mut scan = table
         .new_scan(&read.options)?
         .with_string_views(string_views)
         .with_scoped_read(scoped);
     scan.load_snapshot_early(ctx);
+    scan.load_frequent_values(ctx).await;
     Ok(Arc::new(scan))
 }
 
