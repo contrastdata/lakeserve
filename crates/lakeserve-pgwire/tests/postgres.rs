@@ -404,9 +404,7 @@ fn sessions_transactions_portals_and_cancellation_behave_as_postgresql() {
                     token.cancel_query(NoTls).await.unwrap();
                 });
                 let error = client
-                    .simple_query(
-                        "SELECT sum(a.id * b.id) FROM range(1000000) a CROSS JOIN range(1000000) b",
-                    )
+                    .simple_query("SELECT sum(id) FROM range(1000000000000)")
                     .await
                     .unwrap_err();
                 assert_eq!(code(&error), SqlState::QUERY_CANCELED, "{error:?}");
@@ -418,9 +416,7 @@ fn sessions_transactions_portals_and_cancellation_behave_as_postgresql() {
                     .await
                     .unwrap();
                 let error = client
-                    .simple_query(
-                        "SELECT sum(a.id * b.id) FROM range(1000000) a CROSS JOIN range(1000000) b",
-                    )
+                    .simple_query("SELECT sum(id) FROM range(1000000000000)")
                     .await
                     .unwrap_err();
                 assert_eq!(code(&error), SqlState::QUERY_CANCELED, "{error:?}");
