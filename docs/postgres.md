@@ -27,6 +27,9 @@ health check such as `SHOW server_version`, or room in the admission settings.
 The database is selected before the settings of the startup packet and of `options` (such as
 `options='-c search_path=analytics'`) are applied, so a `search_path` there has the last word.
 A setting that is not valid, or not known, fails the startup with its SQLSTATE, as in PostgreSQL.
+A dotted name other than a time zone's, such as `-c lakeserve.reuse.enabled=false` or
+`-c spark.sql.ansi.enabled=true`, is set in the session's engine configuration as `SET` sets it,
+and `DISCARD ALL` sets it again.
 
 Each connection is one Lakeserve session: what `USE`, `SET` and temporary views change lasts
 until it closes. The connection holds its session open: neither `spark.session_timeout_secs` nor
@@ -83,7 +86,7 @@ logins with `28000`; Spark Connect, HTTP and `pg.password_auth = "password"` wor
 | Setting | Default | Meaning | Status |
 |---|---|---|---|
 | `pg.password_auth` | `scram` | `scram` for SCRAM-SHA-256; `password` to take the password in clear and check it against the password file, for old clients without SCRAM or a password file without a SCRAM file. The password in clear is taken only over TLS or from a loopback address; other clients are refused with `28000` before they send it. A password in clear is throttled as the other endpoints' passwords are: one accepted before is still taken while others are throttled. | Experimental |
-| `pg.max_connections` | `256` | The most PostgreSQL connections open at once, which `SHOW max_connections` reports; more are refused with `53300`, after TLS for clients that ask for it. Beyond them, 64 more connections may be starting up (TLS, startup, authentication); a client that starts in clear when those places are taken is refused with `53300` too, and one that asks for TLS is disconnected. A connection must send its first packet within 10 seconds. Cancel requests need no place of either kind, so they work when every place is taken. | Experimental |
+| `pg.max_connections` | `256` | The most PostgreSQL connections open at once, which `SHOW max_connections` reports; more are refused with `53300`, after TLS for clients that ask for it. Beyond them, 64 more connections may be starting up (TLS, startup, authentication); a client that starts in clear when those places are taken is refused with `53300` too, and one that asks for TLS is disconnected. A connection must send its first packet within 10 seconds. Cancel requests sent in clear need no place of either kind, so they work when every place is taken. A client that asks for TLS when those places are taken gets one of 16 more, kept for cancel requests in TLS: it must finish its handshake and send its cancel request within 5 seconds, and one that starts up there is refused with `53300`. | Experimental |
 | `pg.require_tls` | `false` | Refuse clients that do not connect over TLS, with `28000`. Needs `--pg-tls-cert` and `--pg-tls-key`. Cancel requests must then come over TLS too (libpq 17 and later, and drivers that cancel over the connection's own encryption): one sent in clear is ignored, as it would expose the connection's cancel key. | Experimental |
 
 SCRAM with channel binding (`SCRAM-SHA-256-PLUS`) is not offered; libpq's default,
@@ -151,8 +154,9 @@ the `RETURNING` clause, `INSERT ... ON CONFLICT` (use `MERGE INTO`), `SELECT ...
 sequences, triggers, user-defined types, roles, `GRANT`, PL/pgSQL (`DO`, `CREATE FUNCTION ...
 LANGUAGE`), temporary tables, `LOCAL` and `GLOBAL` ones included (use `CREATE TEMPORARY VIEW`), cursors (`DECLARE`), `LISTEN` and
 `NOTIFY`, `COPY`, `PREPARE` and `EXECUTE` in SQL (drivers' prepared statements work),
-two-phase commit and the function call protocol. `CLOSE ALL` and `UNLISTEN *`, which drivers send
-to reset a pooled connection, succeed and do nothing, as there is nothing for them to close.
+two-phase commit and the function call protocol. `CLOSE ALL`, which drivers send to reset a
+pooled connection, closes the connection's portals, named ones of the extended protocol included,
+as in PostgreSQL; `UNLISTEN *` succeeds and does nothing, as nothing listens.
 Advisory locks (`pg_advisory_lock`, `pg_try_advisory_lock` and their `xact` and `unlock`
 variants) fail with `0A000`; `pg_advisory_unlock_all()`, which asyncpg's pool sends when it
 releases a connection, does nothing, as the session holds no advisory lock.
@@ -213,15 +217,29 @@ and a value longer than 64 KiB fails. `client_encoding` must name UTF8, compared
 digits alone as PostgreSQL compares it, so `'utf-8'` with its quotes is UTF8. `RESET` returns a setting to
 the value the client connected with, as in PostgreSQL. `RESET ALL` resets every setting;
 `DISCARD ALL` also replaces the session in Lakeserve, dropping its temporary views, Spark settings
-and prepared statements, and returns to the database the connection started in. A change of the
-current database or time zone takes effect in Lakeserve before the setting does: a `SET` that
-fails or is cancelled leaves the setting as it was. `DISCARD TEMP` fails with `0A000`, as does
-`RESET` without a name, which in Spark would reset its settings and the session's time zone with
-them. These change behaviour:
+and prepared statements, and returns to the database the connection started in; as in PostgreSQL,
+it fails with `25001` inside a transaction block, the implicit one of a query of several
+statements included. `DISCARD TEMP` drops the session's temporary views, its only temporary
+objects (global temporary views stay), and succeeds when there are none, so pool resets such as
+Npgsql's work; prepared statements stay. `DISCARD PLANS` and `DISCARD SEQUENCES` succeed and
+change nothing, as Lakeserve plans each statement as it runs and has no sequences.
+`plan_cache_mode`, `default_tablespace` (empty or `pg_default`), `temp_tablespaces`,
+`default_table_access_method` (`heap` only) and a few other settings that tools read are taken
+and change nothing; other values fail with `22023`, as in PostgreSQL.
+
+A change of the current database or time zone takes effect in Lakeserve before the setting does:
+a `SET` that fails or is cancelled leaves the setting as it was. `USE` changes the current
+database as a `SET search_path` would for transactions: a block that rolls back returns to the
+database current when it began. If the end of a transaction cannot return Lakeserve's session to
+the database or time zone its settings name, as when another connection dropped that database,
+the settings are restored and reported all the same, each of the two is set on its own, and
+every statement but a session command fails with the error until it can be set, for example by
+`SET search_path` to a database that exists. `RESET` without a name fails with `0A000`, as in
+Spark it would reset its settings and the session's time zone with them. These change behaviour:
 
 | Setting | Effect |
 |---|---|
-| `TimeZone` | The session's time zone (`spark.sql.session.timeZone`), and the zone `timestamptz` values are written in. A connection starts in the server's time zone, as a Lakeserve session does, or in the zone its startup packet names, and Lakeserve's session takes it before the client is in. `SET spark.sql.session.timeZone = ...` sets `TimeZone`, so that the two always agree. |
+| `TimeZone` | The session's time zone (`spark.sql.session.timeZone`), and the zone `timestamptz` values are written in. A connection starts in the server's time zone, as a Lakeserve session does, or in the zone its startup packet names, and Lakeserve's session takes it before the client is in. `SET spark.sql.session.timeZone = ...` and `SET datafusion.execution.time_zone = ...` set `TimeZone`, and `RESET` of either resets it, so that they always agree and are undone with it. |
 | `statement_timeout` | Cancels a statement that runs longer, with `57014`, including the planning of a `Parse` or `Describe`. `0` turns it off. |
 | `idle_in_transaction_session_timeout` | Closes a connection that waits longer than this inside a transaction block, with `25P03`. `0` (the default) turns it off. |
 | `idle_session_timeout` | Closes a connection that waits longer than this outside a transaction block, with `57P05`. `0` (the default) turns it off. |
@@ -246,16 +264,19 @@ Errors in the extended protocol are sent at once, so a client that sends `Flush`
 asyncpg and postgres.js do, receives them before its `Sync`. A `Parse` that does not parse fails
 with `42601` at once; a `Parse` of the unnamed statement first drops the previous one, so a failed
 `Parse` leaves nothing to bind. A table that does not exist is reported when the statement is
-described or run.
+described or run: `Parse` checks the statement's syntax but does not plan it, which would plan
+every statement once more than its `Describe` and `Execute` do.
 
 When the server stops (SIGINT or SIGTERM), the endpoint takes no more connections and lets the
 statements that run finish for `spark.shutdown_grace_secs`, as Spark Connect and HTTP do, including
 statements answered by the endpoint itself such as catalog queries. A connection that starts a new
-statement meanwhile is closed with `FATAL 57P01`. The server then interrupts the rest, which fail
+statement meanwhile is closed with `FATAL 57P01`, including the first `Execute` of a portal bound
+before the server was told to stop, and the statements of a simple query after the one running. The server then interrupts the rest, which fail
 with `57014`, and closes every connection with `FATAL 57P01`. See [stopping](cli.md#stopping).
 
-Failed statements are logged at `info` with their SQLSTATE and, for simple queries, their text
-(its first 1,000 characters).
+Failed statements are logged at `info` with their SQLSTATE and, for simple queries, their first
+keyword, never their text, which may hold secrets such as storage credentials; the error message
+is logged at `debug`.
 
 ## Types
 
