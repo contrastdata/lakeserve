@@ -4712,6 +4712,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakeserve-maintenance"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "log",
+ "rand 0.10.3",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "lakeserve-memory"
 version = "0.2.0"
 dependencies = [
