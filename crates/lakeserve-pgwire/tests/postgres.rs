@@ -1864,10 +1864,10 @@ fn statements_keep_their_shapes_results_and_transactions() {
                 );
                 client.batch_execute("ROLLBACK").await.unwrap();
 
-                // A value that cannot be encoded fails its statement, and leaves the
-                // connection in step.
+                // A value that cannot be encoded, a date past PostgreSQL's range, fails its
+                // statement, and leaves the connection in step.
                 let error = client
-                    .simple_query("SELECT date_from_unix_date(100000000)")
+                    .simple_query("SELECT date_from_unix_date(2147483647)")
                     .await
                     .unwrap_err();
                 assert!(error.code().is_some(), "{error:?}");
