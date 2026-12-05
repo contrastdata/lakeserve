@@ -6641,6 +6641,7 @@ mod tests {
             names: &names,
             needs: RefCell::new(Vec::new()),
             needed: RefCell::new(HashSet::new()),
+            sleeps: RefCell::new(0),
         };
         let bind = |sql: &str| query::bind(&query::parse(sql).unwrap(), &source, &[]);
         for sql in [
