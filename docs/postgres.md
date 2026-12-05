@@ -227,10 +227,17 @@ them. These change behaviour:
 | `idle_session_timeout` | Closes a connection that waits longer than this outside a transaction block, with `57P05`. `0` (the default) turns it off. |
 | `search_path` | Its first schema other than `public` and `pg_catalog` becomes the current database; a path without one, and `RESET search_path`, return to the database the connection started in. If the database does not exist, the setting keeps its value. A quoted name keeps its commas and case, `"east, west"` being one name, as `SHOW search_path` writes it back. |
 
+`plan_cache_mode` takes PostgreSQL's values and changes nothing, as Lakeserve plans each execution
+with its values; `default_tablespace` takes only an empty value or `pg_default`.
+
 ### Cancellation
 
-A cancel request (`Ctrl-C` in `psql`, `pg_cancel_backend`-style client calls) stops the statement
-that the connection runs and fails it with `57014`. A cancelled write may still commit if it was
+A cancel request (`Ctrl-C` in `psql`, a driver's cancel call) stops the statement that the
+connection runs and fails it with `57014`. So does `pg_cancel_backend(pid)` from another connection
+of the same server, as pgAdmin's Stop button sends it; `pg_terminate_backend(pid)` closes that
+connection with `57P01`. Both return whether a connection has the process ID `pid`, and fail with
+`42501` for a connection of another user. `pg_sleep(seconds)` waits, and stops at a cancel request
+or at `statement_timeout`. A cancelled write may still commit if it was
 already committing, as with any write that stops partway; see
 [Consistency and durability](consistency.md).
 
@@ -325,17 +332,40 @@ answered by the endpoint from Lakeserve's catalog, with PostgreSQL's columns:
   Iceberg table whose identifier fields include a field of a struct has no primary key, as its
   columns alone do not identify a row. Lakeserve does not enforce keys: they describe the table, as
   for tools that reflect them. Column defaults are listed in `pg_attrdef` when the table's catalog keeps them,
-  and comments in `pg_description`.
+  and comments in `pg_description`. A key lists its columns in the table's order, whatever order
+  `SET IDENTIFIER FIELDS` gave them in, as Iceberg keeps identifier fields as a set. `pg_depend`
+  holds the dependencies PostgreSQL records for keys: the index of each on its constraint
+  (`deptype` `i`) and both on the key's columns (`a`).
 - Temporary views are in `public` with OIDs of their own; the search path finds a temporary view
   before a table of its name, and `public.name` names the table.
 - Tables of objects Lakeserve does not have, such as `pg_trigger`, `pg_sequence`,
-  `pg_aggregate`, `pg_subscription` and the text search catalogs, are empty, and statistics views
-  such as `pg_stat_user_indexes` have no rows; `pg_stat_get_numscans()` and the other statistics
-  functions count zero.
+  `pg_aggregate`, `pg_subscription`, `pg_seclabel`, `pg_seclabels`, `pg_shdepend`,
+  `pg_opfamily` and the text search catalogs, are empty, as are `pg_available_extensions` and
+  `pg_available_extensions()`. Statistics views such as `pg_stat_database`,
+  `pg_stat_all_tables`, `pg_statio_all_indexes`, `pg_stats` and `pg_locks` have PostgreSQL 16's
+  columns and no rows; `pg_stat_get_numscans()` and the other statistics functions count zero,
+  and `pg_blocking_pids()` is empty. `aclexplode()` of the catalog's privileges, which are all
+  null, returns no rows.
+- Besides PostgreSQL's catalog functions, a catalog query has `to_char()` of a `timestamp` or
+  `timestamptz` with PostgreSQL's date and time patterns (`YYYY`, `HH24`, `TZ`, `OF`, `FM`, ...;
+  other values fail with `0A000`), `row_to_json()` of a whole row as `row_to_json(t)`,
+  `substring(x FROM pattern)` by regular expression, `EXTRACT(EPOCH FROM ...)` of a time or of
+  the difference of two, and casts to arrays of OID alias types such as `proargtypes::regtype[]`.
 - `pg_settings`, `pg_show_all_settings()` and `current_setting()` report the session's settings,
   and fixed values of PostgreSQL's that clients read, such as `block_size`, `max_index_keys` and
   `default_table_access_method` (`heap`). `pg_get_keywords()` lists PostgreSQL 16's keywords.
-- Object OIDs are stable for the life of a connection, not across connections.
+- Object OIDs are the same on every connection of a server, for as long as it runs, so a client
+  such as pgAdmin may look up on one connection an object by the OID another gave it. An object's
+  OID is a hash of its catalog, schema, name and kind into PostgreSQL's OIDs of user objects
+  (16384 to 2147483647), so it is usually the same after a restart too; of two objects whose
+  hashes collide, the one the server meets second takes the next free OID, which a restart may
+  give the other. A table dropped and created again with its name has its OID again. An OID that
+  no connection has given out since the server started names nothing until a query lists or
+  names its object.
+- A result's `RowDescription` tells the table OID and column number of each column that is a
+  plain reference to a column of a table or catalog table, as `ftable` and `ftablecol` in libpq,
+  `getTableName` and `isNullable` in pgjdbc; other columns, and the columns of queries with a
+  `WITH` clause, subqueries in `FROM`, set operations or `JOIN ... USING`, tell 0.
 
 The endpoint evaluates these queries itself. A query is bound before it runs: every expression
 has its type from the catalog's schemas, so the types that `Describe` reports are those that
