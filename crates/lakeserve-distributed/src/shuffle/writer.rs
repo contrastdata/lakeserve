@@ -101,17 +101,23 @@ impl ShuffleWriter {
     /// Streams the exchange to its readers until the inputs end or `stop` stops the writer.
     pub(crate) async fn run(self, ctx: Arc<TaskContext>, stop: Stop) -> Result<()> {
         // The scans read once their joins' filters are filled, or the wait for them is over, or
-        // the query ended, which stops the writer below.
+        // the query ended, which stops the writer below. A filter that the producer waits for none
+        // of is filled when it arrives, for the rows the scans have yet to read, while the writer
+        // runs.
         let settled = futures::future::join_all(self.scan_filters.iter().map(ScanFilter::settle));
         let query = stop.query.clone();
+        let exchange = self.key.exchange;
+        let not_applied = move |e: DataFusionError| {
+            log::debug!("a runtime filter of exchange {exchange} is not applied in its scans: {e}");
+        };
+        let mut late = LateFills::default();
         tokio::select! {
             outcomes = settled => {
-                for outcome in outcomes {
-                    if let Err(e) = outcome {
-                        log::debug!(
-                            "a runtime filter of exchange {} is not applied in its scans: {e}",
-                            self.key.exchange
-                        );
+                for (scan_filter, outcome) in self.scan_filters.iter().zip(outcomes) {
+                    match outcome {
+                        Ok(false) => {}
+                        Ok(true) => late.add(scan_filter.clone(), not_applied),
+                        Err(e) => not_applied(e),
                     }
                 }
             }
@@ -214,6 +220,41 @@ impl ShuffleWriter {
             }
         }
         DataFusionError::Shared(error)
+    }
+}
+
+/// The scan filters of a writer that it applies as they arrive, each filled by a task of its own
+/// when it arrives. Those still unfilled when the writer ends are completed unfilled, before what its
+/// stage observed is read: its scans did not apply them.
+#[derive(Default)]
+struct LateFills {
+    filters: Vec<ScanFilter>,
+    tasks: JoinSet<()>,
+}
+
+impl LateFills {
+    fn add(
+        &mut self,
+        scan_filter: ScanFilter,
+        not_applied: impl Fn(DataFusionError) + Send + 'static,
+    ) {
+        self.filters.push(scan_filter.clone());
+        self.tasks.spawn(async move {
+            if let Err(e) = scan_filter.fill_late().await {
+                not_applied(e);
+            }
+        });
+    }
+}
+
+impl Drop for LateFills {
+    fn drop(&mut self) {
+        self.tasks.abort_all();
+        for scan_filter in &self.filters {
+            if let Err(e) = scan_filter.complete_unfilled() {
+                log::debug!("a late runtime filter is not completed: {e}");
+            }
+        }
     }
 }
 
