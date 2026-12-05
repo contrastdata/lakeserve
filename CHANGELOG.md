@@ -29,6 +29,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Iceberg files whose columns are stored narrower than the table's type, in another order or under
+  other names, such as Snowflake's (a `NUMBER` key of `decimal(38, 0)` stored in the fewest digits
+  its values take), keep the optimizations that read their Parquet statistics: a join's keys rule
+  out their row groups, a top-N bounds the pages its parts read, and a scan in parts reads only
+  the pages its filter keeps. These were skipped unless a file's column had the table's exact type
+  and place. Bounds are read as the scan reads the column, by field ID, and widened to the
+  table's type where the widening keeps values and order.
 - An aggregate over an inner join whose inputs both have many rows per join key, as in
   `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
   aggregates each input by its join key first and multiplies each side's sums and counts by the
