@@ -8,6 +8,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `MERGE` into an Iceberg table builds its hash join on the smaller side. The scan of the target
+  reported no row count, so a source too large to broadcast always put the whole target, with
+  the file path and metadata of every row, on the build side.
 - A row-level write reads each Parquet position-delete file a batch at a time, instead of holding
   all of its rows, whose data-file paths the server's memory limit did not count, while it
   collects the positions of one data file.
