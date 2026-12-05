@@ -1,4 +1,5 @@
 pub mod bucket_aware;
+pub mod duplicate_insensitive;
 pub mod eager_aggregation;
 pub mod group_limit;
 pub mod grouped_extrema;
