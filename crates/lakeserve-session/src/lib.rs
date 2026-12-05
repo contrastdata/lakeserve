@@ -819,4 +819,93 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_parquet_scan_skips_row_groups_that_count_no_nan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Float64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use datafusion::physical_plan::metrics::MetricValue;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+
+        // Two row groups whose bounds of `x` are both below 5. The writer counts the NaN that
+        // the bounds leave out: none in the first, which `x > 5` therefore skips, and one in
+        // the second, whose NaN row the filter takes.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path)?, Arc::clone(&schema), None)?;
+        for values in [vec![1.0, 2.0], vec![1.0, f64::NAN, 2.0]] {
+            writer.write(&RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Float64Array::from(values))],
+            )?)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path)?)?
+            .metadata()
+            .clone();
+        let nan_counts: Vec<_> = metadata
+            .row_groups()
+            .iter()
+            .map(|row_group| {
+                row_group
+                    .column(0)
+                    .statistics()
+                    .and_then(|statistics| statistics.nan_count_opt())
+            })
+            .collect();
+        assert_eq!(nan_counts, [Some(0), Some(1)]);
+
+        fn row_groups(plan: &Arc<dyn ExecutionPlan>) -> (usize, usize) {
+            let (mut pruned, mut matched) = (0, 0);
+            for metric in plan.metrics().iter().flat_map(|metrics| metrics.iter()) {
+                if let MetricValue::PruningMetrics {
+                    name,
+                    pruning_metrics,
+                } = metric.value()
+                    && name == "row_groups_pruned_statistics"
+                {
+                    pruned += pruning_metrics.pruned();
+                    matched += pruning_metrics.matched();
+                }
+            }
+            for child in plan.children() {
+                let (child_pruned, child_matched) = row_groups(child);
+                pruned += child_pruned;
+                matched += child_matched;
+            }
+            (pruned, matched)
+        }
+
+        let session = create_session()?;
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(crate::formats::create_data_source_registry()?);
+        let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
+        for filter in ["x > 5", "x >= 5"] {
+            let plan = from_ast_statement(parse_one_statement(&format!(
+                "SELECT x FROM parquet.`{}` WHERE {filter}",
+                path.display()
+            ))?)?;
+            let plan = resolver.resolve_named_plan(plan).await?.plan;
+            let plan = session
+                .execute_logical_plan(plan)
+                .await?
+                .create_physical_plan()
+                .await?;
+            let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 1, "{filter}");
+            assert_eq!(row_groups(&plan), (1, 1), "{filter}");
+        }
+        Ok(())
+    }
 }

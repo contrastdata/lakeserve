@@ -24,8 +24,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A `>`, `>=` or `<>` filter on a floating-point column no longer loses NaN rows of a file, row
   group or page whose other values fail it, such as `x > 5` over a row group of 1.0 and NaN.
   Parquet's bounds leave out NaN, which orders above every value, so the scan skipped the rows by
-  their bounds. These filters now skip nothing by the bounds of a floating-point column; `<`, `<=`
-  and `=` still do.
+  their bounds. These filters now skip by the bounds of a floating-point column only where the
+  file counts its NaN and counts none, in a row group or a page. Lakeserve writes the counts
+  (Parquet's `nan_count`); files without them are read whole for these filters. `<`, `<=` and
+  `=` skip as before.
 
 ### Added
 
