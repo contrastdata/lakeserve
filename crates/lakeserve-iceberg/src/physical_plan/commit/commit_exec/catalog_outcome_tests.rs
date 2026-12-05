@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -74,17 +74,19 @@ impl AfterRefusal {
 }
 
 /// A catalog of table `c.d.t`, which refuses every commit to it as a conflict, and then answers
-/// about the table as `after_refusal` says.
+/// about the table as `after_refusal` says, first for the outcome check and then for retries.
 struct RefusingCatalog {
     metadata_location: String,
-    after_refusal: AfterRefusal,
-    refused: AtomicBool,
+    after_refusal: [AfterRefusal; 2],
+    reads_after_refusal: AtomicUsize,
+    attempts: AtomicUsize,
 }
 
 impl RefusingCatalog {
     fn status(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
-        let answer = if self.refused.load(Ordering::SeqCst) {
-            self.after_refusal
+        let answer = if self.attempts.load(Ordering::SeqCst) > 0 {
+            let read = self.reads_after_refusal.fetch_add(1, Ordering::SeqCst);
+            self.after_refusal[read.min(1)]
         } else {
             AfterRefusal::Answers
         };
@@ -197,7 +199,7 @@ impl CatalogProvider for RefusingCatalog {
         _table: &str,
         _options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.refused.store(true, Ordering::SeqCst);
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         Err(CatalogError::Conflict(
             "the metadata location moved".to_string(),
         ))
@@ -209,7 +211,7 @@ impl CatalogProvider for RefusingCatalog {
         _table: &str,
         _request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
-        self.refused.store(true, Ordering::SeqCst);
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         Ok(LakehouseCommitOutcome::RetryableConflict {
             message: "the table changed".to_string(),
         })
@@ -393,20 +395,24 @@ fn lakehouse_table(
 
 /// Writes the data file to the fixture's table through a catalog that refuses the commit, as a
 /// staged create if `staged`, and returns whether the data file is still there afterwards, with
-/// the error of the write.
+/// the error of the write and the number of catalog commit calls.
 async fn refused_write(
     fixture: Fixture,
-    after_refusal: AfterRefusal,
+    after_refusal: [AfterRefusal; 2],
     lakehouse_table: LakehouseExecutionContext,
     staged: bool,
-) -> (bool, String) {
-    let catalog: Arc<dyn CatalogProvider> = Arc::new(RefusingCatalog {
+) -> (bool, String, usize) {
+    let catalog = Arc::new(RefusingCatalog {
         metadata_location: fixture.metadata_location,
         after_refusal,
-        refused: AtomicBool::new(false),
+        reads_after_refusal: AtomicUsize::new(0),
+        attempts: AtomicUsize::new(0),
     });
     let manager = CatalogManager::try_new(CatalogManagerOptions {
-        catalogs: HashMap::from([("c".to_string(), catalog)]),
+        catalogs: HashMap::from([(
+            "c".to_string(),
+            Arc::clone(&catalog) as Arc<dyn CatalogProvider>,
+        )]),
         default_catalog: "c".to_string(),
         default_database: vec!["d".to_string()],
         global_temporary_database: vec!["global_temp".to_string()],
@@ -464,7 +470,7 @@ async fn refused_write(
         .head(&Path::from("table/data/a.parquet"))
         .await
         .is_ok();
-    (kept, error)
+    (kept, error, catalog.attempts.load(Ordering::SeqCst))
 }
 
 /// Whether `error` says that the write may have been committed.
@@ -484,9 +490,9 @@ const AFTER_REFUSAL: [AfterRefusal; 5] = [
 async fn a_refused_catalog_commit_deletes_its_files_only_when_the_table_lacks_its_snapshot() {
     for with_snapshot in [false, true] {
         for after_refusal in AFTER_REFUSAL {
-            let (kept, error) = refused_write(
+            let (kept, error, _) = refused_write(
                 table(with_snapshot, 0).await,
-                after_refusal,
+                [after_refusal; 2],
                 lakehouse_table(
                     MetadataPointerAuthority::IcebergRest,
                     CommitAuthority::IcebergRestCommit,
@@ -504,9 +510,9 @@ async fn a_refused_catalog_commit_deletes_its_files_only_when_the_table_lacks_it
 #[tokio::test]
 async fn a_retry_that_cannot_read_the_table_says_the_refused_commit_may_have_taken_effect() {
     for with_snapshot in [false, true] {
-        let (kept, error) = refused_write(
+        let (kept, error, _) = refused_write(
             table(with_snapshot, 1).await,
-            AfterRefusal::Fails,
+            [AfterRefusal::Fails; 2],
             lakehouse_table(
                 MetadataPointerAuthority::IcebergRest,
                 CommitAuthority::IcebergRestCommit,
@@ -535,9 +541,9 @@ async fn a_refused_staged_create_deletes_its_files_only_when_the_table_lacks_its
         ),
     ] {
         for after_refusal in AFTER_REFUSAL {
-            let (kept, error) = refused_write(
+            let (kept, error, _) = refused_write(
                 table(false, 0).await,
-                after_refusal,
+                [after_refusal; 2],
                 lakehouse_table(pointer, commit),
                 true,
             )
@@ -546,6 +552,53 @@ async fn a_refused_staged_create_deletes_its_files_only_when_the_table_lacks_its
             // A create refused by a catalog that then has no such table did not happen.
             assert_eq!(kept, !after_refusal.tells(), "{context}");
             assert_eq!(may_have_committed(&error), kept, "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalog_retries_never_discover_metadata_from_storage() {
+    for (pointer, commit) in [
+        (
+            MetadataPointerAuthority::IcebergRest,
+            CommitAuthority::IcebergRestCommit,
+        ),
+        (
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+        (
+            MetadataPointerAuthority::VersionedCatalog,
+            CommitAuthority::VersionedCatalogCommit,
+        ),
+    ] {
+        for with_snapshot in [false, true] {
+            for outcome_answer in AFTER_REFUSAL {
+                for retry_answer in AFTER_REFUSAL {
+                    let (kept, error, attempts) = refused_write(
+                        table(with_snapshot, 1).await,
+                        [outcome_answer, retry_answer],
+                        lakehouse_table(pointer, commit),
+                        false,
+                    )
+                    .await;
+                    // CAS returns immediately if the refused swap's outcome cannot be read.
+                    let retries = outcome_answer.tells()
+                        || commit != CommitAuthority::IcebergMetadataLocationCas;
+                    let expected_attempts = if retries && retry_answer == AfterRefusal::Answers {
+                        2
+                    } else {
+                        1
+                    };
+                    let unknown = !outcome_answer.tells()
+                        && (!retries || retry_answer != AfterRefusal::Answers);
+                    assert_eq!(
+                        (attempts, kept, may_have_committed(&error)),
+                        (expected_attempts, unknown, unknown),
+                        "catalog retry must keep pointer authority: {commit:?}, with a snapshot: {with_snapshot}, outcome: {outcome_answer:?}, retry: {retry_answer:?}: {error}"
+                    );
+                }
+            }
         }
     }
 }
