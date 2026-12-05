@@ -376,6 +376,12 @@ pub(crate) trait Source {
     /// The type of the result of the function `name` with arguments of `args`, if there is
     /// such a function.
     fn function_type(&self, name: &str, args: &[Ty]) -> Option<Ty>;
+    /// The types of the parameters of the function `name` with arguments of `args`, which its
+    /// untyped arguments take.
+    fn function_params(&self, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let _ = name;
+        Some(vec![ty::TEXT; args.len()])
+    }
     /// The value of the function `name`, of arguments of the types `types`.
     fn call(&self, name: &str, args: &[Cell], types: &[Ty]) -> Result<Cell, PgError>;
     /// The columns of the set-returning function `name` of the catalog, with arguments of
@@ -3013,9 +3019,11 @@ impl Binder<'_> {
                 None => match self.source.function_type(&name, types) {
                     Some(t) => {
                         self.bound.borrow_mut().names.insert(name.clone());
-                        for (arg, at) in args.iter().zip(types) {
+                        let params = self.source.function_params(&name, types);
+                        for (i, (arg, at)) in args.iter().zip(types).enumerate() {
                             if *at == ty::UNKNOWN {
-                                self.coerce(arg, ty::TEXT);
+                                let param = params.as_ref().and_then(|p| p.get(i).copied());
+                                self.coerce(arg, param.unwrap_or(ty::TEXT));
                             }
                         }
                         t
@@ -3719,6 +3727,47 @@ fn general_signature(name: &str, types: &[Ty]) -> Result<Vec<Ty>, PgError> {
             _ => ty::TEXT,
         })
         .collect())
+}
+
+/// Whether an argument of `arg` is passed to a parameter of `param` without an explicit cast.
+fn implicitly(arg: Ty, param: Ty) -> bool {
+    let int = |t: Ty| matches!(t, ty::INT2 | ty::INT4 | ty::INT8);
+    arg == param
+        || arg == ty::UNKNOWN
+        || (is_text(param) && is_text(arg))
+        || (param == ty::INT4 && arg == ty::INT2)
+        || (param == ty::INT8 && matches!(arg, ty::INT2 | ty::INT4))
+        || (param == ty::NUMERIC && int(arg))
+        // As PostgreSQL's implicit cast of `text` to `regclass`, by the relation's name.
+        || (param == ty::REGCLASS && is_text(arg))
+        // `oid` and its alias types are the same values, and integers become them.
+        || (is_integer(param) && !int(param) && param != ty::XID)
+            && (int(arg) || (is_integer(arg) && arg != ty::XID))
+}
+
+/// The parameters of the overload of `overloads` that arguments of `args` call, as PostgreSQL
+/// resolves them: the one of the most arguments of exactly their types, preferring text for
+/// untyped arguments; `None` if none takes them.
+pub(crate) fn resolve_overload(overloads: &[&[Ty]], args: &[Ty]) -> Option<Vec<Ty>> {
+    overloads
+        .iter()
+        .filter(|params| {
+            params.len() == args.len() && params.iter().zip(args).all(|(p, a)| implicitly(*a, *p))
+        })
+        .map(|params| {
+            let exact = params.iter().zip(args).filter(|(p, a)| p == a).count();
+            let text = params
+                .iter()
+                .zip(args)
+                .filter(|(p, a)| **a == ty::UNKNOWN && is_text(**p))
+                .count();
+            (exact, text, *params)
+        })
+        .fold(None::<(usize, usize, &[Ty])>, |best, candidate| match best {
+            Some(b) if (b.0, b.1) >= (candidate.0, candidate.1) => Some(b),
+            _ => Some(candidate),
+        })
+        .map(|(_, _, params)| params.to_vec())
 }
 
 /// The type of the result of PostgreSQL's function `name` that does not read the catalog.
