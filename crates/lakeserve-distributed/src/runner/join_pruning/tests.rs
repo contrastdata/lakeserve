@@ -10,7 +10,7 @@ use datafusion::object_store::{ObjectStore, ObjectStoreExt};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::physical_expr::expressions::lit;
 use datafusion::physical_plan::collect;
-use lakeserve_common_datafusion::scan::ParquetRowGroup;
+use lakeserve_common_datafusion::scan::{FileBounds, ParquetRowGroup};
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_iceberg::utils::transform::{bucket_bytes, bucket_long};
