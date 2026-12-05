@@ -2029,22 +2029,29 @@ pub(crate) fn decode_text(oid: u32, text: &str, time_zone: &Tz) -> Result<Value,
 }
 
 fn decode_bytea_text(text: &str) -> Result<Vec<u8>, PgError> {
+    let invalid = || invalid_input("bytea", text);
+    let nibble = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     if let Some(hex) = text.strip_prefix("\\x") {
-        let hex: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        if !hex.len().is_multiple_of(2) {
-            return Err(invalid_input("bytea", text));
+        // Whitespace may come between bytes, never between a byte's two digits.
+        let hex = hex.as_bytes();
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let mut i = 0;
+        while i < hex.len() {
+            if hex[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            let high = nibble(hex[i]).ok_or_else(invalid)?;
+            let low = hex
+                .get(i + 1)
+                .and_then(|&b| nibble(b))
+                .ok_or_else(invalid)?;
+            out.push(high << 4 | low);
+            i += 2;
         }
-        return hex
-            .chunks(2)
-            .map(|pair| {
-                std::str::from_utf8(pair)
-                    .ok()
-                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-                    .ok_or_else(|| invalid_input("bytea", text))
-            })
-            .collect();
+        return Ok(out);
     }
-    // The escape form: `\\` and `\ooo`.
+    // The escape form: `\\` and `\ooo`, from `\000` to `\377`.
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2054,11 +2061,12 @@ fn decode_bytea_text(text: &str) -> Result<Vec<u8>, PgError> {
                 out.push(b'\\');
                 i += 2;
             } else {
-                let octal = bytes
-                    .get(i + 1..i + 4)
-                    .and_then(|o| std::str::from_utf8(o).ok())
-                    .and_then(|o| u8::from_str_radix(o, 8).ok())
-                    .ok_or_else(|| invalid_input("bytea", text))?;
+                let octal = match bytes.get(i + 1..i + 4) {
+                    Some(&[a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7']) => {
+                        (a - b'0') << 6 | (b - b'0') << 3 | (c - b'0')
+                    }
+                    _ => return Err(invalid()),
+                };
                 out.push(octal);
                 i += 4;
             }
@@ -3009,6 +3017,28 @@ pub(crate) fn interval_text_epoch(text: &str) -> Result<String, PgError> {
     ))
 }
 
+/// The Spark literal of the interval of `text` times `factor`, as PostgreSQL multiplies an
+/// interval by an integer: each of its months, days and time.
+pub(crate) fn scaled_interval_literal(text: &str, factor: i64) -> Result<String, PgError> {
+    let interval = parse_interval(text)?;
+    let scale = |field: i64| -> Result<i32, PgError> {
+        field
+            .checked_mul(factor)
+            .and_then(|f| i32::try_from(f).ok())
+            .ok_or_else(interval_out_of_range)
+    };
+    let months = scale(i64::from(interval.months))?;
+    let days = scale(i64::from(interval.days))?;
+    let micros = interval
+        .micros
+        .checked_mul(factor)
+        .ok_or_else(interval_out_of_range)?;
+    Ok(render_literal(
+        &interval_value(months, days, micros)?,
+        oid::INTERVAL,
+    ))
+}
+
 /// The months, days and microseconds of an interval that [`render_literal`] wrote.
 pub(crate) fn rendered_interval(literal: &str) -> Option<(i32, i32, i64)> {
     let inner = literal
@@ -3186,6 +3216,20 @@ mod tests {
             decode_text(oid::BYTEA, "\\x0aff", &chrono_tz::UTC).unwrap(),
             Value::Bytes(vec![10, 255])
         );
+    }
+
+    #[test]
+    fn bytea_text_is_read_as_postgresql_reads_it() {
+        let bytes = |text: &str| decode_bytea_text(text).ok();
+        assert_eq!(bytes("\\xA B"), None);
+        assert_eq!(bytes("\\xa"), None);
+        assert_eq!(bytes("\\x+f"), None);
+        assert_eq!(bytes("\\x0a ff\n10"), Some(vec![10, 255, 16]));
+        assert_eq!(bytes(" \\x00"), None);
+        assert_eq!(bytes("a\\\\b\\377"), Some(vec![b'a', b'\\', b'b', 255]));
+        assert_eq!(bytes("\\400"), None);
+        assert_eq!(bytes("\\+77"), None);
+        assert_eq!(bytes("\\x\u{e9}"), None);
     }
 
     #[test]
