@@ -4677,6 +4677,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakeserve-ingest"
+version = "0.2.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "crc32fast",
+ "libc",
+ "log",
+ "rand 0.10.3",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "lakeserve-logical-optimizer"
 version = "0.2.0"
 dependencies = [
