@@ -187,13 +187,29 @@ fn date_trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
 }
 
 fn interval_arithmetic(input: ScalarFunctionInput, unit: &str, op: Operator) -> PlanResult<Expr> {
+    let schema = input.function_context.schema;
     let (date, interval) = input.arguments.two()?;
+    // An integer count that reads a column is added as a number: making the interval from text
+    // formats and parses a string for each row. A constant count folds into an interval literal,
+    // which keeps the order of the dates.
+    let integer_count = !interval.column_refs().is_empty()
+        && interval
+            .get_type(schema)
+            .is_ok_and(|data_type| data_type.is_integer());
 
     let interval = match unit.to_lowercase().as_str() {
         "years" | "year" => match interval {
             Expr::Literal(ScalarValue::Int32(Some(years)), metadata) => Expr::Literal(
                 ScalarValue::IntervalYearMonth(Some(IntervalYearMonthType::make_value(years, 0))),
                 metadata,
+            ),
+            // Months as a BIGINT, so that a count too large fails the cast instead of wrapping.
+            _ if integer_count => cast(
+                cast(
+                    cast(cast(interval, DataType::Int32), DataType::Int64) * lit(12_i64),
+                    DataType::Int32,
+                ),
+                DataType::Interval(IntervalUnit::YearMonth),
             ),
             _ => cast(
                 format_interval(interval, "years"),
@@ -205,6 +221,11 @@ fn interval_arithmetic(input: ScalarFunctionInput, unit: &str, op: Operator) -> 
                 ScalarValue::IntervalYearMonth(Some(IntervalYearMonthType::make_value(0, months))),
                 metadata,
             ),
+            // A year-month interval holds its months as an INT.
+            _ if integer_count => cast(
+                cast(interval, DataType::Int32),
+                DataType::Interval(IntervalUnit::YearMonth),
+            ),
             _ => cast(
                 format_interval(interval, "months"),
                 DataType::Interval(IntervalUnit::YearMonth),
@@ -215,6 +236,18 @@ fn interval_arithmetic(input: ScalarFunctionInput, unit: &str, op: Operator) -> 
                 ScalarValue::IntervalDayTime(Some(IntervalDayTimeType::make_value(days, 0))),
                 metadata,
             ),
+            // Spark adds the days to the date's day number as an INT, which wraps on overflow,
+            // as `date + days` does.
+            _ if integer_count => {
+                return Ok(cast(
+                    Expr::BinaryExpr(BinaryExpr {
+                        left: Box::new(cast(cast(date, DataType::Date32), DataType::Int32)),
+                        op,
+                        right: Box::new(cast(interval, DataType::Int32)),
+                    }),
+                    DataType::Date32,
+                ));
+            }
             _ => cast(
                 format_interval(interval, "days"),
                 DataType::Interval(IntervalUnit::DayTime),
