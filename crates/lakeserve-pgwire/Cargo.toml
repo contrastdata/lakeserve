@@ -17,6 +17,7 @@ lakeserve-common = { path = "../lakeserve-common" }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
 lakeserve-session = { path = "../lakeserve-session" }
 lakeserve-spark-connect = { path = "../lakeserve-spark-connect" }
+lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 
 base64 = { workspace = true }
 bytes = { workspace = true }
@@ -45,7 +46,6 @@ uuid = { workspace = true }
 lakeserve-distributed = { path = "../lakeserve-distributed" }
 lakeserve-execution = { path = "../lakeserve-execution" }
 lakeserve-mesh = { path = "../lakeserve-mesh" }
-lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 rcgen = { workspace = true }
 tempfile = { workspace = true }

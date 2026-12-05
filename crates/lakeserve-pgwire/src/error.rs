@@ -11,6 +11,7 @@ use tonic_types::StatusExt;
 pub(crate) mod code {
     pub const SUCCESSFUL_COMPLETION: &str = "00000";
     pub const WARNING: &str = "01000";
+    pub const CONNECTION_FAILURE: &str = "08006";
     pub const PROTOCOL_VIOLATION: &str = "08P01";
     pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
     pub const INVALID_TEXT_REPRESENTATION: &str = "22P02";
@@ -23,7 +24,9 @@ pub(crate) mod code {
     pub const INVALID_CURSOR_NAME: &str = "34000";
     pub const INVALID_SQL_STATEMENT_NAME: &str = "26000";
     pub const DUPLICATE_PREPARED_STATEMENT: &str = "42P05";
+    pub const DUPLICATE_CURSOR: &str = "42P03";
     pub const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
+    pub const IDLE_IN_TRANSACTION_SESSION_TIMEOUT: &str = "25P03";
     pub const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
     pub const INVALID_AUTHORIZATION_SPECIFICATION: &str = "28000";
     pub const INVALID_PASSWORD: &str = "28P01";
@@ -40,11 +43,13 @@ pub(crate) mod code {
     pub const DUPLICATE_SCHEMA: &str = "42P06";
     pub const DATATYPE_MISMATCH: &str = "42804";
     pub const SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION: &str = "42000";
+    pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
     pub const INSUFFICIENT_RESOURCES: &str = "53000";
     pub const OUT_OF_MEMORY: &str = "53200";
     pub const TOO_MANY_CONNECTIONS: &str = "53300";
     pub const QUERY_CANCELED: &str = "57014";
     pub const ADMIN_SHUTDOWN: &str = "57P01";
+    pub const IDLE_SESSION_TIMEOUT: &str = "57P05";
     pub const INTERNAL_ERROR: &str = "XX000";
 }
 
@@ -180,6 +185,9 @@ pub(crate) fn from_status(status: &Status) -> PgError {
     let condition = info
         .as_ref()
         .and_then(|info| info.metadata.get("errorClass").cloned());
+    if is_session_closed(condition.as_deref(), &message) {
+        return session_closed();
+    }
     let class = info.as_ref().map(|info| info.reason.clone());
     let code = match status.code() {
         Code::Cancelled => code::QUERY_CANCELED,
@@ -199,6 +207,26 @@ pub(crate) fn from_status(status: &Status) -> PgError {
         },
     };
     PgError::new(code, message)
+}
+
+/// Whether an error says that the connection's Lakeserve session is gone, as when the server
+/// closed it.
+pub(crate) fn is_session_closed(condition: Option<&str>, message: &str) -> bool {
+    condition == Some("INVALID_HANDLE.SESSION_CLOSED")
+        || message.contains("[INVALID_HANDLE.SESSION_CLOSED]")
+}
+
+/// The error that ends a connection whose Lakeserve session is gone: what the session held,
+/// such as its temporary views, cannot be had back, so the connection closes rather than go on
+/// in a new session.
+pub(crate) fn session_closed() -> PgError {
+    PgError::fatal(
+        code::ADMIN_SHUTDOWN,
+        "terminating connection because the server closed its Lakeserve session",
+    )
+    .with_hint(
+        "reconnect: the session's temporary views, settings and prepared statements are gone",
+    )
 }
 
 /// The SQLSTATE of a Spark error condition, which Spark mostly takes from PostgreSQL.
@@ -321,6 +349,47 @@ mod tests {
         assert_eq!(
             sqlstate_of_condition(Some("OPERATION_CANCELED")),
             Some(code::QUERY_CANCELED)
+        );
+    }
+
+    fn spark_status(condition: &str, message: &str) -> Status {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("errorClass".to_string(), condition.to_string());
+        let mut details = tonic_types::ErrorDetails::new();
+        details.set_error_info(
+            "org.apache.spark.SparkSQLException",
+            "org.apache.spark",
+            metadata,
+        );
+        Status::with_error_details(Code::Internal, message, details)
+    }
+
+    #[test]
+    fn spark_s_operation_canceled_is_query_canceled() {
+        let error = from_status(&spark_status(
+            "OPERATION_CANCELED",
+            "[OPERATION_CANCELED] Operation has been canceled.",
+        ));
+        assert_eq!(error.code, code::QUERY_CANCELED);
+        assert_eq!(error.severity, Severity::Error);
+    }
+
+    #[test]
+    fn a_closed_session_ends_the_connection() {
+        let error = from_status(&spark_status(
+            "INVALID_HANDLE.SESSION_CLOSED",
+            "[INVALID_HANDLE.SESSION_CLOSED] The handle x is invalid. Session was closed.",
+        ));
+        assert_eq!(
+            (error.severity, error.code),
+            (Severity::Fatal, code::ADMIN_SHUTDOWN)
+        );
+        let error = from_status(&Status::internal(
+            "[INVALID_HANDLE.SESSION_CLOSED] The handle x is invalid. Session was closed.",
+        ));
+        assert_eq!(
+            (error.severity, error.code),
+            (Severity::Fatal, code::ADMIN_SHUTDOWN)
         );
     }
 }

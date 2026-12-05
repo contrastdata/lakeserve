@@ -92,6 +92,12 @@ pub(crate) fn run(
         };
         let mut endpoints: Vec<Endpoint> = Vec::new();
         if let Some(address) = args.pg_address {
+            if pg.require_tls && pg_tls.is_none() {
+                return Err(
+                    "pg.require_tls needs --pg-tls-cert and --pg-tls-key for the PostgreSQL endpoint"
+                        .into(),
+                );
+            }
             let listener = TcpListener::bind(address)
                 .await
                 .map_err(|e| format!("cannot listen for PostgreSQL clients on {address}: {e}"))?;
@@ -128,6 +134,7 @@ pub(crate) fn run(
                     tls: pg_tls,
                     password_auth: pg.password_auth,
                     max_connections: pg.max_connections,
+                    require_tls: pg.require_tls,
                 },
             ));
         }

@@ -112,6 +112,14 @@ fn get_i16(body: &mut Bytes) -> Result<i16, PgError> {
     Ok(body.get_i16())
 }
 
+/// A count of what follows in a message, which the protocol sends as an unsigned 16-bit number.
+fn get_count(body: &mut Bytes) -> Result<usize, PgError> {
+    if body.remaining() < 2 {
+        return Err(PgError::protocol("message too short"));
+    }
+    Ok(usize::from(body.get_u16()))
+}
+
 fn get_i32(body: &mut Bytes) -> Result<i32, PgError> {
     if body.remaining() < 4 {
         return Err(PgError::protocol("message too short"));
@@ -159,7 +167,29 @@ pub(crate) enum Frontend {
     FunctionCall,
 }
 
-/// Reads a message's type and body; `None` if the client closed the connection.
+/// The length of a message of type `tag` whose length field says `len`, if it is one a client may
+/// send: within [`MAX_MESSAGE_BYTES`], and exactly 4 for a message that has no body.
+pub(crate) fn check_length(tag: u8, len: usize) -> Result<(), PgError> {
+    let valid = match tag {
+        b'S' | b'H' | b'X' | b'c' => len == 4,
+        // A kind and a name of at least its terminator.
+        b'D' | b'C' => (6..=MAX_MESSAGE_BYTES).contains(&len),
+        _ => (4..=MAX_MESSAGE_BYTES).contains(&len),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(PgError::protocol(format!(
+            "invalid length {len} of a message of type {}",
+            char::from(tag).escape_default()
+        )))
+    }
+}
+
+/// Reads a message's type and body; `None` if the client closed the connection. The body is
+/// read as it arrives, so a length that the client does not follow with its bytes holds no
+/// memory.
+#[cfg(test)]
 pub(crate) async fn read_message<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<(u8, Bytes)>, PgError> {
@@ -170,23 +200,49 @@ pub(crate) async fn read_message<R: AsyncRead + Unpin>(
         Err(e) => return Err(e.into()),
     }
     let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    if !(4..=MAX_MESSAGE_BYTES).contains(&len) {
-        return Err(PgError::protocol("invalid message length"));
-    }
-    let mut body = BytesMut::zeroed(len - 4);
-    reader.read_exact(&mut body).await?;
+    check_length(head[0], len)?;
+    let mut body = BytesMut::new();
+    read_body(reader, &mut body, len - 4, |_| Ok(())).await?;
     Ok(Some((head[0], body.freeze())))
 }
 
-/// The message of type `tag` with `body`.
+/// How much of a body is read at once.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Reads `len` bytes into `body` as they arrive, calling `account` with the size of each part
+/// before reading it, which may refuse it.
+pub(crate) async fn read_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    body: &mut BytesMut,
+    len: usize,
+    mut account: impl FnMut(usize) -> Result<(), PgError>,
+) -> Result<(), PgError> {
+    while body.len() < len {
+        let part = (len - body.len()).min(READ_CHUNK);
+        account(part)?;
+        body.reserve(part);
+        let mut limited = (&mut *reader).take(part as u64);
+        let mut read = 0;
+        while read < part {
+            let n = limited.read_buf(body).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            read += n;
+        }
+    }
+    Ok(())
+}
+
+/// The message of type `tag` with `body`, which it must use to its end.
 pub(crate) fn parse_frontend(tag: u8, mut body: Bytes) -> Result<Frontend, PgError> {
-    Ok(match tag {
+    let message = match tag {
         b'Q' => Frontend::Query(read_cstr(&mut body)?),
         b'P' => {
             let name = read_cstr(&mut body)?;
             let query = read_cstr(&mut body)?;
-            let count = get_i16(&mut body)?;
-            let mut types = Vec::with_capacity(count.max(0) as usize);
+            let count = get_count(&mut body)?;
+            let mut types = Vec::with_capacity(count.min(body.remaining() / 4));
             for _ in 0..count {
                 types.push(get_i32(&mut body)? as u32);
             }
@@ -195,17 +251,21 @@ pub(crate) fn parse_frontend(tag: u8, mut body: Bytes) -> Result<Frontend, PgErr
         b'B' => {
             let portal = read_cstr(&mut body)?;
             let statement = read_cstr(&mut body)?;
-            let count = get_i16(&mut body)?;
-            let mut param_formats = Vec::with_capacity(count.max(0) as usize);
+            let count = get_count(&mut body)?;
+            let mut param_formats = Vec::with_capacity(count.min(body.remaining() / 2));
             for _ in 0..count {
                 param_formats.push(get_i16(&mut body)?);
             }
-            let count = get_i16(&mut body)?;
-            let mut params = Vec::with_capacity(count.max(0) as usize);
+            let count = get_count(&mut body)?;
+            let mut params = Vec::with_capacity(count.min(body.remaining() / 4));
             for _ in 0..count {
                 let len = get_i32(&mut body)?;
-                if len < 0 {
+                if len == -1 {
                     params.push(None);
+                } else if len < 0 {
+                    return Err(PgError::protocol(format!(
+                        "invalid length {len} of a parameter value"
+                    )));
                 } else {
                     let len = len as usize;
                     if body.remaining() < len {
@@ -214,8 +274,8 @@ pub(crate) fn parse_frontend(tag: u8, mut body: Bytes) -> Result<Frontend, PgErr
                     params.push(Some(body.split_to(len)));
                 }
             }
-            let count = get_i16(&mut body)?;
-            let mut result_formats = Vec::with_capacity(count.max(0) as usize);
+            let count = get_count(&mut body)?;
+            let mut result_formats = Vec::with_capacity(count.min(body.remaining() / 2));
             for _ in 0..count {
                 result_formats.push(get_i16(&mut body)?);
             }
@@ -252,18 +312,27 @@ pub(crate) fn parse_frontend(tag: u8, mut body: Bytes) -> Result<Frontend, PgErr
         b'S' => Frontend::Sync,
         b'H' => Frontend::Flush,
         b'X' => Frontend::Terminate,
-        b'p' => Frontend::Password,
-        b'd' => Frontend::CopyData,
         b'c' => Frontend::CopyDone,
-        b'f' => Frontend::CopyFail,
-        b'F' => Frontend::FunctionCall,
+        // Messages whose bodies the endpoint does not read.
+        b'p' => return Ok(Frontend::Password),
+        b'd' => return Ok(Frontend::CopyData),
+        b'f' => return Ok(Frontend::CopyFail),
+        b'F' => return Ok(Frontend::FunctionCall),
         tag => {
             return Err(PgError::protocol(format!(
                 "invalid frontend message type {}",
                 char::from(tag).escape_default()
             )));
         }
-    })
+    };
+    if body.has_remaining() {
+        return Err(PgError::protocol(format!(
+            "invalid message format: {} bytes after the end of a message of type {}",
+            body.remaining(),
+            char::from(tag).escape_default()
+        )));
+    }
+    Ok(message)
 }
 
 /// A field of a `RowDescription`.
@@ -340,9 +409,11 @@ impl Output {
         self.end(at);
     }
 
-    pub fn negotiate_protocol_version(&mut self, minor: i32, options: &[String]) {
+    /// Tells the client the newest protocol the server speaks, `3.minor`, and the protocol
+    /// options it does not know.
+    pub fn negotiate_protocol_version(&mut self, minor: u16, options: &[String]) {
         let at = self.begin(b'v');
-        self.buf.put_i32(minor);
+        self.buf.put_u32(PROTOCOL_3 << 16 | u32::from(minor));
         self.buf.put_i32(options.len() as i32);
         for option in options {
             self.put_cstr(option);
@@ -383,13 +454,21 @@ impl Output {
         self.end(at);
     }
 
+    /// Takes back a `DataRow` that [`Output::begin_data_row`] started at `at`, which could not
+    /// be finished.
+    pub fn abandon_data_row(&mut self, at: usize) {
+        self.buf.truncate(at - 1);
+    }
+
     /// Starts a value, which the caller writes into `buf` before [`Output::end_value`].
+    #[cfg(test)]
     pub fn begin_value(&mut self) -> usize {
         let at = self.buf.len();
         self.buf.put_i32(0);
         at
     }
 
+    #[cfg(test)]
     pub fn end_value(&mut self, at: usize) {
         let len = (self.buf.len() - at - 4) as i32;
         self.buf[at..at + 4].copy_from_slice(&len.to_be_bytes());
@@ -460,18 +539,18 @@ impl Output {
 
     pub fn parameter_description(&mut self, types: &[u32]) {
         let at = self.begin(b't');
-        self.buf.put_i16(types.len() as i16);
+        self.buf.put_u16(types.len() as u16);
         for oid in types {
             self.buf.put_u32(*oid);
         }
         self.end(at);
     }
 
-    /// Sends what has been written.
+    /// Sends what has been written. What was sent leaves the buffer as it goes, so a flush
+    /// that is cancelled partway resumes where it stopped and never sends a byte twice.
     pub async fn flush<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        if !self.buf.is_empty() {
-            writer.write_all(&self.buf).await?;
-            self.buf.clear();
+        while !self.buf.is_empty() {
+            writer.write_all_buf(&mut self.buf).await?;
         }
         writer.flush().await
     }
@@ -480,6 +559,8 @@ impl Output {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -521,6 +602,140 @@ mod tests {
         out.end_value(value);
         out.end_data_row(row);
         assert_eq!(&out.buf[..], b"D\0\0\0\x0c\0\x01\0\0\0\x0242");
+    }
+
+    fn bind_body(params: &[i32], result_formats: &[i16]) -> BytesMut {
+        let mut body = BytesMut::new();
+        body.put_slice(b"\0\0");
+        body.put_u16(0);
+        body.put_u16(params.len() as u16);
+        for len in params {
+            body.put_i32(*len);
+            body.put_slice(&vec![b'x'; (*len).max(0) as usize]);
+        }
+        body.put_u16(result_formats.len() as u16);
+        for format in result_formats {
+            body.put_i16(*format);
+        }
+        body
+    }
+
+    #[test]
+    fn a_bind_message_counts_past_32767_parameters() {
+        let body = bind_body(&vec![-1; 32_768], &[]);
+        let Frontend::Bind { params, .. } = parse_frontend(b'B', body.freeze()).unwrap() else {
+            panic!("not a Bind");
+        };
+        assert_eq!(params.len(), 32_768);
+        assert!(params.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_negative_parameter_length_other_than_null_is_refused() {
+        let error = parse_frontend(b'B', bind_body(&[-2], &[]).freeze()).unwrap_err();
+        assert_eq!(
+            (error.severity, error.code),
+            (Severity::Fatal, crate::error::code::PROTOCOL_VIOLATION)
+        );
+    }
+
+    #[test]
+    fn a_message_must_end_where_its_length_says() {
+        let mut body = bind_body(&[1], &[0]);
+        body.put_u8(0);
+        assert!(parse_frontend(b'B', body.freeze()).is_err());
+        assert!(parse_frontend(b'E', Bytes::from_static(b"\0\0\0\0\0\0")).is_err());
+        assert!(check_length(b'S', 5).is_err());
+        assert!(check_length(b'S', 4).is_ok());
+        assert!(check_length(b'D', 5).is_err());
+        assert!(check_length(b'Q', MAX_MESSAGE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn a_parse_message_counts_its_types_unsigned() {
+        let mut body = BytesMut::new();
+        body.put_slice(b"\0SELECT 1\0");
+        body.put_u16(40_000);
+        for _ in 0..40_000 {
+            body.put_u32(23);
+        }
+        let Frontend::Parse { types, .. } = parse_frontend(b'P', body.freeze()).unwrap() else {
+            panic!("not a Parse");
+        };
+        assert_eq!(types.len(), 40_000);
+    }
+
+    #[test]
+    fn negotiation_names_protocol_3_0() {
+        let mut out = Output::default();
+        out.negotiate_protocol_version(0, &["_pq_.x".to_string()]);
+        assert_eq!(&out.buf[..1], b"v");
+        assert_eq!(&out.buf[5..9], &196_608u32.to_be_bytes());
+        assert_eq!(&out.buf[9..13], &1u32.to_be_bytes());
+    }
+
+    #[test]
+    fn an_abandoned_data_row_leaves_whole_messages() {
+        let mut out = Output::default();
+        out.command_complete("SELECT 1");
+        let before = out.buf.clone();
+        let row = out.begin_data_row(2);
+        let value = out.begin_value();
+        out.buf.put_slice(b"42");
+        out.end_value(value);
+        out.abandon_data_row(row);
+        assert_eq!(out.buf, before);
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_cancelled_flush_never_sends_a_byte_twice() {
+        runtime().block_on(async {
+            let (mut writer, mut reader) = tokio::io::duplex(8);
+            let mut out = Output::default();
+            out.buf.put_slice(b"abcdefghijklmnop");
+            let flushed =
+                tokio::time::timeout(Duration::from_millis(50), out.flush(&mut writer)).await;
+            assert!(flushed.is_err(), "the flush should wait for the reader");
+            out.buf.put_slice(b"error");
+            let read = tokio::spawn(async move {
+                let mut all = Vec::new();
+                reader.read_to_end(&mut all).await.unwrap();
+                all
+            });
+            out.flush(&mut writer).await.unwrap();
+            drop(writer);
+            assert_eq!(read.await.unwrap(), b"abcdefghijklmnoperror");
+        });
+    }
+
+    #[test]
+    fn a_long_declared_message_is_read_as_its_bytes_arrive() {
+        runtime().block_on(async {
+            let mut input = Vec::new();
+            input.push(b'Q');
+            input.extend_from_slice(&(MAX_MESSAGE_BYTES as u32).to_be_bytes());
+            input.extend_from_slice(b"SELECT 1\0");
+            let mut accounted = 0;
+            let mut reader = &input[5..];
+            let mut body = BytesMut::new();
+            let result = read_body(&mut reader, &mut body, MAX_MESSAGE_BYTES - 4, |part| {
+                accounted += part;
+                Ok(())
+            })
+            .await;
+            assert!(result.is_err(), "the message ends early");
+            assert!(body.capacity() <= 2 * READ_CHUNK, "{}", body.capacity());
+            assert_eq!(accounted, READ_CHUNK);
+            let mut reader = &input[..];
+            assert!(read_message(&mut reader).await.is_err());
+        });
     }
 
     #[test]

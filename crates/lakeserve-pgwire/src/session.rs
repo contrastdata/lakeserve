@@ -406,6 +406,11 @@ impl Settings {
         self.startup_database = Some(database);
     }
 
+    /// Shows `value` for `name`, a setting that the server sets, such as `max_connections`.
+    pub fn show_server_setting(&mut self, name: &'static str, value: String) {
+        self.values.insert(name, value);
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         let name = canonical(name)?;
         match (name, &self.scope) {
