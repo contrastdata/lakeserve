@@ -1390,6 +1390,7 @@ impl Connection {
                     tables.push(table);
                 }
                 let mut columns: HashMap<String, u32> = HashMap::new();
+                let mut table_columns: HashMap<&String, HashMap<String, u32>> = HashMap::new();
                 let mut insert_columns: Vec<(String, u32)> = Vec::new();
                 for table in tables {
                     let Ok(Some(schema)) = self
@@ -1408,6 +1409,10 @@ impl Connection {
                         columns
                             .entry(field.name().to_ascii_lowercase())
                             .or_insert(type_oid);
+                        table_columns
+                            .entry(table)
+                            .or_default()
+                            .insert(field.name().to_ascii_lowercase(), type_oid);
                         if Some(table) == hints.insert_table.as_ref() {
                             insert_columns.push((field.name().to_ascii_lowercase(), type_oid));
                         }
@@ -1421,8 +1426,19 @@ impl Connection {
                         continue;
                     }
                     *slot = match context {
-                        ParamContext::Column { name, array } => {
-                            match columns.get(&name.to_ascii_lowercase()) {
+                        ParamContext::Column {
+                            qualifier,
+                            name,
+                            array,
+                        } => {
+                            // A qualifier that names no table read, as a subquery's alias,
+                            // leaves the column to any table.
+                            let columns = match qualifier.as_deref().and_then(|q| hints.table_of(q))
+                            {
+                                Some(table) => table_columns.get(table),
+                                None => Some(&columns),
+                            };
+                            match columns.and_then(|c| c.get(&name.to_ascii_lowercase())) {
                                 Some(type_oid) if *array => {
                                     type_info(*type_oid).map_or(0, |info| info.array)
                                 }
