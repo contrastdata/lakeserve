@@ -786,6 +786,9 @@ pub(crate) struct Bound {
     /// The columns each `JOIN ... USING` joins on, of its left and right sides, and the
     /// column that merges them for a right or full join.
     using: HashMap<usize, Vec<(usize, usize, Option<usize>)>>,
+    /// The columns that `*` selects, in order, of each table with joins and `SELECT` whose
+    /// `JOIN ... USING` puts its merged columns first.
+    stars: HashMap<usize, Vec<usize>>,
     /// The columns of each `SELECT` that are untyped literals, which a set operation reads
     /// as values of its columns' types.
     unknown: HashMap<usize, Vec<bool>>,
@@ -1302,11 +1305,22 @@ impl Binder<'_> {
         {
             return Err(unsupported("this clause of SELECT"));
         }
-        let columns = Arc::new(self.from(&select.from, parent)?);
+        let (columns, star) = self.from(&select.from, parent)?;
+        let columns = Arc::new(columns);
         self.bound
             .borrow_mut()
             .layouts
             .insert(ptr(select), Arc::clone(&columns));
+        if star
+            .iter()
+            .copied()
+            .ne((0..columns.len()).filter(|i| !columns[*i].hidden && !columns[*i].system))
+        {
+            self.bound
+                .borrow_mut()
+                .stars
+                .insert(ptr(select), star.clone());
+        }
         let scope = TScope {
             columns: &columns,
             parent,
@@ -1413,10 +1427,8 @@ impl Binder<'_> {
                             "SELECT * with no tables specified is not valid",
                         ));
                     }
-                    for (i, c) in columns.iter().enumerate() {
-                        if c.hidden || c.system {
-                            continue;
-                        }
+                    for &i in &star {
+                        let c = &columns[i];
                         self.bound.borrow_mut().names.insert(c.name.clone());
                         if let Some(g) = pscope.group
                             && !g.columns.contains(&i)
@@ -1657,16 +1669,40 @@ impl Binder<'_> {
         result
     }
 
+    /// The columns of a `FROM` clause, and those that `*` selects of them, in order.
     fn from(
         &self,
         from: &[TableWithJoins],
         parent: Option<&TScope<'_>>,
-    ) -> Result<Columns, PgError> {
+    ) -> Result<(Columns, Vec<usize>), PgError> {
         let mut columns = Columns::new();
+        let mut star = Vec::new();
         for item in from {
+            let start = columns.len();
             self.table_with_joins(item, &mut columns, parent)?;
+            match self.bound.borrow().stars.get(&ptr(item)) {
+                Some(order) => star.extend(order),
+                None => star.extend(
+                    (start..columns.len()).filter(|i| !columns[*i].hidden && !columns[*i].system),
+                ),
+            }
         }
-        Ok(columns)
+        Ok((columns, star))
+    }
+
+    /// The columns that `*` selects of the columns from `start` to `end` of a factor, or of
+    /// the table with joins that the factor is.
+    fn star_of(&self, factor: &TableFactor, columns: &Columns, start: usize) -> Vec<usize> {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+            && let Some(order) = self.bound.borrow().stars.get(&ptr(table_with_joins.as_ref()))
+        {
+            return order.clone();
+        }
+        (start..columns.len())
+            .filter(|i| !columns[*i].hidden && !columns[*i].system)
+            .collect()
     }
 
     fn table_with_joins(
@@ -1675,10 +1711,16 @@ impl Binder<'_> {
         columns: &mut Columns,
         parent: Option<&TScope<'_>>,
     ) -> Result<(), PgError> {
+        let first = columns.len();
         self.factor(&item.relation, columns, parent)?;
+        // The columns that `*` selects: those of `USING` first, then the others of each side.
+        let mut star = self.star_of(&item.relation, columns, first);
+        let mut reordered = self.bound.borrow().stars.contains_key(&ptr(item));
         for join in &item.joins {
             let start = columns.len();
             self.factor(&join.relation, columns, parent)?;
+            let right_star = self.star_of(&join.relation, columns, start);
+            let mut keys: Vec<usize> = Vec::new();
             let constraint = match &join.join_operator {
                 JoinOperator::Join(c)
                 | JoinOperator::Inner(c)
@@ -1751,6 +1793,7 @@ impl Binder<'_> {
                                     comparable(columns[l].ty, columns[r].ty, "=")?;
                                     None
                                 };
+                                keys.push(m.unwrap_or(l));
                                 self.bound
                                     .borrow_mut()
                                     .using
@@ -1779,6 +1822,21 @@ impl Binder<'_> {
                 JoinConstraint::Natural => return Err(unsupported("NATURAL JOIN")),
                 JoinConstraint::None => {}
             }
+            if keys.is_empty() {
+                star.extend(right_star);
+            } else {
+                reordered = true;
+                let mut next = keys.clone();
+                next.extend(
+                    star.iter()
+                        .chain(&right_star)
+                        .filter(|i| !keys.contains(i) && !columns[**i].hidden),
+                );
+                star = next;
+            }
+        }
+        if reordered {
+            self.bound.borrow_mut().stars.insert(ptr(item), star);
         }
         Ok(())
     }
@@ -9867,6 +9925,39 @@ mod tests {
                 "SELECT format(repeat('%16000000s', 2), 'a', 'b')"
             ),
             "54000"
+        );
+    }
+
+    #[test]
+    fn star_selects_the_columns_of_using_first() {
+        assert_eq!(
+            rows(
+                "SELECT * FROM (VALUES (1, 'L')) a(k, lv) FULL JOIN (VALUES (1, 'R')) b(k, rv) \
+                 USING (k)",
+                &[]
+            ),
+            vec![vec![Cell::Int(1), text("L"), text("R")]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT * FROM (VALUES ('L', 1, 'x')) a(lv, k, j) JOIN (VALUES (1, 'R')) b(k, rv) \
+                 USING (k) JOIN (VALUES ('x', 'C')) c(j, cv) USING (j)",
+                &[]
+            ),
+            vec![vec![
+                text("x"),
+                Cell::Int(1),
+                text("L"),
+                text("R"),
+                text("C")
+            ]]
+        );
+        assert_eq!(
+            types(
+                "SELECT * FROM (VALUES ('L', 1)) a(lv, k) RIGHT JOIN (VALUES (1, 'R')) b(k, rv) \
+                 USING (k)"
+            ),
+            vec![ty::INT4, ty::TEXT, ty::TEXT]
         );
     }
 
