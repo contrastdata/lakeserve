@@ -13,7 +13,7 @@ use super::expire_snapshots::{
     FAR_FUTURE, Kind, expire, files_in, is_metadata_file, observe, table_directory,
 };
 use super::local_drop::local;
-use super::tables::{Result, Tables};
+use super::tables::{Result, Tables, rows_of};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -416,5 +416,66 @@ async fn files_that_an_expiry_could_not_delete_are_orphans() -> Result<()> {
     )
     .await?;
     assert_eq!(after.unnamed(), Vec::<&PathBuf>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_that_a_stopped_write_staged_are_orphans() -> Result<()> {
+    /// The files that the call names: a location is `file://` and the file's path as it is.
+    async fn removed(tables: &Tables, arguments: &str) -> Result<BTreeSet<PathBuf>> {
+        let call =
+            format!("CALL spark_catalog.system.remove_orphan_files(table => 't'{arguments})");
+        let mut files = BTreeSet::new();
+        for batch in &tables.sql(&call).await? {
+            let locations = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or("the locations are strings")?;
+            for row in 0..locations.len() {
+                let file = locations.value(row).strip_prefix("file://");
+                files.insert(PathBuf::from(file.ok_or("a location is a file: URL")?));
+            }
+        }
+        Ok(files)
+    }
+
+    let tables = local().await?;
+    tables
+        .sql("CREATE TABLE t (id BIGINT, p STRING) USING iceberg PARTITIONED BY (p)")
+        .await?;
+    tables.sql("INSERT INTO t VALUES (1, 'a')").await?;
+    let directory = table_directory(&tables, "t");
+    age_all(&directory)?;
+    // The local object store writes `<name>#<digits>` and renames it. A server killed in the
+    // write leaves the file, which the store then neither lists nor opens.
+    let data = plant(directory.join("data/p=a/part-0.parquet#1"))?;
+    let metadata = plant(directory.join("metadata/v9.metadata.json#12"))?;
+    let young = directory.join("data/p=a/part-1.parquet#1");
+    std::fs::write(&young, b"in flight")?;
+    let hidden = plant(directory.join("data/_temporary/part-2.parquet#1"))?;
+    let planted = files_in(&directory)?;
+
+    assert_eq!(
+        removed(&tables, ", dry_run => true").await?,
+        BTreeSet::from([data.clone(), metadata.clone()])
+    );
+    assert_eq!(files_in(&directory)?, planted, "a dry run deletes nothing");
+    let location = format!(", location => '{}'", directory.join("data").display());
+    assert_eq!(
+        removed(&tables, &location).await?,
+        BTreeSet::from([data.clone()])
+    );
+    assert_eq!(
+        removed(&tables, "").await?,
+        BTreeSet::from([metadata.clone()])
+    );
+    assert_eq!(
+        files_in(&directory)?,
+        &planted - &BTreeSet::from([data, metadata])
+    );
+    assert!(young.exists() && hidden.exists());
+    assert_eq!(removed(&tables, "").await?, BTreeSet::new());
+    assert_eq!(rows_of(&tables.sql("SELECT id FROM t").await?)?, ["1"]);
     Ok(())
 }

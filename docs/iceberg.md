@@ -508,6 +508,11 @@ The arguments:
   writes to: that table's files are in no metadata of this one.
 - `max_concurrent_deletes` is how many files are deleted at once: 16 unless set, at most 256.
 
+On a local file system, a write is staged in a file `<name>#<digits>` beside the file it
+writes and renamed when it is complete. A server that stops during a write leaves the staged
+file, which no listing shows afterwards. The procedure finds these files too, and returns and
+deletes them by the same age and hidden-path rules.
+
 Before it deletes, the procedure reads the metadata again and keeps what a commit made since
 then names. A file that was written again after it was listed stays. A file is matched to the
 metadata with the percent escapes of both names resolved, so a name that one writer escaped and

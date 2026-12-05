@@ -952,6 +952,50 @@ async fn where_and_sizes_select_the_files_to_rewrite() -> Result<()> {
 }
 
 #[tokio::test]
+async fn where_selects_files_in_a_session_that_reads_strings_as_views() -> Result<()> {
+    for version in [2, 3] {
+        let shape = Shape {
+            version,
+            partitioned: true,
+            deletes: Deletes::None,
+        };
+        let tables = shape.filled().await?;
+        // A server's sessions read string and binary columns as views, and analysis then
+        // projects the filter's output to other types.
+        tables
+            .session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .schema_force_view_types = true;
+        let before = content(&tables).await?;
+        let files_before = data_files(&tables).await?;
+        let rewritten = rewrite(
+            &tables,
+            ", options => map('rewrite-all', 'true'), where => 'p = 1'",
+        )
+        .await?;
+        assert_eq!((rewritten.rewritten_files, rewritten.added_files), (7, 1));
+        assert_eq!(content(&tables).await?, before);
+
+        // A filter on the string column itself: the files of v0 to v19 and of v100 on.
+        let rewritten = rewrite(
+            &tables,
+            ", options => map('rewrite-all', 'true'), where => 'p = 0 AND v < \"v2\"'",
+        )
+        .await?;
+        assert_eq!((rewritten.rewritten_files, rewritten.added_files), (3, 1));
+        let files = data_files(&tables).await?;
+        assert_eq!(paths(&files).intersection(&paths(&files_before)).count(), 4);
+        assert_eq!(content(&tables).await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_pass_for_deletes_rewrites_the_files_past_a_threshold_alone() -> Result<()> {
     for version in [2, 3] {
         let shape = Shape {

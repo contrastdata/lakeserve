@@ -16,6 +16,7 @@ so that a scheduler (cron, CI) can run them on fixed hardware after every change
 | `freshness.py [COMMITS]` | no torn or backward reads; commits visible within the staleness bound | Spark Connect reference as the writer |
 | `deletes.py [ROWS]` | answers over tables with deletion vectors and position delete files equal Spark's | Spark Connect reference as the writer |
 | `writes/run.py` | Iceberg writes (DML, DDL, DataFrame writers, procedures) leave tables as Spark's do | Spark Connect reference; see `writes/README.md` |
+| `maintenance/run.py BINARY` | `rewrite_data_files`, `rewrite_manifests`, `expire_snapshots` and `remove_orphan_files` keep every retained snapshot's rows through random histories, restarts, kills and races on a `lakeserve start`, as Lakeserve, pyiceberg and DuckDB read them, and delete the files they should and no others | the binary, uv; see `maintenance/README.md` |
 | `faults.py [SCENARIO...]` | lost workers, packet loss, catalog outage, overload | a cluster and fault hooks (see its docstring) |
 | `local.py BINARY` | `lakeserve start`: the HTTP endpoint and web UI, sessions, errors and limits, the password on both endpoints, `lakeserve client` | the binary; pyspark for the Spark Connect password checks |
 | `column_groups.py [CHECK...]` | the counts of distinct combinations of groups of columns that statistics keep are those of the table's rows through `compute_table_stats`, appends, deletes, `ANALYZE` and overwrites; planning adopts the groups it wanted; estimates use them, and answers are the same, with `lakeserve.optimizer.column_group_statistics` on and off | nothing but a catalog (`DATABASE`) |
@@ -35,3 +36,6 @@ For an ordered join mismatch, replay just that query with
 `python join_fuzz.py 1 SEED --start INDEX`. The JSONL file at `OUT` records the SQL,
 column type differences, and the first differing row. An `order` failure means both
 engines returned the same rows with the same multiplicities.
+
+A maintenance fuzz failure prints its seed, step and a `maintenance/fuzz.py` command that replays
+it; `--shrink` looks for a shorter run that fails the same way.
