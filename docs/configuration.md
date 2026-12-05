@@ -271,6 +271,34 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | `iceberg.manifest_prefetch` | `false` | Whether all data manifests are warmed in the background after a scan or local commit. By default scans fetch only manifests whose partition summaries may match. | Experimental |
 | `iceberg.stream_files` | `true` | Whether a scan whose snapshot's files are not cached reads them as its plan lists them, so data files are read while later manifests are still fetched. It applies to the only scan of a read-only query on a single node; other scans list their files before the query starts, as every scan does when this is `false`. | Experimental |
 
+## Maintenance
+
+[Automatic table maintenance](maintenance.md) on a coordinator. `lakeserve start` sets
+`maintenance.enabled`.
+
+| Property | Default | Meaning | [Status](README.md#status) |
+|---|---|---|---|
+| `maintenance.enabled` | `false` | Whether the coordinator compacts the tables in scope and expires their snapshots in the background. Workers never do. | Experimental |
+| `maintenance.catalogs` | `[]` | Names of the catalogs whose tables are maintained. Empty means every `iceberg_local` catalog. A table of a listed `iceberg_local` catalog is maintained unless its property `lakeserve.maintenance.enabled` is `false`; a table of another listed catalog only if the property is `true`. A name that `catalog.list` does not have fails the start. | Experimental |
+| `maintenance.max_concurrent_jobs` | `1` | Maintenance actions that run at once, over all tables. A table never runs two. | Experimental |
+| `maintenance.sweep_interval_ms` | `60000` | How often the tables in scope are listed again and the tables with new commits are looked at. | Experimental |
+| `maintenance.idle_recheck_interval_secs` | `600` | How often a table with no commit from this server is looked at anyway, for commits of other writers and for what only time changes. | Experimental |
+| `maintenance.min_check_interval_ms` | `1000` | Least time between two looks at a table that commits ask for. | Experimental |
+| `maintenance.backoff_base_ms` | `1000` | Wait after a table's first failure. Each further failure doubles it. | Experimental |
+| `maintenance.backoff_max_secs` | `300` | Longest wait after a failure. | Experimental |
+| `maintenance.shutdown_grace_secs` | `30` | Seconds a stopping server lets a running action continue before it stops it. | Experimental |
+| `maintenance.l0_soft_files` | `32` | Files below 1/16 of the target file size in one partition that are merged. | Experimental |
+| `maintenance.hard_small_files` | `128` | Files below full size in one partition that put the table under hard pressure, which holds buffered ingest back. At least `l0_soft_files` + 16. | Experimental |
+| `maintenance.max_rewrite_files` | `512` | Most files one rewrite reads. | Experimental |
+| `maintenance.max_rewrite_bytes` | `2147483648` | Most bytes one rewrite reads. Twice the target file size if that is more. | Experimental |
+| `maintenance.delete_ratio_percent` | `30` | Share of a file's rows that must be deleted for the file to be rewritten without them. | Experimental |
+| `maintenance.delete_file_threshold` | `8` | Delete files on one data file that make it be rewritten. | Experimental |
+| `maintenance.settle_after_secs` | `600` | Seconds without a new file after which a partition's remaining small files are merged. | Experimental |
+| `maintenance.snapshot_max_age_secs` | `432000` | Age past which snapshots expire, for a table that does not set `history.expire.max-snapshot-age-ms`. | Experimental |
+| `maintenance.max_snapshots` | `500` | Most snapshots such a table keeps: older ones expire before they reach the age. A table that sets its own age is not capped. | Experimental |
+| `maintenance.snapshot_grace_secs` | `300` | No snapshot younger than this is expired, whatever the table's properties say. | Experimental |
+| `maintenance.soft_expirable_snapshots` | `100` | Snapshots that can expire before an expiry runs. | Experimental |
+
 ## Telemetry
 
 These keys export traces and logs to an OpenTelemetry collector (see [monitoring](monitoring.md)).

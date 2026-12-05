@@ -43,6 +43,7 @@ impl LocalServer {
             runtime,
             resources,
             job_runners,
+            maintenance: _,
             admission,
             queries,
             password: _,

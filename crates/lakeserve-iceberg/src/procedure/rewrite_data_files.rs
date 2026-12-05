@@ -41,7 +41,6 @@ use super::arguments::{optional_string, optional_string_map};
 use super::table::{ProcedureTable, load_current_metadata};
 use crate::datasource::scan::{IcebergFileScanTask, IcebergScan};
 use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table};
-use crate::spec::delete_index::referenced_path;
 use crate::spec::{
     DataFileFormat, Literal, NullOrder, PartitionKey, SortDirection, SortField, SortOrder,
     TableMetadata, Transform,
@@ -676,14 +675,8 @@ impl RewriteFile {
             spec_id: file.partition_spec_id,
             partition: file.partition.clone(),
             parquet: file.file_format == DataFileFormat::Parquet,
-            delete_files: task.deletes.positional.len() + task.deletes.equality.len(),
-            deleted_records: task
-                .deletes
-                .positional
-                .iter()
-                .filter(|delete| referenced_path(&delete.data_file).is_some())
-                .map(|delete| delete.data_file.record_count)
-                .fold(0, u64::saturating_add),
+            delete_files: task.delete_files(),
+            deleted_records: task.deleted_records(),
         }
     }
 }

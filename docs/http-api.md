@@ -35,6 +35,7 @@ a running request.
 |---|---|---|
 | `GET /` | The web UI. It runs SQL through `POST /v1/query` and keeps one session per browser tab. | Stable |
 | `POST /v1/query` | Runs one SQL text and returns its result as JSON. | Stable |
+| `GET /v1/maintenance` | What [automatic table maintenance](#get-v1maintenance) knows of each table and last did, as JSON. | Experimental |
 | anything else | `404` with the body `not found`. | Stable |
 
 Every request must pass the [host and origin checks](#security), then the password if the server
@@ -119,6 +120,12 @@ iterations), so the server limits them:
 
 Behind a proxy that gives every client one address, one client guessing passwords can lock out
 the others until one of them has logged in.
+
+## `GET /v1/maintenance`
+
+Returns what [automatic table maintenance](maintenance.md#seeing-what-it-does) knows of each
+table and what it last did, as JSON, or `503` when maintenance is off. It takes the same
+password as `POST /v1/query`. Experimental.
 
 ## Metrics endpoint
 

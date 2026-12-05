@@ -53,8 +53,15 @@ pub struct PolicyConfig {
     /// Default: true.
     pub sort_ordered_tables: bool,
     /// Snapshots older than this are expired when the table does not set
-    /// `history.expire.max-snapshot-age-ms`. Default: 15 minutes.
+    /// `history.expire.max-snapshot-age-ms`. Default: 5 days, the table property's own
+    /// default.
     pub snapshot_max_age: Duration,
+    /// The most snapshots a table keeps when it does not set
+    /// `history.expire.max-snapshot-age-ms`: the snapshots older than its newest
+    /// `max_snapshots` are expired before they reach `snapshot_max_age`, so that a table
+    /// committing every second does not grow its metadata without bound. A table that sets
+    /// its own age is not capped. Default: 500.
+    pub max_snapshots: u32,
     /// No snapshot younger than this is expired, whatever the table's properties say, so
     /// that a running query keeps its files. Default: 5 minutes.
     pub snapshot_grace: Duration,
@@ -93,7 +100,8 @@ impl Default for PolicyConfig {
             settle_after: Duration::from_secs(10 * 60),
             settle_ratio: 2,
             sort_ordered_tables: true,
-            snapshot_max_age: Duration::from_secs(15 * 60),
+            snapshot_max_age: Duration::from_secs(5 * 24 * 60 * 60),
+            max_snapshots: 500,
             snapshot_grace: Duration::from_secs(5 * 60),
             min_snapshots_to_keep: 1,
             soft_expirable_snapshots: 100,
@@ -143,6 +151,9 @@ impl PolicyConfig {
         }
         if self.max_rewrite_bytes == 0 {
             return invalid("max_rewrite_bytes must be positive");
+        }
+        if self.max_snapshots == 0 {
+            return invalid("max_snapshots must be positive");
         }
         if self.soft_expirable_snapshots == 0
             || self.soft_expirable_snapshots > self.hard_expirable_snapshots

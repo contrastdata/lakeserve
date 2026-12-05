@@ -27,8 +27,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   manifest list and statistics files that no remaining snapshot reaches.
   `remove_orphan_files` deletes the files in a table's location that its metadata does not name
   and that are at least a day old, 3 days unless `older_than` is set; `dry_run` only lists
-  them. Both refuse a table with `gc.enabled=false`. Nothing runs them on a schedule. See
+  them. Both refuse a table with `gc.enabled=false`. See
   [maintenance](docs/iceberg.md#maintenance-and-file-deletion).
+- Automatic table maintenance (Experimental): a coordinator with `maintenance.enabled` merges
+  the small data files of its Iceberg tables, expires their old snapshots and rewrites their
+  manifests in the background, by calling `rewrite_data_files`, `expire_snapshots` and
+  `rewrite_manifests` when a table passes its thresholds. `lakeserve start` has it on for the
+  tables of its `local` catalog; elsewhere it is off, and `maintenance.catalogs` and the table
+  property `lakeserve.maintenance.enabled` say which tables it covers. A table that does not
+  set `history.expire.max-snapshot-age-ms` keeps 5 days of snapshots and at most its newest
+  500, so time travel on a `lakeserve start` database now reaches that far and no further.
+  `GET /v1/maintenance` and the `lakeserve_maintenance_*` metrics show what it does. See
+  [automatic table maintenance](docs/maintenance.md).
 
 ### Faster
 
@@ -75,6 +85,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `lakeserve start` maintains the tables of its `local` catalog in the background (see Added).
+  A table there that does not set `history.expire.max-snapshot-age-ms` loses its snapshots
+  older than 5 days and those beyond its newest 500, with the files that only they reached,
+  soon after the first start of this version. To keep a table's history, set that property on
+  it, or `'lakeserve.maintenance.enabled' = 'false'`, before upgrading, or start with
+  `LAKESERVE_MAINTENANCE__ENABLED=false`.
 - The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no
   effect: whether a scan reads its files as they are listed is chosen for each query (see
   `iceberg.stream_files`). It is still accepted.

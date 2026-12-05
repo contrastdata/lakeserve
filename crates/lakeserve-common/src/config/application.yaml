@@ -989,6 +989,172 @@
     memory to grow into, and the OS page cache gives way to what it holds.
   experimental: false
 
+- key: maintenance.enabled
+  type: boolean
+  default: "false"
+  description: |
+    Whether the coordinator maintains Iceberg tables in the background: it merges small data
+    files with `rewrite_data_files`, expires old snapshots with `expire_snapshots`, which
+    deletes the files that only they reached, and rewrites manifests with `rewrite_manifests`,
+    when a table's files, snapshots or manifests pass the thresholds below.
+    `lakeserve start` turns it on. Workers never schedule maintenance.
+  experimental: true
+
+- key: maintenance.catalogs
+  type: array
+  default: "[]"
+  description: |
+    The names of the catalogs whose tables are maintained. Empty means every `iceberg_local`
+    catalog. In a listed `iceberg_local` catalog every Iceberg table is maintained unless its
+    table property `lakeserve.maintenance.enabled` is `false`. In a listed catalog of another
+    type only the tables whose property is `true` are maintained. A table of a catalog that is
+    not listed is never maintained.
+  experimental: true
+
+- key: maintenance.max_concurrent_jobs
+  type: number
+  default: "1"
+  description: |
+    Maintenance actions that run at once, over all tables. A table never runs two.
+  experimental: true
+
+- key: maintenance.sweep_interval_ms
+  type: number
+  default: "60000"
+  description: |
+    How often, in milliseconds, the catalogs are listed for tables to maintain and the tables
+    that were written since their last look are looked at.
+  experimental: true
+
+- key: maintenance.idle_recheck_interval_secs
+  type: number
+  default: "600"
+  description: |
+    How often, in seconds, a table that this server did not write to is looked at anyway, for
+    commits of other writers and for snapshots that have grown old.
+  experimental: true
+
+- key: maintenance.min_check_interval_ms
+  type: number
+  default: "1000"
+  description: |
+    The least time, in milliseconds, between two looks at a table that its writes ask for.
+  experimental: true
+
+- key: maintenance.backoff_base_ms
+  type: number
+  default: "1000"
+  description: |
+    The wait after a failed action or a failed look at a table, in milliseconds. Each further
+    failure in a row doubles it, up to `maintenance.backoff_max_secs`.
+  experimental: true
+
+- key: maintenance.backoff_max_secs
+  type: number
+  default: "300"
+  description: |
+    The longest wait after a failure, in seconds.
+  experimental: true
+
+- key: maintenance.shutdown_grace_secs
+  type: number
+  default: "30"
+  description: |
+    How long a stopping server waits for a running maintenance action, in seconds. An action
+    that takes longer is cancelled: it commits nothing and deletes the files it wrote.
+  experimental: true
+
+- key: maintenance.l0_soft_files
+  type: number
+  default: "32"
+  description: |
+    The files of one partition smaller than a sixteenth of the table's target file size
+    (`write.target-file-size-bytes`) that are merged even before they add up to a file of
+    that size.
+  experimental: true
+
+- key: maintenance.hard_small_files
+  type: number
+  default: "128"
+  description: |
+    The files below full size in one partition at which the table's maintenance is far behind:
+    buffered ingest then holds back its commits to the table until a merge has run.
+  experimental: true
+
+- key: maintenance.max_rewrite_files
+  type: number
+  default: "512"
+  description: |
+    The most data files one merge reads.
+  experimental: true
+
+- key: maintenance.max_rewrite_bytes
+  type: number
+  default: "2147483648"
+  description: |
+    The most bytes of data files one merge reads. A table whose target file size is more than
+    half of it merges up to twice its target.
+  experimental: true
+
+- key: maintenance.delete_ratio_percent
+  type: number
+  default: "30"
+  description: |
+    A data file is rewritten once position deletes or a deletion vector remove this share of
+    its rows, in percent.
+  experimental: true
+
+- key: maintenance.delete_file_threshold
+  type: number
+  default: "8"
+  description: |
+    A data file is rewritten once this many delete files apply to it.
+  experimental: true
+
+- key: maintenance.settle_after_secs
+  type: number
+  default: "600"
+  description: |
+    A partition that got no new file for this long, in seconds, has its remaining small files
+    merged without waiting for a threshold.
+  experimental: true
+
+- key: maintenance.snapshot_max_age_secs
+  type: number
+  default: "432000"
+  description: |
+    The age, in seconds, past which the snapshots of a table that does not set
+    `history.expire.max-snapshot-age-ms` are expired. The default is that property's: 5 days.
+  experimental: true
+
+- key: maintenance.max_snapshots
+  type: number
+  default: "500"
+  description: |
+    The most snapshots that a table that does not set `history.expire.max-snapshot-age-ms`
+    keeps: the snapshots older than its newest `max_snapshots` are expired before they reach
+    `maintenance.snapshot_max_age_secs`, so that a table that commits every second does not
+    grow its metadata without bound. Time travel reaches that many snapshots back. A table that
+    sets the property is not capped.
+  experimental: true
+
+- key: maintenance.snapshot_grace_secs
+  type: number
+  default: "300"
+  description: |
+    No snapshot younger than this, in seconds, is expired, whatever the table's properties and
+    `maintenance.max_snapshots` say, so that a running query keeps the files of the snapshot
+    it reads. A query that runs longer than this on a table that is written to can fail when
+    its snapshot's files are deleted.
+  experimental: true
+
+- key: maintenance.soft_expirable_snapshots
+  type: number
+  default: "100"
+  description: |
+    The snapshots that can be expired at which an expiry runs.
+  experimental: true
+
 - key: catalog.system.store
   type: string
   default: "memory"

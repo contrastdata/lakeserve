@@ -31,6 +31,7 @@ use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
+use lakeserve_iceberg::commit_observer::CommitObservers;
 use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
 use lakeserve_object_store::DynamicObjectStoreRegistry;
 use lakeserve_physical_optimizer::{
@@ -90,6 +91,7 @@ pub struct ServerSessionFactory {
     /// The states of tables that the queries of sessions with a maximum staleness read.
     table_pins: Arc<TablePins>,
     iceberg_cache: Arc<IcebergMetadataCache>,
+    commit_observers: Arc<CommitObservers>,
     cardinality_history: Option<Arc<CardinalityHistory>>,
     parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
     plan_artifacts: Option<Arc<ArtifactCache>>,
@@ -116,6 +118,7 @@ impl ServerSessionFactory {
             std::mem::take(&mut resources.session_options),
         )?));
         let iceberg_cache = Arc::clone(&resources.iceberg_cache);
+        let commit_observers = Arc::clone(&resources.commit_observers);
         let metadata_files = TableMetadataFiles {
             prefetch_on_refresh: config.iceberg.manifest_prefetch_on_refresh,
             object_stores: Arc::new(DynamicObjectStoreRegistry::new(
@@ -157,6 +160,7 @@ impl ServerSessionFactory {
             global_temporary_views: Arc::default(),
             table_pins: Arc::default(),
             iceberg_cache,
+            commit_observers,
             cardinality_history,
             parquet_reader_factory,
             plan_artifacts,
@@ -208,6 +212,7 @@ impl ServerSessionFactory {
                 .with_table_pins(Arc::clone(&self.table_pins)),
             ))
             .with_extension(Arc::clone(&self.iceberg_cache))
+            .with_extension(Arc::clone(&self.commit_observers))
             .with_extension(Arc::new(ActivityTracker::new()))
             .with_extension(Arc::new(JobService::new(job_runner)))
             .with_extension(Arc::new(Parallelism::new(self.parallelism_configured)))

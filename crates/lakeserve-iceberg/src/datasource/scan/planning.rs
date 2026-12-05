@@ -15,7 +15,7 @@ use super::snapshot_files::{CachedManifest, ScanDeletes, load_scan_snapshot_in_b
 use crate::cache::IcebergMetadataCache;
 use crate::datasource::predicate::{Predicate, compare};
 use crate::io::StoreContext;
-use crate::spec::delete_index::MatchedDeletes;
+use crate::spec::delete_index::{MatchedDeletes, referenced_path};
 use crate::spec::types::values::{Datum, PrimitiveLiteral};
 use crate::spec::types::{PrimitiveType, Type};
 use crate::spec::{DataFile, ManifestFile, PartitionSpec, Schema};
@@ -27,6 +27,24 @@ pub(crate) struct IcebergFileScanTask {
     pub data_sequence_number: i64,
     pub deletes: MatchedDeletes,
     pub residual: Vec<Expr>,
+}
+
+impl IcebergFileScanTask {
+    /// The delete files that apply to the file.
+    pub(crate) fn delete_files(&self) -> usize {
+        self.deletes.positional.len() + self.deletes.equality.len()
+    }
+
+    /// The rows that the deletion vector or the position delete files of this file alone
+    /// remove; a delete file of a whole partition counts for none.
+    pub(crate) fn deleted_records(&self) -> u64 {
+        self.deletes
+            .positional
+            .iter()
+            .filter(|delete| referenced_path(&delete.data_file).is_some())
+            .map(|delete| delete.data_file.record_count)
+            .fold(0, u64::saturating_add)
+    }
 }
 
 /// A request-scoped selection from the source's fixed snapshot. Projection does

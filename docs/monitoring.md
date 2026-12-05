@@ -152,6 +152,30 @@ Present on coordinators while `optimizer.history_statistics.enabled` is true (de
 | `lakeserve_history_statistics_limit_bytes` | gauge | | Bytes the observations may hold. | Stable |
 | `lakeserve_history_statistics_entries` | gauge | | Scans and joins the history holds. | Stable |
 
+### Table maintenance
+
+Present on a coordinator with [automatic table maintenance](maintenance.md) on. All tables
+together; `GET /v1/maintenance` has the same per table.
+
+| Metric | Type | Labels | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve_maintenance_state_reads_total`, `lakeserve_maintenance_state_read_failures_total` | counter | | Reads of a table's current snapshot, and those that failed. | Experimental |
+| `lakeserve_maintenance_table_list_failures_total` | counter | | Listings of the tables in scope that failed. | Experimental |
+| `lakeserve_maintenance_actions_started_total`, `lakeserve_maintenance_actions_succeeded_total`, `lakeserve_maintenance_actions_failed_total` | counter | | Procedure calls started, committed, and failed for another reason than a conflict. Failed ones are retried with backoff. | Experimental |
+| `lakeserve_maintenance_conflicts_total` | counter | | Calls that lost to a concurrent write and were planned again. | Experimental |
+| `lakeserve_maintenance_stalls_total` | counter | | Calls that committed without leaving the table better off. Their work is set aside for a while. | Experimental |
+| `lakeserve_maintenance_rewritten_data_files_total`, `lakeserve_maintenance_added_data_files_total`, `lakeserve_maintenance_rewritten_bytes_total` | counter | | Data files that rewrites replaced, files they wrote, and bytes of the replaced files. | Experimental |
+| `lakeserve_maintenance_removed_delete_files_total` | counter | | Delete files that rewrites removed. | Experimental |
+| `lakeserve_maintenance_expired_snapshots_total` | counter | | Snapshots expired. | Experimental |
+| `lakeserve_maintenance_rewritten_manifests_total` | counter | | Manifests replaced by manifest rewrites. | Experimental |
+| `lakeserve_maintenance_notified_commits_total`, `lakeserve_maintenance_notified_files_total`, `lakeserve_maintenance_notified_bytes_total` | counter | | Commits of this server's sessions to maintained tables, and the data files and bytes they added. `rewritten_bytes` over `notified_bytes` is what maintenance writes per byte appended. | Experimental |
+| `lakeserve_maintenance_hard_pressure_raised_total` | counter | | Times a table's debt passed a hard threshold. | Experimental |
+| `lakeserve_maintenance_tables` | gauge | | Tables under maintenance. | Experimental |
+| `lakeserve_maintenance_running` | gauge | | Tables whose state is being read or whose action runs. | Experimental |
+| `lakeserve_maintenance_hard_pressure_tables` | gauge | | Tables under hard pressure, which holds buffered ingest back. | Experimental |
+| `lakeserve_maintenance_failing_tables` | gauge | | Tables whose last read or action failed. Alert on a value that stays above 0. | Experimental |
+| `lakeserve_maintenance_small_files`, `lakeserve_maintenance_snapshots` | gauge | | Data files below full size, and snapshots, at the last read of each table. | Experimental |
+
 ### Distributed placement
 
 Present on coordinators started with `--mesh-secret-file`.

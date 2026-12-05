@@ -415,6 +415,9 @@ async fn respond(
     contrast_link: bool,
 ) -> Response<Full<Bytes>> {
     match (request.method(), request.uri().path()) {
+        (&Method::GET, "/v1/maintenance") => {
+            crate::maintenance::http::get(server.maintenance().map(Arc::as_ref))
+        }
         (&Method::GET, "/") => response(
             StatusCode::OK,
             "text/html; charset=utf-8",
@@ -520,7 +523,7 @@ fn is_commit_state_unknown(status: &Status) -> bool {
 
 /// Runs `sql` in `session` in one execution: a query returns its rows, and a command runs to its
 /// end before its result, so that reading only part of a result never stops a command.
-async fn run_sql(
+pub(crate) async fn run_sql(
     server: &SparkConnectServer,
     session: &str,
     sql: String,
@@ -560,9 +563,9 @@ async fn run_sql(
 
 /// A result as JSON: its columns, and up to [`MAX_ROWS`] rows of values as text.
 #[derive(Default)]
-struct Table {
+pub(crate) struct Table {
     columns: Vec<Value>,
-    rows: Vec<Vec<Value>>,
+    pub(crate) rows: Vec<Vec<Value>>,
     truncated: bool,
     /// The types of the TIME columns, by position, which the Arrow batches send in nanoseconds
     /// whatever their precision.
@@ -668,7 +671,7 @@ fn response(
     response
 }
 
-fn json_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
+pub(crate) fn json_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
     response(status, "application/json", value.to_string())
 }
 

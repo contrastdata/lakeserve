@@ -44,6 +44,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
         ("block_cache.disk.path", path_string(&cache)?),
         ("block_cache.disk.size", LOCAL_BLOCK_CACHE_BYTES.to_string()),
         ("memory.fraction", LOCAL_MEMORY_FRACTION.to_string()),
+        ("maintenance.enabled", true.to_string()),
         list,
         default,
         ("runtime.read_http_urls", local_only.to_string()),

@@ -369,11 +369,20 @@ fn expire(assessment: &Assessment) -> Option<ExpireSnapshots> {
         })
 }
 
+/// A policy that expires snapshots after fifteen minutes, as a table's own property would.
+fn short_history() -> Policy {
+    Policy::new(PolicyConfig {
+        snapshot_max_age: Duration::from_secs(15 * 60),
+        ..PolicyConfig::default()
+    })
+    .unwrap()
+}
+
 #[test]
 fn old_snapshots_are_expired_past_the_soft_count() {
     let mut table = state(Vec::new());
     table.snapshots = snapshots((0..140).map(|index| index / 2));
-    let assessment = policy().assess(&table, NOW);
+    let assessment = short_history().assess(&table, NOW);
     assert_eq!(assessment.debt.snapshots, 140);
     assert_eq!(assessment.debt.expirable_snapshots, 108);
     assert_eq!(assessment.pressure, Pressure::Soft);
@@ -386,10 +395,80 @@ fn old_snapshots_are_expired_past_the_soft_count() {
     );
 
     table.snapshots = snapshots((0..120).map(|index| index / 2));
-    let fewer = policy().assess(&table, NOW);
+    let fewer = short_history().assess(&table, NOW);
     assert_eq!(fewer.debt.expirable_snapshots, 88);
     assert_eq!(expire(&fewer), None);
     assert_eq!(fewer.pressure, Pressure::None);
+}
+
+#[test]
+fn history_is_kept_for_five_days_and_capped_at_a_count() {
+    const HOUR: i64 = 60 * MINUTE;
+    let mut table = state(Vec::new());
+
+    // Hourly snapshots: under the cap, and the ones older than five days expire.
+    table.snapshots = snapshots((0..300).map(|index| index * 60));
+    let aged = policy().assess(&table, NOW);
+    assert_eq!(aged.debt.expirable_snapshots, 179);
+    assert_eq!(
+        expire(&aged),
+        Some(ExpireSnapshots {
+            older_than_ms: NOW - 120 * HOUR,
+            retain_last: 1
+        })
+    );
+
+    // A snapshot a minute: all younger than five days, and the cut-off is the oldest of the
+    // newest 500.
+    table.snapshots = snapshots(0..600);
+    let capped = policy().assess(&table, NOW);
+    assert_eq!(capped.debt.snapshots, 600);
+    assert_eq!(capped.debt.expirable_snapshots, 100);
+    assert_eq!(capped.pressure, Pressure::Soft);
+    assert_eq!(
+        expire(&capped),
+        Some(ExpireSnapshots {
+            older_than_ms: NOW - 499 * MINUTE,
+            retain_last: 1
+        })
+    );
+
+    table.snapshots = snapshots(0..599);
+    let under = policy().assess(&table, NOW);
+    assert_eq!(under.debt.expirable_snapshots, 99);
+    assert_eq!(expire(&under), None);
+    assert_eq!(under.pressure, Pressure::None);
+
+    // The cap does not reach into the grace: 4000 snapshots of the last four minutes stay.
+    table.snapshots = snapshots((0..4000).map(|index| index / 1000));
+    let young = policy().assess(&table, NOW);
+    assert_eq!(young.debt.expirable_snapshots, 0);
+    assert_eq!(expire(&young), None);
+
+    // Past the grace it does, down to the grace and no further.
+    table.snapshots = snapshots((0..4000).map(|index| index / 400));
+    let busy = policy().assess(&table, NOW);
+    assert_eq!(
+        expire(&busy),
+        Some(ExpireSnapshots {
+            older_than_ms: NOW - 5 * MINUTE,
+            retain_last: 1
+        })
+    );
+    assert_eq!(busy.debt.expirable_snapshots, 4000 - 6 * 400);
+
+    // A table that keeps more snapshots than the cap whatever their age keeps them.
+    table.snapshots = snapshots(0..900);
+    table.properties.min_snapshots_to_keep = Some(700);
+    let kept = policy().assess(&table, NOW);
+    assert_eq!(kept.debt.expirable_snapshots, 200);
+    assert_eq!(
+        expire(&kept),
+        Some(ExpireSnapshots {
+            older_than_ms: NOW - 499 * MINUTE,
+            retain_last: 700
+        })
+    );
 }
 
 #[test]
@@ -424,6 +503,14 @@ fn table_retention_wins_and_the_grace_is_a_floor() {
     let forever = policy().assess(&table, NOW);
     assert_eq!(forever.debt.expirable_snapshots, 0);
     assert_eq!(expire(&forever), None);
+
+    // A table that sets its own age is not capped at a count.
+    table.snapshots = snapshots(0..2000);
+    table.properties.max_snapshot_age_ms = Some(3000 * MINUTE as u64);
+    let uncapped = policy().assess(&table, NOW);
+    assert_eq!(uncapped.debt.snapshots, 2000);
+    assert_eq!(uncapped.debt.expirable_snapshots, 0);
+    assert_eq!(expire(&uncapped), None);
 }
 
 #[test]
@@ -433,12 +520,22 @@ fn referenced_snapshots_and_tables_without_gc_are_not_expired() {
     for snapshot in table.snapshots.iter_mut().take(150) {
         snapshot.referenced = true;
     }
-    let tagged = policy().assess(&table, NOW);
+    let tagged = short_history().assess(&table, NOW);
     assert_eq!(tagged.debt.expirable_snapshots, 50);
     assert_eq!(expire(&tagged), None);
 
+    // Referenced snapshots stay under the cap on the count as well.
+    table.snapshots = snapshots(0..700);
+    for snapshot in table.snapshots.iter_mut().skip(550) {
+        snapshot.referenced = true;
+    }
+    let capped = policy().assess(&table, NOW);
+    assert_eq!(capped.debt.expirable_snapshots, 50);
+    assert_eq!(expire(&capped), None);
+
     table.snapshots = snapshots(100..6000);
     let hard = policy().assess(&table, NOW);
+    assert_eq!(hard.debt.expirable_snapshots, 5400);
     assert_eq!(hard.pressure, Pressure::Hard);
     assert!(expire(&hard).is_some());
 
@@ -498,7 +595,7 @@ fn metadata_work_runs_before_soft_rewrites_and_after_hard_ones() {
         bytes: 400 * 8192,
     };
     let kinds = |table: &TableState| -> Vec<&'static str> {
-        policy()
+        short_history()
             .assess(table, NOW)
             .candidates
             .iter()

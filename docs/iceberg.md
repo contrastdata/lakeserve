@@ -39,7 +39,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 | Time travel | Stable | By snapshot ID, branch or tag, in SQL (`VERSION AS OF`) or with read options. See [Time travel](#time-travel). |
 | Time travel by timestamp | Experimental | SQL `TIMESTAMP AS OF`, the `timestampAsOf` read option and Iceberg's `as-of-timestamp` read option. |
 | Branches and tags | Stable | `ALTER TABLE ... CREATE`, `REPLACE` and `DROP BRANCH` or `TAG`, with Iceberg's retention clauses. Reads of a branch or tag. The `fast_forward` procedure. |
-| Snapshot expiry and orphan file removal | Experimental | The `expire_snapshots` and `remove_orphan_files` procedures, run when called. See [Maintenance and file deletion](#maintenance-and-file-deletion). |
+| Snapshot expiry and orphan file removal | Experimental | The `expire_snapshots` and `remove_orphan_files` procedures, run when called. [Automatic maintenance](maintenance.md) calls `expire_snapshots` for the tables in its scope. See [Maintenance and file deletion](#maintenance-and-file-deletion). |
 | Writes to a branch | Not implemented | The `branch` write option is rejected, and so is writing to `table.branch_<name>`. |
 | Write-audit-publish | Not implemented | The `wap-id` write option is rejected. A table with `write.wap.enabled=true` rejects every write. `publish_changes` and `cherrypick_snapshot` are not implemented. |
 | Name mapping | Stable | `schema.name-mapping.default` resolves columns of data files without field IDs. Schema changes update the mapping. |
@@ -194,11 +194,12 @@ Lakeserve stores and ignores these. Other engines apply them as Iceberg defines.
 
 ### Lakeserve extensions
 
-These properties are Lakeserve's own, in Iceberg's `write.parquet.` namespace. Other engines
-ignore them, and the files they shape are ordinary Parquet.
+These properties are Lakeserve's own. Other engines ignore them, and the files that the
+`write.parquet.` ones shape are ordinary Parquet.
 
 | Property | Default | Meaning | Status |
 |---|---|---|---|
+| `lakeserve.maintenance.enabled` | unset | `false` keeps [automatic maintenance](maintenance.md) from the table. `true` asks for it in a catalog whose tables are not maintained by default. It has no effect on a table of a catalog outside `maintenance.catalogs`. | Experimental |
 | `write.parquet.bloom-filter-enabled.default` | `true` | Writes Bloom filters for up to 32 top-level `int`, `long`, `string`, `uuid`, `fixed` and `binary` columns, except the leading sort column and identity partition sources. `false` writes filters only for columns named by `write.parquet.bloom-filter-enabled.column.<name>`. | Experimental |
 | `write.parquet.bloom-filter-workload-aware` | `false` | `true` picks the default filter columns from recent point lookups on the table, instead of schema order. What the server learns is lost on restart. | Experimental |
 | `write.parquet.adaptive-compression.enabled` | `true` | Writes uncompressed the columns that the table's codec barely shrinks. | Experimental |
@@ -401,7 +402,9 @@ Any other option is an error. That includes Iceberg's `partial-progress.enabled`
 Lakeserve compacts data files and manifests when [`rewrite_data_files`](#rewrite_data_files) or
 `rewrite_manifests` is called, and expires snapshots and removes orphan files when
 `expire_snapshots` or `remove_orphan_files` is called. The rewrites do not delete the files they
-replace: snapshot expiry does. Nothing calls these procedures on a schedule.
+replace: snapshot expiry does. A server with [automatic maintenance](maintenance.md) on calls
+the first three for the tables in its scope, when their files, snapshots or manifests pass its
+thresholds. Nothing else calls these procedures, and nothing calls `remove_orphan_files`.
 
 Lakeserve deletes files only in these cases, and when it drops a table in an
 [`iceberg_local` catalog](#iceberg_local-catalogs):

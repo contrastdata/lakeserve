@@ -11,6 +11,7 @@ use datafusion_common::{Result, exec_err, internal_err};
 use lakeserve_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 use lakeserve_source::lakeprocedure::{LakeProcedureAccess, LakeProcedureCall};
 
+use crate::commit_observer::{CommitObservers, TableCommit, TableCommitKind, qualified};
 use crate::procedure::table::ProcedureTable;
 use crate::procedure::{
     ProcedureInput, commit_table_stats, execute_iceberg_procedure, rewrite_data_files_output,
@@ -312,6 +313,11 @@ impl ExecutionPlan for IcebergProcedureExec {
                 }
             };
             table.validate_for_call(&call)?;
+            // The commit of a rewrite of data files tells the server's observers itself.
+            let observed = (!matches!(input_plan, Some(ProcedureInput::RewriteDataFiles(_))))
+                .then(|| table.observed_commit(&call))
+                .flatten();
+            let result = async {
             if let Some(ProcedureInput::ComputeTableStats(plan)) = &input_plan {
                 let input = input.ok_or_else(|| {
                     datafusion_common::DataFusionError::Internal(
@@ -344,8 +350,24 @@ impl ExecutionPlan for IcebergProcedureExec {
                 )
                 .await;
             }
-            let batch = execute_iceberg_procedure(context.as_ref(), table, call.invocation).await?;
-            Ok(batch)
+            execute_iceberg_procedure(context.as_ref(), table, call.invocation).await
+            }
+            .await;
+            if let (Ok(_), Some((table, location))) = (&result, &observed) {
+                let session_id = context.session_id();
+                let table = qualified(context.session_config(), table);
+                let commit = TableCommit {
+                    table: Some(&table),
+                    location,
+                    kind: TableCommitKind::Metadata,
+                    added_data_files: 0,
+                    added_data_bytes: 0,
+                    added_delete_files: 0,
+                    session_id: session_id.as_str(),
+                };
+                CommitObservers::notify(context.session_config(), &commit);
+            }
+            result
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }

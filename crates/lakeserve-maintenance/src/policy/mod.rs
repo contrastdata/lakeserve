@@ -572,18 +572,15 @@ impl Policy {
     /// regardless, and how many it would remove. `None` when the table forbids expiry.
     ///
     /// The table's own `history.expire.*` properties decide the age and the count; the
-    /// configuration only fills in for absent ones. The grace is a floor under both.
+    /// configuration only fills in for absent ones. A table that sets no age keeps
+    /// `snapshot_max_age` of history, but no more than its newest `max_snapshots`
+    /// snapshots: the cut-off moves up to the oldest of those. The grace is a floor under
+    /// every cut-off.
     fn expirable(&self, state: &TableState, now_ms: i64) -> Option<(i64, u32, u64)> {
         if !state.properties.gc_enabled {
             return None;
         }
         let config = &self.config;
-        let max_age = state
-            .properties
-            .max_snapshot_age_ms
-            .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX))
-            .unwrap_or(millis(config.snapshot_max_age));
-        let older_than_ms = now_ms.saturating_sub(max_age.max(millis(config.snapshot_grace)));
         let retain_last = state
             .properties
             .min_snapshots_to_keep
@@ -593,6 +590,17 @@ impl Policy {
         snapshots.sort_unstable_by_key(|snapshot| {
             Reverse((snapshot.timestamp_ms, snapshot.snapshot_id))
         });
+        let cut_off = match state.properties.max_snapshot_age_ms {
+            Some(age) => now_ms.saturating_sub(i64::try_from(age).unwrap_or(i64::MAX)),
+            None => {
+                let by_age = now_ms.saturating_sub(millis(config.snapshot_max_age));
+                let oldest_kept = (config.max_snapshots as usize)
+                    .checked_sub(1)
+                    .and_then(|last| snapshots.get(last));
+                oldest_kept.map_or(by_age, |snapshot| by_age.max(snapshot.timestamp_ms))
+            }
+        };
+        let older_than_ms = cut_off.min(now_ms.saturating_sub(millis(config.snapshot_grace)));
         let expirable = snapshots
             .iter()
             .skip(retain_last as usize)

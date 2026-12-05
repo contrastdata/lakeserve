@@ -231,7 +231,13 @@ impl DistributedJobRunner {
                 .distributed
                 .rerun_stall_timeout_secs,
         );
-        let priority = QueryPriority::of(&plan, self.background.scan_bytes_threshold);
+        // A session that runs the server's own work, such as table maintenance, asks for the
+        // background whatever its plans read.
+        let priority = if QueryPolicy::of(ctx.state_ref().read().config()).background {
+            QueryPriority::Background
+        } else {
+            QueryPriority::of(&plan, self.background.scan_bytes_threshold)
+        };
         if priority == QueryPriority::Interactive {
             let (stream, kept) = self
                 .execute_placed(ctx, plan, priority, progress.clone(), keeps)

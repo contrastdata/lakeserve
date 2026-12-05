@@ -339,6 +339,12 @@ impl PlanResolver<'_> {
                     session.config_options().as_ref(),
                     |_, _| {},
                 )?;
+                // A server's type coercion puts a projection above a filter whose input has
+                // string columns, to keep the relation's types.
+                let analyzed = match analyzed {
+                    LogicalPlan::Projection(projection) => Arc::unwrap_or_clone(projection.input),
+                    analyzed => analyzed,
+                };
                 let LogicalPlan::Filter(filter) = analyzed else {
                     return Err(PlanError::invalid("Invalid procedure predicate"));
                 };

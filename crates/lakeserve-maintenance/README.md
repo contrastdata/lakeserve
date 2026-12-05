@@ -53,10 +53,18 @@ row lives in instead of rewriting one growing file again and again.
 
 Besides the two size passes there are: a delete pass for files that deletes have hollowed out, of
 any size; a settle pass for a partition that got no new file for `settle_after`; snapshot
-expiry; and a manifest rewrite. `history.expire.max-snapshot-age-ms` and
-`history.expire.min-snapshots-to-keep` decide what expiry removes when the table sets them,
-`snapshot_max_age` otherwise. `snapshot_grace` is a floor under both, and `gc.enabled=false`
-turns expiry off.
+expiry; and a manifest rewrite.
+
+`history.expire.max-snapshot-age-ms` and `history.expire.min-snapshots-to-keep` decide what
+expiry removes when the table sets them. A table that sets no age keeps `snapshot_max_age` of
+history (5 days, the property's own default), but no more than its newest `max_snapshots`
+snapshots (500): at one commit a second, five days are 432,000 snapshots in every metadata
+file. The cut-off of such a table is the time of the oldest of those newest snapshots, when
+that is later than `snapshot_max_age` ago. A table that sets its own age is not capped.
+`snapshot_grace` is a floor under every cut-off, so that a running query keeps its files, and
+snapshots that a branch or tag names are never counted. `gc.enabled=false` turns expiry off. A
+table therefore holds at most `max_snapshots` + `soft_expirable_snapshots` snapshots, or the
+commits of one `snapshot_grace` if those are more.
 
 Debt past a soft threshold schedules a pass and makes the table's pressure `Soft`. A partition
 with `hard_small_files` files or `hard_small_bytes_targets` targets below full size, or expiry or

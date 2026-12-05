@@ -16,6 +16,7 @@ use lakeserve_physical_plan::coalesce::CoalesceExec;
 use lakeserve_source::datasource::MERGE_FILE_COLUMN;
 
 use super::planning::IcebergFileScanTask;
+use super::snapshot_files::SnapshotFiles;
 use super::statistics::StatisticsColumns;
 use super::{IcebergScan, iceberg_schema_evolution_adapter};
 use crate::datasource::partition_defaults::create_data_scan;
@@ -24,6 +25,7 @@ use crate::io::StoreContext;
 use crate::physical_plan::{IcebergDeleteApplyExec, IcebergMergeMetadataExec};
 use crate::row_level_metadata::RowLevelFileMetadata;
 use crate::row_lineage::RowLineage;
+use crate::spec::ManifestList;
 use crate::spec::delete_index::PositionDeleteFile;
 use crate::utils::{get_object_store_from_session, parse_table_uri};
 
@@ -36,6 +38,31 @@ impl IcebergScan {
         filters: &[Expr],
     ) -> Result<Vec<IcebergFileScanTask>> {
         Ok(self.plan_files(session, filters, None).await?.tasks)
+    }
+
+    /// The manifest list of the scan's snapshot, from the cache that planning its files fills.
+    pub(crate) async fn manifest_list(
+        &self,
+        session: &dyn Session,
+    ) -> Result<Option<Arc<ManifestList>>> {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Ok(None);
+        };
+        let table_url = parse_table_uri(&self.table_uri)?;
+        let store = get_object_store_from_session(session, &table_url)?;
+        let cache = self.metadata_cache(session)?;
+        let store_ctx = StoreContext::new(store, &table_url)?
+            .with_metadata_cache(Some(Arc::clone(&cache)))
+            .with_manifest_schemas(Arc::clone(&self.schema_history));
+        let files = SnapshotFiles::load(
+            &cache,
+            &table_url,
+            &store_ctx,
+            snapshot.manifest_list(),
+            self.format_version,
+        )
+        .await?;
+        Ok(Some(Arc::clone(files.manifest_list())))
     }
 
     /// The schema of the rows a rewrite reads and writes: the table's columns and, in format
