@@ -458,6 +458,27 @@ impl MemoryArbiter for Arbiter {
     fn light_allowance(&self) -> usize {
         self.shared.options.light_allowance
     }
+
+    fn slack(&self) -> (usize, usize) {
+        let shared = &self.shared;
+        (
+            shared.slack.load(Ordering::Relaxed),
+            shared.server.used().max(1),
+        )
+    }
+
+    fn room(&self, held: Held) -> Option<usize> {
+        let shared = &self.shared;
+        let elastic: usize = shared.elastic.iter().map(|elastic| elastic.held()).sum();
+        Some(
+            shared
+                .options
+                .budget
+                .saturating_add(elastic)
+                .saturating_sub(shared.metadata_room.load(Ordering::Relaxed))
+                .saturating_sub(shared.used(held)),
+        )
+    }
 }
 
 /// Keeps the server within its budget: the arbiter of queries' growth, the gate of their scans'

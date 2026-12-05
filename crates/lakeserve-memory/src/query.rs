@@ -14,6 +14,8 @@ use crate::tracker::MemoryTracker;
 pub struct QueryMemory {
     allocated: MemoryTracker,
     adopted: AtomicUsize,
+    /// The most the query's memory pool had reserved at once.
+    reserved_peak: AtomicUsize,
     /// The fetches the [`ScanGate`](crate::ScanGate) let through and that have not finished.
     pub(crate) fetches: AtomicUsize,
     /// What the query held when it was cancelled.
@@ -27,6 +29,7 @@ impl Default for QueryMemory {
         Self {
             allocated: MemoryTracker::default(),
             adopted: AtomicUsize::new(0),
+            reserved_peak: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
             held_when_cancelled: OnceLock::new(),
             slots: Arc::new(QuerySlots::default()),
@@ -58,6 +61,19 @@ impl QueryMemory {
     /// What the query holds.
     pub fn held(&self) -> usize {
         self.allocated.used().saturating_add(self.adopted())
+    }
+
+    /// Notes that the query's memory pool reserves `reserved` bytes in all.
+    pub fn note_reserved(&self, reserved: usize) {
+        self.reserved_peak.fetch_max(reserved, Ordering::Relaxed);
+    }
+
+    /// The most the query allocated, or its pool reserved, at once: what it took of the server's
+    /// memory at its peak, short of the slack the allocator kept beside it.
+    pub fn peak(&self) -> usize {
+        self.allocated
+            .peak()
+            .max(self.reserved_peak.load(Ordering::Relaxed))
     }
 
     pub(crate) fn adopt(&self, bytes: usize) {

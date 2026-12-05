@@ -29,6 +29,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a node that runs its queries itself, queries that run in the background (their scans read
+  more than `admission.background_scan_bytes`) start once the memory budget has room for what
+  their plan held when it last ran, instead of all at once, spilling together. ClickBench's 43
+  queries over 10 connections on 16 cores and 32 GiB (`lakeserve start`, half the memory) ran
+  1.88 queries/s instead of 0.36, as fast as one at a time (1.81): they wrote 0.7 GB of spill
+  files instead of 80 GB, and the slowest tenth of the queries took 15 s instead of 134 s. A
+  query whose plan holds little starts at once. See [capacity](docs/capacity.md#background-queries).
 - `date_add`, `date_sub`, `add_days`, `add_months` and `add_years` with a count from an integer
   column add it as a number instead of making an interval from text for each row:
   `date_add(DATE '1970-01-01', x)` over 10 million rows took as long as `date_from_unix_date(x)`,

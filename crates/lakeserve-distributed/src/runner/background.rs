@@ -1,21 +1,108 @@
 //! Background queries: they run on a runtime of lower OS priority, under a shared hold on a gate
 //! that a query running again after it ran out of memory holds alone.
+//!
+//! On a node that runs its queries itself, a background query also starts only once the server's
+//! memory has room for what it needs, beside the background queries that run: each counts as
+//! needing what its plan held at most when it last ran, as SQL Server's memory grant feedback
+//! sizes a plan's grant, or a heavy query's floor if it has not run. What the budget leaves must
+//! hold that, the needs of the queries that started too recently for their memory to show, and
+//! those of the queries that wait longer. Background queries each use every core, so one that
+//! waits for another to end costs the node little, where ones that start together beyond the
+//! memory spill to disk, which costs each of them many times its run. A query whose plan holds
+//! little starts as soon as it fits, the first always starts, and none waits past
+//! [`MEMORY_WAIT`].
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{ExecutionPlan, displayable};
 use futures::StreamExt;
 use lakeserve_common_datafusion::error::UnavailableError;
+use lakeserve_execution::memory_pool::ServerMemoryPool;
+use lakeserve_memory::QueryMemory;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
+use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
+use tokio::time::Instant;
+use twox_hash::XxHash3_64;
 
 /// How long a query that ran out of memory waits to run alone among background queries before it
 /// fails with its error.
 pub(super) const RERUN_MEMORY_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a background query that started counts as needing what it needs beyond what the
+/// server's memory shows: its operators allocate once it reads its first batches.
+const SETTLING: Duration = Duration::from_secs(2);
+/// How often a background query that waits for memory looks again, besides when one starts or
+/// ends.
+const MEMORY_POLL: Duration = Duration::from_millis(20);
+/// The longest a background query waits for memory: past it, it starts as it would without the
+/// wait, and spills what does not fit.
+const MEMORY_WAIT: Duration = Duration::from_secs(60);
+/// A query whose plan needs at most this share of a heavy query's floor starts as soon as the
+/// memory holds it, ahead of queries that wait for more.
+const SMALL_DIVISOR: usize = 8;
+/// The plans whose needs the gate keeps; the least recently run are forgotten first.
+const KEPT_NEEDS: usize = 4096;
+
+/// The server's memory, as a background query's start asks about it.
+pub(super) trait Room: Send + Sync {
+    /// What the budget leaves now beyond what the process uses; `None` without a budget.
+    fn room(&self) -> Option<usize>;
+    /// What a heavy query may always hold: what a query whose plan has not run counts as needing.
+    fn floor(&self) -> usize;
+    /// What the process holds beyond what the allocator counts, and what it counts.
+    fn slack(&self) -> (usize, usize) {
+        (0, 1)
+    }
+}
+
+impl Room for ServerMemoryPool {
+    fn room(&self) -> Option<usize> {
+        ServerMemoryPool::room(self)
+    }
+
+    fn floor(&self) -> usize {
+        self.query_floor()
+    }
+
+    fn slack(&self) -> (usize, usize) {
+        ServerMemoryPool::slack(self)
+    }
+}
+
+/// What a query that takes `bytes` at its peak takes of the budget, with the slack the allocator
+/// keeps beside them in the proportion it keeps beside all it counts now, at most as much again.
+fn with_slack(bytes: usize, (slack, allocated): (usize, usize)) -> usize {
+    let slack = (bytes as u128 * slack.min(allocated) as u128 / allocated.max(1) as u128) as usize;
+    bytes.saturating_add(slack)
+}
+
+/// The memory of the query that a background query's plan runs as, once it runs.
+pub(super) type QueryMemoryCell = Arc<OnceLock<Arc<QueryMemory>>>;
+
+tokio::task_local! {
+    /// Where the task that starts a background query keeps the memory of the query it runs as.
+    pub(super) static RUNNING_QUERY: QueryMemoryCell;
+}
+
+/// Keeps `memory` as that of the background query whose task runs this, if it is one.
+pub(super) fn running_as(memory: Option<Arc<QueryMemory>>) {
+    if let Some(memory) = memory {
+        let _ = RUNNING_QUERY.try_with(|cell| cell.set(memory));
+    }
+}
+
+/// What tells a plan's runs apart from other plans': its display, which names its operators,
+/// expressions and files.
+pub(super) fn plan_key(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+    let shown = displayable(plan.as_ref()).indent(true).to_string();
+    XxHash3_64::oneshot(shown.as_bytes())
+}
 
 /// How a server runs background queries.
 pub struct BackgroundOptions {
@@ -63,6 +150,137 @@ pub(super) struct BackgroundGate {
     progress: Option<watch::Sender<()>>,
     waiting: AtomicUsize,
     max_waiting: usize,
+    /// The background queries that start once the memory has room for them.
+    admission: Arc<Admission>,
+}
+
+/// The background queries that wait for memory and those that started, and what plans needed.
+#[derive(Debug, Default)]
+struct Admission {
+    queries: Mutex<Queries>,
+    needs: Mutex<Needs>,
+    /// Woken as a query starts or ends.
+    changed: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Queries {
+    /// What each query that waits needs, in turn.
+    waiting: BTreeMap<u64, usize>,
+    /// When each query that runs started, and what it counts as needing.
+    started: HashMap<u64, (Instant, usize)>,
+    next: u64,
+}
+
+/// What plans held at most when they last ran, and when they last ran.
+#[derive(Debug, Default)]
+struct Needs {
+    needs: HashMap<u64, (usize, u64)>,
+    runs: u64,
+}
+
+impl Needs {
+    fn get(&mut self, plan: u64) -> Option<usize> {
+        self.runs += 1;
+        let runs = self.runs;
+        self.needs.get_mut(&plan).map(|(need, ran)| {
+            *ran = runs;
+            *need
+        })
+    }
+
+    /// Keeps that a run of `plan` held `peak` at most: its need rises to that at once and falls
+    /// by at most an eighth per run, since a run that spilled for want of memory held less than
+    /// its plan needs.
+    fn keep(&mut self, plan: u64, peak: usize) {
+        self.runs += 1;
+        let need = match self.needs.get(&plan) {
+            Some((need, _)) => peak.max(need - need / 8),
+            None => peak,
+        };
+        self.needs.insert(plan, (need, self.runs));
+        if self.needs.len() > KEPT_NEEDS
+            && let Some(oldest) = self
+                .needs
+                .iter()
+                .min_by_key(|(_, (_, ran))| *ran)
+                .map(|(plan, _)| *plan)
+        {
+            self.needs.remove(&oldest);
+        }
+    }
+}
+
+impl Admission {
+    fn queries(&self) -> MutexGuard<'_, Queries> {
+        self.queries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn needs(&self) -> MutexGuard<'_, Needs> {
+        self.needs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the query of `turn`, which needs `need`, starts now: it is the first to wait and
+    /// none runs, or what the budget leaves holds its need with those of the queries that
+    /// started within [`SETTLING`] and of those that wait longer; or, if `small`, with only the
+    /// former.
+    fn admits(&self, memory: &dyn Room, turn: u64, need: usize, small: bool, now: Instant) -> bool {
+        let queries = self.queries();
+        let mut earlier = queries.waiting.range(..turn).peekable();
+        if queries.started.is_empty() && earlier.peek().is_none() {
+            return true;
+        }
+        let Some(room) = memory.room() else {
+            return true;
+        };
+        let waiting: usize = earlier.map(|(_, need)| *need).sum();
+        let settling: usize = queries
+            .started
+            .values()
+            .filter(|(at, _)| now.duration_since(*at) < SETTLING)
+            .map(|(_, need)| *need)
+            .sum();
+        let fits = |more: usize| room >= need.saturating_add(settling).saturating_add(more);
+        fits(waiting) || (small && fits(0))
+    }
+}
+
+/// A background query's hold on the gate, and on its place among those that started once the
+/// memory had room.
+pub(super) struct BackgroundHold {
+    _slot: OwnedRwLockReadGuard<()>,
+    started: Option<Started>,
+}
+
+struct Started {
+    admission: Arc<Admission>,
+    turn: u64,
+    plan: u64,
+    memory: QueryMemoryCell,
+}
+
+impl Drop for BackgroundHold {
+    fn drop(&mut self) {
+        let Some(started) = self.started.take() else {
+            return;
+        };
+        let admission = &started.admission;
+        admission.queries().started.remove(&started.turn);
+        if let Some(memory) = started.memory.get() {
+            admission.needs().keep(started.plan, memory.peak());
+        }
+        admission.changed.notify_waiters();
+    }
+}
+
+/// A query's turn among those that wait for memory, given up if it stops waiting.
+struct Turn<'a>(&'a Admission, u64);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.queries().waiting.remove(&self.1);
+        self.0.changed.notify_waiters();
+    }
 }
 
 impl BackgroundGate {
@@ -77,7 +295,65 @@ impl BackgroundGate {
             progress: None,
             waiting: AtomicUsize::new(0),
             max_waiting,
+            admission: Arc::default(),
         }
+    }
+
+    /// A shared hold, as [`Self::shared`] gives, once `memory`, if any, has room for the query of
+    /// `plan` beside the background queries that run: see the module's documentation. Once the
+    /// query ends, what `running` holds at most is what `plan` needs when it runs again.
+    pub(super) async fn admitted(
+        &self,
+        memory: Option<&dyn Room>,
+        plan: u64,
+        running: QueryMemoryCell,
+    ) -> Result<BackgroundHold> {
+        let slot = self.shared().await?;
+        let Some(memory) = memory else {
+            return Ok(BackgroundHold {
+                _slot: slot,
+                started: None,
+            });
+        };
+        let admission = &self.admission;
+        let known = admission.needs().get(plan);
+        let small = known.is_some_and(|need| need <= memory.floor() / SMALL_DIVISOR);
+        let need = with_slack(known.unwrap_or_else(|| memory.floor()), memory.slack());
+        let turn = {
+            let mut queries = admission.queries();
+            let turn = queries.next;
+            queries.next += 1;
+            queries.waiting.insert(turn, need);
+            Turn(admission, turn)
+        };
+        let deadline = Instant::now() + MEMORY_WAIT;
+        loop {
+            let changed = admission.changed.notified();
+            let now = Instant::now();
+            if now >= deadline || admission.admits(memory, turn.1, need, small, now) {
+                break;
+            }
+            tokio::select! {
+                () = changed => {}
+                () = tokio::time::sleep(MEMORY_POLL) => {}
+            }
+        }
+        let id = turn.1;
+        admission
+            .queries()
+            .started
+            .insert(id, (Instant::now(), need));
+        // Its turn ends, which wakes the queries that wait after it.
+        drop(turn);
+        Ok(BackgroundHold {
+            _slot: slot,
+            started: Some(Started {
+                admission: Arc::clone(admission),
+                turn: id,
+                plan,
+                memory: running,
+            }),
+        })
     }
 
     /// A shared hold, unless too many queries wait for one already or none comes within
@@ -323,6 +599,143 @@ mod tests {
         assert!(gate.exclusive(Duration::ZERO).await.is_some());
         assert_eq!(gate.waiting.load(Ordering::Relaxed), 0);
         assert_eq!(Arc::strong_count(&gate.lock), 1);
+    }
+
+    /// Memory that leaves `room` and counts each query as needing `need`.
+    struct Fixed {
+        room: AtomicUsize,
+        need: usize,
+    }
+
+    impl Room for Fixed {
+        fn room(&self) -> Option<usize> {
+            Some(self.room.load(Ordering::Relaxed))
+        }
+
+        fn floor(&self) -> usize {
+            self.need
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_background_query_waits_for_the_memory_another_holds() {
+        let gate = BackgroundGate::new(4, 0);
+        let memory = Fixed {
+            room: AtomicUsize::new(0),
+            need: 10,
+        };
+        // The first starts whatever the memory leaves.
+        let first = gate
+            .admitted(Some(&memory), 0, QueryMemoryCell::default())
+            .await
+            .unwrap();
+        let mut second = Box::pin(gate.admitted(Some(&memory), 0, QueryMemoryCell::default()));
+        tokio::time::advance(SETTLING * 2).await;
+        assert!((&mut second).now_or_never().is_none());
+        drop(first);
+        drop(second.await.unwrap());
+        // Without a budget, nothing waits.
+        let _first = gate
+            .admitted(None, 0, QueryMemoryCell::default())
+            .await
+            .unwrap();
+        let _second = gate
+            .admitted(None, 0, QueryMemoryCell::default())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_queries_start_together_as_far_as_the_room_holds_each_one_s_need() {
+        let gate = BackgroundGate::new(4, 0);
+        let memory = Fixed {
+            room: AtomicUsize::new(25),
+            need: 10,
+        };
+        let _first = gate
+            .admitted(Some(&memory), 0, QueryMemoryCell::default())
+            .await
+            .unwrap();
+        // Room for its need and that of the first, whose memory does not show yet.
+        let _second = gate
+            .admitted(Some(&memory), 0, QueryMemoryCell::default())
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let mut third = Box::pin(gate.admitted(Some(&memory), 0, QueryMemoryCell::default()));
+        assert!((&mut third).now_or_never().is_none());
+        // Once the others' memory shows, what the budget leaves is all that counts.
+        tokio::time::advance(SETTLING).await;
+        let _third = third.await.unwrap();
+        memory.room.store(5, Ordering::Relaxed);
+        tokio::time::advance(SETTLING).await;
+        let started = Instant::now();
+        let fourth = gate
+            .admitted(Some(&memory), 0, QueryMemoryCell::default())
+            .await;
+        assert!(fourth.is_ok());
+        assert!(started.elapsed() >= MEMORY_WAIT, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_that_held_little_starts_ahead_of_one_that_waits_for_more() {
+        let gate = BackgroundGate::new(4, 0);
+        let memory = Fixed {
+            room: AtomicUsize::new(15),
+            need: 8,
+        };
+        gate.admission.needs().keep(3, 1);
+        let cell = QueryMemoryCell::default;
+        let _first = gate.admitted(Some(&memory), 1, cell()).await.unwrap();
+        // An unknown plan counts as needing the floor, beside the first's while it settles.
+        let mut second = Box::pin(gate.admitted(Some(&memory), 2, cell()));
+        assert!((&mut second).now_or_never().is_none());
+        // A plan known to need little fits beside them, though the second waits.
+        let _third = gate
+            .admitted(Some(&memory), 3, cell())
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        // A plan that needs more than a little waits behind the second.
+        gate.admission.needs().keep(4, 2);
+        let mut fourth = Box::pin(gate.admitted(Some(&memory), 4, cell()));
+        assert!((&mut fourth).now_or_never().is_none());
+        // Once the first two settle, the second fits, and then the fourth beside it.
+        tokio::time::advance(SETTLING).await;
+        let _second = second.await.unwrap();
+        memory.room.store(9, Ordering::Relaxed);
+        assert!((&mut fourth).now_or_never().is_none());
+        memory.room.store(10, Ordering::Relaxed);
+        let _fourth = fourth.await.unwrap();
+    }
+
+    #[test]
+    fn a_need_counts_the_allocator_s_slack_in_proportion_at_most_as_much_again() {
+        assert_eq!(with_slack(100, (0, 1)), 100);
+        assert_eq!(with_slack(100, (1, 4)), 125);
+        assert_eq!(with_slack(100, (8, 4)), 200);
+        assert_eq!(with_slack(100, (1, 0)), 100);
+    }
+
+    #[test]
+    fn a_plan_s_need_rises_at_once_and_falls_by_an_eighth_a_run() {
+        let mut needs = Needs::default();
+        assert_eq!(needs.get(1), None);
+        needs.keep(1, 100);
+        assert_eq!(needs.get(1), Some(100));
+        needs.keep(1, 10);
+        assert_eq!(needs.get(1), Some(88));
+        needs.keep(1, 200);
+        assert_eq!(needs.get(1), Some(200));
+        for plan in 2..=KEPT_NEEDS as u64 {
+            needs.keep(plan, 1);
+        }
+        // Plan 2 runs again; the plan run least recently, now 1, is forgotten first.
+        assert_eq!(needs.get(2), Some(1));
+        needs.keep(KEPT_NEEDS as u64 + 1, 1);
+        assert_eq!(needs.needs.len(), KEPT_NEEDS);
+        assert_eq!(needs.get(1), None);
+        assert_eq!(needs.get(2), Some(1));
     }
 
     #[tokio::test]
