@@ -13,7 +13,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, Result};
@@ -23,7 +23,7 @@ use datafusion::datasource::physical_plan::parquet::metadata::{
 };
 use datafusion::datasource::physical_plan::parquet::{
     PagePruningAccessPlanFilter, ParquetAccessPlan, ParquetFileMetrics, ParquetRowSelection,
-    RowGroupAccess,
+    RowGroupAccess, apply_file_schema_type_coercions,
 };
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
@@ -31,10 +31,15 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
-use datafusion::parquet::arrow::{PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, RowGroupMetaData};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
-use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conjunction};
+use datafusion::physical_expr_adapter::{
+    DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
+};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -559,11 +564,15 @@ async fn scan_in_parts(
             return None;
         }
     };
-    let pages = page_filter(config, source);
-    let pruned = pages.is_some() && files_prune_as_planned(config, source, &footers);
-    let layouts = page_layouts(pages, read_columns(config), &footers, cores)
-        .await
-        .ok()?;
+    let layouts = page_layouts(
+        FilePages::of_scan(config, source),
+        read_columns(config),
+        &footers,
+        cores,
+    )
+    .await
+    .ok()?;
+    let pruned = files_prune_as_planned(source, &layouts);
     let mut planned: Vec<(&PartitionedFile, usize, ParquetAccessPlan)> = files
         .into_iter()
         .zip(of_file)
@@ -647,56 +656,18 @@ async fn scan_in_parts(
     ))
 }
 
-/// Whether each of `footers`, of the files of `config`'s scan, prunes when it opens the pages
-/// that its predicate rules out by the page index as [`kept_rows`] does: the
-/// predicate has no dynamic filter, which only an opening file sees, and each file column it
-/// reads is the field of the same place, name and field ID in every file as in the scan's file
-/// schema, of the same type but for the encoding of strings and binaries. Both then evaluate
-/// the same predicate on the same column's page index.
-fn files_prune_as_planned(
-    config: &FileScanConfig,
-    source: &ParquetSource,
-    footers: &[Arc<ParquetMetaData>],
-) -> bool {
+/// Whether the files of a scan by `source`, of which `layouts` are the page layouts, prune when
+/// they open the pages that their parts' plans leave out ([`kept_rows`]): the predicate has no
+/// dynamic filter, which only an opening file sees, and [`FilePages`] adapted it to every file,
+/// as the file's reader adapts it. Then the parts' plans hold only pages that the reader would
+/// keep of each file, and the parts do not prune them again.
+fn files_prune_as_planned(source: &ParquetSource, layouts: &[PageLayout]) -> bool {
     let Some(predicate) = source.filter() else {
         return false;
     };
     let dynamic =
         predicate.exists(|expr| Ok(expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()));
-    if !matches!(dynamic, Ok(false)) {
-        return false;
-    }
-    let schema = config.file_schema();
-    let columns: Vec<usize> = collect_columns(&predicate)
-        .iter()
-        .filter_map(|column| schema.index_of(column.name()).ok())
-        .collect();
-    footers.iter().all(|footer| {
-        let metadata = footer.file_metadata();
-        let Ok(file) =
-            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())
-        else {
-            return false;
-        };
-        columns.iter().all(|&index| {
-            let field = schema.field(index);
-            file.fields().get(index).is_some_and(|read| {
-                read.name() == field.name()
-                    && plain(read.data_type()) == plain(field.data_type())
-                    && read.metadata().get(PARQUET_FIELD_ID_META_KEY)
-                        == field.metadata().get(PARQUET_FIELD_ID_META_KEY)
-            })
-        })
-    })
-}
-
-/// `data_type` with its strings and binaries in their plain encoding.
-fn plain(data_type: &DataType) -> &DataType {
-    match data_type {
-        DataType::Utf8View | DataType::LargeUtf8 => &DataType::Utf8,
-        DataType::BinaryView | DataType::LargeBinary => &DataType::Binary,
-        other => other,
-    }
+    matches!(dynamic, Ok(false)) && layouts.iter().all(|layout| layout.adapted)
 }
 
 /// The footers of the objects of `files` of `config`'s scan, and the index among them of each
@@ -784,75 +755,133 @@ async fn plan_each<T: Send + 'static, R: Send + 'static>(
 /// What a scan keeps of the rows of a file and where the pages of its widest read column start,
 /// which the parts of every range of the file share.
 struct PageLayout {
-    /// See [`kept_rows`].
+    /// See [`kept_rows`]; `None` for every row group of a file that the scan's predicate was
+    /// not adapted to.
     kept: Vec<Option<RowSelection>>,
+    /// Whether [`FilePages`] adapted the scan's predicate to the file.
+    adapted: bool,
     /// See [`page_starts`].
     starts: Vec<Option<Vec<u128>>>,
 }
 
-/// The [`PageLayout`] of each of `footers`, for a scan that reads `columns` and keeps the rows of
-/// its `pages` filter, planned on up to `cores` tasks.
+/// The [`PageLayout`] of each of `footers`, for a scan that reads `columns` and keeps the rows
+/// that `pages` keeps of each file, planned on up to `cores` tasks.
 async fn page_layouts(
-    pages: Option<PagePruningAccessPlanFilter>,
+    pages: Option<FilePages>,
     columns: Option<Vec<String>>,
     footers: &[Arc<ParquetMetaData>],
     cores: usize,
 ) -> Result<Vec<PageLayout>> {
-    plan_each(footers.to_vec(), cores, move |footer| PageLayout {
-        kept: kept_rows(pages.as_ref(), footer),
-        starts: page_starts(footer, columns.as_deref()),
+    plan_each(footers.to_vec(), cores, move |footer| {
+        let kept = pages.as_ref().and_then(|pages| kept_rows(pages, footer));
+        PageLayout {
+            adapted: kept.is_some(),
+            kept: kept.unwrap_or_else(|| vec![None; footer.num_row_groups()]),
+            starts: page_starts(footer, columns.as_deref()),
+        }
     })
     .await
 }
 
-/// The filter of the pages of `config`'s files that the predicate of its `source` keeps.
-fn page_filter(
-    config: &FileScanConfig,
-    source: &ParquetSource,
-) -> Option<PagePruningAccessPlanFilter> {
-    source.filter().map(|predicate| {
-        PagePruningAccessPlanFilter::new(&predicate, Arc::clone(config.file_schema()))
-    })
+/// The static conjuncts of a scan's predicate over the columns of its files, which prune each
+/// file's pages as the file's reader prunes them when it opens the file: adapted to the schema
+/// that the file's footer gives by the scan's expression adapter, which finds a table column in
+/// the file as the scan does (by field ID or name mapping, for Iceberg) and casts the file's
+/// type to the table's, so that the page index is read in the type the file stores.
+#[derive(Clone)]
+struct FilePages {
+    predicate: Arc<dyn PhysicalExpr>,
+    /// The scan's file schema, which the predicate is over.
+    schema: SchemaRef,
+    adapter: Arc<dyn PhysicalExprAdapterFactory>,
+}
+
+impl FilePages {
+    /// `None` if `source`'s scan, of `config`, has no predicate over its files' columns. Its
+    /// conjuncts over partition or virtual columns, which the file's reader supplies, prune no
+    /// pages and are left out.
+    fn of_scan(config: &FileScanConfig, source: &ParquetSource) -> Option<Self> {
+        let predicate = source.filter()?;
+        let schema = Arc::clone(config.file_schema());
+        let conjuncts: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(&predicate)
+            .into_iter()
+            .filter(|conjunct| {
+                collect_columns(conjunct).iter().all(|column| {
+                    schema
+                        .fields()
+                        .get(column.index())
+                        .is_some_and(|field| field.name() == column.name())
+                })
+            })
+            .map(Arc::clone)
+            .collect();
+        if conjuncts.is_empty() {
+            return None;
+        }
+        Some(Self {
+            predicate: conjunction(conjuncts),
+            schema,
+            adapter: config
+                .expr_adapter_factory
+                .clone()
+                .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory)),
+        })
+    }
+
+    /// The filter of the pages of the file with metadata `footer`, and the schema the file is
+    /// read as, which the filter finds a column's chunk in by the place of its name. `None` if
+    /// the predicate cannot be adapted to the file.
+    fn of_file(
+        &self,
+        footer: &ParquetMetaData,
+    ) -> Option<(PagePruningAccessPlanFilter, SchemaRef)> {
+        let metadata = footer.file_metadata();
+        let mut file =
+            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata()).ok()?;
+        if let Some(coerced) = apply_file_schema_type_coercions(&self.schema, &file) {
+            file = coerced;
+        }
+        let file = Arc::new(file);
+        let adapter = self
+            .adapter
+            .create(Arc::clone(&self.schema), Arc::clone(&file))
+            .ok()?;
+        let predicate = PhysicalExprSimplifier::new(&file)
+            .simplify(adapter.rewrite(Arc::clone(&self.predicate)).ok()?)
+            .ok()?;
+        Some((
+            PagePruningAccessPlanFilter::new(&predicate, Arc::clone(&file)),
+            file,
+        ))
+    }
 }
 
 /// The rows of each row group of a file with metadata `footer` that the scan's predicate keeps,
-/// as its `pages` filter finds them from the page index; `None` for one it keeps whole.
+/// as `pages` adapts it to the file and finds them from the file's page index; `None` for a row
+/// group it keeps whole, and for the file if the predicate cannot be adapted to it.
 ///
-/// The filter finds a column's chunk by the place of its name in the schema it is given, so it is
-/// given the file's own schema: a file may order or type its columns unlike the scan's schema.
-/// Unless the files prune their pages as planned (see [`files_prune_as_planned`]), this is an
-/// estimate that only places the parts' edges: each part prunes its pages again when it opens
-/// the file, matching its columns by field ID where this matches them by name.
-fn kept_rows(
-    pages: Option<&PagePruningAccessPlanFilter>,
-    footer: &ParquetMetaData,
-) -> Vec<Option<RowSelection>> {
-    let groups = footer.num_row_groups();
-    let Some(pages) = pages else {
-        return vec![None; groups];
-    };
-    let metadata = footer.file_metadata();
-    let Ok(file_schema) =
-        parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())
-    else {
-        return vec![None; groups];
-    };
+/// Unless the files prune their pages as planned (see [`files_prune_as_planned`]), this only
+/// places the parts' edges: each part prunes its pages again when it opens the file.
+fn kept_rows(pages: &FilePages, footer: &ParquetMetaData) -> Option<Vec<Option<RowSelection>>> {
+    let (filter, file_schema) = pages.of_file(footer)?;
     let metrics = ParquetFileMetrics::new(0, "parts", &ExecutionPlanMetricsSet::new());
-    let plan = pages.prune_plan_with_page_index(
-        ParquetAccessPlan::new_all(groups),
+    let plan = filter.prune_plan_with_page_index(
+        ParquetAccessPlan::new_all(footer.num_row_groups()),
         &file_schema,
-        metadata.schema_descr(),
+        footer.file_metadata().schema_descr(),
         footer,
         &metrics,
     );
-    plan.inner()
-        .iter()
-        .map(|access| match access {
-            RowGroupAccess::Scan => None,
-            RowGroupAccess::Skip => Some(RowSelection::from(vec![])),
-            RowGroupAccess::Selection(selection) => Some(selection.clone()),
-        })
-        .collect()
+    Some(
+        plan.inner()
+            .iter()
+            .map(|access| match access {
+                RowGroupAccess::Scan => None,
+                RowGroupAccess::Skip => Some(RowSelection::from(vec![])),
+                RowGroupAccess::Selection(selection) => Some(selection.clone()),
+            })
+            .collect(),
+    )
 }
 
 /// The access plans of the parts of what `range` reads of a file with row groups `groups`, of

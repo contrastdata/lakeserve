@@ -7,7 +7,7 @@ use datafusion::arrow::array::{
     new_null_array,
 };
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -653,6 +653,64 @@ fn is_decimal_widening(source: &DataType, target: &DataType) -> bool {
     };
     matches!(target, DataType::Decimal128(precision, scale)
         if precision >= source_precision && scale == source_scale)
+}
+
+/// Whether casting `source` to `target` keeps every value and the order between values, so that
+/// bounds of a file's column of `source`, cast, bound its values as a table of `target` reads
+/// them: the same type but for how strings and binaries are encoded, or a widening such as
+/// Iceberg's promotions (int to long, float to double, a decimal to more digits of the same
+/// scale, date to timestamp) or a finer unit of a timestamp. Snowflake, for one, writes a
+/// `NUMBER` column of `decimal(38, 0)` as the fewest digits its values take.
+pub fn widens_exactly(source: &DataType, target: &DataType) -> bool {
+    use DataType::*;
+    let plain = |data_type: &DataType| match data_type {
+        Utf8View | LargeUtf8 => Utf8,
+        BinaryView | LargeBinary => Binary,
+        other => other.clone(),
+    };
+    let finer = |from: &TimeUnit, to: &TimeUnit| {
+        let rank = |unit: &TimeUnit| match unit {
+            TimeUnit::Second => 0,
+            TimeUnit::Millisecond => 1,
+            TimeUnit::Microsecond => 2,
+            TimeUnit::Nanosecond => 3,
+        };
+        rank(to) >= rank(from)
+    };
+    plain(source) == plain(target)
+        || is_decimal_widening(source, target)
+        || match (source, target) {
+            (Int8, Int16 | Int32 | Int64)
+            | (Int16, Int32 | Int64)
+            | (Int32, Int64)
+            | (UInt8, UInt16 | UInt32 | UInt64)
+            | (UInt16, UInt32 | UInt64)
+            | (UInt32, UInt64)
+            | (Float16, Float32 | Float64)
+            | (Float32, Float64)
+            | (Date32, Timestamp(_, None)) => true,
+            (Timestamp(from, from_zone), Timestamp(to, to_zone)) => {
+                from_zone == to_zone && finer(from, to)
+            }
+            _ => false,
+        }
+}
+
+/// The field of a file's `fields` that holds the values of a table's `field`, found as a scan's
+/// reader finds it ([`SchemaEvolutionPhysicalExprAdapterFactoryWithMatching`]): by field ID, or
+/// by a name-mapping alias among fields without an ID, for a table field with an ID; by name for
+/// one without. `None` if no field matches, or several do.
+pub fn file_field_of<'a>(
+    fields: &'a [Arc<Field>],
+    field: &Field,
+) -> Option<(usize, &'a Arc<Field>)> {
+    let matching = match struct_field_id(field) {
+        Some(_) => StructFieldMatching::FieldId,
+        None => StructFieldMatching::Name,
+    };
+    find_matching_struct_field(fields, field, matching)
+        .ok()
+        .flatten()
 }
 
 /// Returns whether DataFusion's name-based nested cast is equivalent to Lakeserve's cast.

@@ -39,7 +39,7 @@ use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::logical_expr::Operator;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use datafusion::parquet::arrow::{PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, KeySetExpr, lit,
 };
@@ -61,6 +61,7 @@ use lakeserve_common_datafusion::fingerprint::fingerprint_in;
 use lakeserve_common_datafusion::scan::{
     FileBounds, FileBucket, FileBuckets, ParquetScanMetadata, parquet_scan,
 };
+use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 use lakeserve_common_datafusion::session::topology::PlacementClass;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::options::{DistributedOptions, JoinBuildReuse, LakeserveOptions};
@@ -1126,13 +1127,10 @@ impl<'a> RowGroupBounds<'a> {
             parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata()).ok()?;
         let table_schema = config.file_source.table_schema().table_schema();
         let field = table_schema.fields().get(column)?;
-        // The file's column of the same field ID, or of the same name without IDs.
-        let id = field.metadata().get(PARQUET_FIELD_ID_META_KEY);
-        let read = file_schema.fields().iter().find(|read| match id {
-            Some(id) => read.metadata().get(PARQUET_FIELD_ID_META_KEY) == Some(id),
-            None => read.name() == field.name(),
-        })?;
-        if read.data_type() != field.data_type() {
+        // The file's column as the scan reads it, whose bounds, in the table's type, are still
+        // bounds when the file stores it narrower.
+        let (_, read) = file_field_of(file_schema.fields(), field)?;
+        if !widens_exactly(read.data_type(), field.data_type()) {
             return None;
         }
         let converter =
@@ -1140,13 +1138,16 @@ impl<'a> RowGroupBounds<'a> {
                 .ok()?;
         let mins = converter.row_group_mins(footer.row_groups().iter()).ok()?;
         let maxes = converter.row_group_maxes(footer.row_groups().iter()).ok()?;
+        let bound = |values: &ArrayRef, index: usize| {
+            let value = ScalarValue::try_from_array(values, index).ok()?;
+            if &value.data_type() == field.data_type() {
+                Some(value)
+            } else {
+                value.cast_to(field.data_type()).ok()
+            }
+        };
         let bounds = (0..footer.num_row_groups())
-            .map(|index| {
-                Some((
-                    ScalarValue::try_from_array(&mins, index).ok()?,
-                    ScalarValue::try_from_array(&maxes, index).ok()?,
-                ))
-            })
+            .map(|index| Some((bound(&mins, index)?, bound(&maxes, index)?)))
             .collect::<Option<Vec<_>>>()?;
         Some(Arc::new(bounds))
     }

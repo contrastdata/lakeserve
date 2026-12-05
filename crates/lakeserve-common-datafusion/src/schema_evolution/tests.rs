@@ -868,3 +868,84 @@ fn cast_array_unshreds_list_element_variant() -> Result<()> {
     assert_eq!(json.value(0), "42");
     Ok(())
 }
+
+#[test]
+fn widenings_that_keep_values_and_order() {
+    use DataType::*;
+    for (source, target) in [
+        (Int32, Int32),
+        (Utf8, Utf8View),
+        (LargeBinary, Binary),
+        (Int32, Int64),
+        (UInt16, UInt64),
+        (Float32, Float64),
+        (Decimal128(8, 0), Decimal128(38, 0)),
+        (Decimal64(12, 2), Decimal128(20, 2)),
+        (Date32, Timestamp(TimeUnit::Microsecond, None)),
+        (
+            Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        ),
+    ] {
+        assert!(widens_exactly(&source, &target), "{source} -> {target}");
+    }
+    for (source, target) in [
+        (Int64, Int32),
+        (Int32, UInt64),
+        (Int64, Float64),
+        (Float64, Float32),
+        (Decimal128(38, 0), Decimal128(8, 0)),
+        (Decimal128(8, 0), Decimal128(38, 2)),
+        (Int64, Utf8),
+        (Utf8, Int64),
+        (Date32, Timestamp(TimeUnit::Microsecond, Some("UTC".into()))),
+        (
+            Timestamp(TimeUnit::Microsecond, None),
+            Timestamp(TimeUnit::Millisecond, None),
+        ),
+        (
+            Timestamp(TimeUnit::Microsecond, None),
+            Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        ),
+    ] {
+        assert!(!widens_exactly(&source, &target), "{source} -> {target}");
+    }
+}
+
+#[test]
+fn a_table_field_is_found_in_a_file_as_the_reader_finds_it() {
+    let file = vec![
+        field_with_id("COMMENT", PARQUET_FIELD_ID_META_KEY, 9),
+        field_with_id("KEY", PARQUET_FIELD_ID_META_KEY, 1),
+    ];
+    // By field ID, wherever the file puts it and whatever it calls it.
+    let found = file_field_of(&file, &field_with_id("key", PARQUET_FIELD_ID_META_KEY, 1));
+    assert_eq!(found.map(|(index, _)| index), Some(1));
+    assert!(file_field_of(&file, &field_with_id("KEY", PARQUET_FIELD_ID_META_KEY, 2)).is_none());
+    // A file without IDs: by a name-mapping alias, or by name for a table field without an ID.
+    let unnumbered = vec![
+        Arc::new(Field::new("k", DataType::Int64, true)),
+        Arc::new(Field::new("key", DataType::Int64, true)),
+    ];
+    let aliased = Field::new("key", DataType::Int64, true).with_metadata(HashMap::from([
+        (PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string()),
+        (
+            FIELD_ALIASES_METADATA_KEY.to_string(),
+            r#"["k"]"#.to_string(),
+        ),
+    ]));
+    assert_eq!(
+        file_field_of(&unnumbered, &aliased).map(|(index, _)| index),
+        Some(0)
+    );
+    let unaliased = Field::new("key", DataType::Int64, true).with_metadata(HashMap::from([(
+        PARQUET_FIELD_ID_META_KEY.to_string(),
+        "1".to_string(),
+    )]));
+    assert!(file_field_of(&unnumbered, &unaliased).is_none());
+    let named = Field::new("key", DataType::Int64, true);
+    assert_eq!(
+        file_field_of(&unnumbered, &named).map(|(index, _)| index),
+        Some(1)
+    );
+}

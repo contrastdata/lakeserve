@@ -24,7 +24,7 @@ use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, Fi
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use datafusion::parquet::arrow::{PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
@@ -32,10 +32,10 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use lakeserve_common_datafusion::scan::{FileBounds, ScanPart, parquet_scan, read_columns};
+use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 
 use super::{
-    PageLayout, chosen, footers, page_filter, page_layouts, part_plans, plan_each,
-    reads_in_any_order,
+    FilePages, PageLayout, chosen, footers, page_layouts, part_plans, plan_each, reads_in_any_order,
 };
 
 /// A Parquet scan that a top-N reads directly.
@@ -293,7 +293,7 @@ impl TopNScan {
                 return None;
             }
         };
-        let pages = page_filter(config, source);
+        let pages = FilePages::of_scan(config, source);
         let schema = Arc::clone(file_schema);
         let layouts: Vec<Arc<PageLayout>> =
             page_layouts(pages, read_columns(config), &footers, cores)
@@ -712,18 +712,17 @@ impl ColumnPages {
         })?;
         let page_index = page_index.as_ref();
         let parquet_schema = footer.file_metadata().schema_descr();
-        let file_field = file_schema.field_with_name(field.name()).ok()?;
-        let field_id = |field: &Field| field.metadata().get(PARQUET_FIELD_ID_META_KEY).cloned();
-        // Casting page endpoints need not preserve their order (for example, strings to
-        // numbers). Use the file statistics only when they describe the ordered type.
-        if file_field.data_type() != field.data_type()
-            || (field_id(field).is_some() && field_id(field) != field_id(file_field))
-        {
+        // The file's column as the scan reads it. Casting page endpoints need not preserve their
+        // order (for example, strings to numbers): use the file statistics only when the cast
+        // to the table's type keeps values and order, as it does for a narrower decimal.
+        let (_, file_field) = file_field_of(file_schema.fields(), field)?;
+        if !widens_exactly(file_field.data_type(), field.data_type()) {
             return None;
         }
-        let converter = StatisticsConverter::try_new(field.name(), file_schema, parquet_schema)
-            .ok()?
-            .with_missing_null_counts_as_zero(false);
+        let converter =
+            StatisticsConverter::try_new(file_field.name(), file_schema, parquet_schema)
+                .ok()?
+                .with_missing_null_counts_as_zero(false);
         let leaf = converter.parquet_column_index()?;
         let pages = |row_group: usize| -> Option<Vec<Page>> {
             let row_count = usize::try_from(footer.row_group(row_group).num_rows()).ok()?;
