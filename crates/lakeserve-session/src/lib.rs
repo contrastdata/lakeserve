@@ -36,6 +36,7 @@ mod tests {
     use lakeserve_system_store::catalog::SystemCatalog;
 
     mod column_groups;
+    mod date_arithmetic;
     mod empty_inputs;
     mod files_relation;
     mod fingerprint;

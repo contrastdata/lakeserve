@@ -29,6 +29,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- `date_add`, `date_sub`, `add_days`, `add_months` and `add_years` with a count from an integer
+  column add it as a number instead of making an interval from text for each row:
+  `date_add(DATE '1970-01-01', x)` over 10 million rows took as long as `date_from_unix_date(x)`,
+  0.01 s more than reading `x`, where it took 3.3 s more. A count of days whose sum overflows an
+  `INT` wraps, as in Spark, where it failed with "Date arithmetic overflow".
 - An aggregate over an inner join whose inputs both have many rows per join key, as in
   `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
   aggregates each input by its join key first and multiplies each side's sums and counts by the
