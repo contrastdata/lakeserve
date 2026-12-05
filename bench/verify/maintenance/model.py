@@ -87,6 +87,16 @@ def _map(k):
                                    pa.array(["a", "b"] * len(k), pa.string()), pa.array(items))
 
 
+def _without_sorted_flag(array):
+    """Variants with the sorted-strings flag of each metadata dictionary cleared: a reader may
+    encode a dictionary of one key either way (DuckDB clears it)."""
+    metadata = [bytes([m[0] & ~0x10]) + m[1:] if m else m
+                for m in array.field("metadata").to_pylist()]
+    fields = [array.type.field(i) for i in range(array.type.num_fields)]
+    children = [pa.array(metadata, pa.binary()) if f.name == "metadata" else array.field(f.name) for f in fields]
+    return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
+
+
 def _struct(k, with_z=None):
     arrays = [pa.array((k % 100).astype(np.int32)), _strings("y", k % 7)]
     fields = [pa.field("x", pa.int32()), pa.field("y", pa.string())]
@@ -270,6 +280,8 @@ class Comparison:
                 actual = actual.cast(expected.type)
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as error:
             self.fail(f"column {column.name} is {actual.type}, expected {expected.type}: {error}")
+        if column.kind == "variant":
+            actual, expected = _without_sorted_flag(actual), _without_sorted_flag(expected)
         if actual.equals(expected):
             return
         for row, (got, want) in enumerate(zip(actual.to_pylist(), expected.to_pylist())):

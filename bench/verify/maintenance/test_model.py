@@ -52,6 +52,28 @@ def test_a_wrong_value_in_any_column_is_found(column):
         model.Comparison(stamps, COLUMNS, "test").feed(bad)
 
 
+def test_a_variant_matches_whichever_way_its_dictionary_is_flagged():
+    column = model.Column("c", "variant")
+    good = batch(range(5), [3] * 5, (column,))
+    variants = good.column(2)
+    metadata = [bytes([m[0] & ~0x10]) + m[1:] for m in variants.field("metadata").to_pylist()]
+    unflagged = pa.StructArray.from_arrays([variants.field("value"), pa.array(metadata, pa.binary())],
+                                           fields=list(variants.type))
+    comparison = model.Comparison(np.full(5, 3, dtype=np.int16), (column,), "test")
+    comparison.feed(good.set_column(2, "c", unflagged))
+    assert comparison.finish() == 5
+
+
+def test_a_null_variant_may_hold_empty_children():
+    column = model.Column("c", "variant", since=5)
+    rows = batch(range(3), [3] * 3, (column,))
+    empty = pa.array([b""] * 3, pa.binary())
+    nulls = pa.StructArray.from_arrays([empty, empty], fields=list(rows.column(2).type), mask=pa.array([True] * 3))
+    comparison = model.Comparison(np.full(3, 3, dtype=np.int16), (column,), "test")
+    comparison.feed(rows.set_column(2, "c", nulls))
+    assert comparison.finish() == 3
+
+
 def test_a_column_is_null_in_rows_written_before_it():
     column = model.Column("c", "big", since=5)
     values = column.expected(np.array([1, 2]), np.array([4, 5]))
