@@ -2,23 +2,23 @@
 
 use super::*;
 
+/// The built-in functions of a default DataFusion session, by name, which a function encoded
+/// with an empty definition is decoded as.
+static DEFAULT_FUNCTIONS: LazyLock<HashMap<String, Arc<ScalarUDF>>> = LazyLock::new(|| {
+    let mut functions = HashMap::new();
+    for udf in SessionStateDefaults::default_scalar_functions() {
+        for name in std::iter::once(udf.name()).chain(udf.aliases().iter().map(String::as_str)) {
+            functions.insert(name.to_string(), Arc::clone(&udf));
+        }
+    }
+    functions
+});
+
 impl RemoteExecutionCodec {
     pub(super) fn decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
         // Coordinator-local tasks do not have the worker's default function registry.
         // Empty definitions use the same built-ins as a default DataFusion session.
         if buf.is_empty() {
-            static DEFAULT_FUNCTIONS: LazyLock<HashMap<String, Arc<ScalarUDF>>> =
-                LazyLock::new(|| {
-                    let mut functions = HashMap::new();
-                    for udf in SessionStateDefaults::default_scalar_functions() {
-                        for name in std::iter::once(udf.name())
-                            .chain(udf.aliases().iter().map(String::as_str))
-                        {
-                            functions.insert(name.to_string(), Arc::clone(&udf));
-                        }
-                    }
-                    functions
-                });
             if let Some(udf) = DEFAULT_FUNCTIONS.get(name) {
                 return Ok(Arc::clone(udf));
             }
@@ -960,8 +960,12 @@ impl RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<SparkStructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
-        } else {
+        } else if DEFAULT_FUNCTIONS.contains_key(node.name()) {
             return Ok(());
+        } else {
+            // A function of the session alone, which no worker could decode: what calls it
+            // stays on the coordinator.
+            return plan_err!("the function {} is not known to workers", node.name());
         };
         let node = ExtendedScalarUdf {
             udf_kind: Some(udf_kind),
