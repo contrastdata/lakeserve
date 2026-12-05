@@ -1869,19 +1869,9 @@ zone U1";
 const PRESETS: &[(&str, &str, &str)] = &[
     ("block_size", "8192", "Shows the size of a disk block."),
     (
-        "default_table_access_method",
-        "heap",
-        "Sets the default table access method for new tables.",
-    ),
-    (
         "max_function_args",
         "100",
         "Shows the maximum number of function arguments.",
-    ),
-    (
-        "max_index_keys",
-        "32",
-        "Shows the maximum number of index keys.",
     ),
 ];
 
