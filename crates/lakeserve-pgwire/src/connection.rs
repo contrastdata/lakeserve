@@ -12,6 +12,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamReader;
+use datafusion::logical_expr::ScalarUDF;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -64,7 +65,7 @@ use crate::translate::{
     is_query, param_hints, returns_rows, translate, translate_with_literals,
 };
 use crate::types::{
-    ColumnEncoder, EncodeContext, Value, column_literal, decode_param, oid, pg_type_of,
+    ColumnEncoder, EncodeContext, PgText, Value, column_literal, decode_param, oid, pg_type_of,
     render_literal, type_info, type_len, write_row,
 };
 
@@ -1726,6 +1727,13 @@ impl Connection {
                 name => settings.push((name.to_string(), value.clone())),
             }
         }
+        // PostgreSQL's text of a value, which `x::text` translates to, is a function of this
+        // session only.
+        self.context()
+            .await?
+            .extension::<CatalogManager>()?
+            .register_function(ScalarUDF::from(PgText::new()))
+            .map_err(PgError::internal)?;
         // The database comes first, so that a `search_path` among the settings is the last word
         // on the session's database, as it is on what `SHOW search_path` reports. It is set
         // without an execution, so that a server busy with queries still lets clients in.

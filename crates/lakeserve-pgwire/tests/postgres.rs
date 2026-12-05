@@ -1004,6 +1004,25 @@ fn a_coordinator_places_postgresql_queries_on_its_workers() {
                     .unwrap();
                 let sums: Vec<(i64, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
                 assert_eq!(sums, vec![(0, 4_995_000), (1, 4_996_000), (2, 4_997_000)]);
+                // PostgreSQL's text of a double, a function of the coordinator's session alone,
+                // is written on the coordinator.
+                let rows = client
+                    .query(
+                        "SELECT k::text, (CAST(v AS DOUBLE) * 1e20)::text FROM events \
+                         WHERE v = 3 OR v = 1001 ORDER BY v",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let texts: Vec<(String, String)> =
+                    rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+                assert_eq!(
+                    texts,
+                    vec![
+                        ("3".to_string(), "3e+20".to_string()),
+                        ("1".to_string(), "1.001e+23".to_string())
+                    ]
+                );
                 let after = cluster.placements().counts();
                 assert!(
                     after.workers_full + after.workers_partial
@@ -3540,5 +3559,154 @@ fn pool_resets_and_unknown_columns_answer_as_postgresql() {
         let error = error.as_db_error().unwrap();
         assert_eq!(*error.code(), SqlState::UNDEFINED_COLUMN);
         assert_eq!(error.message(), r#"column "nope" does not exist"#);
+    });
+}
+
+#[test]
+fn literals_casts_and_errors_keep_postgresql_s_values() {
+    use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
+
+    type BoxError = Box<dyn std::error::Error + Sync + Send>;
+
+    #[derive(Debug)]
+    struct Text(&'static str);
+
+    impl ToSql for Text {
+        fn to_sql(&self, _: &Type, out: &mut bytes::BytesMut) -> Result<IsNull, BoxError> {
+            out.extend_from_slice(self.0.as_bytes());
+            Ok(IsNull::No)
+        }
+
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+
+        fn encode_format(&self, _: &Type) -> Format {
+            Format::Text
+        }
+
+        to_sql_checked!();
+    }
+
+    with_client(|client| async move {
+        client
+            .batch_execute("SET TIME ZONE 'America/New_York'")
+            .await
+            .unwrap();
+        // Casts to text write PostgreSQL's text, as drivers read it back.
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT (TIMESTAMPTZ '2024-07-04 12:00:00+00')::text, \
+                 INTERVAL '1 year 2 months 3 days 04:05:06.789'::text, \
+                 CAST('{1,NULL}'::int[] AS text), 1.5e300::float8::text, \
+                 '\\x41ff'::bytea::text, CAST('\\x00ff'::bytea AS varchar), 5::text, \
+                 1.50::numeric::text, 'abc'::text"
+            )
+            .await,
+            vec![texts(&[
+                "2024-07-04 08:00:00-04",
+                "1 year 2 mons 3 days 04:05:06.789",
+                "{1,NULL}",
+                "1.5e+300",
+                r"\x41ff",
+                r"\x00ff",
+                "5",
+                "1.50",
+                "abc"
+            ])]
+        );
+        let rows = client
+            .query(
+                "SELECT now()::text AS now, x::text FROM (VALUES (1)) v(x)",
+                &[],
+            )
+            .await
+            .unwrap();
+        let now: String = rows[0].get(0);
+        assert!(now.ends_with("-04") || now.ends_with("-05"), "{now}");
+        assert_eq!(rows[0].columns()[1].name(), "x");
+        // Interval literals are PostgreSQL's: a day is a calendar day, and fields mix.
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT INTERVAL '1 day', INTERVAL '3 days 04:05:06', \
+                 TIMESTAMPTZ '2024-01-31 00:00:00+00' + 2 * INTERVAL '1 MONTH'"
+            )
+            .await,
+            vec![texts(&[
+                "1 day",
+                "3 days 04:05:06",
+                "2024-03-30 19:00:00-04"
+            ])]
+        );
+        // Values that the rewrites once changed.
+        let rows = client
+            .query(
+                "SELECT trunc(1 + 1.9)::text, 1e-19::numeric::text, \
+                 floor(1.5e300::float8)::text, ceil(-2.5::float8)::text, \
+                 substring('fillfactor=70' FROM 'fillfactor=([0-9]*)'), \
+                 substring('abc' FROM 'x')",
+                &[],
+            )
+            .await
+            .unwrap();
+        let row = &rows[0];
+        assert_eq!(row.get::<_, String>(0), "2");
+        assert_eq!(row.get::<_, String>(1), "0.0000000000000000001");
+        assert_eq!(row.get::<_, String>(2), "1.5e+300");
+        assert_eq!(row.get::<_, String>(3), "-2");
+        assert_eq!(row.get::<_, String>(4), "70");
+        assert_eq!(row.get::<_, Option<String>>(5), None);
+        let statement = client
+            .prepare_typed("SELECT $1[1]", &[Type::INT4_ARRAY])
+            .await
+            .unwrap();
+        let rows = client.query(&statement, &[&vec![10i32, 20]]).await.unwrap();
+        assert_eq!(rows[0].get::<_, i32>(0), 10);
+        // A prepared epoch of an interval parameter is described, and computed.
+        for sql in [
+            "SELECT EXTRACT(EPOCH FROM $1)",
+            "SELECT EXTRACT(EPOCH FROM $1::interval)",
+        ] {
+            let statement = client.prepare_typed(sql, &[Type::INTERVAL]).await.unwrap();
+            let rows = client.query(&statement, &[&Text("3 days")]).await.unwrap();
+            assert_eq!(rows[0].get::<_, f64>(0), 259_200.0, "{sql}");
+        }
+        assert_eq!(
+            fails(
+                &client,
+                "SELECT EXTRACT(EPOCH FROM '1 day'::interval + '2 days'::interval)"
+            )
+            .await,
+            SqlState::FEATURE_NOT_SUPPORTED
+        );
+        // EXPLAIN takes PostgreSQL's options it can honor.
+        assert!(
+            !simple_rows(&client, "EXPLAIN (VERBOSE, COSTS false) SELECT 1")
+                .await
+                .is_empty()
+        );
+        for (sql, state) in [
+            (
+                "EXPLAIN (VERBOSE, FORMAT JSON) SELECT 1",
+                SqlState::FEATURE_NOT_SUPPORTED,
+            ),
+            ("SELECT 5 % 0", SqlState::DIVISION_BY_ZERO),
+            (
+                r"SELECT '\xA B'::bytea",
+                SqlState::INVALID_TEXT_REPRESENTATION,
+            ),
+        ] {
+            assert_eq!(fails(&client, sql).await, state, "{sql}");
+        }
+        client
+            .batch_execute("CREATE TABLE required_text (id int PRIMARY KEY, t text NOT NULL)")
+            .await
+            .unwrap();
+        assert_eq!(
+            fails(&client, "INSERT INTO required_text (id) VALUES (2)").await,
+            SqlState::NOT_NULL_VIOLATION
+        );
     });
 }

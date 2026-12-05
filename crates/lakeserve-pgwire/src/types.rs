@@ -312,6 +312,127 @@ impl Default for EncodeContext {
     }
 }
 
+/// The name of [`PgText`] in a PostgreSQL session.
+pub(crate) const PG_TEXT: &str = "pg_text";
+
+/// `pg_text(x, CAST(x AS STRING))`, PostgreSQL's text of `x`, which `x::text` gives: written as
+/// the endpoint writes `x` in the text format, for the types whose text Spark's cast writes
+/// otherwise (a `timestamptz` with its offset, an interval, an array, a float and a `bytea`),
+/// and Spark's cast, its second argument, for the others. It is a function of PostgreSQL
+/// sessions only, so Spark Connect and HTTP keep Spark's cast.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PgText {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl PgText {
+    pub fn new() -> Self {
+        Self {
+            signature: datafusion::logical_expr::Signature::any(
+                2,
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+
+    /// Whether PostgreSQL writes a value of `data_type` as text otherwise than Spark's cast.
+    fn written_otherwise(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Dictionary(_, value) => Self::written_otherwise(value),
+            DataType::Timestamp(_, Some(_))
+            | DataType::Interval(_)
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::FixedSizeList(..) => true,
+            _ => false,
+        }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for PgText {
+    fn name(&self) -> &str {
+        PG_TEXT
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(arg_types.get(1).cloned().unwrap_or(DataType::Utf8))
+    }
+
+    fn simplify(
+        &self,
+        mut args: Vec<datafusion::logical_expr::Expr>,
+        info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> datafusion::common::Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
+        if args.len() == 2 && !Self::written_otherwise(&info.get_data_type(&args[0])?) {
+            return Ok(ExprSimplifyResult::Simplified(args.swap_remove(1)));
+        }
+        Ok(ExprSimplifyResult::Original(args))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::logical_expr::ColumnarValue;
+        let (Some(value), Some(field)) = (args.args.first(), args.arg_fields.first()) else {
+            return datafusion::common::exec_err!("{PG_TEXT} takes a value and its cast");
+        };
+        let scalar = matches!(value, ColumnarValue::Scalar(_));
+        let array = value.to_array(args.number_rows)?;
+        let time_zone = args
+            .config_options
+            .execution
+            .time_zone
+            .as_deref()
+            .and_then(|name| name.parse::<Tz>().ok())
+            .unwrap_or(chrono_tz::UTC);
+        let texts = pg_texts(field, &array, &EncodeContext { time_zone })
+            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+        let texts = cast(&(Arc::new(texts) as ArrayRef), args.return_type())
+            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+        Ok(if scalar {
+            ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&texts, 0)?)
+        } else {
+            ColumnarValue::Array(texts)
+        })
+    }
+}
+
+/// The text of each value of `array`, a column of `field`, as the text format writes it.
+fn pg_texts(
+    field: &FieldRef,
+    array: &ArrayRef,
+    context: &EncodeContext,
+) -> Result<StringArray, PgError> {
+    let (oid, _) = pg_type_of(field);
+    let encoder = ColumnEncoder::try_new(field, array, oid, false, context)?;
+    let mut texts = StringBuilder::with_capacity(array.len(), array.len() * 8);
+    let mut bytes = BytesMut::new();
+    for row in 0..array.len() {
+        if encoder.is_null(row) {
+            texts.append_null();
+            continue;
+        }
+        bytes.clear();
+        encoder.write(row, &mut bytes)?;
+        texts.append_value(String::from_utf8_lossy(&bytes));
+    }
+    Ok(texts.finish())
+}
+
 /// Days from 1970-01-01 to PostgreSQL's epoch, 2000-01-01.
 const PG_EPOCH_DAYS: i32 = 10_957;
 /// Microseconds from 1970-01-01 to 2000-01-01.

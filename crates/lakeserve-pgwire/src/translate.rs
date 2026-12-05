@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use crate::error::PgError;
 use crate::lexer::{Kind, Token, significant, tokenize};
-use crate::types::{oid, spark_string, typed_literal};
+use crate::types::{PG_TEXT, oid, spark_string, typed_literal};
 
 /// A statement rewritten into Spark SQL, with notices for the client about what changed.
 #[derive(Debug)]
@@ -544,6 +544,78 @@ fn spark_replacement(replacement: &str) -> String {
     out
 }
 
+/// How many tokens a type of text takes at the front of `tokens` (`text`, `varchar(n)`,
+/// `character varying`, `char(n)`, `bpchar`, `citext`), if they start with one that is not an
+/// array: what PostgreSQL casts to as text.
+fn text_target(tokens: &[Token<'_>]) -> Option<usize> {
+    let offset = if tokens.len() > 2 && tokens[0].is("pg_catalog") && tokens[1].kind == Kind::Period
+    {
+        2
+    } else {
+        0
+    };
+    let first = tokens.get(offset)?;
+    let text = ["text", "varchar", "character", "char", "bpchar", "citext"]
+        .iter()
+        .any(|name| first.is(name));
+    let (_, used, oid) = map_type(tokens)?;
+    (text && matches!(oid, oid::TEXT | oid::VARCHAR)).then_some(used)
+}
+
+/// Whether the casts to text of a statement may write PostgreSQL's text, which is a function
+/// of PostgreSQL sessions: not in what Lakeserve keeps for other sessions to evaluate, as a
+/// view or a column's default.
+fn casts_to_text(tokens: &[Token<'_>]) -> bool {
+    match tokens.first() {
+        Some(first) if first.is("alter") => false,
+        Some(first) if first.is("create") => {
+            let head = || tokens.iter().take(6);
+            if head().any(|t| t.is("view")) {
+                head().any(|t| t.is("temp") || t.is("temporary"))
+            } else {
+                !tokens
+                    .iter()
+                    .any(|t| t.is("default") || t.is("generated") || t.is("function"))
+            }
+        }
+        _ => true,
+    }
+}
+
+/// The casts `x::text` of a statement that write PostgreSQL's text, by the index of their
+/// operand's first token: the index of their `::` and of the token after their type. A constant
+/// string is its own text.
+fn text_casts(tokens: &[Token<'_>]) -> HashMap<usize, (usize, usize)> {
+    let mut casts = HashMap::new();
+    if !casts_to_text(tokens) {
+        return casts;
+    }
+    for (colon, token) in tokens.iter().enumerate() {
+        if token.kind != Kind::DoubleColon {
+            continue;
+        }
+        let Some(used) = text_target(&tokens[colon + 1..]) else {
+            continue;
+        };
+        let Some(mut start) = operand_start(tokens, colon) else {
+            continue;
+        };
+        // A typed string, `INTERVAL '1 day'`, is one operand.
+        if tokens[start].kind == Kind::String
+            && let Some(typed) = (start.saturating_sub(4)..start).find(|&k| {
+                tokens[k].kind == Kind::Word
+                    && map_type(&tokens[k..]).is_some_and(|(_, used, _)| k + used == start)
+            })
+        {
+            start = typed;
+        } else if start + 1 == colon && tokens[start].kind == Kind::String {
+            continue;
+        }
+        casts.entry(start).or_insert((colon, colon + 1 + used));
+    }
+    casts
+}
+
 /// Whether a regular expression has a group that captures, whose match `substring` gives
 /// rather than the whole match.
 fn regex_has_group(pattern: &str) -> bool {
@@ -937,6 +1009,7 @@ fn translate_within(
     let ddl = DdlRewrite::of(&tokens, &mut notices)?;
     let memberships = array_memberships(&tokens)?;
     let subscripts = array_subscripts(&tokens)?;
+    let text_casts = text_casts(&tokens);
     let relations = relation_positions(&tokens);
     let mut writer = Writer {
         sql,
@@ -949,6 +1022,8 @@ fn translate_within(
         memberships: &memberships,
         subscripts: &subscripts,
         subscripted: None,
+        text_casts: &text_casts,
+        cast_to_text: None,
         closes: &closes,
         relations: &relations,
         depth: 0,
@@ -1846,6 +1921,12 @@ struct Writer<'a, 'b> {
     subscripts: &'b HashMap<usize, Vec<usize>>,
     /// The first token of the subscripted operand being written, which is written as itself.
     subscripted: Option<usize>,
+    /// The casts `x::text` that write PostgreSQL's text, by the index of their operand's first
+    /// token: the index of their `::` and of the token after their type.
+    text_casts: &'b HashMap<usize, (usize, usize)>,
+    /// The first token of the operand of the cast to text being written, which is written as
+    /// itself.
+    cast_to_text: Option<usize>,
     /// The token that closes each `(` and `[`, by index.
     closes: &'b [usize],
     /// Whether each token starts the name of a relation.
@@ -1954,6 +2035,17 @@ impl<'a, 'b> Writer<'a, 'b> {
                 };
                 self.emit(j, &written);
                 j = membership.close + 1;
+                continue;
+            }
+            if self.cast_to_text != Some(j)
+                && let Some(&(colon, end)) = self.text_casts.get(&j)
+            {
+                let outer = self.cast_to_text.replace(j);
+                let x = self.render(j, colon)?;
+                self.cast_to_text = outer;
+                let text = self.text_of(&x, (j, colon))?;
+                self.emit(j, &text);
+                j = end;
                 continue;
             }
             if self.subscripted != Some(j)
@@ -2332,9 +2424,28 @@ impl Writer<'_, '_> {
         })
     }
 
-    /// `x`, of the tokens `range`, truncated to a multiple of `unit` toward zero.
-    fn truncated(&self, x: &str, unit: &str, range: (usize, usize)) -> Result<String, PgError> {
-        self.with_operand(x, range, |x, _| format!("({x} - ({x} % {unit}))"))
+    /// PostgreSQL's text of `x`, of the tokens `range`, which `x::text` gives.
+    fn text_of(&self, x: &str, range: (usize, usize)) -> Result<String, PgError> {
+        self.with_operand(x, range, |_, x| {
+            format!("{PG_TEXT}({x}, CAST({x} AS STRING))")
+        })
+    }
+
+    /// `x`, of the tokens `range`, truncated toward zero to `places` decimal places, a multiple
+    /// of `unit`, with that scale. An infinity and NaN are their own.
+    fn truncated(
+        &self,
+        x: &str,
+        unit: &str,
+        places: i32,
+        range: (usize, usize),
+    ) -> Result<String, PgError> {
+        self.with_operand(x, range, |x, arg| {
+            format!(
+                "round(CASE WHEN {x} % {unit} = 0 OR isnan({x} % {unit}) THEN {arg} \
+                 ELSE {x} - {x} % {unit} END, {places})"
+            )
+        })
     }
 }
 
@@ -2388,6 +2499,14 @@ impl Writer<'_, '_> {
                 self.emit(j, &replacement);
                 return Ok(Some(close + 1));
             }
+        }
+        if text_target(&tokens[as_at + 1..close]) == Some(close - as_at - 1)
+            && casts_to_text(tokens)
+        {
+            let x = self.render(j + 2, as_at)?;
+            let text = self.text_of(&x, (j + 2, as_at))?;
+            self.emit(j, &text);
+            return Ok(Some(close + 1));
         }
         self.emit(j, self.tokens[j].text);
         self.emit(j + 1, "(");
@@ -2660,7 +2779,7 @@ impl Writer<'_, '_> {
             }
             ("trunc", 1) => {
                 let x = self.render(args[0].0, args[0].1)?;
-                self.truncated(&x, "1", args[0])?
+                self.truncated(&x, "1", 0, args[0])?
             }
             // Spark's trunc of a date by a unit, which PostgreSQL has not.
             ("trunc", 2) if self.string_argument(args[1]).is_some() => return Ok(None),
@@ -2682,7 +2801,7 @@ impl Writer<'_, '_> {
                     Err(_) => format!("1{}", "0".repeat(places.unsigned_abs() as usize)),
                 };
                 let x = self.render(args[0].0, args[0].1)?;
-                self.truncated(&x, &unit, args[0])?
+                self.truncated(&x, &unit, places, args[0])?
             }
             // PostgreSQL's to_timestamp of a number counts seconds from 1970.
             ("to_timestamp", 1) => {
@@ -3399,13 +3518,13 @@ mod tests {
             spark(
                 r#"SELECT "u"."Name", 'a\b', E'it\'s' FROM public."Users" AS "u" WHERE "u".id::text = '1'"#
             ),
-            r"SELECT `u`.`Name`, 'a\\b', 'it\'s' FROM `default`.`Users` AS `u` WHERE `u`.id::STRING = '1'"
+            r"SELECT `u`.`Name`, 'a\\b', 'it\'s' FROM `default`.`Users` AS `u` WHERE pg_text(`u`.id, CAST(`u`.id AS STRING)) = '1'"
         );
         assert_eq!(
             spark(
                 "SELECT x::timestamptz, y::double precision, z::int[], w::pg_catalog.text FROM t"
             ),
-            "SELECT x::TIMESTAMP, y::DOUBLE, z::ARRAY<INT>, w::STRING FROM t"
+            "SELECT x::TIMESTAMP, y::DOUBLE, z::ARRAY<INT>, pg_text(w, CAST(w AS STRING)) FROM t"
         );
         assert_eq!(
             spark("SELECT EXTRACT(EPOCH FROM ts) FROM t WHERE name ~* 'ab' AND n !~ 'x'"),
@@ -3574,7 +3693,7 @@ mod tests {
         );
         assert_eq!(
             spark("SELECT lower(name)::text = ANY(x) FROM t"),
-            "SELECT (CASE WHEN size(x) = 0 THEN false ELSE array_contains(x, lower(name)::STRING) END) FROM t"
+            "SELECT (CASE WHEN size(x) = 0 THEN false ELSE array_contains(x, pg_text(lower(name), CAST(lower(name) AS STRING))) END) FROM t"
         );
         assert_eq!(
             spark("SELECT * FROM t WHERE id = ANY (SELECT id FROM s)"),
@@ -3990,7 +4109,11 @@ mod tests {
             spark(
                 "SELECT log(x), log(2, x), trunc(x), trunc(x, 1), trunc(x, -2), trunc(d, 'MM') FROM t"
             ),
-            "SELECT log10(x), log(2, x), (x - (x % 1)), (x - (x % 0.1)), (x - (x % 100)), trunc(d, 'MM') FROM t"
+            "SELECT log10(x), log(2, x), \
+             round(CASE WHEN x % 1 = 0 OR isnan(x % 1) THEN x ELSE x - x % 1 END, 0), \
+             round(CASE WHEN x % 0.1 = 0 OR isnan(x % 0.1) THEN x ELSE x - x % 0.1 END, 1), \
+             round(CASE WHEN x % 100 = 0 OR isnan(x % 100) THEN x ELSE x - x % 100 END, -2), \
+             trunc(d, 'MM') FROM t"
         );
         assert_eq!(
             spark("SELECT to_timestamp(1700000000), concat(a, NULL, 'b') FROM t"),
@@ -4146,16 +4269,29 @@ mod tests {
         // An operand that an operator would bind is in parentheses, and one whose value changes
         // from one evaluation to the next is evaluated once.
         assert_eq!(
-            spark("SELECT trunc(1 + 1.9), trunc(-x, 1) FROM t"),
-            "SELECT ((1 + 1.9) - ((1 + 1.9) % 1)), ((-x) - ((-x) % 0.1)) FROM t"
+            spark("SELECT trunc(1 + 1.9), floor(-x) FROM t"),
+            "SELECT round(CASE WHEN (1 + 1.9) % 1 = 0 OR isnan((1 + 1.9) % 1) THEN 1 + 1.9 \
+             ELSE (1 + 1.9) - (1 + 1.9) % 1 END, 0), \
+             round(CASE WHEN (-x) % 1 = 0 OR isnan((-x) % 1) THEN -x \
+             WHEN (-x) % 1 < 0 THEN (-x) - (-x) % 1 - 1 ELSE (-x) - (-x) % 1 END, 0) FROM t"
         );
         assert_eq!(
             spark("SELECT trunc(random() * 10)"),
-            "SELECT element_at(transform(array(random() * 10), pg_x -> (pg_x - (pg_x % 1))), 1)"
+            "SELECT element_at(transform(array(random() * 10), pg_x -> \
+             round(CASE WHEN pg_x % 1 = 0 OR isnan(pg_x % 1) THEN pg_x ELSE pg_x - pg_x % 1 END, 0)), 1)"
+        );
+        // An interval times an integer is one interval.
+        assert_eq!(
+            spark(
+                "SELECT ts + 2 * INTERVAL '1 MONTH', INTERVAL '1 day' * 3, x / INTERVAL '1 day' * 2 FROM t"
+            ),
+            "SELECT ts + CAST(make_interval(0, 2, 0, 0, 0, 0, CAST('0.000000' AS DECIMAL(8,6))) AS INTERVAL), \
+             CAST(make_interval(0, 0, 0, 3, 0, 0, CAST('0.000000' AS DECIMAL(8,6))) AS INTERVAL), \
+             x / CAST(make_interval(0, 0, 0, 1, 0, 0, CAST('0.000000' AS DECIMAL(8,6))) AS INTERVAL) * 2 FROM t"
         );
         assert_eq!(
-            spark("SELECT a[floor(random() * 3) + 1] FROM t"),
-            "SELECT element_at(transform(array(floor(random() * 3) + 1), pg_x -> \
+            spark("SELECT a[CAST(random() * 3 AS int) + 1] FROM t"),
+            "SELECT element_at(transform(array(CAST(random() * 3 AS INT) + 1), pg_x -> \
              (CASE WHEN (pg_x) >= 1 THEN try_element_at(a, pg_x) END)), 1) FROM t"
         );
         // A number with an exponent keeps its digits as a numeric.
@@ -4332,6 +4468,46 @@ mod tests {
                 crate::error::code::FEATURE_NOT_SUPPORTED,
                 "{sql}"
             );
+        }
+    }
+    #[test]
+    fn casts_to_text_write_postgresql_s_text() {
+        assert_eq!(
+            spark(
+                "SELECT ts::text, CAST(a AS varchar(10)), x::int::text, 'abc'::text, \
+                 INTERVAL '1 day'::text, a[1]::text, (a || b)::character varying, x::text[] FROM t"
+            ),
+            "SELECT pg_text(ts, CAST(ts AS STRING)), pg_text(a, CAST(a AS STRING)), \
+             pg_text(x::INT, CAST(x::INT AS STRING)), 'abc'::STRING, \
+             pg_text(CAST(make_interval(0, 0, 0, 1, 0, 0, CAST('0.000000' AS DECIMAL(8,6))) AS INTERVAL), \
+             CAST(CAST(make_interval(0, 0, 0, 1, 0, 0, CAST('0.000000' AS DECIMAL(8,6))) AS INTERVAL) AS STRING)), \
+             pg_text(try_element_at(a, 1), CAST(try_element_at(a, 1) AS STRING)), \
+             pg_text((a || b), CAST((a || b) AS STRING)), x::ARRAY<STRING> FROM t"
+        );
+        assert_eq!(
+            spark("SELECT random()::text"),
+            "SELECT element_at(transform(array(random()), pg_x -> pg_text(pg_x, CAST(pg_x AS STRING))), 1)"
+        );
+        // What other sessions evaluate keeps Spark's cast: they have no PostgreSQL text.
+        for (sql, expected) in [
+            (
+                "CREATE VIEW v AS SELECT ts::text FROM t",
+                "CREATE VIEW v AS select ts::STRING FROM t",
+            ),
+            (
+                "CREATE TABLE d (a STRING DEFAULT now()::text)",
+                "CREATE TABLE d (a STRING DEFAULT now()::STRING)",
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN a SET DEFAULT now()::text",
+                "ALTER TABLE t ALTER COLUMN a SET DEFAULT now()::STRING",
+            ),
+            (
+                "CREATE TEMP VIEW v AS SELECT ts::text FROM t",
+                "CREATE TEMP VIEW v AS select pg_text(ts, CAST(ts AS STRING)) FROM t",
+            ),
+        ] {
+            assert_eq!(spark(sql), expected, "{sql}");
         }
     }
 }
