@@ -438,7 +438,10 @@ of no matching signature with `42883`. What it does not implement fails with `0A
 answering otherwise, for example `SELECT ... INTO`, locking clauses, `FETCH ... WITH TIES` and
 explicit window frames. A catalog query may hold at most 2,000 operators (more fail with `54001`)
 and hold at most 256 MiB of rows at once (more fail with `54000`): the rows it has read and joined,
-counting only the columns it names, and its hash tables, until it drops them. Functions of the
+counting only the columns it names, and its hash tables, until it drops them. Listing the columns
+of every table at once, as pgJDBC's `getColumns(null, null, "%", "%")` does, exceeds this from
+roughly 4,000 to 8,000 tables, depending on their columns; filter such a query by schema or table
+name, as `getColumns(null, "sales", "%", "%")`. Functions of the
 catalog, such as `pg_get_expr` or `format_type`, check the types of their arguments as operators do.
 `set_config(name, value, is_local)`
 that would change a setting fails with `0A000`, with a hint to use `SET` or `SET LOCAL`; setting

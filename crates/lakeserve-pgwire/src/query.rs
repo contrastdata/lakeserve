@@ -540,7 +540,9 @@ const MAX_RECURSION: usize = 10_000;
 pub(crate) fn too_large() -> PgError {
     PgError::new(
         "54000",
-        format!("a query of the system catalogs may hold at most {MAX_ROWS} rows"),
+        format!(
+            "a query of the system catalogs may hold at most {MAX_ROWS} rows; filter it by schema or table name"
+        ),
     )
 }
 
@@ -4686,7 +4688,7 @@ impl Eval<'_> {
             return Err(PgError::new(
                 "54000",
                 format!(
-                    "a query of the system catalogs may hold at most {} MiB of rows",
+                    "a query of the system catalogs may hold at most {} MiB of rows; filter it by schema or table name",
                     MAX_BYTES >> 20
                 ),
             ));
