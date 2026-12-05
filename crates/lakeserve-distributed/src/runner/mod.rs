@@ -41,7 +41,9 @@ use lakeserve_common_datafusion::session::topology::{
 use lakeserve_common_datafusion::statistics::planning_statistics_registry;
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::kept_rows::reusing_rows;
-use lakeserve_execution::memory_pool::{execute_query, query_task_context};
+use lakeserve_execution::memory_pool::{
+    ServerMemoryPool, execute_query, query_memory, query_task_context,
+};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::pagination::paginate;
 use lakeserve_execution::reuse::query_context;
@@ -55,7 +57,10 @@ use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use tokio::sync::OwnedRwLockWriteGuard;
 
 pub use self::background::BackgroundOptions;
-use self::background::{Background, RERUN_MEMORY_WAIT, polled_on};
+use self::background::{
+    Background, QueryMemoryCell, RERUN_MEMORY_WAIT, RUNNING_QUERY, Room, plan_key, polled_on,
+    running_as,
+};
 use self::group_limits::explained_group_limits;
 pub use self::join_pruning::{JOIN_PRUNING, JoinPruningCounters};
 use self::local::{LocalQueries, LocalQuery, prepare_here};
@@ -239,18 +244,33 @@ impl DistributedJobRunner {
             let stream = held_while(stream, exclusive);
             return Ok((fail_when_stalled(stream, progress, stall_timeout), kept));
         }
+        // The memory of the query the plan runs as, which its start keeps here.
+        let running = QueryMemoryCell::default();
         let hold: Box<dyn Send> = match exclusive {
             Some(exclusive) => Box::new(exclusive),
-            None => Box::new(self.background.gate.shared().await?),
+            None => {
+                // Only a node that runs its queries itself holds their memory.
+                let memory = self
+                    .cluster
+                    .is_none()
+                    .then(|| ServerMemoryPool::of(&ctx.runtime_env().memory_pool))
+                    .flatten();
+                let memory = memory.as_deref().map(|memory| memory as &dyn Room);
+                let gate = &self.background.gate;
+                Box::new(
+                    gate.admitted(memory, plan_key(&plan), Arc::clone(&running))
+                        .await?,
+                )
+            }
         };
         let (runner, ctx, counted) = (self.clone(), ctx.clone(), progress.clone());
         let runtime = &self.background.runtime;
         let (stream, kept) = runtime
-            .spawn(async move {
+            .spawn(RUNNING_QUERY.scope(running, async move {
                 runner
                     .execute_placed(&ctx, plan, priority, counted, keeps)
                     .await
-            })
+            }))
             .await
             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
         let stream = polled_on(runtime, stream, hold);
@@ -786,6 +806,7 @@ impl SessionJobRunnerFactory for DistributedJobRunnerFactory {
                 |ctx, plan| {
                     let state = SessionStateBuilder::new_from_existing(ctx.state());
                     let task = query_task_context(state)?;
+                    running_as(query_memory(&task));
                     let (plan, ranges) = crate::repeated_reads::share(&task, plan)?;
                     Ok(((task, ranges), plan))
                 },

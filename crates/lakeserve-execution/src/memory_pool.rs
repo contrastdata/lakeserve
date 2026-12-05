@@ -62,6 +62,19 @@ pub trait MemoryArbiter: Send + Sync {
 
     /// What light queries may hold together without being asked.
     fn light_allowance(&self) -> usize;
+
+    /// What the budget leaves beyond what the process uses while queries hold `held`, counting
+    /// what caches would give back as free; `None` without a budget.
+    fn room(&self, held: Held) -> Option<usize> {
+        let _ = held;
+        None
+    }
+
+    /// What the process holds beyond what the allocator counts, and what it counts: the slack
+    /// beside each allocated byte.
+    fn slack(&self) -> (usize, usize) {
+        (0, 1)
+    }
 }
 
 /// The most a query holds while it is light; less in a small pool.
@@ -320,6 +333,32 @@ impl ServerMemoryPool {
             .is_none_or(|largest| std::ptr::eq(Arc::as_ptr(largest), query))
     }
 
+    /// What the server's budget leaves now, beyond what queries hold and what else the process
+    /// uses; `None` without an arbiter, which keeps no budget.
+    pub fn room(&self) -> Option<usize> {
+        self.arbiter.as_ref()?.room(self.held_by_queries())
+    }
+
+    /// What the process holds beyond what the allocator counts, and what it counts: see
+    /// [`MemoryArbiter::slack`].
+    pub fn slack(&self) -> (usize, usize) {
+        self.arbiter
+            .as_ref()
+            .map_or((0, 1), |arbiter| arbiter.slack())
+    }
+
+    /// What a heavy query may always hold, whatever the others hold.
+    pub fn query_floor(&self) -> usize {
+        self.query_floor
+    }
+
+    /// The server's pool, if `pool` is one.
+    pub fn of(pool: &Arc<dyn MemoryPool>) -> Option<Arc<Self>> {
+        (Arc::clone(pool) as Arc<dyn Any + Send + Sync>)
+            .downcast::<Self>()
+            .ok()
+    }
+
     /// The running queries that hold more than a light query may.
     pub fn heavy_queries(&self) -> usize {
         self.heavy.load(Ordering::Relaxed)
@@ -570,6 +609,7 @@ impl QueryMemoryPool {
 
     /// Accounts `additional` bytes this query now holds, `held` in all.
     fn hold(&self, additional: usize, held: usize) {
+        self.memory.note_reserved(held);
         self.mark_heavy(held);
         self.server
             .reserved
@@ -974,8 +1014,7 @@ pub fn query_task_context(mut state: SessionStateBuilder) -> Result<Arc<TaskCont
         .as_ref()
         .is_some_and(|config| QueryPolicy::of(config).memory_retry);
     if let Some(runtime) = state.runtime_env()
-        && let Ok(server) = (Arc::clone(&runtime.memory_pool) as Arc<dyn Any + Send + Sync>)
-            .downcast::<ServerMemoryPool>()
+        && let Some(server) = ServerMemoryPool::of(&runtime.memory_pool)
     {
         *runtime = RuntimeEnvBuilder::from_runtime_env(runtime)
             .with_memory_pool(QueryMemoryPool::for_attempt(

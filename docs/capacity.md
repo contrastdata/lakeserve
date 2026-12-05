@@ -81,9 +81,26 @@ reasons:
 
 Queries whose scans read more than `admission.background_scan_bytes` run in the background.
 `admission.background_max_running` limits how many run at once (default 0, no limit beyond
-`max_running`). Up to
-`admission.background_max_queued` background queries may wait. An out-of-memory retry still takes
-the background gate exclusively.
+`max_running` and memory). Up to
+`admission.background_max_queued` background queries may wait for a place. An out-of-memory retry
+still takes the background gate exclusively.
+
+On a node that runs its queries itself, a background query starts only once the memory budget
+has room for it beside the background queries that run, rather than spill with them:
+
+- A query counts as needing what its plan held at most when it last ran, as SQL Server's memory
+  grant feedback sizes a plan's grant. A plan that has not run counts as needing a heavy query's
+  floor (`memory.query_fraction` of the pool). A need rises to a run's peak at once and falls by
+  at most a quarter per run.
+- The room must hold the query's need, the needs of the background queries that started in the
+  last two seconds, whose memory may not show yet, and the needs of the queries that waited
+  longer. Queries start in the order they arrived, except that a query whose plan needs at most
+  an eighth of the floor starts as soon as the room holds it.
+- The first background query always starts, and none waits more than a minute for memory: past
+  that it starts and spills what does not fit.
+
+Background queries each use every core, so waiting for another to end costs little. Starting
+beyond the memory makes each of them spill, which on a slow disk costs many times its run.
 
 ## Sharing cores between running queries
 
