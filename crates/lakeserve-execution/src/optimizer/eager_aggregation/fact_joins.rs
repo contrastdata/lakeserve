@@ -50,9 +50,9 @@ const MIN_GROUPS: u64 = 100_000;
 const MIN_FACT_REDUCTION: u64 = 4;
 
 /// The inputs of a tree of inner equi-joins and the pairs of columns they are joined on.
-struct JoinGraph {
-    inputs: Vec<Arc<LogicalPlan>>,
-    pairs: Vec<(Column, Column)>,
+pub(super) struct JoinGraph {
+    pub(super) inputs: Vec<Arc<LogicalPlan>>,
+    pub(super) pairs: Vec<(Column, Column)>,
     null_equality: NullEquality,
 }
 
@@ -196,7 +196,7 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
 
 /// The inputs and join pairs of the inner equi-joins at the root of `plan`, through projections
 /// of columns, if there is at least one join.
-fn join_graph(plan: &LogicalPlan) -> Option<JoinGraph> {
+pub(super) fn join_graph(plan: &LogicalPlan) -> Option<JoinGraph> {
     let mut graph = JoinGraph {
         inputs: vec![],
         pairs: vec![],
@@ -402,7 +402,7 @@ fn fixed_width(column: &Column, schema: &DFSchema) -> bool {
 
 /// `inputs` joined in order on the pairs of `graph` between each and those before it, if each
 /// has one and the joins build.
-fn join_inputs(
+pub(super) fn join_inputs(
     graph: &JoinGraph,
     inputs: impl IntoIterator<Item = Arc<LogicalPlan>>,
 ) -> Option<LogicalPlan> {

@@ -67,6 +67,25 @@ pub(super) struct PlannedFilter {
     summarize: bool,
     /// Whether the coordinator may place the filter in the producers' scans itself.
     pub(super) inject: bool,
+    /// The id of the join's dynamic filter, if the scans under its probe side hash its keys as
+    /// it does: what a forwarded filter fills, whether or not the probe exchange's producers
+    /// wait for it (`scan_filter`).
+    join_filter: Option<u64>,
+    /// The nodes under the join's build side: no stage among them may wait for its filter.
+    pub(super) under_build: Arc<HashSet<usize>>,
+    /// The tables read under the join's build side, if that side is an aggregation grouped by
+    /// the join's keys, with no filter of its groups above ([`aggregated_tables`]).
+    pub(super) build_aggregates: Option<Arc<HashSet<String>>>,
+    /// The exchanges further under the probe exchange whose producers apply the filter in their
+    /// scans, where the producers of the probe exchange have no scan that reads the join's
+    /// dynamic filter; and how long they wait for it (see [`PlannedFilter::forward_to`]).
+    pub(super) forwarded: Vec<u32>,
+    forwarded_wait_ms: u64,
+    /// The rows the scans of the exchanges it is forwarded to read, by their files' statistics.
+    forwarded_rows: usize,
+    /// The partitions of the probe exchange, by which the producers of a forwarded filter find
+    /// the owner of a row's keys.
+    probe_partitions: usize,
 }
 
 /// Which runtime filters producers apply in their scans, as a join's dynamic filter does in one
@@ -116,6 +135,39 @@ impl PlannedFilter {
         self.scan_filter.is_some() && self.scan_wait_ms > 0
     }
 
+    /// Has the producers of `exchanges`, under the probe exchange of `partitions` partitions,
+    /// each with the rows its scans read, apply the filter in their scans, waiting for it at most
+    /// `wait_ms`; the producers of the probe exchange apply it in their writers only.
+    pub(super) fn forward_to(
+        &mut self,
+        exchanges: Vec<(u32, usize)>,
+        wait_ms: u64,
+        partitions: usize,
+    ) {
+        self.scan_filter = self.join_filter;
+        self.forwarded_rows = exchanges
+            .iter()
+            .fold(0usize, |rows, (_, read)| rows.saturating_add(*read));
+        self.forwarded = exchanges
+            .into_iter()
+            .map(|(exchange, _)| exchange)
+            .collect();
+        self.forwarded_wait_ms = wait_ms;
+        self.probe_partitions = partitions;
+        self.inject = false;
+        self.scan_wait_ms = 0;
+    }
+
+    /// The estimated rows of the join's build side.
+    pub(super) fn build_rows(&self) -> Precision<usize> {
+        self.rows
+    }
+
+    /// The id of the join's dynamic filter that a forwarded filter fills.
+    pub(super) fn join_filter(&self) -> Option<u64> {
+        self.join_filter
+    }
+
     /// The id of the filter in the fingerprints of the plans that read and fill it.
     pub(super) fn id(&self) -> u64 {
         filter_id(self.probe, self.filter)
@@ -129,8 +181,19 @@ impl PlannedFilter {
         owners: usize,
         producers: &BTreeMap<u32, Vec<String>>,
     ) -> RuntimeFilterBuild {
+        // The producers of the exchanges it is forwarded to hold its parts too.
         let producers = match producers.get(&self.probe) {
-            Some(producers) if !self.local => producers.clone(),
+            Some(probe) if !self.local => {
+                let mut all = probe.clone();
+                for exchange in &self.forwarded {
+                    for worker in producers.get(exchange).into_iter().flatten() {
+                        if !all.contains(worker) {
+                            all.push(worker.clone());
+                        }
+                    }
+                }
+                all
+            }
             _ => vec![],
         };
         RuntimeFilterBuild {
@@ -154,8 +217,25 @@ impl PlannedFilter {
             owners: if self.local { 1 } else { owners as u32 },
             filter: self.filter,
             key_columns: self.key_columns.clone(),
-            scan_filter: self.scan_filter,
+            // Forwarded, the filter is in other producers' scans.
+            scan_filter: self.scan_filter.filter(|_| self.forwarded.is_empty()),
             scan_wait_ms: self.scan_wait_ms,
+            scan_exchange: None,
+            partitions: 0,
+        }
+    }
+
+    /// The filter as a producer of `exchange`, one it is forwarded to, applies it in its scans.
+    pub(super) fn forwarded_use_message(&self, owners: usize, exchange: u32) -> RuntimeFilterUse {
+        RuntimeFilterUse {
+            exchange: self.probe,
+            owners: if self.local { 1 } else { owners as u32 },
+            filter: self.filter,
+            key_columns: vec![],
+            scan_filter: self.scan_filter,
+            scan_wait_ms: self.forwarded_wait_ms,
+            scan_exchange: Some(exchange),
+            partitions: self.probe_partitions as u32,
         }
     }
 }
@@ -239,7 +319,9 @@ fn join_filters(
     let mut probes = vec![];
     keyed_exchanges(join.right(), &keys, inputs, &mut probes);
     // A subplan used on both sides feeds the build side too, which needs all of its rows.
-    let under_build = nodes_under(join.left())?;
+    let under_build = Arc::new(nodes_under(join.left())?);
+    let build_keys: Vec<PhysicalExprRef> = join.on().iter().map(|(l, _)| Arc::clone(l)).collect();
+    let build_aggregates = aggregated_tables(join.left(), &build_keys).map(Arc::new);
     // A small build side that reads no exchange is built at once on every worker, so the
     // producers on the same worker can wait for its filter before their scans read.
     #[expect(deprecated)]
@@ -301,9 +383,79 @@ fn join_filters(
             scan_wait_ms,
             summarize,
             inject,
+            join_filter: dynamic_filter.filter(|_| probe_types == build_types),
+            under_build: Arc::clone(&under_build),
+            build_aggregates: build_aggregates.clone(),
+            forwarded: vec![],
+            forwarded_wait_ms: 0,
+            forwarded_rows: 0,
+            probe_partitions: 0,
         });
     }
     Ok(filters)
+}
+
+/// The tables that `plan` reads, if it is an aggregation grouped by `keys`, columns of its output,
+/// under nodes that move rows or project columns: such a build side holds each key that occurs
+/// in what it aggregates. A filter of its groups above it, as a `HAVING`, may make it selective.
+pub(super) fn aggregated_tables(
+    plan: &Arc<dyn ExecutionPlan>,
+    keys: &[PhysicalExprRef],
+) -> Option<HashSet<String>> {
+    let columns = keys
+        .iter()
+        .map(|key| key.downcast_ref::<Column>().map(Column::index))
+        .collect::<Option<Vec<_>>>()?;
+    if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        let groups = aggregate.group_expr();
+        if !groups.is_single() || columns.iter().any(|&c| c >= groups.expr().len()) {
+            return None;
+        }
+        let mut tables = HashSet::new();
+        plan.apply(|node| {
+            if let Some((config, _)) = parquet_scan(node) {
+                tables.extend(scan_tables(config));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .ok()?;
+        return Some(tables);
+    }
+    let input = if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let exprs = projection.expr();
+        let keys = columns
+            .iter()
+            .map(|&c| exprs.get(c).map(|e| Arc::clone(&e.expr)))
+            .collect::<Option<Vec<_>>>()?;
+        return aggregated_tables(projection.input(), &keys);
+    } else if plan.is::<RepartitionExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<CooperativeExec>()
+    {
+        plan.children()[0]
+    } else {
+        return None;
+    };
+    aggregated_tables(input, keys)
+}
+
+/// The tables whose files `config` scans: the directory a table's files are under, its `data`
+/// directory's parent for an Iceberg table.
+pub(super) fn scan_tables(config: &FileScanConfig) -> impl Iterator<Item = String> + '_ {
+    config
+        .file_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .map(|file| {
+            let path = file.object_meta.location.as_ref();
+            match path.rfind("/data/") {
+                Some(end) => path[..end].to_string(),
+                None => path
+                    .rsplit_once('/')
+                    .map_or(path, |(dir, _)| dir)
+                    .to_string(),
+            }
+        })
 }
 
 /// The fewest bytes a row of `schema` takes: those of its fixed-width columns, and an offset of
@@ -371,7 +523,7 @@ pub(super) fn build_rows(join: &HashJoinExec) -> Precision<usize> {
 
 /// The rows that the leaves of `plan` read, by their statistics, if they all have estimates: all
 /// rows of a Parquet scan's files, whatever its predicate keeps.
-fn rows_read(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+pub(super) fn rows_read(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     read_by_leaves(plan).map(|(rows, _)| rows)
 }
 
@@ -669,7 +821,12 @@ pub(super) fn size_filters(
         } else {
             (owners, owners)
         };
-        let traffic_keys = filter.probe_rows.filter(|_| senders > 0).map(|rows| {
+        // A forwarded filter saves what the scans it is forwarded to read.
+        let probe_rows = match filter.forwarded.is_empty() {
+            true => filter.probe_rows,
+            false => Some(filter.probe_rows.unwrap_or(0).max(filter.forwarded_rows)),
+        };
+        let traffic_keys = probe_rows.filter(|_| senders > 0).map(|rows| {
             let bits = rows.saturating_mul(filter.probe_row_bytes.max(8));
             bits / (BITS_PER_KEY * senders * producers)
         });
@@ -1012,6 +1169,13 @@ mod tests {
             scan_wait_ms: 0,
             summarize: false,
             inject: false,
+            join_filter: None,
+            under_build: Arc::default(),
+            build_aggregates: None,
+            forwarded: vec![],
+            forwarded_wait_ms: 0,
+            forwarded_rows: 0,
+            probe_partitions: 0,
         }];
         let producers = BTreeMap::from([(1, vec![0, 1, 2, 3])]);
         size_filters(&mut filters, &producers, 4, max_bytes, "q");

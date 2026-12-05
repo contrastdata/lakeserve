@@ -52,6 +52,7 @@ mod cardinality;
 mod double_eager;
 mod fact_joins;
 mod join_extrema;
+mod key_aligned;
 
 /// The pre-aggregation must reduce each partition of its input at least this many times.
 const MIN_REDUCTION: u64 = 10;
@@ -99,8 +100,10 @@ impl OptimizerRule for EagerAggregation {
             Some(rewritten)
         } else if let Some(rewritten) = join_extrema::rewrite(aggregate, &bounds)? {
             Some(rewritten)
+        } else if let Some(rewritten) = fact_joins::rewrite(aggregate)? {
+            Some(rewritten)
         } else {
-            fact_joins::rewrite(aggregate)?
+            key_aligned::rewrite(aggregate)?
         };
         match rewritten {
             Some(rewritten) => Ok(Transformed::yes(rewritten)),

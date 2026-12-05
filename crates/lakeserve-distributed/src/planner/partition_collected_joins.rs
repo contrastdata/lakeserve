@@ -92,8 +92,15 @@ impl PartitionCollectedJoins {
             .with_partition_mode(PartitionMode::Partitioned)
             .with_new_children(vec![Arc::new(left), right])?
             .reset_state()
-            .build_exec()?;
-        Ok(Transformed::yes(partitioned))
+            .build()?;
+        // The join still fills the dynamic filter that the optimizer handed the scans under its
+        // probe side: in the stages that read them, a runtime filter of its keys fills it.
+        #[expect(deprecated)]
+        let partitioned = match join.dynamic_filter_expr() {
+            Some(filter) => partitioned.with_dynamic_filter_expr(Arc::clone(filter))?,
+            None => partitioned,
+        };
+        Ok(Transformed::yes(Arc::new(partitioned)))
     }
 
     /// Partitions the collected joins of `node` bottom up. A node above a rewritten join has each
@@ -268,6 +275,35 @@ mod tests {
         // The gathering of the build side goes.
         assert!(!join.children()[0].children()[0].is::<CoalescePartitionsExec>());
         assert_eq!(join.properties().partitioning.partition_count(), 32);
+    }
+
+    #[test]
+    fn a_rewritten_join_fills_the_dynamic_filter_the_scans_read() {
+        use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+        // A join that keeps its build rows, with the filter the optimizer gave its probe side.
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("b", 0)) as Arc<dyn PhysicalExpr>],
+            lit(true),
+        ));
+        let left = hash_join(
+            coalesced(None),
+            input("b", 4),
+            JoinType::Left,
+            PartitionMode::CollectLeft,
+        )
+        .build()
+        .unwrap()
+        .with_dynamic_filter_expr(Arc::clone(&filter))
+        .unwrap();
+        let join = optimize(&(Arc::new(left) as Arc<dyn ExecutionPlan>), 1 << 30, 32);
+        let produced = join.dynamic_expressions_produced();
+        assert_eq!(
+            produced
+                .iter()
+                .filter_map(|expr| expr.expression_id())
+                .collect::<Vec<_>>(),
+            [filter.expression_id().unwrap()]
+        );
     }
 
     #[test]

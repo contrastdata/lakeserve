@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use datafusion::common::{Column, JoinType};
+use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 
 use super::{kept_rows, source_statistics};
@@ -40,7 +41,22 @@ impl Cardinality {
             }
             LogicalPlan::Filter(filter) => {
                 let mut input = Self::of(&filter.input)?;
-                input.rows = kept_rows(input.rows, std::slice::from_ref(&filter.predicate));
+                // A condition the scan below already holds, as pushed down, counts once.
+                let held: &[Expr] = match filter.input.as_ref() {
+                    LogicalPlan::TableScan(scan) => &scan.filters,
+                    _ => &[],
+                };
+                let conditions: Vec<Expr> = split_conjunction(&filter.predicate)
+                    .into_iter()
+                    .filter(|condition| {
+                        !held
+                            .iter()
+                            .flat_map(|filter| split_conjunction(filter))
+                            .any(|held| held == *condition)
+                    })
+                    .cloned()
+                    .collect();
+                input.rows = kept_rows(input.rows, &conditions);
                 Some(input.capped())
             }
             LogicalPlan::Projection(projection) => {
