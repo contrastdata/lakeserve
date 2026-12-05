@@ -207,7 +207,59 @@ pub(crate) fn from_status(status: &Status) -> PgError {
                 .unwrap_or_else(|| sqlstate_of_message(&message, class.as_deref())),
         },
     };
+    let message = match code {
+        code::UNDEFINED_COLUMN => undefined_column_message(&message).unwrap_or(message),
+        _ => message,
+    };
     PgError::new(code, message)
+}
+
+/// PostgreSQL's message for a column that Lakeserve's planner did not find, which it names as
+/// `attribute ObjectName([Identifier("a"), ...]) is missing from the schema`: `column "a" does
+/// not exist`, or `column t.a does not exist` for a qualified name, as PostgreSQL writes them.
+fn undefined_column_message(message: &str) -> Option<String> {
+    let start = message.find("attribute ObjectName([")? + "attribute ObjectName([".len();
+    let rest = &message[start..];
+    let end = rest.find("]) is missing from the schema")?;
+    let mut parts = Vec::new();
+    let mut chars = rest[..end].chars();
+    loop {
+        let prefix: String = chars.by_ref().take_while(|c| *c != '"').collect();
+        if prefix.trim_start_matches(", ") != "Identifier(" {
+            return None;
+        }
+        let mut part = String::new();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => match chars.next()? {
+                    'n' => part.push('\n'),
+                    't' => part.push('\t'),
+                    'r' => part.push('\r'),
+                    '0' => part.push('\0'),
+                    'u' => {
+                        let code: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                        part.push(char::from_u32(
+                            u32::from_str_radix(code.trim_start_matches('{'), 16).ok()?,
+                        )?);
+                    }
+                    other => part.push(other),
+                },
+                c => part.push(c),
+            }
+        }
+        if chars.next()? != ')' {
+            return None;
+        }
+        parts.push(part);
+        if chars.as_str().is_empty() {
+            break;
+        }
+    }
+    Some(match parts.as_slice() {
+        [name] => format!("column \"{name}\" does not exist"),
+        _ => format!("column {} does not exist", parts.join(".")),
+    })
 }
 
 /// Whether an error says that the connection's Lakeserve session is gone, as when the server
@@ -343,6 +395,26 @@ mod tests {
         ] {
             assert_eq!(sqlstate_of_message(message, None), expected, "{message}");
         }
+        for (message, expected) in [
+            (
+                r#"Error during planning: attribute ObjectName([Identifier("nope")]) is missing from the schema: cannot resolve attribute"#,
+                r#"column "nope" does not exist"#,
+            ),
+            (
+                r#"attribute ObjectName([Identifier("t"), Identifier("No\"pe")]) is missing from the schema: cannot resolve attribute or outer attribute"#,
+                r#"column t.No"pe does not exist"#,
+            ),
+        ] {
+            assert_eq!(
+                undefined_column_message(message).as_deref(),
+                Some(expected),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            undefined_column_message("[UNRESOLVED_COLUMN] cannot resolve `x`"),
+            None
+        );
         assert_eq!(
             sqlstate_of_condition(Some("UNRESOLVED_COLUMN.WITH_SUGGESTION")),
             Some(code::UNDEFINED_COLUMN)

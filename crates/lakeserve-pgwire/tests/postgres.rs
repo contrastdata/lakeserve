@@ -3504,3 +3504,41 @@ fn a_stopping_server_starts_no_more_statements() {
         Some(Some(SqlState::ADMIN_SHUTDOWN))
     );
 }
+
+#[test]
+fn pool_resets_and_unknown_columns_answer_as_postgresql() {
+    with_client(|client| async move {
+        // asyncpg's pool resets a connection with this: no advisory lock is ever held.
+        client
+            .batch_execute("SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL")
+            .await
+            .unwrap();
+        assert_eq!(
+            simple_rows(&client, "SELECT pg_advisory_unlock_all()").await,
+            vec![texts(&[""])]
+        );
+        for sql in [
+            "SELECT pg_advisory_lock(1)",
+            "SELECT pg_try_advisory_lock(1)",
+            "SELECT pg_advisory_xact_lock(1, 2)",
+            "SELECT pg_advisory_unlock(1)",
+        ] {
+            assert_eq!(
+                fails(&client, sql).await,
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "{sql}"
+            );
+        }
+        client
+            .batch_execute("CREATE TABLE named_columns (id int)")
+            .await
+            .unwrap();
+        let error = client
+            .simple_query("SELECT nope FROM named_columns")
+            .await
+            .unwrap_err();
+        let error = error.as_db_error().unwrap();
+        assert_eq!(*error.code(), SqlState::UNDEFINED_COLUMN);
+        assert_eq!(error.message(), r#"column "nope" does not exist"#);
+    });
+}
