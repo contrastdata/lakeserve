@@ -790,7 +790,10 @@ impl SessionJobRunnerFactory for DistributedJobRunnerFactory {
             local: Arc::new(LocalJobRunner::with_prepared_execution(
                 session_id,
                 |ctx, plan| {
-                    let state = SessionStateBuilder::new_from_existing(ctx.state());
+                    // The query's task keeps the session's id, which a commit reports to the
+                    // server's commit observers.
+                    let state = SessionStateBuilder::new_from_existing(ctx.state())
+                        .with_session_id(ctx.session_id());
                     let task = query_task_context(state)?;
                     let (plan, ranges) = crate::repeated_reads::share(&task, plan)?;
                     Ok(((task, ranges), plan))

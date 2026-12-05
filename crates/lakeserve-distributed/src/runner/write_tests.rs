@@ -321,3 +321,80 @@ async fn a_statement_that_writes_runs_each_time_and_takes_no_rows_kept_of_what_i
     assert_eq!(run(&query).await, (2, 3));
     assert_eq!(executions.load(Ordering::SeqCst), 4);
 }
+
+/// Records the session that its task context names when it runs.
+#[derive(Debug)]
+struct SessionProbe {
+    seen: Arc<std::sync::Mutex<Option<String>>>,
+    properties: Arc<PlanProperties>,
+}
+
+impl DisplayAs for SessionProbe {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "session probe")
+    }
+}
+
+impl ExecutionPlan for SessionProbe {
+    fn name(&self) -> &'static str {
+        "SessionProbe"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+    fn apply_expressions(
+        &self,
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return internal_err!("session probe has no children");
+        }
+        Ok(self)
+    }
+    fn execute(&self, _: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        *self.seen.lock().unwrap() = Some(context.session_id());
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            futures::stream::empty(),
+        )))
+    }
+}
+
+/// A commit tells the server's commit observers the session that made it, as its task context
+/// names it: a query that runs on this process keeps the id of its session.
+#[tokio::test]
+async fn a_query_runs_in_a_task_of_its_session() {
+    let runner = DistributedJobRunnerFactory::new(
+        None,
+        BackgroundOptions {
+            runtime: Handle::current(),
+            scan_bytes_threshold: u64::MAX,
+            max_waiting: 1,
+        },
+    )
+    .create("probe".into())
+    .unwrap();
+    let context = SessionContext::new_with_config(SessionConfig::from(default_session_options()));
+    let seen = Arc::default();
+    let probe = Arc::new(SessionProbe {
+        seen: Arc::clone(&seen),
+        properties: Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::new(Schema::empty())),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        )),
+    });
+    let stream = runner.execute(&context, probe).await.unwrap();
+    common::collect(stream).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), Some(context.session_id()));
+}
