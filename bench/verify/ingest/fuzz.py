@@ -194,6 +194,12 @@ class Slot:
         return model.Column(f"c{self.names}_{kind}", kind, since)
 
 
+def by_id(column):
+    """Whether `column`'s value follows from the row's id (body.ByIdColumn): UPDATE leaves it, and
+    INSERT and MERGE write it from the id of the row."""
+    return getattr(column, "by_id", False)
+
+
 class Table:
     """One table under a name, from its CREATE to its DROP: the stamp of every id (ABSENT if the
     id has no row), what is known of the ids, and the sequences ingest acknowledged."""
@@ -229,10 +235,10 @@ class Table:
         return ", ".join(["id", "v", *[c.name for c in self.columns]])
 
     def values(self, k, row="id"):
-        return ", ".join(c.sql(k, row=row) for c in self.columns)
+        return ", ".join(c.sql(k, row=row) if by_id(c) else c.sql(k) for c in self.columns)
 
     def assignments(self, stamp, k):
-        return ", ".join([f"v = {stamp}", *[f"{c.name} = {c.sql(k)}" for c in self.columns if not c.by_id]])
+        return ", ".join([f"v = {stamp}", *[f"{c.name} = {c.sql(k)}" for c in self.columns if not by_id(c)]])
 
 
 class Request:
