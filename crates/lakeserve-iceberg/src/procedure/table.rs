@@ -89,7 +89,10 @@ impl ProcedureTable {
 
     /// The table's name in its catalog and its location, if `call` is of a procedure that
     /// commits to the table: what the observers of the server's commits are told once it ran.
-    pub(crate) fn observed_commit(&self, call: &LakeProcedureCall) -> Option<(Vec<String>, String)> {
+    pub(crate) fn observed_commit(
+        &self,
+        call: &LakeProcedureCall,
+    ) -> Option<(Vec<String>, String)> {
         let procedure = &call.invocation.procedure;
         let commits = procedure.access == LakeProcedureAccess::MetadataCommit
             && !procedure.name.eq_ignore_ascii_case("remove_orphan_files");

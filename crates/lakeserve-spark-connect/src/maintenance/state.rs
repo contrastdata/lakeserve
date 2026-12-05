@@ -10,7 +10,7 @@ use lakeserve_iceberg::spec::{
     Transform as IcebergTransform,
 };
 use lakeserve_maintenance::{
-    DataFile, ManifestStats, MaintenanceError, PartitionField, PartitionKey, PartitionSpec,
+    DataFile, MaintenanceError, ManifestStats, PartitionField, PartitionKey, PartitionSpec,
     PartitionValue, SnapshotInfo, TableProperties, TableState, Transform,
 };
 
@@ -78,7 +78,11 @@ fn source_column(schema: &Schema, source_id: i32) -> Option<(String, PrimitiveTy
 /// The fields of a spec as the policy reads them. A field whose partition a filter over its
 /// column cannot select keeps its place with a transform the policy does not know, so that
 /// the policy covers it with a wider call.
-fn spec_fields(spec: &IcebergSpec, schema: Option<&Schema>, kinds: &mut ColumnKinds) -> PartitionSpec {
+fn spec_fields(
+    spec: &IcebergSpec,
+    schema: Option<&Schema>,
+    kinds: &mut ColumnKinds,
+) -> PartitionSpec {
     let fields = spec
         .fields()
         .iter()
@@ -156,10 +160,7 @@ fn partition_value(
             PartitionValue::Date(*days)
         }
         (Transform::Identity, PrimitiveLiteral::Long(micros))
-            if matches!(
-                kind,
-                Some(ColumnKind::Timestamp | ColumnKind::TimestampTz)
-            ) =>
+            if matches!(kind, Some(ColumnKind::Timestamp | ColumnKind::TimestampTz)) =>
         {
             PartitionValue::Timestamp(*micros)
         }
@@ -215,7 +216,9 @@ fn snapshots(metadata: &TableMetadata) -> Vec<SnapshotInfo> {
 }
 
 /// The state of `table`, and the kinds of the columns its partition fields name.
-pub(crate) fn table_state(table: &LiveTable) -> Result<(TableState, ColumnKinds), MaintenanceError> {
+pub(crate) fn table_state(
+    table: &LiveTable,
+) -> Result<(TableState, ColumnKinds), MaintenanceError> {
     let metadata = table.metadata.as_ref();
     let properties = TableProperties::from_properties(
         metadata
@@ -300,9 +303,8 @@ mod tests {
 
     #[test]
     fn the_property_opts_a_table_in_or_out() {
-        let properties = |value: &str| {
-            HashMap::from([(ENABLED_PROPERTY.to_string(), value.to_string())])
-        };
+        let properties =
+            |value: &str| HashMap::from([(ENABLED_PROPERTY.to_string(), value.to_string())]);
         assert_eq!(enabled_property(&properties("false")), Some(false));
         assert_eq!(enabled_property(&properties(" TRUE ")), Some(true));
         assert_eq!(enabled_property(&properties("maybe")), None);

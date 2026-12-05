@@ -59,8 +59,14 @@ fn hundreds_of_small_inserts_end_in_few_files_and_snapshots() {
         // Each insert was reported once, and no commit of maintenance as an append.
         assert_eq!(metrics.notified_commits, 300, "{metrics:?}");
         assert_eq!(metrics.notified_files, 300, "{metrics:?}");
-        assert!(metrics.rewritten_data_files >= 300 - FEW_FILES, "{metrics:?}");
-        assert!(metrics.expired_snapshots >= 300 - FEW_SNAPSHOTS, "{metrics:?}");
+        assert!(
+            metrics.rewritten_data_files >= 300 - FEW_FILES,
+            "{metrics:?}"
+        );
+        assert!(
+            metrics.expired_snapshots >= 300 - FEW_SNAPSHOTS,
+            "{metrics:?}"
+        );
         assert_eq!(metrics.actions_failed, 0, "{metrics:?}");
 
         // The status that `GET /v1/maintenance` returns.
@@ -133,7 +139,8 @@ fn each_partition_is_compacted_by_a_rewrite_of_its_own() {
         let runs = maintenance.runs(&table("p"));
         let mut rewrites = 0;
         for run in runs.iter().filter(|run| committed(run)) {
-            let (Action::RewriteDataFiles(_), RunResult::Done(outcome)) = (&run.action, &run.result)
+            let (Action::RewriteDataFiles(_), RunResult::Done(outcome)) =
+                (&run.action, &run.result)
             else {
                 continue;
             };
@@ -148,7 +155,10 @@ fn each_partition_is_compacted_by_a_rewrite_of_its_own() {
             rewrites += 1;
             let statement = maintenance.backend.statement(&table("p"), &run.action);
             assert!(statement.contains("where => '`region` = "), "{statement}");
-            assert!(statement.contains("AND `at` >= timestamp_micros("), "{statement}");
+            assert!(
+                statement.contains("AND `at` >= timestamp_micros("),
+                "{statement}"
+            );
             assert!(statement.contains("AND `seen` = DATE "), "{statement}");
             assert_eq!(rewritten_data_files, run.input_files, "{run:?}");
             assert_eq!(added_data_files, 1, "{run:?}");
@@ -182,10 +192,7 @@ fn rows_that_change_during_maintenance_are_kept() {
             let mut lost = 0;
             for step in 0..60i64 {
                 let ids = step * 5..step * 5 + 5;
-                let rows: Vec<String> = ids
-                    .clone()
-                    .map(|id| format!("({id}, 'v{id}')"))
-                    .collect();
+                let rows: Vec<String> = ids.clone().map(|id| format!("({id}, 'v{id}')")).collect();
                 lost += engine
                     .dml(&format!("INSERT INTO {name} VALUES {}", rows.join(", ")))
                     .await;
@@ -217,10 +224,13 @@ fn rows_that_change_during_maintenance_are_kept() {
                         ))
                         .await;
                     for id in (0..step).step_by(9).map(|id| id + 3) {
-                        expected.insert(id, match expected.get(&id) {
-                            Some(_) => "merged".to_string(),
-                            None => "new".to_string(),
-                        });
+                        expected.insert(
+                            id,
+                            match expected.get(&id) {
+                                Some(_) => "merged".to_string(),
+                                None => "new".to_string(),
+                            },
+                        );
                     }
                 }
             }
@@ -239,10 +249,8 @@ fn rows_that_change_during_maintenance_are_kept() {
                 }
             })
             .await;
-            let expected: Vec<String> = expected
-                .iter()
-                .map(|(id, v)| format!("{id}|{v}"))
-                .collect();
+            let expected: Vec<String> =
+                expected.iter().map(|(id, v)| format!("{id}|{v}")).collect();
             assert_eq!(
                 engine
                     .sql(&format!("SELECT id, v FROM {name} ORDER BY id"))
@@ -251,7 +259,10 @@ fn rows_that_change_during_maintenance_are_kept() {
                 "{name}"
             );
             let status = maintenance.table(&table(name)).unwrap();
-            assert!(status.counters.rewritten_data_files > 0, "{name}: {status:?}");
+            assert!(
+                status.counters.rewritten_data_files > 0,
+                "{name}: {status:?}"
+            );
             assert_eq!(status.counters.failures, 0, "{name}: {status:?}");
             // What the statements lost to maintenance they made up for by running again, and
             // what maintenance lost to them it planned again.
@@ -306,10 +317,14 @@ fn queries_during_maintenance_see_whole_snapshots() {
                 let before = written.load(Ordering::SeqCst);
                 let sql = match queries % 3 {
                     0 => "SELECT count(*), coalesce(sum(id), 0), count(DISTINCT id) FROM q",
-                    1 => "SELECT count(*), coalesce(sum(id), 0), count(DISTINCT body) FROM q \
-                          WHERE body LIKE 'body %'",
-                    _ => "SELECT count(*), coalesce(sum(id), 0), count(*) FROM \
-                          (SELECT id FROM q ORDER BY id)",
+                    1 => {
+                        "SELECT count(*), coalesce(sum(id), 0), count(DISTINCT body) FROM q \
+                          WHERE body LIKE 'body %'"
+                    }
+                    _ => {
+                        "SELECT count(*), coalesce(sum(id), 0), count(*) FROM \
+                          (SELECT id FROM q ORDER BY id)"
+                    }
                 };
                 let rows = engine
                     .sql_in(&session, sql)
@@ -332,7 +347,10 @@ fn queries_during_maintenance_see_whole_snapshots() {
         let ((), queries) = tokio::join!(write, read);
         assert!(queries >= 20, "{queries} queries");
         let metrics = maintenance.metrics();
-        assert!(metrics.rewritten_data_files >= 200 - FEW_FILES, "{metrics:?}");
+        assert!(
+            metrics.rewritten_data_files >= 200 - FEW_FILES,
+            "{metrics:?}"
+        );
         assert!(metrics.expired_snapshots > 0, "{metrics:?}");
         assert_eq!(engine.number("SELECT count(*) FROM q").await, 200);
         maintenance.shutdown().await;
@@ -365,7 +383,10 @@ fn a_rewrite_that_loses_to_a_delete_is_planned_again() {
             if files <= 2 {
                 Ok(())
             } else {
-                Err(format!("{files} files: {:?}", maintenance.runs(&table("c"))))
+                Err(format!(
+                    "{files} files: {:?}",
+                    maintenance.runs(&table("c"))
+                ))
             }
         })
         .await;

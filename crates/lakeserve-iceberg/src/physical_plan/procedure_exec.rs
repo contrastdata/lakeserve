@@ -318,39 +318,39 @@ impl ExecutionPlan for IcebergProcedureExec {
                 .then(|| table.observed_commit(&call))
                 .flatten();
             let result = async {
-            if let Some(ProcedureInput::ComputeTableStats(plan)) = &input_plan {
-                let input = input.ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "compute_table_stats is missing its sketch input".to_string(),
+                if let Some(ProcedureInput::ComputeTableStats(plan)) = &input_plan {
+                    let input = input.ok_or_else(|| {
+                        datafusion_common::DataFusionError::Internal(
+                            "compute_table_stats is missing its sketch input".to_string(),
+                        )
+                    })?;
+                    let sketches =
+                        datafusion::physical_plan::collect(input, Arc::clone(&context)).await?;
+                    return commit_table_stats(
+                        context.as_ref(),
+                        &table,
+                        plan,
+                        sketches,
+                        execution_schema,
                     )
-                })?;
-                let sketches =
+                    .await;
+                }
+                if let Some(ProcedureInput::RewriteDataFiles(output)) = &input_plan {
+                    let input = input.ok_or_else(|| {
+                        datafusion_common::DataFusionError::Internal(
+                            "rewrite_data_files is missing its rewrite input".to_string(),
+                        )
+                    })?;
                     datafusion::physical_plan::collect(input, Arc::clone(&context)).await?;
-                return commit_table_stats(
-                    context.as_ref(),
-                    &table,
-                    plan,
-                    sketches,
-                    execution_schema,
-                )
-                .await;
-            }
-            if let Some(ProcedureInput::RewriteDataFiles(output)) = &input_plan {
-                let input = input.ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "rewrite_data_files is missing its rewrite input".to_string(),
+                    return rewrite_data_files_output(
+                        context.as_ref(),
+                        &table,
+                        output,
+                        execution_schema,
                     )
-                })?;
-                datafusion::physical_plan::collect(input, Arc::clone(&context)).await?;
-                return rewrite_data_files_output(
-                    context.as_ref(),
-                    &table,
-                    output,
-                    execution_schema,
-                )
-                .await;
-            }
-            execute_iceberg_procedure(context.as_ref(), table, call.invocation).await
+                    .await;
+                }
+                execute_iceberg_procedure(context.as_ref(), table, call.invocation).await
             }
             .await;
             if let (Ok(_), Some((table, location))) = (&result, &observed) {

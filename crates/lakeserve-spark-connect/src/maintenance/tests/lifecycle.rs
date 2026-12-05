@@ -132,7 +132,8 @@ fn shutdown_gives_a_running_action_its_time_and_then_stops_it() {
         // the next server maintains it.
         let mut written = 16;
         for round in 0..6 {
-            let maintenance = engine.maintenance_with(with_grace(Duration::from_millis(1)), local());
+            let maintenance =
+                engine.maintenance_with(with_grace(Duration::from_millis(1)), local());
             insert(&engine, "s", written..written + 9).await;
             written += 9;
             tokio::time::sleep(Duration::from_millis(40 * round)).await;
@@ -188,11 +189,9 @@ fn the_gate_closes_while_a_table_is_far_behind() {
 
         // Once maintenance has caught up, the gate opens.
         release.send(true).unwrap();
-        until("the gate to open", async || {
-            match gate.pressure(&name) {
-                Pressure::Hard => Err(format!("{:?}", maintenance.table(&table("g")))),
-                _ => Ok(()),
-            }
+        until("the gate to open", async || match gate.pressure(&name) {
+            Pressure::Hard => Err(format!("{:?}", maintenance.table(&table("g")))),
+            _ => Ok(()),
         })
         .await;
         few_files(&engine, "g").await;
@@ -223,7 +222,10 @@ impl CommitObserver for Told {
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!(
                 "{} {kind} {} {}",
-                commit.table.map(|table| table.join(".")).unwrap_or_default(),
+                commit
+                    .table
+                    .map(|table| table.join("."))
+                    .unwrap_or_default(),
                 commit.added_data_files,
                 commit.added_delete_files
             ));
@@ -319,7 +321,12 @@ fn the_observers_are_told_of_each_commit_once() {
         assert_eq!(merge, ["1 0"]);
         assert_eq!(told.take(), writes(t, &merge));
         // A statement that fails commits nothing.
-        assert!(engine.try_sql("INSERT INTO o VALUES (NULL, 'x')").await.is_err());
+        assert!(
+            engine
+                .try_sql("INSERT INTO o VALUES (NULL, 'x')")
+                .await
+                .is_err()
+        );
         assert_eq!(told.take(), [] as [&str; 0]);
 
         // The procedures that commit, and the one that only deletes files.

@@ -26,7 +26,10 @@ fn value(value: &PartitionValue, kind: ColumnKind) -> Option<String> {
         }
         (PartitionValue::Date(days), ColumnKind::Timestamp) => {
             let day = date32_to_datetime(*days)?;
-            Some(format!("TIMESTAMP_NTZ '{}'", day.format("%Y-%m-%d 00:00:00")))
+            Some(format!(
+                "TIMESTAMP_NTZ '{}'",
+                day.format("%Y-%m-%d 00:00:00")
+            ))
         }
         (PartitionValue::Date(days), ColumnKind::TimestampTz) => {
             let micros = i64::from(*days).checked_mul(MICROS_PER_DAY)?;
@@ -49,9 +52,9 @@ fn value(value: &PartitionValue, kind: ColumnKind) -> Option<String> {
 /// One comparison, if its values can be spelled for its column.
 fn term(term: &ColumnPredicate, kinds: &ColumnKinds) -> Option<String> {
     match term {
-        ColumnPredicate::IsNull { column } => {
-            kinds.contains_key(column).then(|| format!("{column} IS NULL"))
-        }
+        ColumnPredicate::IsNull { column } => kinds
+            .contains_key(column)
+            .then(|| format!("{column} IS NULL")),
         ColumnPredicate::Equals { column, value: is } => {
             let kind = *kinds.get(column)?;
             Some(format!("{column} = {}", value(is, kind)?))

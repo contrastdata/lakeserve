@@ -222,11 +222,7 @@ impl MaintenanceService {
         config: MaintenanceConfig,
         commits: &CommitObservers,
     ) -> Result<Arc<Self>, MaintenanceError> {
-        let scheduler = Scheduler::start(
-            Arc::clone(&backend) as _,
-            config,
-            Arc::new(SystemClock),
-        )?;
+        let scheduler = Scheduler::start(Arc::clone(&backend) as _, config, Arc::new(SystemClock))?;
         let observer: Arc<dyn CommitObserver> = Arc::new(Commits {
             scheduler: scheduler.clone(),
             scope: backend.scope().clone(),
@@ -258,7 +254,11 @@ impl MaintenanceService {
 
     /// The catalogs whose tables are maintained.
     pub fn catalogs(&self) -> Vec<String> {
-        self.backend.scope().catalogs().map(str::to_string).collect()
+        self.backend
+            .scope()
+            .catalogs()
+            .map(str::to_string)
+            .collect()
     }
 
     /// The counters of maintenance since the server started, all tables together: each with

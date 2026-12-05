@@ -159,7 +159,9 @@ impl Engine {
     /// The one number that a query returns.
     async fn number(&self, sql: &str) -> u64 {
         let rows = self.sql(sql).await;
-        rows[0].parse().unwrap_or_else(|_| panic!("{sql}: {rows:?}"))
+        rows[0]
+            .parse()
+            .unwrap_or_else(|_| panic!("{sql}: {rows:?}"))
     }
 
     /// The live data files of a table.
@@ -306,11 +308,9 @@ impl MaintenanceService {
 
     /// Waits until maintenance lists the table and has read its state.
     async fn lists(&self, table: &TableId) {
-        until("the table to be listed", async || {
-            match self.table(table) {
-                Some(status) if status.checked_at_ms.is_some() => Ok(()),
-                status => Err(format!("{status:?}")),
-            }
+        until("the table to be listed", async || match self.table(table) {
+            Some(status) if status.checked_at_ms.is_some() => Ok(()),
+            status => Err(format!("{status:?}")),
         })
         .await;
     }

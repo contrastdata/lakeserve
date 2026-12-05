@@ -1,8 +1,8 @@
 //! `GET /v1/maintenance`: what the scheduler knows of each table and what it last did.
 
+use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
-use http_body_util::Full;
 use lakeserve_maintenance::{
     Debt, Outcome, Phase, PlanKey, RunRecord, RunResult, TableStatus, TierDebt,
 };

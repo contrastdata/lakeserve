@@ -129,15 +129,12 @@ mod tests {
 
     impl CommitObserver for Seen {
         fn committed(&self, commit: &TableCommit<'_>) {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((
-                    commit.table.map(<[String]>::to_vec),
-                    commit.kind,
-                    commit.added_data_files,
-                    commit.added_data_bytes,
-                ));
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).push((
+                commit.table.map(<[String]>::to_vec),
+                commit.kind,
+                commit.added_data_files,
+                commit.added_data_bytes,
+            ));
         }
     }
 
@@ -160,7 +157,12 @@ mod tests {
         };
         CommitObservers::notify(&config, &commit);
         CommitObservers::notify(&SessionConfig::new(), &commit);
-        let told = |seen: &Seen| seen.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let told = |seen: &Seen| {
+            seen.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
         assert_eq!(
             told(&seen),
             vec![(Some(table.to_vec()), TableCommitKind::Write, 2, 300)]

@@ -912,7 +912,10 @@ impl MaintenanceConfig {
         let positive = [
             ("max_concurrent_jobs", self.max_concurrent_jobs as u64),
             ("sweep_interval_ms", self.sweep_interval_ms),
-            ("idle_recheck_interval_secs", self.idle_recheck_interval_secs),
+            (
+                "idle_recheck_interval_secs",
+                self.idle_recheck_interval_secs,
+            ),
             ("backoff_base_ms", self.backoff_base_ms),
             ("backoff_max_secs", self.backoff_max_secs),
             ("max_rewrite_bytes", self.max_rewrite_bytes),
@@ -1332,7 +1335,10 @@ mod tests {
         );
         let unknown = format!("{catalogs}\nmaintenance.catalogs = [\"lake\"]");
         let error = load_with_file("maintenance_unknown", &unknown).unwrap_err();
-        assert!(error.to_string().contains("maintenance.catalogs"), "{error}");
+        assert!(
+            error.to_string().contains("maintenance.catalogs"),
+            "{error}"
+        );
         let zero = format!("{catalogs}\nmaintenance.max_snapshots = 0");
         assert!(load_with_file("maintenance_zero", &zero).is_err());
     }
