@@ -2595,6 +2595,11 @@ fn text_values(values: Option<&[Cell]>) -> Option<Vec<String>> {
 
 impl CatalogSource<'_> {
     fn need(&self, need: Need) {
+        // An evaluation that needs more than a query may read fails as it is loaded; what it
+        // needs beyond is not kept.
+        if self.needs.borrow().len() > MAX_DETAILS {
+            return;
+        }
         if self.needed.borrow_mut().insert(need.clone()) {
             self.needs.borrow_mut().push(need);
         }
@@ -2769,7 +2774,20 @@ impl CatalogSource<'_> {
                 }
             }
         } else if let Some(names) = names {
+            // Names that would be looked up in more places than a query may read tables are
+            // read by listing their schemas instead.
+            let list = names.len().saturating_mul(candidates.len()) > MAX_DETAILS;
+            if list {
+                for namespace in &candidates {
+                    if !self.data.listed.contains(namespace) {
+                        self.need(Need::List(*namespace));
+                    }
+                }
+            }
             for namespace in &candidates {
+                if list && !self.data.listed.contains(namespace) {
+                    continue;
+                }
                 for name in &names {
                     if let Some(oid) = self.relation_named(*namespace, name)
                         && let Some(relation) = self.data.relations.get(&oid)
@@ -3025,16 +3043,30 @@ impl CatalogSource<'_> {
     /// PostgreSQL names after their table: `<table>_pkey` and `<table>_<columns>_key`.
     fn indexes_named(&self, namespaces: &[u32], names: &[String]) -> Vec<(&Relation, &Key)> {
         let mut out: Vec<(&Relation, &Key)> = Vec::new();
+        let namespaces: Vec<u32> = namespaces
+            .iter()
+            .copied()
+            .filter(|n| *n != PG_CATALOG_OID && *n != INFORMATION_SCHEMA_OID)
+            .collect();
+        // Tables that would be looked up in more places than a query may read tables are
+        // found by listing their schemas instead.
+        let candidates = names
+            .iter()
+            .map(|n| tables_of(n).len())
+            .fold(0usize, usize::saturating_add)
+            .saturating_mul(namespaces.len());
+        let list = candidates > MAX_DETAILS;
+        if list {
+            for namespace in &namespaces {
+                if !self.data.listed.contains(namespace) {
+                    self.need(Need::List(*namespace));
+                }
+            }
+        }
         for name in names {
-            let mut tables: Vec<&str> = Vec::new();
-            if let Some(table) = name.strip_suffix("_pkey") {
-                tables.push(table);
-            }
-            if let Some(rest) = name.strip_suffix("_key") {
-                tables.extend(rest.match_indices('_').map(|(i, _)| &rest[..i]));
-            }
-            for namespace in namespaces {
-                if *namespace == PG_CATALOG_OID || *namespace == INFORMATION_SCHEMA_OID {
+            let tables = tables_of(name);
+            for namespace in &namespaces {
+                if list && !self.data.listed.contains(namespace) {
                     continue;
                 }
                 for table in &tables {
@@ -4143,6 +4175,18 @@ fn function_signatures(name: &str) -> Option<&'static [&'static [Ty]]> {
     })
 }
 
+/// The tables an index of `name` may be of, as PostgreSQL names indexes after their table.
+fn tables_of(name: &str) -> Vec<&str> {
+    let mut tables: Vec<&str> = Vec::new();
+    if let Some(table) = name.strip_suffix("_pkey") {
+        tables.push(table);
+    }
+    if let Some(rest) = name.strip_suffix("_key") {
+        tables.extend(rest.match_indices('_').map(|(i, _)| &rest[..i]));
+    }
+    tables
+}
+
 /// The fewest and most arguments of the catalog's function `name`.
 fn function_arity(name: &str) -> (usize, usize) {
     match name {
@@ -4316,6 +4360,32 @@ impl Source for CatalogSource<'_> {
 
     fn function_params(&self, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
         function_params(name, args)
+    }
+
+    fn selective(&self, relation: &RelationRef, filter: &Filter) -> bool {
+        // The columns by which a relation of Lakeserve's tables is read without listing the
+        // catalog; relations of fixed rows are small.
+        let keys: &[usize] = match (relation.schema, relation.name) {
+            (
+                "pg_catalog",
+                "pg_namespace" | "pg_type" | "pg_proc" | "pg_am" | "pg_database" | "pg_settings"
+                | "pg_roles" | "pg_authid" | "pg_user" | "pg_tablespace" | "pg_collation"
+                | "pg_language",
+            )
+            | ("information_schema", "schemata") => return true,
+            ("pg_catalog", "pg_class") => &[0, 1, 2],
+            ("pg_catalog", "pg_attribute" | "pg_description") => &[0],
+            ("pg_catalog", "pg_attrdef" | "pg_index") => &[0, 1],
+            ("pg_catalog", "pg_constraint") => &[0, 7],
+            ("pg_catalog", "pg_tables" | "pg_views" | "pg_indexes") => &[0, 1],
+            (
+                "information_schema",
+                "tables" | "columns" | "views" | "constraint_column_usage",
+            ) => &[1, 2],
+            ("information_schema", "table_constraints" | "key_column_usage") => &[4, 5],
+            _ => return false,
+        };
+        keys.iter().any(|k| filter.values(*k).is_some())
     }
 
     fn table_function(&self, name: &str, args: &[Ty]) -> Option<query::Output> {
@@ -5709,6 +5779,73 @@ mod tests {
         assert_eq!(pg_type_of(schema.field(1)).0, 1028);
         assert_eq!(pg_type_of(schema.field(2)).0, 1005);
         assert_eq!(pg_type_of(schema.field(3)).0, oid::TEXT);
+    }
+
+    #[test]
+    fn tables_named_in_every_schema_are_read_by_their_schema() {
+        let oids = Mutex::new(Oids::default());
+        let interrupt = Interrupt {
+            token: CancellationToken::new(),
+            deadline: None,
+        };
+        let mut data = catalog(&oids);
+        let public = data.namespaces.as_ref().unwrap()[0].oid;
+        let other = {
+            let mut oids = oids.lock().unwrap();
+            let database = vec!["other".to_string()];
+            Namespace {
+                oid: oids.of(ObjectKey::Namespace {
+                    catalog: "local".to_string(),
+                    database: database.clone(),
+                }),
+                name: "other".to_string(),
+                catalog: "local".to_string(),
+                database: database.clone(),
+                database_oid: oids.of(ObjectKey::Database {
+                    catalog: "local".to_string(),
+                    database,
+                }),
+                database_name: "other".to_string(),
+                comment: None,
+            }
+        };
+        let other_oid = other.oid;
+        data.namespaces.as_mut().unwrap().push(other);
+        // SQLAlchemy's tables of one schema: the schema selects where the names are looked up.
+        assert_eq!(
+            needs(
+                "SELECT pg_catalog.pg_class.oid, pg_catalog.pg_class.relname \
+                 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace \
+                 ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace \
+                 WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f']) \
+                 AND pg_catalog.pg_namespace.nspname = 'other' \
+                 AND pg_catalog.pg_class.relname IN ('a', 'b')",
+                &data,
+                &oids,
+                &interrupt
+            )
+            .unwrap(),
+            vec![
+                Need::Lookup(other_oid, "a".to_string()),
+                Need::Lookup(other_oid, "b".to_string())
+            ]
+        );
+        // Names that would be looked up in more places than a query may read tables are read
+        // by listing the schemas, and an index name of many parts names no table per part.
+        let names: Vec<String> = (0..MAX_DETAILS / 2 + 1).map(|i| format!("'t{i}'")).collect();
+        let sql = format!("SELECT relname FROM pg_class WHERE relname IN ({})", names.join(", "));
+        assert_eq!(
+            needs(&sql, &data, &oids, &interrupt).unwrap(),
+            vec![Need::List(public), Need::List(other_oid)]
+        );
+        // Each name of an index, `<table>_<columns>_key`, names a table per part.
+        let names: Vec<String> = (0..200)
+            .map(|i| format!("'{i}{}_key'", "_a".repeat(28)))
+            .collect();
+        let sql = format!("SELECT relname FROM pg_class WHERE relname IN ({})", names.join(", "));
+        let needed = needs(&sql, &data, &oids, &interrupt).unwrap();
+        assert_eq!(needed[..2], [Need::List(public), Need::List(other_oid)]);
+        assert!(needed.len() <= 2 + 2 * names.len(), "{}", needed.len());
     }
 
     #[test]

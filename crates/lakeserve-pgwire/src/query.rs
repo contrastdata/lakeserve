@@ -395,6 +395,12 @@ pub(crate) trait Source {
         let _ = args;
         Err(undefined_function(name))
     }
+    /// Whether a scan of `relation` with `filter` reads only about the rows the filter wants,
+    /// not the whole relation.
+    fn selective(&self, relation: &RelationRef, filter: &Filter) -> bool {
+        let _ = (relation, filter);
+        true
+    }
     /// The OID of the object of `name`, as a cast of it to the type `t` (`regclass`, ...).
     fn reg_in(&self, t: Ty, name: &str) -> Result<i64, PgError>;
     /// The name of the object of `oid`, as a value of `t` writes it.
@@ -4059,6 +4065,41 @@ fn compare(a: &Cell, b: &Cell) -> Option<Ordering> {
     }
 }
 
+/// The `SELECT` of `query`, if a filter of the values of its columns may select from the
+/// relations of its `FROM` clause: a select of no grouping, window, set-returning function,
+/// `DISTINCT ON` or limit, which keeps a row only for itself. For each of its columns, the
+/// column of its `FROM` clause that it is, if it is one.
+fn pushable<'q>(query: &'q Query, bound: &Bound) -> Option<(&'q Select, Vec<Option<usize>>)> {
+    if query.limit_clause.is_some() || query.fetch.is_some() {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if bound.grouped.contains(&ptr(select.as_ref()))
+        || select.having.is_some()
+        || matches!(select.distinct, Some(Distinct::On(_)))
+    {
+        return None;
+    }
+    let mut sources = Vec::new();
+    for item in &select.projection {
+        let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else {
+            return None;
+        };
+        let mut windows = Vec::new();
+        window_functions(e, &mut windows);
+        if !windows.is_empty() || srf_call(e).is_some() || contains_aggregate(e) {
+            return None;
+        }
+        sources.push(match bound.refs.get(&ptr(e)) {
+            Some((0, j)) if is_column(e) => Some(*j),
+            _ => None,
+        });
+    }
+    Some((select, sources))
+}
+
 /// Narrows `filter` to the values that `other` also allows.
 fn narrow(filter: &mut Filter, other: Filter) {
     for (i, values) in other.columns {
@@ -4364,6 +4405,7 @@ pub(crate) fn run(
         ctes: RefCell::new(HashMap::new()),
         windows: RefCell::new(HashMap::new()),
         srf: RefCell::new(HashMap::new()),
+        pushed: RefCell::new(HashMap::new()),
         patterns: RefCell::new(HashMap::new()),
         ticks: Counter::new(0),
         bytes: Counter::new(0),
@@ -4378,6 +4420,9 @@ struct Eval<'a> {
     ctes: RefCell<HashMap<usize, Arc<Vec<Row>>>>,
     windows: RefCell<HashMap<usize, Arc<Vec<Cell>>>>,
     srf: RefCell<HashMap<usize, Cell>>,
+    /// The values that columns of the `FROM` clause of a `SELECT` may have, as a query that
+    /// reads it as a subquery joins it on them.
+    pushed: RefCell<HashMap<usize, Vec<(usize, Vec<Cell>)>>>,
     /// The regular expressions of the patterns read, as a pattern is matched row by row.
     patterns: RefCell<HashMap<(String, bool, Option<char>, bool), Regex>>,
     ticks: Counter<u64>,
@@ -5225,6 +5270,7 @@ impl Eval<'_> {
     }
 
     fn from(&self, select: &Select, context: &FromContext<'_, '_>) -> Result<Vec<Row>, PgError> {
+        let pushed = self.pushed.borrow_mut().remove(&ptr(select));
         if select.from.is_empty() {
             return Ok(vec![vec![]]);
         }
@@ -5313,6 +5359,62 @@ impl Eval<'_> {
             order
         };
         let base = self.bytes.get();
+        // The units that constants select and an equality joins to the first, read before it
+        // so that the keys of their rows select from it too, as SQLAlchemy names tables of
+        // every schema and the schema apart.
+        let mut read_first: HashMap<usize, Vec<Row>> = HashMap::new();
+        let mut first_keys = Filter::default();
+        let mut pending = 0usize;
+        if !lateral && units.len() > 1 {
+            let u0 = order[0];
+            let nothing = vec![false; context.width];
+            for &v in &order[1..] {
+                let Unit::Factor(factor) = units[v] else {
+                    continue;
+                };
+                let linked = pool.iter().zip(&local).any(|(c, l)| {
+                    let Some(l) = l else { return false };
+                    matches!(
+                        c,
+                        Expr::BinaryOp {
+                            op: BinaryOperator::Eq,
+                            ..
+                        }
+                    ) && l.iter().any(|c| within(&[*c], ranges[v]))
+                        && l.iter().any(|c| within(&[*c], ranges[u0]))
+                        && l
+                            .iter()
+                            .all(|c| within(&[*c], ranges[v]) || within(&[*c], ranges[u0]))
+                });
+                if !linked {
+                    continue;
+                }
+                let selection = self.factor_filter(factor, &pool, &nothing, &[], context, false)?;
+                if selection.columns.is_empty() || !self.selective(factor, &selection) {
+                    continue;
+                }
+                let mut own = vec![false; context.width];
+                for flag in &mut own[ranges[v].0..ranges[v].0 + ranges[v].1] {
+                    *flag = true;
+                }
+                let mut read = self.factor_rows(factor, None, &selection, context)?;
+                for (c, l) in pool.iter().zip(&local) {
+                    if l
+                        .as_ref()
+                        .is_some_and(|l| !l.is_empty() && l.iter().all(|c| own[*c]))
+                    {
+                        read = self.keep_where(read, c, context.parent)?;
+                    }
+                }
+                narrow(
+                    &mut first_keys,
+                    self.unit_filter(units[u0], &pool, &own, &read, context)?,
+                );
+                pending += rows_bytes(&read);
+                read_first.insert(v, read);
+                self.settle(base, &[], pending)?;
+            }
+        }
         let mut rows: Vec<Row> = vec![vec![Cell::Null; context.width]];
         let mut joined = vec![false; context.width];
         let mut applied = vec![false; pool.len()];
@@ -5339,8 +5441,25 @@ impl Eval<'_> {
                 }
                 rows = next;
             } else {
-                let filter = self.unit_filter(unit, &pool, &joined, &rows, context)?;
-                let right = self.unit_rows(unit, None, &filter, &pool, context)?;
+                let right = match read_first.remove(&u) {
+                    Some(right) => {
+                        // Still held, now as the right side of the join.
+                        pending -= rows_bytes(&right);
+                        right
+                    }
+                    None => {
+                        let mut filter = self.unit_filter(unit, &pool, &joined, &rows, context)?;
+                        narrow(&mut filter, std::mem::take(&mut first_keys));
+                        if let Some(pushed) = &pushed {
+                            let factor = match unit {
+                                Unit::Factor(f) => f,
+                                Unit::Item(item) => &item.relation,
+                            };
+                            narrow(&mut filter, self.pushed_filter(factor, pushed));
+                        }
+                        self.unit_rows(unit, None, &filter, &pool, context)?
+                    }
+                };
                 // The equalities of a column of the unit and of those joined before it.
                 let mut pairs = Vec::new();
                 for c in &pool {
@@ -5400,7 +5519,7 @@ impl Eval<'_> {
                     rows = self.keep_where(rows, c, context.parent)?;
                 }
             }
-            self.settle(base, &rows, 0)?;
+            self.settle(base, &rows, pending)?;
         }
         for (i, c) in on_pool.iter().enumerate() {
             if !applied[where_count + i] {
@@ -5409,6 +5528,49 @@ impl Eval<'_> {
         }
         self.settle(base, &rows, 0)?;
         Ok(rows)
+    }
+
+    /// Whether reading `factor` with `filter` reads only what the filter selects, so that it
+    /// may be read before what joins it: a subquery, or a relation its source reads so.
+    fn selective(&self, factor: &TableFactor, filter: &Filter) -> bool {
+        match self.bound.factors.get(&ptr(factor)).map(|l| &l.kind) {
+            Some(FactorKind::Catalog(relation)) => self.source.selective(relation, filter),
+            Some(FactorKind::Derived) => true,
+            _ => false,
+        }
+    }
+
+    /// The filter of the values `pushed` that columns of `factor`, a catalog relation, may have.
+    fn pushed_filter(&self, factor: &TableFactor, pushed: &[(usize, Vec<Cell>)]) -> Filter {
+        let Some(layout) = self.bound.factors.get(&ptr(factor)) else {
+            return Filter::default();
+        };
+        let FactorKind::Catalog(relation) = &layout.kind else {
+            return Filter::default();
+        };
+        let mut filter = Filter::default();
+        for (j, values) in pushed {
+            if *j < layout.start || *j >= layout.start + layout.width {
+                continue;
+            }
+            let i = *j - layout.start;
+            let Some((_, t)) = relation.columns.get(i) else {
+                continue;
+            };
+            let values = values
+                .iter()
+                .filter_map(|v| match v {
+                    Cell::Null => None,
+                    v if is_integer(*t) => v.to_int().map(Cell::Int),
+                    v if is_text(*t) => v.to_text().map(Cell::Text),
+                    v => Some(v.clone()),
+                })
+                .collect();
+            narrow(&mut filter, Filter {
+                columns: vec![(i, values)],
+            });
+        }
+        filter
     }
 
     /// Where a unit's columns are, and whether it reads the units before it.
@@ -5477,8 +5639,20 @@ impl Eval<'_> {
         let Some(layout) = self.bound.factors.get(&ptr(factor)) else {
             return Ok(Filter::default());
         };
-        let FactorKind::Catalog(relation) = &layout.kind else {
-            return Ok(Filter::default());
+        // A catalog relation is read with the filter; a subquery passes it to the select it
+        // is, if it may.
+        let column_type = match (&layout.kind, factor) {
+            (FactorKind::Catalog(relation), _) => {
+                relation.columns.iter().map(|c| c.1).collect::<Vec<Ty>>()
+            }
+            (FactorKind::Derived, TableFactor::Derived { subquery, .. })
+                if !layout.lateral && pushable(subquery, self.bound).is_some() =>
+            {
+                (0..layout.width)
+                    .map(|i| context.columns[layout.start + i].ty)
+                    .collect()
+            }
+            _ => return Ok(Filter::default()),
         };
         let (start, width) = (layout.start, layout.width);
         let column_of = |e: &Expr| -> Option<usize> {
@@ -5606,7 +5780,7 @@ impl Eval<'_> {
                 _ => None,
             };
             if let Some((i, values)) = found {
-                let t = relation.columns.get(i).map_or(ty::TEXT, |c| c.1);
+                let t = column_type.get(i).copied().unwrap_or(ty::TEXT);
                 // A value is asked for once, however many times the condition names it.
                 let mut seen = HashSet::new();
                 let values: Vec<Cell> = values
@@ -5848,7 +6022,7 @@ impl Eval<'_> {
                 conditions.extend(pool.iter().copied());
                 let selection =
                     self.factor_filter(factors[k], &conditions, &nothing, &[], context, false)?;
-                if selection.columns.is_empty() {
+                if selection.columns.is_empty() || !self.selective(factors[k], &selection) {
                     continue;
                 }
                 let mut rows = self.factor_rows(factors[k], None, &selection, context)?;
@@ -6211,6 +6385,24 @@ impl Eval<'_> {
                 let rows = if layout.lateral {
                     self.query(subquery, Some(&scope_row))?
                 } else {
+                    // The values the subquery's columns may have select from the relations of
+                    // its `FROM` clause whose columns they are.
+                    if !filter.columns.is_empty()
+                        && let Some((select, sources)) = pushable(subquery, self.bound)
+                    {
+                        let pushed: Vec<(usize, Vec<Cell>)> = filter
+                            .columns
+                            .iter()
+                            .filter_map(|(i, values)| {
+                                sources
+                                    .get(*i)
+                                    .copied()
+                                    .flatten()
+                                    .map(|j| (j, values.clone()))
+                            })
+                            .collect();
+                        self.pushed.borrow_mut().insert(ptr(select), pushed);
+                    }
                     self.query(subquery, context.parent)?
                 };
                 rows.into_iter().map(place).collect()
@@ -9798,6 +9990,65 @@ mod tests {
     }
 
     #[test]
+    fn a_factor_that_constants_select_selects_the_one_read_first() {
+        let source = fixture();
+        let query = parse(
+            "SELECT t.id FROM t JOIN t AS t2 ON t2.id = t.id \
+             WHERE t.name IN ('a', 'b') AND t2.kind = 'v'",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(2)]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans.len(), 2, "{scans:?}");
+        assert_eq!(scans[0].1.values(2), Some(&[text("v")][..]));
+        assert_eq!(scans[1].1.values(0), Some(&[Cell::Int(2)][..]));
+        assert_eq!(scans[1].1.values(1), Some(&[text("a"), text("b")][..]));
+    }
+
+    #[test]
+    fn a_subquery_is_read_with_the_keys_it_is_joined_on() {
+        // Metabase's primary keys, a subquery of no schema joined to the columns of one.
+        let source = fixture();
+        let query = parse(
+            "SELECT t.id, d.note FROM t LEFT JOIN (SELECT u.t_id, u.note FROM u) d \
+             ON d.t_id = t.id WHERE t.name = 'a' ORDER BY 2",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(1), text("x")], vec![Cell::Int(1), text("y")]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans[1].0, "u");
+        assert_eq!(scans[1].1.values(0), Some(&[Cell::Int(1)][..]));
+        drop(scans);
+        // Not a subquery whose rows depend on the others it reads: a limit, `DISTINCT ON`, a
+        // grouping.
+        for sql in [
+            "SELECT t.id, d.note FROM t JOIN (SELECT u.t_id, u.note FROM u ORDER BY 2 DESC \
+             LIMIT 1) d ON d.t_id = t.id",
+            "SELECT t.id, d.note FROM t JOIN (SELECT DISTINCT ON (u.note > '') u.t_id, u.note \
+             FROM u ORDER BY u.note > '', u.note DESC) d ON d.t_id = t.id",
+            "SELECT t.id, d.note FROM t JOIN (SELECT u.t_id, max(u.note) AS note FROM u \
+             GROUP BY 1) d ON d.t_id = t.id",
+        ] {
+            let source = fixture();
+            let query = parse(sql).unwrap();
+            let bound = bind(&query, &source, &[]).unwrap().unwrap();
+            assert_eq!(
+                run(&query, &bound, &source, &[]).unwrap(),
+                vec![vec![Cell::Int(1), text("y")]],
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn the_budget_counts_what_a_query_holds_not_what_it_made() {
         // Each level of the query holds its rows only until the next has made its own.
         assert_eq!(
@@ -9852,6 +10103,7 @@ mod tests {
             ctes: RefCell::new(HashMap::new()),
             windows: RefCell::new(HashMap::new()),
             srf: RefCell::new(HashMap::new()),
+            pushed: RefCell::new(HashMap::new()),
             patterns: RefCell::new(HashMap::new()),
             ticks: Counter::new(0),
             bytes: Counter::new(0),
