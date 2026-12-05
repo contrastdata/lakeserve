@@ -94,10 +94,12 @@ pub(super) async fn remove_orphan_files(
         );
     }
     let scan = scan_location(&files, table_url, &metadata, location.as_deref())?;
-    let identity = if table_url.scheme() == "file" {
-        Identity::local(&scan)?
+    let (identity, staged) = if table_url.scheme() == "file" {
+        let identity = Identity::local(&scan)?;
+        let staged = identity.staged_files(&metadata, cutoff).await?;
+        (identity, staged)
     } else {
-        Identity::Object
+        (Identity::Object, vec![])
     };
     let mut orphans = Orphans::list(&files, &metadata, &scan, cutoff, identity).await?;
     let mut named = Named::default();
@@ -129,6 +131,11 @@ pub(super) async fn remove_orphan_files(
         .iter()
         .map(|path| files.location(path))
         .collect::<Vec<_>>();
+    for file in staged {
+        if dry_run || tokio::fs::remove_file(&file).await.is_ok() {
+            locations.push(format!("file://{}", file.display()));
+        }
+    }
     locations.sort_unstable();
     Ok(RecordBatch::try_new(
         invocation.procedure.schema(),
@@ -216,6 +223,61 @@ impl Identity {
         })
     }
 
+    /// The files in the directory listed that the local object store staged for a write and
+    /// never renamed, `<name>#<digits>`, that were last modified before `cutoff` and are not
+    /// hidden: what a server that stopped during a write left behind. The store leaves them
+    /// out of its listings and refuses their paths, and no metadata names one.
+    async fn staged_files(&self, metadata: &TableMetadata, cutoff: i64) -> Result<Vec<PathBuf>> {
+        let Self::Local { resolved_root, .. } = self else {
+            return Ok(vec![]);
+        };
+        let root = resolved_root.clone();
+        let partition_fields = partition_field_names(metadata)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<HashSet<_>>();
+        tokio::task::spawn_blocking(move || {
+            let mut staged = vec![];
+            let mut directories = vec![root];
+            while let Some(directory) = directories.pop() {
+                let entries = match std::fs::read_dir(&directory) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    if is_hidden(name, |field| partition_fields.contains(field)) {
+                        continue;
+                    }
+                    // A link is another file's second path.
+                    let file_type = entry.file_type()?;
+                    if file_type.is_dir() {
+                        directories.push(entry.path());
+                    } else if file_type.is_file()
+                        && is_staged_upload(name)
+                        && entry
+                            .metadata()
+                            .and_then(|metadata| metadata.modified())
+                            .is_ok_and(|modified| {
+                                chrono::DateTime::<chrono::Utc>::from(modified).timestamp_millis()
+                                    < cutoff
+                            })
+                    {
+                        staged.push(entry.path());
+                    }
+                }
+            }
+            Ok(staged)
+        })
+        .await
+        .map_err(external_error)?
+    }
+
     /// The object path with its percent escapes resolved.
     fn unescaped(path: &Path) -> String {
         Path::from_url_path(path.as_ref()).map_or_else(|_| path.to_string(), |path| path.into())
@@ -257,6 +319,37 @@ impl Identity {
     }
 }
 
+/// The names of the partition fields of every partition spec of the table.
+fn partition_field_names(metadata: &TableMetadata) -> HashSet<&str> {
+    metadata
+        .partition_specs
+        .iter()
+        .flat_map(|spec| spec.fields())
+        .map(|field| field.name.as_str())
+        .collect()
+}
+
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/core/src/main/java/org/apache/iceberg/hadoop/HiddenPathFilter.java and https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/DeleteOrphanFilesSparkAction.java
+/// Whether a file or directory of this name is hidden, as Iceberg hides it: its name starts
+/// with `.` or `_`, and it is not the directory of a partition field with such a name.
+fn is_hidden(name: &str, is_partition_field: impl Fn(&str) -> bool) -> bool {
+    name.starts_with(['.', '_'])
+        && !name
+            .split_once('=')
+            .is_some_and(|(field, _)| is_partition_field(field))
+}
+// SPDX-SnippetEnd
+
+/// Whether the local object store gives this name to a file that it is still writing: it
+/// writes `<name>#<digits>` and renames it when the write is complete.
+fn is_staged_upload(name: &str) -> bool {
+    name.split_once('#').is_some_and(|(_, suffix)| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 /// The listed objects that may be orphans: old enough, not hidden, and not yet found in the
 /// table's metadata.
 struct Orphans {
@@ -281,12 +374,7 @@ impl Orphans {
         cutoff: i64,
         identity: Identity,
     ) -> Result<Self> {
-        let partition_fields: HashSet<&str> = metadata
-            .partition_specs
-            .iter()
-            .flat_map(|spec| spec.fields())
-            .map(|field| field.name.as_str())
-            .collect();
+        let partition_fields = partition_field_names(metadata);
         let mut orphans = Self {
             identity,
             objects: HashMap::new(),
@@ -302,13 +390,7 @@ impl Orphans {
                         object.location
                     );
                 };
-                parts.any(|part| {
-                    let name = part.as_ref();
-                    name.starts_with(['.', '_'])
-                        && !name
-                            .split_once('=')
-                            .is_some_and(|(field, _)| partition_fields.contains(field))
-                })
+                parts.any(|part| is_hidden(part.as_ref(), |field| partition_fields.contains(field)))
             };
             if hidden || object.last_modified.timestamp_millis() >= cutoff {
                 continue;

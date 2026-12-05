@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
+  data files each hold one value in every column, such as a table partitioned by the columns
+  that vary, or one of single-row inserts. They failed with `Physical input schema should be
+  the same as the one converted from logical input schema`.
 - A write to an Iceberg table whose `main` is a tag fails, as in Iceberg, instead of moving the
   tag to the new snapshot.
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
