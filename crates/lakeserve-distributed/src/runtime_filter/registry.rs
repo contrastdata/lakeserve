@@ -346,6 +346,10 @@ impl RuntimeFilterRegistry {
             },
             filter: part.filter,
         };
+        if part.abandoned {
+            self.abandon(&key, part.owners as usize);
+            return Ok(());
+        }
         let chunk = Chunk::try_from(part)?;
         let arrival = Arrival::Chunk(&chunk);
         self.arrive(&key, part.owner as usize, part.owners as usize, arrival);
@@ -520,6 +524,18 @@ mod tests {
         filters.abandon(&key(3, 0), 1);
         abandoned.settled_within(Duration::from_secs(60)).await;
         assert!(abandoned.complete().is_none());
+        // Abandoned by another worker, whose part will not come: the wait ends at once too.
+        let remote = filters.filter(&key(5, 0), 2);
+        filters
+            .deliver(&RuntimeFilterPart {
+                abandoned: true,
+                ..part(&key(5, 0), 1, 2)
+            })
+            .unwrap();
+        let started = Instant::now();
+        remote.settled_within(Duration::from_secs(60)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(remote.complete().is_none());
         // Late: the wait ends at its timeout.
         let late = filters.filter(&key(4, 0), 1);
         let started = Instant::now();

@@ -8,6 +8,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- On a cluster, a collected join that the planner turned into a partitioned one to run it on
+  the workers kept no dynamic filter: the scans under its probe side, planned to read it, were
+  left without the join's keys.
+- On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
+  on, as when it held more keys than the filter may, waited out their whole wait: they now learn
+  it at once.
 - A write to an Iceberg table whose `main` is a tag fails, as in Iceberg, instead of moving the
   tag to the new snapshot.
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
@@ -41,6 +47,28 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the pages its filter keeps. These were skipped unless a file's column had the table's exact type
   and place. Bounds are read as the scan reads the column, by field ID, and widened to the
   table's type where the widening keeps values and order.
+- An aggregate grouped by the key a dimension is joined on, as in `SELECT c_customer_sk,
+  sum(ss_quantity * ss_sales_price) FROM store_sales JOIN customer ON ss_customer_sk =
+  c_customer_sk GROUP BY c_customer_sk`, sums the facts by their key before the dimension joins
+  them, when statistics show several facts per key: the join and the aggregate above see each key
+  once instead of every fact. It no longer needs each partition to shrink, nor the aggregate above
+  to group by strings, since the aggregate above then sees no row twice.
+- Several `IN (SELECT ...)` and `EXISTS` filters of one table apply in the order of how many rows
+  they keep, the fewest first, rather than in the order of the query's conditions. A filter by
+  an aggregate's keys, as `x IN (SELECT k FROM t GROUP BY k HAVING ...)`, then builds on the rows
+  the others kept, and its keys reach the aggregate's scans: TPC-DS q23 at scale factor 1000
+  aggregates 117 million `store_sales` rows by item and day instead of 1.66 billion, twice.
+- On a cluster, a join's runtime filter reaches the scans of the stages its probe stage reads when
+  its keys pass to them, as through an aggregation by them: those scans wait for it
+  (`lakeserve.distributed.runtime_filter_scan_forwarded_wait_ms`, 10 s) when they read at least
+  64 times the rows the join builds, unless the build side aggregates a table they read by the
+  same keys (a filter holding every key they see). Before, only the writer of the aggregated rows
+  applied it, after the scans had read and aggregated every row. On the four-worker cluster, TPC-DS
+  q23a and q23b at scale factor 1000 take 7 s instead of 22.
+- On a cluster, each branch of a union that no stage holds, as under `SELECT sum(x) FROM (...
+  UNION ALL ...)`, runs on the workers as a stage of its own when that leaves the coordinator
+  less to compute over, instead of the coordinator joining or aggregating what the branches
+  read.
 - An aggregate over an inner join whose inputs both have many rows per join key, as in
   `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
   aggregates each input by its join key first and multiplies each side's sums and counts by the
