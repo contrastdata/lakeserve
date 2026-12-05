@@ -298,11 +298,14 @@ class Metadata:
 
         snapshot = self.load(snapshot)
         data = {entry.path: entry for entry in snapshot.data}
+        if any(entry.content == EQUALITY_DELETES for entry in snapshot.deletes):
+            return None
+        # A deletion vector holds every position deleted from its data file, those of the file's
+        # earlier position delete files included, which readers then ignore.
+        vectors = {entry.referenced for entry in snapshot.deletes if entry.path.endswith(".puffin")}
         removed = 0
         applied = {}
         for entry in snapshot.deletes:
-            if entry.content == EQUALITY_DELETES:
-                return None
             if entry.path.endswith(".puffin"):
                 removed += entry.records
                 continue
@@ -310,7 +313,7 @@ class Metadata:
             table = table.cast(pa.schema([("file_path", pa.string()), ("pos", pa.int64())]))
             for path in pc.unique(table.column("file_path")).to_pylist():
                 target = data.get(path)
-                if target is None or entry.sequence < target.sequence:
+                if target is None or entry.sequence < target.sequence or path in vectors:
                     continue
                 positions = table.filter(pc.equal(table.column("file_path"), path))
                 if pc.max(positions.column("pos")).as_py() >= target.records:

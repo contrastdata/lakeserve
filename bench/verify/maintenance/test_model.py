@@ -74,6 +74,25 @@ def test_a_null_variant_may_hold_empty_children():
     assert comparison.finish() == 3
 
 
+def test_a_deletion_vector_replaces_the_position_deletes_of_its_file(tmp_path):
+    import pyarrow.parquet as pq
+
+    def entry(content, path, records, sequence, referenced=None):
+        return md.Entry(content, path, 0, (), records, 0, sequence, None, referenced, None, "m.avro")
+
+    a, b = str(tmp_path / "a.parquet"), str(tmp_path / "b.parquet")
+    deletes = str(tmp_path / "delete.parquet")
+    pq.write_table(pa.table({"file_path": [a, a, b], "pos": [0, 1, 0]}), deletes)
+    snapshot = types.SimpleNamespace(
+        data=[entry(md.DATA, a, 10, 1), entry(md.DATA, b, 10, 1)],
+        deletes=[entry(md.POSITION_DELETES, deletes, 3, 2),
+                 entry(md.POSITION_DELETES, str(tmp_path / "dv.puffin"), 3, 3, referenced=a)])
+    metadata = md.Metadata.__new__(md.Metadata)
+    metadata.load = lambda _: snapshot
+    # The vector of `a` holds its two earlier positions and one more; `b` keeps its one.
+    assert metadata.deleted_positions(None) == 4
+
+
 def test_a_column_is_null_in_rows_written_before_it():
     column = model.Column("c", "big", since=5)
     values = column.expected(np.array([1, 2]), np.array([4, 5]))
