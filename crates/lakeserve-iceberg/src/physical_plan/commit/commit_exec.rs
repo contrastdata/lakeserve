@@ -1222,7 +1222,11 @@ impl ExecutionPlan for IcebergCommitExec {
                     let catalog_metadata_location = if first_attempt {
                         catalog_metadata_location.clone()
                     } else if let Some(catalog_table) = catalog_metadata_table {
-                        Self::load_catalog_metadata_location(&context, catalog_table).await?
+                        resolve_iceberg_metadata_location(
+                            commit_info.lakehouse_table.as_ref(),
+                            Self::load_catalog_metadata_location(&context, catalog_table).await?,
+                            true,
+                        )?
                     } else {
                         catalog_metadata_location.clone()
                     };
