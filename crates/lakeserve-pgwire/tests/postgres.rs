@@ -324,6 +324,163 @@ fn a_driver_writes_and_reads_tables() {
 }
 
 #[test]
+fn parameters_and_results_keep_their_postgresql_types() {
+    use tokio_postgres::types::{Format, FromSql, IsNull, ToSql, Type, to_sql_checked};
+
+    type BoxError = Box<dyn std::error::Error + Sync + Send>;
+
+    /// A parameter's bytes as a client sends them, in either format.
+    #[derive(Debug)]
+    struct Param(&'static [u8], Format);
+
+    impl ToSql for Param {
+        fn to_sql(&self, _: &Type, out: &mut bytes::BytesMut) -> Result<IsNull, BoxError> {
+            out.extend_from_slice(self.0);
+            Ok(IsNull::No)
+        }
+
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+
+        fn encode_format(&self, _: &Type) -> Format {
+            self.1
+        }
+
+        to_sql_checked!();
+    }
+
+    /// A result's bytes, whatever its type.
+    struct Raw(Vec<u8>);
+
+    impl<'a> FromSql<'a> for Raw {
+        fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
+            Ok(Raw(raw.to_vec()))
+        }
+
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let client = connect(address, "").await;
+
+                // A numeric's exponent sets its precision, and its special values fail.
+                let numeric = client
+                    .prepare_typed("SELECT $1", &[Type::NUMERIC])
+                    .await
+                    .unwrap();
+                let rows = client
+                    .query(&numeric, &[&Param(b"1e3", Format::Text)])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rows[0].get::<_, Raw>(0).0,
+                    [0, 1, 0, 0, 0, 0, 0, 0, 0x03, 0xe8]
+                );
+                let infinity: &'static [u8] = &[0, 0, 0, 0, 0xD0, 0, 0, 0];
+                let error = client
+                    .query(&numeric, &[&Param(infinity, Format::Binary)])
+                    .await
+                    .unwrap_err();
+                assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+
+                // A timestamptz without an offset is of the session's time zone.
+                client
+                    .batch_execute("SET TIME ZONE 'America/New_York'")
+                    .await
+                    .unwrap();
+                let rows = client
+                    .query_typed(
+                        "SELECT $1",
+                        &[(
+                            &Param(b"2026-07-01 12:00:00", Format::Text),
+                            Type::TIMESTAMPTZ,
+                        )],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rows[0]
+                        .get::<_, chrono::DateTime<chrono::Utc>>(0)
+                        .to_rfc3339(),
+                    "2026-07-01T16:00:00+00:00"
+                );
+                client.batch_execute("SET TIME ZONE 'UTC'").await.unwrap();
+
+                // An interval's text is an interval, as the statement was described.
+                let interval = client
+                    .prepare_typed("SELECT $1", &[Type::INTERVAL])
+                    .await
+                    .unwrap();
+                assert_eq!(interval.columns()[0].type_(), &Type::INTERVAL);
+                let rows = client
+                    .query(&interval, &[&Param(b"1 day 00:00:01", Format::Text)])
+                    .await
+                    .unwrap();
+                let raw = rows[0].get::<_, Raw>(0).0;
+                assert_eq!(raw.len(), 16, "{raw:?}");
+                let micros = i64::from_be_bytes(raw[..8].try_into().unwrap());
+                let days = i64::from(i32::from_be_bytes(raw[8..12].try_into().unwrap()));
+                assert_eq!(micros + days * 86_400_000_000, 86_401_000_000);
+
+                // Variants nested in arrays and maps are their JSON, and a map whose keys are
+                // not strings is an array of entries.
+                assert_eq!(
+                    simple_rows(
+                        &client,
+                        "SELECT array(parse_json('\"red\"')), map('a', parse_json('[1]')), map(1, 5)"
+                    )
+                    .await,
+                    vec![vec![
+                        Some(r#"["red"]"#.to_string()),
+                        Some(r#"{"a":[1]}"#.to_string()),
+                        Some(r#"[{"key":1,"value":5}]"#.to_string()),
+                    ]]
+                );
+
+                // A text value with a NUL fails after the rows before it, and the stream stays
+                // whole for the next query.
+                let error = client
+                    .simple_query(
+                        "SELECT decode(unhex(h), 'UTF-8') FROM VALUES ('41'), ('410042') AS t(h)",
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    code(&error),
+                    SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                    "{error:?}"
+                );
+                let error = client
+                    .query("SELECT decode(unhex('410042'), 'UTF-8')", &[])
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    code(&error),
+                    SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                    "{error:?}"
+                );
+                assert_eq!(
+                    simple_rows(&client, "SELECT 1").await,
+                    vec![vec![Some("1".to_string())]]
+                );
+            },
+        ),
+    );
+}
+
+#[test]
 fn sessions_transactions_portals_and_cancellation_behave_as_postgresql() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), &[]);
