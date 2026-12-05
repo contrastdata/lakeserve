@@ -84,8 +84,6 @@ const INPUT_BYTES: usize = 1 << 30;
 /// How many connections may be starting up, beyond `max_connections`: the TLS handshakes,
 /// startup packets, cancel requests and refusals that hold no session.
 const EXTRA_HANDSHAKES: usize = 64;
-/// The largest parameter number, as PostgreSQL's 16-bit parameter counts allow.
-const MAX_PARAMS: usize = u16::MAX as usize;
 /// The most named prepared statements a connection keeps.
 const MAX_STATEMENTS: usize = 10_000;
 /// The most portals a connection keeps open, each of which may hold an execution.
@@ -999,30 +997,13 @@ impl Shape {
     }
 }
 
-/// The largest parameter number in `sql`, which must be from 1 to [`MAX_PARAMS`].
+/// The largest parameter number in `sql`; the lexer refuses numbers outside `$1` to `$65535`.
 fn param_count(sql: &str) -> Result<usize, PgError> {
-    let Ok(tokens) = significant(sql) else {
-        return Ok(0);
-    };
-    let mut count = 0;
-    for token in tokens
+    Ok(significant(sql)?
         .iter()
-        .filter(|t| t.kind == crate::lexer::Kind::Param)
-    {
-        match token.param() {
-            Some(n @ 1..=MAX_PARAMS) => count = count.max(n),
-            _ => {
-                return Err(PgError::new(
-                    code::UNDEFINED_PARAMETER,
-                    format!(
-                        "there is no parameter {}: parameters are numbered from $1 to ${MAX_PARAMS}",
-                        token.text
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(count)
+        .filter_map(|t| t.param())
+        .max()
+        .unwrap_or(0))
 }
 
 /// A prepared statement.
