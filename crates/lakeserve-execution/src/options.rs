@@ -330,6 +330,13 @@ config_namespace! {
     pub struct OptimizerOptions {
         /// Whether aggregations are partly computed below joins that multiply their input.
         pub enable_eager_aggregation: bool, default = true
+        /// Whether, where the rows above an input do not count its duplicates (the input of
+        /// `SELECT DISTINCT` or of a `GROUP BY` with only `MIN`, `MAX` or `DISTINCT` aggregates,
+        /// and the side of an `INTERSECT`, `EXCEPT`, `IN` or `EXISTS` that filters the other),
+        /// an inner join there that returns the columns of one side only returns each row of
+        /// that side once, as a semi join, and the filtering side of a semi or anti join loses
+        /// its duplicate keys in each partition before it is shuffled or broadcast.
+        pub duplicate_insensitive_joins: bool, default = true
         /// The most rows of a top-N for which its scan reads only the columns the top-N orders
         /// by or the scan filters on, and the other columns of the rows the top-N keeps after it;
         /// 0 reads every column in the scan.
