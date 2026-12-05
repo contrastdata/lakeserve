@@ -74,14 +74,16 @@ after the endpoint rewrites PostgreSQL's syntax into it:
 
 | PostgreSQL | Runs as |
 |---|---|
-| `"Quoted"` identifiers | Backquoted identifiers. |
-| `'it''s'`, `E'\n'`, `U&'\0041'`, `$$text$$` | String literals with the same value. |
-| `x::type`, `CAST(x AS type)`, `TIMESTAMP '...'` | Casts to Lakeserve's types (table below); `timestamp` is `TIMESTAMP_NTZ`, `timestamptz` is `TIMESTAMP`. |
+| `"Quoted"` identifiers, `U&"\0041"` | Backquoted identifiers. |
+| `x AS Alias` | `x AS alias`: an alias without quotes folds to lower case, so the result column is named as in PostgreSQL. Other unquoted identifiers keep their case and resolve case-insensitively, and a column without an alias is named by Lakeserve. |
+| `'it''s'`, `N'x'`, `E'\n'`, `E'\xC3\xA9'`, `U&'\0041'`, `U&'!0041' UESCAPE '!'`, `$$text$$` | String literals with the same value. Byte escapes in `E'...'` must make UTF-8, and no string may hold the character U+0000 (`22021`). |
+| `x::type`, `CAST(x AS type)`, `TIMESTAMP '...'` | Casts to Lakeserve's types (table below), the same for both forms; `timestamp` is `TIMESTAMP_NTZ`, `timestamptz` is `TIMESTAMP`. |
 | `~`, `~*`, `!~`, `!~*` | `RLIKE`, case-insensitive with `(?i)`. |
-| `x = ANY(array)`, `x <> ALL(array)` | `array_contains(array, x)` and its negation. Other operators with `ANY` or `ALL` and an array fail with `0A000`. |
-| `public.t` | The session's current database. |
+| `x = ANY(array)`, `x <> ALL(array)` | `array_contains(array, x)` and its negation. The left operand must be a column, parameter, literal or function call, or be in parentheses: `(a + b) = ANY(array)`. Other operators with `ANY` or `ALL` and an array, and other operands, fail with `0A000`. |
+| `array_agg(x)` | An aggregate that keeps NULLs and is NULL over no rows, as PostgreSQL's. `array_agg(x ORDER BY y)` fails with `0A000`. |
+| `public.t` | The session's current database, where a table is named (after `FROM`, `JOIN`, `INTO`, `TABLE`, ...) and in `public.t.column`. Elsewhere `public` is an alias like any other. |
 | `pg_catalog.lower(x)` | `lower(x)`. |
-| `CREATE TABLE` with PostgreSQL types, `SERIAL`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES`, `CHECK` | Lakeserve's types. `SERIAL` is a plain integer (`NOT NULL`, no default), `PRIMARY KEY` becomes `NOT NULL`, and other constraints are dropped, each with a notice. |
+| `CREATE TABLE` with PostgreSQL types, `SERIAL`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES`, `CHECK` | Lakeserve's types. `SERIAL` is a plain integer (`NOT NULL`, no default), `PRIMARY KEY`, of a column or of the table, makes its columns `NOT NULL`, `DEFAULT NULL` is no default, and other constraints are dropped, each with a notice. |
 | `$1`, `$2`, ... | Literals of the bound values. |
 | `INSERT ... VALUES ('2024-01-02 03:04:05+00', '10.5')` | Each quoted value cast to the type of the column it is inserted into, as PostgreSQL types it from the column. |
 
@@ -91,10 +93,13 @@ true`, runs as it is.
 Parameters are bound by the extended protocol in text or binary. A parameter's value becomes a
 literal of its type, written from the decoded value, so no value can change the statement around
 it. Where the client leaves a parameter's type to the server, the endpoint takes it from the
-column it is compared with or inserted into, a cast, or `LIMIT`; otherwise it is `text`.
+column it is compared with or inserted into (of the table or alias that qualifies it), `= ANY`
+or `<> ALL` of such a column, a cast (`$1::type` or `CAST($1 AS type)`), or `LIMIT`; otherwise it
+is `text`. A statement can name parameters `$1` to `$65535`, and nest parentheses and brackets 256
+deep; deeper statements fail with `54001`.
 
 Statements fail with `0A000` (feature not supported) for what Lakeserve has no equivalent of:
-`RETURNING`, `INSERT ... ON CONFLICT` (use `MERGE INTO`), `SELECT ... FOR UPDATE`, `CREATE INDEX`,
+the `RETURNING` clause, `INSERT ... ON CONFLICT` (use `MERGE INTO`), `SELECT ... FOR UPDATE`, `CREATE INDEX`,
 sequences, triggers, user-defined types, roles, `GRANT`, PL/pgSQL (`DO`, `CREATE FUNCTION ...
 LANGUAGE`), temporary tables (use `CREATE TEMPORARY VIEW`), cursors (`DECLARE`), `LISTEN` and
 `NOTIFY`, `COPY`, `PREPARE` and `EXECUTE` in SQL (drivers' prepared statements work), two-phase
@@ -109,6 +114,16 @@ from the first. `ROLLBACK` after a write warns that it was already committed. Se
 one simple query fail the same way. After an error, a block refuses statements with `25P02` until
 `ROLLBACK`, as in PostgreSQL.
 
+| Command | Behaviour |
+|---|---|
+| `BEGIN READ ONLY`, `SET TRANSACTION READ ONLY`, `default_transaction_read_only = on` | Writes fail with `25006`, as in PostgreSQL. |
+| `ISOLATION LEVEL READ COMMITTED` (or `READ UNCOMMITTED`) | Accepted: each statement reads what has committed when it starts. `REPEATABLE READ` and `SERIALIZABLE` fail with `0A000`. |
+| `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN` | End the block and start another with the same characteristics. |
+| `SAVEPOINT`, `RELEASE SAVEPOINT` | Work as in PostgreSQL, so drivers' and ORMs' nested transactions work. |
+| `ROLLBACK TO SAVEPOINT` | Clears an error and undoes the settings changed since the savepoint. If the block's write ran after the savepoint, it has committed and cannot be undone, so the command fails with `0A000`; roll back the transaction instead. |
+| `SET LOCAL` | Lasts until the transaction ends. `SET` in a block that rolls back is undone, as in PostgreSQL. |
+| `SET ROLE`, `SET SESSION AUTHORIZATION` | Only to the session's own user; any other fails with `0A000`. |
+
 ### Affected rows
 
 Command tags carry exact counts for queries (`SELECT n`) and for `INSERT ... VALUES` (`INSERT 0
@@ -121,13 +136,19 @@ stale-data error; issue those writes as Core statements instead.
 
 `SET`, `RESET` and `SHOW` work for PostgreSQL's settings that clients set on connecting
 (`client_encoding`, `DateStyle`, `extra_float_digits`, `application_name`, ...), most of which
-change nothing. These change behaviour:
+change nothing. Values that Lakeserve cannot honour fail with `0A000` rather than being reported,
+such as `standard_conforming_strings = off` (the endpoint always reads `'...'` strings with
+backslashes as ordinary characters) or a `DateStyle` other than ISO. `RESET` returns a setting to
+the value the client connected with, as in PostgreSQL. `RESET ALL` resets every setting;
+`DISCARD ALL` also replaces the session in Lakeserve, dropping its temporary views, Spark settings
+and prepared statements, and returns to the database the connection started in. `DISCARD TEMP`
+fails with `0A000`. These change behaviour:
 
 | Setting | Effect |
 |---|---|
 | `TimeZone` | The session's time zone (`spark.sql.session.timeZone`), and the zone `timestamptz` values are written in. |
 | `statement_timeout` | Cancels a statement that runs longer, with `57014`. `0` turns it off. |
-| `search_path` | Its first schema other than `public` and `pg_catalog` becomes the current database. |
+| `search_path` | Its first schema other than `public` and `pg_catalog` becomes the current database; a path without one, and `RESET search_path`, return to the database the connection started in. If the database does not exist, the setting keeps its value. |
 
 ### Cancellation
 

@@ -733,3 +733,283 @@ fn a_coordinator_places_postgresql_queries_on_its_workers() {
         .await;
     });
 }
+
+/// The SQLSTATE that `sql` fails with as a simple query.
+async fn fails(client: &Client, sql: &str) -> SqlState {
+    match client.simple_query(sql).await {
+        Ok(_) => panic!("{sql}: succeeded"),
+        Err(error) => code(&error),
+    }
+}
+
+#[test]
+fn postgresql_syntax_settings_and_transactions_keep_their_meaning() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let mut client = connect(address, "").await;
+                let one = |rows: Vec<Vec<Option<String>>>| rows[0][0].clone();
+
+                // A CHECK's comparison drops neither the constraint's neighbours nor columns.
+                client
+                    .batch_execute(
+                        "CREATE TABLE checked (a int, CHECK (a < 4), b text NOT NULL, \
+                         c int DEFAULT NULL, d int, PRIMARY KEY (a, d))",
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .batch_execute("INSERT INTO checked (a, b, c, d) VALUES (1, 'x', NULL, 2)")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    simple_rows(&client, "SELECT b, c FROM checked").await,
+                    vec![vec![Some("x".to_string()), None]]
+                );
+                // The table's primary key made its columns NOT NULL.
+                let nullable = simple_rows(
+                    &client,
+                    "SELECT column_name, is_nullable FROM information_schema.columns \
+                     WHERE table_name = 'checked' ORDER BY ordinal_position",
+                )
+                .await;
+                assert_eq!(nullable[0][1].as_deref(), Some("NO"), "{nullable:?}");
+                assert_eq!(nullable[1][1].as_deref(), Some("NO"), "{nullable:?}");
+                assert_eq!(nullable[2][1].as_deref(), Some("YES"), "{nullable:?}");
+                assert_eq!(nullable[3][1].as_deref(), Some("NO"), "{nullable:?}");
+
+                // CAST maps types as `::` does, for values and parameters.
+                let row = client
+                    .query_one("SELECT CAST(200 AS int8), 200::int8", &[])
+                    .await
+                    .unwrap();
+                assert_eq!(row.get::<_, i64>(0), 200);
+                let statement = client.prepare("SELECT CAST($1 AS int8)").await.unwrap();
+                assert_eq!(statement.params(), &[tokio_postgres::types::Type::INT8]);
+                assert_eq!(
+                    statement.columns()[0].type_(),
+                    &tokio_postgres::types::Type::INT8
+                );
+                let statement = client.prepare("SELECT $1::oid").await.unwrap();
+                assert_eq!(statement.params(), &[tokio_postgres::types::Type::OID]);
+
+                // ANY's operand is whole, or the statement fails; regex keeps tokens apart.
+                assert_eq!(
+                    fails(&client, "SELECT 1+2 = ANY(ARRAY[3])").await,
+                    SqlState::FEATURE_NOT_SUPPORTED
+                );
+                assert_eq!(
+                    one(simple_rows(&client, "SELECT (1+2) = ANY(ARRAY[3])").await).as_deref(),
+                    Some("t")
+                );
+                assert_eq!(
+                    one(simple_rows(
+                        &client,
+                        "SELECT count(*) FROM (SELECT 'ax' AS id) s WHERE id~'x'"
+                    )
+                    .await)
+                    .as_deref(),
+                    Some("1")
+                );
+
+                // array_agg keeps NULLs, and has no rows to aggregate in an empty group.
+                assert_eq!(
+                    one(simple_rows(
+                        &client,
+                        "SELECT array_agg(x) FROM (VALUES (1), (NULL), (2)) AS v(x)",
+                    )
+                    .await)
+                    .as_deref(),
+                    Some("{1,NULL,2}")
+                );
+                assert_eq!(
+                    simple_rows(
+                        &client,
+                        "SELECT array_agg(x) FROM (VALUES (1)) AS v(x) WHERE x > 1"
+                    )
+                    .await,
+                    vec![vec![None]]
+                );
+
+                // Prefixed strings keep their values.
+                assert_eq!(
+                    simple_rows(
+                        &client,
+                        r"SELECT N'x', E'\xC3\xA9', U&'d!0061ta' UESCAPE '!'"
+                    )
+                    .await,
+                    vec![vec![
+                        Some("x".to_string()),
+                        Some("é".to_string()),
+                        Some("data".to_string())
+                    ]]
+                );
+                assert_eq!(
+                    fails(&client, r"SELECT E'\xC3'").await,
+                    SqlState::CHARACTER_NOT_IN_REPERTOIRE
+                );
+
+                // `public` as an alias is not the schema; unquoted aliases fold.
+                assert_eq!(
+                    one(
+                        simple_rows(&client, "SELECT public.id FROM (SELECT 1 AS id) AS public")
+                            .await
+                    )
+                    .as_deref(),
+                    Some("1")
+                );
+                let statement = client
+                    .prepare(r#"SELECT 1 AS MixedName, 2 AS "Kept""#)
+                    .await
+                    .unwrap();
+                assert_eq!(statement.columns()[0].name(), "mixedname");
+                assert_eq!(statement.columns()[1].name(), "Kept");
+
+                // A column aliased `returning` is not the clause.
+                client
+                    .batch_execute("CREATE TABLE ret (returning int)")
+                    .await
+                    .unwrap();
+                client
+                    .batch_execute("INSERT INTO ret SELECT 7 AS returning")
+                    .await
+                    .unwrap();
+
+                // Settings that Lakeserve cannot honour fail; set_config's settings are real.
+                assert_eq!(
+                    fails(&client, "SET standard_conforming_strings = off").await,
+                    SqlState::FEATURE_NOT_SUPPORTED
+                );
+
+                // SET LOCAL ends with its transaction; ROLLBACK undoes SET.
+                client
+                    .batch_execute("BEGIN; SET LOCAL application_name = 'local'")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    one(simple_rows(&client, "SHOW application_name").await).as_deref(),
+                    Some("local")
+                );
+                client.batch_execute("COMMIT").await.unwrap();
+                assert_eq!(
+                    one(simple_rows(&client, "SHOW application_name").await).as_deref(),
+                    Some("")
+                );
+                client
+                    .batch_execute("BEGIN; SET application_name = 'undone'; ROLLBACK")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    one(simple_rows(&client, "SHOW application_name").await).as_deref(),
+                    Some("")
+                );
+
+                // A read-only transaction refuses writes, also after AND CHAIN.
+                client.batch_execute("BEGIN READ ONLY").await.unwrap();
+                assert_eq!(
+                    fails(&client, "INSERT INTO ret VALUES (1)").await,
+                    SqlState::READ_ONLY_SQL_TRANSACTION
+                );
+                client.batch_execute("ROLLBACK AND CHAIN").await.unwrap();
+                assert_eq!(
+                    one(simple_rows(&client, "SHOW transaction_read_only").await).as_deref(),
+                    Some("on")
+                );
+                assert_eq!(
+                    fails(&client, "INSERT INTO ret VALUES (1)").await,
+                    SqlState::READ_ONLY_SQL_TRANSACTION
+                );
+                client.batch_execute("ROLLBACK").await.unwrap();
+                assert_eq!(
+                    fails(&client, "BEGIN ISOLATION LEVEL SERIALIZABLE").await,
+                    SqlState::FEATURE_NOT_SUPPORTED
+                );
+
+                // Savepoints: exact when nothing was written after them, refused otherwise.
+                {
+                    let mut transaction = client.transaction().await.unwrap();
+                    let nested = transaction.transaction().await.unwrap();
+                    nested.batch_execute("SELECT 1").await.unwrap();
+                    nested.rollback().await.unwrap();
+                    let nested = transaction.transaction().await.unwrap();
+                    nested.commit().await.unwrap();
+                    transaction.commit().await.unwrap();
+                }
+                client
+                    .batch_execute("BEGIN; SAVEPOINT a; INSERT INTO ret VALUES (2)")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    fails(&client, "ROLLBACK TO SAVEPOINT a").await,
+                    SqlState::FEATURE_NOT_SUPPORTED
+                );
+                client.batch_execute("ROLLBACK").await.unwrap();
+                client.batch_execute("BEGIN").await.unwrap();
+                assert_eq!(
+                    fails(&client, "ROLLBACK TO SAVEPOINT nowhere").await,
+                    SqlState::from_code("3B001")
+                );
+                client.batch_execute("ROLLBACK").await.unwrap();
+
+                // RESET search_path returns to the database the session started in, a failed
+                // change leaves it as it was, and DISCARD ALL starts a new session.
+                for sql in [
+                    "CREATE DATABASE analytics",
+                    "CREATE TABLE analytics.only_here (a INT)",
+                    "CREATE TEMPORARY VIEW temporary_one AS SELECT 1 AS x",
+                ] {
+                    client.batch_execute(sql).await.unwrap();
+                }
+                client
+                    .batch_execute("SET search_path = analytics")
+                    .await
+                    .unwrap();
+                assert!(
+                    simple_rows(&client, "SELECT * FROM only_here")
+                        .await
+                        .is_empty()
+                );
+                client.batch_execute("RESET search_path").await.unwrap();
+                assert_eq!(
+                    fails(&client, "SELECT * FROM only_here").await,
+                    SqlState::UNDEFINED_TABLE
+                );
+                fails(&client, "SET search_path = no_such_database").await;
+                assert_eq!(
+                    one(simple_rows(&client, "SHOW search_path").await).as_deref(),
+                    Some("\"$user\", public")
+                );
+                client
+                    .batch_execute("SET search_path = analytics")
+                    .await
+                    .unwrap();
+                client.batch_execute("DISCARD ALL").await.unwrap();
+                assert_eq!(
+                    fails(&client, "SELECT * FROM only_here").await,
+                    SqlState::UNDEFINED_TABLE
+                );
+                assert_eq!(
+                    fails(&client, "SELECT * FROM temporary_one").await,
+                    SqlState::UNDEFINED_TABLE
+                );
+                assert_eq!(
+                    one(simple_rows(&client, "SELECT count(*) FROM checked").await).as_deref(),
+                    Some("1")
+                );
+                client.batch_execute("BEGIN").await.unwrap();
+                assert_eq!(
+                    fails(&client, "DISCARD ALL").await,
+                    SqlState::ACTIVE_SQL_TRANSACTION
+                );
+                client.batch_execute("ROLLBACK").await.unwrap();
+            },
+        ),
+    );
+}
