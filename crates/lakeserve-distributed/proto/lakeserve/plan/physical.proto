@@ -884,6 +884,8 @@ message IcebergCommitExecNode {
   optional string staged_table_json = 12;
   // Whether a rewrite of data files also removes the delete files left without a data file.
   bool remove_dangling_deletes = 13;
+  // The table property the commit moves with its snapshot, if any, as JSON.
+  optional string property_swap_json = 14;
 }
 
 message IcebergMetadataScanExecNode {

@@ -4971,6 +4971,8 @@ dependencies = [
  "lakeserve-common-datafusion",
  "lakeserve-data-source",
  "lakeserve-execution",
+ "lakeserve-iceberg",
+ "lakeserve-ingest",
  "lakeserve-memory",
  "lakeserve-plan",
  "lakeserve-session",
@@ -4993,6 +4995,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 3.0.9",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -5003,6 +5006,7 @@ dependencies = [
  "tonic-reflection",
  "tonic-types",
  "tower",
+ "url",
  "uuid",
 ]
 

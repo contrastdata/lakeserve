@@ -19,6 +19,7 @@ use lakeserve_object_store::cleanup;
 use lakeserve_spark_connect::auth::Password;
 use lakeserve_spark_connect::entrypoint::{AdmissionControl, ServerServices, serve};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
+use lakeserve_spark_connect::ingest::{IngestHooks, RunningIngest};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use log::{info, warn};
 use tokio::net::TcpListener;
@@ -170,6 +171,8 @@ pub(crate) fn run_engine(
         let admission = Arc::new(Admission::new(admission));
         // Where the queries of a coordinator with workers run.
         let placements = clustered.then(Arc::<Placements>::default);
+        // Where the endpoints put buffered ingest once they start it, for the metrics.
+        let ingest = Arc::<RunningIngest>::default();
         let node = Node::start(
             &app,
             &block_cache,
@@ -181,6 +184,7 @@ pub(crate) fn run_engine(
                 queries: Arc::clone(&queries),
                 admission: Arc::clone(&admission),
                 placements: placements.clone(),
+                ingest: Arc::clone(&ingest),
             }),
         )?;
         let node = if clustered {
@@ -224,6 +228,10 @@ pub(crate) fn run_engine(
                 admission: admission_control(Arc::clone(&admission)),
                 queries,
                 password: None,
+                ingest: IngestHooks {
+                    running: ingest,
+                    ..Default::default()
+                },
             },
             admission,
         };

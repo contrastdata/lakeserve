@@ -61,3 +61,7 @@ A commit is acknowledged once the store has it:
   their directories are synced to disk. On macOS the sync is `fsync`. It survives a crash of the
   process or system, but, as with SQLite's and PostgreSQL's defaults there, not a power loss that
   the drive's write cache loses.
+
+[Buffered ingest](ingest.md) acknowledges earlier: `POST /v1/ingest` answers once the rows are in
+a journal on the coordinator's disk, and commits them to the table afterwards, exactly once.
+Until that commit the rows exist only in the journal, and queries do not see them.

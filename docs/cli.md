@@ -65,6 +65,8 @@ environment override:
 | `memory.fraction` | `0.5`: half of the machine's memory, where a server takes `0.8` |
 | `catalog.list` | one catalog `local` of type `iceberg_local` with its warehouse in `DIR/warehouse` |
 | `catalog.default_catalog` | `local` |
+| `ingest.enabled` | `true`: [buffered ingest](ingest.md) is on |
+| `ingest.directory` | `DIR/ingest` |
 
 ### What `start` creates
 
@@ -73,6 +75,7 @@ environment override:
 | `DIR/cache/` | The block cache's files. |
 | `DIR/spill/` | Query spill files, unless `runtime.temporary_files.paths` names other directories. |
 | `DIR/warehouse/` | The Iceberg tables of catalog `local`. Sessions start in the database `DIR/warehouse/default/`. |
+| `DIR/ingest/` | The journals of [buffered ingest](ingest.md): rows that `POST /v1/ingest` acknowledged and that are not yet committed to their tables. |
 | `DIR/password` | A salted PBKDF2-HMAC-SHA256 hash of the password, mode `0600`. Created only as [Passwords](#passwords) describes. |
 
 ## `lakeserve install`

@@ -42,6 +42,7 @@ pub mod spec;
 pub mod table;
 pub mod utils;
 
+pub use catalog_support::current::{CurrentTable, load_current_table};
 pub use datasource::type_converter::*;
 pub use datasource::*;
 pub use lake_source::*;

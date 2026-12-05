@@ -157,7 +157,21 @@ impl Ingest {
     pub async fn append_ndjson(&self, table: &TableId, data: &[u8]) -> Result<Receipt> {
         let table = self.table(table).await?;
         let schema = table.schema().await?;
-        table.append(codec::decode_ndjson(&schema, data)?).await
+        let decoded = match codec::decode_ndjson(&schema, data) {
+            Ok(batches) => Ok(batches),
+            // The body may name a column that the table gained since its schema was read.
+            Err(error) => match table.changed_schema(&schema).await {
+                Some(fresh) => codec::decode_ndjson(&fresh, data),
+                None => Err(error),
+            },
+        };
+        match decoded {
+            Ok(batches) => table.append(batches).await,
+            Err(error) => {
+                Metrics::add(&self.inner.ctx.metrics.appends_rejected, 1);
+                Err(error)
+            }
+        }
     }
 
     /// Appends the rows of an Arrow IPC stream body.
@@ -192,6 +206,12 @@ impl Ingest {
         let mut status: Vec<TableStatus> = tables.iter().map(|table| table.status()).collect();
         status.sort_by(|a, b| a.table.cmp(&b.table));
         status
+    }
+
+    /// One table's status, if it has a journal.
+    pub fn table_status(&self, table: &TableId) -> Option<TableStatus> {
+        let table = self.tables().get(table).cloned();
+        table.map(|table| table.status())
     }
 
     pub fn metrics(&self) -> MetricsSnapshot {
@@ -266,9 +286,10 @@ impl Ingest {
         status
     }
 
-    /// Stops every task where it is, as a killed process would, and waits for them.
-    #[cfg(test)]
-    pub(crate) async fn crash(&self) {
+    /// Stops every task where it is, as a killed process would, and waits for them. For tests,
+    /// of this crate and of the glue, that start ingest again over the same directory.
+    #[doc(hidden)]
+    pub async fn crash(&self) {
         self.inner.ctx.closing.store(true, Ordering::Release);
         let tables: Vec<Arc<Table>> = self.tables().values().cloned().collect();
         for task in tables.iter().flat_map(|table| table.abort()) {

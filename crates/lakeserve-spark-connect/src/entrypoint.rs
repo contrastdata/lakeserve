@@ -26,6 +26,7 @@ use tonic::transport::server::TcpConnectInfo;
 use crate::auth::{Authenticator, Password, Verdict, presented, too_many_attempts};
 use crate::grpc::{ServerBuilder, ServerBuilderOptions};
 use crate::http::{HttpEndpoint, serve_http};
+use crate::ingest::{IngestHooks, IngestService};
 use crate::query_events::QueryCounters;
 use crate::server::SparkConnectServer;
 use crate::session::SparkSession;
@@ -51,6 +52,8 @@ pub struct ServerServices {
     pub queries: Arc<QueryCounters>,
     /// The password clients must present, if any.
     pub password: Option<Password>,
+    /// What buffered ingest takes from the rest of the server, when `ingest.enabled` is set.
+    pub ingest: IngestHooks,
 }
 
 /// Serves Spark Connect on `listener`, and HTTP on `http` if given, until `signal` completes.
@@ -71,24 +74,38 @@ where
         admission,
         queries,
         password,
+        ingest,
     } = services;
     // Both endpoints share one authenticator, so that they share its accepted password and its
     // count of attempts.
     let authenticator = password.map(Authenticator::new).transpose()?.map(Arc::new);
     let grace = Duration::from_secs(config.spark.shutdown_grace_secs);
     let mut system = ActorSystem::new();
-    let session_manager =
-        create_spark_session_manager(config, runtime, resources, job_runners, &mut system)?;
+    let session_manager = create_spark_session_manager(
+        Arc::clone(&config),
+        runtime,
+        resources,
+        job_runners,
+        &mut system,
+    )?;
     let server = Arc::new(SparkConnectServer::new(
         session_manager.clone(),
         admission,
         queries,
     ));
+    // Ingest starts before the endpoints: the rows that the journals hold from an earlier run
+    // are published whether or not a client comes.
+    let ingest = if config.ingest.enabled {
+        Some(IngestService::start(&config.ingest, session_manager.clone(), ingest).await?)
+    } else {
+        None
+    };
     let http = http.map(|endpoint| {
         let server = Arc::clone(&server);
         let authenticator = authenticator.clone();
+        let ingest = ingest.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_http(endpoint, server, authenticator).await {
+            if let Err(e) = serve_http(endpoint, server, authenticator, ingest).await {
                 log::error!("the HTTP endpoint stopped: {e}");
             }
         })
@@ -155,6 +172,10 @@ where
     };
     if let Some(http) = http {
         http.abort();
+    }
+    // What the journals hold is published while the sessions still run.
+    if let Some(ingest) = ingest {
+        ingest.shutdown().await;
     }
     session_manager.shutdown().await?;
     system.join().await;

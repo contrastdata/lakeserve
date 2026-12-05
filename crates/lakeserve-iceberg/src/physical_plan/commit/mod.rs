@@ -11,6 +11,7 @@
 // limitations under the License.
 
 pub mod commit_exec;
+pub mod property_swap;
 pub mod validation;
 
 use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;

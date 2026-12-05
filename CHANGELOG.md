@@ -20,6 +20,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Buffered ingest (Experimental): `POST /v1/ingest?table=NAME` appends rows, as newline-delimited
+  JSON or an Arrow IPC stream, to an Iceberg table. A request is answered once its rows are
+  durable in a journal on the coordinator's disk, and the rows of many requests are committed to
+  the table together, about once a second, each exactly once across restarts and crashes.
+  `wait=published` answers once queries see the rows, and `GET /v1/ingest` shows the state per
+  table. `lakeserve start` has it on with its journals in `ingest` under the data directory; a
+  coordinator needs `ingest.enabled` and `ingest.directory`. Tables that ingest writes to get
+  the property `lakeserve.ingest.sequence`. See [buffered ingest](docs/ingest.md).
 - The Iceberg procedures `expire_snapshots` and `remove_orphan_files`, which failed with an
   error pointing to Spark. `expire_snapshots` removes snapshots by Iceberg's retention rules
   (`older_than`, `retain_last`, `snapshot_ids`, the `history.expire.*` properties and the
