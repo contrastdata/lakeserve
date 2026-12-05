@@ -805,8 +805,8 @@ impl Table {
     }
 
     /// Takes the frames at the head of the queue for one publication: whole frames, at least
-    /// one, up to `max_publish_bytes`.
-    fn take_batch(&self) -> Vec<(FrameRef, Option<Buffer>)> {
+    /// one, up to `max_publish_bytes`. Returns them with the published sequence they follow.
+    fn take_batch(&self) -> (u64, Vec<(FrameRef, Option<Buffer>)>) {
         let limit = self.config().max_publish_bytes;
         let shared = self.shared();
         let mut bytes = 0;
@@ -819,7 +819,7 @@ impl Table {
             bytes += frame_bytes;
             batch.push((entry.frame, entry.payload.clone()));
         }
-        batch
+        (shared.published, batch)
     }
 
     /// Records that the table holds every frame through `through`.
@@ -991,7 +991,8 @@ enum Step {
 struct Publisher<'a> {
     table: &'a Arc<Table>,
     /// The `through` of an attempt that failed in the engine. Nothing is appended again until
-    /// the table's committed sequence has been read: the attempt may have committed.
+    /// the table's committed sequence has been read: the attempt may have committed, or the
+    /// table may no longer be where the publisher holds it to be.
     unconfirmed: Option<u64>,
     failures: u32,
     last_commit: Option<Instant>,
@@ -1126,10 +1127,12 @@ impl Publisher<'_> {
                 "the table's schema is not read".to_string(),
             ));
         };
-        let frames = table.take_batch();
+        let (published, frames) = table.take_batch();
         let Some(through) = frames.last().map(|(frame, _)| frame.sequence) else {
             return Ok(());
         };
+        // Sequences start at 1: a table that nothing was published to has none committed.
+        let after = (published > 0).then_some(published);
         let (fs, dir, target) = (
             Arc::clone(&table.ctx.fs),
             table.dir.clone(),
@@ -1147,7 +1150,7 @@ impl Publisher<'_> {
         table
             .ctx
             .sink
-            .append(&table.id, batches, through)
+            .append(&table.id, batches, after, through)
             .await
             .map_err(PublishError::Sink)?;
         self.unconfirmed = None;
@@ -1156,7 +1159,8 @@ impl Publisher<'_> {
     }
 
     /// Reads the table's committed sequence after an attempt through `through` failed. `true`
-    /// when the attempt had committed after all.
+    /// when the attempt had committed after all, `false` when the table is where the publisher
+    /// left it, and an error that stops publication when it is anywhere else.
     async fn confirm(&mut self, through: u64) -> Result<bool, PublishError> {
         let table = self.table;
         let committed = table
@@ -1178,6 +1182,14 @@ impl Publisher<'_> {
                 "the table's committed sequence is {committed}, which this journal did not \
                  commit (it published through {published} and last tried {through}): another \
                  ingest writer commits to the table"
+            )));
+        }
+        if committed < published {
+            return Err(PublishError::Stalled(format!(
+                "the table's committed sequence went back to {committed} after this journal \
+                 published through {published}: the table was rolled back or replaced. \
+                 Restart ingest to publish what the journal still holds above it, or discard \
+                 the table's journal"
             )));
         }
         self.unconfirmed = None;

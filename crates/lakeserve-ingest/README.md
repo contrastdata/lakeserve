@@ -98,14 +98,22 @@ The publisher becomes ready when the table buffers `publish_rows` rows or `publi
 bytes, or when its oldest append is `publish_age` old. It then waits for the table's
 `min_commit_interval` and for the shared budget of `max_commits_per_second`, takes whole
 frames from the head of the queue up to `max_publish_bytes`, decodes them, fits them to the
-table's schema as it is now, joins them, and calls `IngestSink::append(table, batches,
-through)` with the sequence of the last frame. On success it advances the published sequence,
-wakes `wait_published`, and tells the writer to `trim` the segments that are wholly published.
+table's schema as it is now, joins them, and calls `IngestSink::append(table, batches, after,
+through)`: `after` is the sequence it holds to be committed (`None` before the first
+publication), `through` the sequence of the last frame. The sink commits only onto a table
+whose committed sequence is exactly `after`, and answers `IngestError::SequenceConflict`
+otherwise. On success the publisher advances the published sequence, wakes `wait_published`,
+and tells the writer to `trim` the segments that are wholly published.
 
-On a failure it waits (`retry_backoff_min`, doubling up to `retry_backoff_max`) and then,
-before it appends anything again, reads `committed_sequence`: a commit that reported a failure
-but happened is recognized there, and is not made again. A committed sequence that this
-journal did not commit means a second writer: publication stops and says so.
+On any failure it waits (`retry_backoff_min`, doubling up to `retry_backoff_max`) and then,
+before it appends anything again, reads `committed_sequence`. There are three answers:
+
+- The `through` of the failed attempt: the commit happened although it reported a failure.
+  It is recorded as published and not made again.
+- The sequence the publisher had: nothing happened, and the frames are published again.
+- Anything else: the table is not where this journal left it. Above, a second writer commits
+  to it; below, it was rolled back or replaced. Publication stops (`TableStatus::stalled`,
+  with the reason in `last_error`) until a restart or `Ingest::discard`.
 
 ### Exactly once
 
@@ -113,7 +121,9 @@ The table's committed sequence is the only record of what was published; the jou
 none. On start `Table::recover` reads it from the sink, opens the journal above it, and queues
 the frames it finds for publication. Whatever the crash interrupted, a frame is either at or
 below the committed sequence (skipped, and deleted with its segment) or above it (published).
-This holds only if the sink keeps its promises, listed on `IngestSink`.
+This holds only if the sink keeps its promises, listed on `IngestSink`: the append and its
+`through` are one atomic commit, the committed sequence is read from the table's current
+state, and an append is a compare-and-set from `after` to `through`.
 
 ### Backpressure and memory
 
@@ -157,11 +167,11 @@ name, so a column renamed while rows wait is seen as one dropped and one added.
 
 - `src/journal/tests.rs`, `src/journal/frame.rs`: framing and recovery, including a flipped
   bit and a cut at every byte offset of a small journal, failed writes, syncs and rotations.
-- `src/tests/`: the service against `FakeSink`, which records every commit and refuses one that
-  is not above its committed sequence. Most tests run on `SimFs` with tokio's clock paused, so
-  their timing is exact. `service.rs` has the API, `group_commit.rs` the commit groups and sync
-  modes, `crash.rs` a crash at each point of an append's life, `backpressure.rs` the limits,
-  `schema_change.rs` the table changing under journaled rows.
+- `src/tests/`: the service against `FakeSink`, which records every commit and refuses one
+  whose `after` is not its committed sequence. Most tests run on `SimFs` with tokio's clock
+  paused, so their timing is exact. `service.rs` has the API, `group_commit.rs` the commit
+  groups and sync modes, `crash.rs` a crash at each point of an append's life,
+  `backpressure.rs` the limits, `schema_change.rs` the table changing under journaled rows.
 - `src/tests/simulation.rs`: seeded random schedules of appends, engine and disk failures,
   pressure, crashes with and without power loss, and restarts. After each schedule it checks
   that every acknowledged append is in its table once, whole and in sequence order, and that

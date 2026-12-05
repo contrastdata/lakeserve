@@ -59,7 +59,20 @@ pub enum IngestError {
     Config(String),
     #[error(transparent)]
     Journal(#[from] JournalError),
-    /// An error of the engine behind [`IngestSink`](crate::IngestSink).
+    /// What an [`IngestSink`](crate::IngestSink) answers an append whose `after` is not the
+    /// table's committed sequence. Nothing was committed, and the same append fails again: the
+    /// publisher reads the committed sequence before it does anything else.
+    #[error(
+        "the committed sequence of {table} is {committed:?}, and the append expects {expected:?}"
+    )]
+    SequenceConflict {
+        table: TableId,
+        /// The `after` of the append.
+        expected: Option<u64>,
+        /// What the table holds.
+        committed: Option<u64>,
+    },
+    /// Any other error of the engine behind [`IngestSink`](crate::IngestSink).
     #[error("{0}")]
     Sink(#[source] Box<dyn std::error::Error + Send + Sync>),
 }

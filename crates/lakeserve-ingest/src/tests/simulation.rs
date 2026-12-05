@@ -261,6 +261,13 @@ impl Run {
         if !violations.is_empty() {
             return Err(format!("the engine was asked for {violations:?}"));
         }
+        // With one writer the publisher always knows where the table is.
+        let conflicts = self.env.sink.conflicts();
+        if conflicts > 0 {
+            return Err(format!(
+                "{conflicts} appends expected another committed sequence than the table's"
+            ));
+        }
         let oracle = lock(&self.oracle);
         let mut delivered_firsts: HashSet<i64> = HashSet::new();
         let mut delivered = Vec::new();

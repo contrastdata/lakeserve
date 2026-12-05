@@ -308,6 +308,125 @@ async fn a_commit_by_another_writer_stops_publication() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_append_names_the_committed_sequence_it_follows() {
+    let env = Env::new(25);
+    let table = env.table("t");
+    let ingest = env.start().await;
+    for i in 0..3 {
+        let receipt = ingest
+            .append(&table, vec![rows(i..i + 1, 8)])
+            .await
+            .unwrap();
+        ingest
+            .wait_published(&table, receipt.sequence)
+            .await
+            .unwrap();
+    }
+    // The fake commits only onto the sequence an append expects: none, then 1, then 2.
+    assert_eq!(env.sink.commits(&table).len(), 3);
+    assert_eq!(env.sink.conflicts(), 0);
+    // A restart takes the table's committed sequence as the one to follow.
+    ingest.shutdown().await;
+    let ingest = env.start().await;
+    let receipt = ingest.append(&table, vec![rows(3..4, 8)]).await.unwrap();
+    ingest
+        .wait_published(&table, receipt.sequence)
+        .await
+        .unwrap();
+    assert_eq!(env.sink.ids(&table), [0, 1, 2, 3]);
+    assert_eq!(env.sink.conflicts(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_engine_refuses_an_append_onto_a_table_that_another_writer_moved() {
+    let env = Env::new(26);
+    let table = env.table("t");
+    let ingest = env.start().await;
+    ingest.append(&table, vec![rows(0..2, 8)]).await.unwrap();
+    ingest.wait_published(&table, 1).await.unwrap();
+    // Another writer commits. The publisher has not failed, so it has no reason to ask.
+    env.sink.set_committed(&table, Some(9));
+    ingest.append(&table, vec![rows(2..4, 8)]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    assert_eq!(env.sink.conflicts(), 1);
+    let status = status_of(&ingest, &table);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the committed sequence of main.db.t is Some(9), and the append expects Some(1)")
+    );
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let status = status_of(&ingest, &table);
+    assert!(status.stalled);
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("another ingest writer"),
+        "{:?}",
+        status.last_error
+    );
+    // Once refused, the publisher reads the table and does not try again.
+    assert_eq!((env.sink.conflicts(), env.sink.appends()), (1, 2));
+    assert_eq!(env.sink.ids(&table), [0, 1]);
+    assert_eq!((status.published_sequence, status.buffered_rows), (1, 2));
+    assert!(env.sink.violations().is_empty());
+
+    let conflict = IngestError::SequenceConflict {
+        table: table.clone(),
+        expected: Some(1),
+        committed: Some(9),
+    };
+    assert!(!conflict.is_retryable());
+    assert_eq!(conflict.retry_after(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_table_rolled_back_under_the_publisher_stops_publication_until_a_restart() {
+    let env = Env::new(27);
+    let table = env.table("t");
+    let ingest = env.start().await;
+    for i in 0..2 {
+        let receipt = ingest
+            .append(&table, vec![rows(i..i + 1, 8)])
+            .await
+            .unwrap();
+        ingest
+            .wait_published(&table, receipt.sequence)
+            .await
+            .unwrap();
+    }
+    env.sink.set_committed(&table, Some(1));
+    ingest.append(&table, vec![rows(2..3, 8)]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let status = status_of(&ingest, &table);
+    assert!(status.stalled);
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("rolled back or replaced"),
+        "{:?}",
+        status.last_error
+    );
+    assert_eq!(env.sink.conflicts(), 1);
+    assert_eq!(env.sink.commits(&table).len(), 2);
+
+    // A restart reads the table again, and publishes what the journal holds above it.
+    ingest.shutdown().await;
+    let ingest = env.start().await;
+    ingest.wait_published(&table, 3).await.unwrap();
+    let commits = env.sink.commits(&table);
+    assert_eq!(commits.len(), 3);
+    assert_eq!(commits[2].through, 3);
+    assert_eq!(crate::testing::ids(&commits[2].batches[0]), [1, 2]);
+    assert!(!status_of(&ingest, &table).stalled);
+    assert_eq!(env.sink.conflicts(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_publishes_what_is_buffered_and_refuses_appends() {
     let mut env = Env::new(11);
     env.config.publish_age = Duration::from_secs(3600);

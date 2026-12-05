@@ -581,12 +581,14 @@ struct SinkState {
     crash_next: Option<bool>,
     delay: Duration,
     violations: Vec<String>,
+    /// Appends refused because their `after` was not the committed sequence.
+    conflicts: u64,
     appends: u64,
     schema_reads: u64,
 }
 
 /// An engine in memory. Its tables record every commit, so a test can see exactly what was
-/// delivered, and it refuses a commit that is not above the committed sequence.
+/// delivered, and it commits only onto the committed sequence that the append expects.
 #[derive(Debug)]
 pub(crate) struct FakeSink {
     world: Arc<World>,
@@ -683,6 +685,10 @@ impl FakeSink {
             .collect()
     }
 
+    pub(crate) fn conflicts(&self) -> u64 {
+        lock(&self.state).conflicts
+    }
+
     pub(crate) fn appends(&self) -> u64 {
         lock(&self.state).appends
     }
@@ -736,7 +742,13 @@ impl IngestSink for FakeSink {
             .ok_or_else(|| IngestError::TableNotFound(table.clone()))
     }
 
-    async fn append(&self, table: &TableId, batches: Vec<RecordBatch>, through: u64) -> Result<()> {
+    async fn append(
+        &self,
+        table: &TableId,
+        batches: Vec<RecordBatch>,
+        after: Option<u64>,
+        through: u64,
+    ) -> Result<()> {
         self.alive()?;
         let delay = lock(&self.state).delay;
         if !delay.is_zero() {
@@ -766,13 +778,18 @@ impl IngestSink for FakeSink {
                 "the batches do not have the table's schema",
             ));
         }
-        if entry
-            .committed
-            .is_some_and(|committed| through <= committed)
-        {
+        if entry.committed != after {
+            let committed = entry.committed;
+            state.conflicts += 1;
+            return Err(IngestError::SequenceConflict {
+                table: table.clone(),
+                expected: after,
+                committed,
+            });
+        }
+        if after.is_some_and(|after| through <= after) {
             violations.push(format!(
-                "an append through {through} to {table}, which is committed through {:?}",
-                entry.committed
+                "an append through {through} to {table} after {after:?}"
             ));
         }
         if batches.iter().all(|batch| batch.num_rows() == 0) {

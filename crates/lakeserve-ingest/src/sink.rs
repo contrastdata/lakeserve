@@ -117,8 +117,12 @@ impl fmt::Display for TableId {
 /// - [`committed_sequence`](IngestSink::committed_sequence) reads the table's current state, not
 ///   a cache, and returns the `through` of the last such commit whatever happened to the table
 ///   since (compaction, snapshot expiry, other writers' commits).
-/// - One ingest service writes a table. An implementation should refuse an append whose
-///   `through` is not above the committed sequence, which fences a second writer.
+/// - [`append`](IngestSink::append) is a compare-and-set on the committed sequence: it commits
+///   only onto a table whose committed sequence is exactly `after`, and refuses with
+///   [`IngestError::SequenceConflict`] otherwise. The comparison belongs to the commit itself:
+///   an implementation that retries its commit on a newer table state compares again each
+///   time. This is what stops a second writer, and a commit that was still on its way to a
+///   remote catalog when the process that sent it died.
 #[async_trait]
 pub trait IngestSink: Send + Sync + 'static {
     /// The table's current schema. [`IngestError::TableNotFound`] when it does not exist.
@@ -127,10 +131,21 @@ pub trait IngestSink: Send + Sync + 'static {
     /// Highest journal sequence already committed to the table, if any.
     async fn committed_sequence(&self, table: &TableId) -> Result<Option<u64>>;
 
-    /// Atomically appends the batches and records `through` as the committed sequence, in one
-    /// table commit. The batches have the schema that [`schema`](IngestSink::schema) last
-    /// returned: when the table has changed since, fail rather than guess.
-    async fn append(&self, table: &TableId, batches: Vec<RecordBatch>, through: u64) -> Result<()>;
+    /// Atomically appends the batches and moves the committed sequence from `after` to
+    /// `through`, in one table commit. `after` is the sequence the publisher holds to be
+    /// committed, `None` when it holds that none is; `through` is above it. When the table's
+    /// committed sequence is not exactly `after`, nothing is committed and the error is
+    /// [`IngestError::SequenceConflict`].
+    ///
+    /// The batches have the schema that [`schema`](IngestSink::schema) last returned: when the
+    /// table has changed since, fail rather than guess.
+    async fn append(
+        &self,
+        table: &TableId,
+        batches: Vec<RecordBatch>,
+        after: Option<u64>,
+        through: u64,
+    ) -> Result<()>;
 }
 
 /// How far behind a table's maintenance is.
