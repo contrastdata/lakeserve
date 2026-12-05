@@ -506,6 +506,11 @@ async fn run_until_closed(
     }
 }
 
+/// How long a statement running when the server closes its connections has to end with its own
+/// outcome, as an execution that the server has just interrupted does, before it ends with the
+/// connection.
+const SHUTDOWN_SETTLE: Duration = Duration::from_millis(500);
+
 /// The error that ends a connection as the server stops.
 fn admin_shutdown() -> PgError {
     PgError::fatal(
@@ -1464,14 +1469,20 @@ impl Guard {
                 None => std::future::pending().await,
             }
         };
+        tokio::pin!(work);
         tokio::select! {
             biased;
-            () = self.closed.cancelled() => Err(client_gone()),
-            () = self.shutdown.cancelled() => Err(admin_shutdown()),
-            () = self.token.cancelled() => Err(PgError::canceled()),
-            () = timeout => Err(PgError::timed_out()),
-            result = work => result,
+            () = self.closed.cancelled() => return Err(client_gone()),
+            () = self.shutdown.cancelled() => {}
+            () = self.token.cancelled() => return Err(PgError::canceled()),
+            () = timeout => return Err(PgError::timed_out()),
+            result = &mut work => return result,
         }
+        // The server interrupts the executions still running before it closes its connections:
+        // a statement that ends soon after ends with its own outcome, as its interruption.
+        tokio::time::timeout(SHUTDOWN_SETTLE, work)
+            .await
+            .unwrap_or_else(|_| Err(admin_shutdown()))
     }
 
     /// What stops a catalog query of the statement: its cancel token, which the client going
