@@ -56,7 +56,7 @@ SIZES = {
 }
 PRELOAD_ROWS = 2_000_000
 CONFLICT = ("conflict", "concurrent", "no longer", "retries", "cannot commit", "missing required files",
-            "missing data files")
+            "missing data files", "some, but not all, rows match")
 WEIGHTS = {
     "small": {"insert": 16, "delete": 8, "update": 7, "merge": 6, "alter": 6, "partition": 2, "properties": 3,
               "ref": 6, "rollback": 3, "rewrite_data_files": 14, "rewrite_manifests": 5, "expire_snapshots": 8,
@@ -208,12 +208,12 @@ class Table:
             return self.stamps.copy()
         return np.concatenate([self.stamps, np.full(size - len(self.stamps), model.ABSENT, dtype=np.int16)])
 
-    def values(self, k, row="id"):
-        return ", ".join(c.sql(k, row=row) for c in self.columns)
+    def values(self, k):
+        return ", ".join(c.sql(k) for c in self.columns)
 
     def assignments(self, stamp, k):
         """The SET list of an update to `stamp`: every column that an update can write."""
-        return ", ".join([f"v = {stamp}", *[f"{c.name} = {c.sql(k)}" for c in self.columns if not c.by_id]])
+        return ", ".join([f"v = {stamp}", *[f"{c.name} = {c.sql(k)}" for c in self.columns]])
 
     def column_names(self):
         return ", ".join(["id", "v", *[c.name for c in self.columns]])
@@ -509,15 +509,22 @@ class Fuzz:
         if not independent:
             return
         others = rng.sample(targets, min(len(targets), self.size["independent_snapshots"]))
+        # pyiceberg 0.12 refuses a table's metadata once a schema has a variant column.
+        pyiceberg = not any(field["type"] == "variant" for schema in meta.json["schemas"]
+                            for field in schema["fields"])
+        if not pyiceberg:
+            self.note("pyiceberg skips a table with a variant column")
         for reader, batches in (("pyiceberg", readers.pyiceberg_batches), ("duckdb", readers.duckdb_batches)):
+            if reader == "pyiceberg" and not pyiceberg:
+                continue
             self.independent(reader, table, "main", lambda: batches(meta.path) if meta.current else iter(()),
                              table.stamps, tuple(table.columns))
             for _, snapshot_id, stamps, _, what in others:
                 self.independent(reader, table, what, lambda s=snapshot_id: batches(meta.path, s), stamps,
                                  table.states[snapshot_id].columns)
-        listed = readers.pyiceberg_refs(meta.path)
+        listed = readers.pyiceberg_refs(meta.path) if pyiceberg else None
         expected = {name: ref["snapshot-id"] for name, ref in meta.refs.items()}
-        if listed != expected:
+        if pyiceberg and listed != expected:
             raise Failure("refs:pyiceberg", f"{table.name}: pyiceberg lists refs {listed}, the metadata {expected}")
         if readers.duckdb_snapshots(meta.path) != set(meta.snapshots):
             raise Failure("snapshots:duckdb", f"{table.name}: DuckDB lists other snapshots than the metadata")
@@ -701,15 +708,9 @@ class Fuzz:
         if updates:
             clauses.append(f"WHEN MATCHED THEN UPDATE SET {table.assignments(stamp, 's.k')}")
         inserts = rng.random() < 0.8 or not clauses
-        if inserts and any(c.by_id for c in table.columns):
-            # Lakeserve cannot compute a variant from a row in MERGE or UPDATE.
-            inserts = False
-            if not clauses:
-                updates = True
-                clauses.append(f"WHEN MATCHED THEN UPDATE SET {table.assignments(stamp, 's.k')}")
         if inserts:
             clauses.append(f"WHEN NOT MATCHED THEN INSERT ({table.column_names()}) VALUES (s.id, {stamp}, "
-                           f"{table.values('s.k', 's.id')})")
+                           f"{table.values('s.k')})")
         if updates:
             changed[source[matched & ~deleted]] = stamp
         changed[source[deleted]] = model.ABSENT
@@ -753,7 +754,7 @@ class Fuzz:
         if choice == "add" or not free:
             pool = [k for k, kind in model.KINDS.items() if table.version in kind.versions
                     and (kind.max_rows is None or self.args.size == "small") and not k.startswith("part")
-                    and k not in ("long", "flt_dbl", "dec20") and not kind.by_id]
+                    and k not in ("long", "flt_dbl", "dec20")]
             column = table.column(rng.choice(pool), since=table.next_stamp)
             position = ""
             if rng.random() < 0.4:

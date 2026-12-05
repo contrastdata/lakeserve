@@ -108,7 +108,8 @@ struct PartitionWriter {
 /// What a table writer did to stay within its memory.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WriterStats {
-    /// Files closed before they filled, as a writer kept the most files open it may.
+    /// Files closed before they filled, as a writer kept the most files open it may or the pool
+    /// refused what its open files hold.
     pub files_closed_for_memory: usize,
     /// Row groups ended early to free memory, in files that stay open.
     pub row_groups_ended_for_memory: usize,
@@ -198,8 +199,9 @@ impl IcebergTableWriter {
     /// largest first, while the pool refuses them, what the files hold outside their pages, and
     /// the flush of the largest row group in progress. While the pool refuses those, pages move
     /// to disk, the largest row group ends early if it is no smaller than
-    /// [`Self::min_early_row_group`], and then the writer waits for room, as uploads finish and
-    /// the server frees memory, for up to [`MEMORY_WAIT`].
+    /// [`Self::min_early_row_group`], files close, least recently written first, while more than
+    /// one is open, and then the writer waits for room, as uploads finish and the server frees
+    /// memory, for up to [`MEMORY_WAIT`].
     async fn reserve(&mut self) -> Result<()> {
         self.reserve_with_extra(0).await
     }
@@ -229,7 +231,10 @@ impl IcebergTableWriter {
                 self.reserve_pages()?;
                 continue;
             }
-            if self.close_least_recently_used().await? {
+            // Every open file holds its encoders and Bloom filters outside its pages: with more
+            // than one open, the least recently written closes, however small, before the
+            // writer waits or fails.
+            if self.writers.len() > 1 && self.close_least_recent_file().await? {
                 self.stats.files_closed_for_memory += 1;
                 self.reserve_pages()?;
                 continue;
@@ -245,26 +250,11 @@ impl IcebergTableWriter {
         }
     }
 
-    /// The smallest row group that ends early for memory, a sixteenth of the row group size
-    /// limit, so that a write in a full server still writes row groups worth reading; without a
-    /// limit in bytes, row groups do not end early.
-    fn min_early_row_group(&self) -> usize {
-        self.config
-            .writer_properties
-            .max_row_group_bytes()
-            .map_or(usize::MAX, |bytes| bytes / 16)
-    }
-
-    /// Closes the file of the partition written to least recently, other than that of the
-    /// current write, if there is one: each open file holds what its row group in progress
-    /// allocated before it held a row, so a writer of many partitions keeps open as many files
-    /// as its memory holds.
-    async fn close_least_recently_used(&mut self) -> Result<bool> {
-        let writes = self.writes;
+    /// Closes the file of the partition written least recently, if one is open.
+    async fn close_least_recent_file(&mut self) -> Result<bool> {
         let oldest = self
             .writers
             .iter()
-            .filter(|(_, writer)| writer.last_used < writes)
             .min_by_key(|(_, writer)| writer.last_used)
             .map(|(key, _)| key.clone());
         let Some(writer) = oldest.and_then(|key| self.writers.remove(&key)) else {
@@ -274,6 +264,16 @@ impl IcebergTableWriter {
             .await
             .map_err(DataFusionError::Execution)?;
         Ok(true)
+    }
+
+    /// The smallest row group that ends early for memory, a sixteenth of the row group size
+    /// limit, so that a write in a full server still writes row groups worth reading; without a
+    /// limit in bytes, row groups do not end early.
+    fn min_early_row_group(&self) -> usize {
+        self.config
+            .writer_properties
+            .max_row_group_bytes()
+            .map_or(usize::MAX, |bytes| bytes / 16)
     }
 
     /// Ends the largest row group in progress, whose flush is reserved ahead, if it can end.
@@ -438,19 +438,11 @@ impl IcebergTableWriter {
         batch: RecordBatch,
     ) -> Result<()> {
         if !self.writers.contains_key(key) {
-            if self.writers.len() >= self.config.fanout_max_open_files.max(1) {
-                let oldest = self
-                    .writers
-                    .iter()
-                    .min_by_key(|(_, writer)| writer.last_used)
-                    .map(|(key, _)| key.clone());
-                if let Some(writer) = oldest.and_then(|key| self.writers.remove(&key)) {
-                    self.flush_partition(writer)
-                        .await
-                        .map_err(DataFusionError::Execution)?;
-                    self.stats.files_closed_for_memory += 1;
-                    self.reserve().await?;
-                }
+            if self.writers.len() >= self.config.fanout_max_open_files.max(1)
+                && self.close_least_recent_file().await?
+            {
+                self.stats.files_closed_for_memory += 1;
+                self.reserve().await?;
             }
             let partition_values = self
                 .partition_literals(values, row)

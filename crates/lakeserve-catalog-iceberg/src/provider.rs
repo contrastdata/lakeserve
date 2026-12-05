@@ -16,6 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
+use datafusion::arrow::datatypes::{DataType, Field};
 use lakeserve_catalog::credentials::CatalogCredentials;
 use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::lakehouse::{
@@ -43,7 +44,7 @@ use lakeserve_iceberg::utils::partition_transform::{
     partition_field_name,
 };
 use lakeserve_iceberg::{
-    FormatVersion, Literal, NestedField, arrow_type_to_iceberg, iceberg_type_to_arrow,
+    FormatVersion, Literal, NestedField, Type, arrow_field_to_iceberg, iceberg_type_to_arrow,
 };
 use percent_encoding::percent_decode_str;
 use tokio::sync::OnceCell;
@@ -1939,11 +1940,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 nullable,
                 comment,
             } = col;
-            let field_type = arrow_type_to_iceberg(data_type).map_err(|e| {
-                CatalogError::External(format!(
-                    "Failed to convert Arrow type to Iceberg type for column '{name}': {e}"
-                ))
-            })?;
+            let field_type = column_type(name, data_type, *nullable)?;
             // Use a placeholder field id of 0; after all fields are collected,
             // `SchemaEvolver::assign_schema_field_ids` assigns unique IDs
             // including for nested struct/list/map children.
@@ -2285,9 +2282,21 @@ fn requested_iceberg_format_version(
 /// Ensures all fields (top-level and nested) receive sequential, unique field
 /// IDs starting at 1 via `SchemaEvolver::assign_schema_field_ids`. This is
 /// required because Iceberg uses field IDs for schema indexing and column
-/// identity, and nested children produced by `arrow_type_to_iceberg` would
+/// identity, and nested children produced by `arrow_field_to_iceberg` would
 /// otherwise default to id 0 since the source `CreateTableColumnOptions` carry
 /// no Iceberg field-id metadata.
+/// The Iceberg type of a column of `data_type`, converted as the Arrow field it is: the storage
+/// struct of a variant is Iceberg's `variant`, not a struct.
+fn column_type(name: &str, data_type: &DataType, nullable: bool) -> CatalogResult<Type> {
+    let field =
+        arrow_field_to_iceberg(&Field::new(name, data_type.clone(), nullable)).map_err(|e| {
+            CatalogError::External(format!(
+                "Failed to convert Arrow type to Iceberg type for column '{name}': {e}"
+            ))
+        })?;
+    Ok(*field.field_type)
+}
+
 fn columns_to_nested_fields(
     columns: &[CreateTableColumnOptions],
     format_version: FormatVersion,
@@ -2304,11 +2313,7 @@ fn columns_to_nested_fields(
             identity: _,
         } = col;
 
-        let field_type = arrow_type_to_iceberg(data_type).map_err(|e| {
-            CatalogError::External(format!(
-                "Failed to convert Arrow type to Iceberg type for column '{name}': {e}"
-            ))
-        })?;
+        let field_type = column_type(name, data_type, *nullable)?;
 
         // `default` is not supported until Iceberg V3.
         let default_literal = if let Some(default) = default {

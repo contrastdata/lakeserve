@@ -54,6 +54,7 @@ mod tests {
     mod storage_credentials;
     mod tables;
     mod time_travel;
+    mod variant_writes;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())

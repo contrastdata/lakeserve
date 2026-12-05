@@ -84,7 +84,8 @@ the snapshots, branches and tags the model expects to remain, by time travel, an
 Every few steps, and twice at the end, pyiceberg and DuckDB's iceberg extension read main and some
 snapshots from the table's metadata file in the warehouse directory, and their rows are compared
 with the model in the same way; pyiceberg's branches and tags and DuckDB's snapshot list are compared
-with the metadata. Spark is not used.
+with the metadata. pyiceberg 0.12 refuses the metadata of a table with a variant column, which
+DuckDB alone reads. Spark is not used.
 
 What is sampled: when a table has more snapshots than a size checks at once (30, 3, 1), a random
 subset is read by time travel after each step, twice as many when the other readers read too, and
@@ -136,14 +137,9 @@ stores (the warehouse is a local directory), REST and Glue catalogs, `zorder`, `
 and nanosecond timestamps, tables with encryption keys or `gc.enabled=false`, and more than one
 writer at a time besides the race step.
 
-Two things the suite steps around, which are Lakeserve's to fix:
-
-- `UPDATE` and `MERGE` cannot write a variant computed from a row (`Unsupported CAST from
-  Struct(...)`). A variant column is therefore written by `INSERT` alone, its value a function of
-  the row's id, never added by `ALTER TABLE`, and a table with one gets no `MERGE` that inserts.
-- With `write.delete.granularity=partition`, a position delete file names no data file in the
-  metadata, so `rewrite_data_files` leaves it when it replaces the files whose rows it deletes
-  (as Iceberg's does), and `remove-dangling-deletes` does not take it either, since the new files
-  keep the sequence number of the snapshot that was read. Reads are right, and the file goes
-  when the partition is rewritten again after a later commit with `remove-dangling-deletes`. A run
-  notes how often it saw this.
+One thing the suite steps around, which is Lakeserve's to fix: with
+`write.delete.granularity=partition`, a position delete file names no data file in the metadata, so
+`rewrite_data_files` leaves it when it replaces the files whose rows it deletes (as Iceberg's does),
+and `remove-dangling-deletes` does not take it either, since the new files keep the sequence number
+of the snapshot that was read. Reads are right, and the file goes when the partition is rewritten
+again after a later commit with `remove-dangling-deletes`. A run notes how often it saw this.

@@ -263,7 +263,11 @@ fn rows_that_change_during_maintenance_are_kept() {
                 status.counters.rewritten_data_files > 0,
                 "{name}: {status:?}"
             );
-            assert_eq!(status.counters.failures, 0, "{name}: {status:?}");
+            // Statements that keep committing over a rewrite can make it lose more often in a
+            // row than the scheduler retries at once, which it counts as a failure and backs
+            // off from; the table must end healthy.
+            assert_eq!(status.consecutive_failures, 0, "{name}: {status:?}");
+            assert_eq!(status.last_error, None, "{name}: {status:?}");
             // What the statements lost to maintenance they made up for by running again, and
             // what maintenance lost to them it planned again.
             log::info!(

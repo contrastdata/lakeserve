@@ -464,6 +464,68 @@ async fn a_rewrite_keeps_the_rows_of_every_snapshot() -> Result<()> {
 }
 
 #[tokio::test]
+async fn each_writer_of_a_partitioned_rewrite_writes_its_own_groups() -> Result<()> {
+    for version in [2, 3] {
+        let tables = Tables::new()?;
+        tables
+            .session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::new(IcebergMetadataCache::new(
+                &IcebergMetadataCacheOptions::default(),
+            )));
+        // A transform, whose values the writer's input computes: an exchange under that
+        // projection would spread the groups over every writer, each leaving a file per
+        // partition.
+        tables
+            .sql(&format!(
+                "CREATE TABLE t (id BIGINT, p BIGINT, v STRING) USING iceberg \
+                 PARTITIONED BY (truncate(2, p)) LOCATION '{}' \
+                 TBLPROPERTIES ('format-version' = '{version}', \
+                 'write.delete.mode' = 'merge-on-read')",
+                tables.dir.path().join("t").display(),
+            ))
+            .await?;
+        tables
+            .session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .target_partitions = 8;
+        for insert in 0..6 {
+            tables
+                .sql(&format!(
+                    "INSERT INTO t SELECT id, id % 4, concat('v', id) FROM range({}, {})",
+                    insert * 20,
+                    insert * 20 + 20
+                ))
+                .await?;
+        }
+        tables.sql("DELETE FROM t WHERE id % 7 = 3").await?;
+        assert_eq!(data_files(&tables).await?.len(), 12);
+        for writers in [1, 2] {
+            let before = content(&tables).await?;
+            let rewritten = rewrite(
+                &tables,
+                &format!(
+                    ", options => map('rewrite-all', 'true', \
+                     'max-concurrent-file-group-rewrites', '{writers}')"
+                ),
+            )
+            .await?;
+            assert_eq!(rewritten.added_files, 2, "{writers} writers: {rewritten:?}");
+            assert_eq!(data_files(&tables).await?.len(), 2);
+            assert_eq!(content(&tables).await?, before);
+            tables.sql("DELETE FROM t WHERE id % 13 = 4").await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_rewrite_without_work_commits_nothing() -> Result<()> {
     for version in [2, 3] {
         let shape = Shape {
