@@ -5110,6 +5110,7 @@ dependencies = [
  "lakeserve-sql-analyzer",
  "lakeserve-telemetry",
  "lazy_static",
+ "libc",
  "log",
  "monostate",
  "pbjson",

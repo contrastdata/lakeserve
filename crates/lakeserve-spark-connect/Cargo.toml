@@ -48,6 +48,7 @@ fastrace = { workspace = true }
 http-body-util = { workspace = true }
 ring = { workspace = true }
 base64 = { workspace = true }
+libc = { workspace = true }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["server", "tokio"] }
 
