@@ -237,10 +237,44 @@ impl Relation {
 struct CatalogData {
     namespaces: Option<Vec<Namespace>>,
     relations: HashMap<u32, Relation>,
+    /// The OIDs of `relations` by their schemas and names, as names are looked up row by row.
+    named: HashMap<(u32, String), Vec<u32>>,
     listed: HashSet<u32>,
     looked_up: HashSet<(u32, String)>,
     resolved: HashSet<u32>,
     details: usize,
+}
+
+impl CatalogData {
+    fn insert(&mut self, relation: Relation) {
+        self.remove(relation.oid);
+        self.named
+            .entry((relation.namespace, relation.name.clone()))
+            .or_default()
+            .push(relation.oid);
+        self.relations.insert(relation.oid, relation);
+    }
+
+    fn remove(&mut self, oid: u32) {
+        if let Some(old) = self.relations.remove(&oid) {
+            let key = (old.namespace, old.name);
+            if let Some(oids) = self.named.get_mut(&key) {
+                oids.retain(|o| *o != oid);
+                if oids.is_empty() {
+                    self.named.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// The relations named `name` in the schema `namespace`.
+    fn named(&self, namespace: u32, name: &str) -> impl Iterator<Item = &Relation> {
+        self.named
+            .get(&(namespace, name.to_string()))
+            .into_iter()
+            .flatten()
+            .filter_map(|oid| self.relations.get(oid))
+    }
 }
 
 /// What an evaluation of a query needed of the catalog that it had not read.
@@ -2358,7 +2392,9 @@ async fn load(
                 for status in tables {
                     let relation =
                         relation_of(status, ns, &n.catalog, &n.database, &mut oids, false);
-                    data.relations.entry(relation.oid).or_insert(relation);
+                    if !data.relations.contains_key(&relation.oid) {
+                        data.insert(relation);
+                    }
                 }
             }
             Loaded::Found(ns, name, status) => {
@@ -2367,7 +2403,7 @@ async fn load(
                 if let Some(status) = status {
                     let relation =
                         relation_of(status, ns, &n.catalog, &n.database, &mut oids, true);
-                    data.relations.insert(relation.oid, relation);
+                    data.insert(relation);
                 }
             }
             Loaded::Detailed(oid, status) => match status {
@@ -2378,11 +2414,11 @@ async fn load(
                     let (ns, catalog, database) =
                         (old.namespace, old.catalog.clone(), old.database.clone());
                     let relation = relation_of(status, ns, &catalog, &database, &mut oids, true);
-                    data.relations.insert(oid, relation);
+                    data.insert(relation);
                 }
                 // The relation was dropped since it was listed.
                 None => {
-                    data.relations.remove(&oid);
+                    data.remove(oid);
                 }
             },
         }
@@ -2466,7 +2502,7 @@ async fn load_namespaces(
         .map_or(0, |n| n.oid);
     for status in temporary {
         let relation = relation_of(status, public, "", &[], &mut oids, true);
-        data.relations.insert(relation.oid, relation);
+        data.insert(relation);
     }
     data.namespaces = Some(namespaces);
     Ok(())
@@ -2676,14 +2712,21 @@ impl CatalogSource<'_> {
             _ => {
                 self.namespace_name(relation.namespace).as_deref() == Some(PUBLIC)
                     && system_relation_named("pg_catalog", &relation.name).is_none()
-                    && !self.temp_relations().any(|t| t.name == relation.name)
+                    && !self
+                        .data
+                        .named(relation.namespace, &relation.name)
+                        .any(|t| t.kind == RelKind::TempView)
             }
         }
     }
 
     /// The relation the search path finds by `name`.
     fn find_visible(&self, name: &str) -> Option<u32> {
-        if let Some(temp) = self.temp_relations().find(|t| t.name == name) {
+        self.namespaces();
+        if let Some(temp) = self
+            .namespace_named(PUBLIC)
+            .and_then(|public| self.data.named(public, name).find(|t| t.kind == RelKind::TempView))
+        {
             return Some(temp.oid);
         }
         if let Some(system) = system_relation_named("pg_catalog", name) {
@@ -2701,16 +2744,12 @@ impl CatalogSource<'_> {
         }
         let named = |kind: Option<RelKind>| {
             self.data
-                .relations
-                .values()
-                .find(|r| {
-                    r.namespace == namespace
-                        && r.name == name
-                        && kind.is_none_or(|k| {
-                            (r.kind == RelKind::TempView) == (k == RelKind::TempView)
-                        })
+                .named(namespace, name)
+                .filter(|r| {
+                    kind.is_none_or(|k| (r.kind == RelKind::TempView) == (k == RelKind::TempView))
                 })
                 .map(|r| r.oid)
+                .min()
         };
         // A name qualified by its schema is of the table, not of a temporary view of its name.
         let found = named(Some(RelKind::Table));
@@ -2760,11 +2799,10 @@ impl CatalogSource<'_> {
                     }
                     // A temporary view beside a table of its name.
                     let temp: Vec<&Relation> = self
-                        .temp_relations()
+                        .data
+                        .named(*namespace, name)
                         .filter(|t| {
-                            t.namespace == *namespace
-                                && t.name == *name
-                                && !out.iter().any(|r| r.oid == t.oid)
+                            t.kind == RelKind::TempView && !out.iter().any(|r| r.oid == t.oid)
                         })
                         .collect();
                     out.extend(temp);
@@ -3213,6 +3251,14 @@ impl CatalogSource<'_> {
 
     fn pg_constraint(&self, filter: &Filter) -> Vec<Row> {
         let mut out = Vec::new();
+        // Lakeserve's constraints are keys, which reference no table: a query of other kinds
+        // of constraints, as of foreign keys, reads no table to tell there are none.
+        let kinds = text_values(filter.values(3));
+        if kinds.is_some_and(|k| !k.iter().any(|k| k == "p" || k == "u"))
+            || oid_values(filter.values(11)).is_some_and(|o| !o.contains(&0))
+        {
+            return out;
+        }
         for relation in
             self.key_relations(oid_values(filter.values(0)), oid_values(filter.values(7)))
         {
@@ -5277,6 +5323,39 @@ mod tests {
             .unwrap(),
             vec![Need::List(public)]
         );
+        // Lakeserve has no foreign keys, which a query of them tells without reading a table.
+        assert_eq!(
+            needs(
+                "SELECT conname FROM pg_constraint WHERE contype = 'f'",
+                &data,
+                &oids,
+                &interrupt
+            )
+            .unwrap(),
+            vec![]
+        );
+        // pgjdbc's getExportedKeys reads the table it is asked of, and no other.
+        assert_eq!(
+            needs(
+                "SELECT fkc.relname, fka.attname, pos.n FROM pg_catalog.pg_namespace pkn, \
+                 pg_catalog.pg_class pkc, pg_catalog.pg_attribute pka, \
+                 pg_catalog.pg_namespace fkn, pg_catalog.pg_class fkc, \
+                 pg_catalog.pg_attribute fka, pg_catalog.pg_constraint con, \
+                 pg_catalog.generate_series(1, 32) pos(n), pg_catalog.pg_class pkic \
+                 WHERE pkn.oid = pkc.relnamespace AND pkc.oid = pka.attrelid \
+                 AND pka.attnum = con.confkey[pos.n] AND con.confrelid = pkc.oid \
+                 AND fkn.oid = fkc.relnamespace AND fkc.oid = fka.attrelid \
+                 AND fka.attnum = con.conkey[pos.n] AND con.conrelid = fkc.oid \
+                 AND con.contype = 'f' AND (pkic.relkind = 'i' OR pkic.relkind = 'I') \
+                 AND pkic.oid = con.conindid AND pkn.nspname = E'public' \
+                 AND pkc.relname = E'orders' ORDER BY fkn.nspname, fkc.relname, con.conname, pos.n",
+                &data,
+                &oids,
+                &interrupt
+            )
+            .unwrap(),
+            vec![Need::Lookup(public, "orders".to_string())]
+        );
     }
 
     /// What evaluating `sql` over `data` returns, once `data` has all it needs.
@@ -5336,8 +5415,7 @@ mod tests {
             database: vec!["default".to_string()],
             name: "sample".to_string(),
         });
-        data.relations.insert(
-            oid,
+        data.insert(
             Relation {
                 oid,
                 namespace: public,

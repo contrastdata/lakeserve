@@ -4967,6 +4967,11 @@ impl Eval<'_> {
         let mut applied = vec![false; pool.len()];
         let where_count = pool.len() - on_pool.len();
         for u in order {
+            // The units are joined as inner joins: once none of the rows is kept, the units
+            // left would join nothing, and are not read.
+            if rows.is_empty() {
+                return Ok(rows);
+            }
             let range = ranges[u];
             let unit = units[u];
             if range.2 && u != 0 {
@@ -8749,6 +8754,20 @@ mod tests {
         // The join reads `u` with the keys of the rows of `t`.
         assert_eq!(scans[1].0, "u");
         assert_eq!(scans[1].1.values(0), Some(&[Cell::Int(1)][..]));
+    }
+
+    #[test]
+    fn relations_joined_to_no_rows_are_not_read() {
+        let source = fixture();
+        let query = parse(
+            "SELECT u.note FROM t, u, t AS t2 WHERE t.name = 'none' AND u.t_id = t.id AND t2.id = u.t_id",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert!(run(&query, &bound, &source, &[]).unwrap().is_empty());
+        let scans = source.scans.borrow();
+        assert_eq!(scans.len(), 1, "{scans:?}");
+        assert_eq!(scans[0].0, "t");
     }
 
     #[test]
