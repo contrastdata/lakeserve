@@ -20,6 +20,14 @@ The code derived from three more of Sail's crates is now part of other crates:
 - sail-cache: crates/lakeserve-storage/src/file_listing_cache.rs, file_metadata_cache.rs,
   file_statistics_cache.rs and remote_checkpoint.rs
 
+Lakeserve also includes code ported from Sail after v0.7.3, at commit 7fa0aa0, under the same
+license and modified for Lakeserve:
+
+- crates/sail-iceberg/src/procedure/expire_snapshots.rs and remove_orphan_files.rs, with their
+  tests: the retention rules, the metadata updates and the orphan-file checks in
+  crates/lakeserve-iceberg/src/procedure/expire_snapshots.rs and remove_orphan_files.rs, which
+  follow RemoveSnapshots, HiddenPathFilter and the orphan-file actions of Apache Iceberg.
+
 Lakeserve also includes source from these projects of The Apache Software Foundation, licensed
 under the Apache License, Version 2.0, and modified for Lakeserve where it is not a specification:
 

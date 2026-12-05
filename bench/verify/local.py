@@ -195,7 +195,7 @@ def table_checks(binary, data):
             server.ok(f"INSERT INTO db.events VALUES ({i}, 'event {i}')")
         check("each insert writes a data file", server.ok(files)["rows"] == [["12"]], server.ok(files))
         check("the rows are written", server.ok(rows)["rows"] == [["12", "78"]])
-        for procedure in ("rewrite_data_files", "expire_snapshots", "remove_orphan_files"):
+        for procedure in ("rewrite_data_files",):
             status, result = server.query(f"CALL local.system.{procedure}(table => 'db.events')")
             check(f"{procedure} is left to Spark or the catalog",
                   status == 400 and "table maintenance" in result.get("error", ""), (status, result))

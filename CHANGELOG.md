@@ -18,6 +18,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `Title` came out up to 49% larger in some writes. Text that the codec barely shrinks even
   plain, such as random tokens, is still written uncompressed.
 
+### Added
+
+- The Iceberg procedures `expire_snapshots` and `remove_orphan_files`, which failed with an
+  error pointing to Spark. `expire_snapshots` removes snapshots by Iceberg's retention rules
+  (`older_than`, `retain_last`, `snapshot_ids`, the `history.expire.*` properties and the
+  retention of each branch and tag), commits, and then deletes the data, delete, manifest,
+  manifest list and statistics files that no remaining snapshot reaches.
+  `remove_orphan_files` deletes the files in a table's location that its metadata does not name
+  and that are at least a day old, 3 days unless `older_than` is set; `dry_run` only lists
+  them. Both refuse a table with `gc.enabled=false`. Nothing runs them on a schedule. See
+  [maintenance](docs/iceberg.md#maintenance-and-file-deletion).
+
 ### Faster
 
 - An aggregation of facts joined to a filtered dimension grouped by fixed-width columns and to a

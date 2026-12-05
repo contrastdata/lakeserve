@@ -37,6 +37,7 @@ mod tests {
 
     mod column_groups;
     mod empty_inputs;
+    mod expire_snapshots;
     mod files_relation;
     mod fingerprint;
     mod functions;
@@ -44,6 +45,7 @@ mod tests {
     mod insert_partition;
     mod local_drop;
     mod merge_on_read;
+    mod remove_orphan_files;
     mod reuse;
     mod statistics_on_write;
     mod storage_credentials;
