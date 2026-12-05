@@ -26,25 +26,29 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{JoinType, Result};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource};
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, KeySetExpr};
+use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, KeySetExpr};
 use datafusion::physical_expr::utils::split_conjunction;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::fingerprint::PlanFingerprints;
+use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use datafusion::prelude::SessionConfig;
 use lakeserve_common::storage_credentials::is_scoped_scheme;
@@ -245,28 +249,106 @@ fn moves_or_finishes(node: &Arc<dyn ExecutionPlan>) -> bool {
 /// ([`moves_or_finishes`]). A stage's rows are its statistics' bytes, else the bytes its tasks read
 /// of files; `u64::MAX` for a stage with neither.
 fn coordinator_input_bytes(placed: &Arc<dyn ExecutionPlan>) -> u64 {
-    fn add(node: &Arc<dyn ExecutionPlan>, computed: bool, bytes: &mut u64) {
+    gathered_bytes(placed, false)
+}
+
+/// [`coordinator_input_bytes`], or with each stage counted at most the bytes of the inputs it
+/// returns rows of, if `bounded` ([`bytes_at_most`]).
+fn gathered_bytes(placed: &Arc<dyn ExecutionPlan>, bounded: bool) -> u64 {
+    fn add(node: &Arc<dyn ExecutionPlan>, computed: bool, bounded: bool, bytes: &mut u64) {
         if let Some(gather) = node.downcast_ref::<GatherExec>() {
             if computed {
                 let read: u64 = gather.tasks().iter().map(|task| task.bytes).sum();
-                let estimate = StatisticsContext::new()
-                    .compute(gather.stage().as_ref(), &StatisticsArgs::new())
-                    .ok()
-                    .and_then(|statistics| statistics.total_byte_size.get_value().copied())
-                    .map(|bytes| bytes as u64)
-                    .or((read > 0).then_some(read));
+                let estimate = match bounded {
+                    true => bytes_at_most(gather.stage()),
+                    false => estimated_bytes(gather.stage()),
+                }
+                .or((read > 0).then_some(read));
                 *bytes = bytes.saturating_add(estimate.unwrap_or(u64::MAX));
             }
             return;
         }
         let computed = computed || !moves_or_finishes(node);
         for child in node.children() {
-            add(child, computed, bytes);
+            add(child, computed, bounded, bytes);
         }
     }
     let mut bytes = 0;
-    add(placed, false, &mut bytes);
+    add(placed, false, bounded, &mut bytes);
     bytes
+}
+
+/// The bytes of `plan`'s rows by its statistics.
+fn estimated_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+    StatisticsContext::new()
+        .compute(plan.as_ref(), &StatisticsArgs::new())
+        .ok()
+        .and_then(|statistics| statistics.total_byte_size.get_value().copied())
+        .map(|bytes| bytes as u64)
+}
+
+/// The bytes `plan` returns by its statistics, but at most those of the input it returns rows
+/// of, for operators that return at most their input's rows and columns: a semi or anti join
+/// returns rows of one input, as a filter, an aggregation by keys or a projection of columns do
+/// of theirs. Statistics of joins without the distinct counts of their keys may be far above.
+fn bytes_at_most(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+    // A scan without statistics of its bytes by the sizes of its files, as its tasks read them.
+    let own = estimated_bytes(plan).or_else(|| file_bytes(plan));
+    let through = rows_of(plan).and_then(bytes_at_most);
+    match (own, through) {
+        (Some(own), Some(through)) => Some(own.min(through)),
+        (own, through) => own.or(through),
+    }
+}
+
+/// The bytes of the files `plan` scans, if it is a scan of files.
+fn file_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+    let config = plan
+        .downcast_ref::<DataSourceExec>()?
+        .data_source()
+        .downcast_ref::<FileScanConfig>()?;
+    let bytes = config
+        .file_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .map(|file| file.object_meta.size)
+        .sum::<u64>();
+    (bytes > 0).then_some(bytes)
+}
+
+/// The input whose rows, and of them at most its columns, `plan` returns, if any.
+fn rows_of(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
+    let input = if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        match join.join_type() {
+            JoinType::LeftSemi | JoinType::LeftAnti => join.left(),
+            JoinType::RightSemi | JoinType::RightAnti => join.right(),
+            _ => return None,
+        }
+    } else if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let columns_only = projection
+            .expr()
+            .iter()
+            .all(|expr| expr.expr.is::<Column>());
+        if !columns_only {
+            return None;
+        }
+        projection.input()
+    } else if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        // Groups of their keys, without values computed for each.
+        if !aggregate.aggr_expr().is_empty() {
+            return None;
+        }
+        aggregate.input()
+    } else if plan.is::<FilterExec>()
+        || plan.is::<RepartitionExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<CooperativeExec>()
+    {
+        plan.children()[0]
+    } else {
+        return None;
+    };
+    Some(input)
 }
 
 /// The dynamic filters that the scans of `planned` read and that the scans of `placed`, the plan
@@ -417,6 +499,9 @@ pub(crate) fn distribute(
         };
         if let Some((rewritten, cut)) = planner.exchanged_unions(planned, cut, config)? {
             return Distributed::placed(&rewritten, cut, fan_out);
+        }
+        if let Some(branches) = planner.union_branch_stages(planned, cut, config)? {
+            return Distributed::placed(planned, branches, fan_out);
         }
     }
     match placed {
@@ -725,6 +810,12 @@ struct StagePlanner<'a> {
     build_session: Option<&'a SessionConfig>,
     /// Why the last part of the plan tried as a stage did not qualify.
     refusal: RefCell<Option<WhyNot>>,
+    /// Whether each branch of a union kept here is tried as a stage of its own
+    /// ([`StagePlanner::union_branch_stages`]).
+    stage_union_branches: bool,
+    /// The runtime filters forwarded so far ([`StagePlanner::forward_targets`]): the exchange
+    /// node whose producers wait, and the nodes under the build side of the join they wait for.
+    forwarded_waits: RefCell<Vec<(usize, Arc<HashSet<usize>>)>>,
 }
 
 /// A plan with its unions' branches exchanged, and that plan as cut.
@@ -755,6 +846,8 @@ impl<'a> StagePlanner<'a> {
             reuse: None,
             build_session: None,
             refusal: RefCell::new(None),
+            stage_union_branches: false,
+            forwarded_waits: RefCell::new(vec![]),
         }
     }
 
@@ -804,9 +897,23 @@ impl<'a> StagePlanner<'a> {
                 return Ok(Transformed::yes(replace_children(plan, vec![stage])?));
             }
         }
+        // A union that stays here concatenates its branches' partitions, which need not come
+        // from one process: each branch that no gathering node starts runs as a stage of its own
+        // and is gathered, rather than only the inputs of its operators. Otherwise the joins and
+        // aggregations at the top of a branch, between the union and the exchanges they read,
+        // would run here over the gathered rows of those exchanges.
+        let union_branches = self.stage_union_branches && plan.is::<UnionExec>();
         let mut changed = false;
         let mut children = vec![];
         for child in plan.children() {
+            if union_branches
+                && GatherMode::of(child).is_none()
+                && let Some(stage) = self.gather_stage(child, GatherMode::Union { fetch: None })?
+            {
+                changed = true;
+                children.push(stage);
+                continue;
+            }
             let child = self.cut(Arc::clone(child))?;
             changed |= child.transformed;
             children.push(child.data);
@@ -911,8 +1018,58 @@ impl<'a> StagePlanner<'a> {
         Ok(Some((rewritten, exchanged)))
     }
 
+    /// `planned` as cut with each branch of a union kept here run as a stage of its own, when
+    /// that moves work off the coordinator worth more than a stage boundary: as
+    /// [`StagePlanner::exchanged_unions`] does for a union under a hash repartition, gated by the
+    /// estimated bytes of gathered rows the coordinator computes over in `cut`, and taken only if
+    /// the coordinator then computes over fewer, each stage counted at most the bytes of the
+    /// input it returns rows of ([`bytes_at_most`]). A union under an aggregation without keys, as of
+    /// `SELECT sum(x) FROM (... UNION ALL ...)`, has no repartition to exchange its branches by:
+    /// the joins and aggregations at the top of its branches ran here over the gathered rows of
+    /// the exchanges they read.
+    fn union_branch_stages(
+        &mut self,
+        planned: &Arc<dyn ExecutionPlan>,
+        cut: Option<&Arc<dyn ExecutionPlan>>,
+        config: &ConfigOptions,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let here = match cut {
+            Some(cut)
+                if !coordinator_residue(cut)?
+                    .iter()
+                    .any(|name| name == "UnionExec") =>
+            {
+                return Ok(None);
+            }
+            // Both placements count each gathered stage at most the bytes of the input it
+            // returns rows of: a semi join of exchanges often has no statistics.
+            Some(cut) => gathered_bytes(cut, true),
+            None => u64::MAX,
+        };
+        if here <= exchange_bytes(self.options) {
+            return Ok(None);
+        }
+        self.stage_union_branches = true;
+        let branches = self.cut_checked(Arc::clone(planned), config);
+        self.stage_union_branches = false;
+        let Some(branches) = branches? else {
+            return Ok(None);
+        };
+        let there = gathered_bytes(&branches, true);
+        if there >= here {
+            return Ok(None);
+        }
+        log::debug!(
+            "query {}: union branches staged; the coordinator computes over {there} bytes of \
+             gathered rows, not {here}",
+            self.query.id
+        );
+        Ok(Some(branches))
+    }
+
     /// Records why a part of the plan does not run as a stage.
     fn refuse(&self, why: WhyNot) {
+        log::debug!("not a stage: {why}");
         *self.refusal.borrow_mut() = Some(why);
     }
 

@@ -163,7 +163,7 @@ No value means unset; run `RESET lakeserve.max_staleness_secs` to return to the 
 
 | Property | Default | Applies to | Meaning | Status |
 |---|---|---|---|---|
-| `lakeserve.optimizer.enable_eager_aggregation` | `true` | Both | Whether aggregations are partly computed below joins that multiply their input. | Stable |
+| `lakeserve.optimizer.enable_eager_aggregation` | `true` | Both | Whether aggregations are partly computed below joins that multiply their input, or below the joins of dimensions whose join keys they group by. | Stable |
 | `lakeserve.optimizer.duplicate_insensitive_joins` | `true` | Both | Whether, under `SELECT DISTINCT`, a `GROUP BY` with only `MIN`, `MAX` or `DISTINCT` aggregates, and on the side of an `INTERSECT`, `EXCEPT`, `IN` or `EXISTS` that only filters, an inner join that returns the columns of one side only becomes a semi join, and the filtering side of a semi or anti join drops duplicate keys in each partition before it is shuffled or broadcast. | Stable |
 | `lakeserve.optimizer.late_materialization_max_rows` | `100` | Both | Most rows of a top-N (`ORDER BY ... LIMIT`) over a Parquet scan for which the scan first reads only the sort and filter columns, then the other columns for the kept rows. `0` reads every column in the scan. | Stable |
 | `lakeserve.optimizer.bucket_aware_joins` | `true` | Both | Whether joins and aggregations on the bucket columns of `bucket(n, column)` tables read each bucket in its own partition instead of hashing. Different bucket counts meet in their greatest common divisor when that is at least a quarter of the target partitions. Turn it off if a few large buckets leave too little parallelism. | Stable |

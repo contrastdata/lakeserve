@@ -39,6 +39,8 @@ explain how to set a key.
 | `lakeserve.distributed.runtime_filter_scan_partitioned_wait_ms` | `100` | Cluster | How long a producer waits for the filter of a partitioned join with a small build (at most `runtime_filter_scan_partitioned_max_rows` estimated rows). A later filter is applied by the writer alone. `0` leaves such scans unfiltered. | Internal |
 | `lakeserve.distributed.runtime_filter_scan_partitioned_max_rows` | `8388608` | Cluster | Most estimated build rows of a partitioned join whose filter producers wait for. | Internal |
 | `lakeserve.distributed.runtime_filter_scan_inject` | `true` | Cluster | Whether a runtime filter is placed in the scans its keys come from when no dynamic filter reached them (semi and anti joins, joins above an aggregate or another join). | Internal |
+| `lakeserve.distributed.runtime_filter_scan_forwarded_wait_ms` | `10000` | Cluster | How long the producers of a stage that a join's probe stage reads wait for the join's filter when its keys reach their scans through it (an aggregate grouped by them, as `x IN (SELECT k ... GROUP BY k HAVING ...)`). Not forwarded when the build side aggregates a table those scans read by the same keys (or joins such aggregations on them), or would itself wait for them. A later filter is applied by the probe exchange's writer alone. `0` forwards none. | Internal |
+| `lakeserve.distributed.runtime_filter_scan_forwarded_min_ratio` | `64` | Cluster | How many times the build side's estimated rows those producers must read, by file statistics, for the filter to be forwarded to their scans. | Internal |
 
 ### Joins: pruning
 

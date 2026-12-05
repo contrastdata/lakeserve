@@ -270,6 +270,38 @@ mod tests {
         assert_eq!(join.properties().partitioning.partition_count(), 32);
     }
 
+    // DataFusion deprecates `with_dynamic_filter_expr` without a replacement: it sets a join's filter
+    // only when it decodes a plan. The test gives the join the filter the optimizer would have.
+    #[test]
+    #[expect(deprecated)]
+    fn a_rewritten_join_fills_the_dynamic_filter_the_scans_read() {
+        use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+        // A join that keeps its build rows, with the filter the optimizer gave its probe side.
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("b", 0)) as Arc<dyn PhysicalExpr>],
+            lit(true),
+        ));
+        let left = hash_join(
+            coalesced(None),
+            input("b", 4),
+            JoinType::Left,
+            PartitionMode::CollectLeft,
+        )
+        .build()
+        .unwrap()
+        .with_dynamic_filter_expr(Arc::clone(&filter))
+        .unwrap();
+        let join = optimize(&(Arc::new(left) as Arc<dyn ExecutionPlan>), 1 << 30, 32);
+        let produced = join.dynamic_expressions_produced();
+        assert_eq!(
+            produced
+                .iter()
+                .filter_map(|expr| expr.expression_id())
+                .collect::<Vec<_>>(),
+            [filter.expression_id().unwrap()]
+        );
+    }
+
     #[test]
     fn probe_sides_hashed_by_the_join_keys_keep_their_partitions() {
         let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, true)]));
