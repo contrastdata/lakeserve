@@ -89,6 +89,11 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
             .build();
         return Ok(DataSourceExec::from_data_source(scan));
     }
+    if plan.is::<UnionExec>()
+        && let Some(union) = without_branch_exchanges(&plan, config.execution.target_partitions)?
+    {
+        return Ok(union);
+    }
     if let Some(exchange) = plan.downcast_ref::<RepartitionExec>()
         && matches!(exchange.partitioning(), Partitioning::RoundRobinBatch(_))
         && !exchange.preserve_order()
@@ -101,6 +106,62 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<d
         return Ok(Arc::clone(exchange.input()));
     }
     Ok(plan)
+}
+
+/// `union` without the round-robin exchanges on its branches, if its branches give at least
+/// `target_partitions` partitions without them: EnsureRequirements spreads each branch of fewer
+/// partitions over `target_partitions`, so a union of many single-file branches, as a row-level
+/// scan of files with deletes is, runs each branch's stream into `target_partitions` more and
+/// holds the batches of all of them at once.
+fn without_branch_exchanges(
+    union: &Arc<dyn ExecutionPlan>,
+    target_partitions: usize,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let mut changed = false;
+    let mut partitions = 0;
+    let mut branches = Vec::new();
+    for branch in union.children() {
+        let branch = match without_round_robin(branch)? {
+            Some(branch) => {
+                changed = true;
+                branch
+            }
+            None => Arc::clone(branch),
+        };
+        partitions += branch.output_partitioning().partition_count();
+        branches.push(branch);
+    }
+    if !changed || partitions < target_partitions {
+        return Ok(None);
+    }
+    Ok(Some(replace_children_if_necessary(
+        Arc::clone(union),
+        branches,
+    )?))
+}
+
+/// `plan` without the round-robin exchange at its top, or below the projections and filters
+/// at its top, if it has one.
+fn without_round_robin(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(exchange) = plan.downcast_ref::<RepartitionExec>()
+        && matches!(exchange.partitioning(), Partitioning::RoundRobinBatch(_))
+        && !exchange.preserve_order()
+    {
+        return Ok(Some(Arc::clone(exchange.input())));
+    }
+    if plan.is::<FilterExec>() || plan.is::<ProjectionExec>() || plan.is::<CooperativeExec>() {
+        let children = plan.children();
+        let [child] = children.as_slice() else {
+            return Ok(None);
+        };
+        if let Some(child) = without_round_robin(child)? {
+            return Ok(Some(replace_children_if_necessary(
+                Arc::clone(plan),
+                vec![child],
+            )?));
+        }
+    }
+    Ok(None)
 }
 
 fn scan_partition_count(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
@@ -269,7 +330,61 @@ mod tests {
     use datafusion_datasource::{PartitionedFile, ScanCost};
     use lakeserve_common_datafusion::scan::{ParquetRowGroup, ParquetScanMetadata};
 
-    use super::{repartition_row_groups, rewrite};
+    use super::{ExecutionPlan, repartition_row_groups, rewrite};
+
+    /// A union of single-partition branches, each spread over 16 partitions by an exchange
+    /// below a projection, as EnsureRequirements plans a row-level scan of files with deletes.
+    fn union_of_spread_branches(branches: usize) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::physical_plan::Partitioning;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use datafusion::physical_plan::union::UnionExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let branches = (0..branches)
+            .map(|_| {
+                let exchange = Arc::new(RepartitionExec::try_new(
+                    Arc::new(EmptyExec::new(Arc::clone(&schema))),
+                    Partitioning::RoundRobinBatch(16),
+                )?);
+                let projection =
+                    ProjectionExec::try_new(vec![(col("a", &schema)?, "a".to_string())], exchange)?;
+                Ok(Arc::new(projection) as Arc<dyn ExecutionPlan>)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        UnionExec::try_new(branches)
+    }
+
+    fn exchanges(plan: &Arc<dyn ExecutionPlan>) -> Result<usize> {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        let mut found = 0;
+        plan.apply(|node| {
+            found += usize::from(node.is::<RepartitionExec>());
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(found)
+    }
+
+    /// A union whose branches give the plan's partitions without their exchanges runs each
+    /// branch as it is; a union of fewer branches keeps them.
+    #[test]
+    fn a_union_of_enough_branches_drops_their_exchanges() -> Result<()> {
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::physical_plan::ExecutionPlanProperties;
+
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 16;
+        let many = rewrite(union_of_spread_branches(20)?, &config)?;
+        assert_eq!(exchanges(&many)?, 0);
+        assert_eq!(many.output_partitioning().partition_count(), 20);
+        let few = rewrite(union_of_spread_branches(4)?, &config)?;
+        assert_eq!(exchanges(&few)?, 4);
+        assert_eq!(few.output_partitioning().partition_count(), 64);
+        Ok(())
+    }
 
     /// A file of two row groups of 100 bytes each: column `a` takes `a` bytes of each, `b` the
     /// rest.
