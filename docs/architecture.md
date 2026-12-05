@@ -121,6 +121,7 @@ how to add to it. Next in size are `lakeserve-physical-optimizer`, `lakeserve-co
 | Crate | Owns | Start with |
 |---|---|---|
 | `lakeserve-iceberg` | Iceberg format: spec, scan planning, writes, `DELETE`/`UPDATE`/`MERGE`, snapshot commits, metadata tables | `lake_source.rs`, `datasource/scan/`, `physical_plan/` |
+| `lakeserve-maintenance` | Compaction policy and the background scheduler for tables that take small appends. No engine dependency. | `policy/mod.rs`, `scheduler/mod.rs` |
 | `lakeserve-catalog` | `CatalogProvider` trait, `CatalogManager` name resolution, catalog commands | `manager/`, `provider/` |
 | `lakeserve-catalog-iceberg` | Iceberg REST catalog (optional SigV4) and local Hadoop-layout warehouses | `provider.rs`, `local.rs` |
 | `lakeserve-catalog-glue` | Iceberg tables in the AWS Glue Data Catalog | `provider.rs` |
