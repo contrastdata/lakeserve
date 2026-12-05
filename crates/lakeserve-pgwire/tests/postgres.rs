@@ -2257,6 +2257,24 @@ fn an_index_is_found_wherever_the_catalog_tells_of_it() {
         ] {
             assert_eq!(simple_rows(&client, sql).await, expected, "{sql}");
         }
+        // An index outside the search path is named with its schema, as its table is.
+        for sql in [
+            "CREATE SCHEMA elsewhere",
+            "CREATE TABLE elsewhere.gprobe (id INT NOT NULL)",
+            "ALTER TABLE elsewhere.gprobe SET IDENTIFIER FIELDS id",
+        ] {
+            client.batch_execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT indrelid::regclass::text, indexrelid::regclass::text, \
+                 indexrelid = 'elsewhere.gprobe_pkey'::regclass \
+                 FROM pg_catalog.pg_index WHERE indrelid = 'elsewhere.gprobe'::regclass",
+            )
+            .await,
+            vec![texts(&["elsewhere.gprobe", "elsewhere.gprobe_pkey", "t"])]
+        );
     });
 }
 
@@ -2338,6 +2356,30 @@ fn queries_of_bi_tools_and_drivers_are_answered_as_postgresql_answers_them() {
             .await,
             SqlState::DATATYPE_MISMATCH
         );
+    });
+}
+
+#[test]
+fn regprocedure_names_functions_by_their_signatures() {
+    with_client(|client| async move {
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT 'int4in(cstring)'::regprocedure::text, \
+                 'pg_catalog.numeric_in(cstring, oid, integer)'::regprocedure::oid, \
+                 1701::regprocedure::text, \
+                 pg_catalog.to_regprocedure('int4in(text)') IS NULL",
+            )
+            .await,
+            vec![texts(&["int4in(cstring)", "1701", "numeric_in(cstring,oid,integer)", "t"])]
+        );
+        for (sql, state) in [
+            ("SELECT 'int4in'::regprocedure", SqlState::INVALID_TEXT_REPRESENTATION),
+            ("SELECT 'int4in(integer)'::regprocedure", SqlState::UNDEFINED_FUNCTION),
+            ("SELECT 'int4in(nosuchtype)'::regprocedure", SqlState::UNDEFINED_OBJECT),
+        ] {
+            assert_eq!(fails(&client, sql).await, state, "{sql}");
+        }
     });
 }
 

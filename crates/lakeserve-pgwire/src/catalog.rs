@@ -4054,6 +4054,7 @@ fn function_type(name: &str) -> Option<Ty> {
         "to_regclass" => ty::REGCLASS,
         "to_regtype" => ty::REGTYPE,
         "to_regproc" => ty::REGPROC,
+        "to_regprocedure" => ty::REGPROCEDURE,
         "to_regnamespace" => ty::REGNAMESPACE,
         "to_regrole" => ty::REGROLE,
         "pg_my_temp_schema" => ty::OID,
@@ -4080,7 +4081,8 @@ fn function_arity(name: &str) -> (usize, usize) {
         | "pg_get_partkeydef" | "pg_get_statisticsobjdef_columns"
         | "pg_get_partition_constraintdef" | "pg_tablespace_location" | "pg_size_pretty"
         | "pg_indexes_size" | "pg_table_size" | "pg_total_relation_size" | "pg_database_size"
-        | "to_regclass" | "to_regtype" | "to_regproc" | "to_regnamespace" | "to_regrole"
+        | "to_regclass" | "to_regtype" | "to_regproc" | "to_regprocedure" | "to_regnamespace"
+        | "to_regrole"
         | "pg_stat_get_numscans" | "pg_stat_get_tuples_returned"
         | "pg_stat_get_tuples_fetched" | "pg_stat_get_blocks_fetched"
         | "pg_stat_get_blocks_hit" | "pg_stat_get_live_tuples" | "pg_stat_get_dead_tuples" => {
@@ -4481,7 +4483,8 @@ impl Source for CatalogSource<'_> {
                 Some(n) => Cell::Text(size_pretty(n)),
                 None => Cell::Null,
             },
-            "to_regclass" | "to_regtype" | "to_regproc" | "to_regnamespace" | "to_regrole" => {
+            "to_regclass" | "to_regtype" | "to_regproc" | "to_regprocedure" | "to_regnamespace"
+            | "to_regrole" => {
                 let t = function_type(name).unwrap_or(ty::OID);
                 match text(0) {
                     Some(n) => match self.reg_in(t, &n) {
@@ -4561,7 +4564,55 @@ impl Source for CatalogSource<'_> {
                     )
                 })
             }
-            ty::REGPROC | ty::REGPROCEDURE => {
+            // A function and the types of its arguments, as `substr(text,integer)`.
+            ty::REGPROCEDURE => {
+                let syntax = |what: &str| PgError::new(code::INVALID_TEXT_REPRESENTATION, what);
+                let (base, rest) = name
+                    .split_once('(')
+                    .ok_or_else(|| syntax("expected a left parenthesis"))?;
+                let args = rest
+                    .trim_end()
+                    .strip_suffix(')')
+                    .ok_or_else(|| syntax("expected a right parenthesis"))?;
+                let base = base.trim().to_lowercase();
+                let base = base.strip_prefix("pg_catalog.").unwrap_or(&base);
+                let mut types = Vec::new();
+                let mut depth = 0usize;
+                let mut start = 0;
+                for (i, c) in args.char_indices().chain([(args.len(), ',')]) {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth = depth.saturating_sub(1),
+                        ',' if depth == 0 => {
+                            let arg = args[start..i].trim();
+                            start = i + 1;
+                            if arg.is_empty() && types.is_empty() && i == args.len() {
+                                break;
+                            }
+                            types.push(query::type_by_name(&arg.to_lowercase()).ok_or_else(
+                                || {
+                                    PgError::new(
+                                        code::UNDEFINED_OBJECT,
+                                        format!("type \"{arg}\" does not exist"),
+                                    )
+                                },
+                            )?);
+                        }
+                        _ => {}
+                    }
+                }
+                PG_PROCS
+                    .iter()
+                    .find(|p| p.1 == base && p.3 == types.as_slice())
+                    .map(|p| i64::from(p.0))
+                    .ok_or_else(|| {
+                        PgError::new(
+                            code::UNDEFINED_FUNCTION,
+                            format!("function \"{name}\" does not exist"),
+                        )
+                    })
+            }
+            ty::REGPROC => {
                 let lower = name.to_lowercase();
                 let base = lower.split('(').next().unwrap_or_default().trim();
                 let base = base.strip_prefix("pg_catalog.").unwrap_or(base);
@@ -4634,17 +4685,42 @@ impl Source for CatalogSource<'_> {
                         )
                     })
                 } else {
-                    self.key_of(oid)
-                        .map(|(_, key)| query::quote_ident(&key.index_name))
+                    // An index is in its table's schema, which names it unless the search path
+                    // finds it.
+                    self.key_of(oid).map(|(relation, key)| {
+                        let schema = self.schema_of(relation);
+                        let found = schema == PUBLIC
+                            && self
+                                .data
+                                .named(relation.namespace, &key.index_name)
+                                .next()
+                                .is_none();
+                        if found {
+                            query::quote_ident(&key.index_name)
+                        } else {
+                            format!(
+                                "{}.{}",
+                                query::quote_ident(&schema),
+                                query::quote_ident(&key.index_name)
+                            )
+                        }
+                    })
                 }
             }
             ty::REGTYPE => (oid != 0).then(|| type_sql_name(oid, -1)),
-            ty::REGPROC | ty::REGPROCEDURE => {
-                if oid == 0 {
-                    return "-".to_string();
-                }
-                pg_proc(oid).map(|p| p.1.to_string())
-            }
+            ty::REGPROC | ty::REGPROCEDURE if oid == 0 => return "-".to_string(),
+            ty::REGPROC => pg_proc(oid).map(|p| p.1.to_string()),
+            ty::REGPROCEDURE => pg_proc(oid).map(|p| {
+                let args: Vec<String> = p
+                    .3
+                    .iter()
+                    .map(|t| match (type_sql_name(*t, -1), pg_type(*t)) {
+                        (name, Some(pg)) if name == "unknown" => pg.name.to_string(),
+                        (name, _) => name,
+                    })
+                    .collect();
+                format!("{}({})", p.1, args.join(","))
+            }),
             ty::REGNAMESPACE => self.namespace_name(oid),
             ty::REGROLE => (oid == USER_OID).then(|| self.session.user.clone()),
             _ => None,
