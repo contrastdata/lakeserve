@@ -487,10 +487,11 @@ fn chains(token: &Token) -> bool {
 
 /// The most rows that a query may hold at once.
 const MAX_ROWS: usize = 5_000_000;
-/// The most bytes of rows that a query may make, over all of its evaluation.
+/// The most bytes of rows, and of the keys they are sorted, grouped and joined by, that a query
+/// may hold at once.
 const MAX_BYTES: usize = 256 << 20;
 
-/// About how many bytes `cell` holds.
+/// The bytes `cell` holds: itself, in a row, and its text or elements.
 fn cell_bytes(cell: &Cell) -> usize {
     std::mem::size_of::<Cell>()
         + match cell {
@@ -498,6 +499,29 @@ fn cell_bytes(cell: &Cell) -> usize {
             Cell::List(items) | Cell::Record(items) => items.iter().map(cell_bytes).sum(),
             _ => 0,
         }
+}
+
+/// The bytes `row` holds: each of its cells, null or not, and the row itself.
+fn row_bytes(row: &[Cell]) -> usize {
+    std::mem::size_of::<Row>() + row.iter().map(cell_bytes).sum::<usize>()
+}
+
+fn rows_bytes(rows: &[Row]) -> usize {
+    rows.iter().map(|r| row_bytes(r)).sum()
+}
+
+/// The bytes of a key of a hash table of the evaluator.
+fn key_bytes(key: &Key) -> usize {
+    std::mem::size_of::<Key>()
+        + match key {
+            Key::Text(t) => t.len(),
+            Key::List(items) => items.iter().map(key_bytes).sum(),
+            _ => 0,
+        }
+}
+
+fn keys_bytes(keys: &[Key]) -> usize {
+    std::mem::size_of::<Vec<Key>>() + keys.iter().map(key_bytes).sum::<usize>()
 }
 
 /// The most iterations of a recursive query.
@@ -3977,6 +4001,19 @@ fn compare(a: &Cell, b: &Cell) -> Option<Ordering> {
     }
 }
 
+/// Narrows `filter` to the values that `other` also allows.
+fn narrow(filter: &mut Filter, other: Filter) {
+    for (i, values) in other.columns {
+        match filter.columns.iter_mut().find(|(c, _)| *c == i) {
+            Some((_, existing)) => {
+                let keep: HashSet<Key> = values.iter().map(key).collect();
+                existing.retain(|v| keep.contains(&key(v)));
+            }
+            None => filter.columns.push((i, values)),
+        }
+    }
+}
+
 /// The order of two rows by their keys.
 fn order_keys(order: &[OrderByExpr], a: &[Cell], b: &[Cell]) -> Ordering {
     for (i, o) in order.iter().enumerate() {
@@ -4269,6 +4306,7 @@ pub(crate) fn run(
         ctes: RefCell::new(HashMap::new()),
         windows: RefCell::new(HashMap::new()),
         srf: RefCell::new(HashMap::new()),
+        patterns: RefCell::new(HashMap::new()),
         ticks: Counter::new(0),
         bytes: Counter::new(0),
     };
@@ -4282,8 +4320,10 @@ struct Eval<'a> {
     ctes: RefCell<HashMap<usize, Arc<Vec<Row>>>>,
     windows: RefCell<HashMap<usize, Arc<Vec<Cell>>>>,
     srf: RefCell<HashMap<usize, Cell>>,
+    /// The regular expressions of the patterns read, as a pattern is matched row by row.
+    patterns: RefCell<HashMap<(String, bool, Option<char>, bool), Regex>>,
     ticks: Counter<u64>,
-    /// The bytes of the rows the query has made, which [`MAX_BYTES`] bounds.
+    /// The bytes of the rows and keys the query holds, which [`MAX_BYTES`] bounds.
     bytes: Counter<usize>,
 }
 
@@ -4305,14 +4345,16 @@ struct FromContext<'s, 'p> {
 impl Eval<'_> {
     /// Counts the bytes of `rows` against the query's budget, before they are kept.
     fn charge(&self, rows: &[Row]) -> Result<(), PgError> {
-        for row in rows {
-            self.charge_row(row)?;
-        }
-        Ok(())
+        self.charge_bytes(rows_bytes(rows))
     }
 
     fn charge_row(&self, row: &[Cell]) -> Result<(), PgError> {
-        let bytes = self.bytes.get() + row.iter().map(cell_bytes).sum::<usize>() + 24;
+        self.charge_bytes(row_bytes(row))
+    }
+
+    /// Counts that the query holds `bytes` more.
+    fn charge_bytes(&self, bytes: usize) -> Result<(), PgError> {
+        let bytes = self.bytes.get().saturating_add(bytes);
         self.bytes.set(bytes);
         if bytes > MAX_BYTES {
             return Err(PgError::new(
@@ -4326,22 +4368,123 @@ impl Eval<'_> {
         Ok(())
     }
 
-    /// Sorts `items` by `compare`, until the query is canceled or out of time.
+    /// The first of each of `rows` that are equal, with the keys it tells them by.
+    fn distinct(&self, rows: Vec<Row>) -> Result<Vec<Row>, PgError> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            self.tick()?;
+            let k: Vec<Key> = row.iter().map(key).collect();
+            let bytes = keys_bytes(&k);
+            if seen.insert(k) {
+                self.charge_bytes(bytes)?;
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The regular expression of the `LIKE` pattern `pattern`, compiled once per query.
+    fn like(&self, pattern: &str, insensitive: bool, escape: Option<char>) -> Result<Regex, PgError> {
+        self.pattern(pattern, insensitive, escape, true)
+    }
+
+    /// The regular expression `pattern`, compiled once per query.
+    fn regex(&self, pattern: &str, insensitive: bool) -> Result<Regex, PgError> {
+        self.pattern(pattern, insensitive, None, false)
+    }
+
+    fn pattern(
+        &self,
+        pattern: &str,
+        insensitive: bool,
+        escape: Option<char>,
+        like: bool,
+    ) -> Result<Regex, PgError> {
+        let key = (pattern.to_string(), insensitive, escape, like);
+        if let Some(re) = self.patterns.borrow().get(&key) {
+            return Ok(re.clone());
+        }
+        let re = if like {
+            like_regex(pattern, insensitive, escape)?
+        } else {
+            regex(pattern, insensitive)?
+        };
+        let mut patterns = self.patterns.borrow_mut();
+        // Patterns that differ row by row are compiled each time, not kept.
+        if patterns.len() >= 256 {
+            patterns.clear();
+        }
+        patterns.insert(key, re.clone());
+        Ok(re)
+    }
+
+    /// Counts that the query holds `bytes` less, as what held them is dropped.
+    fn release(&self, bytes: usize) {
+        self.bytes.set(self.bytes.get().saturating_sub(bytes));
+    }
+
+    /// Counts that the query holds what it held at `base` and `rows`, and `extra` bytes more:
+    /// what it made since is dropped.
+    fn settle(&self, base: usize, rows: &[Row], extra: usize) -> Result<(), PgError> {
+        self.bytes.set(base);
+        self.charge_bytes(rows_bytes(rows).saturating_add(extra))
+    }
+
+    /// The rows of a subquery that an expression reads and drops.
+    fn subquery(&self, query: &Query, scope: &Scope<'_>) -> Result<Vec<Row>, PgError> {
+        let base = self.bytes.get();
+        let rows = self.query(query, Some(scope))?;
+        self.bytes.set(base);
+        Ok(rows)
+    }
+
+    /// Sorts `items` by `compare`, stably, stopping as soon as the query is canceled or out of
+    /// time.
     fn sort<T>(
         &self,
-        items: &mut [T],
+        items: &mut Vec<T>,
         compare: impl Fn(&T, &T) -> Ordering,
     ) -> Result<(), PgError> {
-        let mut failed = None;
-        items.sort_by(|a, b| {
-            if failed.is_none()
-                && let Err(error) = self.tick()
-            {
-                failed = Some(error);
+        let n = items.len();
+        let held = 2 * n * std::mem::size_of::<usize>();
+        self.charge_bytes(held)?;
+        // A merge sort of the positions of the items, which can stop between comparisons.
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut merged = vec![0usize; n];
+        let mut width = 1;
+        while width < n {
+            let mut start = 0;
+            while start < n {
+                let middle = (start + width).min(n);
+                let end = (start + 2 * width).min(n);
+                let (mut a, mut b) = (start, middle);
+                for slot in &mut merged[start..end] {
+                    let take_b = if a == middle {
+                        true
+                    } else if b == end {
+                        false
+                    } else {
+                        self.tick()?;
+                        compare(&items[order[b]], &items[order[a]]) == Ordering::Less
+                    };
+                    if take_b {
+                        *slot = order[b];
+                        b += 1;
+                    } else {
+                        *slot = order[a];
+                        a += 1;
+                    }
+                }
+                start = end;
             }
-            compare(a, b)
-        });
-        failed.map_or(Ok(()), Err)
+            std::mem::swap(&mut order, &mut merged);
+            width *= 2;
+        }
+        let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
+        items.extend(order.into_iter().filter_map(|i| slots[i].take()));
+        self.release(held);
+        Ok(())
     }
 
     fn tick(&self) -> Result<(), PgError> {
@@ -4355,6 +4498,21 @@ impl Eval<'_> {
 
     #[recursive::recursive]
     fn query(&self, query: &Query, parent: Option<&Scope<'_>>) -> Result<Vec<Row>, PgError> {
+        let base = self.bytes.get();
+        let result = self.query_rows(query, parent);
+        // The query's CTEs are read only within it.
+        if let Some(with) = &query.with {
+            let mut ctes = self.ctes.borrow_mut();
+            for cte in &with.cte_tables {
+                ctes.remove(&ptr(cte));
+            }
+        }
+        let rows = result?;
+        self.settle(base, &rows, 0)?;
+        Ok(rows)
+    }
+
+    fn query_rows(&self, query: &Query, parent: Option<&Scope<'_>>) -> Result<Vec<Row>, PgError> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 let rows = if self.bound.recursive.contains(&ptr(cte)) {
@@ -4464,17 +4622,23 @@ impl Eval<'_> {
             return Err(PgError::internal("a recursive query is a union"));
         };
         let all = matches!(set_quantifier, SetQuantifier::All);
+        let base = self.bytes.get();
         let (anchor, _) = self.set_expr(left, parent, &[])?;
         let mut seen: HashSet<Vec<Key>> = HashSet::new();
+        // The bytes of the result, and of the keys of its rows that are seen.
+        let mut held = 0usize;
         let mut result = Vec::new();
         let mut working = Vec::new();
         for row in anchor {
-            if all || seen.insert(row.iter().map(key).collect()) {
-                self.charge_row(&row)?;
+            let k: Vec<Key> = if all { vec![] } else { row.iter().map(key).collect() };
+            let size = if all { 0 } else { keys_bytes(&k) };
+            if all || seen.insert(k) {
+                held += size + row_bytes(&row);
                 result.push(row.clone());
                 working.push(row);
             }
         }
+        self.settle(base, &working, held)?;
         let mut iterations = 0;
         while !working.is_empty() {
             iterations += 1;
@@ -4490,12 +4654,17 @@ impl Eval<'_> {
             let (next, _) = self.set_expr(right, parent, &[])?;
             for row in next {
                 self.tick()?;
-                if all || seen.insert(row.iter().map(key).collect()) {
-                    self.charge_row(&row)?;
+                let k: Vec<Key> = if all { vec![] } else { row.iter().map(key).collect() };
+                let size = if all { 0 } else { keys_bytes(&k) };
+                if all || seen.insert(k) {
+                    let bytes = size + row_bytes(&row);
+                    held += bytes;
+                    self.charge_bytes(bytes)?;
                     result.push(row.clone());
                     working.push(row);
                 }
             }
+            self.settle(base, &working, held)?;
             if result.len() > MAX_ROWS {
                 return Err(too_large());
             }
@@ -4528,15 +4697,16 @@ impl Eval<'_> {
                 let all = matches!(set_quantifier, SetQuantifier::All);
                 match op {
                     SetOperator::Union => {
-                        self.charge(&right)?;
                         let mut rows = left;
                         rows.extend(right);
-                        if all { rows } else { distinct(rows) }
+                        if all { rows } else { self.distinct(rows)? }
                     }
                     SetOperator::Intersect | SetOperator::Except | SetOperator::Minus => {
                         let mut counts: HashMap<Vec<Key>, usize> = HashMap::new();
                         for row in &right {
-                            *counts.entry(row.iter().map(key).collect()).or_default() += 1;
+                            let k: Vec<Key> = row.iter().map(key).collect();
+                            self.charge_bytes(keys_bytes(&k))?;
+                            *counts.entry(k).or_default() += 1;
                         }
                         let intersect = matches!(op, SetOperator::Intersect);
                         let mut out = Vec::new();
@@ -4559,7 +4729,7 @@ impl Eval<'_> {
                                 out.push(row);
                             }
                         }
-                        if all { out } else { distinct(out) }
+                        if all { out } else { self.distinct(out)? }
                     }
                 }
             }
@@ -4592,8 +4762,9 @@ impl Eval<'_> {
                         })
                         .collect()
                 })
-                .collect::<Result<_, PgError>>()?
+                .collect::<Result<Vec<Row>, PgError>>()?
         };
+        self.charge(&keys)?;
         Ok((rows, keys))
     }
 
@@ -4658,16 +4829,11 @@ impl Eval<'_> {
             columns: &columns,
             parent,
         };
+        let base = self.bytes.get();
         let mut rows = self.from(select, &context)?;
         if let Some(selection) = &select.selection {
-            let mut kept = Vec::new();
-            for row in rows {
-                self.tick()?;
-                if self.eval(selection, &Scope::new(&row, parent))?.to_bool() == Some(true) {
-                    kept.push(row);
-                }
-            }
-            rows = kept;
+            rows = self.keep_where(rows, selection, parent)?;
+            self.settle(base, &rows, 0)?;
         }
         let groups: Vec<(Row, Option<Vec<Row>>)> = if self.bound.grouped.contains(&ptr(select)) {
             let group_by = group_by_exprs(select, &columns)?;
@@ -4683,8 +4849,8 @@ impl Eval<'_> {
                 match index.get(&k) {
                     Some(i) => groups[*i].1.push(row),
                     None => {
+                        self.charge_bytes(keys_bytes(&k) + row_bytes(&row))?;
                         index.insert(k, groups.len());
-                        self.charge_row(&row)?;
                         groups.push((row.clone(), vec![row]));
                     }
                 }
@@ -4774,8 +4940,9 @@ impl Eval<'_> {
                             .insert(*f, set.get(k).cloned().unwrap_or(Cell::Null));
                     }
                     let out = self.project(select, &columns, &scope)?;
-                    keys.push(self.row_keys(order, distinct_on, &out, &scope)?);
-                    self.charge_row(&out)?;
+                    let k = self.row_keys(order, distinct_on, &out, &scope)?;
+                    self.charge_bytes(row_bytes(&out) + row_bytes(&k))?;
+                    keys.push(k);
                     out_rows.push(out);
                 }
                 for (f, _) in &sets {
@@ -4790,8 +4957,9 @@ impl Eval<'_> {
             };
             for _ in 0..count {
                 let out = self.project(select, &columns, &scope)?;
-                keys.push(self.row_keys(order, distinct_on, &out, &scope)?);
-                self.charge_row(&out)?;
+                let k = self.row_keys(order, distinct_on, &out, &scope)?;
+                self.charge_bytes(row_bytes(&out) + row_bytes(&k))?;
+                keys.push(k);
                 out_rows.push(out);
             }
         }
@@ -4800,7 +4968,10 @@ impl Eval<'_> {
             let mut kept_rows = Vec::new();
             let mut kept_keys = Vec::new();
             for (row, k) in out_rows.into_iter().zip(keys) {
-                if seen.insert(row.iter().map(key).collect::<Vec<_>>()) {
+                let distinct: Vec<Key> = row.iter().map(key).collect();
+                let bytes = keys_bytes(&distinct);
+                if seen.insert(distinct) {
+                    self.charge_bytes(bytes)?;
                     kept_rows.push(row);
                     kept_keys.push(k);
                 }
@@ -4815,6 +4986,9 @@ impl Eval<'_> {
             out_rows = rows;
             keys = kept;
         }
+        // What the select made but its rows and their keys is dropped.
+        drop(groups);
+        self.settle(base, &out_rows, rows_bytes(&keys))?;
         Ok((out_rows, keys))
     }
 
@@ -4845,13 +5019,16 @@ impl Eval<'_> {
         let mut out = Vec::new();
         for item in &select.projection {
             match item {
-                SelectItem::Wildcard(_) => out.extend(
-                    columns
-                        .iter()
-                        .zip(scope.row)
-                        .filter(|(c, _)| !c.hidden && !c.system)
-                        .map(|(_, v)| v.clone()),
-                ),
+                SelectItem::Wildcard(_) => match self.bound.stars.get(&ptr(select)) {
+                    Some(star) => out.extend(star.iter().map(|i| scope.row[*i].clone())),
+                    None => out.extend(
+                        columns
+                            .iter()
+                            .zip(scope.row)
+                            .filter(|(c, _)| !c.hidden && !c.system)
+                            .map(|(_, v)| v.clone()),
+                    ),
+                },
                 SelectItem::QualifiedWildcard(kind, _) => {
                     let qualifier = match kind {
                         SelectItemQualifiedWildcardKind::ObjectName(name) => {
@@ -4905,6 +5082,7 @@ impl Eval<'_> {
         let mut partitions: Vec<Vec<usize>> = Vec::new();
         let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
         let mut order_keys_of = Vec::with_capacity(rows.len());
+        let mut held = 0usize;
         for (i, (row, group)) in rows.iter().enumerate() {
             self.tick()?;
             let scope = Scope {
@@ -4918,19 +5096,23 @@ impl Eval<'_> {
                 .iter()
                 .map(|e| self.eval(e, &scope).map(|c| key(&c)))
                 .collect::<Result<Vec<_>, _>>()?;
-            order_keys_of.push(
-                spec.order_by
-                    .iter()
-                    .map(|o| self.eval(&o.expr, &scope))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            let order: Vec<Cell> = spec
+                .order_by
+                .iter()
+                .map(|o| self.eval(&o.expr, &scope))
+                .collect::<Result<_, _>>()?;
+            let mut bytes = row_bytes(&order) + std::mem::size_of::<usize>();
+            order_keys_of.push(order);
             match index.get(&k) {
                 Some(p) => partitions[*p].push(i),
                 None => {
+                    bytes += keys_bytes(&k);
                     index.insert(k, partitions.len());
                     partitions.push(vec![i]);
                 }
             }
+            held += bytes;
+            self.charge_bytes(bytes)?;
         }
         let mut values = vec![Cell::Null; rows.len()];
         for mut partition in partitions {
@@ -4980,6 +5162,7 @@ impl Eval<'_> {
                 }
             }
         }
+        self.release(held);
         Ok(values)
     }
 
@@ -5071,6 +5254,7 @@ impl Eval<'_> {
             }
             order
         };
+        let base = self.bytes.get();
         let mut rows: Vec<Row> = vec![vec![Cell::Null; context.width]];
         let mut joined = vec![false; context.width];
         let mut applied = vec![false; pool.len()];
@@ -5155,30 +5339,17 @@ impl Eval<'_> {
                 let mut cols = Vec::new();
                 if local_columns(c, self.bound, &mut cols) && cols.iter().all(|c| joined[*c]) {
                     applied[i] = true;
-                    let mut kept = Vec::new();
-                    for row in rows {
-                        self.tick()?;
-                        if self.eval(c, &Scope::new(&row, context.parent))?.to_bool() == Some(true)
-                        {
-                            kept.push(row);
-                        }
-                    }
-                    rows = kept;
+                    rows = self.keep_where(rows, c, context.parent)?;
                 }
             }
+            self.settle(base, &rows, 0)?;
         }
         for (i, c) in on_pool.iter().enumerate() {
             if !applied[where_count + i] {
-                let mut kept = Vec::new();
-                for row in rows {
-                    self.tick()?;
-                    if self.eval(c, &Scope::new(&row, context.parent))?.to_bool() == Some(true) {
-                        kept.push(row);
-                    }
-                }
-                rows = kept;
+                rows = self.keep_where(rows, c, context.parent)?;
             }
         }
+        self.settle(base, &rows, 0)?;
         Ok(rows)
     }
 
@@ -5229,9 +5400,13 @@ impl Eval<'_> {
             Unit::Factor(f) => f,
             Unit::Item(item) => &item.relation,
         };
-        self.factor_filter(factor, pool, joined, rows, context)
+        self.factor_filter(factor, pool, joined, rows, context, false)
     }
 
+    /// The filter that reads `factor` with the values that `conditions` select from it: those
+    /// of constants, and of the expressions of `rows` of the columns `joined`. If `strict`, as
+    /// for a factor whose rows a join keeps unmatched, the expressions of `rows` are only their
+    /// columns, which are null in a row of the factor that matches none.
     fn factor_filter(
         &self,
         factor: &TableFactor,
@@ -5239,6 +5414,7 @@ impl Eval<'_> {
         joined: &[bool],
         rows: &[Row],
         context: &FromContext<'_, '_>,
+        strict: bool,
     ) -> Result<Filter, PgError> {
         let Some(layout) = self.bound.factors.get(&ptr(factor)) else {
             return Ok(Filter::default());
@@ -5270,6 +5446,9 @@ impl Eval<'_> {
                 return Ok(Some(vec![self.eval(e, &Scope::new(&[], context.parent))?]));
             }
             if !cols.iter().all(|c| joined[*c]) || rows.len() > 100_000 {
+                return Ok(None);
+            }
+            if strict && !is_column(e) {
                 return Ok(None);
             }
             let mut seen = HashSet::new();
@@ -5395,7 +5574,8 @@ impl Eval<'_> {
     }
 
     /// Joins `left` and `right` rows, of the full width of their `FROM` clause, on `pairs` of
-    /// equal expressions of each and the condition `on`.
+    /// equal expressions of each and the condition `on`. The rows of `left` and `right` are
+    /// counted as held until the join drops them.
     #[expect(clippy::too_many_arguments)]
     fn hash_join(
         &self,
@@ -5421,29 +5601,9 @@ impl Eval<'_> {
                 None => true,
             })
         };
-        if pairs.is_empty() {
-            for l in &left {
-                let mut matched = false;
-                for (j, r) in right.iter().enumerate() {
-                    self.tick()?;
-                    let row = merge(l, r);
-                    if keep(&row)? {
-                        matched = true;
-                        right_matched[j] = true;
-                        self.charge_row(&row)?;
-                        out.push(row);
-                        if out.len() > MAX_ROWS {
-                            return Err(too_large());
-                        }
-                    }
-                }
-                if keep_left && !matched {
-                    self.charge_row(l)?;
-                    out.push(l.clone());
-                }
-            }
-        } else {
-            let mut table: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
+        let mut table: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
+        let mut table_bytes = 0usize;
+        if !pairs.is_empty() {
             'rows: for (j, r) in right.iter().enumerate() {
                 self.tick()?;
                 let scope = Scope::new(r, parent);
@@ -5454,29 +5614,56 @@ impl Eval<'_> {
                         None => continue 'rows,
                     }
                 }
-                table.entry(k).or_default().push(j);
+                let mut bytes = std::mem::size_of::<usize>();
+                match table.get_mut(&k) {
+                    Some(candidates) => candidates.push(j),
+                    None => {
+                        bytes += keys_bytes(&k) + std::mem::size_of::<Vec<usize>>();
+                        table.insert(k, vec![j]);
+                    }
+                }
+                table_bytes += bytes;
+                self.charge_bytes(bytes)?;
             }
-            'left: for l in &left {
-                self.tick()?;
-                let scope = Scope::new(l, parent);
-                let mut k = Vec::with_capacity(pairs.len());
-                let mut matched = false;
-                for (le, _) in pairs {
-                    match join_key(&self.eval(le, &scope)?, self.bound.ty(le)) {
-                        Some(key) => k.push(key),
-                        None => {
-                            if keep_left {
-                                self.charge_row(l)?;
-                                out.push(l.clone());
-                            }
-                            continue 'left;
+        }
+        for l in left {
+            self.tick()?;
+            let held = row_bytes(&l);
+            let mut matched = false;
+            if pairs.is_empty() {
+                for (j, r) in right.iter().enumerate() {
+                    self.tick()?;
+                    let row = merge(&l, r);
+                    if keep(&row)? {
+                        matched = true;
+                        right_matched[j] = true;
+                        self.charge_row(&row)?;
+                        out.push(row);
+                        if out.len() > MAX_ROWS {
+                            return Err(too_large());
                         }
                     }
                 }
-                if let Some(candidates) = table.get(&k) {
+            } else {
+                let scope = Scope::new(&l, parent);
+                let mut k = Some(Vec::with_capacity(pairs.len()));
+                for (le, _) in pairs {
+                    match join_key(&self.eval(le, &scope)?, self.bound.ty(le)) {
+                        Some(key) => {
+                            if let Some(k) = &mut k {
+                                k.push(key);
+                            }
+                        }
+                        None => {
+                            k = None;
+                            break;
+                        }
+                    }
+                }
+                if let Some(candidates) = k.and_then(|k| table.get(&k)) {
                     for j in candidates {
                         self.tick()?;
-                        let row = merge(l, &right[*j]);
+                        let row = merge(&l, &right[*j]);
                         if keep(&row)? {
                             matched = true;
                             right_matched[*j] = true;
@@ -5488,21 +5675,28 @@ impl Eval<'_> {
                 if out.len() > MAX_ROWS {
                     return Err(too_large());
                 }
-                if keep_left && !matched {
-                    self.charge_row(l)?;
-                    out.push(l.clone());
-                }
+            }
+            if keep_left && !matched {
+                out.push(l);
+            } else {
+                self.release(held);
             }
         }
-        if keep_right {
-            for (j, r) in right.into_iter().enumerate() {
-                if !right_matched[j] {
-                    self.charge_row(&r)?;
-                    out.push(r);
-                }
-            }
-        }
+        drop(table);
+        self.release(table_bytes);
+        self.drop_right(right, &right_matched, keep_right, &mut out);
         Ok(out)
+    }
+
+    /// Keeps the rows of `right` that match none if `keep_right`, and drops the others.
+    fn drop_right(&self, right: Vec<Row>, matched: &[bool], keep_right: bool, out: &mut Vec<Row>) {
+        for (j, r) in right.into_iter().enumerate() {
+            if keep_right && !matched[j] {
+                out.push(r);
+            } else {
+                self.release(row_bytes(&r));
+            }
+        }
     }
 
     /// The rows of a unit, of the full width of its `FROM` clause, extending `base` if it reads
@@ -5524,7 +5718,11 @@ impl Eval<'_> {
     /// The rows of a table with joins, its factors read with what selects from them: the
     /// conditions of their joins, and `pool`, the conditions of the `WHERE` clause and inner
     /// joins around it. A condition of the pool may select from any factor, as the rows it
-    /// does not select are removed when it is applied after the join.
+    /// does not select are removed when it is applied after the join. A factor that an inner
+    /// join selects by constants is read first, so that the keys of its rows select from the
+    /// factors before it, and a condition of the pool is applied as soon as what it reads is
+    /// joined: both only where no later join keeps the rows of its side that match none, whose
+    /// other columns are null.
     fn item_rows(
         &self,
         item: &TableWithJoins,
@@ -5533,25 +5731,9 @@ impl Eval<'_> {
         pool: &[&Expr],
         context: &FromContext<'_, '_>,
     ) -> Result<Vec<Row>, PgError> {
-        let mut rows = self.factor_rows(&item.relation, base, filter, context)?;
-        let mut joined = vec![false; context.width];
-        let mark = |joined: &mut Vec<bool>, f: &TableFactor| {
-            if let Some(l) = self.bound.factors.get(&ptr(f)) {
-                for flag in &mut joined[l.start..l.start + l.width] {
-                    *flag = true;
-                }
-            }
-        };
-        if let Some(base) = base {
-            for (i, c) in base.iter().enumerate() {
-                if !c.is_null() {
-                    joined[i] = true;
-                }
-            }
-        }
-        mark(&mut joined, &item.relation);
+        let mut sides = Vec::with_capacity(item.joins.len());
         for join in &item.joins {
-            let (constraint, keep_left, keep_right) = match &join.join_operator {
+            sides.push(match &join.join_operator {
                 JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
                     (c, false, false)
                 }
@@ -5559,13 +5741,101 @@ impl Eval<'_> {
                 JoinOperator::Right(c) | JoinOperator::RightOuter(c) => (c, false, true),
                 JoinOperator::FullOuter(c) => (c, true, true),
                 _ => return Err(unsupported("this kind of join")),
-            };
-            let layout = self
-                .bound
-                .factors
-                .get(&ptr(&join.relation))
-                .cloned()
-                .ok_or_else(|| PgError::internal("an unbound FROM item"))?;
+            });
+        }
+        let factors: Vec<&TableFactor> = std::iter::once(&item.relation)
+            .chain(item.joins.iter().map(|j| &j.relation))
+            .collect();
+        let layouts: Vec<FactorLayout> = factors
+            .iter()
+            .map(|f| {
+                self.bound
+                    .factors
+                    .get(&ptr(*f))
+                    .cloned()
+                    .ok_or_else(|| PgError::internal("an unbound FROM item"))
+            })
+            .collect::<Result<_, _>>()?;
+        // Whether the columns of the factors up to `k` are those of the item's rows: no join
+        // after `k` keeps the rows of its side that match none.
+        let settled = |k: usize| sides[k..].iter().all(|(_, _, keep_right)| !keep_right);
+        let mark = |joined: &mut Vec<bool>, layout: &FactorLayout| {
+            for flag in &mut joined[layout.start..layout.start + layout.width] {
+                *flag = true;
+            }
+        };
+        // The factors that inner joins select by constants, read first; the keys of their rows
+        // select from the factors before them, whose rows that match none the join removes.
+        let held = self.bytes.get();
+        let mut reductions: Vec<Filter> = vec![Filter::default(); factors.len()];
+        let mut read_first: HashMap<usize, Vec<Row>> = HashMap::new();
+        // The bytes of the rows read first, which are held until they are joined.
+        let mut pending = 0usize;
+        if base.is_none() {
+            let nothing = vec![false; context.width];
+            for k in 1..factors.len() {
+                let (constraint, keep_left, keep_right) = sides[k - 1];
+                if keep_left
+                    || keep_right
+                    || layouts[k].lateral
+                    || !settled(k)
+                    || !matches!(constraint, JoinConstraint::On(_) | JoinConstraint::None)
+                {
+                    continue;
+                }
+                let mut conditions: Vec<&Expr> = match constraint {
+                    JoinConstraint::On(on) => conjuncts(on),
+                    _ => Vec::new(),
+                };
+                conditions.extend(pool.iter().copied());
+                let selection =
+                    self.factor_filter(factors[k], &conditions, &nothing, &[], context, false)?;
+                if selection.columns.is_empty() {
+                    continue;
+                }
+                let mut rows = self.factor_rows(factors[k], None, &selection, context)?;
+                let mut own = vec![false; context.width];
+                mark(&mut own, &layouts[k]);
+                for c in &conditions {
+                    let mut cols = Vec::new();
+                    if local_columns(c, self.bound, &mut cols)
+                        && !cols.is_empty()
+                        && cols.iter().all(|c| own[*c])
+                    {
+                        rows = self.keep_where(rows, c, context.parent)?;
+                    }
+                }
+                for (i, reduction) in reductions.iter_mut().enumerate().take(k) {
+                    let keys =
+                        self.factor_filter(factors[i], &conditions, &own, &rows, context, false)?;
+                    narrow(reduction, keys);
+                }
+                pending += rows_bytes(&rows);
+                read_first.insert(k, rows);
+                self.settle(held, &[], pending)?;
+            }
+        }
+        let mut first = filter.clone();
+        narrow(&mut first, std::mem::take(&mut reductions[0]));
+        let mut rows = self.factor_rows(&item.relation, base, &first, context)?;
+        let mut joined = vec![false; context.width];
+        if let Some(base) = base {
+            for (i, c) in base.iter().enumerate() {
+                if !c.is_null() {
+                    joined[i] = true;
+                }
+            }
+        }
+        mark(&mut joined, &layouts[0]);
+        let mut applied = vec![false; pool.len()];
+        if settled(0) {
+            rows = self.apply_joined(rows, pool, &mut applied, &joined, context)?;
+        }
+        self.settle(held, &rows, pending)?;
+        for (j, join) in item.joins.iter().enumerate() {
+            let k = j + 1;
+            let (constraint, keep_left, keep_right) = sides[j];
+            let layout = &layouts[k];
             let range = (layout.start, layout.width);
             let on = match constraint {
                 JoinConstraint::On(on) => Some(on),
@@ -5625,6 +5895,7 @@ impl Eval<'_> {
                     self.tick()?;
                     let right =
                         self.factor_rows(&join.relation, Some(row), &Filter::default(), context)?;
+                    self.charge_row(row)?;
                     let joined_rows = self.hash_join(
                         vec![row.clone()],
                         right,
@@ -5639,17 +5910,35 @@ impl Eval<'_> {
                 }
                 rows = next;
             } else {
-                // The right side of an inner or left join is read with what selects from it;
-                // the conditions of the pool select from any side.
-                let mut conditions: Vec<&Expr> = if keep_right {
-                    Vec::new()
-                } else {
-                    on_conjuncts.clone()
+                let right = match read_first.remove(&k) {
+                    Some(right) => {
+                        // Still held, now as the right side of the join.
+                        pending -= rows_bytes(&right);
+                        right
+                    }
+                    None => {
+                        // The right side of an inner or left join is read with what selects
+                        // from it; the conditions of the pool select from any side, but from
+                        // a side whose rows that match none the join keeps, only by values
+                        // that are null in those rows.
+                        let mut conditions: Vec<&Expr> = if keep_right {
+                            Vec::new()
+                        } else {
+                            on_conjuncts.clone()
+                        };
+                        conditions.extend(pool.iter().copied());
+                        let mut filter = self.factor_filter(
+                            &join.relation,
+                            &conditions,
+                            &joined,
+                            &rows,
+                            context,
+                            keep_right,
+                        )?;
+                        narrow(&mut filter, std::mem::take(&mut reductions[k]));
+                        self.factor_rows(&join.relation, None, &filter, context)?
+                    }
                 };
-                conditions.extend(pool.iter().copied());
-                let filter =
-                    self.factor_filter(&join.relation, &conditions, &joined, &rows, context)?;
-                let right = self.factor_rows(&join.relation, None, &filter, context)?;
                 if using.is_empty() {
                     rows = self.hash_join(
                         rows,
@@ -5677,9 +5966,55 @@ impl Eval<'_> {
                     }
                 }
             }
-            mark(&mut joined, &join.relation);
+            mark(&mut joined, layout);
+            if settled(k) {
+                rows = self.apply_joined(rows, pool, &mut applied, &joined, context)?;
+            }
+            self.settle(held, &rows, pending)?;
         }
         Ok(rows)
+    }
+
+    /// Applies the conditions of `pool` not yet `applied` that read only columns `joined`.
+    fn apply_joined(
+        &self,
+        mut rows: Vec<Row>,
+        pool: &[&Expr],
+        applied: &mut [bool],
+        joined: &[bool],
+        context: &FromContext<'_, '_>,
+    ) -> Result<Vec<Row>, PgError> {
+        for (i, c) in pool.iter().enumerate() {
+            if applied[i] {
+                continue;
+            }
+            let mut cols = Vec::new();
+            if local_columns(c, self.bound, &mut cols)
+                && !cols.is_empty()
+                && cols.iter().all(|c| joined[*c])
+            {
+                applied[i] = true;
+                rows = self.keep_where(rows, c, context.parent)?;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The rows for which `condition` is true.
+    fn keep_where(
+        &self,
+        rows: Vec<Row>,
+        condition: &Expr,
+        parent: Option<&Scope<'_>>,
+    ) -> Result<Vec<Row>, PgError> {
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows {
+            self.tick()?;
+            if self.eval(condition, &Scope::new(&row, parent))?.to_bool() == Some(true) {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
     }
 
     fn using_join(
@@ -5692,7 +6027,9 @@ impl Eval<'_> {
         keep_right: bool,
     ) -> Result<Vec<Row>, PgError> {
         let mut table: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
+        let mut table_bytes = 0usize;
         'rows: for (j, r) in right.iter().enumerate() {
+            self.tick()?;
             let mut k = Vec::new();
             for (_, ri, t) in cols {
                 match join_key(&r[*ri], *t) {
@@ -5700,12 +6037,22 @@ impl Eval<'_> {
                     None => continue 'rows,
                 }
             }
-            table.entry(k).or_default().push(j);
+            let mut bytes = std::mem::size_of::<usize>();
+            match table.get_mut(&k) {
+                Some(candidates) => candidates.push(j),
+                None => {
+                    bytes += keys_bytes(&k) + std::mem::size_of::<Vec<usize>>();
+                    table.insert(k, vec![j]);
+                }
+            }
+            table_bytes += bytes;
+            self.charge_bytes(bytes)?;
         }
         let mut out = Vec::new();
         let mut right_matched = vec![false; right.len()];
-        for l in &left {
+        for l in left {
             self.tick()?;
+            let held = row_bytes(&l);
             let k: Option<Vec<Key>> = cols
                 .iter()
                 .map(|(li, _, t)| join_key(&l[*li], *t))
@@ -5722,21 +6069,17 @@ impl Eval<'_> {
                 }
             }
             if keep_left && !matched {
-                self.charge_row(l)?;
-                out.push(l.clone());
+                out.push(l);
+            } else {
+                self.release(held);
             }
             if out.len() > MAX_ROWS {
                 return Err(too_large());
             }
         }
-        if keep_right {
-            for (j, r) in right.into_iter().enumerate() {
-                if !right_matched[j] {
-                    self.charge_row(&r)?;
-                    out.push(r);
-                }
-            }
-        }
+        drop(table);
+        self.release(table_bytes);
+        self.drop_right(right, &right_matched, keep_right, &mut out);
         Ok(out)
     }
 
@@ -5756,29 +6099,40 @@ impl Eval<'_> {
             .ok_or_else(|| PgError::internal("an unbound FROM item"))?;
         let empty = vec![Cell::Null; context.width];
         let base_row = base.unwrap_or(&empty);
-        let place = |values: Row| -> Row {
+        let place = |mut values: Row| -> Row {
+            values.truncate(layout.width);
+            // A factor at the start of rows of nothing else is its own row, widened.
+            if base.is_none() && layout.start == 0 {
+                values.resize(context.width, Cell::Null);
+                return values;
+            }
             let mut row = base_row.clone();
-            for (i, v) in values.into_iter().enumerate().take(layout.width) {
+            for (i, v) in values.into_iter().enumerate() {
                 row[layout.start + i] = v;
             }
             row
         };
         let scope_row = Scope::new(base_row, context.parent);
-        Ok(match (&layout.kind, factor) {
+        let held = self.bytes.get();
+        let rows: Vec<Row> = match (&layout.kind, factor) {
             (FactorKind::Catalog(relation), _) => {
                 let rows = self.source.scan(relation, filter)?;
                 if rows.len() > MAX_ROWS {
                     return Err(too_large());
                 }
                 self.charge(&rows)?;
-                rows.into_iter()
-                    .map(|mut row| {
-                        row.truncate(relation.columns.len());
-                        row.resize(relation.columns.len(), Cell::Null);
-                        row.push(Cell::Int(i64::from(relation.oid)));
-                        place(row)
-                    })
-                    .collect()
+                let mut out = Vec::with_capacity(rows.len());
+                for mut row in rows {
+                    let scanned = row_bytes(&row);
+                    row.truncate(relation.columns.len());
+                    row.resize(relation.columns.len(), Cell::Null);
+                    row.push(Cell::Int(i64::from(relation.oid)));
+                    let row = place(row);
+                    self.charge_row(&row)?;
+                    self.release(scanned);
+                    out.push(row);
+                }
+                out
             }
             (FactorKind::Cte(cte), _) => {
                 let rows = self
@@ -5787,8 +6141,13 @@ impl Eval<'_> {
                     .get(cte)
                     .cloned()
                     .ok_or_else(|| PgError::internal("a CTE that is not evaluated"))?;
-                self.charge(&rows)?;
-                rows.iter().cloned().map(place).collect()
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows.iter() {
+                    let row = place(row.clone());
+                    self.charge_row(&row)?;
+                    out.push(row);
+                }
+                out
             }
             (FactorKind::Derived, TableFactor::Derived { subquery, .. }) => {
                 let rows = if layout.lateral {
@@ -5871,7 +6230,10 @@ impl Eval<'_> {
                 rows.into_iter().map(place).collect()
             }
             _ => return Err(PgError::internal("a FROM item of another kind")),
-        })
+        };
+        // What the factor read to make its rows is dropped.
+        self.settle(held, &rows, 0)?;
+        Ok(rows)
     }
 
     /// The values of a set-returning function at the top of a select list.
@@ -6135,7 +6497,7 @@ impl Eval<'_> {
                 negated,
             } => {
                 let value = self.eval(inner, scope)?;
-                let rows = self.query(subquery, Some(scope))?;
+                let rows = self.subquery(subquery, scope)?;
                 let tuple = matches!(inner.as_ref(), Expr::Tuple(_));
                 let mut found = false;
                 let mut null = value.is_null() && !rows.is_empty();
@@ -6203,7 +6565,7 @@ impl Eval<'_> {
                 match (value.to_text(), pattern.to_text()) {
                     (Some(v), Some(p)) => {
                         let insensitive = matches!(e, Expr::ILike { .. });
-                        Cell::Bool(like_regex(&p, insensitive, escape)?.is_match(&v) != *negated)
+                        Cell::Bool(self.like(&p, insensitive, escape)?.is_match(&v) != *negated)
                     }
                     _ => Cell::Null,
                 }
@@ -6290,7 +6652,7 @@ impl Eval<'_> {
                 Cell::Bool(self.exists(subquery, scope)? != *negated)
             }
             Expr::Subquery(q) => {
-                let rows = self.query(q, Some(scope))?;
+                let rows = self.subquery(q, scope)?;
                 if rows.len() > 1 {
                     return Err(PgError::new(
                         "21000",
@@ -6426,7 +6788,7 @@ impl Eval<'_> {
             }
             return Ok(false);
         }
-        Ok(!self.query(query, Some(parent))?.is_empty())
+        Ok(!self.subquery(query, parent)?.is_empty())
     }
 
     /// A string literal, as a value of the type it takes from where it is.
@@ -6469,7 +6831,7 @@ impl Eval<'_> {
                         op,
                         BinaryOperator::PGRegexNotMatch | BinaryOperator::PGRegexNotIMatch
                     );
-                    Some(regex(&pattern, insensitive)?.is_match(&text) != negated)
+                    Some(self.regex(&pattern, insensitive)?.is_match(&text) != negated)
                 }
                 _ => None,
             },
@@ -6486,7 +6848,7 @@ impl Eval<'_> {
                         op,
                         BinaryOperator::PGNotLikeMatch | BinaryOperator::PGNotILikeMatch
                     );
-                    Some(like_regex(&pattern, insensitive, Some('\\'))?.is_match(&text) != negated)
+                    Some(self.like(&pattern, insensitive, Some('\\'))?.is_match(&text) != negated)
                 }
                 _ => None,
             },
@@ -6817,7 +7179,7 @@ impl Eval<'_> {
         }
         let name = function_name(f)?;
         if let FunctionArguments::Subquery(q) = &f.args {
-            let rows = self.query(q, Some(scope))?;
+            let rows = self.subquery(q, scope)?;
             return Ok(Cell::List(
                 rows.into_iter()
                     .map(|r| r.into_iter().next().unwrap_or(Cell::Null))
@@ -7056,12 +7418,6 @@ fn distinct_on_rows(
         .unzip()
 }
 
-fn distinct(rows: Vec<Row>) -> Vec<Row> {
-    let mut seen = HashSet::new();
-    rows.into_iter()
-        .filter(|row| seen.insert(row.iter().map(key).collect::<Vec<_>>()))
-        .collect()
-}
 
 fn parse_timestamp(text: &str) -> Option<i64> {
     let text = text.trim();
@@ -8511,9 +8867,22 @@ mod tests {
             self.scans
                 .borrow_mut()
                 .push((relation.name.to_string(), filter.clone()));
-            Ok(table(relation.name)
-                .map(|(_, rows)| rows)
-                .unwrap_or_default())
+            // A scan returns only the rows its filter wants, so that a filter that wants too
+            // little loses rows.
+            let Some((columns, rows)) = table(relation.name) else {
+                return Ok(vec![]);
+            };
+            Ok(rows
+                .into_iter()
+                .filter(|row| {
+                    filter.columns.iter().all(|(i, values)| {
+                        let t = columns[*i].1;
+                        join_key(&row[*i], t).is_some_and(|k| {
+                            values.iter().any(|v| join_key(v, t).as_ref() == Some(&k))
+                        })
+                    })
+                })
+                .collect())
         }
 
         fn function_type(&self, name: &str, _args: &[Ty]) -> Option<Ty> {
@@ -9244,6 +9613,171 @@ mod tests {
             ),
             vec![vec![Cell::Int(3)]]
         );
+    }
+
+    #[test]
+    fn a_side_that_a_join_keeps_is_not_read_by_the_keys_of_the_other() {
+        // No row of `l` matches, so every row of `t` is kept, with `l.name` null: the
+        // condition is true of the row of `t` named `a`, which a scan of `t` by the names of
+        // `l` would have lost.
+        assert_eq!(
+            rows(
+                "SELECT r.id FROM (VALUES ('zz')) l(name) RIGHT JOIN t r ON r.name = l.name \
+                 WHERE r.name = coalesce(l.name, 'a')",
+                &[]
+            ),
+            vec![vec![Cell::Int(1)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT r.id FROM (VALUES ('zz')) l(name) FULL JOIN t r ON r.name = l.name \
+                 WHERE r.name = coalesce(l.name, 'b')",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)]]
+        );
+        // A column of the other side is null in the rows the join keeps, so it still selects.
+        let source = fixture();
+        let query = parse(
+            "SELECT r.id FROM (VALUES ('a')) l(name) RIGHT JOIN t r ON true WHERE r.name = l.name",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(1)]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans[0].1.values(1), Some(&[text("a")][..]));
+    }
+
+    #[test]
+    fn outer_joins_read_their_factors_with_what_selects_them() {
+        // The condition of the `WHERE` clause on the first factor is applied before the next is
+        // read, so that it is read with the keys of the rows kept.
+        let source = fixture();
+        let query = parse(
+            "SELECT u.note, t.name FROM (VALUES (1, 'a'), (2, 'b')) v(id, name) \
+             JOIN u ON u.t_id = v.id LEFT JOIN t ON t.id = u.t_id WHERE v.name = 'a' ORDER BY 1",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![text("x"), text("a")], vec![text("y"), text("a")]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans[0].0, "u");
+        assert_eq!(scans[0].1.values(0), Some(&[Cell::Int(1)][..]));
+        drop(scans);
+        // A factor that an inner join selects by a constant is read first, and selects the
+        // factors before it, as SQLAlchemy's columns of a schema join `pg_namespace` last.
+        let source = fixture();
+        let query = parse(
+            "SELECT t.id, u.note FROM t LEFT JOIN u ON u.t_id = t.id \
+             JOIN t AS t2 ON t2.id = t.id WHERE t2.name = 'b'",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(2), Cell::Null]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans[0].0, "t");
+        assert_eq!(scans[0].1.values(1), Some(&[text("b")][..]));
+        assert_eq!(scans[1].0, "t");
+        assert_eq!(scans[1].1.values(0), Some(&[Cell::Int(2)][..]));
+        drop(scans);
+        // Not past a later join that keeps the rows of its side that match none.
+        assert_eq!(
+            rows(
+                "SELECT t.id, t2.id FROM t JOIN t AS t2 ON t2.id = t.id \
+                 RIGHT JOIN (VALUES (9)) w(id) ON true WHERE t2.name IS NULL",
+                &[]
+            ),
+            vec![vec![Cell::Int(3), Cell::Int(3)]]
+        );
+    }
+
+    #[test]
+    fn the_budget_counts_what_a_query_holds_not_what_it_made() {
+        // Each level of the query holds its rows only until the next has made its own.
+        assert_eq!(
+            rows(
+                "SELECT count(*) FROM (SELECT a FROM (SELECT a FROM (SELECT a FROM \
+                 (SELECT a FROM (SELECT a FROM (SELECT a FROM (SELECT a FROM \
+                 generate_series(1, 600000) a) x1) x2) x3) x4) x5) x6) x7",
+                &[]
+            ),
+            vec![vec![Cell::Int(600_000)]]
+        );
+        // What it holds at once is still bounded.
+        assert_eq!(
+            error("SELECT count(*) FROM generate_series(1, 2000) a, generate_series(1, 2000) b"),
+            "54000"
+        );
+    }
+
+    #[test]
+    fn a_sort_stops_when_the_query_is_canceled() {
+        struct Canceled;
+        impl Source for Canceled {
+            fn relation(&self, _: Option<&str>, _: &str) -> Option<RelationRef> {
+                None
+            }
+            fn scan(&self, _: &RelationRef, _: &Filter) -> Result<Vec<Row>, PgError> {
+                Ok(vec![])
+            }
+            fn function_type(&self, _: &str, _: &[Ty]) -> Option<Ty> {
+                None
+            }
+            fn call(&self, name: &str, _: &[Cell], _: &[Ty]) -> Result<Cell, PgError> {
+                Err(undefined_function(name))
+            }
+            fn reg_in(&self, _: Ty, _: &str) -> Result<i64, PgError> {
+                Err(PgError::new(code::UNDEFINED_TABLE, "no"))
+            }
+            fn reg_out(&self, _: Ty, oid: i64) -> String {
+                oid.to_string()
+            }
+            fn check(&self) -> Result<(), PgError> {
+                Err(PgError::canceled())
+            }
+        }
+        let query = parse("SELECT 1").unwrap();
+        let source = Canceled;
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        let eval = Eval {
+            source: &source,
+            bound: &bound,
+            params: &[],
+            ctes: RefCell::new(HashMap::new()),
+            windows: RefCell::new(HashMap::new()),
+            srf: RefCell::new(HashMap::new()),
+            patterns: RefCell::new(HashMap::new()),
+            ticks: Counter::new(0),
+            bytes: Counter::new(0),
+        };
+        let comparisons = Counter::new(0usize);
+        let mut items: Vec<u64> = (0..200_000u64).rev().collect();
+        let error = eval
+            .sort(&mut items, |a, b| {
+                comparisons.set(comparisons.get() + 1);
+                a.cmp(b)
+            })
+            .unwrap_err();
+        assert_eq!(error.code, code::QUERY_CANCELED);
+        assert!(comparisons.get() < 1024, "{}", comparisons.get());
+        // A sort that is not stopped is stable.
+        let mut pairs = vec![(2, 'a'), (1, 'b'), (2, 'c'), (1, 'd'), (0, 'e')];
+        let fixture = fixture();
+        let eval = Eval {
+            source: &fixture,
+            ..eval
+        };
+        eval.sort(&mut pairs, |a, b| a.0.cmp(&b.0)).unwrap();
+        assert_eq!(pairs, vec![(0, 'e'), (1, 'b'), (1, 'd'), (2, 'a'), (2, 'c')]);
     }
 
     #[test]
