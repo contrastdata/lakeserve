@@ -169,6 +169,9 @@ pub(crate) fn run_engine(
         let admission = admission_options(&admission_config, local_cores);
         info!("admission: {admission:?}");
         let admission = Arc::new(Admission::new(admission));
+        // Where the endpoints put table maintenance once they start it, for the metrics.
+        let maintenance =
+            Arc::<lakeserve_spark_connect::maintenance::RunningMaintenance>::default();
         // Where the queries of a coordinator with workers run.
         let placements = clustered.then(Arc::<Placements>::default);
         // Where the endpoints put buffered ingest once they start it, for the metrics.
@@ -181,6 +184,7 @@ pub(crate) fn run_engine(
             &runtimes.handle(),
             metrics_address,
             Some(Served {
+                maintenance: Arc::clone(&maintenance),
                 queries: Arc::clone(&queries),
                 admission: Arc::clone(&admission),
                 placements: placements.clone(),
@@ -225,13 +229,20 @@ pub(crate) fn run_engine(
                 runtime: runtimes.handle(),
                 resources,
                 job_runners: Box::new(job_runners),
+                // Ingest holds a table's publication back while its maintenance is far
+                // behind. The commits of ingest reach maintenance through the server's commit
+                // observers, as every commit of its sessions does, so ingest tells no one.
+                ingest: IngestHooks {
+                    gate: maintenance.gate(),
+                    observer: None,
+                    running: ingest,
+                },
+                maintenance: lakeserve_spark_connect::maintenance::MaintenanceHooks {
+                    running: maintenance,
+                },
                 admission: admission_control(Arc::clone(&admission)),
                 queries,
                 password: None,
-                ingest: IngestHooks {
-                    running: ingest,
-                    ..Default::default()
-                },
             },
             admission,
         };

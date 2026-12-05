@@ -358,6 +358,7 @@ impl Node {
                     }
                 }),
                 iceberg_cache: metadata.iceberg,
+                commit_observers: Arc::default(),
                 file_metadata_cache: metadata.footers,
                 plan_artifacts: artifacts,
                 cardinality_history: metadata.history,

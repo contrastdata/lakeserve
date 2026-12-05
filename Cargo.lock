@@ -4973,6 +4973,7 @@ dependencies = [
  "lakeserve-execution",
  "lakeserve-iceberg",
  "lakeserve-ingest",
+ "lakeserve-maintenance",
  "lakeserve-memory",
  "lakeserve-plan",
  "lakeserve-session",

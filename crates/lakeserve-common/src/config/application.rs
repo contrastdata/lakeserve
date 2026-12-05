@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub optimizer: OptimizerConfig,
     pub spark: SparkConfig,
     pub iceberg: IcebergConfig,
+    pub maintenance: MaintenanceConfig,
     pub telemetry: TelemetryConfig,
     pub ingest: IngestConfig,
     /// Settings of every session, by their dotted keys.
@@ -110,6 +111,7 @@ impl AppConfig {
         for catalog in &self.catalog.list {
             catalog.validate()?;
         }
+        self.maintenance.validate(&self.catalog)?;
         if self.spark.max_sessions == 0 {
             return Err(CommonError::invalid(
                 "spark.max_sessions must be positive, such as 1024",
@@ -847,6 +849,91 @@ pub struct IcebergSizedCacheConfig {
     pub size_limit: Option<u64>,
 }
 
+/// Automatic maintenance of Iceberg tables: which tables the coordinator compacts and expires
+/// the snapshots of in the background, and the thresholds and pace of that work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    pub enabled: bool,
+    pub catalogs: Vec<String>,
+    pub max_concurrent_jobs: usize,
+    pub sweep_interval_ms: u64,
+    pub idle_recheck_interval_secs: u64,
+    pub min_check_interval_ms: u64,
+    pub backoff_base_ms: u64,
+    pub backoff_max_secs: u64,
+    pub shutdown_grace_secs: u64,
+    pub l0_soft_files: u32,
+    pub hard_small_files: u32,
+    pub max_rewrite_files: u32,
+    pub max_rewrite_bytes: u64,
+    pub delete_ratio_percent: u8,
+    pub delete_file_threshold: u32,
+    pub settle_after_secs: u64,
+    pub snapshot_max_age_secs: u64,
+    pub max_snapshots: u32,
+    pub snapshot_grace_secs: u64,
+    pub soft_expirable_snapshots: u32,
+}
+
+impl MaintenanceConfig {
+    /// The catalogs of `catalog` whose tables are maintained, each with whether its tables
+    /// are maintained unless they opt out (an `iceberg_local` catalog) or only if they opt in.
+    pub fn scope(&self, catalog: &CatalogConfig) -> Vec<(String, bool)> {
+        let local = |name: &str| {
+            catalog.list.iter().any(|configured| {
+                matches!(configured, CatalogType::IcebergLocal { name: known, .. } if known == name)
+            })
+        };
+        if self.catalogs.is_empty() {
+            return catalog
+                .list
+                .iter()
+                .filter_map(|configured| match configured {
+                    CatalogType::IcebergLocal { name, .. } => Some((name.clone(), true)),
+                    _ => None,
+                })
+                .collect();
+        }
+        self.catalogs
+            .iter()
+            .map(|name| (name.clone(), local(name)))
+            .collect()
+    }
+
+    fn validate(&self, catalog: &CatalogConfig) -> CommonResult<()> {
+        for name in &self.catalogs {
+            if !catalog.list.iter().any(|known| known.name() == name) {
+                return Err(CommonError::invalid(format!(
+                    "maintenance.catalogs names {name}, which is not a catalog of catalog.list"
+                )));
+            }
+        }
+        let positive = [
+            ("max_concurrent_jobs", self.max_concurrent_jobs as u64),
+            ("sweep_interval_ms", self.sweep_interval_ms),
+            (
+                "idle_recheck_interval_secs",
+                self.idle_recheck_interval_secs,
+            ),
+            ("backoff_base_ms", self.backoff_base_ms),
+            ("backoff_max_secs", self.backoff_max_secs),
+            ("max_rewrite_bytes", self.max_rewrite_bytes),
+            ("max_snapshots", u64::from(self.max_snapshots)),
+            (
+                "soft_expirable_snapshots",
+                u64::from(self.soft_expirable_snapshots),
+            ),
+        ];
+        if let Some((key, _)) = positive.iter().find(|(_, value)| *value == 0) {
+            return Err(CommonError::invalid(format!(
+                "maintenance.{key} must be positive"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
@@ -1221,5 +1308,38 @@ mod tests {
         assert!(load_with_file("empty", &catalog(r#"warehouse = " ""#)).is_err());
         let stale = catalog(r#"warehouse = "/tmp/warehouse", table_revalidate_secs = 900"#);
         assert!(load_with_file("stale_local", &stale).is_err());
+    }
+
+    #[test]
+    fn maintenance_is_off_and_covers_the_local_catalogs_unless_it_names_others() {
+        let config = AppConfig::load(None).unwrap();
+        assert!(!config.maintenance.enabled);
+        assert_eq!(config.maintenance.snapshot_max_age_secs, 5 * 24 * 60 * 60);
+        assert_eq!(config.maintenance.max_snapshots, 500);
+        assert!(config.maintenance.scope(&config.catalog).is_empty());
+
+        let catalogs = r#"catalog.list = [
+            { type = "iceberg_local", name = "local", warehouse = "/tmp/warehouse" },
+            { type = "memory", name = "scratch", initial_database = ["default"] },
+        ]"#;
+        let config = load_with_file("maintenance", catalogs).unwrap();
+        assert_eq!(
+            config.maintenance.scope(&config.catalog),
+            [("local".to_string(), true)]
+        );
+        let listed = format!("{catalogs}\nmaintenance.catalogs = [\"scratch\", \"local\"]");
+        let config = load_with_file("maintenance_listed", &listed).unwrap();
+        assert_eq!(
+            config.maintenance.scope(&config.catalog),
+            [("scratch".to_string(), false), ("local".to_string(), true)]
+        );
+        let unknown = format!("{catalogs}\nmaintenance.catalogs = [\"lake\"]");
+        let error = load_with_file("maintenance_unknown", &unknown).unwrap_err();
+        assert!(
+            error.to_string().contains("maintenance.catalogs"),
+            "{error}"
+        );
+        let zero = format!("{catalogs}\nmaintenance.max_snapshots = 0");
+        assert!(load_with_file("maintenance_zero", &zero).is_err());
     }
 }

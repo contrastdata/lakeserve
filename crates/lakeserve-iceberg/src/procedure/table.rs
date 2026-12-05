@@ -2,7 +2,9 @@ use datafusion::common::{Result, plan_err};
 use datafusion::execution::TaskContext;
 use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
 use lakeserve_source::datasource::{OptionLayer, SourceInfo};
-use lakeserve_source::lakeprocedure::{LakeProcedureCall, LakeProcedureExecutionTarget};
+use lakeserve_source::lakeprocedure::{
+    LakeProcedureAccess, LakeProcedureCall, LakeProcedureExecutionTarget,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog_support::commit::{CatalogTableInfo, IcebergCatalogCommitCoordinator};
@@ -83,6 +85,19 @@ impl ProcedureTable {
             );
         }
         validate_iceberg_lakehouse_storage_access(Some(context))
+    }
+
+    /// The table's name in its catalog and its location, if `call` is of a procedure that
+    /// commits to the table: what the observers of the server's commits are told once it ran.
+    pub(crate) fn observed_commit(
+        &self,
+        call: &LakeProcedureCall,
+    ) -> Option<(Vec<String>, String)> {
+        let procedure = &call.invocation.procedure;
+        let commits = procedure.access == LakeProcedureAccess::MetadataCommit
+            && !procedure.name.eq_ignore_ascii_case("remove_orphan_files");
+        let table = self.lakehouse_table.as_ref()?.catalog_table().to_vec();
+        commits.then(|| (table, self.table_location.clone()))
     }
 
     pub(crate) async fn table_url(&self) -> Result<url::Url> {

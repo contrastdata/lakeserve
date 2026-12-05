@@ -179,6 +179,7 @@ where
         runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
         resources: Default::default(),
         job_runners: Box::new(LocalJobs),
+        maintenance: Default::default(),
         admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
         queries: Arc::default(),
         password: None,

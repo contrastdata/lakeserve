@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_stream;
@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::entrypoint::AdmissionControl;
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
 use crate::executor::ExecutorMetadata;
+use crate::maintenance::MaintenanceService;
 use crate::proto::expression::udf_kind;
 use crate::query_events::{Execution, QueryCounters};
 use crate::service;
@@ -39,6 +40,8 @@ pub struct SparkConnectServer {
     session_manager: SessionManager,
     admission: AdmissionControl,
     queries: Arc<QueryCounters>,
+    /// Table maintenance, once the server has started it.
+    maintenance: OnceLock<Arc<MaintenanceService>>,
 }
 
 impl SparkConnectServer {
@@ -51,7 +54,19 @@ impl SparkConnectServer {
             session_manager,
             admission,
             queries,
+            maintenance: OnceLock::new(),
         }
+    }
+
+    /// Table maintenance, if the server runs it.
+    pub(crate) fn maintenance(&self) -> Option<&Arc<MaintenanceService>> {
+        self.maintenance.get()
+    }
+
+    /// Makes the server's table maintenance known to its HTTP endpoint. Only the first call
+    /// has an effect.
+    pub(crate) fn set_maintenance(&self, maintenance: Arc<MaintenanceService>) {
+        let _ = self.maintenance.set(maintenance);
     }
 
     /// Runs the SQL statement `sql` in a session as one execution, which cannot be reattached: a

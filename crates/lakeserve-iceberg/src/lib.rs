@@ -17,12 +17,14 @@
 mod bloom_workload;
 pub mod cache;
 pub(crate) mod catalog_support;
+pub mod commit_observer;
 pub mod datasource;
 pub mod ddl;
 mod equality_schema;
 pub mod error;
 pub mod io;
 pub mod lake_source;
+pub mod live_files;
 pub mod logical;
 pub(crate) mod metadata_relation;
 pub mod operation_metrics;

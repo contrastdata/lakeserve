@@ -10,6 +10,7 @@ SQL over HTTP. To try it, follow the quickstart in the [README](../README.md), o
 |---|---|
 | [Local database](local-database.md) | `lakeserve start` on one machine: tables, cache, web UI, running in the background. |
 | [Deploying](deploying.md) | A coordinator and workers: hosts, roles, running them, proxies. |
+| [Automatic table maintenance](maintenance.md) | Compaction and snapshot expiry in the background: which tables, what runs, what it costs, how to turn it off. |
 | [Catalogs and storage](catalogs.md) | Glue, Iceberg REST and local catalogs, credentials, table freshness. |
 | [Block cache and spill files](block-cache.md) | Where table data is cached and queries spill, and how much disk they take. |
 | [Capacity and overload](capacity.md) | Memory, admission, queueing and CPU sharing. |

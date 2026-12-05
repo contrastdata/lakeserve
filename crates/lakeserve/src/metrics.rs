@@ -62,6 +62,8 @@ pub(crate) struct Metrics {
 /// What a coordinator serves: the queries it answered, the admission they passed and, with
 /// workers, where they ran.
 pub(crate) struct Served {
+    /// Table maintenance, once the endpoints have started it.
+    pub maintenance: Arc<lakeserve_spark_connect::maintenance::RunningMaintenance>,
     pub queries: Arc<QueryCounters>,
     pub admission: Arc<Admission>,
     pub placements: Option<Arc<Placements>>,
@@ -76,6 +78,9 @@ impl Metrics {
         self.render_counters(&mut out);
         self.render_gauges(&mut out);
         if let Some(served) = &self.served {
+            if let Some(maintenance) = served.maintenance.get() {
+                render_maintenance(&mut out, maintenance);
+            }
             render_queries(&mut out, &served.queries);
             render_admission(&mut out, &served.admission);
             if let Some(placements) = &served.placements {
@@ -734,6 +739,55 @@ fn reuse_gauges(
             stats.map(|stats| stats.limit_bytes),
         ),
     ]
+}
+
+/// What table maintenance did, all tables together, and what its tables owe now.
+fn render_maintenance(
+    out: &mut String,
+    maintenance: &lakeserve_spark_connect::maintenance::MaintenanceService,
+) {
+    for (name, help, value) in maintenance.counters() {
+        let name = format!("lakeserve_maintenance_{name}_total");
+        write_metric(out, "counter", &name, help, value);
+    }
+    let status = maintenance.status();
+    let sum = |value: fn(&lakeserve_spark_connect::maintenance::TableStatus) -> u64| -> u64 {
+        status.tables.iter().map(value).sum()
+    };
+    for (name, help, value) in [
+        (
+            "lakeserve_maintenance_tables",
+            "Tables under automatic maintenance.",
+            status.tables.len() as u64,
+        ),
+        (
+            "lakeserve_maintenance_running",
+            "Tables whose state is being read or whose maintenance action is running.",
+            status.running as u64,
+        ),
+        (
+            "lakeserve_maintenance_hard_pressure_tables",
+            "Tables whose debt is past a hard threshold, which holds ingest back.",
+            sum(|table| u64::from(table.pressure.as_str() == "hard")),
+        ),
+        (
+            "lakeserve_maintenance_failing_tables",
+            "Tables whose last state read or action failed and is being retried.",
+            sum(|table| u64::from(table.consecutive_failures > 0)),
+        ),
+        (
+            "lakeserve_maintenance_small_files",
+            "Data files below full size at the last read of each table.",
+            sum(|table| table.debt.map_or(0, |debt| debt.small_files())),
+        ),
+        (
+            "lakeserve_maintenance_snapshots",
+            "Snapshots at the last read of each table.",
+            sum(|table| table.debt.map_or(0, |debt| debt.snapshots)),
+        ),
+    ] {
+        write_metric(out, "gauge", name, help, value);
+    }
 }
 
 /// Writes one metric of `kind` (counter or gauge) with its help text.

@@ -44,6 +44,7 @@ use crate::catalog_support::commit::{
     CatalogCommitOutcome, CatalogTableInfo, IcebergCatalogCommitCoordinator,
     IcebergCatalogCommitMode, catalog_requirements,
 };
+use crate::commit_observer::{CommitObservers, TableCommit, TableCommitKind, qualified};
 use crate::io::StoreContext;
 use crate::lake_source::{
     catalog_managed_iceberg_from_properties, metadata_location_from_properties,
@@ -1087,6 +1088,7 @@ impl ExecutionPlan for IcebergCommitExec {
             let mut statement = CommitStatement::new(snapshot_id)
                 .with_metadata_cache(IcebergMetadataCache::of(context.session_config()).ok());
             let mut written = Vec::new();
+            let mut observed = None;
             let result = async {
             let object_store = get_object_store_from_context(&context, &table_url)?;
             let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
@@ -1140,6 +1142,11 @@ impl ExecutionPlan for IcebergCommitExec {
             })?;
 
             let skip_empty_commit = commit_meta.skip_empty_commit;
+            observed = Some(ObservedCommit::new(
+                commit_meta.lakehouse_table.as_ref().or(lakehouse_table.as_ref()),
+                &added_data_files,
+                &added_delete_files,
+            ));
             let mut removed_data_file_paths = planned_removed_data_file_paths;
             let mut removed_delete_files = Vec::new();
             let replaced_delete_file_paths = commit_meta.replaced_delete_file_paths;
@@ -2047,6 +2054,9 @@ impl ExecutionPlan for IcebergCommitExec {
                     {
                         jobs.runner().written(written);
                     }
+                    if let Some(observed) = observed.filter(|_| statement.published()) {
+                        observed.notify(&context, &table_url, snapshot_update_kind);
+                    }
                 }
                 Err(_) => statement.abandon().await,
             }
@@ -2086,6 +2096,53 @@ fn written_files(store: &StoreContext, table_url: &Url, files: &[DataFile]) -> V
             })
         })
         .collect()
+}
+
+/// What the observers of the server's commits are told of a commit, once it is in the table.
+struct ObservedCommit {
+    table: Option<Vec<String>>,
+    added_data_files: u64,
+    added_data_bytes: u64,
+    added_delete_files: u64,
+}
+
+impl ObservedCommit {
+    fn new(
+        table: Option<&LakehouseExecutionContext>,
+        data_files: &[DataFile],
+        delete_files: &[DataFile],
+    ) -> Self {
+        Self {
+            table: table.map(|context| context.catalog_table().to_vec()),
+            added_data_files: data_files.len() as u64,
+            added_data_bytes: data_files
+                .iter()
+                .map(|file| file.file_size_in_bytes())
+                .sum(),
+            added_delete_files: delete_files.len() as u64,
+        }
+    }
+
+    fn notify(&self, context: &TaskContext, table_url: &Url, kind: SnapshotUpdateKind) {
+        let session_id = context.session_id();
+        let table = self
+            .table
+            .as_deref()
+            .map(|table| qualified(context.session_config(), table));
+        let commit = TableCommit {
+            table: table.as_deref(),
+            location: table_url.as_str(),
+            kind: match kind {
+                SnapshotUpdateKind::RewriteDataFiles => TableCommitKind::Rewrite,
+                _ => TableCommitKind::Write,
+            },
+            added_data_files: self.added_data_files,
+            added_data_bytes: self.added_data_bytes,
+            added_delete_files: self.added_delete_files,
+            session_id: session_id.as_str(),
+        };
+        CommitObservers::notify(context.session_config(), &commit);
+    }
 }
 
 /// What a commit added, and the time it took once the writers finished.

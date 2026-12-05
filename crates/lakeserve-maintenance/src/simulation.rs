@@ -20,8 +20,8 @@
 //!   every bucket. Buckets that are not ready are then merged early, which costs more: 3.9
 //!   in the stream here;
 //! - full files are rewritten only once deletes pass a threshold;
-//! - snapshots stay within the commits of `snapshot_max_age`, appends and passes together,
-//!   plus `soft_expirable_snapshots`.
+//! - snapshots stay within `max_snapshots`, or the commits of `snapshot_grace` (appends and
+//!   passes together) where those are more, plus `soft_expirable_snapshots`.
 
 #![expect(clippy::unwrap_used)]
 
@@ -332,8 +332,8 @@ fn check_invariants(name: &str, stream: &Stream, report: &Report) {
         "{name}: full files were rewritten without deletes"
     );
 
-    let max_age_commits = config.snapshot_max_age.as_secs();
-    let snapshot_bound = max_age_commits * (1 + stream.passes_per_commit)
+    let grace_commits = config.snapshot_grace.as_secs() * (1 + stream.passes_per_commit);
+    let snapshot_bound = grace_commits.max(u64::from(config.max_snapshots))
         + u64::from(config.soft_expirable_snapshots)
         + report.forced_passes
         + 2;

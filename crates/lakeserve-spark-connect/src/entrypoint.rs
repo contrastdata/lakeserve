@@ -48,6 +48,9 @@ pub struct ServerServices {
     pub resources: ServerResources,
     /// Creates the job runner of each session.
     pub job_runners: Box<dyn SessionJobRunnerFactory>,
+    /// Where table maintenance is found once the server has started it, which it does when
+    /// `maintenance.enabled` is set.
+    pub maintenance: crate::maintenance::MaintenanceHooks,
     pub admission: AdmissionControl,
     pub queries: Arc<QueryCounters>,
     /// The password clients must present, if any.
@@ -71,6 +74,7 @@ where
         runtime,
         resources,
         job_runners,
+        maintenance,
         admission,
         queries,
         password,
@@ -79,6 +83,10 @@ where
     // Both endpoints share one authenticator, so that they share its accepted password and its
     // count of attempts.
     let authenticator = password.map(Authenticator::new).transpose()?.map(Arc::new);
+    // What table maintenance takes from the configuration and the resources, which the
+    // sessions are given whole.
+    let settings = Arc::clone(&config);
+    let commit_observers = Arc::clone(&resources.commit_observers);
     let grace = Duration::from_secs(config.spark.shutdown_grace_secs);
     let mut system = ActorSystem::new();
     let session_manager = create_spark_session_manager(
@@ -110,6 +118,21 @@ where
             }
         })
     });
+    // Table maintenance works through the sessions, and the HTTP endpoint finds it in the
+    // server.
+    let maintenance = if settings.maintenance.enabled {
+        let service = crate::maintenance::MaintenanceService::start(
+            &settings.maintenance,
+            &settings.catalog,
+            session_manager.clone(),
+            &commit_observers,
+            &maintenance,
+        )?;
+        server.set_maintenance(Arc::clone(&service));
+        Some(service)
+    } else {
+        None
+    };
     let result = {
         let service = SparkConnectServiceServer::from_arc(server)
             // The original Spark Connect server seems to have configuration for inbound (decoding) message size only.
@@ -170,6 +193,10 @@ where
         };
         result.map_err(|e| std::io::Error::other(e.to_string()))
     };
+    // A maintenance action that runs is given its time to commit while the sessions still run.
+    if let Some(maintenance) = maintenance {
+        maintenance.shutdown().await;
+    }
     if let Some(http) = http {
         http.abort();
     }

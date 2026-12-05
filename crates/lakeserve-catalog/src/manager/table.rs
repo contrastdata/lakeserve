@@ -32,6 +32,14 @@ impl ResolvedCatalogTableReference {
     pub fn catalog(&self) -> &str {
         &self.catalog
     }
+
+    /// The catalog, the levels of the database and the table.
+    pub fn name(&self) -> Vec<String> {
+        let mut name = vec![self.catalog.to_string(), self.database.head.to_string()];
+        name.extend(self.database.tail.iter().map(|level| level.to_string()));
+        name.push(self.table.to_string());
+        name
+    }
 }
 
 /// What a session did to a table.

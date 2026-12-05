@@ -436,6 +436,9 @@ async fn respond(endpoints: Endpoints<'_>, request: Request<Incoming>) -> Respon
         (&Method::POST, "/v1/query") => query(endpoints.server, request).await,
         (&Method::POST, "/v1/ingest") => crate::ingest::http::post(endpoints.ingest, request).await,
         (&Method::GET, "/v1/ingest") => crate::ingest::http::get(endpoints.ingest),
+        (&Method::GET, "/v1/maintenance") => {
+            crate::maintenance::http::get(endpoints.server.maintenance().map(Arc::as_ref))
+        }
         _ => response(StatusCode::NOT_FOUND, "text/plain", "not found\n"),
     }
 }

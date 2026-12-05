@@ -126,6 +126,11 @@ impl Table {
         &self.metadata
     }
 
+    /// The table's metadata, shared with the cache it was loaded through.
+    pub fn shared_metadata(&self) -> Arc<TableMetadata> {
+        Arc::clone(&self.metadata)
+    }
+
     /// Return the metadata file used to load this table.
     pub fn metadata_location(&self) -> &str {
         &self.metadata_location

@@ -21,6 +21,7 @@ lakeserve-ingest = { path = "../lakeserve-ingest" }
 lakeserve-plan = { path = "../lakeserve-plan" }
 lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 lakeserve-session = { path = "../lakeserve-session" }
+lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 
 thiserror = { workspace = true }
 tokio = { workspace = true }
