@@ -131,6 +131,14 @@ publication by design), rollbacks and other writers of `lakeserve.ingest.sequenc
 REST and Glue catalogs, object stores, background maintenance (not wired on this branch), and
 compressed bodies beyond their `415`.
 
+A known failure, open when this was written: on a table with
+`write.metadata.delete-after-commit.enabled`, a statement that runs while ingest commits (a `MERGE`
+or `rewrite_data_files` of a few seconds) can fail with a bare `No such file or directory (os error
+2)`: during its execution it reads the metadata file of the version it started from, which the clean-up
+after later commits deleted. `--avoid metadata_cleanup` leaves the property out. And `rewrite_data_files` of a partitioned table
+of large strings can run out of memory (`memory.limit` 6 GiB, about 3.4 GiB held by its writers for
+a table of 100 MB); the run notes it and goes on.
+
 Behaviour the suite models instead of failing on: for about a second after `DROP TABLE` (the name
 cache of ingest), a request for the name can still be acknowledged into the dropped table's
 journal, whose rows are then discarded. Such requests count as unanswered, and

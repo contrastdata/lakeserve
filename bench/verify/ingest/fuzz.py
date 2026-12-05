@@ -553,7 +553,7 @@ class Fuzz:
             properties["commit.manifest.min-count-to-merge"] = str(rng.choice([2, 5, 100]))
         if rng.random() < 0.2:
             properties["write.distribution-mode"] = rng.choice(["none", "hash", "range"])
-        if rng.random() < 0.3:
+        if rng.random() < 0.3 and "metadata_cleanup" not in self.args.avoid:
             properties["write.metadata.previous-versions-max"] = str(rng.choice([2, 10]))
             properties["write.metadata.delete-after-commit.enabled"] = "true"
         listed = ", ".join(f"'{k}' = '{v}'" for k, v in properties.items())
@@ -1299,7 +1299,8 @@ def main():
     parser.add_argument("--max-rows", type=int, default=1_500_000, help="a table above this gets wide deletes")
     parser.add_argument("--memory", type=int, default=6, help="the server's memory.limit in GiB")
     parser.add_argument("--avoid", type=lambda text: set(text.split(",")), default=set(),
-                        help="kinds of event to leave out, such as disk_full or drop_create")
+                        help="kinds of event to leave out, such as disk_full or drop_create, or "
+                             "metadata_cleanup: no table deletes its old metadata files")
     parser.add_argument("--data", help="scratch directory of the run; a temporary one unless given")
     parser.add_argument("--keep", action="store_true", help="keep the data directory of a passing run")
     parser.add_argument("--json", action="store_true", help="print the record as one line of JSON at the end")
