@@ -1046,7 +1046,8 @@ mod tests {
     fn password_files_carry_the_scram_verifier_of_their_own_password_only() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("password");
-        let password = cheap("secret");
+        // Read back, a password file must name the iterations a new password gets.
+        let password = Password::new("secret").unwrap();
         write_password_files(&file, &password).unwrap();
         assert_eq!(scram_file(&file), dir.path().join("password.scram"));
         let read = read_password_files(&file).unwrap();
@@ -1076,11 +1077,11 @@ mod tests {
 
         // A verifier left from another password is refused, not used.
         std::fs::remove_file(&file).unwrap();
-        write_password_files(&file, &cheap("secret")).unwrap();
+        write_password_files(&file, &Password::new("secret").unwrap()).unwrap();
         let stale = std::fs::read_to_string(scram_file(&file)).unwrap();
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_file(scram_file(&file)).unwrap();
-        write_password_files(&file, &cheap("rotated")).unwrap();
+        write_password_files(&file, &Password::new("rotated").unwrap()).unwrap();
         std::fs::write(scram_file(&file), stale).unwrap();
         let error = read_password_files(&file).err().unwrap();
         assert!(error.contains("another password"), "{error}");
