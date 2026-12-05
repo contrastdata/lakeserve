@@ -384,6 +384,9 @@ async fn handle(
             let _ = tokio::time::timeout(STARTUP_TIMEOUT, connection.flush()).await;
         }
     }
+    // The client learns at once that the connection is over, as PostgreSQL's backend closes its
+    // socket after its last message, before the session is cleaned up.
+    let _ = tokio::time::timeout(Duration::from_secs(1), connection.writer.shutdown()).await;
     reading.abort();
     shared.unregister(pid);
     // The portals hold the executions they stream, which end as they are dropped.
