@@ -21,7 +21,11 @@ exist (libpq names it when the client gives none). Any other database that does 
 refused with `3D000`.
 
 Each connection is one Lakeserve session: what `USE`, `SET` and temporary views change lasts
-until it closes.
+until it closes. The connection holds its session open: neither `spark.session_timeout_secs` nor
+`spark.max_sessions` closes the session of an open connection, so open PostgreSQL connections
+count against `spark.max_sessions`, and a connection is refused with `53300` when no session can
+be created for it. If the session is closed anyway, as when a Spark Connect client releases it,
+the connection ends with `FATAL 57P01`; connection pools discard such a connection.
 
 | Client | Notes |
 |---|---|
@@ -38,19 +42,30 @@ needs `--password-file` (or `--no-password` behind something that authenticates 
 [Passwords](cli.md#passwords).
 
 With a password, clients authenticate with SCRAM-SHA-256, which every maintained PostgreSQL
-client supports and which never sends the password. Failed attempts are throttled together with
-the other endpoints' and refused with `28P01`.
+client supports and which never sends the password. Failed proofs are throttled together with the
+other endpoints' attempts and refused with `28P01`; the limit is checked as each proof is
+verified, so concurrent attempts cannot exceed it. A successful login does not count against it,
+and neither does an exchange abandoned before its proof. An authorization identity (`a=` in the
+GS2 header) and mandatory SCRAM extensions (`m=`) are refused with `0A000`; a message that repeats
+an attribute or breaks RFC 5802's grammar, with `08P01`.
+
+SCRAM checks clients against a verifier of its own, which Lakeserve writes beside the password
+file as `<password file>.scram` (`DIR/password.scram` for `lakeserve start`) whenever it creates
+a password: PostgreSQL's `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>` in base64,
+with a salt of its own and PostgreSQL's 4,096 iterations, followed by a line that names the
+password file it belongs to. PostgreSQL drivers refuse more than 100,000 iterations (tokio-postgres,
+node-postgres and pgJDBC by default), which is why the verifier does not reuse the password file's
+600,000. Neither file can be used to log in without the password, but a copy of either allows
+guessing it offline; the SCRAM file does so faster, as PostgreSQL's own verifiers do. Both are
+mode `0600`. A password file written by an earlier version has no SCRAM file: the server then
+logs a warning at startup and refuses PostgreSQL SCRAM logins with `28000` until the password is
+written again with `lakeserve password --file FILE` (delete both files first). A SCRAM file that
+was written for another password is refused at startup.
 
 | Setting | Default | Meaning | Status |
 |---|---|---|---|
-| `pg.password_auth` | `scram` | `scram` for SCRAM-SHA-256; `password` to take the password in clear, for old clients without SCRAM. Use `password` only with TLS. | Experimental |
+| `pg.password_auth` | `scram` | `scram` for SCRAM-SHA-256; `password` to take the password in clear and check it against the password file, for old clients without SCRAM or a password file without a SCRAM file. Use `password` only with TLS. | Experimental |
 | `pg.max_connections` | `256` | The most PostgreSQL connections open at once; more are refused with `53300`. | Experimental |
-
-> **The password file is a credential for PostgreSQL clients.** SCRAM's server key is derived from
-> the same PBKDF2-SHA256 hash that the password file holds, so anyone who can read that file can
-> authenticate over PostgreSQL without knowing the password. Keep it readable by the server's
-> user only, as `lakeserve password` and `lakeserve start` create it, or set
-> `pg.password_auth = "password"` to check the password itself, over TLS.
 
 SCRAM with channel binding (`SCRAM-SHA-256-PLUS`) is not offered; libpq's default,
 `channel_binding=prefer`, connects without it.
@@ -61,6 +76,11 @@ For TLS, give a certificate chain and its private key in PEM files:
 lakeserve start --pg-tls-cert server.crt --pg-tls-key server.key
 psql "postgres://db.example.com:15432/default?sslmode=verify-full"
 ```
+
+The server reads the certificate and key when it starts: restart it after renewing them.
+`lakeserve install` keeps the paths it is given as they are, symbolic links included, so a
+certificate renewed behind a link (as Certbot's `live/` links are) is the one loaded at the
+restart.
 
 The endpoint accepts TLS after an `SSLRequest`, and directly (`sslnegotiation=direct`, libpq 17)
 from clients that name the `postgresql` ALPN protocol. Without a certificate it answers
@@ -156,6 +176,11 @@ A cancel request (`Ctrl-C` in `psql`, `pg_cancel_backend`-style client calls) st
 that the connection runs and fails it with `57014`. A cancelled write may still commit if it was
 already committing, as with any write that stops partway; see
 [Consistency and durability](consistency.md).
+
+When the server stops (SIGINT or SIGTERM), the endpoint takes no more connections and lets the
+statements that run finish for `spark.shutdown_grace_secs`, as Spark Connect and HTTP do; it then
+interrupts the rest and closes every connection with `FATAL 57P01`. See
+[stopping](cli.md#stopping).
 
 ## Types
 

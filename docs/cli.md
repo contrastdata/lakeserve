@@ -77,6 +77,7 @@ environment override:
 | `DIR/spill/` | Query spill files, unless `runtime.temporary_files.paths` names other directories. |
 | `DIR/warehouse/` | The Iceberg tables of catalog `local`. Sessions start in the database `DIR/warehouse/default/`. |
 | `DIR/password` | A salted PBKDF2-HMAC-SHA256 hash of the password, mode `0600`. Created only as [Passwords](#passwords) describes. |
+| `DIR/password.scram` | The SCRAM-SHA-256 verifier of the same password, for PostgreSQL clients, mode `0600`. Created with `DIR/password`; see [PostgreSQL authentication](postgres.md#authentication-and-tls). |
 
 ## `lakeserve install`
 
@@ -146,11 +147,14 @@ worker of another build.
 ## `lakeserve password`
 
 Writes a password file for `lakeserve coordinator --password-file`, in the same form and mode
-(`0600`) as `start`'s `DIR/password`.
+(`0600`) as `start`'s `DIR/password`, and beside it `FILE.scram`, the SCRAM-SHA-256 verifier that
+PostgreSQL clients authenticate against (see
+[PostgreSQL authentication](postgres.md#authentication-and-tls)). Keep the two files together; the
+server reads `FILE.scram` from beside `--password-file`.
 
 | Flag | Default | Meaning | Status |
 |---|---|---|---|
-| `--file FILE` | required | The file to write. It must not exist; delete it first to change the password. | Stable |
+| `--file FILE` | required | The file to write. It must not exist; delete it and `FILE.scram` first to change the password. An old `FILE.scram` without `FILE` is replaced. | Stable |
 
 The password comes from `LAKESERVE_PASSWORD`, else from a terminal prompt. See
 [Passwords](#passwords) for the rules.
@@ -262,10 +266,14 @@ front of it authenticates clients. Loopback addresses are `127.0.0.0/8` and `::1
 - The server refuses at startup a password file in another form than `lakeserve password` writes,
   such as a single SHA-256 (`sha256:<salt>:<digest>`), or with fewer than 600,000 or more than
   10,000,000 iterations. Write it again with `lakeserve password --file FILE`.
+- Every password Lakeserve creates also gets `FILE.scram`, the SCRAM-SHA-256 verifier for
+  PostgreSQL clients. A password file without one, written by an earlier version, still works for
+  Spark Connect and HTTP, but PostgreSQL SCRAM logins are refused until the password is written
+  again. A `FILE.scram` written for another password is refused at startup.
 - A password must be non-empty printable ASCII, with no space at either end, because headers and
   gRPC metadata cannot carry more. Other passwords are refused when the file is created.
 - `LAKESERVE_PASSWORD` is read only when a file is created. To change the password, delete the
-  file.
+  file and its `.scram` file.
 - The password protects the Spark Connect and HTTP endpoints, not the metrics endpoint or the gRPC
   health service. A server with a password does not serve gRPC reflection. There is no TLS.
 - Repeated wrong passwords are rate limited (HTTP `429`, gRPC `UNAVAILABLE`); see
@@ -296,6 +304,7 @@ with the default `mimalloc` feature. mimalloc reads its other `MIMALLOC_` option
 
 ## Stopping
 
-On SIGINT or SIGTERM, a server stops accepting connections and lets running executions continue
-for `spark.shutdown_grace_secs` (5 seconds). It then interrupts the rest and waits up to 10 more
-seconds for failed writes to clean up before exiting.
+On SIGINT or SIGTERM, a server stops accepting connections on every endpoint and lets running
+executions continue for `spark.shutdown_grace_secs` (5 seconds), whether Spark Connect, HTTP or
+PostgreSQL started them. It then interrupts the rest, closes PostgreSQL connections, and waits up
+to 10 more seconds for failed writes to clean up before exiting.

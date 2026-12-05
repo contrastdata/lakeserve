@@ -17,8 +17,10 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::session::activity::SessionLease;
+use lakeserve_session::error::SessionError;
 use lakeserve_spark_connect::auth::{Authenticator, Verdict, too_many_attempts};
-use lakeserve_spark_connect::entrypoint::Endpoint;
+use lakeserve_spark_connect::entrypoint::{Endpoint, EndpointShutdown};
 use lakeserve_spark_connect::server::SparkConnectServer;
 use lakeserve_spark_connect::spark::connect::execute_plan_response::{
     ResponseType, SqlCommandResult,
@@ -103,7 +105,9 @@ impl Default for PgEndpoint {
 
 /// The endpoint on `listener`, for the server to serve with its sessions and password.
 pub fn endpoint(listener: TcpListener, config: PgEndpoint) -> Endpoint {
-    Box::new(move |server, authenticator| Box::pin(serve(listener, server, authenticator, config)))
+    Box::new(move |server, authenticator, shutdown| {
+        Box::pin(serve(listener, server, authenticator, config, shutdown))
+    })
 }
 
 /// What the connections of an endpoint share.
@@ -116,6 +120,8 @@ struct Shared {
     backends: Mutex<HashMap<i32, Arc<Backend>>>,
     /// When the endpoint started, in microseconds since the epoch.
     started: i64,
+    /// Cancelled when the server closes its connections as it stops.
+    closing: CancellationToken,
 }
 
 /// What a cancel request needs of a connection: its key, and the statement it runs.
@@ -180,12 +186,15 @@ impl Shared {
     }
 }
 
-/// Serves the endpoint on `listener` until the future is dropped, which closes its connections.
+/// Serves the endpoint on `listener` until `shutdown` tells it to stop taking connections, and
+/// its connections until it tells it to close them, or until the future is dropped, which closes
+/// them at once.
 pub async fn serve(
     listener: TcpListener,
     server: Arc<SparkConnectServer>,
     authenticator: Option<Arc<Authenticator>>,
     config: PgEndpoint,
+    shutdown: EndpointShutdown,
 ) {
     let tls = config.tls.clone().map(TlsAcceptor::from);
     let slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
@@ -196,6 +205,7 @@ pub async fn serve(
         tls,
         backends: Mutex::new(HashMap::new()),
         started: chrono::Utc::now().timestamp_micros(),
+        closing: shutdown.closing.clone(),
     });
     let mut connections = JoinSet::new();
     loop {
@@ -223,8 +233,18 @@ pub async fn serve(
                 });
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            () = shutdown.stopping.cancelled() => break,
         }
     }
+    // The server stops: no more connections, while those open run their statements on until it
+    // closes them, which tells each client; one still starting up is closed with the rest.
+    drop(listener);
+    shutdown.closing.cancelled().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.shutdown().await;
 }
 
 /// A connection's stream, in clear or in TLS.
@@ -265,14 +285,30 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         }
         Err(_) => return,
     };
-    let (pid, backend) = shared.register();
     let session_id = Uuid::new_v4().to_string();
+    let mut stream = stream;
+    let lease = match shared
+        .server
+        .session_manager()
+        .lease_session(session_id.clone(), startup.user.clone())
+        .await
+    {
+        Ok((_, lease)) => lease,
+        Err(error) => {
+            let mut out = Output::default();
+            out.error(&session_unavailable(&error));
+            let _ = out.flush(&mut stream).await;
+            return;
+        }
+    };
+    let (pid, backend) = shared.register();
     let (reader, writer) = tokio::io::split(stream);
     let mut connection = Connection {
         writer: Box::new(writer),
         out: Output::default(),
         shared: Arc::clone(&shared),
         session_id: session_id.clone(),
+        lease,
         user: startup.user.clone(),
         pid,
         backend: Arc::clone(&backend),
@@ -286,7 +322,15 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     let mut reader = BufReader::new(reader);
     match connection.begin(&startup, backend.secret).await {
         Ok(()) => {
-            if let Err(error) = connection.run(&mut reader).await {
+            let closing = shared.closing.clone();
+            let ran = tokio::select! {
+                ran = connection.run(&mut reader) => ran,
+                () = closing.cancelled() => Err(PgError::fatal(
+                    code::ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                )),
+            };
+            if let Err(error) = ran {
                 debug!("PostgreSQL connection from {peer} ended: {}", error.message);
                 if error.code != code::SUCCESSFUL_COMPLETION {
                     connection.out.error(&error);
@@ -529,6 +573,9 @@ async fn authenticate(
             }
         }
         PasswordAuth::Scram => {
+            let verifier = authenticator.scram_verifier().map_err(|reason| {
+                PgError::fatal(code::INVALID_AUTHORIZATION_SPECIFICATION, reason)
+            })?;
             out.authentication_sasl(&[MECHANISM]);
             out.flush(stream).await?;
             let mut body = read_auth_message(stream).await?;
@@ -550,19 +597,29 @@ async fn authenticate(
             }
             let client_first = String::from_utf8(body.split_to(len as usize).to_vec())
                 .map_err(|_| PgError::protocol("a SCRAM message is not UTF-8"))?;
-            let (exchange, server_first) =
-                ScramExchange::start(authenticator.scram_verifier(), &client_first)?;
+            let (exchange, server_first) = ScramExchange::start(verifier, &client_first)?;
             out.authentication(11, server_first.as_bytes());
             out.flush(stream).await?;
             let body = read_auth_message(stream).await?;
             let client_final = String::from_utf8(body.to_vec())
                 .map_err(|_| PgError::protocol("a SCRAM message is not UTF-8"))?;
-            match exchange.finish(&client_final)? {
-                Some(server_final) => out.authentication(12, server_final.as_bytes()),
-                None => {
-                    authenticator.refuse_proof(source);
-                    return Err(password_failed(user));
+            let client_final = ScramExchange::parse_final(&client_final)?;
+            let mut server_final = None;
+            let verdict = authenticator.check_proof(source, || {
+                server_final = exchange.verify(&client_final);
+                server_final.is_some()
+            });
+            match (verdict, server_final) {
+                (Verdict::Admitted, Some(server_final)) => {
+                    out.authentication(12, server_final.as_bytes());
                 }
+                (Verdict::Throttled { seconds }, _) => {
+                    return Err(PgError::fatal(
+                        code::INVALID_PASSWORD,
+                        too_many_attempts(seconds),
+                    ));
+                }
+                _ => return Err(password_failed(user)),
             }
         }
     }
@@ -866,6 +923,8 @@ struct Connection {
     out: Output,
     shared: Arc<Shared>,
     session_id: String,
+    /// Holds the session open while the connection is.
+    lease: SessionLease,
     user: String,
     pid: i32,
     backend: Arc<Backend>,
@@ -1074,6 +1133,9 @@ impl Connection {
             let Some((tag, body)) = read_message(reader).await? else {
                 return Ok(());
             };
+            if self.lease.is_closed() {
+                return Err(session_closed());
+            }
             let message = parse_frontend(tag, body)?;
             match message {
                 Frontend::Terminate => return Ok(()),
@@ -2029,6 +2091,25 @@ impl Connection {
             }
             self.out.end_data_row(at);
         }
+    }
+}
+
+/// The error that ends a connection whose Lakeserve session was closed under it, as when a
+/// Spark Connect client released it: what the connection set and created in it is gone.
+pub(crate) fn session_closed() -> PgError {
+    PgError::fatal(
+        code::ADMIN_SHUTDOWN,
+        "terminating connection because its Lakeserve session was closed",
+    )
+}
+
+/// The error that refuses a connection whose Lakeserve session cannot be created.
+fn session_unavailable(error: &SessionError) -> PgError {
+    match error {
+        SessionError::Unavailable(message) => {
+            PgError::fatal(code::TOO_MANY_CONNECTIONS, message.clone())
+        }
+        error => PgError::fatal(code::INTERNAL_ERROR, error.to_string()),
     }
 }
 

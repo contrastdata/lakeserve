@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use lakeserve_common::config::{AppConfig, ENV_VAR_PREFIX};
 use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager};
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::session::activity::ActivityTracker;
 use lakeserve_common_datafusion::session::job::JobRunner;
 use lakeserve_distributed::{
     BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory,
@@ -20,8 +22,11 @@ use lakeserve_mesh::{Coordinator, MeshCompression, Secret};
 use lakeserve_pgwire::{PasswordAuth, PgEndpoint, endpoint};
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
-use lakeserve_spark_connect::auth::Password;
-use lakeserve_spark_connect::entrypoint::{ServerServices, serve_with};
+use lakeserve_spark_connect::auth::{
+    Password, read_password_files, scram_file, write_password_files,
+};
+use lakeserve_spark_connect::entrypoint::{Endpoint, ServerServices, serve_with};
+use lakeserve_spark_connect::server::SparkConnectServer;
 use lakeserve_telemetry::telemetry::init_telemetry;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
@@ -1169,4 +1174,248 @@ fn postgresql_syntax_settings_and_transactions_keep_their_meaning() {
             },
         ),
     );
+}
+
+/// The configuration of [`config`] with `change` made to it.
+fn config_with(dir: &Path, change: impl FnOnce(&mut AppConfig)) -> Arc<AppConfig> {
+    let mut config = (*config(dir, &[])).clone();
+    change(&mut config);
+    Arc::new(config)
+}
+
+/// Serves the PostgreSQL endpoint as [`with_server`] does, and runs `test` with its address and
+/// the server behind it.
+async fn with_server_handle<F, Fut>(config: Arc<AppConfig>, pg: PgEndpoint, test: F)
+where
+    F: FnOnce(SocketAddr, Arc<SparkConnectServer>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = pg_listener.local_addr().unwrap();
+    let services = ServerServices {
+        runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
+        resources: Default::default(),
+        job_runners: Box::new(LocalJobs),
+        admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
+        queries: Arc::default(),
+        password: None,
+    };
+    let (server_tx, server_rx) = tokio::sync::oneshot::channel();
+    let inner = endpoint(pg_listener, pg);
+    let endpoint: Endpoint = Box::new(move |server, authenticator, shutdown| {
+        let _ = server_tx.send(Arc::clone(&server));
+        inner(server, authenticator, shutdown)
+    });
+    let test = async move {
+        let server = server_rx.await.unwrap();
+        tokio::time::timeout(TIMEOUT, test(address, server))
+            .await
+            .expect("the test timed out");
+    };
+    serve_with(listener, None, vec![endpoint], test, config, services)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_driver_authenticates_against_a_password_as_lakeserve_provisions_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("password");
+    // As `lakeserve password` and `lakeserve start` write it, and `coordinator` reads it.
+    write_password_files(&file, &Password::new("open sesame").unwrap()).unwrap();
+    assert!(scram_file(&file).exists());
+    let config = config(dir.path(), &[]);
+    let url = |address: SocketAddr, password: &str| {
+        format!(
+            "host={} port={} user=tester dbname=default password='{password}'",
+            address.ip(),
+            address.port()
+        )
+    };
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            Some(read_password_files(&file).unwrap()),
+            |address| async move {
+                let (client, connection) =
+                    tokio_postgres::connect(&url(address, "open sesame"), NoTls)
+                        .await
+                        .unwrap();
+                tokio::spawn(connection);
+                assert_eq!(
+                    simple_rows(&client, "SELECT 1").await,
+                    vec![vec![Some("1".to_string())]]
+                );
+                let error = tokio_postgres::connect(&url(address, "open sesam"), NoTls)
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(code(&error), SqlState::INVALID_PASSWORD, "{error:?}");
+            },
+        ),
+    );
+
+    // A password file from before Lakeserve wrote SCRAM verifiers: PostgreSQL clients are told
+    // what the operator must do, and the password itself is still checked in clear if asked.
+    std::fs::remove_file(scram_file(&file)).unwrap();
+    for method in [PasswordAuth::Scram, PasswordAuth::Password] {
+        run(
+            &config,
+            with_server(
+                Arc::clone(&config),
+                Box::new(LocalJobs),
+                PgEndpoint {
+                    password_auth: method,
+                    ..Default::default()
+                },
+                Some(read_password_files(&file).unwrap()),
+                |address| async move {
+                    let connected =
+                        tokio_postgres::connect(&url(address, "open sesame"), NoTls).await;
+                    match method {
+                        PasswordAuth::Scram => {
+                            let error = connected.err().unwrap();
+                            assert_eq!(
+                                code(&error),
+                                SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                                "{error:?}"
+                            );
+                            let message = error.as_db_error().unwrap().message().to_string();
+                            assert!(message.contains("lakeserve password --file"), "{message}");
+                        }
+                        PasswordAuth::Password => {
+                            let (client, connection) = connected.unwrap();
+                            tokio::spawn(connection);
+                            assert_eq!(
+                                simple_rows(&client, "SELECT 1").await,
+                                vec![vec![Some("1".to_string())]]
+                            );
+                        }
+                    }
+                },
+            ),
+        );
+    }
+}
+
+#[test]
+fn an_open_connection_keeps_its_session_however_long_it_is_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_with(dir.path(), |config| {
+        config.spark.session_timeout_secs = 1;
+        config.spark.max_sessions = 1;
+    });
+    run(
+        &config,
+        with_server_handle(
+            Arc::clone(&config),
+            PgEndpoint::default(),
+            |address, server| async move {
+                let client = connect(address, "").await;
+                client
+                    .batch_execute("CREATE TEMPORARY VIEW kept AS SELECT 42 AS n")
+                    .await
+                    .unwrap();
+                // Idle beyond the session timeout, and past the delay after which a session is
+                // closed for a new one, which the only session the server may run is not.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let error = tokio_postgres::connect(
+                    &format!(
+                        "host={} port={} user=tester dbname=default",
+                        address.ip(),
+                        address.port()
+                    ),
+                    NoTls,
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS, "{error:?}");
+                assert_eq!(
+                    simple_rows(&client, "SELECT n FROM kept").await,
+                    vec![vec![Some("42".to_string())]]
+                );
+
+                // A session closed under its connection ends the connection, clearly.
+                for context in server.session_manager().running_contexts().unwrap() {
+                    context
+                        .extension::<ActivityTracker>()
+                        .unwrap()
+                        .mark_closed();
+                }
+                let error = client.simple_query("SELECT 1").await.err().unwrap();
+                assert_eq!(code(&error), SqlState::ADMIN_SHUTDOWN, "{error:?}");
+                assert!(client.is_closed());
+            },
+        ),
+    );
+}
+
+#[test]
+fn a_stopping_server_lets_postgresql_statements_run_for_its_grace_period() {
+    let dir = tempfile::tempdir().unwrap();
+    let grace = Duration::from_secs(2);
+    let config = config_with(dir.path(), |config| {
+        config.spark.shutdown_grace_secs = grace.as_secs();
+    });
+    let outcome = Arc::new(std::sync::Mutex::new(None));
+    let stopped_at = Arc::new(std::sync::Mutex::new(None));
+    let late = Arc::new(std::sync::Mutex::new(None));
+    let started = std::time::Instant::now();
+    run(&config, {
+        let (outcome, stopped_at, late) = (
+            Arc::clone(&outcome),
+            Arc::clone(&stopped_at),
+            Arc::clone(&late),
+        );
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let client = connect(address, "").await;
+                tokio::spawn(async move {
+                    let result = client
+                        .simple_query("SELECT sum(id) FROM range(1000000000000)")
+                        .await;
+                    let failed = result.err().map(|error| code(&error));
+                    *outcome.lock().unwrap() = Some((std::time::Instant::now(), failed));
+                });
+                // A client that connects once the server stops is refused.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let connected = tokio_postgres::connect(
+                        &format!(
+                            "host={} port={} user=tester dbname=default",
+                            address.ip(),
+                            address.port()
+                        ),
+                        NoTls,
+                    )
+                    .await;
+                    *late.lock().unwrap() = Some(connected.is_ok());
+                });
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                *stopped_at.lock().unwrap() = Some(std::time::Instant::now());
+            },
+        )
+    });
+    let finished = std::time::Instant::now();
+    let stopped_at = stopped_at.lock().unwrap().unwrap();
+    // The statement ran on for the grace period, and was then interrupted.
+    let (ended, failed) = outcome.lock().unwrap().take().unwrap();
+    assert_eq!(failed, Some(SqlState::QUERY_CANCELED));
+    assert!(
+        ended >= stopped_at + grace - Duration::from_millis(200),
+        "interrupted {:?} after the server was told to stop",
+        ended - stopped_at
+    );
+    assert!(finished >= stopped_at + grace - Duration::from_millis(200));
+    assert!(finished - started < Duration::from_secs(30));
+    assert_eq!(*late.lock().unwrap(), Some(false));
 }

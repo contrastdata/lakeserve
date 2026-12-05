@@ -5125,6 +5125,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 3.0.9",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",

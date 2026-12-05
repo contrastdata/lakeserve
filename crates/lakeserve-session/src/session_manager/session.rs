@@ -97,7 +97,7 @@ impl ServerSessions {
     }
 
     /// The running session that has been idle the longest, if it has been idle for
-    /// [`EVICTABLE_AFTER_IDLE`] and has no operation running.
+    /// [`EVICTABLE_AFTER_IDLE`], has no operation running and is not leased.
     fn evictable(&self) -> Option<&str> {
         self.running
             .iter()
@@ -105,7 +105,7 @@ impl ServerSessions {
                 let tracker = context.extension::<ActivityTracker>().ok()?;
                 // The count before the time: an operation that ends marks its session active
                 // before it stops counting.
-                if tracker.running_operations() > 0 {
+                if tracker.running_operations() > 0 || tracker.leased() {
                     return None;
                 }
                 let active_at = tracker.active_at().ok()?;
@@ -125,6 +125,9 @@ impl ServerSessions {
     /// ID of the one forgotten, or `None` if the session is not running.
     pub(crate) fn close(&mut self, session_id: &str) -> Option<(SessionContext, Option<String>)> {
         let context = self.running.remove(session_id)?;
+        if let Ok(tracker) = context.extension::<ActivityTracker>() {
+            tracker.mark_closed();
+        }
         self.closed.insert(session_id.to_string());
         let forgotten = if self.closed.len() > CLOSED_SESSIONS_KEPT {
             self.closed.shift_remove_index(0)

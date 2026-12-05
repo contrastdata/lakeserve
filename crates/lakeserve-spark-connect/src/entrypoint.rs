@@ -54,12 +54,29 @@ pub struct ServerServices {
 }
 
 /// An endpoint served beside Spark Connect, such as the PostgreSQL endpoint: given the server
-/// that runs its statements and the password's authenticator if there is one, it serves until it
-/// fails, or until the server stops and drops it.
+/// that runs its statements, the password's authenticator if there is one, and what tells it that
+/// the server stops, it serves until it fails, or until it has closed its connections as
+/// [`EndpointShutdown`] tells it to.
 pub type Endpoint = Box<
-    dyn FnOnce(Arc<SparkConnectServer>, Option<Arc<Authenticator>>) -> BoxFuture<'static, ()>
+    dyn FnOnce(
+            Arc<SparkConnectServer>,
+            Option<Arc<Authenticator>>,
+            EndpointShutdown,
+        ) -> BoxFuture<'static, ()>
         + Send,
 >;
+
+/// How a stopping server tells its endpoints to stop, in two steps.
+#[derive(Clone, Debug, Default)]
+pub struct EndpointShutdown {
+    /// Cancelled when the server is told to stop: an endpoint takes no more connections, and
+    /// lets those it has run their statements for the server's grace period
+    /// (`spark.shutdown_grace_secs`).
+    pub stopping: CancellationToken,
+    /// Cancelled once the executions have ended or the grace period is over and they were
+    /// interrupted: an endpoint closes its connections, and returns.
+    pub closing: CancellationToken,
+}
 
 /// Serves Spark Connect on `listener`, and HTTP on `http` if given, until `signal` completes.
 pub async fn serve<F>(
@@ -100,6 +117,7 @@ where
     // count of attempts.
     let authenticator = password.map(Authenticator::new).transpose()?.map(Arc::new);
     let grace = Duration::from_secs(config.spark.shutdown_grace_secs);
+    let shutdown = EndpointShutdown::default();
     let mut system = ActorSystem::new();
     let session_manager =
         create_spark_session_manager(config, runtime, resources, job_runners, &mut system)?;
@@ -108,18 +126,33 @@ where
         admission,
         queries,
     ));
+    // The executions that run while the server stops, whatever endpoint started them.
+    let executions = server.executions().clone();
     let http = http.map(|endpoint| {
         let server = Arc::clone(&server);
         let authenticator = authenticator.clone();
+        let stopping = shutdown.stopping.clone();
+        // Told to stop, it closes its listener; the requests it is serving go on.
         tokio::spawn(async move {
-            if let Err(e) = serve_http(endpoint, server, authenticator).await {
-                log::error!("the HTTP endpoint stopped: {e}");
+            tokio::select! {
+                served = serve_http(endpoint, server, authenticator) => {
+                    if let Err(e) = served {
+                        log::error!("the HTTP endpoint stopped: {e}");
+                    }
+                }
+                () = stopping.cancelled() => {}
             }
         })
     });
-    let endpoints = endpoints
+    let mut endpoints = endpoints
         .into_iter()
-        .map(|endpoint| tokio::spawn(endpoint(Arc::clone(&server), authenticator.clone())))
+        .map(|endpoint| {
+            tokio::spawn(endpoint(
+                Arc::clone(&server),
+                authenticator.clone(),
+                shutdown.clone(),
+            ))
+        })
         .collect::<Vec<_>>();
     let result = {
         let service = SparkConnectServiceServer::from_arc(server)
@@ -147,7 +180,7 @@ where
             }
             None => builder.add_service(service, descriptors).await,
         };
-        let stopping = CancellationToken::new();
+        let stopping = shutdown.stopping.clone();
         let signal = {
             let stopping = stopping.clone();
             async move {
@@ -157,15 +190,30 @@ where
         };
         let serving = builder.serve(listener, signal);
         tokio::pin!(serving);
-        // Told to stop, the server takes no more connections and lets running executions go on
-        // for its grace period.
-        let served = tokio::select! {
-            result = &mut serving => Some(result),
-            () = async {
-                stopping.cancelled().await;
-                tokio::time::sleep(grace).await;
-            } => None,
+        // Told to stop, the server takes no more connections on any endpoint and lets running
+        // executions go on for its grace period: those of Spark Connect calls, which the gRPC
+        // server waits for, and those of the other endpoints, which `executions` counts.
+        let deadline = async {
+            stopping.cancelled().await;
+            tokio::time::sleep(grace).await;
         };
+        tokio::pin!(deadline);
+        let mut served = None;
+        loop {
+            tokio::select! {
+                result = &mut serving, if served.is_none() => {
+                    let failed = result.is_err();
+                    served = Some(result);
+                    stopping.cancel();
+                    executions.close();
+                    if failed {
+                        break;
+                    }
+                }
+                () = executions.wait(), if served.is_some() => break,
+                () = &mut deadline => break,
+            }
+        }
         // What still runs then, and what runs on without its client, is interrupted, so that
         // failed writes clean up before the process exits.
         let interrupted = interrupt_executions(&session_manager).await;
@@ -184,8 +232,18 @@ where
     if let Some(http) = http {
         http.abort();
     }
-    for endpoint in endpoints {
-        endpoint.abort();
+    // The other endpoints close their connections, and are waited for.
+    shutdown.closing.cancel();
+    let joined = tokio::time::timeout(
+        CONNECTIONS_CLOSE_WAIT,
+        futures::future::join_all(endpoints.iter_mut()),
+    )
+    .await;
+    if joined.is_err() {
+        for endpoint in &endpoints {
+            endpoint.abort();
+        }
+        futures::future::join_all(endpoints).await;
     }
     session_manager.shutdown().await?;
     system.join().await;

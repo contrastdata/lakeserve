@@ -17,7 +17,7 @@ use lakeserve_execution::admission::{
 use lakeserve_mesh::{Coordinator, Secret};
 use lakeserve_object_store::cleanup;
 use lakeserve_pgwire::{PgEndpoint, endpoint as pg_endpoint};
-use lakeserve_spark_connect::auth::Password;
+use lakeserve_spark_connect::auth::{Password, read_password_files, scram_file};
 use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::query_events::QueryCounters;
@@ -55,6 +55,9 @@ pub(crate) fn run(
         .as_deref()
         .map(read_password)
         .transpose()?;
+    let without_scram = password
+        .as_ref()
+        .is_some_and(|password| password.scram_verifier().is_none());
     let banner = std::mem::take(&mut config.banner);
     let pg = std::mem::take(&mut config.pg);
     let pg_tls = match (&args.pg_tls.pg_tls_cert, &args.pg_tls.pg_tls_key) {
@@ -97,6 +100,19 @@ pub(crate) fn run(
                 listener.local_addr()?,
                 if pg_tls.is_some() { ", with TLS" } else { "" }
             );
+            if pg.password_auth == lakeserve_pgwire::PasswordAuth::Scram
+                && let Some(file) = &args.password_file
+                && without_scram
+            {
+                warn!(
+                    "{} has no SCRAM-SHA-256 verifier beside it ({}), as it was written before \
+                     Lakeserve wrote one: PostgreSQL clients cannot log in until the password is \
+                     written again with `lakeserve password --file {}`",
+                    file.display(),
+                    scram_file(file).display(),
+                    file.display()
+                );
+            }
             if pg_tls.is_none()
                 && !is_loopback(address)
                 && pg.password_auth == lakeserve_pgwire::PasswordAuth::Password
@@ -322,9 +338,7 @@ pub(crate) fn is_loopback(address: SocketAddr) -> bool {
 }
 
 fn read_password(path: &Path) -> Result<Password, Box<dyn Error>> {
-    let stored = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read the password from {}: {e}", path.display()))?;
-    Ok(Password::from_stored(&stored).map_err(|e| format!("{}: {e}", path.display()))?)
+    Ok(read_password_files(path)?)
 }
 
 /// Admits each request when `admission` has a place for it, which the request's execution holds

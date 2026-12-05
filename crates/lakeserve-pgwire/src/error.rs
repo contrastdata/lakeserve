@@ -44,6 +44,7 @@ pub(crate) mod code {
     pub const OUT_OF_MEMORY: &str = "53200";
     pub const TOO_MANY_CONNECTIONS: &str = "53300";
     pub const QUERY_CANCELED: &str = "57014";
+    pub const ADMIN_SHUTDOWN: &str = "57P01";
     pub const INTERNAL_ERROR: &str = "XX000";
 }
 
@@ -222,6 +223,7 @@ fn sqlstate_of_condition(condition: Option<&str>) -> Option<&'static str> {
         "DATATYPE_MISMATCH" | "INCOMPATIBLE_DATA_FOR_TABLE" => code::DATATYPE_MISMATCH,
         "NOT_NULL_ASSERT_VIOLATION" | "NOT_NULL_CONSTRAINT_VIOLATION" => code::NOT_NULL_VIOLATION,
         "UNSUPPORTED_FEATURE" => code::FEATURE_NOT_SUPPORTED,
+        "OPERATION_CANCELED" => code::QUERY_CANCELED,
         _ => return None,
     })
 }
@@ -246,7 +248,10 @@ pub(crate) fn sqlstate_of_message(message: &str, class: Option<&str>) -> &'stati
         || lower.contains("memory limit")
     {
         code::OUT_OF_MEMORY
-    } else if lower.contains("operation canceled") || lower.contains("interrupted") {
+    } else if lower.contains("operation canceled")
+        || lower.contains("[operation_canceled]")
+        || lower.contains("interrupted")
+    {
         code::QUERY_CANCELED
     } else if lower.contains("expected something else")
         || lower.contains("syntax error")
@@ -302,12 +307,20 @@ mod tests {
                 "Resources exhausted: query used too much",
                 code::OUT_OF_MEMORY,
             ),
+            (
+                "[OPERATION_CANCELED] Operation has been canceled.",
+                code::QUERY_CANCELED,
+            ),
         ] {
             assert_eq!(sqlstate_of_message(message, None), expected, "{message}");
         }
         assert_eq!(
             sqlstate_of_condition(Some("UNRESOLVED_COLUMN.WITH_SUGGESTION")),
             Some(code::UNDEFINED_COLUMN)
+        );
+        assert_eq!(
+            sqlstate_of_condition(Some("OPERATION_CANCELED")),
+            Some(code::QUERY_CANCELED)
         );
     }
 }
