@@ -56,7 +56,7 @@ SIZES = {
 }
 PRELOAD_ROWS = 2_000_000
 CONFLICT = ("conflict", "concurrent", "no longer", "retries", "cannot commit", "missing required files",
-            "missing data files")
+            "missing data files", "some, but not all, rows match")
 WEIGHTS = {
     "small": {"insert": 16, "delete": 8, "update": 7, "merge": 6, "alter": 6, "partition": 2, "properties": 3,
               "ref": 6, "rollback": 3, "rewrite_data_files": 14, "rewrite_manifests": 5, "expire_snapshots": 8,
