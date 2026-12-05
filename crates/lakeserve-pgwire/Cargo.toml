@@ -28,6 +28,7 @@ futures = { workspace = true }
 log = { workspace = true }
 parquet-variant-compute = { workspace = true }
 parquet-variant-json = { workspace = true }
+recursive = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }

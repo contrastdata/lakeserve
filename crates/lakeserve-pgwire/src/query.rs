@@ -27,7 +27,9 @@ use sqlparser::ast::{
     Value, WindowType,
 };
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::catalog::pg_type;
 use crate::error::{PgError, code};
@@ -394,13 +396,83 @@ pub(crate) trait Source {
     fn check(&self) -> Result<(), PgError>;
 }
 
+/// The most operators of a query. The parser nests what parentheses and calls hold no deeper
+/// than its recursion limit, but chains operators into trees as deep as they are long, which
+/// are read by recursion and so are bounded before they are built.
+const MAX_OPERATORS: usize = 2000;
+
 /// Parses `sql`, which must be one query.
 pub(crate) fn parse(sql: &str) -> Result<Query, PgError> {
-    let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize()
+        .map_err(|e| PgError::syntax(e.to_string()))?;
+    if tokens.iter().filter(|t| chains(t)).count() > MAX_OPERATORS {
+        return Err(PgError::new(
+            "54001",
+            format!("stack depth limit exceeded: a query of the system catalogs may hold at most {MAX_OPERATORS} operators"),
+        ));
+    }
+    let mut statements = Parser::new(&PostgreSqlDialect {})
+        .with_tokens(tokens)
+        .parse_statements()
         .map_err(|e| PgError::syntax(e.to_string()))?;
     match (statements.pop(), statements.is_empty()) {
         (Some(Statement::Query(query)), true) => Ok(*query),
         _ => Err(PgError::syntax("expected one query")),
+    }
+}
+
+/// Whether `token` may join an expression or query to the one before it, making a tree one
+/// level deeper: an operator, or a word such as `AND`, `IS` or `UNION`.
+fn chains(token: &Token) -> bool {
+    match token {
+        Token::Word(word) => matches!(
+            word.keyword,
+            Keyword::AND
+                | Keyword::OR
+                | Keyword::IS
+                | Keyword::NOT
+                | Keyword::LIKE
+                | Keyword::ILIKE
+                | Keyword::SIMILAR
+                | Keyword::BETWEEN
+                | Keyword::IN
+                | Keyword::COLLATE
+                | Keyword::AT
+                | Keyword::OPERATOR
+                | Keyword::UNION
+                | Keyword::INTERSECT
+                | Keyword::EXCEPT
+        ),
+        Token::EOF
+        | Token::Whitespace(_)
+        | Token::Comma
+        | Token::Period
+        | Token::LParen
+        | Token::RParen
+        | Token::SemiColon
+        | Token::Number(..)
+        | Token::Placeholder(_)
+        | Token::SingleQuotedString(_)
+        | Token::DoubleQuotedString(_)
+        | Token::TripleSingleQuotedString(_)
+        | Token::TripleDoubleQuotedString(_)
+        | Token::DollarQuotedString(_)
+        | Token::SingleQuotedByteStringLiteral(_)
+        | Token::DoubleQuotedByteStringLiteral(_)
+        | Token::TripleSingleQuotedByteStringLiteral(_)
+        | Token::TripleDoubleQuotedByteStringLiteral(_)
+        | Token::SingleQuotedRawStringLiteral(_)
+        | Token::DoubleQuotedRawStringLiteral(_)
+        | Token::TripleSingleQuotedRawStringLiteral(_)
+        | Token::TripleDoubleQuotedRawStringLiteral(_)
+        | Token::NationalStringLiteral(_)
+        | Token::QuoteDelimitedStringLiteral(_)
+        | Token::NationalQuoteDelimitedStringLiteral(_)
+        | Token::EscapedStringLiteral(_)
+        | Token::UnicodeStringLiteral(_)
+        | Token::HexStringLiteral(_) => false,
+        _ => true,
     }
 }
 
@@ -559,6 +631,7 @@ fn ptr<T>(value: &T) -> usize {
 }
 
 /// The conjuncts of `expr`.
+#[recursive::recursive]
 fn conjuncts(expr: &Expr) -> Vec<&Expr> {
     match expr {
         Expr::BinaryOp {
@@ -802,6 +875,7 @@ impl Binder<'_> {
 
     /// Gives `expr`, if it is untyped, the type `t`: a parameter takes it, and a string literal
     /// is read as a value of it.
+    #[recursive::recursive]
     fn coerce(&self, expr: &Expr, t: Ty) {
         if t == ty::UNKNOWN || t == 0 {
             return;
@@ -1003,6 +1077,7 @@ impl Binder<'_> {
         Ok(columns)
     }
 
+    #[recursive::recursive]
     fn set_expr(
         &self,
         body: &SetExpr,
@@ -2031,6 +2106,7 @@ impl Binder<'_> {
         Ok(())
     }
 
+    #[recursive::recursive]
     fn expr(&self, e: &Expr, scope: &TScope<'_>) -> Result<Ty, PgError> {
         if let Some(group) = scope.group
             && !scope.in_aggregate
@@ -2747,6 +2823,7 @@ impl Binder<'_> {
         })
     }
 
+    #[recursive::recursive]
     fn function(&self, e: &Expr, f: &Function, scope: &TScope<'_>) -> Result<Ty, PgError> {
         let name = function_name(f)?;
         if f.null_treatment.is_some() || !f.within_group.is_empty() {
@@ -3217,6 +3294,7 @@ fn children(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+#[recursive::recursive]
 fn has_subquery(e: &Expr) -> bool {
     match e {
         Expr::Exists { .. } | Expr::Subquery(_) | Expr::InSubquery { .. } => true,
@@ -3230,6 +3308,7 @@ fn has_subquery(e: &Expr) -> bool {
     }
 }
 
+#[recursive::recursive]
 fn contains_aggregate(e: &Expr) -> bool {
     match e {
         Expr::Function(f) if is_aggregate(f) => true,
@@ -3238,6 +3317,7 @@ fn contains_aggregate(e: &Expr) -> bool {
 }
 
 /// The window functions of `e`, outside of subqueries.
+#[recursive::recursive]
 fn window_functions<'e>(e: &'e Expr, out: &mut Vec<&'e Function>) {
     match e {
         Expr::Function(f) if f.over.is_some() => out.push(f),
@@ -3250,6 +3330,7 @@ fn window_functions<'e>(e: &'e Expr, out: &mut Vec<&'e Function>) {
 }
 
 /// Whether `e` reads a column of the scope `depth` scopes out of it, or has a subquery.
+#[recursive::recursive]
 fn reads_scope(e: &Expr, bound: &Bound, depth: usize) -> bool {
     if has_subquery(e) {
         return true;
@@ -3263,6 +3344,7 @@ fn reads_scope(e: &Expr, bound: &Bound, depth: usize) -> bool {
 }
 
 /// The columns of this scope that `e` reads, or `None` if it has a subquery.
+#[recursive::recursive]
 fn local_columns(e: &Expr, bound: &Bound, out: &mut Vec<usize>) -> bool {
     if has_subquery(e) {
         return false;
@@ -3277,6 +3359,7 @@ fn local_columns(e: &Expr, bound: &Bound, out: &mut Vec<usize>) -> bool {
 
 /// Whether the query names `name` as a relation, as a recursive CTE refers to itself.
 fn references_name(query: &Query, name: &str) -> bool {
+    #[recursive::recursive]
     fn in_set(body: &SetExpr, name: &str) -> bool {
         match body {
             SetExpr::Select(select) => select.from.iter().any(|t| {
@@ -4172,6 +4255,7 @@ impl Eval<'_> {
         Ok(())
     }
 
+    #[recursive::recursive]
     fn query(&self, query: &Query, parent: Option<&Scope<'_>>) -> Result<Vec<Row>, PgError> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
@@ -4322,6 +4406,7 @@ impl Eval<'_> {
     }
 
     /// The rows of `body`, with the keys of `order` for each.
+    #[recursive::recursive]
     fn set_expr(
         &self,
         body: &SetExpr,
@@ -5788,6 +5873,7 @@ impl Eval<'_> {
         Ok(self.eval(e, scope)?.to_bool())
     }
 
+    #[recursive::recursive]
     fn eval(&self, e: &Expr, scope: &Scope<'_>) -> Result<Cell, PgError> {
         Ok(match e {
             Expr::Identifier(id) => match self.column(e, scope) {
@@ -6594,6 +6680,7 @@ impl Eval<'_> {
         })
     }
 
+    #[recursive::recursive]
     fn function(&self, e: &Expr, f: &Function, scope: &Scope<'_>) -> Result<Cell, PgError> {
         if let Some(value) = self.srf.borrow().get(&ptr(f)) {
             return Ok(value.clone());
@@ -8060,6 +8147,7 @@ pub(crate) enum Reference {
 /// Calls `f` with each relation and function that `query` names, by PostgreSQL's rules for
 /// identifiers.
 pub(crate) fn references(query: &Query, f: &mut dyn FnMut(Reference)) {
+    #[recursive::recursive]
     fn walk_query(query: &Query, f: &mut dyn FnMut(Reference)) {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
@@ -8075,6 +8163,7 @@ pub(crate) fn references(query: &Query, f: &mut dyn FnMut(Reference)) {
             }
         }
     }
+    #[recursive::recursive]
     fn walk_set(body: &SetExpr, f: &mut dyn FnMut(Reference)) {
         match body {
             SetExpr::Select(select) => {
@@ -8164,6 +8253,7 @@ pub(crate) fn references(query: &Query, f: &mut dyn FnMut(Reference)) {
             _ => {}
         }
     }
+    #[recursive::recursive]
     fn walk_expr(e: &Expr, f: &mut dyn FnMut(Reference)) {
         match e {
             Expr::Function(function) => {
@@ -8907,6 +8997,23 @@ mod tests {
             source.scans.borrow()[0].1.values(0).unwrap(),
             &[Cell::Int(1), Cell::Int(2)]
         );
+    }
+
+    #[test]
+    fn long_chains_of_operators_are_evaluated_or_refused_before_they_are_built() {
+        let chain = |n: usize| format!("SELECT {}1 FROM t WHERE id = 1", "1+".repeat(n));
+        assert_eq!(rows(&chain(1500), &[]), vec![vec![Cell::Int(1501)]]);
+        assert_eq!(error(&chain(100_000)), "54001");
+        let any = |n: usize| {
+            format!(
+                "SELECT count(*) FROM t WHERE {}",
+                vec!["id = 1"; n].join(" OR ")
+            )
+        };
+        assert_eq!(rows(&any(600), &[]), vec![vec![Cell::Int(1)]]);
+        let unions = |n: usize| vec!["SELECT id FROM t"; n].join(" UNION ALL ");
+        assert_eq!(rows(&format!("SELECT count(*) FROM ({}) u", unions(500)), &[]).len(), 1);
+        assert_eq!(error(&unions(5000)), "54001");
     }
 
     #[test]
