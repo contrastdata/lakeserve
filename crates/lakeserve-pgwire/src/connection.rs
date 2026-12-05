@@ -1340,11 +1340,15 @@ impl Connection {
         }
     }
 
-    async fn plan_catalog(&self, sql: &str) -> Result<catalog::CatalogQuery, PgError> {
+    async fn plan_catalog(
+        &self,
+        sql: &str,
+        given: &[u32],
+    ) -> Result<Option<catalog::CatalogQuery<'_>>, PgError> {
         let ctx = self.context().await?;
         let database = self.database().await?;
         let session = self.catalog_session(database);
-        catalog::plan(sql, &ctx, session, &self.oids).await
+        catalog::plan(sql, &ctx, session, &self.oids, given)
     }
 
     /// The types of the parameters of `sql`: those the client gave, and for the others what
@@ -1363,23 +1367,18 @@ impl Connection {
         }
         match kind {
             Kind::Catalog => {
-                let inferred = match self.plan_catalog(sql).await {
-                    Ok(query) => query.parameter_types(count),
-                    Err(error) => Err(error),
-                };
-                match inferred {
-                    Ok(inferred) => {
-                        for (slot, inferred) in types.iter_mut().zip(inferred) {
+                match self.plan_catalog(sql, &types).await? {
+                    Some(query) => {
+                        for (slot, inferred) in types.iter_mut().zip(query.parameter_types()) {
                             if *slot == 0 {
                                 *slot = inferred;
                             }
                         }
                     }
                     // A query of Lakeserve's tables that calls a catalog function.
-                    Err(error) if error.code == code::UNDEFINED_TABLE => {
+                    None => {
                         return Box::pin(self.param_types(sql, &Kind::Lakeserve, &types)).await;
                     }
-                    Err(error) => return Err(error),
                 }
             }
             Kind::Lakeserve => {
@@ -1464,13 +1463,13 @@ impl Connection {
             Kind::Session(command) => Ok(session_columns(command)
                 .map(|names| text_schema(&names.iter().map(String::as_str).collect::<Vec<_>>()))),
             Kind::Catalog => {
-                let described = match self.plan_catalog(&statement.sql).await {
-                    Ok(query) => query.describe(param_count(&statement.sql)),
-                    Err(error) => Err(error),
-                };
+                let described = self
+                    .plan_catalog(&statement.sql, &statement.param_types)
+                    .await?
+                    .map(|query| query.describe());
                 match described {
-                    Ok(schema) => Ok(Some(schema)),
-                    Err(error) if error.code == code::UNDEFINED_TABLE => {
+                    Some(schema) => Ok(Some(schema)),
+                    None => {
                         let fallback = Prepared {
                             sql: statement.sql.clone(),
                             kind: Kind::Lakeserve,
@@ -1478,7 +1477,6 @@ impl Connection {
                         };
                         Box::pin(self.describe(&fallback, literals)).await
                     }
-                    Err(error) => Err(error),
                 }
             }
             Kind::Lakeserve => {
@@ -1548,19 +1546,25 @@ impl Connection {
                     return Ok(false);
                 }
                 Kind::Catalog => {
-                    let result = match self.plan_catalog(&statement.sql).await {
-                        Ok(query) => query.run(&portal.params),
-                        Err(error) => Err(error),
+                    let result = match self
+                        .plan_catalog(&statement.sql, &statement.param_types)
+                        .await?
+                    {
+                        Some(query) => {
+                            let interrupt = catalog::Interrupt {
+                                token: guard.token.clone(),
+                                deadline: guard.deadline,
+                            };
+                            Some(query.run(&portal.params, interrupt).await?)
+                        }
+                        None => None,
                     };
                     match result {
-                        Ok((schema, batches)) => Rows::batches(schema, batches),
-                        Err(error) if error.code == code::UNDEFINED_TABLE => {
-                            match self.start_lakeserve(&statement, portal, guard).await? {
-                                Some(rows) => rows,
-                                None => return Ok(false),
-                            }
-                        }
-                        Err(error) => return Err(error),
+                        Some((schema, batches)) => Rows::batches(schema, batches),
+                        None => match self.start_lakeserve(&statement, portal, guard).await? {
+                            Some(rows) => rows,
+                            None => return Ok(false),
+                        },
                     }
                 }
                 Kind::Lakeserve => match self.start_lakeserve(&statement, portal, guard).await? {
