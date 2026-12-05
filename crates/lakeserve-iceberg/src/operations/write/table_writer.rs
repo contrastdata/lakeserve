@@ -200,13 +200,16 @@ impl IcebergTableWriter {
     /// the flush of the largest row group in progress. While the pool refuses those, pages move
     /// to disk, the largest row group ends early if it is no smaller than
     /// [`Self::min_early_row_group`], files close, least recently written first, while more than
-    /// one is open, and then the writer waits for room, as uploads finish and the server frees
+    /// one is open or another is about to, and then the writer waits for room, as uploads finish and the server frees
     /// memory, for up to [`MEMORY_WAIT`].
     async fn reserve(&mut self) -> Result<()> {
         self.reserve_with_extra(0).await
     }
 
+    /// Reserves as [`Self::reserve`] does, with `extra` bytes for a file about to open: then
+    /// every open file may close for it.
     async fn reserve_with_extra(&mut self, extra: usize) -> Result<()> {
+        let keep_open = usize::from(extra == 0);
         self.reserve_pages()?;
         let mut waited = Duration::ZERO;
         loop {
@@ -232,9 +235,9 @@ impl IcebergTableWriter {
                 continue;
             }
             // Every open file holds its encoders and Bloom filters outside its pages: with more
-            // than one open, the least recently written closes, however small, before the
-            // writer waits or fails.
-            if self.writers.len() > 1 && self.close_least_recent_file().await? {
+            // than one open, or another about to open, the least recently written closes,
+            // however small, before the writer waits or fails.
+            if self.writers.len() > keep_open && self.close_least_recent_file().await? {
                 self.stats.files_closed_for_memory += 1;
                 self.reserve_pages()?;
                 continue;
@@ -541,13 +544,10 @@ impl IcebergTableWriter {
                 num_rows: 0,
             })
         } else {
+            // The batch is held only while it is written, as by any operator it passes through:
+            // what the file keeps of it the reservation after the write counts.
             let (writer, file_path, pages) = self
-                .new_arrow_writer(
-                    batch.schema(),
-                    Some(batch),
-                    partition_dir,
-                    batch.get_array_memory_size(),
-                )
+                .new_arrow_writer(batch.schema(), Some(batch), partition_dir, 0)
                 .await?;
             Ok(PartitionWriterState::Open {
                 writer: Box::new(writer),

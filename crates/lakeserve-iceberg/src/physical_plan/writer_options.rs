@@ -92,6 +92,14 @@ pub struct IcebergWriterExecOptions {
     /// more than the files it rewrites hold.
     #[serde(default)]
     pub max_rows: Option<u64>,
+    /// The rows of the batches the write's input makes, when its rows are too wide for batches
+    /// of the session's batch size: `rewrite_data_files` of rows of long strings.
+    #[serde(default)]
+    pub batch_rows: Option<usize>,
+    /// Whether the write's input runs in half of the query's memory, leaving the writer the
+    /// rest: `rewrite_data_files`, whose sort would otherwise hold all of it as it merges.
+    #[serde(default)]
+    pub share_memory_with_input: bool,
 }
 
 /// How a writer sketches the rows it writes for the statistics of the snapshot its write
@@ -136,6 +144,8 @@ impl Default for IcebergWriterExecOptions {
             statistics: None,
             rewrite_lineage: false,
             max_rows: None,
+            batch_rows: None,
+            share_memory_with_input: false,
         }
     }
 }
@@ -165,6 +175,8 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             statistics: None,
             rewrite_lineage: false,
             max_rows: None,
+            batch_rows: None,
+            share_memory_with_input: false,
         }
     }
 }

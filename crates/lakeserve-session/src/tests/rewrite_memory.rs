@@ -157,3 +157,33 @@ async fn a_rewrite_of_many_partitions_of_large_strings_fits_a_small_pool() -> Re
     assert_eq!(rows_of(&tables.sql(CONTENT).await?)?, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_sort_rewrite_of_large_strings_spills_in_a_small_pool() -> Result<()> {
+    let tables = local().await?;
+    tables
+        .sql(&format!(
+            "CREATE TABLE t ({COLUMNS}) USING iceberg TBLPROPERTIES ('format-version' = '2')"
+        ))
+        .await?;
+    for start in (0..24_000).step_by(3_000) {
+        tables.sql(&insert(start, start + 3_000)).await?;
+    }
+    let before = rows_of(&tables.sql(CONTENT).await?)?;
+    let (tables, pool) = limited(tables, 64 << 20)?;
+    let rows = rows_of(
+        &tables
+            .sql(
+                "CALL spark_catalog.system.rewrite_data_files(table => 't', strategy => 'sort', \
+                 sort_order => 'id DESC NULLS LAST', options => map('rewrite-all', 'true'))",
+            )
+            .await?,
+    )?;
+    eprintln!(
+        "peak reserved by the sort rewrite: {} MiB",
+        pool.peak.load(Ordering::Relaxed) >> 20
+    );
+    assert!(rows.len() == 1 && rows[0].starts_with("8|"), "{rows:?}");
+    assert_eq!(rows_of(&tables.sql(CONTENT).await?)?, before);
+    Ok(())
+}

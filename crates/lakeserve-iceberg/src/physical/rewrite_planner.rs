@@ -13,6 +13,8 @@ use lakeserve_physical_plan::repartition::ExplicitRepartitionExec;
 use lakeserve_source::datasource::PhysicalSinkMode;
 
 use crate::cache::IcebergMetadataCache;
+use crate::datasource::scan::IcebergFileScanTask;
+use crate::io::StoreContext;
 use crate::lake_source::{IcebergLakeSource, split_iceberg_write_options_and_table_properties};
 use crate::operations::SnapshotUpdateKind;
 use crate::options::r#gen::IcebergWriteOptions;
@@ -29,6 +31,16 @@ use crate::procedure::RewriteDataFilesNode;
 use crate::spec::{FormatVersion, SortOrder, Transform};
 use crate::table::Table;
 use crate::table::metadata_loader::metadata_location_to_object_path_string;
+use crate::utils::get_object_store_from_session;
+
+/// The most bytes a batch of the rewrite's rows holds: rows of strings of tens of kilobytes come
+/// in batches of fewer rows than the session's batch size, so that what the scan, the exchange,
+/// the sort and the writers each hold in flight is bounded by bytes rather than by rows.
+const BATCH_BYTES: u64 = 4 << 20;
+/// The fewest rows in a batch of the rewrite's rows, however wide.
+const MIN_BATCH_ROWS: usize = 64;
+/// The files, the largest the rewrite reads, whose footers tell how wide its rows are.
+const WIDTH_SAMPLE_FILES: usize = 8;
 
 pub(crate) async fn plan_rewrite_data_files(
     session: &dyn Session,
@@ -58,6 +70,8 @@ pub(crate) async fn plan_rewrite_data_files(
     options.lakehouse_table = write.lakehouse_table.clone();
     options.target_file_size_bytes = Some(write.target_file_size);
     options.rewrite_lineage = metadata.format_version == FormatVersion::V3;
+    options.batch_rows = batch_rows(session, &table_url, node.groups()).await;
+    options.share_memory_with_input = true;
     options.max_rows = Some(
         node.groups()
             .iter()
@@ -129,6 +143,71 @@ pub(crate) async fn plan_rewrite_data_files(
         .with_removed_data_file_paths(write.removed_data_file_paths.clone())
         .with_remove_dangling_deletes(write.remove_dangling_deletes),
     ))
+}
+
+/// The rows of a batch of the rewrite's rows that hold about [`BATCH_BYTES`], if fewer than the
+/// session's batch size. A row's width is what the row groups of the largest files the rewrite
+/// reads hold uncompressed, as their footers record it: the manifests record only compressed
+/// sizes, which say little about strings that compress well. A footer that cannot be read leaves
+/// its file out.
+async fn batch_rows(
+    session: &dyn Session,
+    table_url: &url::Url,
+    groups: &[Vec<IcebergFileScanTask>],
+) -> Option<usize> {
+    let store = get_object_store_from_session(session, table_url).ok()?;
+    let store = StoreContext::new(store, table_url).ok()?;
+    let mut files: Vec<_> = groups
+        .iter()
+        .flatten()
+        .map(|task| &task.data_file)
+        .collect();
+    files.sort_by_key(|file| std::cmp::Reverse(file.file_size_in_bytes));
+    let (mut bytes, mut rows) = (0u64, 0u64);
+    for file in files.into_iter().take(WIDTH_SAMPLE_FILES) {
+        match row_group_sizes(&store, &file.file_path, file.file_size_in_bytes).await {
+            Ok((file_bytes, file_rows)) => {
+                bytes += file_bytes;
+                rows += file_rows;
+            }
+            Err(error) => log::debug!("cannot read the footer of {}: {error}", file.file_path),
+        }
+    }
+    let width = bytes.checked_div(rows)?.max(1);
+    let batch_rows = usize::try_from(BATCH_BYTES / width)
+        .unwrap_or(usize::MAX)
+        .max(MIN_BATCH_ROWS);
+    (batch_rows < session.config().batch_size()).then_some(batch_rows)
+}
+
+/// The uncompressed bytes and the rows of the row groups of the Parquet file at `path`, of
+/// `size` bytes, as its footer records them.
+async fn row_group_sizes(store: &StoreContext, path: &str, size: u64) -> Result<(u64, u64)> {
+    use object_store::ObjectStoreExt;
+    use parquet::file::FOOTER_SIZE;
+    use parquet::file::metadata::{FooterTail, ParquetMetaDataReader};
+    let (store, path) = store.resolve(path)?;
+    let footer = FOOTER_SIZE as u64;
+    let tail = store
+        .get_range(&path, size.saturating_sub(footer)..size)
+        .await
+        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+    let length = FooterTail::try_from(tail.as_ref())?.metadata_length() as u64;
+    let start = size.saturating_sub(footer + length);
+    let metadata = store
+        .get_range(&path, start..size - footer)
+        .await
+        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+    let metadata = ParquetMetaDataReader::decode_metadata(&metadata)?;
+    Ok(metadata
+        .row_groups()
+        .iter()
+        .fold((0, 0), |(bytes, rows), group| {
+            (
+                bytes + group.total_byte_size().max(0) as u64,
+                rows + group.num_rows().max(0) as u64,
+            )
+        }))
 }
 
 /// `input`, the scan of the file groups with the partition values of its rows, on `writers`
