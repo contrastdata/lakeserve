@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use datafusion_common::internal_datafusion_err;
@@ -6,7 +6,8 @@ use tokio::time::Instant;
 
 use crate::extension::SessionExtension;
 
-/// When a Spark session was last active, and how many of its operations are running.
+/// When a Spark session was last active, how many of its operations are running, and whether a
+/// connection holds it open.
 pub struct ActivityTracker {
     activity: Arc<Activity>,
 }
@@ -16,6 +17,10 @@ struct Activity {
     active_at: Mutex<Instant>,
     /// The operations of the session that have begun and not yet ended.
     running: AtomicUsize,
+    /// The leases on the session that have not been released.
+    leases: AtomicUsize,
+    /// Whether the server closed the session.
+    closed: AtomicBool,
 }
 
 impl Activity {
@@ -41,6 +46,8 @@ impl ActivityTracker {
             activity: Arc::new(Activity {
                 active_at: Mutex::new(Instant::now()),
                 running: AtomicUsize::new(0),
+                leases: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
             }),
         }
     }
@@ -71,6 +78,48 @@ impl ActivityTracker {
     /// How many operations of the session are running.
     pub fn running_operations(&self) -> usize {
         self.activity.running.load(Ordering::Acquire)
+    }
+
+    /// Holds the session open for a connection that lives as long as the session, as a
+    /// PostgreSQL connection does, until the returned lease is dropped: neither the session's
+    /// idle timeout nor a new session closes it meanwhile.
+    pub fn lease(&self) -> SessionLease {
+        self.activity.leases.fetch_add(1, Ordering::AcqRel);
+        let _ = self.activity.track();
+        SessionLease {
+            activity: Arc::clone(&self.activity),
+        }
+    }
+
+    /// Whether a lease holds the session open.
+    pub fn leased(&self) -> bool {
+        self.activity.leases.load(Ordering::Acquire) > 0
+    }
+
+    /// Records that the server closed the session, which its leases then tell.
+    pub fn mark_closed(&self) {
+        self.activity.closed.store(true, Ordering::Release);
+    }
+}
+
+/// A session held open for a connection, from [`ActivityTracker::lease`]. The session can still
+/// be closed on purpose, as when a client releases it, which [`SessionLease::is_closed`] tells.
+#[must_use = "the session is released when the lease is dropped"]
+pub struct SessionLease {
+    activity: Arc<Activity>,
+}
+
+impl SessionLease {
+    /// Whether the server closed the session after all.
+    pub fn is_closed(&self) -> bool {
+        self.activity.closed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        let _ = self.activity.track();
+        self.activity.leases.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -120,6 +169,23 @@ mod tests {
         tokio::task::yield_now().await;
         task.abort();
         let _ = task.await;
+        assert_eq!(tracker.running_operations(), 0);
+    }
+
+    #[test]
+    fn a_lease_holds_the_session_until_it_is_dropped_and_tells_that_it_was_closed() {
+        let tracker = ActivityTracker::new();
+        assert!(!tracker.leased());
+        let first = tracker.lease();
+        let second = tracker.lease();
+        assert!(tracker.leased());
+        drop(first);
+        assert!(tracker.leased());
+        assert!(!second.is_closed());
+        tracker.mark_closed();
+        assert!(second.is_closed());
+        drop(second);
+        assert!(!tracker.leased());
         assert_eq!(tracker.running_operations(), 0);
     }
 }

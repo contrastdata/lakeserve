@@ -17,8 +17,10 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::session::activity::SessionLease;
+use lakeserve_session::error::SessionError;
 use lakeserve_spark_connect::auth::{Authenticator, Verdict, too_many_attempts};
-use lakeserve_spark_connect::entrypoint::Endpoint;
+use lakeserve_spark_connect::entrypoint::{Endpoint, EndpointShutdown};
 use lakeserve_spark_connect::server::SparkConnectServer;
 use lakeserve_spark_connect::spark::connect::execute_plan_response::{
     ResponseType, SqlCommandResult,
@@ -263,14 +265,30 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         }
         Err(_) => return,
     };
-    let (pid, backend) = shared.register();
     let session_id = Uuid::new_v4().to_string();
+    let mut stream = stream;
+    let lease = match shared
+        .server
+        .session_manager()
+        .lease_session(session_id.clone(), startup.user.clone())
+        .await
+    {
+        Ok((_, lease)) => lease,
+        Err(error) => {
+            let mut out = Output::default();
+            out.error(&session_unavailable(&error));
+            let _ = out.flush(&mut stream).await;
+            return;
+        }
+    };
+    let (pid, backend) = shared.register();
     let (reader, writer) = tokio::io::split(stream);
     let mut connection = Connection {
         writer: Box::new(writer),
         out: Output::default(),
         shared: Arc::clone(&shared),
         session_id: session_id.clone(),
+        lease,
         user: startup.user.clone(),
         pid,
         backend: Arc::clone(&backend),
@@ -877,6 +895,8 @@ struct Connection {
     out: Output,
     shared: Arc<Shared>,
     session_id: String,
+    /// Holds the session open while the connection is.
+    lease: SessionLease,
     user: String,
     pid: i32,
     backend: Arc<Backend>,
@@ -1054,6 +1074,9 @@ impl Connection {
             let Some((tag, body)) = read_message(reader).await? else {
                 return Ok(());
             };
+            if self.lease.is_closed() {
+                return Err(session_closed());
+            }
             let message = parse_frontend(tag, body)?;
             match message {
                 Frontend::Terminate => return Ok(()),
@@ -1927,6 +1950,25 @@ impl Connection {
             }
             self.out.end_data_row(at);
         }
+    }
+}
+
+/// The error that ends a connection whose Lakeserve session was closed under it, as when a
+/// Spark Connect client released it: what the connection set and created in it is gone.
+pub(crate) fn session_closed() -> PgError {
+    PgError::fatal(
+        code::ADMIN_SHUTDOWN,
+        "terminating connection because its Lakeserve session was closed",
+    )
+}
+
+/// The error that refuses a connection whose Lakeserve session cannot be created.
+fn session_unavailable(error: &SessionError) -> PgError {
+    match error {
+        SessionError::Unavailable(message) => {
+            PgError::fatal(code::TOO_MANY_CONNECTIONS, message.clone())
+        }
+        error => PgError::fatal(code::INTERNAL_ERROR, error.to_string()),
     }
 }
 
