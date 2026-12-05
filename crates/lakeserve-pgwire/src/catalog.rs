@@ -322,6 +322,7 @@ fn pg_proc(oid: u32) -> Option<&'static PgProc> {
 /// The relations of `pg_catalog` and `information_schema` that the endpoint has, with their
 /// OIDs as PostgreSQL 16 has them, and whether each is a view.
 static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
+    (826, "pg_catalog", "pg_default_acl", false),
     (1213, "pg_catalog", "pg_tablespace", false),
     (1247, "pg_catalog", "pg_type", false),
     (1249, "pg_catalog", "pg_attribute", false),
@@ -332,11 +333,14 @@ static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (1262, "pg_catalog", "pg_database", false),
     (1417, "pg_catalog", "pg_foreign_server", false),
     (2224, "pg_catalog", "pg_sequence", false),
+    (2328, "pg_catalog", "pg_foreign_data_wrapper", false),
     (2396, "pg_catalog", "pg_shdescription", false),
+    (2600, "pg_catalog", "pg_aggregate", false),
     (2601, "pg_catalog", "pg_am", false),
     (2604, "pg_catalog", "pg_attrdef", false),
     (2605, "pg_catalog", "pg_cast", false),
     (2606, "pg_catalog", "pg_constraint", false),
+    (2607, "pg_catalog", "pg_conversion", false),
     (2608, "pg_catalog", "pg_depend", false),
     (2609, "pg_catalog", "pg_description", false),
     (2610, "pg_catalog", "pg_index", false),
@@ -356,6 +360,10 @@ static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (3466, "pg_catalog", "pg_event_trigger", false),
     (3501, "pg_catalog", "pg_enum", false),
     (3541, "pg_catalog", "pg_range", false),
+    (3600, "pg_catalog", "pg_ts_dict", false),
+    (3601, "pg_catalog", "pg_ts_parser", false),
+    (3602, "pg_catalog", "pg_ts_config", false),
+    (3764, "pg_catalog", "pg_ts_template", false),
     (6100, "pg_catalog", "pg_subscription", false),
     (6104, "pg_catalog", "pg_publication", false),
     (6106, "pg_catalog", "pg_publication_rel", false),
@@ -375,8 +383,13 @@ static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (12126, "pg_catalog", "pg_timezone_names", true),
     (12142, "pg_catalog", "pg_stat_all_tables", true),
     (12161, "pg_catalog", "pg_stat_user_tables", true),
+    (12170, "pg_catalog", "pg_statio_all_tables", true),
     (12179, "pg_catalog", "pg_statio_user_tables", true),
+    (12183, "pg_catalog", "pg_stat_all_indexes", true),
+    (12192, "pg_catalog", "pg_stat_user_indexes", true),
     (12222, "pg_catalog", "pg_stat_activity", true),
+    (12253, "pg_catalog", "pg_stat_gssapi", true),
+    (12257, "pg_catalog", "pg_replication_slots", true),
     (13329, "information_schema", "check_constraints", true),
     (13364, "information_schema", "columns", true),
     (13369, "information_schema", "constraint_column_usage", true),
@@ -1342,6 +1355,506 @@ static PG_PROCS: &[PgProc] = &[
     (4095, "regrolesend", 17, &[4096], 'i'),
     (4098, "regrolein", 4096, &[2275], 's'),
 ];
+/// PostgreSQL 16's keywords, as `pg_get_keywords` lists them: each word, its category and
+/// whether it may be a bare column label.
+const KEYWORDS: &str = "\
+abort U1\n\
+absent U1\n\
+absolute U1\n\
+access U1\n\
+action U1\n\
+add U1\n\
+admin U1\n\
+after U1\n\
+aggregate U1\n\
+all R1\n\
+also U1\n\
+alter U1\n\
+always U1\n\
+analyse R1\n\
+analyze R1\n\
+and R1\n\
+any R1\n\
+array R0\n\
+as R0\n\
+asc R1\n\
+asensitive U1\n\
+assertion U1\n\
+assignment U1\n\
+asymmetric R1\n\
+at U1\n\
+atomic U1\n\
+attach U1\n\
+attribute U1\n\
+authorization T1\n\
+backward U1\n\
+before U1\n\
+begin U1\n\
+between C1\n\
+bigint C1\n\
+binary T1\n\
+bit C1\n\
+boolean C1\n\
+both R1\n\
+breadth U1\n\
+by U1\n\
+cache U1\n\
+call U1\n\
+called U1\n\
+cascade U1\n\
+cascaded U1\n\
+case R1\n\
+cast R1\n\
+catalog U1\n\
+chain U1\n\
+char C0\n\
+character C0\n\
+characteristics U1\n\
+check R1\n\
+checkpoint U1\n\
+class U1\n\
+close U1\n\
+cluster U1\n\
+coalesce C1\n\
+collate R1\n\
+collation T1\n\
+column R1\n\
+columns U1\n\
+comment U1\n\
+comments U1\n\
+commit U1\n\
+committed U1\n\
+compression U1\n\
+concurrently T1\n\
+configuration U1\n\
+conflict U1\n\
+connection U1\n\
+constraint R1\n\
+constraints U1\n\
+content U1\n\
+continue U1\n\
+conversion U1\n\
+copy U1\n\
+cost U1\n\
+create R0\n\
+cross T1\n\
+csv U1\n\
+cube U1\n\
+current U1\n\
+current_catalog R1\n\
+current_date R1\n\
+current_role R1\n\
+current_schema T1\n\
+current_time R1\n\
+current_timestamp R1\n\
+current_user R1\n\
+cursor U1\n\
+cycle U1\n\
+data U1\n\
+database U1\n\
+day U0\n\
+deallocate U1\n\
+dec C1\n\
+decimal C1\n\
+declare U1\n\
+default R1\n\
+defaults U1\n\
+deferrable R1\n\
+deferred U1\n\
+definer U1\n\
+delete U1\n\
+delimiter U1\n\
+delimiters U1\n\
+depends U1\n\
+depth U1\n\
+desc R1\n\
+detach U1\n\
+dictionary U1\n\
+disable U1\n\
+discard U1\n\
+distinct R1\n\
+do R1\n\
+document U1\n\
+domain U1\n\
+double U1\n\
+drop U1\n\
+each U1\n\
+else R1\n\
+enable U1\n\
+encoding U1\n\
+encrypted U1\n\
+end R1\n\
+enum U1\n\
+escape U1\n\
+event U1\n\
+except R0\n\
+exclude U1\n\
+excluding U1\n\
+exclusive U1\n\
+execute U1\n\
+exists C1\n\
+explain U1\n\
+expression U1\n\
+extension U1\n\
+external U1\n\
+extract C1\n\
+false R1\n\
+family U1\n\
+fetch R0\n\
+filter U0\n\
+finalize U1\n\
+first U1\n\
+float C1\n\
+following U1\n\
+for R0\n\
+force U1\n\
+foreign R1\n\
+format U1\n\
+forward U1\n\
+freeze T1\n\
+from R0\n\
+full T1\n\
+function U1\n\
+functions U1\n\
+generated U1\n\
+global U1\n\
+grant R0\n\
+granted U1\n\
+greatest C1\n\
+group R0\n\
+grouping C1\n\
+groups U1\n\
+handler U1\n\
+having R0\n\
+header U1\n\
+hold U1\n\
+hour U0\n\
+identity U1\n\
+if U1\n\
+ilike T1\n\
+immediate U1\n\
+immutable U1\n\
+implicit U1\n\
+import U1\n\
+in R1\n\
+include U1\n\
+including U1\n\
+increment U1\n\
+indent U1\n\
+index U1\n\
+indexes U1\n\
+inherit U1\n\
+inherits U1\n\
+initially R1\n\
+inline U1\n\
+inner T1\n\
+inout C1\n\
+input U1\n\
+insensitive U1\n\
+insert U1\n\
+instead U1\n\
+int C1\n\
+integer C1\n\
+intersect R0\n\
+interval C1\n\
+into R0\n\
+invoker U1\n\
+is T1\n\
+isnull T0\n\
+isolation U1\n\
+join T1\n\
+json U1\n\
+json_array C1\n\
+json_arrayagg C1\n\
+json_object C1\n\
+json_objectagg C1\n\
+key U1\n\
+keys U1\n\
+label U1\n\
+language U1\n\
+large U1\n\
+last U1\n\
+lateral R1\n\
+leading R1\n\
+leakproof U1\n\
+least C1\n\
+left T1\n\
+level U1\n\
+like T1\n\
+limit R0\n\
+listen U1\n\
+load U1\n\
+local U1\n\
+localtime R1\n\
+localtimestamp R1\n\
+location U1\n\
+lock U1\n\
+locked U1\n\
+logged U1\n\
+mapping U1\n\
+match U1\n\
+matched U1\n\
+materialized U1\n\
+maxvalue U1\n\
+merge U1\n\
+method U1\n\
+minute U0\n\
+minvalue U1\n\
+mode U1\n\
+month U0\n\
+move U1\n\
+name U1\n\
+names U1\n\
+national C1\n\
+natural T1\n\
+nchar C1\n\
+new U1\n\
+next U1\n\
+nfc U1\n\
+nfd U1\n\
+nfkc U1\n\
+nfkd U1\n\
+no U1\n\
+none C1\n\
+normalize C1\n\
+normalized U1\n\
+not R1\n\
+nothing U1\n\
+notify U1\n\
+notnull T0\n\
+nowait U1\n\
+null R1\n\
+nullif C1\n\
+nulls U1\n\
+numeric C1\n\
+object U1\n\
+of U1\n\
+off U1\n\
+offset R0\n\
+oids U1\n\
+old U1\n\
+on R0\n\
+only R1\n\
+operator U1\n\
+option U1\n\
+options U1\n\
+or R1\n\
+order R0\n\
+ordinality U1\n\
+others U1\n\
+out C1\n\
+outer T1\n\
+over U0\n\
+overlaps T0\n\
+overlay C1\n\
+overriding U1\n\
+owned U1\n\
+owner U1\n\
+parallel U1\n\
+parameter U1\n\
+parser U1\n\
+partial U1\n\
+partition U1\n\
+passing U1\n\
+password U1\n\
+placing R1\n\
+plans U1\n\
+policy U1\n\
+position C1\n\
+preceding U1\n\
+precision C0\n\
+prepare U1\n\
+prepared U1\n\
+preserve U1\n\
+primary R1\n\
+prior U1\n\
+privileges U1\n\
+procedural U1\n\
+procedure U1\n\
+procedures U1\n\
+program U1\n\
+publication U1\n\
+quote U1\n\
+range U1\n\
+read U1\n\
+real C1\n\
+reassign U1\n\
+recheck U1\n\
+recursive U1\n\
+ref U1\n\
+references R1\n\
+referencing U1\n\
+refresh U1\n\
+reindex U1\n\
+relative U1\n\
+release U1\n\
+rename U1\n\
+repeatable U1\n\
+replace U1\n\
+replica U1\n\
+reset U1\n\
+restart U1\n\
+restrict U1\n\
+return U1\n\
+returning R0\n\
+returns U1\n\
+revoke U1\n\
+right T1\n\
+role U1\n\
+rollback U1\n\
+rollup U1\n\
+routine U1\n\
+routines U1\n\
+row C1\n\
+rows U1\n\
+rule U1\n\
+savepoint U1\n\
+scalar U1\n\
+schema U1\n\
+schemas U1\n\
+scroll U1\n\
+search U1\n\
+second U0\n\
+security U1\n\
+select R1\n\
+sequence U1\n\
+sequences U1\n\
+serializable U1\n\
+server U1\n\
+session U1\n\
+session_user R1\n\
+set U1\n\
+setof C1\n\
+sets U1\n\
+share U1\n\
+show U1\n\
+similar T1\n\
+simple U1\n\
+skip U1\n\
+smallint C1\n\
+snapshot U1\n\
+some R1\n\
+sql U1\n\
+stable U1\n\
+standalone U1\n\
+start U1\n\
+statement U1\n\
+statistics U1\n\
+stdin U1\n\
+stdout U1\n\
+storage U1\n\
+stored U1\n\
+strict U1\n\
+strip U1\n\
+subscription U1\n\
+substring C1\n\
+support U1\n\
+symmetric R1\n\
+sysid U1\n\
+system U1\n\
+system_user R1\n\
+table R1\n\
+tables U1\n\
+tablesample T1\n\
+tablespace U1\n\
+temp U1\n\
+template U1\n\
+temporary U1\n\
+text U1\n\
+then R1\n\
+ties U1\n\
+time C1\n\
+timestamp C1\n\
+to R0\n\
+trailing R1\n\
+transaction U1\n\
+transform U1\n\
+treat C1\n\
+trigger U1\n\
+trim C1\n\
+true R1\n\
+truncate U1\n\
+trusted U1\n\
+type U1\n\
+types U1\n\
+uescape U1\n\
+unbounded U1\n\
+uncommitted U1\n\
+unencrypted U1\n\
+union R0\n\
+unique R1\n\
+unknown U1\n\
+unlisten U1\n\
+unlogged U1\n\
+until U1\n\
+update U1\n\
+user R1\n\
+using R1\n\
+vacuum U1\n\
+valid U1\n\
+validate U1\n\
+validator U1\n\
+value U1\n\
+values C1\n\
+varchar C1\n\
+variadic R1\n\
+varying U0\n\
+verbose T1\n\
+version U1\n\
+view U1\n\
+views U1\n\
+volatile U1\n\
+when R1\n\
+where R0\n\
+whitespace U1\n\
+window R0\n\
+with R0\n\
+within U0\n\
+without U0\n\
+work U1\n\
+wrapper U1\n\
+write U1\n\
+xml U1\n\
+xmlattributes C1\n\
+xmlconcat C1\n\
+xmlelement C1\n\
+xmlexists C1\n\
+xmlforest C1\n\
+xmlnamespaces C1\n\
+xmlparse C1\n\
+xmlpi C1\n\
+xmlroot C1\n\
+xmlserialize C1\n\
+xmltable C1\n\
+year U0\n\
+yes U1\n\
+zone U1";
+
+/// The settings that PostgreSQL presets and a session cannot change, beside those of the
+/// session: `pg_settings` and `current_setting` tell them, as drivers read them.
+const PRESETS: &[(&str, &str, &str)] = &[
+    (
+        "block_size",
+        "8192",
+        "Shows the size of a disk block.",
+    ),
+    (
+        "default_table_access_method",
+        "heap",
+        "Sets the default table access method for new tables.",
+    ),
+    (
+        "max_function_args",
+        "100",
+        "Shows the maximum number of function arguments.",
+    ),
+    (
+        "max_index_keys",
+        "32",
+        "Shows the maximum number of index keys.",
+    ),
+];
+
 /// The schemas of the catalog tables, by schema and name.
 fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
     Some(match (schema, name) {
@@ -1414,7 +1927,43 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
             "pubname name, schemaname name, tablename name, attnames name[], rowfilter text"
         }
         ("pg_catalog", "pg_subscription") => {
-            "oid oid, subdbid oid, subname name, subowner oid, subenabled bool"
+            "oid oid, subdbid oid, subskiplsn text, subname name, subowner oid, subenabled bool, subbinary bool, substream char, subtwophasestate char, subdisableonerr bool, subpasswordrequired bool, subrunasowner bool, subconninfo text, subslotname name, subsynccommit text, subpublications text[], suborigin text"
+        }
+        ("pg_catalog", "pg_aggregate") => {
+            "aggfnoid regproc, aggkind char, aggnumdirectargs int2, aggtransfn regproc, aggfinalfn regproc, aggcombinefn regproc, aggserialfn regproc, aggdeserialfn regproc, aggmtransfn regproc, aggminvtransfn regproc, aggmfinalfn regproc, aggfinalextra bool, aggmfinalextra bool, aggfinalmodify char, aggmfinalmodify char, aggsortop oid, aggtranstype oid, aggtransspace int4, aggmtranstype oid, aggmtransspace int4, agginitval text, aggminitval text"
+        }
+        ("pg_catalog", "pg_conversion") => {
+            "oid oid, conname name, connamespace oid, conowner oid, conforencoding int4, contoencoding int4, conproc regproc, condefault bool"
+        }
+        ("pg_catalog", "pg_default_acl") => {
+            "oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype char, defaclacl text[]"
+        }
+        ("pg_catalog", "pg_foreign_data_wrapper") => {
+            "oid oid, fdwname name, fdwowner oid, fdwhandler oid, fdwvalidator oid, fdwacl text[], fdwoptions text[]"
+        }
+        ("pg_catalog", "pg_ts_config") => {
+            "oid oid, cfgname name, cfgnamespace oid, cfgowner oid, cfgparser oid"
+        }
+        ("pg_catalog", "pg_ts_dict") => {
+            "oid oid, dictname name, dictnamespace oid, dictowner oid, dicttemplate oid, dictinitoption text"
+        }
+        ("pg_catalog", "pg_ts_parser") => {
+            "oid oid, prsname name, prsnamespace oid, prsstart regproc, prstoken regproc, prsend regproc, prsheadline regproc, prslextype regproc"
+        }
+        ("pg_catalog", "pg_ts_template") => {
+            "oid oid, tmplname name, tmplnamespace oid, tmplinit regproc, tmpllexize regproc"
+        }
+        ("pg_catalog", "pg_statio_all_tables") => {
+            "relid oid, schemaname name, relname name, heap_blks_read int8, heap_blks_hit int8, idx_blks_read int8, idx_blks_hit int8, toast_blks_read int8, toast_blks_hit int8, tidx_blks_read int8, tidx_blks_hit int8"
+        }
+        ("pg_catalog", "pg_stat_all_indexes") | ("pg_catalog", "pg_stat_user_indexes") => {
+            "relid oid, indexrelid oid, schemaname name, relname name, indexrelname name, idx_scan int8, last_idx_scan timestamptz, idx_tup_read int8, idx_tup_fetch int8"
+        }
+        ("pg_catalog", "pg_stat_gssapi") => {
+            "pid int4, gss_authenticated bool, principal text, encrypted bool, credentials_delegated bool"
+        }
+        ("pg_catalog", "pg_replication_slots") => {
+            "slot_name name, plugin name, slot_type text, datoid oid, database name, temporary bool, active bool, active_pid int4, xmin xid, catalog_xmin xid, restart_lsn text, confirmed_flush_lsn text, wal_status text, safe_wal_size int8, two_phase bool, conflicting bool"
         }
         ("pg_catalog", "pg_roles") | ("pg_catalog", "pg_authid") => {
             "oid oid, rolname name, rolsuper bool, rolinherit bool, rolcreaterole bool, rolcreatedb bool, rolcanlogin bool, rolreplication bool, rolconnlimit int4, rolpassword text, rolvaliduntil timestamptz, rolbypassrls bool, rolconfig text[]"
@@ -1461,7 +2010,7 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
             "oid oid, lanname name, lanowner oid, lanispl bool, lanpltrusted bool"
         }
         ("pg_catalog", "pg_operator") => {
-            "oid oid, oprname name, oprnamespace oid, oprowner oid, oprkind char, oprleft oid, oprright oid, oprresult oid"
+            "oid oid, oprname name, oprnamespace oid, oprowner oid, oprkind char, oprcanmerge bool, oprcanhash bool, oprleft oid, oprright oid, oprresult oid, oprcom oid, oprnegate oid, oprcode regproc, oprrest regproc, oprjoin regproc"
         }
         ("pg_catalog", "pg_opclass") => {
             "oid oid, opcmethod oid, opcname name, opcnamespace oid, opcowner oid, opcfamily oid, opcintype oid, opcdefault bool, opckeytype oid"
@@ -1697,25 +2246,25 @@ async fn load(
     let mut lists = Vec::new();
     let mut lookups = Vec::new();
     let mut details = Vec::new();
+    let mut pending: HashSet<Need> = HashSet::new();
     for need in needs {
+        if !pending.insert(need.clone()) {
+            continue;
+        }
         match need {
             Need::Namespaces => {}
             Need::List(ns) => {
-                if !data.listed.contains(&ns) && !lists.contains(&ns) && namespace(ns).is_some() {
+                if !data.listed.contains(&ns) && namespace(ns).is_some() {
                     lists.push(ns);
                 }
             }
             Need::Lookup(ns, name) => {
-                if !data.looked_up.contains(&(ns, name.clone()))
-                    && !lookups.contains(&(ns, name.clone()))
-                    && namespace(ns).is_some()
-                {
+                if !data.looked_up.contains(&(ns, name.clone())) && namespace(ns).is_some() {
                     lookups.push((ns, name));
                 }
             }
             Need::Detail(oid) => {
-                if data.relations.get(&oid).is_some_and(|r| !r.detailed) && !details.contains(&oid)
-                {
+                if data.relations.get(&oid).is_some_and(|r| !r.detailed) {
                     details.push(oid);
                 }
             }
@@ -1733,6 +2282,7 @@ async fn load(
                         .find(|n| n.catalog == catalog && n.database == database);
                     if let Some(ns) = ns
                         && !data.looked_up.contains(&(ns.oid, name.clone()))
+                        && pending.insert(Need::Lookup(ns.oid, name.clone()))
                     {
                         lookups.push((ns.oid, name));
                     }
@@ -1740,7 +2290,8 @@ async fn load(
             }
         }
     }
-    if data.details + details.len() > MAX_DETAILS {
+    // A lookup reads a table in full, as a detail does.
+    if data.details + details.len() + lookups.len() > MAX_DETAILS {
         return Err(PgError::new(
             "54000",
             format!(
@@ -1748,7 +2299,7 @@ async fn load(
             ),
         ));
     }
-    data.details += details.len();
+    data.details += details.len() + lookups.len();
     let mut tasks: Vec<LoadTask<'_>> = Vec::new();
     for ns in lists {
         let Some(n) = namespace(ns) else { continue };
@@ -1992,28 +2543,38 @@ struct CatalogSource<'a> {
     oids: &'a Mutex<Oids>,
     interrupt: &'a Interrupt,
     names: &'a HashSet<String>,
+    /// What the evaluation needs, in the order it found it, and as a set.
     needs: RefCell<Vec<Need>>,
+    needed: RefCell<HashSet<Need>>,
 }
 
-/// The values a filter keeps of a column, as OIDs.
+/// The values a filter keeps of a column, as OIDs, each once, as a scan returns a row for
+/// each object, not each value.
 fn oid_values(values: Option<&[Cell]>) -> Option<Vec<u32>> {
     values.map(|v| {
+        let mut seen = HashSet::new();
         v.iter()
             .filter_map(Cell::to_int)
             .filter_map(|i| u32::try_from(i).ok())
+            .filter(|oid| seen.insert(*oid))
             .collect()
     })
 }
 
 fn text_values(values: Option<&[Cell]>) -> Option<Vec<String>> {
-    values.map(|v| v.iter().filter_map(Cell::to_text).collect())
+    values.map(|v| {
+        let mut seen = HashSet::new();
+        v.iter()
+            .filter_map(Cell::to_text)
+            .filter(|t| seen.insert(t.clone()))
+            .collect()
+    })
 }
 
 impl CatalogSource<'_> {
     fn need(&self, need: Need) {
-        let mut needs = self.needs.borrow_mut();
-        if !needs.contains(&need) {
-            needs.push(need);
+        if self.needed.borrow_mut().insert(need.clone()) {
+            self.needs.borrow_mut().push(need);
         }
     }
 
@@ -2946,32 +3507,7 @@ impl CatalogSource<'_> {
                     ]
                 })
                 .collect(),
-            ("pg_catalog", "pg_settings") => self
-                .session
-                .settings
-                .iter()
-                .map(|(name, value, description)| {
-                    row![
-                        *name,
-                        value.clone(),
-                        Cell::Null,
-                        "Lakeserve",
-                        *description,
-                        Cell::Null,
-                        "user",
-                        "string",
-                        "default",
-                        Cell::Null,
-                        Cell::Null,
-                        Cell::Null,
-                        value.clone(),
-                        value.clone(),
-                        Cell::Null,
-                        Cell::Null,
-                        false
-                    ]
-                })
-                .collect(),
+            ("pg_catalog", "pg_settings") => self.setting_rows(),
             ("pg_catalog", "pg_tables") => self
                 .select_by_names(filter, 0, 1, false)
                 .into_iter()
@@ -3246,6 +3782,9 @@ impl CatalogSource<'_> {
                 out
             }
             ("information_schema", "enabled_roles") => vec![row![user]],
+            ("pg_catalog", "pg_stat_gssapi") => {
+                vec![row![self.session.pid, false, Cell::Null, false, false]]
+            }
             _ => vec![],
         }
     }
@@ -3381,6 +3920,14 @@ fn function_type(name: &str) -> Option<Ty> {
         | "pg_indexes_size"
         | "pg_database_size" => ty::INT8,
         "pg_postmaster_start_time" | "pg_conf_load_time" => ty::TIMESTAMPTZ,
+        "pg_stat_get_numscans"
+        | "pg_stat_get_tuples_returned"
+        | "pg_stat_get_tuples_fetched"
+        | "pg_stat_get_blocks_fetched"
+        | "pg_stat_get_blocks_hit"
+        | "pg_stat_get_live_tuples"
+        | "pg_stat_get_dead_tuples" => ty::INT8,
+        "pg_is_wal_replay_paused" => ty::BOOL,
         "pg_is_in_recovery"
         | "pg_is_other_temp_schema"
         | "pg_relation_is_publishable"
@@ -3412,6 +3959,53 @@ fn function_type(name: &str) -> Option<Ty> {
         "pg_my_temp_schema" => ty::OID,
         _ => return None,
     })
+}
+
+/// The fewest and most arguments of the catalog's function `name`.
+fn function_arity(name: &str) -> (usize, usize) {
+    match name {
+        "version" | "current_database" | "current_catalog" | "current_schema" | "current_user"
+        | "session_user" | "user" | "current_role" | "getpgusername" | "pg_backend_pid"
+        | "txid_current" | "pg_current_xact_id" | "pg_postmaster_start_time"
+        | "pg_conf_load_time" | "pg_is_in_recovery" | "pg_jit_available"
+        | "pg_is_wal_replay_paused" | "pg_my_temp_schema" | "inet_server_addr"
+        | "inet_client_addr" | "inet_server_port" | "inet_client_port" => (0, 0),
+        "current_schemas" | "pg_get_userbyid" | "pg_encoding_to_char" | "pg_char_to_encoding"
+        | "pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible"
+        | "pg_opclass_is_visible" | "pg_collation_is_visible" | "pg_operator_is_visible"
+        | "pg_conversion_is_visible" | "pg_statistics_obj_is_visible"
+        | "pg_ts_config_is_visible" | "pg_is_other_temp_schema" | "pg_relation_is_publishable"
+        | "pg_get_function_arguments" | "pg_get_function_result"
+        | "pg_get_function_identity_arguments" | "pg_get_function_sqlbody"
+        | "pg_get_partkeydef" | "pg_get_statisticsobjdef_columns"
+        | "pg_get_partition_constraintdef" | "pg_tablespace_location" | "pg_size_pretty"
+        | "pg_indexes_size" | "pg_table_size" | "pg_total_relation_size" | "pg_database_size"
+        | "to_regclass" | "to_regtype" | "to_regproc" | "to_regnamespace" | "to_regrole"
+        | "pg_stat_get_numscans" | "pg_stat_get_tuples_returned"
+        | "pg_stat_get_tuples_fetched" | "pg_stat_get_blocks_fetched"
+        | "pg_stat_get_blocks_hit" | "pg_stat_get_live_tuples" | "pg_stat_get_dead_tuples" => {
+            (1, 1)
+        }
+        "format_type" | "col_description" | "shobj_description" | "pg_get_serial_sequence" => {
+            (2, 2)
+        }
+        "pg_get_expr" => (2, 3),
+        "pg_get_constraintdef" | "pg_get_viewdef" | "pg_get_triggerdef" | "pg_get_ruledef"
+        | "obj_description" | "current_setting" | "pg_relation_size" => (1, 2),
+        "pg_get_indexdef" => (1, 3),
+        "set_config" => (3, 3),
+        "has_table_privilege"
+        | "has_schema_privilege"
+        | "has_database_privilege"
+        | "has_function_privilege"
+        | "has_sequence_privilege"
+        | "has_type_privilege"
+        | "has_tablespace_privilege"
+        | "pg_has_role"
+        | "has_any_column_privilege" => (2, 3),
+        "has_column_privilege" => (3, 4),
+        _ => (0, usize::MAX),
+    }
 }
 
 /// A qualified name as PostgreSQL reads it: its parts, unquoted, and lowercased unless quoted.
@@ -3472,8 +4066,9 @@ impl Source for CatalogSource<'_> {
             Some(_) => return None,
         };
         let spec = table_spec(schema, name)?;
-        let (_, schema, name, _) = system_relation_named(schema, name)?;
+        let (oid, schema, name, _) = system_relation_named(schema, name)?;
         Some(RelationRef {
+            oid: *oid,
             schema,
             name,
             columns: columns(spec),
@@ -3485,8 +4080,58 @@ impl Source for CatalogSource<'_> {
         Ok(self.rows(relation.schema, relation.name, filter))
     }
 
-    fn function_type(&self, name: &str, _args: &[Ty]) -> Option<Ty> {
-        function_type(name)
+    fn function_type(&self, name: &str, args: &[Ty]) -> Option<Ty> {
+        let (min, max) = function_arity(name);
+        (min..=max)
+            .contains(&args.len())
+            .then(|| function_type(name))
+            .flatten()
+    }
+
+    fn table_function(&self, name: &str, args: &[Ty]) -> Option<query::Output> {
+        if !args.is_empty() {
+            return None;
+        }
+        match name {
+            "pg_get_keywords" => Some(columns(
+                "word text, catcode char, barelabel bool, catdesc text, baredesc text",
+            )),
+            "pg_show_all_settings" => table_spec("pg_catalog", "pg_settings").map(columns),
+            _ => None,
+        }
+    }
+
+    fn call_table(&self, name: &str, _args: &[Cell]) -> Result<Vec<Row>, PgError> {
+        Ok(match name {
+            "pg_get_keywords" => KEYWORDS
+                .lines()
+                .filter_map(|line| {
+                    let (word, kind) = line.split_once(' ')?;
+                    let mut kind = kind.chars();
+                    let category = kind.next()?;
+                    let bare = kind.next() == Some('1');
+                    Some(row![
+                        word,
+                        category.to_ascii_uppercase(),
+                        bare,
+                        match category {
+                            'U' => "unreserved",
+                            'C' => "unreserved (cannot be function or type name)",
+                            'T' => "reserved (can be function or type name)",
+                            _ => "reserved",
+                        },
+                        if bare { "can be bare label" } else { "requires AS" }
+                    ])
+                })
+                .collect(),
+            "pg_show_all_settings" => self.setting_rows(),
+            other => {
+                return Err(PgError::new(
+                    code::UNDEFINED_FUNCTION,
+                    format!("function {other}() does not exist"),
+                ));
+            }
+        })
     }
 
     fn call(&self, name: &str, args: &[Cell], types: &[Ty]) -> Result<Cell, PgError> {
@@ -3748,6 +4393,17 @@ impl Source for CatalogSource<'_> {
                 }
             }
             "pg_my_temp_schema" => Cell::Int(0),
+            // Lakeserve keeps no statistics of scans or blocks.
+            "pg_stat_get_numscans"
+            | "pg_stat_get_tuples_returned"
+            | "pg_stat_get_tuples_fetched"
+            | "pg_stat_get_blocks_fetched"
+            | "pg_stat_get_blocks_hit"
+            | "pg_stat_get_live_tuples"
+            | "pg_stat_get_dead_tuples" => Cell::Null,
+            "pg_is_wal_replay_paused" => {
+                return Err(PgError::new("55000", "recovery is not in progress"));
+            }
             other => {
                 return Err(PgError::new(
                     code::UNDEFINED_FUNCTION,
@@ -3886,12 +4542,55 @@ impl Source for CatalogSource<'_> {
 }
 
 impl CatalogSource<'_> {
-    fn setting(&self, name: &str) -> Option<String> {
-        self.session
+    /// The settings of the session, with those PostgreSQL presets.
+    fn settings(&self) -> Vec<(&'static str, String, &'static str, bool)> {
+        let mut out: Vec<(&'static str, String, &'static str, bool)> = self
+            .session
             .settings
             .iter()
-            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v, _)| v.clone())
+            .map(|(name, value, description)| (*name, value.clone(), *description, false))
+            .collect();
+        for (name, value, description) in PRESETS {
+            if !out.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)) {
+                out.push((name, (*value).to_string(), description, true));
+            }
+        }
+        out
+    }
+
+    fn setting(&self, name: &str) -> Option<String> {
+        self.settings()
+            .into_iter()
+            .find(|(n, ..)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v, ..)| v)
+    }
+
+    /// The rows of `pg_settings`.
+    fn setting_rows(&self) -> Vec<Row> {
+        self.settings()
+            .into_iter()
+            .map(|(name, value, description, preset)| {
+                row![
+                    name,
+                    value.clone(),
+                    Cell::Null,
+                    if preset { "Preset Options" } else { "Lakeserve" },
+                    description,
+                    Cell::Null,
+                    if preset { "internal" } else { "user" },
+                    "string",
+                    "default",
+                    Cell::Null,
+                    Cell::Null,
+                    Cell::Null,
+                    value.clone(),
+                    value,
+                    Cell::Null,
+                    Cell::Null,
+                    false
+                ]
+            })
+            .collect()
     }
 }
 
@@ -3965,7 +4664,7 @@ fn batch(schema: &SchemaRef, rows: &[Row]) -> Result<RecordBatch, PgError> {
                 rows.iter().map(|row| row.get(i).unwrap_or(&Cell::Null)),
             )
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
     Ok(RecordBatch::try_new_with_options(
         Arc::clone(schema),
@@ -3974,22 +4673,37 @@ fn batch(schema: &SchemaRef, rows: &[Row]) -> Result<RecordBatch, PgError> {
     )?)
 }
 
-fn column<'a>(data_type: &DataType, cells: impl Iterator<Item = &'a Cell>) -> ArrayRef {
+/// The error of a value that its column cannot hold, which is not sent as a null.
+fn unrepresentable(cell: &Cell, data_type: &DataType) -> PgError {
+    PgError::internal(format!(
+        "a value of a catalog query, {}, is not of its column's type {data_type}",
+        cell.to_text().unwrap_or_default()
+    ))
+}
+
+fn column<'a>(
+    data_type: &DataType,
+    cells: impl Iterator<Item = &'a Cell>,
+) -> Result<ArrayRef, PgError> {
     macro_rules! build {
         ($builder:expr, $value:expr) => {{
             let mut builder = $builder;
             for cell in cells {
+                if cell.is_null() {
+                    builder.append_null();
+                    continue;
+                }
                 match $value(cell) {
                     Some(value) => builder.append_value(value),
-                    None => builder.append_null(),
+                    None => return Err(unrepresentable(cell, data_type)),
                 }
             }
-            Arc::new(builder.finish()) as ArrayRef
+            Ok(Arc::new(builder.finish()) as ArrayRef)
         }};
     }
     let float = |c: &Cell| match c {
         Cell::Float(v) => Some(*v),
-        other => other.to_text().and_then(|t| t.parse().ok()),
+        other => other.to_float(),
     };
     match data_type {
         DataType::Boolean => build!(BooleanBuilder::new(), |c: &Cell| match c {
@@ -4010,46 +4724,57 @@ fn column<'a>(data_type: &DataType, cells: impl Iterator<Item = &'a Cell>) -> Ar
         DataType::Float64 => build!(Float64Builder::new(), float),
         DataType::Timestamp(_, zone) => build!(
             TimestampMicrosecondBuilder::new().with_timezone_opt(zone.clone()),
-            |c: &Cell| c.to_int()
+            |c: &Cell| match c {
+                Cell::Int(v) => Some(*v),
+                _ => None,
+            }
         ),
         DataType::List(element) => {
-            let values: Vec<Cell> = Vec::new();
             let mut offsets = vec![0i32];
             let mut valid = Vec::new();
-            let mut all = values;
+            let mut all: Vec<Cell> = Vec::new();
             for cell in cells {
                 match cell {
                     Cell::List(items) => {
                         all.extend(items.iter().cloned());
                         valid.push(true);
                     }
-                    _ => valid.push(false),
+                    Cell::Null => valid.push(false),
+                    other => return Err(unrepresentable(other, data_type)),
                 }
-                offsets.push(i32::try_from(all.len()).unwrap_or(i32::MAX));
+                offsets.push(i32::try_from(all.len()).map_err(|_| query::too_large())?);
             }
-            let values = column(element.data_type(), all.iter());
-            Arc::new(datafusion::arrow::array::ListArray::new(
+            let values = column(element.data_type(), all.iter())?;
+            Ok(Arc::new(datafusion::arrow::array::ListArray::new(
                 Arc::clone(element),
                 datafusion::arrow::buffer::OffsetBuffer::new(offsets.into()),
                 values,
                 Some(valid.into()),
-            ))
+            )))
         }
         _ => build!(StringBuilder::new(), |c: &Cell| c.to_text()),
     }
 }
 
-/// A parameter's value as the evaluator compares it.
-fn cell(value: &Value) -> Cell {
-    match value {
+/// A parameter's value as the evaluator compares it: a value of a type that the evaluator has
+/// no values of is refused rather than read as another.
+fn cell(value: &Value) -> Result<Cell, PgError> {
+    Ok(match value {
         Value::Null => Cell::Null,
         Value::Bool(b) => Cell::Bool(*b),
         Value::Int(i, _) => Cell::Int(*i),
         Value::Float(f, _) => Cell::Float(*f),
-        Value::Numeric(text) | Value::Text(text) => Cell::Text(text.clone()),
-        Value::Array(values, _) => Cell::List(values.iter().map(cell).collect()),
-        other => Cell::Text(format!("{other:?}")),
-    }
+        Value::Numeric(text) => query::numeric(text)?,
+        Value::Text(text) => Cell::Text(text.clone()),
+        Value::Timestamp(t) => Cell::Int(t.and_utc().timestamp_micros()),
+        Value::Timestamptz(t) => Cell::Int(t.timestamp_micros()),
+        Value::Array(values, _) => Cell::List(values.iter().map(cell).collect::<Result<_, _>>()?),
+        Value::Bytes(_) | Value::Date(_) | Value::Time(_) | Value::Interval { .. } => {
+            return Err(PgError::unsupported(
+                "parameters of this type are not supported in queries of the system catalogs",
+            ));
+        }
+    })
 }
 
 /// Whether `sql` reads the system catalogs or calls their functions, and is answered by the
@@ -4145,10 +4870,36 @@ const FUNCTIONS: &[&str] = &[
     "getpgusername",
 ];
 
+/// The most rows of a batch of a catalog query's result.
+const BATCH_ROWS: usize = 8192;
+
+/// The rows of a result, each value written as its column's type.
+fn output_rows(
+    rows: Vec<Row>,
+    columns: &[(String, Ty)],
+    source: &CatalogSource<'_>,
+    interrupt: &Interrupt,
+) -> Result<Vec<Row>, PgError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, row) in rows.into_iter().enumerate() {
+        if i % 1024 == 0 {
+            interrupt.check()?;
+        }
+        out.push(
+            row.into_iter()
+                .zip(columns)
+                .map(|(cell, (_, t))| query::output_cell(cell, *t, source))
+                .collect::<Result<Row, PgError>>()?,
+        );
+    }
+    Ok(out)
+}
+
 /// A catalog query, bound: its result and parameters are known, and running it reads what it
 /// selects of the session's catalog.
 pub(crate) struct CatalogQuery<'a> {
-    query: Query,
+    /// The query, boxed before it is bound, as binding knows its parts by their addresses.
+    query: Box<Query>,
     bound: Bound,
     ctx: SessionContext,
     session: CatalogSession,
@@ -4165,7 +4916,7 @@ pub(crate) fn plan<'a>(
     oids: &'a Mutex<Oids>,
     given: &[u32],
 ) -> Result<Option<CatalogQuery<'a>>, PgError> {
-    let query = query::parse(sql)?;
+    let query = Box::new(query::parse(sql)?);
     let data = CatalogData::default();
     let interrupt = Interrupt {
         token: CancellationToken::new(),
@@ -4179,6 +4930,7 @@ pub(crate) fn plan<'a>(
         interrupt: &interrupt,
         names: &names,
         needs: RefCell::new(Vec::new()),
+        needed: RefCell::new(HashSet::new()),
     };
     let Some(bound) = query::bind(&query, &source, given)? else {
         return Ok(None);
@@ -4210,7 +4962,7 @@ impl CatalogQuery<'_> {
         params: &[Value],
         interrupt: Interrupt,
     ) -> Result<(SchemaRef, Vec<RecordBatch>), PgError> {
-        let params: Vec<Cell> = params.iter().map(cell).collect();
+        let params: Vec<Cell> = params.iter().map(cell).collect::<Result<_, _>>()?;
         let schema = schema(&self.bound.columns);
         let mut data = CatalogData::default();
         let mut previous: Vec<Need> = Vec::new();
@@ -4223,24 +4975,26 @@ impl CatalogQuery<'_> {
                 interrupt: &interrupt,
                 names: &self.bound.names,
                 needs: RefCell::new(Vec::new()),
+                needed: RefCell::new(HashSet::new()),
             };
-            let result = query::run(&self.query, &self.bound, &source, &params);
+            // The values of the result are written as their types in the pass, as writing
+            // an OID as a name may need what the catalog has not read yet.
+            let result = query::run(&self.query, &self.bound, &source, &params)
+                .and_then(|rows| output_rows(rows, &self.bound.columns, &source, &interrupt));
             let needs = source.needs.take();
             // An evaluation that read all it needed is the query's result; so is one that
             // needs only what reading the catalog could not give it.
             if needs.is_empty() || needs == previous {
                 let rows = result?;
-                let rows = rows
-                    .into_iter()
-                    .map(|row| {
-                        row.into_iter()
-                            .zip(&self.bound.columns)
-                            .map(|(cell, (_, t))| query::output_cell(cell, *t, &source))
-                            .collect::<Result<Row, PgError>>()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let batch = batch(&schema, &rows)?;
-                return Ok((schema, vec![batch]));
+                let mut batches = Vec::new();
+                for chunk in rows.chunks(BATCH_ROWS) {
+                    interrupt.check()?;
+                    batches.push(batch(&schema, chunk)?);
+                }
+                if batches.is_empty() {
+                    batches.push(batch(&schema, &[])?);
+                }
+                return Ok((schema, batches));
             }
             if let Err(error) = &result
                 && error.code == code::QUERY_CANCELED
@@ -4373,6 +5127,7 @@ mod tests {
             interrupt,
             names: &names,
             needs: RefCell::new(Vec::new()),
+            needed: RefCell::new(HashSet::new()),
         };
         let bound = query::bind(&query, &binding, &[])?.unwrap();
         let source = CatalogSource {
@@ -4467,6 +5222,7 @@ mod tests {
             interrupt: &interrupt,
             names: &names,
             needs: RefCell::new(Vec::new()),
+            needed: RefCell::new(HashSet::new()),
         };
         let bound = query::bind(&query, &binding, &[]).unwrap().unwrap();
         let source = CatalogSource {
