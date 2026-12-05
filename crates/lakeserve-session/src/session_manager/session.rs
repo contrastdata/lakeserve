@@ -143,7 +143,8 @@ impl ServerSessions {
 fn full(max_sessions: usize) -> SessionError {
     SessionError::Unavailable(format!(
         "every one of the {max_sessions} sessions that the server may run (spark.max_sessions) is \
-         running an operation or was used in the last minute: retry later, or close a session"
+         running an operation, was used in the last minute, or is held by an open PostgreSQL \
+         connection: retry later, or close a session"
     ))
 }
 
@@ -152,4 +153,16 @@ fn closed(session_id: &str) -> SessionError {
     SessionError::invalid(format!(
         "[INVALID_HANDLE.SESSION_CLOSED] The handle {session_id} is invalid. Session was closed."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_server_names_postgresql_connections_among_what_holds_its_sessions() {
+        let message = full(2).to_string();
+        assert!(message.contains("PostgreSQL connection"), "{message}");
+        assert!(message.contains("spark.max_sessions"), "{message}");
+    }
 }

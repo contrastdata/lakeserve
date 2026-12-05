@@ -1467,13 +1467,18 @@ fn an_open_connection_keeps_its_session_however_long_it_is_idle() {
                         .unwrap()
                         .mark_closed();
                 }
-                let error = client.simple_query("SELECT 1").await.err().unwrap();
-                assert_eq!(code(&error), SqlState::ADMIN_SHUTDOWN, "{error:?}");
-                // The client may take the error before it reads the end of the connection that
-                // follows it: what it sends next finds the connection closed.
+                // The connection ends at once, without waiting for the client's next message
+                // (its 57P01 is checked where the connection's end is read), and what the client
+                // sends next finds it closed.
+                for _ in 0..100 {
+                    if client.is_closed() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(client.is_closed());
                 let error = client.simple_query("SELECT 1").await.err().unwrap();
                 assert!(error.is_closed(), "{error:?}");
-                assert!(client.is_closed());
             },
         ),
     );
@@ -2894,5 +2899,608 @@ fn settings_and_bound_intervals_keep_postgresql_s_meaning() {
                 client.batch_execute("ROLLBACK").await.unwrap();
             },
         ),
+    );
+}
+
+impl Raw {
+    async fn flush(&mut self) {
+        self.send(b'H', &[]).await;
+    }
+
+    async fn describe_statement(&mut self, name: &str) {
+        let mut body = vec![b'S'];
+        body.extend(cstr(name));
+        self.send(b'D', &body).await;
+    }
+
+    /// The next message, which must come within a few seconds.
+    async fn next(&mut self) -> (u8, Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(10), self.read())
+            .await
+            .expect("the server sent nothing")
+    }
+}
+
+/// The SQLSTATE of an `ErrorResponse` body.
+fn error_code(body: &[u8]) -> String {
+    body.split(|b| *b == 0)
+        .find_map(|field| field.strip_prefix(b"C"))
+        .map(|code| String::from_utf8_lossy(code).into_owned())
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_error_is_sent_before_sync_to_a_client_that_flushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let (mut raw, _) = Raw::connect(address, 0).await;
+                // As asyncpg and postgres.js do: Parse, Describe and Flush, then wait.
+                raw.parse("", "SELECT * FROM no_such_table_xyz").await;
+                raw.describe_statement("").await;
+                raw.flush().await;
+                loop {
+                    let (tag, body) = raw.next().await;
+                    if tag == b'E' {
+                        assert_eq!(error_code(&body), "42P01");
+                        break;
+                    }
+                }
+                raw.sync().await;
+                assert_eq!(raw.cycle().await.0, "Z");
+                // A Bind of a statement that does not exist, then Flush.
+                raw.bind("", "missing", &[]).await;
+                raw.flush().await;
+                let (tag, body) = raw.next().await;
+                assert_eq!((tag, error_code(&body).as_str()), (b'E', "26000"));
+                // What follows up to Sync is still discarded.
+                raw.query("SELECT 1").await;
+                raw.sync().await;
+                assert_eq!(raw.cycle().await.0, "Z");
+
+                // A statement that does not parse fails at Parse.
+                raw.parse("", "SELEC 1").await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("EZ".to_string(), vec!["42601".to_string()])
+                );
+
+                // A failed Parse of the unnamed statement leaves no statement before it to bind.
+                raw.parse("", "SELECT 1").await;
+                raw.sync().await;
+                assert_eq!(raw.cycle().await.0, "1Z");
+                raw.parse("", "SELECT 1; SELECT 2").await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("EZ".to_string(), vec!["42601".to_string()])
+                );
+                raw.bind("", "", &[]).await;
+                raw.execute("").await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("EZ".to_string(), vec!["26000".to_string()])
+                );
+
+                // A rollback to a savepoint closes the portals bound since it.
+                raw.parse("one", "SELECT 1").await;
+                raw.query("BEGIN").await;
+                assert_eq!(raw.cycle().await.0, "1CZ");
+                raw.bind("before", "one", &[]).await;
+                raw.sync().await;
+                assert_eq!(raw.cycle().await.0, "2Z");
+                raw.query("SAVEPOINT s").await;
+                assert_eq!(raw.cycle().await.0, "CZ");
+                raw.bind("after", "one", &[]).await;
+                raw.sync().await;
+                assert_eq!(raw.cycle().await.0, "2Z");
+                raw.query("ROLLBACK TO SAVEPOINT s").await;
+                assert_eq!(raw.cycle().await.0, "CZ");
+                raw.execute("after").await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("EZ".to_string(), vec!["34000".to_string()])
+                );
+                raw.query("ROLLBACK TO SAVEPOINT s").await;
+                assert_eq!(raw.cycle().await.0, "CZ");
+                raw.execute("before").await;
+                raw.sync().await;
+                assert_eq!(raw.cycle().await.0, "DCZ");
+                raw.query("ROLLBACK").await;
+                assert_eq!(raw.cycle().await.0, "CZ");
+            },
+        ),
+    );
+}
+
+/// Serves the PostgreSQL endpoint as [`with_server`] does, with an admission that refuses every
+/// execution while `open` is false, as a server at capacity does.
+async fn with_server_admitting<F, Fut>(
+    config: Arc<AppConfig>,
+    open: Arc<std::sync::atomic::AtomicBool>,
+    test: F,
+) where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = pg_listener.local_addr().unwrap();
+    let services = ServerServices {
+        runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
+        resources: Default::default(),
+        job_runners: Box::new(LocalJobs),
+        admission: Arc::new(move |_| {
+            let open = open.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if open {
+                    Ok(Box::new(()) as Box<dyn Send + Sync>)
+                } else {
+                    Err(datafusion::common::DataFusionError::ResourcesExhausted(
+                        "the server is at capacity".to_string(),
+                    ))
+                }
+            })
+        }),
+        queries: Arc::default(),
+        password: None,
+    };
+    let test = async move {
+        tokio::time::timeout(TIMEOUT, test(address))
+            .await
+            .expect("the test timed out");
+    };
+    serve_with(
+        listener,
+        None,
+        vec![endpoint(pg_listener, PgEndpoint::default())],
+        test,
+        config,
+        services,
+    )
+    .await
+    .unwrap();
+}
+
+#[test]
+fn session_commands_and_startup_need_no_place_among_the_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    run(&config, {
+        let open = Arc::clone(&open);
+        with_server_admitting(
+            Arc::clone(&config),
+            Arc::clone(&open),
+            |address| async move {
+                let client = connect(address, "").await;
+                for schema in ["analytics", "other"] {
+                    client
+                        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                        .await
+                        .unwrap();
+                }
+                open.store(false, std::sync::atomic::Ordering::SeqCst);
+                // The server refuses executions, but still lets clients in, in the database they
+                // name, and runs their session commands and catalog queries.
+                let analytics = tokio_postgres::connect(
+                    &format!(
+                        "host={} port={} user=tester dbname=analytics",
+                        address.ip(),
+                        address.port()
+                    ),
+                    NoTls,
+                )
+                .await;
+                let (analytics, connection) = analytics.unwrap();
+                tokio::spawn(connection);
+                assert_eq!(
+                    simple_rows(&analytics, "SELECT current_database()").await,
+                    vec![vec![Some("analytics".to_string())]]
+                );
+                analytics
+                    .batch_execute("SET search_path = other; SET TIME ZONE 'America/New_York'")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    simple_rows(&analytics, "SELECT current_database()").await,
+                    vec![vec![Some("other".to_string())]]
+                );
+                // A database that does not exist is still told apart from a busy server.
+                let error = tokio_postgres::connect(
+                    &format!(
+                        "host={} port={} user=tester dbname=no_such_database",
+                        address.ip(),
+                        address.port()
+                    ),
+                    NoTls,
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(code(&error), SqlState::INVALID_CATALOG_NAME, "{error:?}");
+                open.store(true, std::sync::atomic::Ordering::SeqCst);
+                // What the session commands set is what Lakeserve runs with.
+                assert_eq!(
+                    simple_rows(&analytics, "SELECT current_timezone()").await,
+                    vec![vec![Some("America/New_York".to_string())]]
+                );
+            },
+        )
+    });
+}
+
+#[test]
+fn settings_and_transactions_recover_as_postgresql_s() {
+    with_client(|client| async move {
+        // A new session runs in the time zone the client is told of, whatever the host's.
+        let shown = one(simple_rows(&client, "SHOW TimeZone").await);
+        assert_eq!(
+            one(simple_rows(&client, "SELECT current_timezone()").await),
+            shown
+        );
+
+        // A failed query of several statements outside a block undoes the settings it made.
+        client
+            .batch_execute("SET application_name = before")
+            .await
+            .unwrap();
+        fails(
+            &client,
+            "SET application_name = after; SELECT * FROM no_such_table",
+        )
+        .await;
+        assert_eq!(
+            one(simple_rows(&client, "SHOW application_name").await).as_deref(),
+            Some("before")
+        );
+
+        // A write refused before it ran leaves its savepoint to roll back to, and the block may
+        // still write.
+        client
+            .batch_execute("CREATE TABLE kept (a INT)")
+            .await
+            .unwrap();
+        client.batch_execute("BEGIN; SAVEPOINT s").await.unwrap();
+        assert_eq!(
+            fails(&client, "INSERT INTO no_such_table VALUES (1)").await,
+            SqlState::UNDEFINED_TABLE
+        );
+        client
+            .batch_execute("ROLLBACK TO SAVEPOINT s")
+            .await
+            .unwrap();
+        assert_eq!(affected(&client, "INSERT INTO kept VALUES (1)").await, 1);
+        client.batch_execute("COMMIT").await.unwrap();
+
+        // A read-only block is fixed once it has run a query, and within a savepoint.
+        client.batch_execute("BEGIN READ ONLY").await.unwrap();
+        client
+            .batch_execute("SET TRANSACTION READ WRITE")
+            .await
+            .unwrap();
+        client
+            .batch_execute("SET TRANSACTION READ ONLY")
+            .await
+            .unwrap();
+        client.batch_execute("SELECT 1").await.unwrap();
+        assert_eq!(
+            fails(&client, "SET TRANSACTION READ WRITE").await,
+            SqlState::ACTIVE_SQL_TRANSACTION
+        );
+        client.batch_execute("ROLLBACK").await.unwrap();
+        client.batch_execute("BEGIN READ ONLY").await.unwrap();
+        client.batch_execute("SELECT 1").await.unwrap();
+        assert_eq!(
+            fails(&client, "SET transaction_read_only = off").await,
+            SqlState::ACTIVE_SQL_TRANSACTION
+        );
+        client.batch_execute("ROLLBACK").await.unwrap();
+        client
+            .batch_execute("BEGIN READ ONLY; SAVEPOINT s")
+            .await
+            .unwrap();
+        assert_eq!(
+            fails(&client, "SET TRANSACTION READ WRITE").await,
+            SqlState::ACTIVE_SQL_TRANSACTION
+        );
+        client.batch_execute("ROLLBACK").await.unwrap();
+        assert_eq!(
+            one(simple_rows(&client, "SHOW transaction_read_only").await).as_deref(),
+            Some("off")
+        );
+    });
+}
+
+/// The one value of `rows`.
+fn one(rows: Vec<Vec<Option<String>>>) -> Option<String> {
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows.into_iter().next().unwrap().into_iter().next().unwrap()
+}
+
+#[test]
+fn a_connection_ends_when_its_client_or_its_session_goes_whatever_it_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server_handle(
+            Arc::clone(&config),
+            PgEndpoint {
+                max_connections: 1,
+                ..Default::default()
+            },
+            |address, server| async move {
+                let url = format!(
+                    "host={} port={} user=tester dbname=default",
+                    address.ip(),
+                    address.port()
+                );
+                let connect_again = || async {
+                    for _ in 0..50 {
+                        if let Ok((client, connection)) = tokio_postgres::connect(&url, NoTls).await
+                        {
+                            return (client, tokio::spawn(connection));
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    panic!("the endpoint kept its only place");
+                };
+                // A client that goes away while the reader is held back behind a running
+                // statement, by what it pipelined after it, still stops the statement.
+                let mut raw = loop {
+                    let (raw, messages) = Raw::connect(address, 0).await;
+                    if messages.last().unwrap().0 == b'Z' {
+                        break raw;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                raw.query("SELECT sum(id) FROM range(1000000000000)").await;
+                for _ in 0..500 {
+                    raw.sync().await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                drop(raw);
+                let (client, connection) = connect_again().await;
+
+                // A session closed while its connection waits for its client ends the
+                // connection at once, which frees its place.
+                for context in server.session_manager().running_contexts().unwrap() {
+                    context
+                        .extension::<ActivityTracker>()
+                        .unwrap()
+                        .mark_closed();
+                }
+                let ended = tokio::time::timeout(Duration::from_secs(10), connection)
+                    .await
+                    .expect("the connection was kept")
+                    .unwrap();
+                let error = ended.err().unwrap();
+                assert_eq!(code(&error), SqlState::ADMIN_SHUTDOWN, "{error:?}");
+                drop(client);
+                let (client, _connection) = connect_again().await;
+                assert_eq!(
+                    simple_rows(&client, "SELECT 5").await,
+                    vec![vec![Some("5".to_string())]]
+                );
+            },
+        ),
+    );
+}
+
+#[test]
+fn cancel_requests_need_no_handshake_place_and_others_are_told_the_endpoint_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint {
+                max_connections: 2,
+                ..Default::default()
+            },
+            None,
+            |address| async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let client = connect(address, "").await;
+                let cancel = client.cancel_token();
+                let running = tokio::spawn(async move {
+                    let result = client
+                        .simple_query("SELECT sum(id) FROM range(1000000000000)")
+                        .await;
+                    result.err().map(|error| code(&error))
+                });
+                // Every place among the handshakes is held by a client that asked for TLS,
+                // was refused it, and sends nothing more.
+                let mut held = Vec::new();
+                for _ in 0..(2 + 64) {
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    stream
+                        .write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+                        .await
+                        .unwrap();
+                    let mut answer = [0u8; 1];
+                    stream.read_exact(&mut answer).await.unwrap();
+                    assert_eq!(&answer, b"N");
+                    held.push(stream);
+                }
+                // A client that starts up is told the server is full.
+                let error = tokio_postgres::connect(
+                    &format!(
+                        "host={} port={} user=tester dbname=default sslmode=disable",
+                        address.ip(),
+                        address.port()
+                    ),
+                    NoTls,
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS, "{error:?}");
+                // A cancel request still cancels.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cancel.cancel_query(NoTls).await.unwrap();
+                let failed = tokio::time::timeout(Duration::from_secs(20), running)
+                    .await
+                    .expect("the statement was not cancelled")
+                    .unwrap();
+                assert_eq!(failed, Some(SqlState::QUERY_CANCELED));
+                drop(held);
+            },
+        ),
+    );
+}
+
+#[test]
+fn a_server_that_requires_tls_takes_cancel_requests_in_tls_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tls, connector) = tls_pair(dir.path());
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint {
+                tls: Some(tls),
+                require_tls: true,
+                ..Default::default()
+            },
+            None,
+            |address| async move {
+                let (client, connection) = tokio_postgres::connect(
+                    &format!(
+                        "host=localhost port={} user=tester dbname=default sslmode=prefer",
+                        address.port()
+                    ),
+                    connector.clone(),
+                )
+                .await
+                .unwrap();
+                tokio::spawn(connection);
+                let cancel = client.cancel_token();
+                let running = tokio::spawn(async move {
+                    let result = client
+                        .simple_query("SELECT sum(id) FROM range(1000000000000)")
+                        .await;
+                    result.err().map(|error| code(&error))
+                });
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                // In clear, the request is ignored: the client prefers TLS, so it sends the
+                // request in clear when it is given no TLS for it.
+                cancel.cancel_query(NoTls).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                assert!(!running.is_finished());
+                // In TLS, it cancels, and the connection ends as TLS ends one.
+                cancel.cancel_query(connector).await.unwrap();
+                let failed = tokio::time::timeout(Duration::from_secs(20), running)
+                    .await
+                    .expect("the statement was not cancelled")
+                    .unwrap();
+                assert_eq!(failed, Some(SqlState::QUERY_CANCELED));
+            },
+        ),
+    );
+}
+
+#[test]
+fn a_password_in_clear_accepted_before_is_taken_while_others_are_throttled() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    let password = Password::with_iterations("open sesame", 4096).unwrap();
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint {
+                password_auth: PasswordAuth::Password,
+                ..Default::default()
+            },
+            Some(password),
+            |address| async move {
+                let url = |password: &str| {
+                    format!(
+                        "host={} port={} user=tester dbname=default password='{password}'",
+                        address.ip(),
+                        address.port()
+                    )
+                };
+                let (client, connection) = tokio_postgres::connect(&url("open sesame"), NoTls)
+                    .await
+                    .unwrap();
+                tokio::spawn(connection);
+                drop(client);
+                let mut throttled = false;
+                for _ in 0..10 {
+                    let error = tokio_postgres::connect(&url("wrong"), NoTls)
+                        .await
+                        .err()
+                        .unwrap();
+                    throttled |= error
+                        .as_db_error()
+                        .is_some_and(|error| error.message().contains("too many"));
+                }
+                assert!(throttled);
+                let (client, connection) = tokio_postgres::connect(&url("open sesame"), NoTls)
+                    .await
+                    .unwrap();
+                tokio::spawn(connection);
+                assert_eq!(
+                    simple_rows(&client, "SELECT 1").await,
+                    vec![vec![Some("1".to_string())]]
+                );
+            },
+        ),
+    );
+}
+
+#[test]
+fn a_stopping_server_starts_no_more_statements() {
+    let dir = tempfile::tempdir().unwrap();
+    let grace = Duration::from_secs(2);
+    let config = config_with(dir.path(), |config| {
+        config.spark.shutdown_grace_secs = grace.as_secs();
+    });
+    let refused = Arc::new(std::sync::Mutex::new(None));
+    run(&config, {
+        let refused = Arc::clone(&refused);
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let busy = connect(address, "").await;
+                tokio::spawn(async move {
+                    let _ = busy
+                        .simple_query("SELECT sum(id) FROM range(1000000000000)")
+                        .await;
+                });
+                let idle = connect(address, "").await;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let result = idle.simple_query("SELECT 1").await;
+                    *refused.lock().unwrap() = Some(result.err().and_then(|e| e.code().cloned()));
+                });
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            },
+        )
+    });
+    assert_eq!(
+        *refused.lock().unwrap(),
+        Some(Some(SqlState::ADMIN_SHUTDOWN))
     );
 }

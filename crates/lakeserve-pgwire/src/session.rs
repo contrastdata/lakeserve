@@ -954,6 +954,12 @@ impl Settings {
         }
     }
 
+    /// Whether the transaction block has run a query, after which its read-write mode and
+    /// isolation level are fixed.
+    pub fn queried(&self) -> bool {
+        self.scope.as_ref().is_some_and(|scope| scope.queried)
+    }
+
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION`: the defaults of later blocks.
     pub fn set_session_characteristics(
         &mut self,

@@ -58,6 +58,10 @@ pub(crate) fn run(
     let without_scram = password
         .as_ref()
         .is_some_and(|password| password.scram_verifier().is_none());
+    // A SCRAM file that could not be taken has been warned of as it was read.
+    let scram_problem = password
+        .as_ref()
+        .is_some_and(|password| password.scram_problem().is_some());
     let banner = std::mem::take(&mut config.banner);
     let pg = std::mem::take(&mut config.pg);
     let pg_tls = match (&args.pg_tls.pg_tls_cert, &args.pg_tls.pg_tls_key) {
@@ -109,6 +113,7 @@ pub(crate) fn run(
             if pg.password_auth == lakeserve_pgwire::PasswordAuth::Scram
                 && let Some(file) = &args.password_file
                 && without_scram
+                && !scram_problem
             {
                 warn!(
                     "{} has no SCRAM-SHA-256 verifier beside it ({}), as it was written before \

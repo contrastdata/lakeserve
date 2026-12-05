@@ -18,7 +18,11 @@ Any user name is accepted; it names the session's user. The database in the URL 
 database the session starts in. `postgres` and `template1`, which tools use as a default, stand
 for the server's default database, and so does a database named like the user when it does not
 exist (libpq names it when the client gives none). Any other database that does not exist is
-refused with `3D000`.
+refused with `3D000`. Selecting the database, and the session commands below (`SET`, `RESET`,
+`SHOW`, `BEGIN`, ...), need no place among the queries, so a server at capacity still lets clients
+in and answers them; catalog queries need none either. Other statements, `SELECT 1` included,
+wait for a place as every query does (see [admission](configuration.md)): give connection pools a
+health check such as `SHOW server_version`, or room in the admission settings.
 
 The database is selected before the settings of the startup packet and of `options` (such as
 `options='-c search_path=analytics'`) are applied, so a `search_path` there has the last word.
@@ -29,7 +33,8 @@ until it closes. The connection holds its session open: neither `spark.session_t
 `spark.max_sessions` closes the session of an open connection, so open PostgreSQL connections
 count against `spark.max_sessions`, and a connection is refused with `53300` when no session can
 be created for it. If the session is closed anyway, as when a Spark Connect client releases it,
-the connection ends with `FATAL 57P01`; connection pools discard such a connection.
+the connection ends at once with `FATAL 57P01`, even while it waits for its client, which frees
+its place; connection pools discard such a connection.
 
 The endpoint speaks protocol 3.0. A client that asks for 3.2 (libpq 18 with
 `max_protocol_version=3.2`) is told so and continues with 3.0.
@@ -59,21 +64,27 @@ an attribute or breaks RFC 5802's grammar, with `08P01`.
 SCRAM checks clients against a verifier of its own, which Lakeserve writes beside the password
 file as `<password file>.scram` (`DIR/password.scram` for `lakeserve start`) whenever it creates
 a password: PostgreSQL's `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>` in base64,
-with a salt of its own and PostgreSQL's 4,096 iterations, followed by a line that names the
-password file it belongs to. PostgreSQL drivers refuse more than 100,000 iterations (tokio-postgres,
+with a salt of its own and PostgreSQL's 4,096 iterations, followed by a line that binds it to the
+password file: an HMAC of the verifier under the password file's hash, so that a SCRAM file left
+from another password, or changed apart from its password file, is not taken. PostgreSQL drivers refuse more than 100,000 iterations (tokio-postgres,
 node-postgres and pgJDBC by default), which is why the verifier does not reuse the password file's
 600,000. Neither file can be used to log in without the password, but a copy of either allows
 guessing it offline; the SCRAM file does so faster, as PostgreSQL's own verifiers do. Both are
-mode `0600`. A password file written by an earlier version has no SCRAM file: the server then
-logs a warning at startup and refuses PostgreSQL SCRAM logins with `28000` until the password is
-written again with `lakeserve password --file FILE` (delete both files first). A SCRAM file that
-was written for another password is refused at startup.
+mode `0600`, and each is written whole under a name of its own before it is put in place, the
+SCRAM file first, so that a password file never stands without its verifier and a failed write
+leaves no password file behind. The server refuses a password file owned by another user (root
+excepted) or writable by anyone but its owner, and warns when others may read it. A password file
+written by an earlier version has no SCRAM file: the server then logs a warning at startup and
+refuses PostgreSQL SCRAM logins with `28000` until the password is written again with `lakeserve
+password --file FILE` (delete both files first). A SCRAM file that cannot be taken (written for
+another password, malformed, or writable by others) is reported at startup and refuses SCRAM
+logins with `28000`; Spark Connect, HTTP and `pg.password_auth = "password"` work without it.
 
 | Setting | Default | Meaning | Status |
 |---|---|---|---|
-| `pg.password_auth` | `scram` | `scram` for SCRAM-SHA-256; `password` to take the password in clear and check it against the password file, for old clients without SCRAM or a password file without a SCRAM file. The password in clear is taken only over TLS or from a loopback address; other clients are refused with `28000` before they send it. | Experimental |
-| `pg.max_connections` | `256` | The most PostgreSQL connections open at once, which `SHOW max_connections` reports; more are refused with `53300`, after TLS for clients that ask for it. Cancel requests need no place, so they work when every place is taken. | Experimental |
-| `pg.require_tls` | `false` | Refuse clients that do not connect over TLS, with `28000`. Needs `--pg-tls-cert` and `--pg-tls-key`. | Experimental |
+| `pg.password_auth` | `scram` | `scram` for SCRAM-SHA-256; `password` to take the password in clear and check it against the password file, for old clients without SCRAM or a password file without a SCRAM file. The password in clear is taken only over TLS or from a loopback address; other clients are refused with `28000` before they send it. A password in clear is throttled as the other endpoints' passwords are: one accepted before is still taken while others are throttled. | Experimental |
+| `pg.max_connections` | `256` | The most PostgreSQL connections open at once, which `SHOW max_connections` reports; more are refused with `53300`, after TLS for clients that ask for it. Beyond them, 64 more connections may be starting up (TLS, startup, authentication); a client that starts in clear when those places are taken is refused with `53300` too, and one that asks for TLS is disconnected. A connection must send its first packet within 10 seconds. Cancel requests need no place of either kind, so they work when every place is taken. | Experimental |
+| `pg.require_tls` | `false` | Refuse clients that do not connect over TLS, with `28000`. Needs `--pg-tls-cert` and `--pg-tls-key`. Cancel requests must then come over TLS too (libpq 17 and later, and drivers that cancel over the connection's own encryption): one sent in clear is ignored, as it would expose the connection's cancel key. | Experimental |
 
 SCRAM with channel binding (`SCRAM-SHA-256-PLUS`) is not offered; libpq's default,
 `channel_binding=prefer`, connects without it.
@@ -85,7 +96,8 @@ lakeserve start --pg-tls-cert server.crt --pg-tls-key server.key
 psql "postgres://db.example.com:15432/default?sslmode=verify-full"
 ```
 
-The server reads the certificate and key when it starts: restart it after renewing them.
+The server reads the certificate and key when it starts: restart it after renewing them. It warns
+when users other than the key's owner may read or write the key.
 `lakeserve install` keeps the paths it is given as they are, symbolic links included, so a
 certificate renewed behind a link (as Certbot's `live/` links are) is the one loaded at the
 restart.
@@ -158,19 +170,23 @@ and `ROLLBACK` are accepted so that drivers and ORMs work, and a transaction blo
 number of reads and **one** write; a second write fails with `0A000` instead of committing apart
 from the first. A write is told by what Lakeserve parses, so `WITH ... INSERT` and
 `EXPLAIN ANALYZE` of a write count as one, for this limit and for read-only transactions alike.
-`ROLLBACK` after a write warns that it was already committed. Several writes in one simple query
-fail the same way. After an error, a block refuses statements with `25P02` until `ROLLBACK` or
+`ROLLBACK` after a write warns that it was already committed. A write refused before it ran, as
+one of a table that does not exist (a `42` SQLSTATE) or refused with `0A000` or `53000`, does not
+count as the block's write; one that fails as it runs, or is cancelled, counts, as it may have
+committed. Several writes in one simple query fail the same way. A simple query of several
+statements outside a block runs as an implicit transaction: if one fails, the settings the others
+changed are undone, as in PostgreSQL. After an error, a block refuses statements with `25P02` until `ROLLBACK` or
 `ROLLBACK TO SAVEPOINT`, as in PostgreSQL. The end of a transaction closes its portals, as
 PostgreSQL's does.
 
 | Command | Behaviour |
 |---|---|
-| `BEGIN READ ONLY`, `SET TRANSACTION READ ONLY`, `default_transaction_read_only = on` | Writes fail with `25006`, as in PostgreSQL. |
-| `ISOLATION LEVEL READ COMMITTED` (or `READ UNCOMMITTED`) | Accepted: each statement reads what has committed when it starts. `REPEATABLE READ` and `SERIALIZABLE` fail with `0A000`. |
+| `BEGIN READ ONLY`, `SET TRANSACTION READ ONLY`, `default_transaction_read_only = on` | Writes fail with `25006`, as in PostgreSQL. As in PostgreSQL, a block cannot turn read-write, nor change its isolation level, once it has run a query, nor turn read-write inside a savepoint (`25001`). |
+| `ISOLATION LEVEL READ COMMITTED` (or `READ UNCOMMITTED`) | Accepted: each statement reads what has committed when it starts. `REPEATABLE READ` and `SERIALIZABLE` fail with `0A000`, which `BEGIN ISOLATION LEVEL SERIALIZABLE` does too, leaving no block open. Drivers that open such a block for the application react to that error in their own ways: Npgsql closes the connection, and asyncpg keeps believing a transaction is open, so that its next `transaction()` fails with `25P01`. Use `READ COMMITTED` with these drivers. |
 | `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN` | End the block and start another with the same characteristics. |
 | `SAVEPOINT`, `RELEASE SAVEPOINT` | Work as in PostgreSQL, so drivers' and ORMs' nested transactions work. A block holds at most 10,000 savepoints at once (`54000` past them). |
 | `SET TRANSACTION READ WRITE`, `SET TRANSACTION ISOLATION LEVEL` | Fail with `25001` once the block has run a query, and `READ WRITE` inside a savepoint of a read-only block, as in PostgreSQL. |
-| `ROLLBACK TO SAVEPOINT` | Clears an error and undoes the settings changed since the savepoint. If the block's write ran after the savepoint, it has committed and cannot be undone, so the command fails with `0A000`; roll back the transaction instead. |
+| `ROLLBACK TO SAVEPOINT` | Clears an error, undoes the settings changed since the savepoint, and closes the portals bound since it. If the block's write ran after the savepoint, it has committed and cannot be undone, so the command fails with `0A000`; roll back the transaction instead. |
 | `SET LOCAL` | Lasts until the transaction ends. `SET` in a block that rolls back is undone, as in PostgreSQL. |
 | `SET ROLE`, `SET SESSION AUTHORIZATION` | Only to the session's own user; any other fails with `0A000`. |
 
@@ -194,13 +210,15 @@ and a value longer than 64 KiB fails. `client_encoding` must name UTF8, compared
 digits alone as PostgreSQL compares it, so `'utf-8'` with its quotes is UTF8. `RESET` returns a setting to
 the value the client connected with, as in PostgreSQL. `RESET ALL` resets every setting;
 `DISCARD ALL` also replaces the session in Lakeserve, dropping its temporary views, Spark settings
-and prepared statements, and returns to the database the connection started in. `DISCARD TEMP`
-fails with `0A000`, as does `RESET` without a name, which in Spark would reset its settings and
-the session's time zone with them. These change behaviour:
+and prepared statements, and returns to the database the connection started in. A change of the
+current database or time zone takes effect in Lakeserve before the setting does: a `SET` that
+fails or is cancelled leaves the setting as it was. `DISCARD TEMP` fails with `0A000`, as does
+`RESET` without a name, which in Spark would reset its settings and the session's time zone with
+them. These change behaviour:
 
 | Setting | Effect |
 |---|---|
-| `TimeZone` | The session's time zone (`spark.sql.session.timeZone`), and the zone `timestamptz` values are written in. A connection starts in the server's time zone, as a Lakeserve session does, and `SET spark.sql.session.timeZone = ...` sets `TimeZone`, so that the two always agree. |
+| `TimeZone` | The session's time zone (`spark.sql.session.timeZone`), and the zone `timestamptz` values are written in. A connection starts in the server's time zone, as a Lakeserve session does, or in the zone its startup packet names, and Lakeserve's session takes it before the client is in. `SET spark.sql.session.timeZone = ...` sets `TimeZone`, so that the two always agree. |
 | `statement_timeout` | Cancels a statement that runs longer, with `57014`, including the planning of a `Parse` or `Describe`. `0` turns it off. |
 | `idle_in_transaction_session_timeout` | Closes a connection that waits longer than this inside a transaction block, with `25P03`. `0` (the default) turns it off. |
 | `idle_session_timeout` | Closes a connection that waits longer than this outside a transaction block, with `57P05`. `0` (the default) turns it off. |
@@ -214,13 +232,27 @@ already committing, as with any write that stops partway; see
 [Consistency and durability](consistency.md).
 
 A client that goes away without terminating, as when its process is killed, has the statement it
-runs stopped at once, and its session closed, rather than when the statement would next send rows.
-A connection reads at most 1 MiB of pipelined messages ahead of the one it handles.
+runs stopped at once, and its session closed, rather than when the statement would next send rows,
+even when what it pipelined is still unread. A client that only shuts down its sending side counts
+as gone too, as with PostgreSQL's `client_connection_check_interval`. A connection reads at most
+1 MiB of pipelined messages ahead of the one it handles, and keeps at most 256 MiB of prepared
+statements and bound portals (all connections together at most 1 GiB with what they have read):
+past that, `Parse` and `Bind` fail with `53200` until statements are closed or deallocated.
+
+Errors in the extended protocol are sent at once, so a client that sends `Flush` and waits, as
+asyncpg and postgres.js do, receives them before its `Sync`. A `Parse` that does not parse fails
+with `42601` at once; a `Parse` of the unnamed statement first drops the previous one, so a failed
+`Parse` leaves nothing to bind. A table that does not exist is reported when the statement is
+described or run.
 
 When the server stops (SIGINT or SIGTERM), the endpoint takes no more connections and lets the
-statements that run finish for `spark.shutdown_grace_secs`, as Spark Connect and HTTP do; it then
-interrupts the rest and closes every connection with `FATAL 57P01`. See
-[stopping](cli.md#stopping).
+statements that run finish for `spark.shutdown_grace_secs`, as Spark Connect and HTTP do, including
+statements answered by the endpoint itself such as catalog queries. A connection that starts a new
+statement meanwhile is closed with `FATAL 57P01`. The server then interrupts the rest and closes
+every connection with `FATAL 57P01`. See [stopping](cli.md#stopping).
+
+Failed statements are logged at `info` with their SQLSTATE and, for simple queries, their text
+(its first 1,000 characters).
 
 ## Types
 

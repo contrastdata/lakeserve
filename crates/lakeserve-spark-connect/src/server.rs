@@ -119,6 +119,20 @@ impl SparkConnectServer {
         &self.session_manager
     }
 
+    /// Sets the time zone of the session of `ctx`, as `SET TIME ZONE` does, but without an
+    /// execution: an endpoint in this process keeps its sessions' zone in step with its own,
+    /// which needs no place among the executions, and changes the session at once or not at all.
+    pub fn set_session_time_zone(ctx: &SessionContext, time_zone: &str) -> Result<(), Status> {
+        Ok(service::set_session_time_zone(ctx, time_zone)?)
+    }
+
+    /// Counts a statement of an endpoint in this process as running until the returned token is
+    /// dropped, as an execution is, so that a stopping server lets it finish within its grace
+    /// period even if it runs no execution, as a statement of the endpoint's own does.
+    pub fn track_statement(&self) -> tokio_util::task::task_tracker::TaskTrackerToken {
+        self.executions.token()
+    }
+
     /// Admits an execution in a session, and gets the session's context. Admission comes first, so
     /// that a server at capacity refuses a request before it plans it; the execution keeps its
     /// place until its responses are sent. It waits for a place until `deadline` at the latest.

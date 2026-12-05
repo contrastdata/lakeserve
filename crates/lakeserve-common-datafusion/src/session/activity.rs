@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use datafusion_common::internal_datafusion_err;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::extension::SessionExtension;
@@ -21,6 +22,8 @@ struct Activity {
     leases: AtomicUsize,
     /// Whether the server closed the session.
     closed: AtomicBool,
+    /// Wakes the leases waiting for the session to close.
+    closing: Notify,
 }
 
 impl Activity {
@@ -48,6 +51,7 @@ impl ActivityTracker {
                 running: AtomicUsize::new(0),
                 leases: AtomicUsize::new(0),
                 closed: AtomicBool::new(false),
+                closing: Notify::new(),
             }),
         }
     }
@@ -99,6 +103,7 @@ impl ActivityTracker {
     /// Records that the server closed the session, which its leases then tell.
     pub fn mark_closed(&self) {
         self.activity.closed.store(true, Ordering::Release);
+        self.activity.closing.notify_waiters();
     }
 }
 
@@ -113,6 +118,21 @@ impl SessionLease {
     /// Whether the server closed the session after all.
     pub fn is_closed(&self) -> bool {
         self.activity.closed.load(Ordering::Acquire)
+    }
+
+    /// Completes once the server has closed the session, so that a connection waiting for its
+    /// client learns of it at once, and ends.
+    pub async fn closed(&self) {
+        loop {
+            let notified = self.activity.closing.notified();
+            tokio::pin!(notified);
+            // Registered before the flag is read, so that a close in between still wakes it.
+            notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -187,5 +207,27 @@ mod tests {
         drop(second);
         assert!(!tracker.leased());
         assert_eq!(tracker.running_operations(), 0);
+    }
+
+    #[test]
+    fn a_lease_waiting_for_its_session_wakes_when_the_session_is_closed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tracker = ActivityTracker::new();
+            let lease = tracker.lease();
+            let waiting = tokio::spawn(async move { lease.closed().await });
+            tokio::task::yield_now().await;
+            assert!(!waiting.is_finished());
+            tracker.mark_closed();
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            // A lease of a session already closed does not wait.
+            tracker.lease().closed().await;
+        });
     }
 }

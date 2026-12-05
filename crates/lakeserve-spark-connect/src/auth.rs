@@ -24,11 +24,12 @@
 //! PostgreSQL's 4,096 iterations.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -77,7 +78,8 @@ const SCRAM_STORED_ITERATIONS: RangeInclusive<u32> = SCRAM_ITERATIONS..=100_000;
 /// The start of a stored SCRAM-SHA-256 verifier, as PostgreSQL's `pg_authid.rolpassword`.
 const SCRAM_SCHEME: &str = "SCRAM-SHA-256";
 
-/// The start of the line of a SCRAM file that names the password file it goes with.
+/// The start of the line of a SCRAM file that authenticates its verifier by the password file
+/// it goes with.
 const SCRAM_BINDING: &str = "for ";
 
 #[derive(Clone)]
@@ -87,6 +89,8 @@ pub struct Password {
     hash: Vec<u8>,
     /// The SCRAM-SHA-256 verifier of the same password, if the server has one.
     scram: Option<ScramVerifier>,
+    /// Why the SCRAM file beside the password file was not taken, if it was there.
+    scram_problem: Option<String>,
 }
 
 impl Password {
@@ -122,6 +126,7 @@ impl Password {
             salt,
             hash,
             scram: Some(ScramVerifier::new(plain, SCRAM_ITERATIONS)?),
+            scram_problem: None,
         })
     }
 
@@ -179,6 +184,7 @@ impl Password {
             salt,
             hash,
             scram: None,
+            scram_problem: None,
         })
     }
 
@@ -364,19 +370,27 @@ impl Password {
         self.scram.as_ref()
     }
 
-    /// What the SCRAM file of the password holds: the verifier, and the SHA-256 of the stored
-    /// password it goes with, so that a SCRAM file left from another password is refused.
+    /// Why PostgreSQL clients cannot prove the password with SCRAM-SHA-256, if the SCRAM file
+    /// beside its password file was there but could not be taken.
+    pub fn scram_problem(&self) -> Option<&str> {
+        self.scram_problem.as_deref()
+    }
+
+    /// What the SCRAM file of the password holds: the verifier, and its HMAC under the
+    /// password's PBKDF2 hash, which only the password file holds, so that neither a SCRAM file
+    /// left from another password nor one changed apart from the password file is taken.
     fn scram_file(&self) -> Option<String> {
         let verifier = self.scram.as_ref()?;
         Some(format!(
             "{}\n{SCRAM_BINDING}{}\n",
             verifier.to_stored(),
-            self.binding()
+            self.binding(verifier)
         ))
     }
 
-    fn binding(&self) -> String {
-        STANDARD_NO_PAD.encode(digest::digest(&digest::SHA256, self.to_stored().as_bytes()))
+    fn binding(&self, verifier: &ScramVerifier) -> String {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.hash);
+        STANDARD_NO_PAD.encode(hmac::sign(&key, verifier.to_stored().as_bytes()))
     }
 
     /// The password with the verifier of its SCRAM file `contents`, as [`write_password_files`]
@@ -390,7 +404,7 @@ impl Password {
         let binding = lines
             .next()
             .and_then(|line| line.strip_prefix(SCRAM_BINDING));
-        if binding != Some(self.binding().as_str()) || lines.next().is_some() {
+        if binding != Some(self.binding(&verifier).as_str()) || lines.next().is_some() {
             return Err(
                 "the SCRAM verifier was written for another password: delete the password file                  and its .scram file and write them again with `lakeserve password --file PATH`"
                     .to_string(),
@@ -412,59 +426,136 @@ pub fn scram_file(file: &Path) -> PathBuf {
 /// Writes `password` to `file` and its SCRAM-SHA-256 verifier to [`scram_file`], both readable
 /// by their owner only. An existing password file is left as it is, and is an error; a SCRAM file
 /// without its password file, left from an earlier one, is replaced.
+///
+/// Each is written whole under a name of its own first. The SCRAM file is put in place before
+/// the password file, which appears whole or not at all: a password file never stands without
+/// the verifier written with it, and a failure leaves no password file to stop a retry.
 pub fn write_password_files(file: &Path, password: &Password) -> Result<(), String> {
     let scram = password
         .scram_file()
         .ok_or("the password has no SCRAM verifier to write")?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-        .and_then(|mut f| f.write_all(format!("{}\n", password.to_stored()).as_bytes()))
-        .map_err(|e| format!("cannot create the password file {}: {e}", file.display()))?;
+    if file.exists() {
+        return Err(format!(
+            "cannot create the password file {}: it exists",
+            file.display()
+        ));
+    }
     let path = scram_file(file);
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    let _ = std::fs::remove_file(&temporary);
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .and_then(|mut f| f.write_all(scram.as_bytes()))
-        .and_then(|()| std::fs::rename(&temporary, &path));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temporary);
-        let _ = std::fs::remove_file(file);
+    let staged_scram = write_staged(&path, &scram)
+        .map_err(|e| format!("cannot create the SCRAM file {}: {e}", path.display()))?;
+    let staged_password = match write_staged(file, &format!("{}\n", password.to_stored())) {
+        Ok(staged) => staged,
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged_scram);
+            return Err(format!(
+                "cannot create the password file {}: {e}",
+                file.display()
+            ));
+        }
+    };
+    if let Err(e) = std::fs::rename(&staged_scram, &path) {
+        let _ = std::fs::remove_file(&staged_scram);
+        let _ = std::fs::remove_file(&staged_password);
         return Err(format!(
             "cannot create the SCRAM file {}: {e}",
             path.display()
         ));
     }
-    Ok(())
+    // A hard link puts the password file in place whole, and fails if one appeared meanwhile.
+    let published = std::fs::hard_link(&staged_password, file);
+    let _ = std::fs::remove_file(&staged_password);
+    published.map_err(|e| format!("cannot create the password file {}: {e}", file.display()))
+}
+
+/// Writes `contents` to a new file beside `path`, under a name of its own, readable by its owner
+/// only, and returns its name.
+fn write_staged(path: &Path, contents: &str) -> std::io::Result<PathBuf> {
+    let mut suffix = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut suffix)
+        .map_err(|_| std::io::Error::other("cannot generate a file name"))?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.tmp", u64::from_be_bytes(suffix)));
+    let staged = PathBuf::from(name);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .and_then(|mut f| {
+            f.write_all(contents.as_bytes())?;
+            f.sync_all()
+        });
+    match written {
+        Ok(()) => Ok(staged),
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged);
+            Err(e)
+        }
+    }
+}
+
+/// The contents of a credential file, which must be owned by the user the server runs as (or
+/// by root) and writable by its owner only: a file that another user could change could change
+/// the password the server accepts. The file opened is the one checked.
+fn read_credential_file(path: &Path) -> std::io::Result<String> {
+    let mut opened = File::open(path)?;
+    let metadata = opened.metadata()?;
+    // SAFETY: `geteuid` takes no arguments, cannot fail and only reads the process's user ID.
+    let user = unsafe { libc::geteuid() };
+    if metadata.uid() != user && metadata.uid() != 0 {
+        return Err(std::io::Error::other(format!(
+            "it is owned by the user ID {}, not by the user the server runs as ({user})",
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(std::io::Error::other(format!(
+            "users other than its owner may write it (mode {:o}): make it writable by its \
+             owner only, as with `chmod 600`",
+            metadata.mode() & 0o777
+        )));
+    }
+    if metadata.mode() & 0o044 != 0 {
+        log::warn!(
+            "{} is readable by users other than its owner (mode {:o}): make it readable by its \
+             owner only, as with `chmod 600`",
+            path.display(),
+            metadata.mode() & 0o777
+        );
+    }
+    let mut contents = String::new();
+    opened.read_to_string(&mut contents)?;
+    Ok(contents)
 }
 
 /// The password of `file`, as [`write_password_files`] wrote it, with the SCRAM-SHA-256
 /// verifier of [`scram_file`] if there is one: a file written before Lakeserve wrote one has
 /// none, and PostgreSQL clients cannot prove the password with SCRAM until it is written again.
+/// A SCRAM file that cannot be taken fails only SCRAM, as [`Password::scram_problem`] tells: the
+/// other endpoints, and PostgreSQL clients that send the password in clear, need none.
 pub fn read_password_files(file: &Path) -> Result<Password, String> {
-    let stored = std::fs::read_to_string(file)
+    let stored = read_credential_file(file)
         .map_err(|e| format!("cannot read the password from {}: {e}", file.display()))?;
     let password =
         Password::from_stored(&stored).map_err(|e| format!("{}: {e}", file.display()))?;
     let path = scram_file(file);
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => password
-            .with_scram_file(&contents)
-            .map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(password),
-        Err(e) => Err(format!(
+    let problem = match read_credential_file(&path) {
+        Ok(contents) => match password.clone().with_scram_file(&contents) {
+            Ok(password) => return Ok(password),
+            Err(e) => format!("{}: {e}", path.display()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(password),
+        Err(e) => format!(
             "cannot read the SCRAM verifier from {}: {e}",
             path.display()
-        )),
-    }
+        ),
+    };
+    log::warn!("{problem}: PostgreSQL clients cannot prove the password with SCRAM-SHA-256");
+    Ok(Password {
+        scram_problem: Some(problem),
+        ..password
+    })
 }
 
 /// Why a PostgreSQL client cannot prove a password that has no SCRAM-SHA-256 verifier.
@@ -544,11 +635,18 @@ impl Authenticator {
     /// The SCRAM-SHA-256 verifier of the password, by which an endpoint checks a client's proof
     /// itself with [`Authenticator::check_proof`], after asking [`Authenticator::throttled`]
     /// before the exchange starts; [`NO_SCRAM_VERIFIER`] if the password has none.
-    pub fn scram_verifier(&self) -> Result<ScramVerifier, &'static str> {
-        self.password
-            .scram_verifier()
-            .cloned()
-            .ok_or(NO_SCRAM_VERIFIER)
+    pub fn scram_verifier(&self) -> Result<ScramVerifier, String> {
+        match (
+            self.password.scram_verifier(),
+            self.password.scram_problem(),
+        ) {
+            (Some(verifier), _) => Ok(verifier.clone()),
+            (None, Some(problem)) => Err(format!(
+                "the server's SCRAM-SHA-256 verifier for PostgreSQL clients cannot be used: \
+                 {problem}"
+            )),
+            (None, None) => Err(NO_SCRAM_VERIFIER.to_string()),
+        }
     }
 
     /// The verdict on a client at `source` that has yet to prove the password, if too many
@@ -1082,8 +1180,76 @@ mod tests {
         std::fs::remove_file(scram_file(&file)).unwrap();
         write_password_files(&file, &Password::new("rotated").unwrap()).unwrap();
         std::fs::write(scram_file(&file), stale).unwrap();
-        let error = read_password_files(&file).err().unwrap();
+        // It fails SCRAM only: Spark Connect, HTTP and passwords in clear need no verifier.
+        let read = read_password_files(&file).unwrap();
+        assert!(read.verify("rotated"));
+        assert!(read.scram_verifier().is_none());
+        let error = Authenticator::new(read)
+            .unwrap()
+            .scram_verifier()
+            .err()
+            .unwrap();
         assert!(error.contains("another password"), "{error}");
+    }
+
+    #[test]
+    fn a_scram_verifier_changed_apart_from_its_password_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("password");
+        write_password_files(&file, &Password::new("secret").unwrap()).unwrap();
+        // A verifier of another password with the line that binds it rewritten is not taken:
+        // the binding is keyed by the password file's hash, which a writer of the SCRAM file
+        // alone does not know.
+        let forged = cheap("forged").scram.unwrap().to_stored();
+        let contents = std::fs::read_to_string(scram_file(&file)).unwrap();
+        let binding = contents.lines().nth(1).unwrap();
+        std::fs::write(scram_file(&file), format!("{forged}\n{binding}\n")).unwrap();
+        let read = read_password_files(&file).unwrap();
+        assert!(read.scram_verifier().is_none());
+        assert!(read.scram_problem().is_some());
+    }
+
+    #[test]
+    fn credential_files_that_others_may_write_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("password");
+        write_password_files(&file, &Password::new("secret").unwrap()).unwrap();
+        // The SCRAM file writable by others fails SCRAM only.
+        std::fs::set_permissions(scram_file(&file), std::fs::Permissions::from_mode(0o666))
+            .unwrap();
+        let read = read_password_files(&file).unwrap();
+        assert!(read.scram_verifier().is_none());
+        assert!(read.scram_problem().unwrap().contains("write"));
+        // The password file writable by others is refused.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o620)).unwrap();
+        let error = read_password_files(&file).err().unwrap();
+        assert!(error.contains("write"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_password_file_and_no_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // The SCRAM file cannot be put in place over a directory of its name.
+        let file = dir.path().join("password");
+        std::fs::create_dir(scram_file(&file)).unwrap();
+        std::fs::write(scram_file(&file).join("keep"), "x").unwrap();
+        assert!(write_password_files(&file, &cheap("secret")).is_err());
+        assert!(!file.exists());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("password.scram")]);
+        // Once the obstacle is gone, a retry succeeds.
+        std::fs::remove_dir_all(scram_file(&file)).unwrap();
+        write_password_files(&file, &Password::new("secret").unwrap()).unwrap();
+        assert!(
+            read_password_files(&file)
+                .unwrap()
+                .scram_verifier()
+                .is_some()
+        );
     }
 
     #[test]
