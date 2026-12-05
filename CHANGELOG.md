@@ -26,8 +26,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and extended queries, cancellation, TLS (`--pg-tls-cert`, `--pg-tls-key`) and SCRAM-SHA-256
   with the server's password, answers `pg_catalog` and `information_schema` from Lakeserve's
   catalog, and rewrites PostgreSQL syntax into Lakeserve's SQL. `UPDATE`, `DELETE`, `MERGE` and
-  `INSERT ... SELECT` report 0 affected rows. With a password, anyone who can read the password
-  file can authenticate over PostgreSQL; see [PostgreSQL endpoint](docs/postgres.md).
+  `INSERT ... SELECT` report 0 affected rows. SCRAM checks clients against a verifier file of its
+  own, `<password-file>.scram`, which Lakeserve writes beside the password file whenever it
+  creates a password; a password file written by an earlier version has none, so rerun
+  `lakeserve password` for it (deleting the old file first) to enable PostgreSQL SCRAM logins.
+  `pg.require_tls` refuses clients that do not connect over TLS. Each open PostgreSQL connection
+  holds a Lakeserve session, so connections count against `spark.max_sessions`. See
+  [PostgreSQL endpoint](docs/postgres.md). At shutdown the PostgreSQL and HTTP endpoints now
+  stop accepting connections and give running statements `spark.shutdown_grace_secs` to finish,
+  as Spark Connect does.
 
 ### Faster
 
