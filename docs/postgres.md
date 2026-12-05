@@ -260,16 +260,39 @@ Lakeserve's catalog, with PostgreSQL's columns:
 
 - The session's current database is the schema `public`; the catalog's other databases are
   schemas of their own names. `pg_database` lists the catalog's databases.
-- `pg_class`, `pg_attribute`, `pg_namespace`, `pg_type`, `pg_description`, `pg_tables`,
-  `pg_views`, `pg_settings`, `pg_roles`, `information_schema.tables`, `.columns`, `.schemata` and
-  `.views` describe Lakeserve's tables, views and columns. Temporary views are in `public`.
-- Tables of objects Lakeserve does not have, such as `pg_index`, `pg_constraint`, `pg_proc` and
-  `pg_trigger`, are empty.
+- `pg_class`, `pg_attribute`, `pg_namespace`, `pg_type`, `pg_proc`, `pg_description`,
+  `pg_attrdef`, `pg_constraint`, `pg_index`, `pg_tables`, `pg_views`, `pg_indexes`, `pg_settings`,
+  `pg_roles`, `information_schema.tables`, `.columns`, `.schemata`, `.views`,
+  `.table_constraints` and `.key_column_usage` describe Lakeserve's tables, views and columns.
+  `pg_type` and `pg_proc` hold PostgreSQL 16's built-in types and their functions, with
+  PostgreSQL's OIDs, and the catalog tables themselves have PostgreSQL's OIDs, so
+  `'pg_catalog.pg_class'::regclass` is 1259.
+- A table's primary key (an Iceberg table's identifier fields) and unique constraints are listed
+  in `pg_constraint`, with the unique index PostgreSQL would back them with in `pg_index` and
+  `pg_class`. Lakeserve does not enforce them: they describe the table, as for tools that
+  reflect keys. Column defaults are listed in `pg_attrdef` when the table's catalog keeps them,
+  and comments in `pg_description`.
+- Temporary views are in `public` with OIDs of their own; the search path finds a temporary view
+  before a table of its name, and `public.name` names the table.
+- Tables of objects Lakeserve does not have, such as `pg_trigger` and `pg_sequence`, are empty.
 - Object OIDs are stable for the life of a connection, not across connections.
 
-The endpoint evaluates these queries itself, over a snapshot of the catalog taken for each query;
-they support joins, subqueries, grouping, ordering and PostgreSQL's operators, but not window
-functions or recursive CTEs.
+The endpoint evaluates these queries itself. A query is bound before it runs: every expression
+has its type from the catalog's schemas, so the types that `Describe` reports are those that
+`Execute` sends, and a parameter takes the type of what it is compared with. Running a query
+reads only what it selects of the catalog: a table named by its OID, its name or a `regclass`
+is read alone, a schema is listed only by a query that lists it, and a query of no catalog table
+reads nothing; a query may read the columns of at most 10,000 tables. Catalog queries stop on
+cancel requests, at `statement_timeout`, and when their client goes away.
+
+The evaluator supports joins (as hash joins), subqueries, `WITH` and `WITH RECURSIVE`, grouping,
+window functions with their default frames, set-returning functions such as `unnest` and
+`generate_series`, arrays, and PostgreSQL's operators. What it does not implement fails with
+`0A000` rather than answering otherwise, for example `SELECT ... INTO`, `DISTINCT ON`, locking
+clauses, `FETCH ... WITH TIES` and explicit window frames. `set_config(name, value, is_local)`
+that would change a setting fails with `0A000`, with a hint to use `SET` or `SET LOCAL`; setting
+a parameter to the value it already has succeeds and returns that value. Parameters of OID alias types, as
+`$1::regclass`, are sent as text: names, which the endpoint resolves.
 
 `version()` reports `PostgreSQL 16.6 (Lakeserve <version>)`, and `server_version` is `16.6`, so
 that clients send the catalog queries of PostgreSQL 16.

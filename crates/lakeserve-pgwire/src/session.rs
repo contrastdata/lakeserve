@@ -504,9 +504,9 @@ impl Settings {
     }
 
     /// Sets `name` to `value`, or to the value it connected with if `None`: until the
-    /// transaction ends if `local`, as `SET LOCAL` and `set_config(name, value, true)` do, or
-    /// for the session. A transaction that rolls back undoes either. This is the one way that
-    /// settings change, which `SET`, `RESET` and `set_config()` all take.
+    /// transaction ends if `local`, as `SET LOCAL` does, or for the session. A transaction that
+    /// rolls back undoes either. This is the one way that settings change, which `SET` and
+    /// `RESET` both take.
     pub fn set_scoped(
         &mut self,
         name: &str,

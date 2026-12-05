@@ -2142,3 +2142,304 @@ fn a_server_that_requires_tls_refuses_connections_in_clear() {
         ),
     );
 }
+
+/// Runs `test` with a client of a server whose warehouse is empty.
+fn with_client<F, Fut>(test: F)
+where
+    F: FnOnce(Client) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move { test(connect(address, "").await).await },
+        ),
+    );
+}
+
+fn texts(values: &[&str]) -> Vec<Option<String>> {
+    values.iter().map(|v| Some((*v).to_string())).collect()
+}
+
+#[test]
+fn primary_keys_are_constraints_and_indexes_of_the_catalog() {
+    with_client(|client| async move {
+        client
+            .batch_execute("CREATE TABLE keyprobe (id INT NOT NULL, name STRING)")
+            .await
+            .unwrap();
+        // The key of an Iceberg table is its identifier fields.
+        client
+            .batch_execute("ALTER TABLE keyprobe SET IDENTIFIER FIELDS id")
+            .await
+            .unwrap();
+        let rows = simple_rows(
+            &client,
+            "SELECT con.conname, a.attname, i.indisprimary, ic.relname, ic.relkind \
+             FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_index i ON i.indexrelid = con.conindid \
+             JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey) \
+             WHERE con.conrelid = 'keyprobe'::regclass AND con.contype = 'p'",
+        )
+        .await;
+        assert_eq!(
+            rows,
+            vec![texts(&["keyprobe_pkey", "id", "t", "keyprobe_pkey", "i"])]
+        );
+        let rows = simple_rows(
+            &client,
+            "SELECT pg_catalog.pg_get_constraintdef(oid), \
+             pg_catalog.pg_get_indexdef(conindid) \
+             FROM pg_catalog.pg_constraint WHERE conrelid = 'keyprobe'::regclass",
+        )
+        .await;
+        assert_eq!(
+            rows,
+            vec![texts(&[
+                "PRIMARY KEY (id)",
+                "CREATE UNIQUE INDEX keyprobe_pkey ON public.keyprobe USING btree (id)"
+            ])]
+        );
+        let rows = simple_rows(
+            &client,
+            "SELECT tc.constraint_type, k.column_name \
+             FROM information_schema.table_constraints tc \
+             JOIN information_schema.key_column_usage k \
+             ON k.constraint_name = tc.constraint_name AND k.table_name = tc.table_name \
+             WHERE tc.table_schema = 'public' AND tc.table_name = 'keyprobe'",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["PRIMARY KEY", "id"])]);
+    });
+}
+
+#[test]
+fn a_temporary_view_has_an_oid_of_its_own() {
+    with_client(|client| async move {
+        client
+            .batch_execute("CREATE TABLE shadowed (id INT)")
+            .await
+            .unwrap();
+        client
+            .batch_execute("CREATE TEMPORARY VIEW shadowed AS SELECT 1 AS one")
+            .await
+            .unwrap();
+        let rows = simple_rows(
+            &client,
+            "SELECT relkind, relpersistence, count(*) OVER () FROM pg_catalog.pg_class \
+             WHERE relname = 'shadowed' ORDER BY relkind",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["r", "p", "2"]), texts(&["v", "t", "2"])]);
+        // The search path finds the temporary view first; its schema names the table.
+        let rows = simple_rows(
+            &client,
+            "SELECT attname FROM pg_catalog.pg_attribute \
+             WHERE attrelid = 'shadowed'::regclass AND attnum > 0",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["one"])]);
+        let rows = simple_rows(
+            &client,
+            "SELECT attname FROM pg_catalog.pg_attribute \
+             WHERE attrelid = 'public.shadowed'::regclass AND attnum > 0",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["id"])]);
+    });
+}
+
+#[test]
+fn quoted_catalog_names_are_read_from_the_catalog() {
+    with_client(|client| async move {
+        let rows = simple_rows(
+            &client,
+            "SELECT typname FROM \"pg_catalog\".\"pg_type\" WHERE oid = 23",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["int4"])]);
+    });
+}
+
+#[test]
+fn set_config_changes_nothing_it_cannot_change() {
+    with_client(|client| async move {
+        let error = client
+            .simple_query("SELECT set_config('bytea_output', 'escape', false)")
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+        assert_eq!(
+            simple_rows(&client, "SHOW bytea_output").await,
+            vec![texts(&["hex"])]
+        );
+        // Setting a parameter to what it is already is a change that it makes.
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT set_config('bytea_output', current_setting('bytea_output'), false)"
+            )
+            .await,
+            vec![texts(&["hex"])]
+        );
+    });
+}
+
+#[test]
+fn comments_are_described() {
+    with_client(|client| async move {
+        client
+            .batch_execute(
+                "CREATE TABLE described (id INT, name STRING COMMENT 'nm') COMMENT 'a table'",
+            )
+            .await
+            .unwrap();
+        let rows = simple_rows(
+            &client,
+            "SELECT pg_catalog.obj_description('described'::regclass, 'pg_class'), \
+             pg_catalog.col_description('described'::regclass, 2)",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["a table", "nm"])]);
+        let rows = simple_rows(
+            &client,
+            "SELECT d.description, d.objsubid FROM pg_catalog.pg_description d \
+             WHERE d.objoid = 'described'::regclass ORDER BY d.objsubid",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["a table", "0"]), texts(&["nm", "2"])]);
+    });
+}
+
+#[test]
+fn describe_and_execute_agree_on_types() {
+    use tokio_postgres::types::Type;
+    with_client(|client| async move {
+        let statement = client
+            .prepare("SELECT pg_backend_pid() FROM pg_catalog.pg_class WHERE oid = $1")
+            .await
+            .unwrap();
+        assert_eq!(statement.params(), &[Type::OID]);
+        assert_eq!(statement.columns()[0].type_(), &Type::INT4);
+        let rows = client.query(&statement, &[&1259u32]).await.unwrap();
+        assert!(rows[0].get::<_, i32>(0) > 0);
+
+        let statement = client
+            .prepare(
+                "SELECT array_agg(oid ORDER BY oid) FROM pg_catalog.pg_type WHERE oid IN (23, 25)",
+            )
+            .await
+            .unwrap();
+        assert_eq!(statement.columns()[0].type_(), &Type::OID_ARRAY);
+        let rows = client.query(&statement, &[]).await.unwrap();
+        assert_eq!(rows[0].get::<_, Vec<u32>>(0), vec![23, 25]);
+    });
+}
+
+#[test]
+fn regclass_names_the_system_catalogs() {
+    with_client(|client| async move {
+        let rows = simple_rows(
+            &client,
+            "SELECT 'pg_catalog.pg_constraint'::regclass::oid, 'pg_class'::regclass::oid, \
+             'pg_catalog.pg_type'::regclass",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["2606", "1259", "pg_type"])]);
+        // SQLAlchemy's key reflection joins `pg_description` on a class named so.
+        let rows = simple_rows(
+            &client,
+            "SELECT relname FROM pg_catalog.pg_class WHERE oid = 'pg_catalog.pg_constraint'::regclass",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["pg_constraint"])]);
+        let error = client
+            .simple_query("SELECT 'no_such_table'::regclass")
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), SqlState::UNDEFINED_TABLE, "{error:?}");
+    });
+}
+
+#[test]
+fn array_types_are_postgresqls() {
+    with_client(|client| async move {
+        // Npgsql tells arrays by their receive function and their element type.
+        let rows = simple_rows(
+            &client,
+            "SELECT t.typname, e.typname FROM pg_catalog.pg_type t \
+             JOIN pg_catalog.pg_type e ON e.oid = t.typelem \
+             WHERE t.typreceive = 'array_recv'::regproc AND t.oid IN (1005, 1009, 1028) \
+             ORDER BY t.oid",
+        )
+        .await;
+        assert_eq!(
+            rows,
+            vec![
+                texts(&["_int2", "int2"]),
+                texts(&["_text", "text"]),
+                texts(&["_oid", "oid"])
+            ]
+        );
+        let rows = simple_rows(
+            &client,
+            "SELECT typreceive, typsend, typinput = 'int4in'::regproc FROM pg_catalog.pg_type \
+             WHERE oid = 23",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["int4recv", "int4send", "t"])]);
+    });
+}
+
+#[test]
+fn client_metadata_queries_are_answered() {
+    with_client(|client| async move {
+        client
+            .batch_execute("CREATE TABLE sample (id INT NOT NULL, name STRING)")
+            .await
+            .unwrap();
+        // pgjdbc's `DatabaseMetaData.getColumns`.
+        let rows = simple_rows(
+            &client,
+            "SELECT * FROM (SELECT n.nspname,c.relname,a.attname,a.atttypid,a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull,a.atttypmod,a.attlen,t.typtypmod,row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum) AS attnum, nullif(a.attidentity, '') as attidentity,nullif(a.attgenerated, '') as attgenerated,pg_catalog.pg_get_expr(def.adbin, def.adrelid) AS adsrc,dsc.description,t.typbasetype,t.typtype  FROM pg_catalog.pg_namespace n  JOIN pg_catalog.pg_class c ON (c.relnamespace = n.oid)  JOIN pg_catalog.pg_attribute a ON (a.attrelid=c.oid)  JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid)  LEFT JOIN pg_catalog.pg_attrdef def ON (a.attrelid=def.adrelid AND a.attnum = def.adnum)  LEFT JOIN pg_catalog.pg_description dsc ON (c.oid=dsc.objoid AND a.attnum = dsc.objsubid)  LEFT JOIN pg_catalog.pg_class dc ON (dc.oid=dsc.classoid AND dc.relname='pg_class')  LEFT JOIN pg_catalog.pg_namespace dn ON (dc.relnamespace=dn.oid AND dn.nspname='pg_catalog')  WHERE c.relkind in ('r','p','v','f','m') and a.attnum > 0 AND NOT a.attisdropped  AND n.nspname LIKE 'public' AND c.relname LIKE 'sample') c WHERE true  AND attname LIKE '%' ORDER BY nspname,c.relname,attnum",
+        )
+        .await;
+        let columns: Vec<_> = rows.iter().map(|r| (r[2].clone(), r[8].clone())).collect();
+        assert_eq!(
+            columns,
+            vec![
+                (Some("id".to_string()), Some("1".to_string())),
+                (Some("name".to_string()), Some("2".to_string()))
+            ]
+        );
+        // pgjdbc's `getTypeInfo`.
+        let rows = simple_rows(
+            &client,
+            "SELECT typinput='pg_catalog.array_in'::regproc as is_array, typtype, typname, pg_type.oid   FROM pg_catalog.pg_type   LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r           from pg_namespace as ns           join ( select s.r, (current_schemas(false))[s.r] as nspname                    from generate_series(1, array_upper(current_schemas(false), 1)) as s(r) ) as r          using ( nspname )        ) as sp     ON sp.nspoid = typnamespace  ORDER BY sp.r, pg_type.oid DESC",
+        )
+        .await;
+        assert!(
+            rows.iter()
+                .any(|r| r[2].as_deref() == Some("_int4") && r[0].as_deref() == Some("t"))
+        );
+        // psql's `\d+ sample`.
+        let rows = simple_rows(
+            &client,
+            "SELECT c.relchecks, c.relkind, c.relhasindex, pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ') \
+             , c.relpersistence, am.amname \
+             FROM pg_catalog.pg_class c \
+             LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid) \
+             LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) \
+             WHERE c.oid = 'sample'::regclass",
+        )
+        .await;
+        assert_eq!(rows, vec![texts(&["0", "r", "f", "", "p", "heap"])]);
+    });
+}
