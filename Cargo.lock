@@ -1808,7 +1808,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -1861,7 +1861,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1885,7 +1885,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1908,7 +1908,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -1934,7 +1934,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "futures",
  "log",
@@ -1944,7 +1944,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "async-compression",
@@ -1981,7 +1981,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2005,7 +2005,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2028,7 +2028,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2051,7 +2051,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2085,12 +2085,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 
 [[package]]
 name = "datafusion-execution"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2116,7 +2116,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2141,7 +2141,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2152,7 +2152,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2186,7 +2186,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -2208,7 +2208,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2220,7 +2220,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -2244,7 +2244,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2261,7 +2261,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2277,7 +2277,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2286,7 +2286,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2296,7 +2296,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "chrono",
@@ -2315,7 +2315,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2340,7 +2340,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2354,7 +2354,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "blake3",
@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2394,7 +2394,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -2433,7 +2433,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -2459,7 +2459,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2469,7 +2469,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -2479,7 +2479,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2494,7 +2494,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -2509,7 +2509,7 @@ dependencies = [
 [[package]]
 name = "datafusion-spark"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "base64 0.23.1",
@@ -2539,7 +2539,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.0.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#044f8af5787247b5bedebe2ce94f40e185ab2a9f"
+source = "git+https://github.com/contrastdata/contrast-datafusion?branch=lakeserve-56#1cd0cc45f301608f2a8efaa5a28e122f2b3a97ca"
 dependencies = [
  "arrow",
  "arrow-schema",
