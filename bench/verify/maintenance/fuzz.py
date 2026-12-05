@@ -509,15 +509,22 @@ class Fuzz:
         if not independent:
             return
         others = rng.sample(targets, min(len(targets), self.size["independent_snapshots"]))
+        # pyiceberg 0.12 refuses a table's metadata once a schema has a variant column.
+        pyiceberg = not any(field["type"] == "variant" for schema in meta.json["schemas"]
+                            for field in schema["fields"])
+        if not pyiceberg:
+            self.note("pyiceberg skips a table with a variant column")
         for reader, batches in (("pyiceberg", readers.pyiceberg_batches), ("duckdb", readers.duckdb_batches)):
+            if reader == "pyiceberg" and not pyiceberg:
+                continue
             self.independent(reader, table, "main", lambda: batches(meta.path) if meta.current else iter(()),
                              table.stamps, tuple(table.columns))
             for _, snapshot_id, stamps, _, what in others:
                 self.independent(reader, table, what, lambda s=snapshot_id: batches(meta.path, s), stamps,
                                  table.states[snapshot_id].columns)
-        listed = readers.pyiceberg_refs(meta.path)
+        listed = readers.pyiceberg_refs(meta.path) if pyiceberg else None
         expected = {name: ref["snapshot-id"] for name, ref in meta.refs.items()}
-        if listed != expected:
+        if pyiceberg and listed != expected:
             raise Failure("refs:pyiceberg", f"{table.name}: pyiceberg lists refs {listed}, the metadata {expected}")
         if readers.duckdb_snapshots(meta.path) != set(meta.snapshots):
             raise Failure("snapshots:duckdb", f"{table.name}: DuckDB lists other snapshots than the metadata")

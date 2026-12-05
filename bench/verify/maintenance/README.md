@@ -84,7 +84,8 @@ the snapshots, branches and tags the model expects to remain, by time travel, an
 Every few steps, and twice at the end, pyiceberg and DuckDB's iceberg extension read main and some
 snapshots from the table's metadata file in the warehouse directory, and their rows are compared
 with the model in the same way; pyiceberg's branches and tags and DuckDB's snapshot list are compared
-with the metadata. Spark is not used.
+with the metadata. pyiceberg 0.12 refuses the metadata of a table with a variant column, which
+DuckDB alone reads. Spark is not used.
 
 What is sampled: when a table has more snapshots than a size checks at once (30, 3, 1), a random
 subset is read by time travel after each step, twice as many when the other readers read too, and
