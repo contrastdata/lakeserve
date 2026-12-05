@@ -384,7 +384,7 @@ with the table's write properties. It reads Parquet data files only, and the cur
 | `min-input-files` | `5` | A group of this many candidates is rewritten. A group is also rewritten if it has two or more files that together exceed the target, if it exceeds `max-file-size-bytes`, or if a file in it passes a delete threshold. |
 | `rewrite-all` | `false` | Makes every file a candidate and rewrites every group. |
 | `max-file-group-size-bytes` | `100 GiB` | Largest group of one partition's candidates. |
-| `max-concurrent-file-group-rewrites` | `5` | Number of writers. Each rewrites whole groups, and two groups of one partition given to the same writer may share an output file. |
+| `max-concurrent-file-group-rewrites` | `5` | Number of writers, at most one per group. In a partitioned table the rows of a partition go to one writer, so the groups of a partition share output files. |
 | `delete-file-threshold` | unlimited | A file with this many delete files is a candidate. |
 | `delete-ratio-threshold` | `0.3` | A file is a candidate if position deletes or a deletion vector that name it remove this share of its rows. |
 | `remove-dangling-deletes` | `false` | Also removes the delete files that can apply to no data file after the rewrite: those older than every data file of their partition. It runs even when no data file is rewritten. |

@@ -5,8 +5,11 @@ use std::sync::Arc;
 
 use datafusion::catalog::Session;
 use datafusion::common::Result;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use lakeserve_data_source::options::ResolveOptions;
+use lakeserve_physical_plan::repartition::ExplicitRepartitionExec;
 use lakeserve_source::datasource::PhysicalSinkMode;
 
 use crate::cache::IcebergMetadataCache;
@@ -16,13 +19,14 @@ use crate::options::r#gen::IcebergWriteOptions;
 use crate::physical_plan::commit::validation::{CommitValidation, ConflictFilter};
 use crate::physical_plan::write_distribution::project_write_input;
 use crate::physical_plan::write_requirements::{
-    WriteCommand, WriteDistribution, table_write_requirements,
+    WriteCommand, WriteDistribution, partition_value_column, table_write_requirements,
 };
 use crate::physical_plan::{
-    IcebergCommitExec, IcebergWriterExec, IcebergWriterExecOptions, prepare_iceberg_write_context,
+    IcebergCommitExec, IcebergWriteContext, IcebergWriterExec, IcebergWriterExecOptions,
+    prepare_iceberg_write_context,
 };
 use crate::procedure::RewriteDataFilesNode;
-use crate::spec::{FormatVersion, SortOrder};
+use crate::spec::{FormatVersion, SortOrder, Transform};
 use crate::table::Table;
 use crate::table::metadata_loader::metadata_location_to_object_path_string;
 
@@ -89,8 +93,10 @@ pub(crate) async fn plan_rewrite_data_files(
     };
     // Each writer writes the groups its partition of the scan reads.
     options.requirements.distribution = WriteDistribution::Unspecified;
+    let input = project_write_input(input, &write_context, &options.requirements)?;
+    let input = on_writers(input, node.groups().len(), &write_context)?;
     let writer = IcebergWriterExec::new(
-        project_write_input(input, &write_context, &options.requirements)?,
+        input,
         table_url.clone(),
         partition_columns,
         PhysicalSinkMode::Append,
@@ -116,4 +122,36 @@ pub(crate) async fn plan_rewrite_data_files(
         .with_removed_data_file_paths(write.removed_data_file_paths.clone())
         .with_remove_dangling_deletes(write.remove_dangling_deletes),
     ))
+}
+
+/// `input`, the scan of the file groups with the partition values of its rows, on `writers`
+/// writers. The optimizer may spread the rows of a scan partition over every core, as it does to
+/// compute a partition transform such as `days(at)`, and each core would then write a file of
+/// every table partition it saw: the small files of a partition would be written again rather
+/// than merged. So the rows of each table partition are sent to one writer, and the rows of an
+/// unpartitioned table are gathered back onto the writers.
+fn on_writers(
+    input: Arc<dyn ExecutionPlan>,
+    writers: usize,
+    context: &IcebergWriteContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let writers = writers.max(1);
+    let schema = input.schema();
+    let values = context
+        .writer_partition_spec
+        .iter()
+        .flat_map(|spec| spec.fields())
+        .enumerate()
+        .filter(|(_, field)| field.transform != Transform::Void)
+        .map(|(index, _)| {
+            let column = Column::new_with_schema(&partition_value_column(index), &schema)?;
+            Ok(Arc::new(column) as Arc<dyn PhysicalExpr>)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let partitioning = if writers > 1 && !values.is_empty() {
+        Partitioning::Hash(values, writers)
+    } else {
+        Partitioning::UnknownPartitioning(writers)
+    };
+    Ok(Arc::new(ExplicitRepartitionExec::new(input, partitioning)))
 }

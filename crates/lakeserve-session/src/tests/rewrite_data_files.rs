@@ -610,6 +610,65 @@ async fn sizes_and_groups_follow_the_options() -> Result<()> {
     Ok(())
 }
 
+/// The partitions of the data files of the current snapshot of `t`, one for each file.
+async fn file_partitions(tables: &Tables) -> Result<Vec<String>> {
+    sorted(
+        tables,
+        "SELECT cast(partition AS STRING) FROM t.files WHERE content = 0",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_small_files_of_a_transformed_partition_become_one() -> Result<()> {
+    for transform in ["days(at)", "truncate(10, id)", "truncate(2, v)"] {
+        let tables = Tables::new()?;
+        {
+            let state = tables.session.state_ref();
+            let mut state = state.write();
+            state
+                .config_mut()
+                .set_extension(Arc::new(IcebergMetadataCache::new(
+                    &IcebergMetadataCacheOptions::default(),
+                )));
+            // Every core may compute the transform of the rows that one writer then writes.
+            state.config_mut().options_mut().execution.target_partitions = 16;
+        }
+        tables
+            .sql(&format!(
+                "CREATE TABLE t (id BIGINT, at TIMESTAMP, v STRING) USING iceberg \
+                 PARTITIONED BY ({transform}) LOCATION '{}'",
+                tables.dir.path().join("t").display(),
+            ))
+            .await?;
+        // Five inserts of one row into each of two partitions.
+        for insert in 0..5 {
+            tables
+                .sql(&format!(
+                    "INSERT INTO t VALUES \
+                     ({insert}, TIMESTAMP '2026-12-01 10:00:00', 'aa{insert}'), \
+                     ({}, TIMESTAMP '2026-12-02 10:00:00', 'bb{insert}')",
+                    insert + 10
+                ))
+                .await?;
+        }
+        let rows = || sorted(&tables, "SELECT id, at, v FROM t");
+        let before = rows().await?;
+        let partitions = file_partitions(&tables).await?;
+        assert_eq!(partitions.len(), 10, "{transform}: {partitions:?}");
+        let mut distinct = partitions.clone();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 2, "{transform}: {partitions:?}");
+
+        let rewritten = rewrite(&tables, "").await?;
+        assert_eq!(rewritten.rewritten_files, 10, "{transform}");
+        assert_eq!(rewritten.added_files, 2, "{transform}");
+        assert_eq!(file_partitions(&tables).await?, distinct, "{transform}");
+        assert_eq!(rows().await?, before, "{transform}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_concurrent_append_is_kept() -> Result<()> {
     for shape in Shape::all() {

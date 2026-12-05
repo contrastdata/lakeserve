@@ -243,11 +243,6 @@ pub(crate) fn table_id(name: &[String]) -> Option<TableId> {
 
 /// `ctx` running its queries at the priority of background queries: on the server's
 /// background runtime, among as many background queries as the server runs at once.
-///
-/// Its plans are not spread over more partitions than they have. A rewrite reads each group of
-/// files in one partition and writes it with one writer; spread over the session's partitions,
-/// which the planner does above the transform of a partition field such as `days(at)`, a group
-/// of a few small files would be written as that many files again.
 fn in_background(ctx: &SessionContext) -> SessionContext {
     let mut state = ctx.state();
     QueryPolicy {
@@ -255,11 +250,6 @@ fn in_background(ctx: &SessionContext) -> SessionContext {
         ..QueryPolicy::of(state.config())
     }
     .install(state.config_mut());
-    state
-        .config_mut()
-        .options_mut()
-        .optimizer
-        .enable_round_robin_repartition = false;
     SessionContext::new_with_state(state)
 }
 
@@ -397,9 +387,15 @@ mod tests {
 
     #[test]
     fn a_table_is_in_scope_by_its_catalog_and_its_property() {
-        let scope = Scope::new(vec![("local".to_string(), true), ("rest".to_string(), false)]);
+        let scope = Scope::new(vec![
+            ("local".to_string(), true),
+            ("rest".to_string(), false),
+        ]);
         let property = |value: &str| {
-            HashMap::from([(super::super::ENABLED_PROPERTY.to_string(), value.to_string())])
+            HashMap::from([(
+                super::super::ENABLED_PROPERTY.to_string(),
+                value.to_string(),
+            )])
         };
         let none = HashMap::new();
         assert!(scope.admits("local", &none));
