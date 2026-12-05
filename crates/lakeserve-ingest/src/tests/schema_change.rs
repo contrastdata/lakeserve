@@ -158,6 +158,33 @@ async fn rows_journaled_before_a_column_was_added_are_published_with_nulls() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn json_lines_with_a_column_the_table_gained_are_read_with_the_new_schema() {
+    let env = Env::new(69);
+    let table = env.table("t");
+    // Nothing is published, so only the append reads the schema again.
+    env.gate.set(&table, Pressure::Hard);
+    let ingest = env.start().await;
+    ingest.append(&table, vec![rows(0..1, 8)]).await.unwrap();
+    env.sink.set_schema(&table, with_extra(true));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let receipt = ingest
+        .append_ndjson(&table, b"{\"id\": 1, \"extra\": 10}\n")
+        .await
+        .unwrap();
+    assert_eq!((receipt.sequence, receipt.rows), (2, 1));
+    // A column that the table does not have is refused as before.
+    let error = ingest
+        .append_ndjson(&table, b"{\"id\": 2, \"other\": 1}\n")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, IngestError::InvalidInput(_)), "{error}");
+    assert_eq!(ingest.metrics().appends_rejected, 1);
+    env.gate.set(&table, Pressure::None);
+    ingest.wait_published(&table, 2).await.unwrap();
+    assert_eq!(env.sink.ids(&table), [0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_publication_that_the_changed_table_refuses_is_fitted_again() {
     let mut env = Env::new(64);
     env.config.schema_max_age = Duration::from_secs(3600);

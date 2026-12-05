@@ -35,7 +35,8 @@ pub mod writer_completion;
 mod writer_exec;
 mod writer_options;
 
-pub use commit::commit_exec::IcebergCommitExec;
+pub use commit::commit_exec::{CommitReport, IcebergCommitExec};
+pub use commit::property_swap::{PropertySwap, PropertySwapConflict};
 pub use delete_apply_exec::IcebergDeleteApplyExec;
 pub use equality_delete_writer_exec::IcebergEqualityDeleteWriterExec;
 pub use merge_metadata_exec::IcebergMergeMetadataExec;

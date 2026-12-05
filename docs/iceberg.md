@@ -205,6 +205,10 @@ These properties are Lakeserve's own. Other engines ignore them, and the files t
 | `write.parquet.adaptive-compression.enabled` | `true` | Writes uncompressed the columns that the table's codec barely shrinks. | Experimental |
 | `write.parquet.delta-encoding.enabled` | `true` | Lets data files use Parquet's DELTA encodings. `false` writes plain values for columns without a dictionary, for Iceberg readers before 1.10, which cannot vectorize DELTA. | Experimental |
 
+[Buffered ingest](ingest.md) keeps one more property on the tables it writes to,
+`lakeserve.ingest.sequence`: how far the table's ingest journal is committed. Ingest sets it in
+the commit that adds the rows. Do not set or remove it. Experimental.
+
 `compute_table_stats` also writes two Lakeserve Puffin blob types, both Experimental:
 
 - `lakeserve-frequent-items-v1`: the most frequent values of each column.
@@ -506,6 +510,11 @@ The arguments:
   outside it is listed only when named here. Do not name a directory that another table also
   writes to: that table's files are in no metadata of this one.
 - `max_concurrent_deletes` is how many files are deleted at once: 16 unless set, at most 256.
+
+On a local file system, a write is staged in a file `<name>#<digits>` beside the file it
+writes and renamed when it is complete. A server that stops during a write leaves the staged
+file, which no listing shows afterwards. The procedure finds these files too, and returns and
+deletes them by the same age and hidden-path rules.
 
 Before it deletes, the procedure reads the metadata again and keeps what a commit made since
 then names. A file that was written again after it was listed stays. A file is matched to the

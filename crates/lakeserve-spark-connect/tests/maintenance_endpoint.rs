@@ -152,6 +152,7 @@ fn a_server_maintains_its_tables_and_says_so() {
             admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
             queries: Arc::default(),
             password: None,
+            ingest: Default::default(),
         };
         let endpoint = HttpEndpoint {
             listener: http,

@@ -339,18 +339,19 @@ impl PlanResolver<'_> {
                     session.config_options().as_ref(),
                     |_, _| {},
                 )?;
-                // A server's type coercion puts a projection above a filter whose input has
-                // string columns, to keep the relation's types.
-                let analyzed = match analyzed {
-                    LogicalPlan::Projection(projection) => Arc::unwrap_or_clone(projection.input),
-                    analyzed => analyzed,
-                };
+                // Over a schema with view types, analysis projects the filter's output to
+                // other types.
+                let mut analyzed = &analyzed;
+                while let LogicalPlan::Projection(projection) = analyzed {
+                    analyzed = projection.input.as_ref();
+                }
                 let LogicalPlan::Filter(filter) = analyzed else {
                     return Err(PlanError::invalid("Invalid procedure predicate"));
                 };
                 use datafusion_common::tree_node::{Transformed, TreeNode};
                 let expr = filter
                     .predicate
+                    .clone()
                     .transform(|expr| {
                         if let datafusion_expr::Expr::Column(column) = &expr
                             && let Some(index) = names.iter().position(|name| name == &column.name)

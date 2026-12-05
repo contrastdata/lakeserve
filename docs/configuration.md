@@ -369,6 +369,27 @@ least 1 GiB, and at most `size` if set). See [Block cache and spill files](block
 | `admission.background_max_running` | `0` | Background queries that run at once; `0` adds no limit beyond `max_running`. | Experimental |
 | `admission.cpu_slots.mode` | `enforce` | How running queries share the cores: `enforce` (work beyond a query's share waits), `observe` (shares computed, nothing waits) or `off`. | Experimental |
 
+## Ingest
+
+[Buffered ingest](ingest.md): `POST /v1/ingest` on a coordinator. `lakeserve start` sets
+`ingest.enabled` and `ingest.directory`.
+
+| Property | Default | Meaning | [Status](README.md#status) |
+|---|---|---|---|
+| `ingest.enabled` | `false` | Serve `POST /v1/ingest`. Needs `ingest.directory`; startup fails without it. | Experimental |
+| `ingest.directory` | unset | A local directory for the journals, one subdirectory per table. One server uses it at a time. Acknowledged rows that are not yet committed exist only here. | Experimental |
+| `ingest.sync` | `group` | When a request is answered. `group`: after its rows are synced to disk, with concurrent requests sharing a sync. `interval`: after the write, with a sync every `ingest.sync_interval_ms`. `off`: after the write, with a sync when a journal segment fills and at shutdown. With `interval` and `off` a power loss or kernel crash can lose the rows answered since the last sync; a killed process loses nothing. | Experimental |
+| `ingest.sync_interval_ms` | `100` | Time between journal syncs with `ingest.sync = "interval"`, in milliseconds. | Experimental |
+| `ingest.publish_interval_ms` | `1000` | A table's journaled rows are committed once the oldest has waited this long, in milliseconds. It is how long a row takes to become visible when requests are few, and sets how many commits and data files a steady stream of small requests makes. | Experimental |
+| `ingest.publish_rows` | `100000` | A table's journaled rows are committed sooner once this many wait. | Experimental |
+| `ingest.publish_bytes` | `33554432` (32 MiB) | A table's journaled rows are committed sooner once their Arrow encoding takes this many bytes. | Experimental |
+| `ingest.max_commits_per_second` | `100` | Most commits per second that ingest makes, all tables together. | Experimental |
+| `ingest.max_request_bytes` | `16777216` (16 MiB) | Largest request body. A larger one gets `413`. | Experimental |
+| `ingest.max_journal_bytes` | `4294967296` (4 GiB) | Most bytes of journaled rows per table that wait to be committed. Past it, requests for the table get `429` until commits catch up. One request can take at most half of it. | Experimental |
+| `ingest.max_buffered_bytes` | `268435456` (256 MiB) | Most bytes of encoded rows per table held in memory: half for requests that wait for the disk, past which requests get `429`, and half for journaled rows kept for their commit, past which rows are read back from the journal when committed. | Experimental |
+| `ingest.max_wait_ms` | `30000` | Longest a `wait=published` request waits for its commit, in milliseconds, before it answers `202`. | Experimental |
+| `ingest.shutdown_timeout_secs` | `30` | How long a stopping server takes to commit what its journals hold, in seconds. The rest stays in the journal and is committed after the next start. | Experimental |
+
 ## Mesh
 
 The mesh carries data between the nodes of a cluster (see [deploying](deploying.md)).

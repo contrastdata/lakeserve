@@ -19,6 +19,7 @@ use crate::io::{load_manifest, load_manifest_list};
 use crate::physical_plan::action_schema::{
     encode_add_data_files, encode_commit_meta, iceberg_action_schema,
 };
+use crate::physical_plan::commit::property_swap::PropertySwapConflict;
 use crate::physical_plan::commit::validation::{ConflictFilter, IsolationLevel};
 use crate::spec::metadata::table_metadata::SnapshotLog;
 use crate::spec::snapshots::MAIN_BRANCH;
@@ -1118,4 +1119,298 @@ async fn metadata_conflict_refreshes_listing_and_commits_the_next_version() {
             .await
             .expect("successfully committed task file");
     }
+}
+
+const SEQUENCE: &str = "ingest.sequence";
+
+fn swap(expected: Option<&str>, value: &str) -> PropertySwap {
+    PropertySwap {
+        key: SEQUENCE.to_string(),
+        expected: expected.map(str::to_string),
+        value: value.to_string(),
+        table_uuid: None,
+    }
+}
+
+fn swap_conflict(result: &Result<()>) -> Option<PropertySwapConflict> {
+    result
+        .as_ref()
+        .err()
+        .and_then(PropertySwapConflict::of)
+        .cloned()
+}
+
+fn sequence(metadata: &TableMetadata) -> Option<&str> {
+    metadata.properties.get(SEQUENCE).map(String::as_str)
+}
+
+/// Commits one data file with a property swap onto a table that has `properties`, and one
+/// snapshot or none. `raced`, if given, is what another writer makes of the table's properties
+/// in a commit that lands before the first attempt's. Returns the commit's result and the
+/// table's metadata after it.
+async fn commit_with_swap(
+    name: &str,
+    snapshot: bool,
+    properties: &[(&str, &str)],
+    raced: Option<&[(&str, &str)]>,
+    swap: impl FnOnce(&TableMetadata) -> PropertySwap,
+) -> (Result<()>, TableMetadata) {
+    let table_url = Url::parse(&format!("file:///tmp/{name}/")).expect("table URL");
+    let memory = Arc::new(object_store::memory::InMemory::new());
+    let base_store: Arc<dyn ObjectStore> = memory.clone();
+    let store_ctx = StoreContext::new(base_store, &table_url).expect("store context");
+    let iceberg_schema = IcebergSchema::builder()
+        .with_schema_id(1)
+        .with_fields([Arc::new(NestedField::required(
+            1,
+            "id",
+            Type::Primitive(PrimitiveType::Int),
+        ))])
+        .build()
+        .expect("schema");
+    let partition_spec = PartitionSpec::builder().with_spec_id(1).build();
+    let table_properties = vec![("format-version".to_string(), "2".to_string())];
+    let bootstrap = crate::operations::bootstrap::bootstrap_empty_table_metadata(
+        &table_url,
+        &store_ctx,
+        iceberg_schema,
+        partition_spec.clone(),
+        &table_properties,
+        NewTableMetadataStyle::Hadoop,
+    )
+    .await
+    .expect("bootstrap metadata");
+    let with = |properties: &[(&str, &str)]| {
+        let mut metadata = bootstrap.table_metadata.clone();
+        if snapshot {
+            let current = SnapshotBuilder::new()
+                .with_snapshot_id(17)
+                .with_sequence_number(1)
+                .with_timestamp_ms(123)
+                .with_manifest_list("")
+                .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
+                .with_schema_id(metadata.current_schema_id)
+                .build()
+                .expect("current snapshot");
+            metadata.last_sequence_number = current.sequence_number();
+            metadata.current_snapshot_id = Some(current.snapshot_id());
+            metadata.snapshot_log = vec![SnapshotLog {
+                timestamp_ms: current.timestamp_ms,
+                snapshot_id: current.snapshot_id(),
+            }];
+            metadata.refs.insert(
+                MAIN_BRANCH.to_string(),
+                SnapshotReference {
+                    snapshot_id: current.snapshot_id(),
+                    retention: SnapshotRetention::Branch {
+                        min_snapshots_to_keep: None,
+                        max_snapshot_age_ms: None,
+                        max_ref_age_ms: None,
+                    },
+                },
+            );
+            metadata.snapshots = vec![current];
+        }
+        for (key, value) in properties {
+            metadata
+                .properties
+                .insert(key.to_string(), value.to_string());
+        }
+        let json = metadata.to_json().expect("metadata JSON");
+        let bytes = encode_metadata_file(&bootstrap.metadata_file, &json).expect("metadata bytes");
+        (metadata, Bytes::from(bytes))
+    };
+    let (current, bytes) = with(properties);
+    store_ctx
+        .prefixed
+        .put(
+            &Path::from(bootstrap.metadata_file.as_str()),
+            PutPayload::from(bytes),
+        )
+        .await
+        .expect("current metadata");
+    store_ctx
+        .prefixed
+        .put(
+            &Path::from("data/task.parquet"),
+            PutPayload::from(Bytes::from_static(b"task-data")),
+        )
+        .await
+        .expect("task file");
+    let mut data_file = partitioned_data_file(
+        &format!("{table_url}data/task.parquet"),
+        partition_spec.spec_id(),
+        0,
+    );
+    data_file.partition = vec![];
+    let action_schema = iceberg_action_schema().expect("action schema");
+    let action_batch = datafusion::arrow::compute::concat_batches(
+        &action_schema,
+        &[
+            encode_add_data_files(vec![data_file]).expect("add action"),
+            encode_commit_meta(CommitMeta {
+                table_uri: table_url.to_string(),
+                row_count: 1,
+                action_summary: None,
+                removed_data_file_paths: vec![],
+                replaced_delete_file_paths: vec![],
+                skip_empty_commit: false,
+                requirements: vec![],
+                table_properties,
+                lakehouse_table: None,
+                schema: None,
+                partition_spec: None,
+                writer_partitions: 1,
+                writer_id: "test".into(),
+                writer_partition: 0,
+                statistics: None,
+            })
+            .expect("commit metadata action"),
+        ],
+    )
+    .expect("action batch");
+    let input =
+        MemorySourceConfig::try_new_exec(&[vec![action_batch]], Arc::clone(&action_schema), None)
+            .expect("memory input");
+    let commit = IcebergCommitExec::new(
+        input,
+        table_url.clone(),
+        None,
+        SnapshotUpdateKind::FastAppend,
+    )
+    .with_property_swap(Some(swap(&current)));
+    let store: Arc<dyn ObjectStore> = match raced {
+        Some(raced) => Arc::new(FaultInjectingMetadataStore {
+            memory_store: Arc::clone(&memory),
+            fault: MetadataWriteFault::Conflict(with(raced).1),
+            fault_injected: AtomicBool::new(false),
+        }),
+        None => memory.clone(),
+    };
+    let context = SessionContext::new();
+    context
+        .runtime_env()
+        .register_object_store(&Url::parse("file:///").expect("file store URL"), store);
+    let result = commit
+        .execute(0, context.task_ctx())
+        .expect("commit stream")
+        .try_collect::<Vec<_>>()
+        .await
+        .map(|_| ());
+    let store: Arc<dyn ObjectStore> = memory.clone();
+    let location = crate::table::find_latest_metadata_file(&store, &table_url)
+        .await
+        .expect("metadata location");
+    let bytes = load_metadata_file_bytes(&store, &location)
+        .await
+        .expect("committed metadata");
+    (result, TableMetadata::from_json(&bytes).expect("metadata"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_property_swap_commits_with_the_snapshot_onto_the_expected_value_only() {
+    // The property is not set, as the commit expects: the table's first snapshot sets it.
+    let (result, metadata) =
+        commit_with_swap("swap-first", false, &[], None, |_| swap(None, "1")).await;
+    result.expect("first commit");
+    assert_eq!(sequence(&metadata), Some("1"));
+    assert_eq!(metadata.snapshots.len(), 1);
+    // From one value to the next. The table's other properties stay.
+    let properties = [(SEQUENCE, "1"), ("owner", "someone")];
+    let (result, metadata) = commit_with_swap("swap-next", true, &properties, None, |_| {
+        swap(Some("1"), "2")
+    })
+    .await;
+    result.expect("next commit");
+    assert_eq!(sequence(&metadata), Some("2"));
+    assert_eq!(
+        metadata.properties.get("owner").map(String::as_str),
+        Some("someone")
+    );
+    assert_eq!(metadata.snapshots.len(), 2);
+    // Another value than the commit expects: nothing is committed.
+    let moved: &[(&str, &str)] = &[(SEQUENCE, "3")];
+    for (name, snapshot, properties, expected) in [
+        ("swap-ahead", true, moved, Some("1")),
+        ("swap-set", false, moved, None),
+        ("swap-unset", true, &[], Some("1")),
+        ("swap-unset-first", false, &[], Some("1")),
+    ] {
+        let (result, metadata) =
+            commit_with_swap(name, snapshot, properties, None, |_| swap(expected, "9")).await;
+        let found = properties.first().map(|(_, value)| value.to_string());
+        assert_eq!(
+            swap_conflict(&result),
+            Some(PropertySwapConflict {
+                key: SEQUENCE.to_string(),
+                expected: expected.map(str::to_string),
+                found: found.clone(),
+                replaced: false,
+            }),
+            "{name}: {result:?}"
+        );
+        assert_eq!(metadata.snapshots.len(), usize::from(snapshot), "{name}");
+        assert_eq!(metadata.properties.get(SEQUENCE), found.as_ref(), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_property_swap_is_compared_again_when_the_commit_is_retried() {
+    // Another writer commits first and leaves the property: the retry builds on its commit.
+    let raced = [(SEQUENCE, "1"), ("owner", "someone")];
+    let current = [(SEQUENCE, "1")];
+    let (result, metadata) = commit_with_swap("swap-raced", true, &current, Some(&raced), |_| {
+        swap(Some("1"), "2")
+    })
+    .await;
+    result.expect("retried commit");
+    assert_eq!(sequence(&metadata), Some("2"));
+    assert_eq!(
+        metadata.properties.get("owner").map(String::as_str),
+        Some("someone")
+    );
+    assert_eq!(metadata.snapshots.len(), 2);
+    // Another writer commits first and moves the property: the retry finds its value, and the
+    // table stays as that writer left it.
+    let raced = [(SEQUENCE, "5")];
+    let (result, metadata) = commit_with_swap("swap-lost", true, &current, Some(&raced), |_| {
+        swap(Some("1"), "2")
+    })
+    .await;
+    assert_eq!(
+        swap_conflict(&result),
+        Some(PropertySwapConflict {
+            key: SEQUENCE.to_string(),
+            expected: Some("1".to_string()),
+            found: Some("5".to_string()),
+            replaced: false,
+        }),
+        "{result:?}"
+    );
+    assert_eq!(sequence(&metadata), Some("5"));
+    assert_eq!(metadata.snapshots.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_property_swap_refuses_a_table_of_another_uuid() {
+    let (result, metadata) =
+        commit_with_swap("swap-uuid", false, &[], None, |table| PropertySwap {
+            table_uuid: table.table_uuid,
+            ..swap(None, "1")
+        })
+        .await;
+    result.expect("commit to the table it was meant for");
+    assert_eq!(sequence(&metadata), Some("1"));
+    let (result, metadata) =
+        commit_with_swap("swap-other-uuid", true, &[], None, |_| PropertySwap {
+            table_uuid: Some(uuid::Uuid::from_u128(7)),
+            ..swap(None, "1")
+        })
+        .await;
+    assert!(
+        swap_conflict(&result).is_some_and(|conflict| conflict.replaced),
+        "{result:?}"
+    );
+    assert_eq!(sequence(&metadata), None);
+    assert_eq!(metadata.snapshots.len(), 1);
 }

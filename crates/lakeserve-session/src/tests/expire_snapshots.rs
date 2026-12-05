@@ -889,12 +889,6 @@ async fn random_statement(
     println!("{statement}");
     match tables.sql(&statement).await {
         Ok(_) => Ok(()),
-        // The procedure fails on a table without delete files in these sessions, whatever
-        // its history. The histories that it succeeds in have statistics files.
-        Err(error) if statement.contains("compute_table_stats") => {
-            println!("failed: {error}");
-            Ok(())
-        }
         Err(error) => Err(format!("{statement}: {error}").into()),
     }
 }

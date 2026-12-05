@@ -128,6 +128,7 @@ async fn a_post_from_another_site_is_refused_and_a_plain_one_runs() {
         admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
         queries: Arc::default(),
         password: None,
+        ingest: Default::default(),
     };
     let endpoint = HttpEndpoint {
         listener: http,

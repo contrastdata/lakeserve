@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
+  data files each hold one value in every column, such as a table partitioned by the columns
+  that vary, or one of single-row inserts. They failed with `Physical input schema should be
+  the same as the one converted from logical input schema`.
 - A write to an Iceberg table whose `main` is a tag fails, as in Iceberg, instead of moving the
   tag to the new snapshot.
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
@@ -20,6 +24,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Buffered ingest (Experimental): `POST /v1/ingest?table=NAME` appends rows, as newline-delimited
+  JSON or an Arrow IPC stream, to an Iceberg table. A request is answered once its rows are
+  durable in a journal on the coordinator's disk, and the rows of many requests are committed to
+  the table together, about once a second, each exactly once across restarts and crashes.
+  `wait=published` answers once queries see the rows, and `GET /v1/ingest` shows the state per
+  table. `lakeserve start` has it on with its journals in `ingest` under the data directory; a
+  coordinator needs `ingest.enabled` and `ingest.directory`. Tables that ingest writes to get
+  the property `lakeserve.ingest.sequence`. See [buffered ingest](docs/ingest.md).
 - The Iceberg procedures `expire_snapshots` and `remove_orphan_files`, which failed with an
   error pointing to Spark. `expire_snapshots` removes snapshots by Iceberg's retention rules
   (`older_than`, `retain_last`, `snapshot_ids`, the `history.expire.*` properties and the

@@ -149,6 +149,10 @@ is set, `last_error` names the sequence and the column, the rows stay in the jou
 publisher keeps retrying, so a later schema change can release them. Columns are matched by
 name, so a column renamed while rows wait is seen as one dropped and one added.
 
+An append reads the table's schema again, at most once a second, when its batches do not fit
+the schema that ingest holds, or when its JSON lines cannot be decoded with it: a client may
+know a column that the table gained before ingest does.
+
 ## Adding something
 
 - A setting: add the field to `IngestConfig` with its default in `new` and its bound in

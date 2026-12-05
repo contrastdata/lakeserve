@@ -1235,6 +1235,115 @@
     if the number of queued log records exceeds the batch size. It must be positive.
   experimental: true
 
+- key: ingest.enabled
+  type: boolean
+  default: "false"
+  description: |
+    Whether the coordinator takes buffered appends at `POST /v1/ingest`: rows are written to a
+    journal on local disk, acknowledged once they are durable there, and committed to their
+    Iceberg table in batches. `lakeserve start` turns it on. It needs `ingest.directory` and the
+    HTTP endpoint.
+  experimental: true
+
+- key: ingest.directory
+  type: string
+  default: ""
+  description: |
+    The local directory of the ingest journals, one subdirectory per table. One process uses it
+    at a time. Acknowledged rows that are not yet in their table are only here: keep it on a
+    disk that outlives the process. `lakeserve start` uses `ingest` in its data directory.
+  experimental: true
+
+- key: ingest.sync
+  type: string
+  default: "group"
+  description: |
+    When an append is acknowledged relative to the sync of its journal write.
+    `group` syncs before it acknowledges, once for all appends that arrived together.
+    `interval` acknowledges after the write and syncs every `ingest.sync_interval_ms`.
+    `off` acknowledges after the write and syncs when a journal segment fills and at shutdown.
+    With `interval` and `off` a killed process loses nothing, and a power loss or a crash of
+    the operating system can lose the acknowledged rows since the last sync.
+  experimental: true
+
+- key: ingest.sync_interval_ms
+  type: number
+  default: "100"
+  description: The time between journal syncs with `ingest.sync = "interval"`, in milliseconds.
+  experimental: true
+
+- key: ingest.publish_rows
+  type: number
+  default: "100000"
+  description: |
+    A table's journaled rows are committed to it in one append once this many wait, or
+    `ingest.publish_bytes` of them, or once one has waited `ingest.publish_interval_ms`.
+  experimental: true
+
+- key: ingest.publish_bytes
+  type: number
+  default: "33554432"
+  description: |
+    A table's journaled rows are committed to it once their Arrow encoding takes this many
+    bytes.
+  experimental: true
+
+- key: ingest.publish_interval_ms
+  type: number
+  default: "1000"
+  description: |
+    A table's journaled rows are committed to it once the oldest has waited this long, in
+    milliseconds. This is how long an acknowledged row takes to become visible to queries when
+    appends are few, and it sets how many commits and data files a steady stream of small
+    appends makes.
+  experimental: true
+
+- key: ingest.max_commits_per_second
+  type: number
+  default: "100"
+  description: The most commits per second that ingest makes, all tables together.
+  experimental: true
+
+- key: ingest.max_request_bytes
+  type: number
+  default: "16777216"
+  description: |
+    The largest body of a `POST /v1/ingest` request, in bytes. A larger one gets `413`.
+  experimental: true
+
+- key: ingest.max_journal_bytes
+  type: number
+  default: "4294967296"
+  description: |
+    The most bytes of journaled rows per table that wait to be committed. Past it, appends to
+    the table get `429` until commits catch up.
+  experimental: true
+
+- key: ingest.max_buffered_bytes
+  type: number
+  default: "268435456"
+  description: |
+    The most bytes of encoded rows per table that ingest holds in memory: half for appends that
+    wait for the disk, past which appends get `429`, and half for journaled rows kept for their
+    commit, past which rows are read back from the journal when they are committed.
+  experimental: true
+
+- key: ingest.max_wait_ms
+  type: number
+  default: "30000"
+  description: |
+    The longest a `POST /v1/ingest?wait=published` request waits for its rows to be committed,
+    in milliseconds, before it answers `202`.
+  experimental: true
+
+- key: ingest.shutdown_timeout_secs
+  type: number
+  default: "30"
+  description: |
+    How long a stopping server takes to commit the rows its journals hold, in seconds. Rows
+    that are not committed by then stay in the journal and are committed after the next start.
+  experimental: true
+
 - key: session
   type: map
   default: "{}"
