@@ -329,6 +329,7 @@ fn a_build_scan_keeps_the_constants_and_ordering_of_its_build() {
 }
 
 #[test]
+#[expect(deprecated)]
 fn builds_know_the_filters_they_read_from_outside_and_copies_keep_their_own() {
     use crate::test::{files, hash_join, parquet_scan_of};
     let key: PhysicalExprRef = Arc::new(Column::new("a", 0));
@@ -571,6 +572,7 @@ fn context(settings: &[(&str, &str)]) -> SessionContext {
 
 /// `keys` joined, as a build of `join_type`, to a probe table of four files of keys 0..400
 /// whose scan the join's dynamic filter reaches.
+#[expect(deprecated)]
 async fn plan_of(
     ctx: &SessionContext,
     build_keys: Vec<Option<i64>>,
@@ -719,6 +721,7 @@ async fn a_pruned_plan_answers_as_the_plan_does() {
 /// A versioned build may prune different probe files on each hit. Replacing the
 /// build at the same path, changing the join key, and an unversioned scan all miss.
 #[tokio::test]
+#[expect(deprecated)]
 async fn cached_builds_prune_the_current_probe() {
     use lakeserve_execution::reuse::ArtifactCache;
     let ctx = context(&[
@@ -912,6 +915,7 @@ async fn a_limit_cannot_reuse_keys_from_an_earlier_execution() {
 /// `fact ⋈ parent ⋈ grandparent`: the fact table (four files of keys 0..400) joined to a
 /// parent table (four files of keys 0..400 and grandparent keys `v` = 10 × key), whose scan
 /// the filter of the grandparent's join reaches; the grandparent is `keys` of `v`.
+#[expect(deprecated)]
 async fn chain_plan(ctx: &SessionContext, keys: Vec<i64>) -> Arc<dyn ExecutionPlan> {
     let store = Arc::new(InMemory::new());
     let ranges = [0..100, 100..200, 200..300, 300..400];
@@ -1136,6 +1140,7 @@ async fn substitutes_stand_in_for_the_filters_they_replace() {
 /// `join_pruning_partitioned`: its probe stays partitioned and is pruned, and it answers as the
 /// plan does.
 #[tokio::test]
+#[expect(deprecated)]
 async fn a_partitioned_join_of_a_small_build_collects_it() {
     let keys = vec![Some(150), Some(160), None, Some(350)];
     // The join of `plan_of`, partitioned by its keys into two partitions on both sides.
@@ -1255,8 +1260,14 @@ async fn a_build_past_its_byte_cap_prunes_by_its_summary() {
 }
 
 /// A collected join whose build aggregates a scan, over a probe of four files that each hold
-/// every key 0..400, whose bounds rule none out; with `aggregate` off, the build only scans.
-async fn build_once_plan(ctx: &SessionContext, aggregate: bool) -> Arc<dyn ExecutionPlan> {
+/// every key 0..400, whose bounds rule none out; with `aggregate` off, the build only scans. The
+/// build's scan reads `outside`, the filter of an operator above, if given.
+#[expect(deprecated)]
+async fn build_once_plan(
+    ctx: &SessionContext,
+    aggregate: bool,
+    outside: Option<PhysicalExprRef>,
+) -> Arc<dyn ExecutionPlan> {
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 
     let store = Arc::new(InMemory::new());
@@ -1286,8 +1297,12 @@ async fn build_once_plan(ctx: &SessionContext, aggregate: bool) -> Arc<dyn Execu
             ])
             .build(),
     );
+    let mut build_source = ParquetSource::new(Arc::clone(&schema));
+    if let Some(outside) = outside {
+        build_source = build_source.with_predicate(outside);
+    }
     let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
-        FileScanConfigBuilder::new(url, Arc::new(ParquetSource::new(Arc::clone(&schema))))
+        FileScanConfigBuilder::new(url, Arc::new(build_source))
             .with_file_groups(vec![FileGroup::new(vec![build_file])])
             .build(),
     );
@@ -1331,8 +1346,8 @@ async fn build_once_plan(ctx: &SessionContext, aggregate: bool) -> Arc<dyn Execu
 #[tokio::test]
 async fn joins_that_save_work_are_selected_to_be_built_once() {
     let ctx = context(&[]);
-    let computed = build_once_plan(&ctx, true).await;
-    let scanned = build_once_plan(&ctx, false).await;
+    let computed = build_once_plan(&ctx, true, None).await;
+    let scanned = build_once_plan(&ctx, false, None).await;
     let build = |plan: &Arc<dyn ExecutionPlan>| {
         Arc::clone(plan.downcast_ref::<HashJoinExec>().unwrap().left())
     };
@@ -1421,6 +1436,68 @@ async fn joins_that_save_work_are_selected_to_be_built_once() {
     assert!(!replicated_scans(&computed, 0).is_empty());
 }
 
+/// A build that reads the filter of a join above its own, as DataFusion 56 pushes a join's filter
+/// into the builds of the joins of its probe side, is still built once: evaluated first, it reads
+/// the filter unfilled. Selected to prune, it waits for that join, and a filter that no join
+/// produces, such as a TopK's, keeps it from being built once, as before.
+#[tokio::test]
+#[expect(deprecated)]
+async fn builds_reading_filters_of_joins_above_are_still_built_once() {
+    let ctx = context(&[]);
+    let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+    let above = Arc::new(DynamicFilterPhysicalExpr::new(vec![key], lit(true)));
+    let inner = build_once_plan(&ctx, true, Some(Arc::clone(&above) as _)).await;
+    let build = Arc::clone(inner.downcast_ref::<HashJoinExec>().unwrap().left());
+    assert_eq!(
+        outside_filters(&build).unwrap().map(|ids| ids.len()),
+        Some(1)
+    );
+    let bytes = replicated_build_bytes(&build, 0).unwrap();
+    let once = |prune| Selection {
+        prune,
+        build_once: Some(BuildOnce {
+            workers: 4,
+            min_bytes: 3 * bytes,
+            max_replicated_bytes: u64::MAX,
+            rows_inline_max: 1 << 20,
+        }),
+        ..selection(prune)
+    };
+    assert!(select(&inner, once(false)).unwrap().is_empty());
+    let keys = RecordBatch::try_new(
+        build.schema(),
+        vec![Arc::new(Int64Array::from(vec![150, 155]))],
+    )
+    .unwrap();
+    let outer_build =
+        MemorySourceConfig::try_new_exec(&[vec![keys]], build.schema(), None).unwrap();
+    let outer: Arc<dyn ExecutionPlan> = Arc::new(
+        HashJoinExec::try_new(
+            outer_build,
+            inner,
+            vec![(
+                Arc::new(Column::new("k", 0)) as _,
+                Arc::new(Column::new("k", 0)) as _,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap()
+        .with_dynamic_filter_expr(above)
+        .unwrap(),
+    );
+    let selected = select(&outer, once(false)).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].build_once && selected[0].needs.is_empty());
+    // With chains, it waits for the build of the join above.
+    let chained = select(&outer, once(true)).unwrap();
+    assert!(chained.iter().any(|c| c.build_once && c.needs.len() == 1));
+}
+
 /// A build whose keys so far rule out no probe unit stops at the first test, as more keys
 /// cannot rule out more; the join runs as planned, and answers alike. Off, it runs to the end.
 #[tokio::test]
@@ -1466,7 +1543,7 @@ async fn builds_whose_keys_rule_out_nothing_stop_early() {
 #[tokio::test]
 async fn builds_past_their_caps_or_shared_bytes_are_kept_only_where_their_keys_prune() {
     let ctx = context(&[]);
-    let plan = build_once_plan(&ctx, true).await;
+    let plan = build_once_plan(&ctx, true, None).await;
     let join = plan.downcast_ref::<HashJoinExec>().unwrap();
     let keys: Vec<PhysicalExprRef> = join.on().iter().map(|(l, _)| Arc::clone(l)).collect();
     let options = DistributedOptions::default();
@@ -1797,7 +1874,7 @@ async fn row_groups_of_keys_stored_narrower_are_dropped_by_their_bounds() {
     // digits its values take, after a column the table places later, under another name,
     // matched by field ID.
     let with_id = |field: Field, id: &str| {
-        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into())
+        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
     };
     let comment: ArrayRef = Arc::new(StringArray::from_iter_values(
         (0..400).map(|i| format!("a comment longer than sixteen bytes {i}")),

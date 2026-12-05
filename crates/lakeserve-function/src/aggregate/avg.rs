@@ -8,8 +8,9 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::DecimalCast;
 use datafusion::arrow::datatypes::{
-    ArrowNativeType, ArrowPrimitiveType, DataType, Decimal32Type, Decimal64Type, Decimal128Type,
-    Decimal256Type, DecimalType, FieldRef, UInt64Type,
+    ArrowNativeType, ArrowPrimitiveType, DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType,
+    Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, FieldRef,
+    UInt64Type,
 };
 use datafusion::functions_aggregate::average::Avg;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
@@ -28,7 +29,8 @@ pub fn spark_avg_udaf() -> Arc<AggregateUDF> {
 }
 
 /// Spark's `avg`: DataFusion's [`Avg`] with decimal averages rounded half away from zero (Spark's
-/// `ROUND_HALF_UP`), where DataFusion truncates.
+/// `ROUND_HALF_UP`), where DataFusion truncates, and the average of a `Decimal128` bounded at
+/// Spark's precision of 38, where DataFusion widens it to a `Decimal256`.
 ///
 /// Decimal accumulators wrap upstream's and replace only the final division, so their state stays
 /// upstream's.
@@ -58,33 +60,69 @@ impl SparkAvg {
     }
 }
 
-/// Calls `$build::<I, S>(..)` for a decimal input type `I` and the type `S` that upstream
-/// accumulates its sum in.
+/// Evaluates `$body` with the type names `$i`, `$s` and `$o` bound to the decimal input type, the
+/// type that upstream accumulates its sum in and the output type: the combinations upstream's
+/// `avg` accepts.
 macro_rules! with_decimal_types {
-    ($input:expr, $sum:expr, $build:ident($($arg:expr),*)) => {
-        match ($input, $sum) {
-            (DataType::Decimal32(..), DataType::Decimal64(..)) => {
-                $build::<Decimal32Type, Decimal64Type>($($arg),*)
+    ($input:expr, $sum:expr, $output:expr, |$i:ident, $s:ident, $o:ident| $body:expr) => {
+        match ($input, $sum, $output) {
+            (DataType::Decimal32(..), DataType::Decimal64(..), DataType::Decimal32(..)) => {
+                type $i = Decimal32Type;
+                type $s = Decimal64Type;
+                type $o = Decimal32Type;
+                $body
             }
-            (DataType::Decimal32(..), DataType::Decimal128(..)) => {
-                $build::<Decimal32Type, Decimal128Type>($($arg),*)
+            (DataType::Decimal32(..), DataType::Decimal128(..), DataType::Decimal64(..)) => {
+                type $i = Decimal32Type;
+                type $s = Decimal128Type;
+                type $o = Decimal64Type;
+                $body
             }
-            (DataType::Decimal64(..), DataType::Decimal64(..)) => {
-                $build::<Decimal64Type, Decimal64Type>($($arg),*)
+            (DataType::Decimal64(..), DataType::Decimal64(..), DataType::Decimal64(..)) => {
+                type $i = Decimal64Type;
+                type $s = Decimal64Type;
+                type $o = Decimal64Type;
+                $body
             }
-            (DataType::Decimal64(..), DataType::Decimal128(..)) => {
-                $build::<Decimal64Type, Decimal128Type>($($arg),*)
+            (DataType::Decimal64(..), DataType::Decimal128(..), DataType::Decimal64(..)) => {
+                type $i = Decimal64Type;
+                type $s = Decimal128Type;
+                type $o = Decimal64Type;
+                $body
             }
-            (DataType::Decimal128(..), DataType::Decimal128(..)) => {
-                $build::<Decimal128Type, Decimal128Type>($($arg),*)
+            (DataType::Decimal64(..), DataType::Decimal128(..), DataType::Decimal128(..)) => {
+                type $i = Decimal64Type;
+                type $s = Decimal128Type;
+                type $o = Decimal128Type;
+                $body
             }
-            (DataType::Decimal128(..), DataType::Decimal256(..)) => {
-                $build::<Decimal128Type, Decimal256Type>($($arg),*)
+            (DataType::Decimal128(..), DataType::Decimal128(..), DataType::Decimal128(..)) => {
+                type $i = Decimal128Type;
+                type $s = Decimal128Type;
+                type $o = Decimal128Type;
+                $body
             }
-            (DataType::Decimal256(..), DataType::Decimal256(..)) => {
-                $build::<Decimal256Type, Decimal256Type>($($arg),*)
+            (DataType::Decimal128(..), DataType::Decimal256(..), DataType::Decimal128(..)) => {
+                type $i = Decimal128Type;
+                type $s = Decimal256Type;
+                type $o = Decimal128Type;
+                $body
             }
-            (input, sum) => internal_err!("avg cannot accumulate {input} as {sum}"),
+            (DataType::Decimal128(..), DataType::Decimal256(..), DataType::Decimal256(..)) => {
+                type $i = Decimal128Type;
+                type $s = Decimal256Type;
+                type $o = Decimal256Type;
+                $body
+            }
+            (DataType::Decimal256(..), DataType::Decimal256(..), DataType::Decimal256(..)) => {
+                type $i = Decimal256Type;
+                type $s = Decimal256Type;
+                type $o = Decimal256Type;
+                $body
+            }
+            (input, sum, output) => {
+                internal_err!("avg cannot accumulate {input} as {sum} and return {output}")
+            }
         }
     };
 }
@@ -107,7 +145,14 @@ impl AggregateUDFImpl for SparkAvg {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        self.inner.return_type(arg_types)
+        match arg_types {
+            // Spark's `decimal(p + 4, s + 4)`, bounded at 38 digits (`DecimalType.bounded`).
+            [DataType::Decimal128(precision, scale)] => Ok(DataType::Decimal128(
+                DECIMAL128_MAX_PRECISION.min(precision + 4),
+                DECIMAL128_MAX_SCALE.min(scale + 4),
+            )),
+            _ => self.inner.return_type(arg_types),
+        }
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -119,11 +164,9 @@ impl AggregateUDFImpl for SparkAvg {
         let sum_type = self.sum_type(&args)?;
         let distinct = args.is_distinct;
         let inner = self.inner.accumulator(args)?;
-        with_decimal_types!(
-            &input_type,
-            &sum_type,
-            rounded_accumulator(inner, distinct, &sum_type, return_type)
-        )
+        with_decimal_types!(&input_type, &sum_type, &return_type, |I, S, O| {
+            rounded_accumulator::<I, S, O>(inner, distinct, &sum_type, return_type)
+        })
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -145,11 +188,9 @@ impl AggregateUDFImpl for SparkAvg {
         let input_type = args.expr_fields[0].data_type().clone();
         let sum_type = self.sum_type(&args)?;
         let inner = self.inner.create_groups_accumulator(args)?;
-        with_decimal_types!(
-            &input_type,
-            &sum_type,
-            rounded_groups_accumulator(inner, &sum_type, return_type)
-        )
+        with_decimal_types!(&input_type, &sum_type, &return_type, |_I, S, O| {
+            rounded_groups_accumulator::<S, O>(inner, &sum_type, return_type)
+        })
     }
 
     fn reverse_expr(&self) -> ReversedUDAF {
@@ -202,10 +243,10 @@ where
         })
     }
 
-    /// The average of `count` values that add up to `sum`, in the output type `I`.
-    fn average<I: DecimalType>(&self, sum: S::Native, count: u64) -> Result<I::Native>
+    /// The average of `count` values that add up to `sum`, in the output type `O`.
+    fn average<O: DecimalType>(&self, sum: S::Native, count: u64) -> Result<O::Native>
     where
-        I::Native: DecimalCast,
+        O::Native: DecimalCast,
     {
         let Some(count) = usize::try_from(count).ok().and_then(S::Native::from_usize) else {
             return exec_err!(
@@ -233,7 +274,7 @@ where
             return exec_err!("Arithmetic Overflow in AvgAccumulator");
         }
         // The output precision bounds the average, so it fits the output's native type.
-        I::Native::from_decimal(rounded).ok_or_else(|| {
+        O::Native::from_decimal(rounded).ok_or_else(|| {
             exec_datafusion_err!(
                 "Arithmetic overflow in avg: the computed average does not fit the output type"
             )
@@ -280,67 +321,69 @@ where
     Ok((Some(sum), values.len() as u64))
 }
 
-fn rounded_accumulator<I, S>(
+fn rounded_accumulator<I, S, O>(
     inner: Box<dyn Accumulator>,
     distinct: bool,
     sum_type: &DataType,
     return_type: DataType,
 ) -> Result<Box<dyn Accumulator>>
 where
-    I: DecimalType + Debug,
+    I: DecimalType,
     S: DecimalType + Debug,
-    I::Native: Into<S::Native> + DecimalCast,
+    O: DecimalType + Debug,
+    I::Native: Into<S::Native>,
     S::Native: DecimalCast,
+    O::Native: DecimalCast,
 {
     let read_state: ReadState<S> = if distinct {
         distinct_sum_and_count::<I, S>
     } else {
         sum_and_count::<S>
     };
-    Ok(Box::new(RoundedAvgAccumulator::<I, S> {
+    Ok(Box::new(RoundedAvgAccumulator::<S, O> {
         inner,
         read_state,
         average: DecimalAverage::try_new(sum_type, &return_type)?,
         return_type,
-        _input: PhantomData,
+        _output: PhantomData,
     }))
 }
 
-fn rounded_groups_accumulator<I, S>(
+fn rounded_groups_accumulator<S, O>(
     inner: Box<dyn GroupsAccumulator>,
     sum_type: &DataType,
     return_type: DataType,
 ) -> Result<Box<dyn GroupsAccumulator>>
 where
-    I: DecimalType,
     S: DecimalType,
-    I::Native: DecimalCast,
+    O: DecimalType,
     S::Native: DecimalCast,
+    O::Native: DecimalCast,
 {
-    Ok(Box::new(RoundedAvgGroupsAccumulator::<I, S> {
+    Ok(Box::new(RoundedAvgGroupsAccumulator::<S, O> {
         inner,
         average: DecimalAverage::try_new(sum_type, &return_type)?,
         return_type,
-        _input: PhantomData,
+        _output: PhantomData,
     }))
 }
 
 /// An upstream decimal `avg` accumulator whose result is rounded.
 #[derive(Debug)]
-struct RoundedAvgAccumulator<I: DecimalType, S: DecimalType> {
+struct RoundedAvgAccumulator<S: DecimalType, O: DecimalType> {
     inner: Box<dyn Accumulator>,
     read_state: ReadState<S>,
     average: DecimalAverage<S>,
     return_type: DataType,
-    _input: PhantomData<I>,
+    _output: PhantomData<O>,
 }
 
-impl<I, S> Accumulator for RoundedAvgAccumulator<I, S>
+impl<S, O> Accumulator for RoundedAvgAccumulator<S, O>
 where
-    I: DecimalType + Debug,
     S: DecimalType + Debug,
-    I::Native: DecimalCast,
+    O: DecimalType + Debug,
     S::Native: DecimalCast,
+    O::Native: DecimalCast,
 {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         self.inner.update_batch(values)
@@ -349,10 +392,10 @@ where
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let (sum, count) = (self.read_state)(&self.inner.state()?)?;
         let average = match sum {
-            Some(sum) if count > 0 => Some(self.average.average::<I>(sum, count)?),
+            Some(sum) if count > 0 => Some(self.average.average::<O>(sum, count)?),
             _ => None,
         };
-        ScalarValue::new_primitive::<I>(average, &self.return_type)
+        ScalarValue::new_primitive::<O>(average, &self.return_type)
     }
 
     fn size(&self) -> usize {
@@ -377,19 +420,19 @@ where
 }
 
 /// An upstream decimal `avg` groups accumulator whose results are rounded.
-struct RoundedAvgGroupsAccumulator<I: DecimalType, S: DecimalType> {
+struct RoundedAvgGroupsAccumulator<S: DecimalType, O: DecimalType> {
     inner: Box<dyn GroupsAccumulator>,
     average: DecimalAverage<S>,
     return_type: DataType,
-    _input: PhantomData<I>,
+    _output: PhantomData<O>,
 }
 
-impl<I, S> GroupsAccumulator for RoundedAvgGroupsAccumulator<I, S>
+impl<S, O> GroupsAccumulator for RoundedAvgGroupsAccumulator<S, O>
 where
-    I: DecimalType,
     S: DecimalType,
-    I::Native: DecimalCast,
+    O: DecimalType,
     S::Native: DecimalCast,
+    O::Native: DecimalCast,
 {
     fn update_batch(
         &mut self,
@@ -413,10 +456,10 @@ where
             .iter()
             .zip(counts.values())
             .map(|(sum, count)| {
-                sum.map(|sum| self.average.average::<I>(sum, *count))
+                sum.map(|sum| self.average.average::<O>(sum, *count))
                     .transpose()
             })
-            .collect::<Result<PrimitiveArray<I>>>()?;
+            .collect::<Result<PrimitiveArray<O>>>()?;
         Ok(Arc::new(averages.with_data_type(self.return_type.clone())))
     }
 
@@ -449,7 +492,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::Decimal128Array;
+    use datafusion::arrow::array::{Array, Decimal128Array};
+    use datafusion::arrow::compute::cast;
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::Column;
@@ -465,13 +509,27 @@ mod tests {
     }
 
     /// Calls `create` with the arguments of `avg` over one `decimal(10, 2)` column.
-    fn with_args<T>(distinct: bool, create: impl FnOnce(AccumulatorArgs) -> T) -> T {
-        let field: FieldRef = Arc::new(Field::new("x", INPUT, true));
+    fn with_args<T>(
+        distinct: bool,
+        create: impl FnOnce(AccumulatorArgs) -> Result<T>,
+    ) -> Result<T> {
+        with_input(&INPUT, distinct, create)
+    }
+
+    /// Calls `create` with the arguments of `avg` over one column of type `input`, returning the
+    /// type that `avg` declares for it.
+    fn with_input<T>(
+        input: &DataType,
+        distinct: bool,
+        create: impl FnOnce(AccumulatorArgs) -> Result<T>,
+    ) -> Result<T> {
+        let output = SparkAvg::new().return_type(std::slice::from_ref(input))?;
+        let field: FieldRef = Arc::new(Field::new("x", input.clone(), true));
         let schema = Schema::new(vec![Arc::clone(&field)]);
         let exprs: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("x", 0))];
         let fields = [field];
         create(AccumulatorArgs {
-            return_field: Arc::new(Field::new("avg", OUTPUT, true)),
+            return_field: Arc::new(Field::new("avg", output, true)),
             schema: &schema,
             ignore_nulls: false,
             order_bys: &[],
@@ -498,6 +556,65 @@ mod tests {
         let mut values = vec![0; 32];
         values[0] = sign;
         values
+    }
+
+    #[test]
+    fn decimal_averages_have_sparks_type() -> Result<()> {
+        let avg = SparkAvg::new();
+        assert_eq!(avg.return_type(&[INPUT])?, OUTPUT);
+        // DataFusion 56 widens decimal(36, 2)'s average to a Decimal256(40, 6); Spark bounds it.
+        let wide = [DataType::Decimal128(36, 2)];
+        assert_eq!(avg.return_type(&wide)?, DataType::Decimal128(38, 6));
+        let wide = [DataType::Decimal128(38, 36)];
+        assert_eq!(avg.return_type(&wide)?, DataType::Decimal128(38, 38));
+        Ok(())
+    }
+
+    /// The averages of 0.01, 0.02 and 0.02 (and of the distinct 0.01 and 0.02) over `input`, by
+    /// the row, distinct and grouped accumulators.
+    fn averages_of(input: &DataType) -> Result<(ScalarValue, ScalarValue, ArrayRef)> {
+        let values = || {
+            cast(
+                &(Arc::new(Decimal128Array::from(vec![1, 2, 2]).with_data_type(INPUT)) as ArrayRef),
+                input,
+            )
+        };
+        let mut row = with_input(input, false, |args| SparkAvg::new().accumulator(args))?;
+        row.update_batch(&[values()?])?;
+        let mut distinct = with_input(input, true, |args| SparkAvg::new().accumulator(args))?;
+        distinct.update_batch(&[values()?])?;
+        let mut grouped = with_input(input, false, |args| {
+            SparkAvg::new().create_groups_accumulator(args)
+        })?;
+        grouped.update_batch(&[values()?], &[0, 0, 0], None, 1)?;
+        Ok((
+            row.evaluate()?,
+            distinct.evaluate()?,
+            grouped.evaluate(EmitTo::All)?,
+        ))
+    }
+
+    #[test]
+    fn wide_decimal_averages_are_bounded_at_38_digits() -> Result<()> {
+        // DataFusion sums a decimal(36, 2) in a Decimal256.
+        let (row, distinct, grouped) = averages_of(&DataType::Decimal128(36, 2))?;
+        assert_eq!(row, ScalarValue::Decimal128(Some(16_667), 38, 6));
+        assert_eq!(distinct, ScalarValue::Decimal128(Some(15_000), 38, 6));
+        let expected =
+            Decimal128Array::from(vec![16_667]).with_data_type(DataType::Decimal128(38, 6));
+        assert_eq!(grouped.as_primitive::<Decimal128Type>(), &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_decimal_averages_widen_as_datafusion_does() -> Result<()> {
+        // decimal(6, 2) as a Decimal32 averages to a Decimal64(10, 6).
+        let (row, distinct, grouped) = averages_of(&DataType::Decimal32(6, 2))?;
+        assert_eq!(row, ScalarValue::Decimal64(Some(16_667), 10, 6));
+        assert_eq!(distinct, ScalarValue::Decimal64(Some(15_000), 10, 6));
+        assert_eq!(grouped.data_type(), &DataType::Decimal64(10, 6));
+        assert_eq!(grouped.as_primitive::<Decimal64Type>().value(0), 16_667);
+        Ok(())
     }
 
     #[test]

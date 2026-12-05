@@ -833,7 +833,12 @@ mod tests {
                 } else {
                     JoinType::LeftSemi
                 },
-                PartitionMode::Partitioned,
+                // DataFusion builds null-aware joins with their build side collected only.
+                if null_aware {
+                    PartitionMode::CollectLeft
+                } else {
+                    PartitionMode::Partitioned
+                },
             )
             .with_null_aware(null_aware)
             .build_exec()
@@ -885,6 +890,7 @@ mod tests {
     /// A partitioned inner join of `build` and `probe` on the pairs of their columns `on`, with
     /// the dynamic filter of its probe keys that DataFusion gives such a join, and that filter's
     /// id.
+    #[expect(deprecated)]
     fn partitioned_join(
         build: &Arc<dyn ExecutionPlan>,
         probe: &Arc<dyn ExecutionPlan>,

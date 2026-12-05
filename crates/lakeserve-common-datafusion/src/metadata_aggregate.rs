@@ -147,7 +147,8 @@ impl<'a> AggregateInput<'a> {
                 .with_projection(scan.projection.clone())
                 .with_filters(filters)
                 .with_fetch(scan.fetch)
-                .with_statistics_requests(scan.statistics_requests.clone())
+                .with_skip(scan.skip)
+                .with_statistics_requests(scan.statistics_requests.as_ref().clone())
                 .build()?,
         );
         self.plan

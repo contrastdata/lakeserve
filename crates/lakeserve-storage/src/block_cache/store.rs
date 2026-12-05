@@ -1521,6 +1521,7 @@ impl ObjectStore for BlockCacheObjectStore {
             meta,
             range,
             attributes: Default::default(),
+            extensions: Default::default(),
         })
     }
 

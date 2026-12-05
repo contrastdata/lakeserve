@@ -22,7 +22,7 @@ use datafusion::common::{JoinSide, JoinType, Result, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -412,7 +412,20 @@ impl<'a> Join<'a> {
                     };
                     Arc::new(Column::new(input_field.name(), column.index))
                 }
-                JoinSide::None => Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
+                JoinSide::None => {
+                    let mark: Arc<dyn PhysicalExpr> =
+                        Arc::new(Literal::new(ScalarValue::Boolean(Some(false))));
+                    // DataFusion 56 declares the mark nullable: a cast to the mark's field
+                    // gives the constant its nullability.
+                    match field.is_nullable() {
+                        true => Arc::new(CastExpr::new_with_target_field(
+                            mark,
+                            Arc::clone(field),
+                            None,
+                        )),
+                        false => mark,
+                    }
+                }
                 _ => Arc::new(Literal::new(ScalarValue::try_from(field.data_type())?)),
             };
             columns.push(ProjectionExpr {
@@ -722,8 +735,7 @@ mod tests {
     -> Result<()> {
         let described = Arc::new(Schema::new(vec![
             Field::new("r_key", DataType::Int32, true),
-            Field::new("r_value", DataType::Utf8, true)
-                .with_metadata([("PARQUET:field_id".to_string(), "2".to_string())].into()),
+            Field::new("r_value", DataType::Utf8, true).with_metadata([("PARQUET:field_id", "2")]),
         ]));
         let join = hash_join(left(false)?, empty(&described), JoinType::Left, None)?;
         assert!(Arc::ptr_eq(&optimize(&join)?, &join));
@@ -734,6 +746,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(deprecated)]
     async fn a_join_with_a_limit_or_a_dynamic_filter_keeps_the_input_it_would_return() -> Result<()>
     {
         let limited = HashJoinExec::try_new(
