@@ -13,6 +13,7 @@ ClickHouse async insert with wait_for_async_insert=1):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import statistics
@@ -26,6 +27,8 @@ from lib import log
 
 SEED = 23
 DENSITY = 2000.0
+# Simulated time of row 0 for every engine: 2026-12-01T00:00:00Z, so tables hold the same rows.
+T0 = 1796083200.0
 
 
 def mix(z: int) -> int:
@@ -146,7 +149,7 @@ class Run:
         self.data = lib.ROOT / "data" / self.name
         self.expected: dict = {}
         self.next_index = 0
-        self.t0 = time.time()
+        self.t0 = T0
         self.server: lib.Server | None = None
         self.events = self.out / "events.jsonl"
         self.results = self.out / "results.jsonl"
@@ -238,7 +241,7 @@ class Run:
                         min=min(times) if times else None, errors=errors, anchor=ts(anchor), trace_id=tid,
                         rows_returned=len(rows) if rows is not None else None,
                         answer=normalize(rows)[:5] if rows is not None else None,
-                        answer_hash=hash(json.dumps(normalize(rows), sort_keys=True, default=str)) if rows is not None else None,
+                        answer_hash=hashlib.md5(json.dumps(normalize(rows), sort_keys=True, default=str).encode()).hexdigest() if rows is not None else None,
                         answer_full=normalize(rows) if rows is not None and len(rows) <= 200 else None,
                         table_rows_approx=self.next_index)
             log(f"[{self.name}] {label} {name}: median {statistics.median(times) if times else None} min {min(times) if times else None} errors {len(errors)}")
@@ -291,11 +294,11 @@ def run_small(a, config: str) -> None:
     r.server.create_table()
     s = r.load(a.small_rows, "load-1M")
     r.event("loaded", rows_per_s=s["rows_per_s"], seconds=s["seconds"], errors=s["errors"])
-    r.suite("1M-during", a.reps, during=True)
     r.check("after-1M")
     r.suite("1M-after", a.reps, during=False)
     r.cold("1M-cold")
-    r.check("after-cold-1M")
+    r.suite("1M-during", a.reps, during=True)
+    r.check("after-during-1M")
     r.finish()
 
 
@@ -314,18 +317,19 @@ def run_steady(a, config: str) -> None:
                                 "--label", "steady"]), r.out / "gen.jsonl")
     s = [l for l in lines if l["type"] == "summary"][-1]
     r.account(s)
-    r.event("steady_end", sample=sampler.sample(), gen_cpu_s=s.get("gen_cpu_s"), rows=s["rows"], errors=s["errors"])
+    r.event("steady_end", sample=sampler.sample(), gen_cpu_s=s.get("gen_cpu_s"), rows=s["rows"], errors=s["errors"], low_disk=sampler.low_disk)
     r.check("after-steady")
     r.settle_sample(sampler, a.settle_minutes)
     if a.steady_q3:
         s = r.load(max(0, a.mid_rows - r.next_index), "load-to-10M")
-        r.event("loaded_10M", rows_per_s=s["rows_per_s"], seconds=s["seconds"], errors=s["errors"], sample=sampler.sample())
-        r.suite("10M-during", a.reps, during=True)
+        r.event("loaded_10M", rows_per_s=s["rows_per_s"], seconds=s["seconds"], errors=s["errors"], sample=sampler.sample(),
+                rows_in_table=r.next_index, low_disk=sampler.low_disk)
         r.check("after-10M")
         r.suite("10M-after", a.reps, during=False)
         sampler.finish()
         r.cold("10M-cold")
-        r.check("after-cold-10M")
+        r.suite("10M-during", a.reps, during=True)
+        r.check("after-during-10M")
     else:
         sampler.finish()
     r.finish()
@@ -342,14 +346,14 @@ def run_large(a, config: str) -> None:
     r.event("large_start", sample=sampler.sample())
     s = r.load(a.large_rows, "load-100M", clients=32, batch=1000)
     r.event("large_end", sample=sampler.sample(), gen_cpu_s=s.get("gen_cpu_s"), rows=s["rows"], errors=s["errors"],
-            rows_per_s=s["rows_per_s"], seconds=s["seconds"])
+            rows_per_s=s["rows_per_s"], seconds=s["seconds"], low_disk=sampler.low_disk)
     r.check("after-100M")
     r.settle_sample(sampler, a.settle_minutes)
-    r.suite("100M-during", a.reps, during=True)
     r.suite("100M-after", a.reps, during=False)
     sampler.finish()
     r.cold("100M-cold")
-    r.check("after-cold-100M")
+    r.suite("100M-during", a.reps, during=True)
+    r.check("after-during-100M")
     r.finish()
 
 

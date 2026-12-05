@@ -331,6 +331,8 @@ class Sampler(threading.Thread):
         self.deep = deep
         self.stop_event = threading.Event()
         self.samples: list[dict] = []
+        self.low_disk_bytes = float(os.environ.get("LSIM_LOW_DISK_BYTES", 20e9))
+        self.low_disk = False
 
     def sample(self) -> dict:
         s = self.server
@@ -374,6 +376,12 @@ class Sampler(threading.Thread):
             while True:
                 try:
                     row = self.sample()
+                    row["fs_free"] = shutil.disk_usage(self.server.data_dir).free
+                    if row["fs_free"] < self.low_disk_bytes and not self.low_disk:
+                        # Stop the load generator rather than fill a shared disk.
+                        self.low_disk = True
+                        row["low_disk_stop"] = True
+                        sh(f"pkill -TERM -f '{GEN} ingest'")
                     self.samples.append(row)
                     f.write(json.dumps(row) + "\n")
                     f.flush()
