@@ -654,8 +654,13 @@ async fn for_each_position_delete(
     mut delete: impl FnMut(&str, u64),
 ) -> Result<()> {
     let (store, path) = store_ctx.resolve(file_path)?;
-    let delete_batches = read_parquet_all(store.clone(), &path, file_size).await?;
-    for batch in delete_batches {
+    let reader = ObjectStoreParquetReader::new(Arc::clone(store), path, file_size);
+    let mut batches = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(external_error)?
+        .build()
+        .map_err(external_error)?;
+    while let Some(batch) = batches.try_next().await.map_err(external_error)? {
         let file_paths = batch
             .column_by_name(POS_DELETE_FILE_PATH_COL)
             .ok_or_else(|| {
@@ -998,24 +1003,6 @@ async fn read_equality_delete_keys(
         );
     }
     Ok(key_batches)
-}
-
-/// Read all RecordBatches from a Parquet file on the given store.
-async fn read_parquet_all(
-    store: Arc<dyn object_store::ObjectStore>,
-    path: &ObjectPath,
-    size: u64,
-) -> Result<Vec<RecordBatch>> {
-    let reader = ObjectStoreParquetReader::new(store, path.clone(), size);
-    let builder = ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .map_err(external_error)?;
-    let stream = builder.build().map_err(external_error)?;
-    let batches: Vec<RecordBatch> = stream
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(external_error)?;
-    Ok(batches)
 }
 
 /// Compute a boolean mask where `true` keeps the row, `false` drops it.

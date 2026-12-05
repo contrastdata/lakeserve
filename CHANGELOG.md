@@ -8,6 +8,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A row-level write reads each Parquet position-delete file a batch at a time, instead of holding
+  all of its rows, whose data-file paths the server's memory limit did not count, while it
+  collects the positions of one data file.
 - `rewrite_data_files` on an Iceberg table partitioned by a transform (`years`, `truncate`,
   `bucket`, ...) writes each file group with one writer. Every writer took rows of every group,
   so a binpack could leave as many files as it read, and a rewrite of many small files could fail
