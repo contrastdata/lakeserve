@@ -17,6 +17,7 @@ use lakeserve_execution::admission::{
 use lakeserve_mesh::{Coordinator, Secret};
 use lakeserve_object_store::cleanup;
 use lakeserve_pgwire::{PgEndpoint, endpoint as pg_endpoint};
+use lakeserve_session::session_factory::RuntimeJobRunnerFactory;
 use lakeserve_spark_connect::auth::{Password, read_password_files, scram_file};
 use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
@@ -283,7 +284,10 @@ pub(crate) fn run_engine(
             services: ServerServices {
                 runtime: runtimes.handle(),
                 resources,
-                job_runners: Box::new(job_runners),
+                job_runners: Box::new(RuntimeJobRunnerFactory::new(
+                    Box::new(job_runners),
+                    runtimes.operators().clone(),
+                )),
                 admission: admission_control(Arc::clone(&admission)),
                 queries,
                 password: None,

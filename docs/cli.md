@@ -55,7 +55,7 @@ in a local Iceberg catalog, and the web UI on.
 | `--address ADDR` | `127.0.0.1:15002` | Where the Spark Connect endpoint listens. | Stable |
 | `--http-address ADDR` | `127.0.0.1:15080` | Where the web UI and the HTTP query endpoint listen. | Stable |
 | `--http-allowed-host NAME` | none | A host name HTTP requests may send in `Host`, besides IP addresses and `localhost`. Repeat for several; `*` allows any. A URL or other non-host value fails startup. See [HTTP API security](http-api.md#security). | Stable |
-| `--pg-address ADDR` | `127.0.0.1:15432` | Where the [PostgreSQL endpoint](postgres.md) listens. | Experimental |
+| `--pg-address ADDR` | `127.0.0.1:15432` | Where the [PostgreSQL endpoint](postgres.md) listens. Each open connection holds a session, counted against `spark.max_sessions` with those of Spark Connect and HTTP. | Experimental |
 | `--pg-tls-cert FILE`, `--pg-tls-key FILE` | none | PEM files of the certificate chain and private key the PostgreSQL endpoint offers for TLS. Give both or neither. | Experimental |
 
 `start` serves no metrics and runs no workers. It sets these defaults, which `--config` and the
@@ -306,5 +306,6 @@ with the default `mimalloc` feature. mimalloc reads its other `MIMALLOC_` option
 
 On SIGINT or SIGTERM, a server stops accepting connections on every endpoint and lets running
 executions continue for `spark.shutdown_grace_secs` (5 seconds), whether Spark Connect, HTTP or
-PostgreSQL started them. It then interrupts the rest, closes PostgreSQL connections, and waits up
-to 10 more seconds for failed writes to clean up before exiting.
+PostgreSQL started them. Idle HTTP connections close at once, and the others as soon as their
+request is answered. It then interrupts the rest, closes PostgreSQL and HTTP connections, and waits
+up to 10 more seconds for failed writes to clean up before exiting.
