@@ -420,6 +420,16 @@ impl Table {
         Ok(schema)
     }
 
+    /// The table's schema read again, if it is no longer `held`. A schema that was read within
+    /// [`SCHEMA_RECHECK`] is taken to be the table's.
+    pub(crate) async fn changed_schema(&self, held: &SchemaRef) -> Option<SchemaRef> {
+        if self.schema_age().is_some_and(|age| age < SCHEMA_RECHECK) {
+            return None;
+        }
+        let fresh = self.refresh_schema().await.ok()?;
+        (fresh != *held).then_some(fresh)
+    }
+
     fn schema_age(&self) -> Option<Duration> {
         self.shared().schema_read.map(|read| read.elapsed())
     }
@@ -489,10 +499,7 @@ impl Table {
             Ok(fitted) => return Ok((schema, fitted)),
             Err(message) => message,
         };
-        if self.schema_age().is_none_or(|age| age >= SCHEMA_RECHECK)
-            && let Ok(fresh) = self.refresh_schema().await
-            && fresh != schema
-        {
+        if let Some(fresh) = self.changed_schema(&schema).await {
             match fit_all(&fresh) {
                 Ok(fitted) => return Ok((fresh, fitted)),
                 Err(fresh_message) => message = fresh_message,

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 macro_rules! counters {
-    ($($(#[$doc:meta])* $name:ident,)*) => {
+    ($($(#[doc = $doc:literal])* $name:ident,)*) => {
         #[derive(Debug, Default)]
         pub(crate) struct Metrics {
             $(pub(crate) $name: AtomicU64,)*
@@ -12,7 +12,7 @@ macro_rules! counters {
         /// The counters since the service started. All of them only grow.
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub struct MetricsSnapshot {
-            $($(#[$doc])* pub $name: u64,)*
+            $($(#[doc = $doc])* pub $name: u64,)*
         }
 
         impl Metrics {
@@ -28,6 +28,11 @@ macro_rules! counters {
             pub fn counters(&self) -> Vec<(&'static str, u64)> {
                 vec![$((stringify!($name), self.$name),)*]
             }
+
+            /// Every counter with its name and what it counts, for an exporter that says so.
+            pub fn described(&self) -> Vec<(&'static str, &'static str, u64)> {
+                vec![$((stringify!($name), concat!($($doc),*).trim_ascii(), self.$name),)*]
+            }
         }
     };
 }
@@ -41,7 +46,8 @@ counters! {
     bytes_appended,
     /// Appends refused as busy.
     appends_busy,
-    /// Appends refused because the rows did not fit the table's schema.
+    /// Appends refused because the rows did not fit the table's schema, or because their JSON
+    /// lines could not be decoded with it.
     appends_rejected,
     /// Appends that failed on the journal.
     appends_failed,
