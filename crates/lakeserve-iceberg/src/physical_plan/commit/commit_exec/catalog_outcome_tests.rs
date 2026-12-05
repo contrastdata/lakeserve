@@ -65,6 +65,12 @@ enum AfterRefusal {
     NotFound,
     /// Not at all.
     Fails,
+    /// With a pointer that cannot be parsed as an object path.
+    InvalidLocation,
+    /// With a pointer to an object that is not readable.
+    MissingMetadata,
+    /// With a pointer to malformed metadata JSON.
+    InvalidMetadata,
 }
 
 impl AfterRefusal {
@@ -102,6 +108,17 @@ impl RefusingCatalog {
                     .unwrap_or_else(|| self.metadata_location.clone()),
             )],
             AfterRefusal::AnswersWithoutLocation => vec![],
+            AfterRefusal::InvalidLocation => {
+                vec![("metadata_location".to_string(), "../invalid".to_string())]
+            }
+            AfterRefusal::MissingMetadata => vec![(
+                "metadata_location".to_string(),
+                format!("{TABLE}metadata/missing.metadata.json"),
+            )],
+            AfterRefusal::InvalidMetadata => vec![(
+                "metadata_location".to_string(),
+                format!("{TABLE}metadata/invalid.metadata.json"),
+            )],
             AfterRefusal::NotSupported => {
                 return Err(CatalogError::NotSupported(
                     "loading a table for a commit".to_string(),
@@ -340,6 +357,13 @@ async fn table(with_snapshot: bool, retries: u32) -> Fixture {
     }
     store
         .put(
+            &Path::from("table/metadata/invalid.metadata.json"),
+            PutPayload::from_static(b"{"),
+        )
+        .await
+        .expect("malformed metadata fixture");
+    store
+        .put(
             &Path::from("table/data/a.parquet"),
             PutPayload::from_static(b"parquet"),
         )
@@ -498,12 +522,15 @@ fn may_have_committed(error: &DataFusionError) -> bool {
     super::is_commit_state_unknown(error)
 }
 
-const AFTER_REFUSAL: [AfterRefusal; 5] = [
+const AFTER_REFUSAL: [AfterRefusal; 8] = [
     AfterRefusal::Answers,
     AfterRefusal::AnswersWithoutLocation,
     AfterRefusal::NotSupported,
     AfterRefusal::NotFound,
     AfterRefusal::Fails,
+    AfterRefusal::InvalidLocation,
+    AfterRefusal::MissingMetadata,
+    AfterRefusal::InvalidMetadata,
 ];
 
 #[tokio::test]
@@ -605,26 +632,38 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
             CommitAuthority::IcebergMetadataLocationCas | CommitAuthority::Filesystem
         );
         for with_snapshot in [false, true] {
-            // The first-snapshot CAS path retries directly, without an outcome lookup.
+            // The first-snapshot CAS path resolves the outcome on its next read, or at
+            // exhaustion if there will be no next attempt.
             if !with_snapshot && metadata_cas {
-                for answer in AFTER_REFUSAL {
-                    let (kept, error, attempts) = refused_write(
-                        table(false, 1).await,
-                        [answer; 2],
-                        lakehouse_table(pointer, commit),
-                        false,
-                    )
-                    .await;
-                    let expected_attempts = if answer == AfterRefusal::Answers {
-                        2
-                    } else {
-                        1
-                    };
-                    if attempts != expected_attempts || !kept || error.is_none() {
-                        failures.push(format!(
-                            "first-snapshot {commit:?}, {answer:?}: {attempts} attempts \
-                             (expected {expected_attempts}), kept: {kept}: {error:?}"
-                        ));
+                for retries in [0, 1] {
+                    for answer in AFTER_REFUSAL {
+                        let (kept, error, attempts) = refused_write(
+                            table(false, retries).await,
+                            [answer; 2],
+                            lakehouse_table(pointer, commit),
+                            false,
+                        )
+                        .await;
+                        let expected_attempts = if answer == AfterRefusal::Answers {
+                            retries as usize + 1
+                        } else {
+                            1
+                        };
+                        let unknown = answer != AfterRefusal::Answers
+                            && (retries > 0 || answer != AfterRefusal::NotFound);
+                        let actual = (
+                            attempts,
+                            kept,
+                            error.as_ref().is_some_and(may_have_committed),
+                            error.is_some(),
+                        );
+                        let expected = (expected_attempts, true, unknown, true);
+                        if actual != expected {
+                            failures.push(format!(
+                                "first-snapshot {commit:?}, retries: {retries}, {answer:?}: \
+                                 {actual:?} != {expected:?}"
+                            ));
+                        }
                     }
                 }
                 continue;
@@ -657,7 +696,7 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                     if actual != expected {
                         failures.push(format!(
                             "{commit:?}, with a snapshot: {with_snapshot}, outcome: {outcome_answer:?}, \
-                             retry: {retry_answer:?}: {actual:?} != {expected:?}: {error:?}"
+                             retry: {retry_answer:?}: {actual:?} != {expected:?}"
                         ));
                     }
                 }
@@ -688,6 +727,9 @@ async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() 
                 AfterRefusal::AnswersWithoutLocation,
                 AfterRefusal::NotSupported,
                 AfterRefusal::Fails,
+                AfterRefusal::InvalidLocation,
+                AfterRefusal::MissingMetadata,
+                AfterRefusal::InvalidMetadata,
             ] {
                 let published = Arc::new(Mutex::new(None));
                 let mut fixture = table(false, retries).await;
@@ -747,4 +789,39 @@ async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() 
             }
         }
     }
+}
+
+/// Local commit overhead when a first-snapshot pointer swap exhausts its retries.
+/// Run with `cargo test --profile fast-release -p lakeserve-iceberg
+/// first_snapshot_cas_conflict_benchmark -- --ignored --nocapture --test-threads=1`.
+#[tokio::test]
+#[ignore = "local commit benchmark"]
+#[expect(clippy::print_stdout)]
+async fn first_snapshot_cas_conflict_benchmark() {
+    let iterations = 100;
+    let mut elapsed = std::time::Duration::ZERO;
+    for _ in 0..iterations {
+        let fixture = table(false, 0).await;
+        let start = std::time::Instant::now();
+        let result = refused_write(
+            fixture,
+            [AfterRefusal::Answers; 2],
+            lakehouse_table(
+                MetadataPointerAuthority::CatalogPropertyCas,
+                CommitAuthority::IcebergMetadataLocationCas,
+            ),
+            false,
+        )
+        .await;
+        elapsed += start.elapsed();
+        let (kept, error, attempts) = std::hint::black_box(result);
+        assert!(kept && error.is_some() && attempts == 1);
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "iterations": iterations,
+            "ns_per_commit": elapsed.as_nanos() as f64 / f64::from(iterations),
+        })
+    );
 }

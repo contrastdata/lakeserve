@@ -1548,8 +1548,28 @@ impl ExecutionPlan for IcebergCommitExec {
                             Err(error) if is_catalog_conflict(&error) => {
                                 log::warn!("Iceberg metadata location update conflict: {error}");
                                 if !attempts.retry().await {
-                                    return Err(commit_conflict_error(attempts));
+                                    return match Self::commit_outcome(
+                                        &context,
+                                        catalog_table,
+                                        &object_store,
+                                        snapshot_id,
+                                    )
+                                    .await
+                                    {
+                                        Some(true) => {
+                                            statement.keep_all();
+                                            commit_output_batch(schema, &output, commit_info.row_count)
+                                        }
+                                        Some(false) => Err(commit_conflict_error(attempts)),
+                                        None => Err(commit_state_unknown_error(
+                                            "the catalog refused the metadata location update",
+                                            Some(&error),
+                                        )),
+                                    };
                                 }
+                                // The pointer swap may have taken effect. Let the next read
+                                // resolve it, or report an unknown outcome if that read fails.
+                                last_outcome_unknown = true;
                                 continue;
                             }
                             Err(error) => return Err(error),
