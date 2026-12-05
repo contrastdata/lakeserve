@@ -782,3 +782,58 @@ async fn a_filtered_limit_stops_reading_footers_where_files_have_no_bloom_filter
     );
     Ok(())
 }
+
+/// A file of `rows` rows whose single column lies within `bounds`, by Iceberg's bounds.
+fn bounded_file(rows: usize, bounds: Option<(ScalarValue, ScalarValue)>) -> PartitionedFile {
+    let column = match bounds {
+        Some((lo, hi)) => datafusion_common::ColumnStatistics::new_unknown()
+            .with_min_value(Precision::Inexact(lo))
+            .with_max_value(Precision::Inexact(hi)),
+        None => datafusion_common::ColumnStatistics::new_unknown(),
+    };
+    let statistics = Arc::new(Statistics {
+        num_rows: Precision::Inexact(rows),
+        total_byte_size: Precision::Absent,
+        column_statistics: vec![column],
+    });
+    let mut file = PartitionedFile::new("f", 1 << 20);
+    file.extensions.insert(FileBounds(statistics));
+    file
+}
+
+/// A page spans its file's range shared by the file's pages of 20,000 rows, over four for
+/// skew; the narrowest over the files with bounds, of at least one value.
+#[test]
+fn page_spans_share_their_files_ranges() {
+    let int = |lo: i64, hi: i64| Some((ScalarValue::Int64(Some(lo)), ScalarValue::Int64(Some(hi))));
+    // 80,000 values over five pages: 16,000 each.
+    let wide = bounded_file(100_000, int(0, 79_999));
+    // Fewer rows than a page: one page over the file's 4,000 values.
+    let small = bounded_file(10_000, int(0, 3_999));
+    let unbounded = bounded_file(100_000, None);
+    assert_eq!(narrowest_page_span(&[&wide], 0), Some(16_000));
+    assert_eq!(
+        narrowest_page_span(&[&wide, &small, &unbounded], 0),
+        Some(4_000)
+    );
+    assert_eq!(narrowest_page_span(&[&unbounded], 0), None);
+    // A dense file: at least one value.
+    assert_eq!(
+        narrowest_page_span(&[&bounded_file(1_000_000, int(0, 9))], 0),
+        Some(1)
+    );
+    // Dates count days; strings have no distance.
+    let dates = bounded_file(
+        40_000,
+        Some((ScalarValue::Date32(Some(0)), ScalarValue::Date32(Some(799)))),
+    );
+    assert_eq!(narrowest_page_span(&[&dates], 0), Some(400));
+    let strings = bounded_file(
+        40_000,
+        Some((
+            ScalarValue::Utf8(Some("a".into())),
+            ScalarValue::Utf8(Some("z".into())),
+        )),
+    );
+    assert_eq!(narrowest_page_span(&[&strings], 0), None);
+}

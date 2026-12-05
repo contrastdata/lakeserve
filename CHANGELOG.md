@@ -29,6 +29,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- With `datafusion.optimizer.hash_join_key_summary_pushdown` on (experimental), a join keeps the
+  summaries of its keys only where a scan its filter reaches can prune by them, as fine as that
+  scan's pages, and Iceberg file bounds prune files as they are opened. On TPC-H SF100 `lineitem`
+  clustered by order key, joined with the orders of 100 customers, a warm query ran in 29 ms
+  instead of 162 ms; layouts whose files each span the key's whole range no longer pay for
+  summaries that prune nothing.
 - `date_add`, `date_sub`, `add_days`, `add_months` and `add_years` with a count from an integer
   column add it as a number instead of making an interval from text for each row:
   `date_add(DATE '1970-01-01', x)` over 10 million rows took as long as `date_from_unix_date(x)`,
