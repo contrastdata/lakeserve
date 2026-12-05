@@ -406,7 +406,8 @@ impl Password {
             .and_then(|line| line.strip_prefix(SCRAM_BINDING));
         if binding != Some(self.binding(&verifier).as_str()) || lines.next().is_some() {
             return Err(
-                "the SCRAM verifier was written for another password: delete the password file                  and its .scram file and write them again with `lakeserve password --file PATH`"
+                "the SCRAM verifier was written for another password: delete the password file \
+                 and its .scram file and write them again with `lakeserve password --file PATH`"
                     .to_string(),
             );
         }
@@ -430,10 +431,20 @@ pub fn scram_file(file: &Path) -> PathBuf {
 /// Each is written whole under a name of its own first. The SCRAM file is put in place before
 /// the password file, which appears whole or not at all: a password file never stands without
 /// the verifier written with it, and a failure leaves no password file to stop a retry.
+///
+/// Writers of the same directory take turns, from the check for an existing password file to the
+/// publication of both files, so that one writer cannot replace the SCRAM file of another whose
+/// password file then wins.
 pub fn write_password_files(file: &Path, password: &Password) -> Result<(), String> {
     let scram = password
         .scram_file()
         .ok_or("the password has no SCRAM verifier to write")?;
+    let _claim = claim_directory(file).map_err(|e| {
+        format!(
+            "cannot create the password file {}: cannot lock its directory: {e}",
+            file.display()
+        )
+    })?;
     if file.exists() {
         return Err(format!(
             "cannot create the password file {}: it exists",
@@ -465,6 +476,29 @@ pub fn write_password_files(file: &Path, password: &Password) -> Result<(), Stri
     let published = std::fs::hard_link(&staged_password, file);
     let _ = std::fs::remove_file(&staged_password);
     published.map_err(|e| format!("cannot create the password file {}: {e}", file.display()))
+}
+
+/// An exclusive lock on the directory of `file`, held until the returned file is dropped, which
+/// the system also releases if the process dies, so that no lock is ever left behind.
+fn claim_directory(file: &Path) -> std::io::Result<File> {
+    let directory = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let opened = File::open(directory)?;
+    loop {
+        // SAFETY: `flock` takes a descriptor that `opened` owns and keeps open, and an
+        // operation flag; it touches no memory of the process.
+        let locked =
+            unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&opened), libc::LOCK_EX) };
+        if locked == 0 {
+            return Ok(opened);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 /// Writes `contents` to a new file beside `path`, under a name of its own, readable by its owner
@@ -1190,6 +1224,49 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("another password"), "{error}");
+    }
+
+    /// Writers racing for the same password file leave it with the verifier of the one that
+    /// reported success, whichever wins.
+    #[test]
+    fn concurrent_writers_leave_the_winners_verifier() {
+        // Read back, a password file must have the iterations a new password gets.
+        let passwords = (0..8)
+            .map(|writer| {
+                let plain = format!("secret-{writer}");
+                let password = Password::new(&plain).unwrap();
+                (plain, password)
+            })
+            .collect::<Vec<_>>();
+        for round in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("password");
+            let barrier = Arc::new(std::sync::Barrier::new(passwords.len()));
+            let writers = passwords
+                .iter()
+                .cloned()
+                .map(|(plain, password)| {
+                    let (file, barrier) = (file.clone(), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        write_password_files(&file, &password).map(|()| plain)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let winners = writers
+                .into_iter()
+                .filter_map(|writer| writer.join().unwrap().ok())
+                .collect::<Vec<_>>();
+            assert_eq!(winners.len(), 1, "round {round}: {winners:?}");
+            let read = read_password_files(&file).unwrap();
+            assert!(read.verify(&winners[0]), "round {round}");
+            assert!(
+                read.scram_problem().is_none(),
+                "round {round}: {:?}",
+                read.scram_problem()
+            );
+            assert!(read.scram_verifier().is_some(), "round {round}");
+        }
     }
 
     #[test]
