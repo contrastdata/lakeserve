@@ -598,16 +598,17 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                         false,
                     )
                     .await;
-                    assert_eq!(
-                        attempts,
-                        if answer == AfterRefusal::Answers {
-                            2
-                        } else {
-                            1
-                        },
-                        "catalog retry must keep pointer authority: first-snapshot CAS, {answer:?}: {error}"
-                    );
-                    assert!(kept, "a first-snapshot CAS may have committed: {error}");
+                    let expected_attempts = if answer == AfterRefusal::Answers {
+                        2
+                    } else {
+                        1
+                    };
+                    if attempts != expected_attempts || !kept || error.is_none() {
+                        failures.push(format!(
+                            "first-snapshot {commit:?}, {answer:?}: {attempts} attempts \
+                             (expected {expected_attempts}), kept: {kept}: {error:?}"
+                        ));
+                    }
                 }
                 continue;
             }
