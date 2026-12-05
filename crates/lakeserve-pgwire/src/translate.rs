@@ -151,9 +151,9 @@ pub(crate) fn map_type(tokens: &[Token<'_>]) -> Option<(String, usize, u32)> {
         "interval" => ("INTERVAL".into(), oid::INTERVAL),
         _ => return None,
     };
-    // `type[]`, `type[n]` or `type ARRAY`.
-    let mut spark = spark;
-    let mut oid = oid;
+    // `type[]`, `type[n]` or `type ARRAY`. As in PostgreSQL, more brackets, `type[][3]`, name
+    // the same array type: an array's dimensions are not part of its type.
+    let mut array = false;
     loop {
         if tokens.get(i).is_some_and(|t| t.kind == Kind::LeftBracket) {
             let close = tokens[i..]
@@ -165,16 +165,19 @@ pub(crate) fn map_type(tokens: &[Token<'_>]) -> Option<(String, usize, u32)> {
         } else {
             break;
         }
-        spark = format!("ARRAY<{spark}>");
-        oid = crate::types::type_info(oid).map_or(oid::TEXT_ARRAY, |t| {
-            if t.array != 0 {
-                t.array
-            } else {
-                oid::TEXT_ARRAY
-            }
-        });
+        array = true;
     }
-    Some((spark, i, oid))
+    if !array {
+        return Some((spark, i, oid));
+    }
+    let oid = crate::types::type_info(oid).map_or(oid::TEXT_ARRAY, |t| {
+        if t.array != 0 {
+            t.array
+        } else {
+            oid::TEXT_ARRAY
+        }
+    });
+    Some((format!("ARRAY<{spark}>"), i, oid))
 }
 
 /// [`map_type`], failing for a type modifier that Lakeserve's type cannot honor, rather than
@@ -857,10 +860,32 @@ fn array_subscripts(tokens: &[Token<'_>]) -> Result<HashMap<usize, Vec<usize>>, 
         if !after_operand || close == j + 1 {
             continue;
         }
-        // The words of a type end before its brackets: after `::`, `AS`, or in DDL.
+        // The words of a type end before its brackets, `int[][3]`: after `::`, `AS`, or in DDL.
         let mut run = j;
-        while run > 0 && tokens[run - 1].kind == Kind::Word {
-            run -= 1;
+        loop {
+            if run > 0 && tokens[run - 1].kind == Kind::Word {
+                run -= 1;
+            } else if run > 0 && tokens[run - 1].kind == Kind::RightBracket {
+                let mut depth = 0usize;
+                let mut k = run - 1;
+                loop {
+                    match tokens[k].kind {
+                        Kind::RightBracket => depth += 1,
+                        Kind::LeftBracket => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 || k == 0 {
+                        break;
+                    }
+                    k -= 1;
+                }
+                if depth != 0 {
+                    break;
+                }
+                run = k;
+            } else {
+                break;
+            }
         }
         let typed = (run.max(1)..j).any(|k| {
             let mut before = k - 1;
@@ -3509,6 +3534,16 @@ mod tests {
 
     fn spark(sql: &str) -> String {
         translate(sql, &NoParams, "default").unwrap().sql
+    }
+
+    #[test]
+    fn brackets_after_an_array_type_name_the_same_array_type() {
+        assert_eq!(
+            spark("SELECT x::int[][3], y::text[][], z::int[] ARRAY, w::int[][1][2] FROM t"),
+            "SELECT x::ARRAY<INT>, y::ARRAY<STRING>, z::ARRAY<INT>, w::ARRAY<INT> FROM t"
+        );
+        let tokens = significant("int[][1] FROM t").unwrap();
+        assert_eq!(map_type(&tokens), Some(("ARRAY<INT>".to_string(), 6, 1007)));
     }
 
     #[test]
