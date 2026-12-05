@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_stream;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
+use futures::stream::BoxStream;
 use lakeserve_common::storage_credentials::redact_storage_options;
 use lakeserve_common::unsupported::{self, UserCodeKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -10,6 +12,7 @@ use lakeserve_common_datafusion::session::activity::{ActivityTracker, RunningOpe
 use lakeserve_session::session_manager::SessionManager;
 use log::{Level, debug, log_enabled};
 use tokio::time::Instant;
+use tokio_util::task::TaskTracker;
 use tonic::codegen::tokio_stream::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
@@ -29,16 +32,19 @@ use crate::spark::connect::spark_connect_service_server::SparkConnectService;
 use crate::spark::connect::{
     AddArtifactsRequest, AddArtifactsResponse, AnalyzePlanRequest, AnalyzePlanResponse,
     ArtifactStatusesRequest, ArtifactStatusesResponse, CloneSessionRequest, CloneSessionResponse,
-    Command, ConfigRequest, ConfigResponse, ExecutePlanRequest, FetchErrorDetailsRequest,
-    FetchErrorDetailsResponse, GetStatusRequest, GetStatusResponse, InterruptRequest,
-    InterruptResponse, Plan, ReattachExecuteRequest, ReleaseExecuteRequest, ReleaseExecuteResponse,
-    ReleaseSessionRequest, ReleaseSessionResponse, config_request, plan,
+    Command, ConfigRequest, ConfigResponse, ExecutePlanRequest, ExecutePlanResponse,
+    FetchErrorDetailsRequest, FetchErrorDetailsResponse, GetStatusRequest, GetStatusResponse,
+    InterruptRequest, InterruptResponse, Plan, ReattachExecuteRequest, ReleaseExecuteRequest,
+    ReleaseExecuteResponse, ReleaseSessionRequest, ReleaseSessionResponse, config_request, plan,
 };
 
 pub struct SparkConnectServer {
     session_manager: SessionManager,
     admission: AdmissionControl,
     queries: Arc<QueryCounters>,
+    /// The executions that cannot be reattached, each tracked until it ends, so that a stopping
+    /// server lets them finish within its grace period whatever endpoint started them.
+    executions: TaskTracker,
 }
 
 impl SparkConnectServer {
@@ -51,7 +57,13 @@ impl SparkConnectServer {
             session_manager,
             admission,
             queries,
+            executions: TaskTracker::new(),
         }
+    }
+
+    /// The executions that cannot be reattached and have not ended.
+    pub(crate) fn executions(&self) -> &TaskTracker {
+        &self.executions
     }
 
     /// Runs the SQL statement `sql` in a session as one execution, which cannot be reattached: a
@@ -71,6 +83,56 @@ impl SparkConnectServer {
         Ok(stream.with_execution(Some(execution)))
     }
 
+    /// Runs the SQL statement `sql` in a session as one execution, as [`Self::execute_sql`] does,
+    /// for an endpoint in this process: a query streams its rows, and a command runs to its end
+    /// before its result arrives as a local relation. Dropping the stream interrupts the
+    /// execution.
+    pub async fn execute_sql_responses(
+        &self,
+        session_id: String,
+        user_id: String,
+        sql: String,
+        deadline: Option<Instant>,
+    ) -> Result<BoxStream<'static, Result<ExecutePlanResponse, Status>>, Status> {
+        let stream = self.execute_sql(session_id, user_id, sql, deadline).await?;
+        Ok(Box::pin(stream))
+    }
+
+    /// The Arrow schema of the rows that the SQL statement `sql` returns in a session if it is a
+    /// query, which is resolved and analyzed but not run; `None` if it is a command.
+    pub async fn describe_sql(
+        &self,
+        session_id: String,
+        user_id: String,
+        sql: String,
+    ) -> Result<Option<SchemaRef>, Status> {
+        let ctx = self
+            .session_manager
+            .get_or_create_session_context(session_id, user_id)
+            .await
+            .map_err(SparkError::from)?;
+        Ok(service::analyze_sql_schema(&ctx, sql).await?)
+    }
+
+    /// The sessions of the server, which endpoints in this process share.
+    pub fn session_manager(&self) -> &SessionManager {
+        &self.session_manager
+    }
+
+    /// Sets the time zone of the session of `ctx`, as `SET TIME ZONE` does, but without an
+    /// execution: an endpoint in this process keeps its sessions' zone in step with its own,
+    /// which needs no place among the executions, and changes the session at once or not at all.
+    pub fn set_session_time_zone(ctx: &SessionContext, time_zone: &str) -> Result<(), Status> {
+        Ok(service::set_session_time_zone(ctx, time_zone)?)
+    }
+
+    /// Counts a statement of an endpoint in this process as running until the returned token is
+    /// dropped, as an execution is, so that a stopping server lets it finish within its grace
+    /// period even if it runs no execution, as a statement of the endpoint's own does.
+    pub fn track_statement(&self) -> tokio_util::task::task_tracker::TaskTrackerToken {
+        self.executions.token()
+    }
+
     /// Admits an execution in a session, and gets the session's context. Admission comes first, so
     /// that a server at capacity refuses a request before it plans it; the execution keeps its
     /// place until its responses are sent. It waits for a place until `deadline` at the latest.
@@ -85,6 +147,14 @@ impl SparkConnectServer {
         observed_server_side_session_id: Option<String>,
     ) -> SparkResult<(SessionContext, ExecutorMetadata, Arc<Execution>)> {
         let admitted = (self.admission)(deadline).await?;
+        // An execution that cannot be reattached ends with its client's request, which a
+        // stopping server waits for; one that can be reattached may run on without a request,
+        // and is interrupted once the other executions have ended.
+        let admitted: Box<dyn Send + Sync> = if reattachable {
+            admitted
+        } else {
+            Box::new((admitted, self.executions.token()))
+        };
         let operation_id = operation_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let ctx = self
             .session_manager

@@ -24,6 +24,7 @@ lakeserve-common = { path = "../lakeserve-common" }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 lakeserve-spark-connect = { path = "../lakeserve-spark-connect" }
+lakeserve-pgwire = { path = "../lakeserve-pgwire" }
 lakeserve-session = { path = "../lakeserve-session" }
 lakeserve-iceberg = { path = "../lakeserve-iceberg" }
 lakeserve-object-store = { path = "../lakeserve-object-store" }

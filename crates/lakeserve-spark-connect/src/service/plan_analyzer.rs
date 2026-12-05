@@ -1,3 +1,4 @@
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::logical_expr::InvariantLevel;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
@@ -38,11 +39,20 @@ use crate::spark::connect::analyze_plan_response::{
 use crate::spark::connect::{StorageLevel, plan};
 
 async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc::DataType> {
+    let schema = analyzed_schema(ctx, plan.try_into()?).await?;
+    // A session that does not keep its client's user-defined types sends none.
+    let types = ctx
+        .extension::<ClientUserDefinedTypes>()
+        .unwrap_or_default();
+    to_spark_schema(schema, &types)
+}
+
+/// The Arrow schema of the rows of `plan`, as execution analyzes it.
+async fn analyzed_schema(ctx: &SessionContext, plan: spec::QueryPlan) -> SparkResult<SchemaRef> {
     let spark = ctx.extension::<SparkSession>()?;
     let resolver = PlanResolver::new(ctx, spark.plan_config()?);
-    let NamedPlan { mut plan, fields } = resolver
-        .resolve_named_plan(spec::Plan::Query(plan.try_into()?))
-        .await?;
+    let NamedPlan { mut plan, fields } =
+        resolver.resolve_named_plan(spec::Plan::Query(plan)).await?;
     let session_state = ctx.state();
     let analyzer = session_state.analyzer();
     let config = session_state.config_options();
@@ -61,16 +71,30 @@ async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc:
             .analyze(plan, config.as_ref())
             .map_err(|error| error.context(rule.name()))?;
     }
-    let schema = if let Some(fields) = fields {
+    Ok(if let Some(fields) = fields {
         rename_schema(plan.schema().inner(), fields.as_slice())?
     } else {
         plan.schema().inner().clone()
+    })
+}
+
+/// The Arrow schema of the rows that the SQL statement `sql` returns if it is a query, which is
+/// resolved and analyzed but not run; `None` if it is a command.
+pub(crate) async fn analyze_sql_schema(
+    ctx: &SessionContext,
+    sql: String,
+) -> SparkResult<Option<SchemaRef>> {
+    let relation = sc::Relation {
+        common: None,
+        rel_type: Some(sc::relation::RelType::Sql(sc::Sql {
+            query: sql,
+            ..Default::default()
+        })),
     };
-    // A session that does not keep its client's user-defined types sends none.
-    let types = ctx
-        .extension::<ClientUserDefinedTypes>()
-        .unwrap_or_default();
-    to_spark_schema(schema, &types)
+    match relation.try_into()? {
+        spec::Plan::Query(plan) => Ok(Some(analyzed_schema(ctx, plan).await?)),
+        spec::Plan::Command(_) => Ok(None),
+    }
 }
 
 pub(crate) async fn handle_analyze_schema(

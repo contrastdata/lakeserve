@@ -16,8 +16,9 @@ use lakeserve_execution::admission::{
 };
 use lakeserve_mesh::{Coordinator, Secret};
 use lakeserve_object_store::cleanup;
-use lakeserve_spark_connect::auth::Password;
-use lakeserve_spark_connect::entrypoint::{AdmissionControl, ServerServices, serve};
+use lakeserve_pgwire::{PgEndpoint, endpoint as pg_endpoint};
+use lakeserve_spark_connect::auth::{Password, read_password_files, scram_file};
+use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use log::{info, warn};
@@ -40,7 +41,7 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn Error>> {
     let access = clients(
         args.address,
-        args.http_address,
+        args.http_address.into_iter().chain(args.pg_address),
         args.password_file.is_some(),
         args.no_password,
     )?;
@@ -54,7 +55,19 @@ pub(crate) fn run(
         .as_deref()
         .map(read_password)
         .transpose()?;
+    let without_scram = password
+        .as_ref()
+        .is_some_and(|password| password.scram_verifier().is_none());
+    // A SCRAM file that could not be taken has been warned of as it was read.
+    let scram_problem = password
+        .as_ref()
+        .is_some_and(|password| password.scram_problem().is_some());
     let banner = std::mem::take(&mut config.banner);
+    let pg = std::mem::take(&mut config.pg);
+    let pg_tls = match (&args.pg_tls.pg_tls_cert, &args.pg_tls.pg_tls_key) {
+        (Some(cert), Some(key)) => Some(lakeserve_pgwire::tls::server_config(cert, key)?),
+        _ => None,
+    };
     let options = EngineOptions {
         metrics_address: args.metrics_address,
         mesh: secret.map(|secret| (secret, args.mesh_address)),
@@ -81,11 +94,61 @@ pub(crate) fn run(
             }),
             None => None,
         };
+        let mut endpoints: Vec<Endpoint> = Vec::new();
+        if let Some(address) = args.pg_address {
+            if pg.require_tls && pg_tls.is_none() {
+                return Err(
+                    "pg.require_tls needs --pg-tls-cert and --pg-tls-key for the PostgreSQL endpoint"
+                        .into(),
+                );
+            }
+            let listener = TcpListener::bind(address)
+                .await
+                .map_err(|e| format!("cannot listen for PostgreSQL clients on {address}: {e}"))?;
+            info!(
+                "PostgreSQL endpoint listening on {}{}",
+                listener.local_addr()?,
+                if pg_tls.is_some() { ", with TLS" } else { "" }
+            );
+            if pg.password_auth == lakeserve_pgwire::PasswordAuth::Scram
+                && let Some(file) = &args.password_file
+                && without_scram
+                && !scram_problem
+            {
+                warn!(
+                    "{} has no SCRAM-SHA-256 verifier beside it ({}), as it was written before \
+                     Lakeserve wrote one: PostgreSQL clients cannot log in until the password is \
+                     written again with `lakeserve password --file {}`",
+                    file.display(),
+                    scram_file(file).display(),
+                    file.display()
+                );
+            }
+            if pg_tls.is_none()
+                && !is_loopback(address)
+                && pg.password_auth == lakeserve_pgwire::PasswordAuth::Password
+            {
+                warn!(
+                    "pg.password_auth = \"password\" sends the password in clear: give \
+                     --pg-tls-cert and --pg-tls-key for clients beyond this host"
+                );
+            }
+            endpoints.push(pg_endpoint(
+                listener,
+                PgEndpoint {
+                    tls: pg_tls,
+                    password_auth: pg.password_auth,
+                    max_connections: pg.max_connections,
+                    require_tls: pg.require_tls,
+                },
+            ));
+        }
         print_contrast_link(&banner);
         let admission = Arc::clone(&engine.admission);
-        serve(
+        serve_with(
             listener,
             http,
+            endpoints,
             async {
                 shutdown_signal().await;
                 admission.close();
@@ -251,13 +314,13 @@ enum Clients {
     Unauthenticated,
 }
 
-/// Who may connect to a coordinator on `address` and `http_address`: a coordinator without a
+/// Who may connect to a coordinator on `address` and its other endpoints' `http_address`: a coordinator without a
 /// password listens on loopback addresses only, unless `no_password` says that something in
 /// front of it authenticates clients, as Redis's protected mode does. The metrics endpoint, which
 /// is read-only, and the mesh, which has its own secret, are not counted.
 fn clients(
     address: SocketAddr,
-    http_address: Option<SocketAddr>,
+    http_address: impl IntoIterator<Item = SocketAddr>,
     password_file: bool,
     no_password: bool,
 ) -> Result<Clients, String> {
@@ -287,9 +350,7 @@ pub(crate) fn is_loopback(address: SocketAddr) -> bool {
 }
 
 fn read_password(path: &Path) -> Result<Password, Box<dyn Error>> {
-    let stored = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read the password from {}: {e}", path.display()))?;
-    Ok(Password::from_stored(&stored).map_err(|e| format!("{}: {e}", path.display()))?)
+    Ok(read_password_files(path)?)
 }
 
 /// Admits each request when `admission` has a place for it, which the request's execution holds

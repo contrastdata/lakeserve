@@ -365,6 +365,20 @@ pub(crate) async fn handle_config_set_silently(
     })
 }
 
+/// Sets the session time zone, as `SET TIME ZONE` does, for an endpoint in this process that
+/// keeps its own sessions' zone in step with Lakeserve's.
+pub(crate) fn set_session_time_zone(ctx: &SessionContext, time_zone: &str) -> SparkResult<()> {
+    check_time_zone(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE, time_zone)?;
+    set_spark_config(
+        ctx,
+        vec![KeyValue {
+            key: SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string(),
+            value: Some(time_zone.to_string()),
+        }],
+    )?;
+    Ok(())
+}
+
 fn set_spark_config(ctx: &SessionContext, kv: Vec<KeyValue>) -> SparkResult<ConfigResponse> {
     let spark = ctx.extension::<SparkSession>()?;
     let kv: Vec<ConfigKeyValue> = kv.into_iter().map(Into::into).collect();
