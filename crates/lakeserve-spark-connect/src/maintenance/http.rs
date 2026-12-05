@@ -6,6 +6,7 @@ use hyper::{Response, StatusCode};
 use lakeserve_maintenance::{
     Debt, Outcome, Phase, PlanKey, RunRecord, RunResult, TableStatus, TierDebt,
 };
+use lakeserve_memory::Area;
 use serde_json::{Value, json};
 
 use super::MaintenanceService;
@@ -41,6 +42,7 @@ pub(crate) fn status_json(service: &MaintenanceService) -> Value {
         "catalogs": service.catalogs(),
         "running": status.running,
         "counters": counters,
+        "memory": crate::ingest::http::memory_json([Area::Maintenance]),
         "tables": tables,
     })
 }

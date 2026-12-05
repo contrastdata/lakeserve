@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use lakeserve_memory::{Area, InArea};
 pub use pressure::{PressureHandle, PressureWatch};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -216,7 +217,7 @@ impl Scheduler {
             next_sweep: Instant::now(),
             rng,
         };
-        let driver = tokio::spawn(driver.run(stopping));
+        let driver = tokio::spawn(InArea::new(driver.run(stopping), Area::Maintenance));
         Ok(Self {
             shared,
             control: Arc::new(Control {
@@ -426,8 +427,10 @@ impl Driver {
         if !self.listing {
             self.listing = true;
             let backend = self.backend.clone();
-            self.jobs
-                .spawn(async move { JobOutput::Listed(backend.tables().await) });
+            self.jobs.spawn(InArea::new(
+                async move { JobOutput::Listed(backend.tables().await) },
+                Area::Maintenance,
+            ));
         }
         let idle = self.config.idle_recheck_interval;
         for cell in self.shared.lock().values_mut() {
@@ -486,7 +489,7 @@ impl Driver {
                 table.clone(),
                 blocked,
             );
-            let id = self.jobs.spawn(job).id();
+            let id = self.jobs.spawn(InArea::new(job, Area::Maintenance)).id();
             self.job_tables.insert(id, table);
             self.running += 1;
         }

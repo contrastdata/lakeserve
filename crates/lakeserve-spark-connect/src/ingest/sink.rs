@@ -22,6 +22,7 @@ use lakeserve_iceberg::physical_plan::{
 };
 use lakeserve_iceberg::{CurrentTable, load_current_table};
 use lakeserve_ingest::{IngestError, IngestSink, TableId};
+use lakeserve_memory::InArea;
 use lakeserve_plan::resolve_and_execute_plan;
 use lakeserve_session::session_manager::SessionManager;
 use uuid::Uuid;
@@ -133,13 +134,18 @@ impl SessionSink {
 
     /// The table that `name` names now, as SQL resolves the name in a new session.
     pub(crate) async fn resolve(&self, name: &[String]) -> Result<TableId, IngestError> {
-        let ctx = self.session().await?;
-        match load_current_table(&ctx, name).await {
-            Ok(Some(table)) => table_id(&table),
-            Ok(None) => Err(IngestError::TableNotFound(TableId::new(name.to_vec())?)),
-            Err(error @ DataFusionError::Plan(_)) => Err(IngestError::InvalidInput(plain(&error))),
-            Err(error) => Err(IngestError::sink(error)),
-        }
+        InArea::outside(async {
+            let ctx = self.session().await?;
+            match load_current_table(&ctx, name).await {
+                Ok(Some(table)) => table_id(&table),
+                Ok(None) => Err(IngestError::TableNotFound(TableId::new(name.to_vec())?)),
+                Err(error @ DataFusionError::Plan(_)) => {
+                    Err(IngestError::InvalidInput(plain(&error)))
+                }
+                Err(error) => Err(IngestError::sink(error)),
+            }
+        })
+        .await
     }
 
     /// The table of `id` as its catalog has it now, if it still is that table.
@@ -159,12 +165,15 @@ impl SessionSink {
 
     /// Whether the table of `id` is gone: dropped, or replaced by another of its name.
     pub(crate) async fn is_gone(&self, id: &TableId) -> Result<bool, IngestError> {
-        let ctx = self.session().await?;
-        match self.current(&ctx, id).await {
-            Ok(_) => Ok(false),
-            Err(IngestError::TableNotFound(_)) => Ok(true),
-            Err(error) => Err(error),
-        }
+        InArea::outside(async {
+            let ctx = self.session().await?;
+            match self.current(&ctx, id).await {
+                Ok(_) => Ok(false),
+                Err(IngestError::TableNotFound(_)) => Ok(true),
+                Err(error) => Err(error),
+            }
+        })
+        .await
     }
 
     /// Plans the append as the `INSERT INTO ... BY NAME` of the batches, and gives its commit
@@ -222,15 +231,23 @@ impl SessionSink {
 
 #[tonic::async_trait]
 impl IngestSink for SessionSink {
+    // What the catalog's reads of a table leave in its caches is the catalog's, not ingest's.
+
     async fn schema(&self, table: &TableId) -> Result<SchemaRef, IngestError> {
-        let ctx = self.session().await?;
-        Ok(self.current(&ctx, table).await?.schema)
+        InArea::outside(async {
+            let ctx = self.session().await?;
+            Ok(self.current(&ctx, table).await?.schema)
+        })
+        .await
     }
 
     async fn committed_sequence(&self, table: &TableId) -> Result<Option<u64>, IngestError> {
-        let ctx = self.session().await?;
-        let current = self.current(&ctx, table).await?;
-        sequence_of(table, current.properties.get(SEQUENCE_PROPERTY))
+        InArea::outside(async {
+            let ctx = self.session().await?;
+            let current = self.current(&ctx, table).await?;
+            sequence_of(table, current.properties.get(SEQUENCE_PROPERTY))
+        })
+        .await
     }
 
     async fn append(

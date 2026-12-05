@@ -20,6 +20,7 @@ lakeserve-catalog-memory = { path = "../lakeserve-catalog-memory" }
 lakeserve-catalog-system = { path = "../lakeserve-catalog-system" }
 lakeserve-catalog-iceberg = { path = "../lakeserve-catalog-iceberg" }
 lakeserve-data-source = { path = "../lakeserve-data-source" }
+lakeserve-memory = { path = "../lakeserve-memory" }
 lakeserve-iceberg = { path = "../lakeserve-iceberg" }
 lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
 lakeserve-logical-optimizer = { path = "../lakeserve-logical-optimizer" }

@@ -21,6 +21,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
 use hyper::{Request, Response, StatusCode};
 use lakeserve_ingest::{IngestError, TableState, TableStatus};
+use lakeserve_memory::{Area, AreaHeld, InArea};
 use serde_json::{Value, json};
 
 use super::sink::display_name;
@@ -202,12 +203,17 @@ pub(crate) async fn post(
         Format::Ndjson => Rows::Ndjson(&body),
         Format::ArrowStream => Rows::ArrowStream(&body),
     };
-    let (id, receipt) = match service.append(table, rows).await {
+    // What the append keeps, it keeps for ingest; what it returns goes back to ingest too.
+    let appended = AreaHeld::new(
+        InArea::new(service.append(table, rows), Area::Ingest).await,
+        Area::Ingest,
+    );
+    let (id, receipt) = match &*appended {
         Ok(appended) => appended,
-        Err(failure) => return refused(&failure),
+        Err(failure) => return refused(failure),
     };
     let mut answer = json!({
-        "table": display_name(&id),
+        "table": display_name(id),
         "rows": receipt.rows,
         "sequence": receipt.sequence,
     });
@@ -217,7 +223,7 @@ pub(crate) async fn post(
     let wait = query
         .max_wait
         .map_or(limits.max_wait, |wait| wait.min(limits.max_wait));
-    match service.wait_published(&id, receipt.sequence, wait).await {
+    match service.wait_published(id, receipt.sequence, wait).await {
         Ok(published) => {
             answer["published"] = json!(published);
             if published {
@@ -225,7 +231,7 @@ pub(crate) async fn post(
             }
             // The rows are accepted: a client that sent them again would add them twice.
             let stalled = service
-                .table_status(&id)
+                .table_status(id)
                 .and_then(|status| status.last_error)
                 .map(|reason| format!(": {reason}"))
                 .unwrap_or_default();
@@ -251,7 +257,19 @@ pub(crate) fn get(service: Option<&IngestService>) -> Response<Full<Bytes>> {
         return off();
     };
     let tables: Vec<Value> = service.status().iter().map(table_json).collect();
-    json_response(StatusCode::OK, json!({ "tables": tables }))
+    json_response(
+        StatusCode::OK,
+        json!({ "tables": tables, "memory": memory_json([Area::Ingest, Area::Publication]) }),
+    )
+}
+
+/// What `areas` hold, by name.
+pub(crate) fn memory_json(areas: impl IntoIterator<Item = Area>) -> Value {
+    areas
+        .into_iter()
+        .map(|area| (format!("{}_bytes", area.name()), json!(area.held())))
+        .collect::<serde_json::Map<String, Value>>()
+        .into()
 }
 
 fn table_json(status: &TableStatus) -> Value {

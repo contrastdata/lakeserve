@@ -32,6 +32,7 @@ pub use lakeserve_ingest::{
     IngestError, MetricsSnapshot, OpenGate, Pressure, PublishGate, Receipt, TableId, TableState,
     TableStatus,
 };
+use lakeserve_memory::{Area, InArea};
 use lakeserve_session::session_manager::SessionManager;
 use lakeserve_sql_analyzer::expression::from_ast_object_name;
 use lakeserve_sql_analyzer::parser::parse_object_name;
@@ -191,7 +192,7 @@ impl IngestService {
             .drop_listeners()
             .await?
             .add(&(Arc::clone(&service) as Arc<dyn DropListener>));
-        let reaper = tokio::spawn(reap(Arc::downgrade(&service)));
+        let reaper = tokio::spawn(InArea::new(reap(Arc::downgrade(&service)), Area::Ingest));
         *lock(&service.reaper) = Some(reaper);
         let _ = hooks.running.0.set(Arc::clone(&service));
         Ok(service)

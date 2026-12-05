@@ -4683,6 +4683,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "crc32fast",
+ "lakeserve-memory",
  "libc",
  "log",
  "rand 0.10.3",
@@ -4731,6 +4732,7 @@ name = "lakeserve-maintenance"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "lakeserve-memory",
  "log",
  "rand 0.10.3",
  "thiserror",
@@ -4911,6 +4913,7 @@ dependencies = [
  "lakeserve-iceberg",
  "lakeserve-logical-optimizer",
  "lakeserve-logical-plan",
+ "lakeserve-memory",
  "lakeserve-object-store",
  "lakeserve-physical-optimizer",
  "lakeserve-physical-plan",

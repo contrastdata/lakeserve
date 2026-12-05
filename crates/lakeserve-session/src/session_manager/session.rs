@@ -6,6 +6,7 @@ use datafusion::prelude::SessionContext;
 use indexmap::IndexSet;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::activity::ActivityTracker;
+use lakeserve_memory::{Area, AreaHeld};
 use log::warn;
 
 use crate::error::{SessionError, SessionResult};
@@ -34,7 +35,9 @@ pub(crate) struct Evicted {
 /// under the same ID that would lack what its client set in the closed one.
 #[derive(Default)]
 pub struct ServerSessions {
-    running: HashMap<String, SessionContext>,
+    /// Each with what creating it allocated, which counts toward the server's sessions while
+    /// the session runs.
+    running: HashMap<String, AreaHeld<SessionContext>>,
     closed: IndexSet<String>,
 }
 
@@ -54,17 +57,17 @@ impl ServerSessions {
         {
             warn!("failed to track the activity of session {session_id}: {e}");
         }
-        Some(Ok(context.clone()))
+        Some(Ok(SessionContext::clone(context)))
     }
 
     /// The context of the running session `session_id`, not counted as a use.
     pub(crate) fn get(&self, session_id: &str) -> Option<&SessionContext> {
-        self.running.get(session_id)
+        self.running.get(session_id).map(|context| &**context)
     }
 
     /// The contexts of the running sessions.
     pub(crate) fn contexts(&self) -> impl Iterator<Item = &SessionContext> {
-        self.running.values()
+        self.running.values().map(|context| &**context)
     }
 
     /// Refuses a new session when `max_sessions` are running and none of them may be evicted.
@@ -116,15 +119,17 @@ impl ServerSessions {
             .map(|(_, session_id)| session_id)
     }
 
-    pub(crate) fn insert(&mut self, session_id: String, context: SessionContext) {
-        self.running.insert(session_id, context);
+    /// Adds the running session `session_id`, whose creation left `bytes` allocated.
+    pub(crate) fn insert(&mut self, session_id: String, context: SessionContext, bytes: usize) {
+        self.running
+            .insert(session_id, AreaHeld::adopt(context, bytes, Area::Sessions));
     }
 
     /// Takes the running session `session_id` out and remembers it as closed, forgetting the
     /// oldest closed session beyond [`CLOSED_SESSIONS_KEPT`]. The context of the session and the
     /// ID of the one forgotten, or `None` if the session is not running.
     pub(crate) fn close(&mut self, session_id: &str) -> Option<(SessionContext, Option<String>)> {
-        let context = self.running.remove(session_id)?;
+        let context = SessionContext::clone(&*self.running.remove(session_id)?);
         self.closed.insert(session_id.to_string());
         let forgotten = if self.closed.len() > CLOSED_SESSIONS_KEPT {
             self.closed.shift_remove_index(0)

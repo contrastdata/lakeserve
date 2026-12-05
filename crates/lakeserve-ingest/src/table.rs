@@ -10,6 +10,7 @@ use std::time::Duration;
 use arrow::array::RecordBatch;
 use arrow::buffer::Buffer;
 use arrow::datatypes::SchemaRef;
+use lakeserve_memory::{Area, AreaHeld, InArea, current_area, in_area};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -74,10 +75,14 @@ pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
     if fs.blocking() {
-        tokio::task::spawn_blocking(work)
-            .await
-            .inspect_err(|error| log::error!("an ingest file task failed: {error}"))
-            .ok()
+        let area = current_area();
+        tokio::task::spawn_blocking(move || match area {
+            Some(area) => in_area(area, work),
+            None => work(),
+        })
+        .await
+        .inspect_err(|error| log::error!("an ingest file task failed: {error}"))
+        .ok()
     } else {
         Some(work())
     }
@@ -234,7 +239,7 @@ impl Table {
             supervisor: Mutex::new(None),
             writer_task: Mutex::new(None),
         });
-        let supervisor = tokio::spawn(Arc::clone(&table).run(messages));
+        let supervisor = tokio::spawn(InArea::new(Arc::clone(&table).run(messages), Area::Ingest));
         *lock(&table.supervisor) = Some(supervisor);
         table
     }
@@ -294,7 +299,10 @@ impl Table {
                 }
             }
         };
-        let writer = tokio::spawn(Arc::clone(&self).write_loop(journal, messages));
+        let writer = tokio::spawn(InArea::new(
+            Arc::clone(&self).write_loop(journal, messages),
+            Area::Ingest,
+        ));
         *lock(&self.writer_task) = Some(writer);
         self.shared().recovery_error = None;
         self.set_phase(Phase::Ready);
@@ -1154,12 +1162,18 @@ impl Publisher<'_> {
         Metrics::add(&table.ctx.metrics.frames_read_back, read_back);
         Metrics::add(&table.ctx.metrics.columns_dropped, dropped);
         self.unconfirmed = Some(through);
-        table
-            .ctx
-            .sink
-            .append(&table.id, batches, after, through)
-            .await
-            .map_err(PublishError::Sink)?;
+        // The batches count toward the publication while it commits them, and go back to ingest
+        // after. The commit's work counts toward the query that runs it, which frees what its
+        // plan holds, and its planning toward no area.
+        let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        let _publishing = AreaHeld::adopt((), bytes, Area::Publication);
+        let sink = &table.ctx.sink;
+        InArea::outside(async {
+            sink.append(&table.id, batches.clone(), after, through)
+                .await
+        })
+        .await
+        .map_err(PublishError::Sink)?;
         self.unconfirmed = None;
         table.published_through(through);
         Ok(())

@@ -13,6 +13,7 @@ use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common::telemetry::{SpanAttribute, span_with_parent_or_root};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::activity::ActivityTracker;
+use lakeserve_memory::measured;
 use lakeserve_telemetry::telemetry::global_system_event_reporter;
 use tokio::sync::oneshot;
 
@@ -85,7 +86,7 @@ impl SessionManager {
         //   across all session managers, and it should contain only valid characters for a
         //   path segment. Right now the session ID is generated as a UUID by the Spark client,
         //   so this is true in practice, but we may still want some validation here.
-        let context = {
+        let (context, bytes) = measured(|| {
             let span = span_with_parent_or_root("SessionManager::create_session_context")
                 .with_property(|| (SpanAttribute::SESSION_ID, session_id.clone()));
             let _guard = span.set_local_parent();
@@ -95,8 +96,9 @@ impl SessionManager {
                 session_manager: self.handle.clone(),
                 job_runner: Some(self.job_runner_factory.create(session_id.clone())?),
             };
-            self.session_factory.create(info)?
-        };
+            SessionResult::Ok(self.session_factory.create(info)?)
+        });
+        let context = context?;
         let created_at = Utc::now();
         let (active_at, evicted) = {
             let mut sessions = self.sessions.lock()?;
@@ -104,7 +106,7 @@ impl SessionManager {
                 return context;
             }
             let evicted = sessions.make_room(self.max_sessions)?;
-            sessions.insert(session_id.clone(), context.clone());
+            sessions.insert(session_id.clone(), context.clone(), bytes);
             let active_at = context
                 .extension::<ActivityTracker>()
                 .and_then(|tracker| tracker.track_activity())

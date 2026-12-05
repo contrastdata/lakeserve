@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
+use lakeserve_memory::{Area, InArea};
 use tokio::time::Instant;
 
 use crate::codec;
@@ -275,7 +276,10 @@ impl Ingest {
             .iter()
             .map(|table| {
                 let table = Arc::clone(table);
-                tokio::spawn(async move { table.shutdown(deadline).await })
+                tokio::spawn(InArea::new(
+                    async move { table.shutdown(deadline).await },
+                    Area::Ingest,
+                ))
             })
             .collect();
         for stopped in stopping {

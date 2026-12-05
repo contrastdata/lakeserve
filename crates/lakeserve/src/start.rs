@@ -68,7 +68,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
         memory,
         CoordinatorArgs {
             address: args.address,
-            metrics_address: None,
+            metrics_address: args.metrics_address,
             mesh_address: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 15010)),
             mesh_secret_file: None,
             http_address: Some(args.http_address),

@@ -17,7 +17,7 @@ use lakeserve_distributed::{JOIN_PRUNING, Placements};
 use lakeserve_execution::admission::Admission;
 use lakeserve_execution::memory_pool::ServerMemoryPool;
 use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
-use lakeserve_memory::{SERVER, ScanGate};
+use lakeserve_memory::{Area, SERVER, ScanGate};
 use lakeserve_spark_connect::http::http1_builder;
 use lakeserve_spark_connect::ingest::{IngestService, RunningIngest};
 use lakeserve_spark_connect::query_events::QueryCounters;
@@ -551,6 +551,16 @@ impl Metrics {
                 Some(iceberg.manifests_memory_limit() as usize),
             ),
             (
+                "lakeserve_iceberg_table_metadata_cache_bytes",
+                "Bytes of decoded Iceberg table metadata files held, as measured when each was decoded.",
+                Some(iceberg.table_metadata_memory_used() as usize),
+            ),
+            (
+                "lakeserve_iceberg_table_metadata_cache_limit_bytes",
+                "Bytes of decoded Iceberg table metadata files the server may hold.",
+                Some(iceberg.table_metadata_memory_limit() as usize),
+            ),
+            (
                 "lakeserve_iceberg_position_delete_cache_bytes",
                 "Bytes of decoded Iceberg position deletes held, as estimated.",
                 Some(iceberg.position_deletes_memory_used() as usize),
@@ -618,6 +628,31 @@ impl Metrics {
             if let Some(value) = value {
                 write_metric(out, "gauge", name, help, value);
             }
+        }
+        render_areas(out);
+        let attributed = Area::ALL
+            .into_iter()
+            .map(Area::held)
+            .chain(queries.iter().map(|query| query.held()))
+            .fold(0usize, usize::saturating_add);
+        for (name, help, value) in [
+            (
+                "lakeserve_memory_unattributed_bytes",
+                "Bytes the allocator counts that neither a running query nor an area holds: the caches of decoded metadata and pages, and everything else.",
+                SERVER.used().saturating_sub(attributed) as u64,
+            ),
+            (
+                "lakeserve_iceberg_table_metadata_entries",
+                "Iceberg metadata files held decoded.",
+                iceberg.table_metadata_entries(),
+            ),
+            (
+                "lakeserve_iceberg_snapshot_entries",
+                "Iceberg snapshots whose manifest lists and files are held.",
+                iceberg.snapshot_entries(),
+            ),
+        ] {
+            write_metric(out, "gauge", name, help, value);
         }
     }
 
@@ -787,6 +822,28 @@ fn render_maintenance(
         ),
     ] {
         write_metric(out, "gauge", name, help, value);
+    }
+}
+
+/// What each part of the server that is not a query holds, by its area: what its work allocated
+/// outside any query and has not freed, and what the values it holds count.
+fn render_areas(out: &mut String) {
+    for (name, help, value) in [
+        (
+            "lakeserve_memory_area_bytes",
+            "Bytes a part of the server that is not a query holds: what its work allocated outside any query and has not freed, and what the values it holds count.",
+            Area::held as fn(Area) -> usize,
+        ),
+        (
+            "lakeserve_memory_area_adopted_bytes",
+            "Bytes the values a part of the server holds count, such as the entries of its caches, as measured when they were made.",
+            Area::adopted,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+        for area in Area::ALL {
+            let _ = writeln!(out, "{name}{{area=\"{}\"}} {}", area.name(), value(area));
+        }
     }
 }
 

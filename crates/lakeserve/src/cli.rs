@@ -178,6 +178,9 @@ pub(crate) struct StartArgs {
     /// such as the DNS name that reaches the server; repeat it for several, or give `*` for any.
     #[arg(long, value_name = "NAME", value_parser = allowed_host)]
     pub http_allowed_host: Vec<String>,
+    /// Serve Prometheus metrics at `/metrics` on this address.
+    #[arg(long)]
+    pub metrics_address: Option<SocketAddr>,
 }
 
 #[derive(clap::Args)]
