@@ -126,6 +126,22 @@ impl SparkConnectServer {
         Ok(service::set_session_time_zone(ctx, time_zone)?)
     }
 
+    /// Sets the setting `key` of the session of `ctx` to `value`, as Spark's `SET key=value`
+    /// does, but without an execution: for an endpoint in this process that takes settings as a
+    /// client connects, which needs no place among the executions.
+    pub async fn set_session_config(
+        ctx: &SessionContext,
+        key: &str,
+        value: &str,
+    ) -> Result<(), Status> {
+        let pair = crate::spark::connect::KeyValue {
+            key: key.to_string(),
+            value: Some(value.to_string()),
+        };
+        service::handle_config_set(ctx, vec![pair]).await?;
+        Ok(())
+    }
+
     /// Counts a statement of an endpoint in this process as running until the returned token is
     /// dropped, as an execution is, so that a stopping server lets it finish within its grace
     /// period even if it runs no execution, as a statement of the endpoint's own does.

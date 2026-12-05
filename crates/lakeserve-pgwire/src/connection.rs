@@ -17,6 +17,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_catalog::provider::DropTemporaryViewOptions;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::activity::SessionLease;
@@ -56,8 +57,8 @@ use crate::protocol::{
     read_body, read_startup,
 };
 use crate::session::{
-    Changed, Discard, SERVER_VERSION, SessionCommand, Settings, parse_duration_ms,
-    parse_session_command,
+    Changed, Discard, SERVER_VERSION, SessionCommand, Settings, is_engine_time_zone,
+    parse_duration_ms, parse_session_command,
 };
 use crate::translate::{
     ParamContext, Params, command_tag, first_keyword, insert_literals, insert_values_rows,
@@ -92,6 +93,12 @@ const INPUT_BYTES: usize = 1 << 30;
 /// How many connections may be starting up, beyond `max_connections`: the TLS handshakes,
 /// startup packets, cancel requests and refusals that hold no session.
 const EXTRA_HANDSHAKES: usize = 64;
+/// How many TLS handshakes beyond the others may run when those are all taken, for clients
+/// that may send a cancel request in TLS: a client that starts up after one is refused.
+const EXTRA_CANCEL_HANDSHAKES: usize = 16;
+/// How long a connection of the [`EXTRA_CANCEL_HANDSHAKES`] has to finish its handshake and send
+/// its cancel request, so that what holds those places holds them briefly.
+const CANCEL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most named prepared statements a connection keeps.
 const MAX_STATEMENTS: usize = 10_000;
 /// The most portals a connection keeps open, each of which may hold an execution.
@@ -270,6 +277,7 @@ pub async fn serve(
     let handshakes = Arc::new(Semaphore::new(
         config.max_connections.max(1) + EXTRA_HANDSHAKES,
     ));
+    let cancel_handshakes = Arc::new(Semaphore::new(EXTRA_CANCEL_HANDSHAKES));
     let first_packets = Arc::new(Semaphore::new(
         config.max_connections.max(1) + EXTRA_HANDSHAKES + EXTRA_FIRST_PACKETS,
     ));
@@ -306,7 +314,10 @@ pub async fn serve(
                 };
                 let _ = stream.set_nodelay(true);
                 let shared = Arc::clone(&shared);
-                let handshakes = Arc::clone(&handshakes);
+                let handshakes = Handshakes {
+                    all: Arc::clone(&handshakes),
+                    cancels: Arc::clone(&cancel_handshakes),
+                };
                 connections.spawn(handle(stream, peer, shared, arrival, handshakes));
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -329,6 +340,19 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Io for T {}
 
+/// A connection's place among those a cancel request may name, which it leaves when this is
+/// dropped, however the connection ends, a panic among the ways.
+struct Registration {
+    shared: Arc<Shared>,
+    pid: i32,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.shared.unregister(self.pid);
+    }
+}
+
 /// A task that is aborted when this is dropped, however its owner ends, so that it never
 /// outlives the connection it serves with the socket it holds.
 struct AbortOnDrop(JoinHandle<()>);
@@ -339,12 +363,19 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// The places of the connections that start up: one for each handshake, and those kept for
+/// cancel requests in TLS once the others are taken.
+struct Handshakes {
+    all: Arc<Semaphore>,
+    cancels: Arc<Semaphore>,
+}
+
 async fn handle(
     stream: TcpStream,
     peer: SocketAddr,
     shared: Arc<Shared>,
     arrival: OwnedSemaphorePermit,
-    handshakes: Arc<Semaphore>,
+    handshakes: Handshakes,
 ) {
     let source = Some(peer.ip());
     let hangup = hangup_socket(&stream);
@@ -354,11 +385,16 @@ async fn handle(
     )
     .await;
     drop(arrival);
-    let Ok(Some((stream, first, handshake))) = first else {
+    let Ok(Some((stream, first, handshake, cancel_only))) = first else {
         return;
     };
+    let timeout = if cancel_only {
+        CANCEL_HANDSHAKE_TIMEOUT
+    } else {
+        STARTUP_TIMEOUT
+    };
     let started =
-        tokio::time::timeout(STARTUP_TIMEOUT, start(stream, first, source, &shared)).await;
+        tokio::time::timeout(timeout, start(stream, first, source, &shared, cancel_only)).await;
     drop(handshake);
     let (stream, startup) = match started {
         Ok(Ok(Some(started))) => started,
@@ -394,6 +430,10 @@ async fn handle(
         }
     };
     let (pid, backend) = shared.register();
+    let registration = Registration {
+        shared: Arc::clone(&shared),
+        pid,
+    };
     let (reader, writer) = tokio::io::split(stream);
     let closed = CancellationToken::new();
     let (messages, inbox) = mpsc::channel(64);
@@ -431,8 +471,10 @@ async fn handle(
         portals: HashMap::new(),
         next_portal: 0,
         retained: Arc::new(Semaphore::new(RETAINED_BYTES)),
-        session_database: String::new(),
-        unsynced: false,
+        unsynced: Unsynced::default(),
+        implicit_block: false,
+        engine_settings: Vec::new(),
+        session_deleted: false,
         closed,
     };
     let mut inbox = inbox;
@@ -457,7 +499,7 @@ async fn handle(
     // socket after its last message, before the session is cleaned up.
     let _ = tokio::time::timeout(Duration::from_secs(1), connection.writer.shutdown()).await;
     drop(reading);
-    shared.unregister(pid);
+    drop(registration);
     // The portals hold the executions they stream, which end as they are dropped.
     connection.portals.clear();
     drop(startup);
@@ -466,6 +508,7 @@ async fn handle(
         .session_manager()
         .delete_session(connection.session_id.clone())
         .await;
+    connection.session_deleted = true;
 }
 
 /// How long a closing connection waits for the statement it runs, which the server interrupted
@@ -643,13 +686,15 @@ async fn watch_hangup(socket: TcpStream, closed: CancellationToken) {
 
 /// Reads the first packet of a connection before it takes a place among the handshakes, so
 /// that a cancel request is served however many clients are starting up; then takes a place
-/// for the rest: the stream, its first packet (`None` if it starts TLS directly) and its place,
-/// or `None` if the connection is done with.
+/// for the rest: the stream, its first packet (`None` if it starts TLS directly), its place,
+/// and whether it may only cancel, or `None` if the connection is done with. A client that
+/// starts TLS when the handshakes are all taken may still send a cancel request in TLS, in one
+/// of the places kept for that.
 async fn first_packet(
     mut stream: TcpStream,
     shared: &Shared,
-    handshakes: &Arc<Semaphore>,
-) -> Option<(TcpStream, Option<Startup>, OwnedSemaphorePermit)> {
+    handshakes: &Handshakes,
+) -> Option<(TcpStream, Option<Startup>, OwnedSemaphorePermit, bool)> {
     let mut byte = [0u8; 1];
     let direct_tls = matches!(stream.peek(&mut byte).await, Ok(1) if byte[0] == 0x16);
     let first = if direct_tls {
@@ -670,20 +715,31 @@ async fn first_packet(
             }
         }
     };
-    let Ok(handshake) = Arc::clone(handshakes).try_acquire_owned() else {
-        debug!("refusing a PostgreSQL connection: too many handshakes");
-        // A client that starts in clear is told why, as PostgreSQL tells one past its limit.
-        if let Some(Startup::Connect { .. }) = first {
-            let mut out = Output::default();
-            out.error(&PgError::fatal(
-                code::TOO_MANY_CONNECTIONS,
-                "sorry, too many clients already",
-            ));
-            let _ = out.flush(&mut stream).await;
-        }
-        return None;
-    };
-    Some((stream, first, handshake))
+    if let Ok(handshake) = Arc::clone(&handshakes.all).try_acquire_owned() {
+        return Some((stream, first, handshake, false));
+    }
+    let starts_tls = direct_tls || matches!(first, Some(Startup::SslRequest));
+    if starts_tls
+        && shared.tls.is_some()
+        && let Ok(handshake) = Arc::clone(&handshakes.cancels).try_acquire_owned()
+    {
+        return Some((stream, first, handshake, true));
+    }
+    debug!("refusing a PostgreSQL connection: too many handshakes");
+    // A client that starts in clear is told why, as PostgreSQL tells one past its limit.
+    if let Some(Startup::Connect { .. }) = first {
+        let mut out = Output::default();
+        out.error(&too_many_clients());
+        let _ = out.flush(&mut stream).await;
+    }
+    None
+}
+
+fn too_many_clients() -> PgError {
+    PgError::fatal(
+        code::TOO_MANY_CONNECTIONS,
+        "sorry, too many clients already",
+    )
 }
 
 /// Serves a cancel request sent in clear, unless the server accepts only connections in TLS:
@@ -698,12 +754,14 @@ fn cancel_in_clear(shared: &Shared, pid: i32, secret: &[u8]) {
 
 /// Negotiates TLS, reads the rest of the startup and authenticates the client, after the
 /// connection's `first` packet, or after a TLS handshake that the client starts directly if
-/// `None`: `None` if the connection was only a cancel request, or closed.
+/// `None`: `None` if the connection was only a cancel request, or closed. With `cancel_only`,
+/// in a place kept for cancel requests, a client that starts up is refused.
 async fn start(
     stream: TcpStream,
     first: Option<Startup>,
     source: Option<IpAddr>,
     shared: &Shared,
+    cancel_only: bool,
 ) -> Result<Option<(Box<dyn Io>, StartupParams)>, StartError> {
     let direct_tls = first.is_none();
     let mut next = first;
@@ -757,6 +815,9 @@ async fn start(
                     cancel_in_clear(shared, pid, &secret);
                     return Ok(None);
                 }
+                Startup::Connect { .. } if cancel_only => {
+                    return Err((Some(Box::new(stream)), too_many_clients()));
+                }
                 Startup::Connect { minor, params } => {
                     return finish_start(Box::new(stream), false, minor, params, source, shared)
                         .await;
@@ -770,6 +831,7 @@ async fn start(
         Err(error) => return Err((Some(stream), error)),
     };
     match startup {
+        Startup::Connect { .. } if cancel_only => Err((Some(stream), too_many_clients())),
         Startup::Connect { minor, params } => {
             finish_start(stream, true, minor, params, source, shared).await
         }
@@ -840,13 +902,7 @@ async fn finish_start(
         ));
     }
     let Ok(slot) = Arc::clone(&shared.slots).try_acquire_owned() else {
-        return Err((
-            Some(stream),
-            PgError::fatal(
-                code::TOO_MANY_CONNECTIONS,
-                "sorry, too many clients already",
-            ),
-        ));
+        return Err((Some(stream), too_many_clients()));
     };
     // A client that asks for a newer protocol, or for options, is told what the server speaks
     // before it authenticates.
@@ -1581,6 +1637,19 @@ impl Params for Literals {
     }
 }
 
+/// What of the session in Lakeserve may differ from the connection's settings.
+#[derive(Clone, Copy, Debug, Default)]
+struct Unsynced {
+    database: bool,
+    time_zone: bool,
+}
+
+impl Unsynced {
+    fn any(self) -> bool {
+        self.database || self.time_zone
+    }
+}
+
 struct Connection {
     writer: Box<dyn AsyncWrite + Unpin + Send + Sync>,
     out: Output,
@@ -1604,14 +1673,36 @@ struct Connection {
     next_portal: u64,
     /// The connection's budget of [`RETAINED_BYTES`] for what it keeps.
     retained: Arc<Semaphore>,
-    /// The database that the settings make current, which the session in Lakeserve must have.
-    session_database: String,
-    /// Whether the session in Lakeserve may differ from the settings in its database or time
-    /// zone, as a change interrupted halfway leaves it: it is set again before the next
-    /// statement.
-    unsynced: bool,
+    /// What of the session in Lakeserve may differ from the settings, as a change that failed or
+    /// was interrupted halfway leaves it: it is set again before the next statement, which
+    /// fails while it cannot be.
+    unsynced: Unsynced,
+    /// Whether the statement running is one of several of a simple query outside a transaction
+    /// block, which run in an implicit transaction block.
+    implicit_block: bool,
+    /// The engine's settings the client gave as it connected, which `DISCARD ALL` sets again.
+    engine_settings: Vec<(String, String)>,
+    /// Whether the session in Lakeserve was deleted as the connection ended.
+    session_deleted: bool,
     /// Cancelled when the client goes away without terminating.
     closed: CancellationToken,
+}
+
+impl Drop for Connection {
+    /// A connection that ends without its cleanup, as by a panic, still deletes its session,
+    /// which would otherwise wait for its idle timeout.
+    fn drop(&mut self) {
+        if self.session_deleted {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let server = Arc::clone(&self.shared.server);
+            let session_id = self.session_id.clone();
+            runtime.spawn(async move {
+                let _ = server.session_manager().delete_session(session_id).await;
+            });
+        }
+    }
 }
 
 impl Connection {
@@ -1648,15 +1739,7 @@ impl Connection {
 
     /// The session's current database, which stands for the schema `public`.
     async fn database(&self) -> Result<String, PgError> {
-        let ctx = self.context().await?;
-        let manager = ctx.extension::<CatalogManager>()?;
-        let namespace = manager.default_database().map_err(PgError::internal)?;
-        let parts: Vec<Arc<str>> = namespace.into();
-        Ok(parts
-            .iter()
-            .map(|p| p.as_ref())
-            .collect::<Vec<_>>()
-            .join("."))
+        current_database(&self.context().await?)
     }
 
     fn guard(&self) -> Guard {
@@ -1756,20 +1839,40 @@ impl Connection {
         }
         // The settings that follow fall back on the database the session started in.
         let database = self.database().await?;
-        self.session_database = database.clone();
         self.settings.connected(database);
         for (name, value) in &settings {
-            if let Err(error) = self.apply_setting(name, Some(value)).await {
+            // A dotted name that is not one of PostgreSQL's is the engine's, as in `SET`.
+            let applied = if name.contains('.') && !is_engine_time_zone(name) {
+                match self.context().await {
+                    Ok(ctx) => SparkConnectServer::set_session_config(&ctx, name, value)
+                        .await
+                        .map_err(|status| {
+                            PgError::new(
+                                code::INVALID_PARAMETER_VALUE,
+                                format!(
+                                    "invalid value for parameter \"{name}\": {}",
+                                    status.message()
+                                ),
+                            )
+                        }),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.apply_setting(name, Some(value)).await
+            };
+            if let Err(error) = applied {
                 return Err(PgError {
                     severity: Severity::Fatal,
                     ..error
                 });
             }
+            if name.contains('.') && !is_engine_time_zone(name) {
+                self.engine_settings.push((name.clone(), value.clone()));
+            }
         }
         // What the client set at startup is what RESET and DISCARD ALL return to, as the database
         // it ended up in is the one `search_path` falls back on.
         let database = self.database().await?;
-        self.session_database = database.clone();
         self.settings.connected(database);
         // A new session in Lakeserve has the host's time zone: it takes the connection's, which
         // the client is told of, so that both read a timestamp alike.
@@ -1813,42 +1916,36 @@ impl Connection {
     }
 
     /// Makes `staged` the settings once Lakeserve has taken what `changes` tell it of, then
-    /// tells the client what changed.
+    /// tells the client what changed. A change that fails, or is interrupted, leaves the settings
+    /// as they were, and what it may have changed in Lakeserve is set back from them before the
+    /// next statement.
     async fn publish(&mut self, staged: Settings, changes: Vec<Changed>) -> Result<(), PgError> {
         let database = changes.iter().rev().find_map(|c| c.database.clone());
         let time_zone = changes.iter().rev().find_map(|c| c.time_zone.clone());
-        if database.is_some() || time_zone.is_some() {
-            // Interrupted, the session in Lakeserve is set again from the settings that stand.
-            self.unsynced = true;
-            self.sync_engine(database.as_deref(), time_zone.as_deref())
-                .await?;
-            self.unsynced = false;
-        }
-        if let Some(database) = database {
-            self.session_database = database;
-        }
+        self.unsynced.database |= database.is_some();
+        self.unsynced.time_zone |= time_zone.is_some();
+        self.sync_engine(database.as_deref(), time_zone.as_deref())
+            .await?;
         self.settings = staged;
+        if database.is_some() {
+            self.unsynced.database = false;
+        }
+        if time_zone.is_some() {
+            self.unsynced.time_zone = false;
+        }
         self.report(changes);
         Ok(())
     }
 
-    /// Tells Lakeserve, then the client, of settings that have changed already, as the end of a
-    /// transaction changes them: if Lakeserve is not told, as when it is interrupted, it is told
-    /// before the next statement.
+    /// Tells the client, then Lakeserve, of settings that have changed already, as the end of a
+    /// transaction changes them. Each of the database and the time zone is set in Lakeserve on
+    /// its own: one that Lakeserve does not take stays to be set, and statements fail until it
+    /// is.
     async fn apply_changes(&mut self, changes: Vec<Changed>) -> Result<(), PgError> {
-        let database = changes.iter().rev().find_map(|c| c.database.clone());
-        let time_zone = changes.iter().rev().find_map(|c| c.time_zone.clone());
-        if let Some(database) = &database {
-            self.session_database = database.clone();
-        }
-        if database.is_some() || time_zone.is_some() {
-            self.unsynced = true;
-            self.sync_engine(database.as_deref(), time_zone.as_deref())
-                .await?;
-            self.unsynced = false;
-        }
+        self.unsynced.database |= changes.iter().any(|c| c.database.is_some());
+        self.unsynced.time_zone |= changes.iter().any(|c| c.time_zone.is_some());
         self.report(changes);
-        Ok(())
+        self.ensure_synced().await
     }
 
     /// Tells the client of what settings changed.
@@ -1882,18 +1979,70 @@ impl Connection {
         Ok(())
     }
 
-    /// Sets the session in Lakeserve again from the settings, if a change of them was
-    /// interrupted; once, whether it succeeds or not, so that a database dropped since cannot
-    /// fail every statement after it.
+    /// Sets what of the session in Lakeserve may differ from the settings again from them, each
+    /// of the database and the time zone on its own: a database that the session has already is
+    /// not set again, so that one dropped since does not fail. What cannot be set stays to be
+    /// set, and fails each statement until it is, as by a `SET` of it.
     async fn ensure_synced(&mut self) -> Result<(), PgError> {
-        if !self.unsynced {
+        if !self.unsynced.any() {
             return Ok(());
         }
-        let database = self.session_database.clone();
-        let time_zone = self.settings.time_zone.name().to_string();
-        let synced = self.sync_engine(Some(&database), Some(&time_zone)).await;
-        self.unsynced = false;
-        synced
+        let ctx = self.context().await?;
+        let mut failed = None;
+        if self.unsynced.database {
+            let wanted = self.settings.database().to_string();
+            let synced = match current_database(&ctx) {
+                Ok(current) if current == wanted => Ok(()),
+                _ => use_database(&ctx, &wanted).await,
+            };
+            match synced {
+                Ok(()) => self.unsynced.database = false,
+                Err(error) => {
+                    failed = Some(diverged(
+                        error,
+                        format!("database \"{wanted}\""),
+                        "SET search_path to a database that exists",
+                    ));
+                }
+            }
+        }
+        if self.unsynced.time_zone {
+            let wanted = self.settings.time_zone.name().to_string();
+            match SparkConnectServer::set_session_time_zone(&ctx, &wanted) {
+                Ok(()) => self.unsynced.time_zone = false,
+                Err(status) => {
+                    failed.get_or_insert(diverged(
+                        from_status(&status),
+                        format!("time zone \"{wanted}\""),
+                        "SET TimeZone to a time zone that Lakeserve takes",
+                    ));
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Sets the session in Lakeserve again from the settings, as [`Connection::ensure_synced`]
+    /// does, before a statement of `kind` that Lakeserve plans or runs: a session command runs
+    /// without, so that it may set what cannot be set again.
+    async fn ensure_synced_for(&mut self, kind: &Kind) -> Result<(), PgError> {
+        match kind {
+            Kind::Catalog | Kind::Lakeserve => self.ensure_synced().await,
+            Kind::Empty | Kind::Session(_) => Ok(()),
+        }
+    }
+
+    /// Takes the database current in Lakeserve as the session's, after a statement of Lakeserve's
+    /// that may have changed it, as `USE` does.
+    async fn track_database(&mut self) {
+        if self.unsynced.database {
+            return;
+        }
+        if let Ok(ctx) = self.context().await
+            && let Ok(database) = current_database(&ctx)
+        {
+            self.settings.used(database);
+        }
     }
 
     /// Fails if `staged` changes the read-only mode or isolation level of the transaction block
@@ -2040,10 +2189,7 @@ impl Connection {
                         if error.severity == Severity::Fatal {
                             return Err(error);
                         }
-                        info!(
-                            "PostgreSQL statement failed with {}: {}",
-                            error.code, error.message
-                        );
+                        log_failure(&error, None);
                         self.fail(&error);
                         skipping = true;
                         // The error is sent at once, as PostgreSQL sends it: a client that sent
@@ -2112,13 +2258,11 @@ impl Connection {
                 }
             }
         }
-        // What is planned before the statements run is stopped as a statement is.
+        // What is planned before the statements run is stopped as a statement is. The session in
+        // Lakeserve is set again from the settings before each statement that runs there, so
+        // that a session command among them may set what cannot be.
         let guard = self.guard();
-        let prepared = guard.run(self.ensure_synced()).await;
-        let prepared = match prepared {
-            Ok(()) => guard.run(self.check_writes(&kinds)).await,
-            Err(error) => Err(error),
-        };
+        let prepared = guard.run(self.check_writes(&kinds)).await;
         self.unguard();
         match prepared {
             Ok(()) => {}
@@ -2129,37 +2273,47 @@ impl Connection {
             }
         }
         // Several statements outside a transaction block run in an implicit transaction, whose
-        // failure undoes the settings they made, unless one of them ends it or opens a block.
-        let mut implicit = (kinds.len() > 1 && self.transaction == Transaction::Idle)
-            .then(|| (self.settings.clone(), self.session_database.clone()));
-        for (statement, kind) in kinds {
-            if matches!(
+        // failure undoes the settings they made. A statement that ends a transaction or opens a
+        // block ends it, and one that leaves the connection outside a block opens another for
+        // the statements after it, as PostgreSQL's does.
+        let several = kinds.len() > 1;
+        let count = kinds.len();
+        let mut implicit =
+            (several && self.transaction == Transaction::Idle).then(|| self.settings.clone());
+        for (i, (statement, kind)) in kinds.into_iter().enumerate() {
+            let boundary = matches!(
                 kind,
                 Kind::Session(
                     SessionCommand::Begin(_)
                         | SessionCommand::Commit { .. }
                         | SessionCommand::Rollback { .. }
                 )
-            ) {
+            );
+            if boundary {
                 implicit = None;
             }
             let prepared = Arc::new(Prepared::new(statement.to_string(), kind, vec![]));
             let mut portal = Portal::new(prepared, vec![], vec![]);
             let guard = self.guard();
+            self.implicit_block = several && self.transaction == Transaction::Idle;
             let result = self.execute(&mut portal, 0, true, &guard).await;
+            self.implicit_block = false;
             self.unguard();
             match result {
                 Ok(_) => {}
                 Err(error) if error.severity == Severity::Fatal => return Err(error),
                 Err(error) => {
                     self.fail_statement(&error, statement);
-                    if let Some((settings, database)) = implicit
+                    if let Some(settings) = implicit
                         && self.transaction == Transaction::Idle
                     {
-                        self.undo_settings(settings, database);
+                        self.undo_settings(settings);
                     }
                     return Ok(());
                 }
+            }
+            if boundary && self.transaction == Transaction::Idle && i + 1 < count {
+                implicit = Some(self.settings.clone());
             }
             self.flush_if_full().await?;
         }
@@ -2187,30 +2341,26 @@ impl Connection {
         Ok(())
     }
 
-    /// Returns the settings to `settings` and the session's database to `database`, as the
-    /// rollback of an implicit transaction does, and tells the client what that changed; the
-    /// session in Lakeserve is set again before the next statement.
-    fn undo_settings(&mut self, settings: Settings, database: String) {
+    /// Returns the settings, the session's database among them, to `settings`, as the rollback
+    /// of an implicit transaction does, and tells the client what that changed; the session in
+    /// Lakeserve is set again before the next statement.
+    fn undo_settings(&mut self, settings: Settings) {
         let before = self.settings.reported();
+        self.unsynced.database |= settings.database() != self.settings.database();
+        self.unsynced.time_zone |= settings.time_zone != self.settings.time_zone;
         self.settings = settings;
         for (name, value) in self.settings.reported() {
             if !before.contains(&(name, value.clone())) {
                 self.out.parameter_status(name, &value);
             }
         }
-        self.session_database = database;
-        self.unsynced = true;
     }
 
     /// Reports `error` of the statement `sql`, which fails the transaction block it is in, and
-    /// logs it, as PostgreSQL's `log_min_error_statement` does by default.
+    /// logs it by its SQLSTATE and the kind of statement, never its text, which may hold
+    /// secrets, as the literals of a storage option do.
     fn fail_statement(&mut self, error: &PgError, sql: &str) {
-        info!(
-            "PostgreSQL statement failed with {}: {}; statement: {}",
-            error.code,
-            error.message,
-            truncated(sql)
-        );
+        log_failure(error, Some(sql));
         self.fail(error);
     }
 
@@ -2234,14 +2384,11 @@ impl Connection {
                 // Planning what a statement's parameters are can read tables: it is stopped as
                 // a statement is.
                 let guard = self.guard();
-                let prepared = guard.run(self.ensure_synced()).await;
-                let prepared = match prepared {
-                    Ok(()) => guard.run(self.prepare(&query, &types)).await,
-                    Err(error) => Err(error),
-                };
+                let prepared = guard.run(self.prepare(&query, &types)).await;
                 self.unguard();
                 let mut prepared = prepared?;
-                prepared._retained = Some(self.retain(prepared.retained_bytes())?);
+                // The name is kept as the statement's key, and charged with it.
+                prepared._retained = Some(self.retain(prepared.retained_bytes() + name.len())?);
                 self.statements.insert(name, Arc::new(prepared));
                 self.out.parse_complete();
             }
@@ -2314,6 +2461,7 @@ impl Connection {
                     return Err(aborted());
                 }
                 let bytes = RETAINED_COST
+                    + portal.len()
                     + values.iter().map(value_bytes).sum::<usize>()
                     + result_formats.len() * size_of::<i16>();
                 let retained = self.retain(bytes)?;
@@ -2331,7 +2479,7 @@ impl Connection {
                 let prepared = self.statement(&name)?;
                 let literals = null_literals(&prepared.param_types);
                 let guard = self.guard();
-                let schema = match guard.run(self.ensure_synced()).await {
+                let schema = match guard.run(self.ensure_synced_for(&prepared.kind)).await {
                     Ok(()) => guard.run(self.describe(&prepared, &literals, &guard)).await,
                     Err(error) => Err(error),
                 };
@@ -2443,7 +2591,7 @@ impl Connection {
     }
 
     /// The statement `query` that a `Parse` names, with the parameter types the client `given`.
-    async fn prepare(&self, query: &str, given: &[u32]) -> Result<Prepared, PgError> {
+    async fn prepare(&mut self, query: &str, given: &[u32]) -> Result<Prepared, PgError> {
         let statements = crate::lexer::split_statements(query)?;
         let mut statements = statements.into_iter().filter(|s| !s.trim().is_empty());
         let query = statements.next().unwrap_or_default();
@@ -2453,6 +2601,7 @@ impl Connection {
             ));
         }
         let kind = classify(query)?;
+        self.ensure_synced_for(&kind).await?;
         let param_types = self.param_types(query, &kind, given).await?;
         if let Kind::Lakeserve = kind {
             let literals = null_literals(&param_types);
@@ -2721,9 +2870,12 @@ impl Connection {
             return Ok(false);
         }
         if portal.running.is_none() {
-            if !matches!(statement.kind, Kind::Empty) {
-                guard.run(self.ensure_synced()).await?;
+            // A stopping server starts no more statements, of a portal bound before it was told
+            // to stop, or of a simple query's statements after the one it ran.
+            if self.shared.stopping.is_cancelled() {
+                return Err(admin_shutdown());
             }
+            guard.run(self.ensure_synced_for(&statement.kind)).await?;
             if matches!(statement.kind, Kind::Catalog | Kind::Lakeserve) {
                 self.settings.statement_ran();
             }
@@ -2855,6 +3007,10 @@ impl Connection {
         let started = self
             .run_lakeserve(sql, &translation.sql, shape, guard)
             .await;
+        // A command such as `USE` may have changed the session's database, however it ended.
+        if shape == Shape::Command {
+            self.track_database().await;
+        }
         // A write of the block counts once it may have committed: a write refused before it ran,
         // as one of a table that does not exist, leaves a savepoint before it to roll back to.
         if block_write
@@ -3177,9 +3333,12 @@ impl Connection {
                     )));
                 }
             }
+            // Lakeserve keeps no plans and no sequences: a prepared statement is planned as it
+            // runs.
             SessionCommand::Discard(Discard::Plans | Discard::Sequences) => {}
+            SessionCommand::Discard(Discard::Temp) => self.discard_temp().await?,
             SessionCommand::Discard(Discard::All) => {
-                if self.transaction != Transaction::Idle {
+                if self.transaction != Transaction::Idle || self.implicit_block {
                     return Err(PgError::new(
                         "25001",
                         "DISCARD ALL cannot run inside a transaction block",
@@ -3201,9 +3360,31 @@ impl Connection {
                 }
                 None => self.statements.clear(),
             },
+            // The portals are closed but the one that runs this, which the connection holds
+            // apart from the others while it runs, as PostgreSQL keeps its active portal.
+            SessionCommand::CloseAll => self.portals.clear(),
             SessionCommand::Nothing(_) => {}
         }
         Ok(SessionOutcome::Done(tag))
+    }
+
+    /// Drops the session's temporary views, its only temporary objects, as `DISCARD TEMP` drops
+    /// a session's temporary tables. Global temporary views belong to every session, and stay.
+    async fn discard_temp(&self) -> Result<(), PgError> {
+        let ctx = self.context().await?;
+        let manager = ctx.extension::<CatalogManager>()?;
+        let catalog_error = |error: CatalogError| from_status(&Status::internal(error.to_string()));
+        for view in manager
+            .list_temporary_views(None)
+            .await
+            .map_err(catalog_error)?
+        {
+            manager
+                .drop_temporary_view(&view.name, DropTemporaryViewOptions { if_exists: true })
+                .await
+                .map_err(catalog_error)?;
+        }
+        Ok(())
     }
 
     /// Resets every setting to the value it connected with.
@@ -3230,7 +3411,16 @@ impl Connection {
             .map_err(|error| session_unavailable(&error))?;
         self.lease = lease;
         let changes = self.settings.discard_all();
-        self.apply_changes(changes).await
+        self.apply_changes(changes).await?;
+        // What the engine was set to as the client connected is set again, as `RESET ALL`
+        // returns PostgreSQL's settings to what the client connected with.
+        let ctx = self.context().await?;
+        for (name, value) in &self.engine_settings {
+            SparkConnectServer::set_session_config(&ctx, name, value)
+                .await
+                .map_err(|status| from_status(&status))?;
+        }
+        Ok(())
     }
 }
 
@@ -3306,6 +3496,33 @@ fn check_formats(formats: &[i16], columns: usize) -> Result<(), PgError> {
     Ok(())
 }
 
+/// The current database of the session of `ctx` in Lakeserve.
+fn current_database(ctx: &SessionContext) -> Result<String, PgError> {
+    let manager = ctx.extension::<CatalogManager>()?;
+    let namespace = manager.default_database().map_err(PgError::internal)?;
+    let parts: Vec<Arc<str>> = namespace.into();
+    Ok(parts
+        .iter()
+        .map(|p| p.as_ref())
+        .collect::<Vec<_>>()
+        .join("."))
+}
+
+/// The error of a statement refused because the session in Lakeserve differs from the settings
+/// in `what`, which cannot be set again for `error`.
+fn diverged(error: PgError, what: String, hint: &str) -> PgError {
+    PgError {
+        message: format!(
+            "the session cannot return to its {what}, which its settings name: {}",
+            error.message
+        ),
+        hint: Some(format!(
+            "{hint}, or reconnect: statements fail until the session is set again"
+        )),
+        ..error
+    }
+}
+
 /// Makes `database` the current database of the session of `ctx`, as `USE` does, but without
 /// an execution: it needs no place among the queries, and changes the session only once the
 /// database is found, so that an interrupted change leaves it as it was.
@@ -3360,12 +3577,30 @@ fn aborted() -> PgError {
     )
 }
 
-/// At most the first 1,000 characters of `sql`, for a log.
-fn truncated(sql: &str) -> String {
-    const MAX: usize = 1_000;
-    match sql.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{}...", &sql[..at]),
-        None => sql.to_string(),
+/// Logs that a statement failed with `error`: its SQLSTATE and the kind of `sql`, its first
+/// keyword, at INFO; its message, which may quote what the statement holds, only at DEBUG.
+fn log_failure(error: &PgError, sql: Option<&str>) {
+    let kind = sql
+        .map(statement_kind)
+        .unwrap_or_else(|| "extended protocol".to_string());
+    info!(
+        "PostgreSQL statement failed with SQLSTATE {} ({kind})",
+        error.code
+    );
+    debug!(
+        "PostgreSQL statement failed with {}: {}",
+        error.code, error.message
+    );
+}
+
+/// The kind of `sql` for a log: its first keyword in upper case, which holds nothing of its
+/// values.
+fn statement_kind(sql: &str) -> String {
+    let keyword = first_keyword(sql);
+    if !keyword.is_empty() && keyword.chars().all(|c| c.is_ascii_alphabetic()) {
+        keyword.to_ascii_uppercase()
+    } else {
+        "unknown".to_string()
     }
 }
 

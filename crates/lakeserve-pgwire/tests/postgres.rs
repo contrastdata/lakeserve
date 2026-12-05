@@ -3542,3 +3542,390 @@ fn pool_resets_and_unknown_columns_answer_as_postgresql() {
         assert_eq!(error.message(), r#"column "nope" does not exist"#);
     });
 }
+
+#[test]
+fn the_session_s_database_and_time_zone_follow_what_changed_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let client = connect(address, "").await;
+                let other = connect(address, "").await;
+                client
+                    .batch_execute("CREATE SCHEMA round3_db")
+                    .await
+                    .unwrap();
+                client.batch_execute("CREATE SCHEMA gone").await.unwrap();
+
+                // A failed SET after USE leaves the database USE made current.
+                client.batch_execute("USE round3_db").await.unwrap();
+                assert_eq!(
+                    current_database(&client).await.as_deref(),
+                    Some("round3_db")
+                );
+                assert_eq!(
+                    fails(&client, "SET search_path = no_such_db").await,
+                    SqlState::INVALID_CATALOG_NAME
+                );
+                assert_eq!(
+                    current_database(&client).await.as_deref(),
+                    Some("round3_db")
+                );
+                // A block that rolls back returns to the database current as it began.
+                client
+                    .batch_execute("BEGIN; SET search_path TO DEFAULT; ROLLBACK")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    current_database(&client).await.as_deref(),
+                    Some("round3_db")
+                );
+
+                // A rollback that cannot return to a dropped database still returns to the
+                // time zone, and statements fail until the database is set again.
+                let zone = one(simple_rows(&client, "SHOW TimeZone").await).unwrap();
+                client
+                    .batch_execute("SET search_path = gone")
+                    .await
+                    .unwrap();
+                client
+                    .batch_execute(
+                        "BEGIN; SET search_path = round3_db; SET TimeZone = 'Asia/Kolkata'",
+                    )
+                    .await
+                    .unwrap();
+                other.batch_execute("DROP SCHEMA gone").await.unwrap();
+                assert_eq!(
+                    fails(&client, "ROLLBACK").await,
+                    SqlState::INVALID_CATALOG_NAME
+                );
+                assert_eq!(
+                    one(simple_rows(&client, "SHOW TimeZone").await).as_deref(),
+                    Some(zone.as_str())
+                );
+                for _ in 0..2 {
+                    assert_eq!(
+                        fails(&client, "SELECT 1").await,
+                        SqlState::INVALID_CATALOG_NAME
+                    );
+                }
+                client
+                    .batch_execute("SET search_path = round3_db")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    current_database(&client).await.as_deref(),
+                    Some("round3_db")
+                );
+                assert_eq!(
+                    one(simple_rows(&client, "SELECT current_timezone()").await),
+                    Some(zone.clone())
+                );
+
+                // DataFusion's name of the time zone sets PostgreSQL's, and is undone with it.
+                client
+                    .batch_execute("SET datafusion.execution.time_zone = 'America/New_York'")
+                    .await
+                    .unwrap();
+                for sql in ["SHOW TimeZone", "SELECT current_timezone()"] {
+                    assert_eq!(
+                        one(simple_rows(&client, sql).await).as_deref(),
+                        Some("America/New_York"),
+                        "{sql}"
+                    );
+                }
+                client
+                    .batch_execute(
+                        "BEGIN; SET datafusion.execution.time_zone = 'Asia/Tokyo'; ROLLBACK",
+                    )
+                    .await
+                    .unwrap();
+                for sql in ["SHOW TimeZone", "SELECT current_timezone()"] {
+                    assert_eq!(
+                        one(simple_rows(&client, sql).await).as_deref(),
+                        Some("America/New_York"),
+                        "{sql}"
+                    );
+                }
+                client
+                    .batch_execute("RESET datafusion.execution.time_zone")
+                    .await
+                    .unwrap();
+                for sql in ["SHOW TimeZone", "SELECT current_timezone()"] {
+                    assert_eq!(
+                        one(simple_rows(&client, sql).await).as_deref(),
+                        Some(zone.as_str()),
+                        "{sql}"
+                    );
+                }
+
+                // A query that fails after a transaction ends undoes the settings made after it.
+                client
+                    .batch_execute("SET application_name = before")
+                    .await
+                    .unwrap();
+                fails(
+                    &client,
+                    "BEGIN; COMMIT; SET application_name = after; SELECT * FROM no_such_table",
+                )
+                .await;
+                assert_eq!(
+                    one(simple_rows(&client, "SHOW application_name").await).as_deref(),
+                    Some("before")
+                );
+
+                // The engine's settings at startup are set as SET sets them, and checked so.
+                let engine = connect(address, "options='-c lakeserve.reuse.enabled=false'").await;
+                assert_eq!(
+                    one(simple_rows(&engine, "SELECT 1").await).as_deref(),
+                    Some("1")
+                );
+                engine.batch_execute("DISCARD ALL").await.unwrap();
+                let error = tokio_postgres::connect(
+                    &format!(
+                        "host={} port={} user=tester dbname=default \
+                         options='-c lakeserve.reuse.enabled=sometimes'",
+                        address.ip(),
+                        address.port()
+                    ),
+                    NoTls,
+                )
+                .await
+                .err()
+                .unwrap();
+                assert_eq!(code(&error), SqlState::INVALID_PARAMETER_VALUE, "{error:?}");
+            },
+        ),
+    );
+}
+
+/// The database a client's session is in.
+async fn current_database(client: &Client) -> Option<String> {
+    one(simple_rows(client, "SELECT current_database()").await)
+}
+
+#[test]
+fn a_pooled_connection_resets_as_npgsql_resets_it() {
+    with_client(|client| async move {
+        let statement = client.prepare("SELECT $1::int + 1").await.unwrap();
+        client
+            .batch_execute("CREATE TEMPORARY VIEW temporary_rows AS SELECT 1 AS one")
+            .await
+            .unwrap();
+        client
+            .batch_execute(
+                "SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;\
+                 SELECT pg_advisory_unlock_all();DISCARD SEQUENCES;DISCARD TEMP",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fails(&client, "SELECT * FROM temporary_rows").await,
+            SqlState::UNDEFINED_TABLE
+        );
+        // With no temporary view left, DISCARD TEMP has nothing to do.
+        client.batch_execute("DISCARD TEMP").await.unwrap();
+        client.batch_execute("DISCARD PLANS").await.unwrap();
+        // The statements prepared before stay.
+        let rows = client.query(&statement, &[&41i32]).await.unwrap();
+        assert_eq!(rows[0].get::<_, i32>(0), 42);
+        // DISCARD ALL cannot run in the implicit transaction of several statements.
+        assert_eq!(
+            fails(&client, "SELECT 1; DISCARD ALL").await,
+            SqlState::ACTIVE_SQL_TRANSACTION
+        );
+        // Settings that BI tools and drivers read and set are taken.
+        client
+            .batch_execute("SET plan_cache_mode = force_custom_plan")
+            .await
+            .unwrap();
+        assert_eq!(
+            one(simple_rows(&client, "SHOW default_tablespace").await).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            fails(&client, "SET default_table_access_method = columnar").await,
+            SqlState::INVALID_PARAMETER_VALUE
+        );
+    });
+}
+
+#[test]
+fn close_all_closes_the_portals_of_the_extended_protocol() {
+    with_server_raw(|mut raw| async move {
+        raw.query("BEGIN").await;
+        assert_eq!(raw.cycle().await, ("CZ".to_string(), vec![]));
+        raw.parse("", "SELECT 1").await;
+        raw.bind("kept", "", &[]).await;
+        raw.sync().await;
+        assert_eq!(raw.cycle().await, ("12Z".to_string(), vec![]));
+        raw.query("CLOSE ALL").await;
+        assert_eq!(raw.cycle().await, ("CZ".to_string(), vec![]));
+        raw.execute("kept").await;
+        raw.sync().await;
+        assert_eq!(
+            raw.cycle().await,
+            ("EZ".to_string(), vec!["34000".to_string()])
+        );
+    });
+}
+
+#[test]
+fn names_of_statements_are_charged_to_what_a_connection_keeps() {
+    with_server_raw(|mut raw| async move {
+        // Each name is 4 MiB, so the connection's 256 MiB holds fewer than 64 of them.
+        let mut codes = Vec::new();
+        for i in 0..70 {
+            let name = format!("{i}{}", "n".repeat(4 << 20));
+            raw.parse(&name, "SELECT 1").await;
+            raw.sync().await;
+            let (_, mut failed) = raw.cycle().await;
+            codes.append(&mut failed);
+            if !codes.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(codes, vec!["53200".to_string()]);
+    });
+}
+
+/// Runs `test` with a raw connection to a server of its own.
+fn with_server_raw<F, Fut>(test: F)
+where
+    F: FnOnce(Raw) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let (raw, messages) = Raw::connect(address, 0).await;
+                assert_eq!(messages.last().unwrap().0, b'Z');
+                test(raw).await
+            },
+        ),
+    );
+}
+
+#[test]
+fn a_stopping_server_starts_no_statement_of_a_portal_bound_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let grace = Duration::from_secs(2);
+    let config = config_with(dir.path(), |config| {
+        config.spark.shutdown_grace_secs = grace.as_secs();
+    });
+    let refused = Arc::new(std::sync::Mutex::new(None));
+    run(&config, {
+        let refused = Arc::clone(&refused);
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let busy = connect(address, "").await;
+                tokio::spawn(async move {
+                    let _ = busy
+                        .simple_query("SELECT sum(id) FROM range(1000000000000)")
+                        .await;
+                });
+                let (mut raw, _) = Raw::connect(address, 0).await;
+                raw.query("BEGIN").await;
+                raw.cycle().await;
+                raw.parse("", "SHOW TimeZone").await;
+                raw.bind("bound", "", &[]).await;
+                raw.sync().await;
+                assert_eq!(raw.cycle().await, ("12Z".to_string(), vec![]));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    raw.execute("bound").await;
+                    raw.sync().await;
+                    let (tag, body) = raw.read().await;
+                    *refused.lock().unwrap() = Some((tag, error_code(&body)));
+                });
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            },
+        )
+    });
+    assert_eq!(*refused.lock().unwrap(), Some((b'E', "57P01".to_string())));
+}
+
+#[test]
+fn a_cancel_request_in_tls_has_handshakes_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tls, connector) = tls_pair(dir.path());
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint {
+                tls: Some(tls),
+                require_tls: true,
+                max_connections: 1,
+                ..Default::default()
+            },
+            None,
+            |address| async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let url = format!(
+                    "host=localhost port={} user=tester dbname=default sslmode=require",
+                    address.port()
+                );
+                let (client, connection) = tokio_postgres::connect(&url, connector.clone())
+                    .await
+                    .unwrap();
+                tokio::spawn(connection);
+                let cancel = client.cancel_token();
+                let running = tokio::spawn(async move {
+                    let result = client
+                        .simple_query("SELECT sum(id) FROM range(1000000000000)")
+                        .await;
+                    result.err().map(|error| code(&error))
+                });
+                // Every place among the handshakes is held by a client that was granted TLS
+                // and never starts its handshake.
+                let mut held = Vec::new();
+                for _ in 0..(1 + 64) {
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    stream
+                        .write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+                        .await
+                        .unwrap();
+                    let mut answer = [0u8; 1];
+                    stream.read_exact(&mut answer).await.unwrap();
+                    assert_eq!(&answer, b"S");
+                    held.push(stream);
+                }
+                // A client that starts up in a place kept for cancel requests is refused.
+                let error = tokio_postgres::connect(&url, connector.clone())
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS, "{error:?}");
+                // A cancel request in TLS still cancels.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cancel.cancel_query(connector).await.unwrap();
+                let failed = tokio::time::timeout(Duration::from_secs(20), running)
+                    .await
+                    .expect("the statement was not cancelled")
+                    .unwrap();
+                assert_eq!(failed, Some(SqlState::QUERY_CANCELED));
+                drop(held);
+            },
+        ),
+    );
+}
