@@ -358,7 +358,7 @@ least 1 GiB, and at most `size` if set). See [Block cache and spill files](block
 | `ingest.max_commits_per_second` | `100` | Most commits per second that ingest makes, all tables together. | Experimental |
 | `ingest.max_request_bytes` | `16777216` (16 MiB) | Largest request body. A larger one gets `413`. | Experimental |
 | `ingest.max_journal_bytes` | `4294967296` (4 GiB) | Most bytes of journaled rows per table that wait to be committed. Past it, requests for the table get `429` until commits catch up. One request can take at most half of it. | Experimental |
-| `ingest.max_buffered_bytes` | `268435456` (256 MiB) | Most bytes of encoded rows per table held in memory: half for requests that wait for the disk, past which requests get `429`, and half for journaled rows kept for their commit, past which rows are read back from the journal when committed. | Experimental |
+| `ingest.max_buffered_bytes` | `268435456` (256 MiB) | Most bytes of encoded rows per table held in memory: half for requests that wait for the disk, past which requests get `429`, and half for journaled rows kept for their commit, past which rows are read back from the journal when committed. One request can take at most half of it. | Experimental |
 | `ingest.max_wait_ms` | `30000` | Longest a `wait=published` request waits for its commit, in milliseconds, before it answers `202`. | Experimental |
 | `ingest.shutdown_timeout_secs` | `30` | How long a stopping server takes to commit what its journals hold, in seconds. The rest stays in the journal and is committed after the next start. | Experimental |
 

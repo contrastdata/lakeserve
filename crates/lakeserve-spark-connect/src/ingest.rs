@@ -97,6 +97,35 @@ pub(crate) enum Rows<'a> {
     Batches(Vec<RecordBatch>),
 }
 
+/// The configuration of the journals and publishers that `settings` give, with the journals in
+/// `directory`. The largest append follows from the limits a user sets: one append fills at most
+/// half of a table's journal and half of its memory.
+fn journal_config(settings: &IngestSettings, directory: &str) -> IngestConfig {
+    let mut config = IngestConfig::new(PathBuf::from(directory));
+    config.sync = match settings.sync {
+        IngestSync::Group => SyncMode::Group,
+        IngestSync::Interval => {
+            SyncMode::Interval(Duration::from_millis(settings.sync_interval_ms))
+        }
+        IngestSync::Off => SyncMode::Off,
+    };
+    config.publish_rows = settings.publish_rows;
+    config.publish_bytes = settings.publish_bytes;
+    config.publish_age = Duration::from_millis(settings.publish_interval_ms);
+    config.max_publish_bytes = config.max_publish_bytes.max(settings.publish_bytes);
+    config.min_commit_interval = config.min_commit_interval.min(config.publish_age);
+    config.max_commits_per_second = settings.max_commits_per_second;
+    config.max_journal_bytes = settings.max_journal_bytes;
+    config.max_append_bytes = config
+        .max_append_bytes
+        .min(settings.max_journal_bytes / 2)
+        .min(settings.max_buffered_bytes / 2)
+        .max(1);
+    config.max_buffered_bytes = settings.max_buffered_bytes;
+    config.shutdown_timeout = Duration::from_secs(settings.shutdown_timeout_secs);
+    config
+}
+
 /// Ingest into the Iceberg tables of a server's catalogs.
 pub struct IngestService {
     ingest: Ingest,
@@ -120,28 +149,7 @@ impl IngestService {
                 "ingest.directory is not set".to_string(),
             ));
         };
-        let mut config = IngestConfig::new(PathBuf::from(directory));
-        config.sync = match settings.sync {
-            IngestSync::Group => SyncMode::Group,
-            IngestSync::Interval => {
-                SyncMode::Interval(Duration::from_millis(settings.sync_interval_ms))
-            }
-            IngestSync::Off => SyncMode::Off,
-        };
-        config.publish_rows = settings.publish_rows;
-        config.publish_bytes = settings.publish_bytes;
-        config.publish_age = Duration::from_millis(settings.publish_interval_ms);
-        config.max_publish_bytes = config.max_publish_bytes.max(settings.publish_bytes);
-        config.min_commit_interval = config.min_commit_interval.min(config.publish_age);
-        config.max_commits_per_second = settings.max_commits_per_second;
-        config.max_journal_bytes = settings.max_journal_bytes;
-        // One append may fill half of a small journal at most.
-        config.max_append_bytes = config
-            .max_append_bytes
-            .min(settings.max_journal_bytes / 2)
-            .max(1);
-        config.max_buffered_bytes = settings.max_buffered_bytes;
-        config.shutdown_timeout = Duration::from_secs(settings.shutdown_timeout_secs);
+        let config = journal_config(settings, directory);
         let limits = Limits {
             max_request_bytes: usize::try_from(settings.max_request_bytes).unwrap_or(usize::MAX),
             max_wait: Duration::from_millis(settings.max_wait_ms),

@@ -188,3 +188,28 @@ impl IngestService {
         }
     }
 }
+
+/// Memory and journal bounds that the settings accept start ingest: the largest append follows
+/// from them instead of refusing a `max_buffered_bytes` below twice an internal 64 MiB.
+#[test]
+fn the_largest_append_fits_the_bounds_a_user_sets() {
+    let figment = AppConfig::figment("LAKESERVE_INGEST_TEST_", &[], &[], None).unwrap();
+    let mut settings = AppConfig::from_figment(&figment).unwrap().ingest;
+    for (buffered, journal) in [
+        (256 << 20, 4 << 30),
+        (64 << 20, 4 << 30),
+        (32 << 20, 48 << 20),
+        (1 << 20, 4 << 30),
+        (256 << 20, 1 << 20),
+    ] {
+        settings.max_buffered_bytes = buffered;
+        settings.max_journal_bytes = journal;
+        let config = super::journal_config(&settings, "journals");
+        assert!(
+            config.validate().is_ok(),
+            "max_buffered_bytes {buffered}, max_journal_bytes {journal}: {:?}",
+            config.validate()
+        );
+        assert!(config.max_append_bytes <= buffered / 2 && config.max_append_bytes <= journal / 2);
+    }
+}
