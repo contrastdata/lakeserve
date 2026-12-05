@@ -34,9 +34,13 @@ def main() -> None:
             server = lib.start_clickhouse(data, name, log_dir=a.out)
             mode = "async1"
         else:
-            server = lib.start_lakeserve("lakeserve-b3d87ed", data, name, maintenance=config == "ls-on", log_dir=a.out)
+            server = lib.start_lakeserve(lib.LS_BRANCH_BIN, data, name, maintenance=config == "ls-on", log_dir=a.out)
             mode = "durable"
         server.create_table()
+        poller = None
+        if server.engine == "ls":
+            poller = lib.IngestPoller(server, a.out / f"{name}.ingest-poll.jsonl")
+            poller.start()
         sampler = lib.Sampler(server, a.out / f"{name}.samples.jsonl", interval=60,
                               my_pids=lambda: [int(x) for x in lib.sh("pgrep -f 'lakeserve-bench ingest'").split()])
         sampler.start()
@@ -55,6 +59,8 @@ def main() -> None:
             result["generator_error"] = str(e)
             expected = {}
         last = sampler.finish()
+        if poller is not None:
+            result["ingest_pauses"] = poller.finish()
         result.update({"load_after": lib.uptime(), "other_load_cores": lib.other_load(first, last),
                        "engine_cpu_s": last["cpu_s"] - first["cpu_s"], "max_rss": max(s.get("rss", 0) for s in sampler.samples + [last])})
         if server.proc is None or server.proc.poll() is not None:

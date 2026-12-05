@@ -22,6 +22,9 @@ MODES = {
     "ls-b-published": ("ls", "lakeserve-b3d87ed", "published"),
     "ls-b-insert": ("ls", "lakeserve-b3d87ed", "insert"),
     "ls-m-insert": ("ls", "lakeserve-a08afac", "insert"),
+    "ls-n-durable": ("ls", lib.LS_BRANCH_BIN, "durable"),
+    "ls-n-published": ("ls", lib.LS_BRANCH_BIN, "published"),
+    "ls-n-insert": ("ls", lib.LS_BRANCH_BIN, "insert"),
     "ch-async1": ("ch", None, "async1"),
     "ch-async0": ("ch", None, "async0"),
 }
@@ -70,6 +73,10 @@ def run_one(a, mode: str, width: str, cells_path: Path) -> None:
     else:
         server = lib.start_clickhouse(data, run, log_dir=a.out)
     server.create_table()
+    poller = None
+    if engine == "ls":
+        poller = lib.IngestPoller(server, a.out / f"{run}.ingest-poll.jsonl")
+        poller.start()
     expected: dict = {}
     next_index = 0
     t0 = time.time()
@@ -112,6 +119,8 @@ def run_one(a, mode: str, width: str, cells_path: Path) -> None:
                "gen_cpu_s": gen_cpu, "other_load_cores": other, "other_on_cpus_0_7": other_engine_cpus, "other_on_cpus_8_11": other_gen_cpus, "load_before": load_before,
                "load_after": lib.uptime(), "disk_bytes": lib.du(data), "rss": lib.proc_rss(server.pid),
                "steps": steps, "summary": {k: summary[k] for k in summary if k not in ("acked", "unknown")}}
+        if poller is not None:
+            row["ingest_poll"] = lib.pause_summary([r for r in poller.rows if tm0 <= r["t"] <= tm1])
         with open(cells_path, "a") as f:
             f.write(json.dumps(row) + "\n")
         s = steps[-1] if steps else summary
@@ -158,6 +167,8 @@ def run_one(a, mode: str, width: str, cells_path: Path) -> None:
     with open(cells_path, "a") as f:
         f.write(json.dumps(result) + "\n")
     lib.log(f"{run} check pass={result['pass']} exact={result['exact']} got={result['got']['rows']} expected={expected.get('rows')} unknown={expected.get('unknown_rows')}")
+    if poller is not None:
+        lib.log(f"{run} whole-run pauses {poller.finish()}")
     stop_s = server.stop()
     lib.log(f"{run} stopped in {stop_s:.1f}s; {lib.uptime()}")
     shutil.rmtree(data, ignore_errors=True)

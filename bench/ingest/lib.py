@@ -26,6 +26,8 @@ GEN = Path(os.environ.get("LSIM_BENCH_GEN", str(BIN / "lakeserve-bench")))
 ENGINE_CPUS = "0-7"
 GEN_CPUS = "8-11"
 MEMORY_LIMIT = int(os.environ.get("LSIM_MEMORY_LIMIT", str(24 << 30)))
+LS_BRANCH_BIN = os.environ.get("LSIM_LS_BRANCH_BIN", "lakeserve-a7a4bdd")
+LS_METRICS = 18090
 LS_HTTP = 18080
 LS_SPARK = 18002
 CH_HTTP = 18123
@@ -169,9 +171,12 @@ def start_lakeserve(binary: str, data_dir: Path, label: str, maintenance: bool =
     env.update(extra_env or {})
     cmd = ["taskset", "-c", ENGINE_CPUS, str(BIN / binary), "start", "--data-dir", str(data_dir),
            "--address", f"127.0.0.1:{LS_SPARK}", "--http-address", f"127.0.0.1:{LS_HTTP}"]
+    metrics = binary not in ("lakeserve-b3d87ed", "lakeserve-a08afac")
+    if metrics:
+        cmd += ["--metrics-address", f"127.0.0.1:{LS_METRICS}"]
     f = open(log, "ab")
     proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
-    s = Server("ls", label, data_dir, proc, log, f"http://127.0.0.1:{LS_HTTP}", {"binary": binary, "maintenance": maintenance})
+    s = Server("ls", label, data_dir, proc, log, f"http://127.0.0.1:{LS_HTTP}", {"binary": binary, "maintenance": maintenance, "metrics": metrics})
     s.wait_ready()
     return s
 
@@ -348,6 +353,11 @@ class Sampler(threading.Thread):
                "gen_cpu_s": mine, "cpu_s": proc_cpu(pid), "rss": proc_rss(pid)}
         row.update({f"io_{k}": v for k, v in proc_io(pid).items()})
         row["disk_bytes"] = du(s.data_dir)
+        if s.engine == "ls" and s.extra.get("metrics"):
+            try:
+                row["memory_areas"] = memory_areas()
+            except Exception as e:
+                row["memory_areas_error"] = str(e)[:200]
         if s.engine == "ls":
             wh = s.data_dir / "warehouse"
             row["table_bytes"] = du(wh)
@@ -394,6 +404,82 @@ class Sampler(threading.Thread):
         self.stop_event.set()
         self.join()
         return self.sample()
+
+
+def memory_areas() -> dict:
+    """lakeserve_memory_area_bytes and _adopted_bytes by area, from the metrics endpoint."""
+    status, body = http(f"http://127.0.0.1:{LS_METRICS}/metrics", timeout=10)
+    out: dict = {}
+    for line in body.decode(errors="replace").splitlines():
+        for name in ("lakeserve_memory_area_bytes", "lakeserve_memory_area_adopted_bytes"):
+            if line.startswith(name + "{"):
+                labels, value = line[len(name) + 1:].rsplit("}", 1)
+                area = dict(kv.split("=", 1) for kv in labels.split(",") if "=" in kv).get("area", "?").strip('"')
+                out[f"{name.removeprefix('lakeserve_memory_')}:{area}"] = float(value.split()[0])
+    return out
+
+
+class IngestPoller(threading.Thread):
+    """Polls GET /v1/ingest and GET /v1/maintenance every second: whether publication is paused,
+    what is buffered, the maintenance pressure and what runs."""
+
+    def __init__(self, server: Server, out: Path, interval: float = 1.0):
+        super().__init__(daemon=True)
+        self.server, self.out, self.interval = server, out, interval
+        self.stop_event = threading.Event()
+        self.rows: list[dict] = []
+
+    def run(self) -> None:
+        with open(self.out, "a") as f:
+            while not self.stop_event.is_set():
+                row: dict = {"t": time.time()}
+                try:
+                    st, body = http(self.server.url + "/v1/ingest", timeout=5)
+                    for t in json.loads(body).get("tables", []):
+                        if t["table"].endswith(".spans"):
+                            row.update({k: t.get(k) for k in ("paused", "stalled", "buffered_rows", "buffered_bytes",
+                                                             "published_sequence", "accepted_sequence", "journal_bytes", "last_error")})
+                    st, body = http(self.server.url + "/v1/maintenance", timeout=5)
+                    m = json.loads(body)
+                    for t in m.get("tables", []):
+                        if t["table"].endswith(".spans"):
+                            d = t.get("debt") or {}
+                            runs = t.get("recent_runs") or []
+                            row.update({"pressure": t.get("pressure"), "phase": t.get("phase"),
+                                        "l0_files": (d.get("l0") or {}).get("files"), "l1_files": (d.get("l1") or {}).get("files"),
+                                        "l2_files": (d.get("l2") or {}).get("files"), "worst_small_files": d.get("worst_partition_small_files"),
+                                        "snapshots": d.get("snapshots"),
+                                        "last_run": [runs[0].get("reason"), runs[0].get("duration_ms"), runs[0].get("result")] if runs else None,
+                                        "hard_pressure_raised": (m.get("counters") or {}).get("hard_pressure_raised")})
+                except Exception as e:
+                    row["error"] = str(e)[:200]
+                self.rows.append(row)
+                f.write(json.dumps(row) + "\n")
+                f.flush()
+                self.stop_event.wait(self.interval)
+
+    def finish(self) -> dict:
+        self.stop_event.set()
+        self.join()
+        return pause_summary(self.rows)
+
+
+def pause_summary(rows: list[dict]) -> dict:
+    """Intervals where /v1/ingest showed the table paused: count, total and longest seconds."""
+    spans, start = [], None
+    for r in rows:
+        if r.get("paused") and start is None:
+            start = r["t"]
+        elif not r.get("paused") and start is not None:
+            spans.append(r["t"] - start)
+            start = None
+    if start is not None and rows:
+        spans.append(rows[-1]["t"] - start)
+    hard = sum(1 for r in rows if r.get("pressure") == "hard")
+    return {"pauses": len(spans), "paused_s": round(sum(spans), 1), "longest_pause_s": round(max(spans), 1) if spans else 0.0,
+            "samples": len(rows), "hard_pressure_samples": hard,
+            "max_buffered_rows": max((r.get("buffered_rows") or 0 for r in rows), default=0),
+            "max_l0_files": max((r.get("l0_files") or 0 for r in rows), default=0)}
 
 
 def other_load(first: dict, last: dict) -> float:

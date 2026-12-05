@@ -151,12 +151,15 @@ class Run:
         self.next_index = 0
         self.t0 = T0
         self.server: lib.Server | None = None
+        self.poller: lib.IngestPoller | None = None
         self.events = self.out / "events.jsonl"
         self.results = self.out / "results.jsonl"
         self.width = "narrow" if phase == "large" else "wide"
 
     def event(self, kind: str, **kw) -> None:
         row = {"t": time.time(), "event": kind, "uptime": lib.uptime(), **kw}
+        if self.poller is not None:
+            row["pauses_so_far"] = lib.pause_summary(self.poller.rows)
         with open(self.events, "a") as f:
             f.write(json.dumps(row) + "\n")
         log(f"[{self.name}] {kind} {kw if len(json.dumps(kw)) < 400 else ''}")
@@ -171,8 +174,12 @@ class Run:
         if self.config == "ch":
             self.server = lib.start_clickhouse(self.data, self.name, log_dir=self.out)
         else:
-            self.server = lib.start_lakeserve("lakeserve-b3d87ed", self.data, self.name,
+            self.server = lib.start_lakeserve(lib.LS_BRANCH_BIN, self.data, self.name,
                                               maintenance=self.config == "ls-on", log_dir=self.out)
+            if self.poller is not None:
+                self.poller.stop_event.set()
+            self.poller = lib.IngestPoller(self.server, self.out / "ingest-poll.jsonl")
+            self.poller.start()
 
     def mode(self) -> str:
         return "async1" if self.config == "ch" else "durable"
@@ -278,6 +285,9 @@ class Run:
         self.event("settle_end", sample=sampler.sample())
 
     def finish(self) -> None:
+        if self.poller is not None:
+            self.event("ingest_pauses", summary=self.poller.finish())
+            self.poller = None
         if self.server:
             s = self.server.stop()
             self.event("stopped", seconds=s)
