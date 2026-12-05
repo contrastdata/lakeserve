@@ -9,13 +9,20 @@
 //! that the scans apply while they decode. Either way the dynamic filter is complete before the
 //! scans read, so that they never wait for it: a filter that is late leaves the writer to drop the
 //! rows it rules out, as it does without this.
+//!
+//! A producer that waits for no filter applies it as it arrives: the scans test each row against
+//! its parts, which keep every row until they have all arrived, so that the scans read on as they
+//! would with any filter and drop the rows it rules out from the moment it arrives, before the
+//! operators above them. The writer drops those that came before. Once the filter arrives the
+//! producer fills the dynamic filter with it whole, summaries included, for the files the scans
+//! open after; a filter still missing when the writer ends leaves it `true`.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use datafusion::arrow::array::BooleanArray;
 use datafusion::arrow::datatypes::{DataType, Schema};
@@ -24,7 +31,7 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::datasource::physical_plan::FileSource;
 use datafusion::logical_expr::ColumnarValue;
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, KeySetExpr};
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, KeySetExpr, lit};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalExprRef};
 use datafusion::physical_plan::ExecutionPlan;
 use lakeserve_common_datafusion::scan::parquet_scan;
@@ -35,6 +42,7 @@ use super::{RuntimeFilter, key_hashes};
 use crate::shuffle::hash_partition_ids;
 
 /// A dynamic filter in a producer's scans that a runtime filter fills.
+#[derive(Clone)]
 pub(crate) struct ScanFilter {
     filter: Arc<RuntimeFilter>,
     /// The join's dynamic filter as the producer's scans read it.
@@ -44,6 +52,8 @@ pub(crate) struct ScanFilter {
     /// The partitions of the exchange, by which a row's keys find the owner whose part of a
     /// partitioned join's filter holds them.
     partitions: usize,
+    /// Set once the dynamic filter is complete, filled or not.
+    completed: Arc<AtomicBool>,
 }
 
 impl ScanFilter {
@@ -58,17 +68,70 @@ impl ScanFilter {
             dynamic,
             wait,
             partitions,
+            completed: Arc::default(),
         }
     }
 
     /// Waits for the runtime filter, at most for the producer's wait, and fills the dynamic filter
-    /// with it if it is complete by then. The dynamic filter is complete after, filled or not.
-    pub(crate) async fn settle(&self) -> Result<()> {
-        let started = std::time::Instant::now();
+    /// with it if it is complete by then, else completes it unfilled. A producer that waits for
+    /// none and finds it missing has the dynamic filter test rows against the parts as they
+    /// arrive, until [`Self::fill_late`]; returns whether it does.
+    pub(crate) async fn settle(&self) -> Result<bool> {
+        if self.wait.is_zero() && !self.filter.is_settled() {
+            log::debug!("scan filter {:?} late", self.dynamic.expression_id());
+            self.test_on_arrival()?;
+            return Ok(true);
+        }
+        let started = Instant::now();
         self.filter.settled_within(self.wait).await;
+        self.fill(started)?;
+        Ok(false)
+    }
+
+    /// Has the dynamic filter test each row's keys against the runtime filter's parts, which keep
+    /// every row until all have arrived. A dynamic filter still `true` would leave the scans
+    /// waiting for its first test before they plan their next files.
+    fn test_on_arrival(&self) -> Result<()> {
         let Some(dynamic) = self.dynamic.downcast_ref::<DynamicFilterPhysicalExpr>() else {
             return Ok(());
         };
+        let keys = dynamic.original_children().to_vec();
+        let summaries = vec![None; keys.len()];
+        let probe = self.probe(keys.clone());
+        dynamic.update_original(Arc::new(KeySetExpr::try_new(keys, summaries, Some(probe))?))
+    }
+
+    /// Fills the dynamic filter once the runtime filter arrives, for the rows the scans have yet
+    /// to read, or completes it unfilled once the runtime filter is abandoned.
+    pub(crate) async fn fill_late(&self) -> Result<()> {
+        let started = Instant::now();
+        self.filter.until_settled().await;
+        self.fill(started)
+    }
+
+    /// Completes the dynamic filter `true` unless the runtime filter filled it: the scans ended
+    /// before it arrived, and the rows they output are what they read.
+    pub(crate) fn complete_unfilled(&self) -> Result<()> {
+        let Some(dynamic) = self.dynamic.downcast_ref::<DynamicFilterPhysicalExpr>() else {
+            return Ok(());
+        };
+        if self.completed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        dynamic.update_original(lit(true))?;
+        dynamic.mark_complete();
+        Ok(())
+    }
+
+    /// Fills the dynamic filter with the runtime filter if it is complete, else leaves it `true`,
+    /// and completes it, unless it is complete already.
+    fn fill(&self, started: Instant) -> Result<()> {
+        let Some(dynamic) = self.dynamic.downcast_ref::<DynamicFilterPhysicalExpr>() else {
+            return Ok(());
+        };
+        if self.completed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         let filled = self.filled(dynamic)?;
         log::debug!(
             "scan filter {:?} after {:?}: {}",
@@ -79,9 +142,7 @@ impl ScanFilter {
                 None => "not filled".to_string(),
             }
         );
-        if let Some(filled) = filled {
-            dynamic.update_original(filled)?;
-        }
+        dynamic.update_original(filled.unwrap_or_else(|| lit(true)))?;
         dynamic.mark_complete();
         Ok(())
     }
@@ -106,14 +167,19 @@ impl ScanFilter {
         // key alone).
         let inner = match exact && keys.len() == 1 {
             true => None,
-            false => Some(Arc::new(BloomProbe {
-                keys: keys.clone(),
-                filter: Arc::clone(&self.filter),
-                partitions: self.partitions,
-                kept: Arc::default(),
-            }) as PhysicalExprRef),
+            false => Some(self.probe(keys.clone())),
         };
         Ok(Some(Arc::new(KeySetExpr::try_new(keys, summaries, inner)?)))
+    }
+
+    /// The test of each row's `keys` in the runtime filter's part of the owner of its partition.
+    fn probe(&self, keys: Vec<PhysicalExprRef>) -> PhysicalExprRef {
+        Arc::new(BloomProbe {
+            keys,
+            filter: Arc::clone(&self.filter),
+            partitions: self.partitions,
+            kept: Arc::default(),
+        })
     }
 }
 
@@ -373,7 +439,7 @@ mod tests {
             Duration::from_secs(1),
             1,
         );
-        scan_filter.settle().await.unwrap();
+        assert!(!scan_filter.settle().await.unwrap());
         let filled = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
         assert!(filled.is_complete());
         assert_eq!(
@@ -441,10 +507,79 @@ mod tests {
         // A filter that does not arrive in time leaves the scan's filter `true`, and complete.
         let (_, dynamic) = scan_with_filter();
         let late = filters.filter(&FilterKey { filter: 2, ..key() }, 1);
-        ScanFilter::new(late, Arc::clone(&dynamic), Duration::from_millis(10), 1)
+        let filled_late = ScanFilter::new(late, Arc::clone(&dynamic), Duration::from_millis(10), 1)
             .settle()
             .await
             .unwrap();
+        assert!(!filled_late);
+        let settled = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        assert!(settled.is_complete());
+        assert_eq!(kept(&settled.current().unwrap(), vec![1]), [true]);
+
+        // A producer that waits for none leaves the scan's filter pending, testing rows already
+        // so that the scans do not wait for its first test, and fills it once it arrives.
+        let (_, dynamic) = scan_with_filter();
+        let arriving_key = FilterKey { filter: 6, ..key() };
+        let arriving = ScanFilter::new(
+            filters.filter(&arriving_key, 1),
+            Arc::clone(&dynamic),
+            Duration::ZERO,
+            1,
+        );
+        assert!(arriving.settle().await.unwrap());
+        let pending = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        assert!(!pending.is_complete());
+        let testing = pending.current().unwrap();
+        assert!(testing.downcast_ref::<KeySetExpr>().is_some());
+        assert_eq!(kept(&testing, vec![1, 3]), [true, true]);
+        let filling = tokio::spawn({
+            let arriving = arriving.clone();
+            async move { arriving.fill_late().await }
+        });
+        let keys: ArrayRef = Arc::new(Int64Array::from(vec![3, 7]));
+        let summary = KeySummary::try_new(&[keys], SUMMARY_INTERVALS).unwrap();
+        let mut bloom = crate::runtime_filter::bloom::Bloom::for_keys(2);
+        hashes.iter().for_each(|&hash| bloom.insert(hash));
+        filters.add(&arriving_key, 0, 1, bloom, vec![summary]);
+        filling.await.unwrap().unwrap();
+        assert!(pending.is_complete());
+        assert_eq!(
+            kept(&pending.current().unwrap(), vec![1, 3, 5, 7]),
+            [false, true, false, true]
+        );
+
+        // One whose scans end before it arrives leaves their filter `true`, which a part arriving
+        // after does not change.
+        let (_, dynamic) = scan_with_filter();
+        let ended_key = FilterKey { filter: 5, ..key() };
+        let ended = ScanFilter::new(
+            filters.filter(&ended_key, 1),
+            Arc::clone(&dynamic),
+            Duration::ZERO,
+            1,
+        );
+        assert!(ended.settle().await.unwrap());
+        ended.complete_unfilled().unwrap();
+        let mut bloom = crate::runtime_filter::bloom::Bloom::for_keys(2);
+        hashes.iter().for_each(|&hash| bloom.insert(hash));
+        filters.add(&ended_key, 0, 1, bloom, vec![]);
+        ended.fill_late().await.unwrap();
+        let unfilled = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        assert!(unfilled.is_complete());
+        assert_eq!(kept(&unfilled.current().unwrap(), vec![1, 3]), [true, true]);
+
+        // One that its build abandons completes the scan's filter unfilled.
+        let (_, dynamic) = scan_with_filter();
+        let abandoned_key = FilterKey { filter: 4, ..key() };
+        let abandoned = ScanFilter::new(
+            filters.filter(&abandoned_key, 1),
+            Arc::clone(&dynamic),
+            Duration::ZERO,
+            1,
+        );
+        assert!(abandoned.settle().await.unwrap());
+        filters.abandon(&abandoned_key, 1);
+        abandoned.fill_late().await.unwrap();
         let settled = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
         assert!(settled.is_complete());
         assert_eq!(kept(&settled.current().unwrap(), vec![1]), [true]);
