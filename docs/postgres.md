@@ -272,8 +272,8 @@ more than one dimension or with a lower bound other than 1, fail with `0A000`.
 
 Queries of `pg_catalog` and `information_schema`, and calls of functions such as `version()`,
 `current_database()`, `current_schema()`, `current_schemas(bool)`, `pg_backend_pid()`,
-`format_type()`, `pg_get_userbyid()` and `has_table_privilege()`, are answered by the endpoint from
-Lakeserve's catalog, with PostgreSQL's columns:
+`format_type()`, `format()`, `parse_ident()`, `pg_get_userbyid()` and `has_table_privilege()`, are
+answered by the endpoint from Lakeserve's catalog, with PostgreSQL's columns:
 
 - The session's current database is the schema `public`; the catalog's other databases are
   schemas of their own names. `pg_database` lists the catalog's databases.
@@ -285,13 +285,21 @@ Lakeserve's catalog, with PostgreSQL's columns:
   PostgreSQL's OIDs, and the catalog tables themselves have PostgreSQL's OIDs, so
   `'pg_catalog.pg_class'::regclass` is 1259.
 - A table's primary key (an Iceberg table's identifier fields) and unique constraints are listed
-  in `pg_constraint`, with the unique index PostgreSQL would back them with in `pg_index` and
-  `pg_class`. Lakeserve does not enforce them: they describe the table, as for tools that
-  reflect keys. Column defaults are listed in `pg_attrdef` when the table's catalog keeps them,
+  in `pg_constraint`, with the unique index PostgreSQL would back them with in `pg_index`,
+  `pg_class` and `pg_indexes`; the index is found by its name too, as `'t_pkey'::regclass`. An
+  Iceberg table whose identifier fields include a field of a struct has no primary key, as its
+  columns alone do not identify a row. Lakeserve does not enforce keys: they describe the table, as
+  for tools that reflect them. Column defaults are listed in `pg_attrdef` when the table's catalog keeps them,
   and comments in `pg_description`.
 - Temporary views are in `public` with OIDs of their own; the search path finds a temporary view
   before a table of its name, and `public.name` names the table.
-- Tables of objects Lakeserve does not have, such as `pg_trigger` and `pg_sequence`, are empty.
+- Tables of objects Lakeserve does not have, such as `pg_trigger`, `pg_sequence`,
+  `pg_aggregate`, `pg_subscription` and the text search catalogs, are empty, and statistics views
+  such as `pg_stat_user_indexes` have no rows; `pg_stat_get_numscans()` and the other statistics
+  functions count zero.
+- `pg_settings`, `pg_show_all_settings()` and `current_setting()` report the session's settings,
+  and fixed values of PostgreSQL's that clients read, such as `block_size`, `max_index_keys` and
+  `default_table_access_method` (`heap`). `pg_get_keywords()` lists PostgreSQL 16's keywords.
 - Object OIDs are stable for the life of a connection, not across connections.
 
 The endpoint evaluates these queries itself. A query is bound before it runs: every expression
@@ -303,10 +311,15 @@ reads nothing; a query may read the columns of at most 10,000 tables. Catalog qu
 cancel requests, at `statement_timeout`, and when their client goes away.
 
 The evaluator supports joins (as hash joins), subqueries, `WITH` and `WITH RECURSIVE`, grouping,
-window functions with their default frames, set-returning functions such as `unnest` and
-`generate_series`, arrays, and PostgreSQL's operators. What it does not implement fails with
-`0A000` rather than answering otherwise, for example `SELECT ... INTO`, `DISTINCT ON`, locking
-clauses, `FETCH ... WITH TIES` and explicit window frames. `set_config(name, value, is_local)`
+`DISTINCT ON`, window functions with their default frames, set-returning functions such as
+`unnest` and `generate_series`, functions in `FROM` (a function of one value is a relation of one
+row), arrays, and PostgreSQL's operators. `numeric` values are exact, of at most 38 digits; a
+result of more fails with `22003`. Types are checked as PostgreSQL checks them: branches of
+`UNION`, `CASE` or `VALUES` that cannot be matched fail with `42804`, and an operator or function
+of no matching signature with `42883`. What it does not implement fails with `0A000` rather than
+answering otherwise, for example `SELECT ... INTO`, locking clauses, `FETCH ... WITH TIES` and
+explicit window frames. A catalog query may hold at most 2,000 operators (more fail with `54001`)
+and make at most 256 MiB of rows (more fail with `54000`). `set_config(name, value, is_local)`
 that would change a setting fails with `0A000`, with a hint to use `SET` or `SET LOCAL`; setting
 a parameter to the value it already has succeeds and returns that value. Parameters of OID alias types, as
 `$1::regclass`, are sent as text: names, which the endpoint resolves.

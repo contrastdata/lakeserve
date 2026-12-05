@@ -27,7 +27,9 @@ use sqlparser::ast::{
     Value, WindowType,
 };
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::catalog::pg_type;
 use crate::error::{PgError, code};
@@ -226,6 +228,8 @@ pub(crate) enum Cell {
     Null,
     Int(i64),
     Float(f64),
+    /// A value of `numeric`, exact.
+    Numeric(Dec),
     Bool(bool),
     Text(String),
     List(Vec<Cell>),
@@ -234,7 +238,7 @@ pub(crate) enum Cell {
 }
 
 impl Cell {
-    fn is_null(&self) -> bool {
+    pub fn is_null(&self) -> bool {
         matches!(self, Cell::Null)
     }
 
@@ -244,6 +248,7 @@ impl Cell {
             Cell::Null => return None,
             Cell::Int(v) => v.to_string(),
             Cell::Float(v) => v.to_string(),
+            Cell::Numeric(v) => v.to_string(),
             Cell::Bool(v) => if *v { "t" } else { "f" }.to_string(),
             Cell::Text(v) => v.clone(),
             Cell::List(values) => format!(
@@ -275,6 +280,7 @@ impl Cell {
         match self {
             Cell::Int(v) => Some(*v),
             Cell::Float(v) => Some(v.round() as i64),
+            Cell::Numeric(v) => v.to_i64(),
             Cell::Bool(v) => Some(i64::from(*v)),
             Cell::Text(v) => v.trim().parse().ok(),
             _ => None,
@@ -285,7 +291,19 @@ impl Cell {
         match self {
             Cell::Int(v) => Some(*v as f64),
             Cell::Float(v) => Some(*v),
+            Cell::Numeric(v) => Some(v.to_f64()),
             Cell::Text(v) => v.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// The value as an exact decimal, if it is a number.
+    pub fn to_dec(&self) -> Option<Dec> {
+        match self {
+            Cell::Int(v) => Some(Dec::from_int(*v)),
+            Cell::Numeric(v) => Some(*v),
+            Cell::Float(v) => Dec::from_float(*v).ok(),
+            Cell::Text(v) => Dec::parse(v).ok(),
             _ => None,
         }
     }
@@ -322,6 +340,8 @@ pub(crate) type Row = Vec<Cell>;
 /// A relation of the catalog that a query reads: its schema, name and columns.
 #[derive(Clone, Debug)]
 pub(crate) struct RelationRef {
+    /// The OID of the relation, as its system column `tableoid` tells it.
+    pub oid: u32,
     pub schema: &'static str,
     pub name: &'static str,
     pub columns: Vec<(String, Ty)>,
@@ -357,6 +377,17 @@ pub(crate) trait Source {
     fn function_type(&self, name: &str, args: &[Ty]) -> Option<Ty>;
     /// The value of the function `name`, of arguments of the types `types`.
     fn call(&self, name: &str, args: &[Cell], types: &[Ty]) -> Result<Cell, PgError>;
+    /// The columns of the set-returning function `name` of the catalog, with arguments of
+    /// `args`, if there is such a function.
+    fn table_function(&self, name: &str, args: &[Ty]) -> Option<Output> {
+        let _ = (name, args);
+        None
+    }
+    /// The rows of the set-returning function `name` of the catalog.
+    fn call_table(&self, name: &str, args: &[Cell]) -> Result<Vec<Row>, PgError> {
+        let _ = args;
+        Err(undefined_function(name))
+    }
     /// The OID of the object of `name`, as a cast of it to the type `t` (`regclass`, ...).
     fn reg_in(&self, t: Ty, name: &str) -> Result<i64, PgError>;
     /// The name of the object of `oid`, as a value of `t` writes it.
@@ -365,9 +396,27 @@ pub(crate) trait Source {
     fn check(&self) -> Result<(), PgError>;
 }
 
+/// The most operators of a query. The parser nests what parentheses and calls hold no deeper
+/// than its recursion limit, but chains operators into trees as deep as they are long, which
+/// are read by recursion and so are bounded before they are built.
+const MAX_OPERATORS: usize = 2000;
+
 /// Parses `sql`, which must be one query.
 pub(crate) fn parse(sql: &str) -> Result<Query, PgError> {
-    let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize()
+        .map_err(|e| PgError::syntax(e.to_string()))?;
+    if tokens.iter().filter(|t| chains(t)).count() > MAX_OPERATORS {
+        return Err(PgError::new(
+            "54001",
+            format!(
+                "stack depth limit exceeded: a query of the system catalogs may hold at most {MAX_OPERATORS} operators"
+            ),
+        ));
+    }
+    let mut statements = Parser::new(&PostgreSqlDialect {})
+        .with_tokens(tokens)
+        .parse_statements()
         .map_err(|e| PgError::syntax(e.to_string()))?;
     match (statements.pop(), statements.is_empty()) {
         (Some(Statement::Query(query)), true) => Ok(*query),
@@ -375,12 +424,79 @@ pub(crate) fn parse(sql: &str) -> Result<Query, PgError> {
     }
 }
 
+/// Whether `token` may join an expression or query to the one before it, making a tree one
+/// level deeper: an operator, or a word such as `AND`, `IS` or `UNION`.
+fn chains(token: &Token) -> bool {
+    match token {
+        Token::Word(word) => matches!(
+            word.keyword,
+            Keyword::AND
+                | Keyword::OR
+                | Keyword::IS
+                | Keyword::NOT
+                | Keyword::LIKE
+                | Keyword::ILIKE
+                | Keyword::SIMILAR
+                | Keyword::BETWEEN
+                | Keyword::IN
+                | Keyword::COLLATE
+                | Keyword::AT
+                | Keyword::OPERATOR
+                | Keyword::UNION
+                | Keyword::INTERSECT
+                | Keyword::EXCEPT
+        ),
+        Token::EOF
+        | Token::Whitespace(_)
+        | Token::Comma
+        | Token::Period
+        | Token::LParen
+        | Token::RParen
+        | Token::SemiColon
+        | Token::Number(..)
+        | Token::Placeholder(_)
+        | Token::SingleQuotedString(_)
+        | Token::DoubleQuotedString(_)
+        | Token::TripleSingleQuotedString(_)
+        | Token::TripleDoubleQuotedString(_)
+        | Token::DollarQuotedString(_)
+        | Token::SingleQuotedByteStringLiteral(_)
+        | Token::DoubleQuotedByteStringLiteral(_)
+        | Token::TripleSingleQuotedByteStringLiteral(_)
+        | Token::TripleDoubleQuotedByteStringLiteral(_)
+        | Token::SingleQuotedRawStringLiteral(_)
+        | Token::DoubleQuotedRawStringLiteral(_)
+        | Token::TripleSingleQuotedRawStringLiteral(_)
+        | Token::TripleDoubleQuotedRawStringLiteral(_)
+        | Token::NationalStringLiteral(_)
+        | Token::QuoteDelimitedStringLiteral(_)
+        | Token::NationalQuoteDelimitedStringLiteral(_)
+        | Token::EscapedStringLiteral(_)
+        | Token::UnicodeStringLiteral(_)
+        | Token::HexStringLiteral(_) => false,
+        _ => true,
+    }
+}
+
 /// The most rows that a query may hold at once.
 const MAX_ROWS: usize = 5_000_000;
+/// The most bytes of rows that a query may make, over all of its evaluation.
+const MAX_BYTES: usize = 256 << 20;
+
+/// About how many bytes `cell` holds.
+fn cell_bytes(cell: &Cell) -> usize {
+    std::mem::size_of::<Cell>()
+        + match cell {
+            Cell::Text(t) => t.len(),
+            Cell::List(items) | Cell::Record(items) => items.iter().map(cell_bytes).sum(),
+            _ => 0,
+        }
+}
+
 /// The most iterations of a recursive query.
 const MAX_RECURSION: usize = 10_000;
 
-fn too_large() -> PgError {
+pub(crate) fn too_large() -> PgError {
     PgError::new(
         "54000",
         format!("a query of the system catalogs may hold at most {MAX_ROWS} rows"),
@@ -517,6 +633,7 @@ fn ptr<T>(value: &T) -> usize {
 }
 
 /// The conjuncts of `expr`.
+#[recursive::recursive]
 fn conjuncts(expr: &Expr) -> Vec<&Expr> {
     match expr {
         Expr::BinaryOp {
@@ -541,12 +658,14 @@ struct Col {
     ty: Ty,
     /// A column of the right side of `JOIN ... USING` that only its qualified name names.
     hidden: bool,
+    /// A system column, as `tableoid`, which `*` does not select.
+    system: bool,
 }
 
 type Columns = Vec<Col>;
 
 /// The name and type of each column of a result.
-type Output = Vec<(String, Ty)>;
+pub(crate) type Output = Vec<(String, Ty)>;
 
 /// What a factor of a `FROM` clause reads, its columns, and whether it reads the factors before
 /// it.
@@ -558,8 +677,20 @@ enum FactorKind {
     Catalog(RelationRef),
     Cte(usize),
     Derived,
-    Function { ordinality: bool },
-    Unnest { ordinality: bool },
+    Function {
+        ordinality: bool,
+    },
+    /// A function of the catalog that returns rows.
+    Table {
+        ordinality: bool,
+    },
+    /// A function that returns one value, as a relation of one row.
+    Scalar {
+        ordinality: bool,
+    },
+    Unnest {
+        ordinality: bool,
+    },
     Nested,
 }
 
@@ -614,6 +745,12 @@ pub(crate) struct Bound {
     grouped: HashSet<usize>,
     /// The CTEs that are recursive.
     recursive: HashSet<usize>,
+    /// The columns each `JOIN ... USING` joins on, of its left and right sides, and the
+    /// column that merges them for a right or full join.
+    using: HashMap<usize, Vec<(usize, usize, Option<usize>)>>,
+    /// The columns of each `SELECT` that are untyped literals, which a set operation reads
+    /// as values of its columns' types.
+    unknown: HashMap<usize, Vec<bool>>,
     /// The catalog relations and columns the query names, as a source decides what to read.
     pub names: HashSet<String>,
 }
@@ -748,6 +885,7 @@ impl Binder<'_> {
 
     /// Gives `expr`, if it is untyped, the type `t`: a parameter takes it, and a string literal
     /// is read as a value of it.
+    #[recursive::recursive]
     fn coerce(&self, expr: &Expr, t: Ty) {
         if t == ty::UNKNOWN || t == 0 {
             return;
@@ -806,7 +944,12 @@ impl Binder<'_> {
             if fetch.percent {
                 return Err(unsupported("FETCH ... PERCENT"));
             }
-            if query.limit_clause.is_some() {
+            // `OFFSET n ROWS FETCH FIRST m ROWS ONLY` is one limit and its offset.
+            if matches!(
+                &query.limit_clause,
+                Some(LimitClause::LimitOffset { limit: Some(_), .. })
+                    | Some(LimitClause::OffsetCommaLimit { .. })
+            ) {
                 return Err(PgError::syntax("multiple LIMIT clauses not allowed"));
             }
         }
@@ -949,6 +1092,7 @@ impl Binder<'_> {
         Ok(columns)
     }
 
+    #[recursive::recursive]
     fn set_expr(
         &self,
         body: &SetExpr,
@@ -973,12 +1117,42 @@ impl Binder<'_> {
                         "each {what} query must have the same number of columns"
                     )));
                 }
-                Arc::new(
-                    l.iter()
-                        .zip(r.iter())
-                        .map(|((name, a), (_, b))| (name.clone(), common_type(&[*a, *b])))
-                        .collect(),
-                )
+                let what = match op {
+                    SetOperator::Union => "UNION",
+                    SetOperator::Intersect => "INTERSECT",
+                    _ => "EXCEPT",
+                };
+                // A column of a branch that is an untyped literal takes the other's type.
+                let (lu, ru) = {
+                    let bound = self.bound.borrow();
+                    (
+                        bound
+                            .unknown
+                            .get(&ptr(left.as_ref()))
+                            .cloned()
+                            .unwrap_or_default(),
+                        bound
+                            .unknown
+                            .get(&ptr(right.as_ref()))
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                };
+                let mut columns = Vec::new();
+                for (i, ((name, a), (_, b))) in l.iter().zip(r.iter()).enumerate() {
+                    let a = if lu.get(i) == Some(&true) {
+                        ty::UNKNOWN
+                    } else {
+                        *a
+                    };
+                    let b = if ru.get(i) == Some(&true) {
+                        ty::UNKNOWN
+                    } else {
+                        *b
+                    };
+                    columns.push((name.clone(), output_of(unify(&[a, b], what)?)));
+                }
+                Arc::new(columns)
             }
             SetExpr::Values(values) => {
                 let empty = Vec::new();
@@ -998,7 +1172,10 @@ impl Binder<'_> {
                         types[i].push(self.expr(e, &scope)?);
                     }
                 }
-                let types: Vec<Ty> = types.iter().map(|t| common_type(t)).collect();
+                let types: Vec<Ty> = types
+                    .iter()
+                    .map(|t| unify(t, "VALUES"))
+                    .collect::<Result<_, _>>()?;
                 for row in &values.rows {
                     for (e, t) in row.content.iter().zip(&types) {
                         self.coerce(e, *t);
@@ -1026,6 +1203,7 @@ impl Binder<'_> {
                 name: name.clone(),
                 ty: *t,
                 hidden: false,
+                system: false,
             })
             .collect();
         let scope = TScope {
@@ -1085,9 +1263,6 @@ impl Binder<'_> {
             || !select.optimizer_hints.is_empty()
         {
             return Err(unsupported("this clause of SELECT"));
-        }
-        if matches!(select.distinct, Some(Distinct::On(_))) {
-            return Err(unsupported("DISTINCT ON"));
         }
         let columns = Arc::new(self.from(&select.from, parent)?);
         self.bound
@@ -1201,9 +1376,10 @@ impl Binder<'_> {
                         ));
                     }
                     for (i, c) in columns.iter().enumerate() {
-                        if c.hidden {
+                        if c.hidden || c.system {
                             continue;
                         }
+                        self.bound.borrow_mut().names.insert(c.name.clone());
                         if let Some(g) = pscope.group
                             && !g.columns.contains(&i)
                         {
@@ -1227,9 +1403,10 @@ impl Binder<'_> {
                     };
                     let mut any = false;
                     for (i, c) in columns.iter().enumerate() {
-                        if c.qualifier != qualifier {
+                        if c.qualifier != qualifier || c.system {
                             continue;
                         }
+                        self.bound.borrow_mut().names.insert(c.name.clone());
                         any = true;
                         if let Some(g) = pscope.group
                             && !g.columns.contains(&i)
@@ -1312,7 +1489,7 @@ impl Binder<'_> {
                                     self.output_expr(&o.expr, &pscope)?;
                                     OrderTarget::Output(i)
                                 }
-                                None if select.distinct.is_some() => {
+                                None if matches!(select.distinct, Some(Distinct::Distinct)) => {
                                     return Err(PgError::new(
                                         "42P10",
                                         "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
@@ -1329,6 +1506,13 @@ impl Binder<'_> {
             };
             self.bound.borrow_mut().order.insert(ptr(&o.expr), target);
         }
+        if let Some(Distinct::On(on)) = &select.distinct {
+            self.distinct_on(on, order, &output, &output_exprs, &pscope)?;
+        }
+        self.bound.borrow_mut().unknown.insert(
+            ptr(body),
+            output.iter().map(|(_, t)| *t == ty::UNKNOWN).collect(),
+        );
         let output: Vec<(String, Ty)> = output
             .into_iter()
             .map(|(n, t)| (n, if t == ty::UNKNOWN { ty::TEXT } else { t }))
@@ -1344,6 +1528,68 @@ impl Binder<'_> {
             .outputs
             .insert(ptr(body), Arc::clone(&output));
         Ok(output)
+    }
+
+    /// Binds the expressions of `DISTINCT ON`, which name output columns as `ORDER BY` does,
+    /// and must be those that the query's order starts with.
+    fn distinct_on(
+        &self,
+        on: &[Expr],
+        order: &[OrderByExpr],
+        output: &[(String, Ty)],
+        output_exprs: &[Option<&Expr>],
+        scope: &TScope<'_>,
+    ) -> Result<(), PgError> {
+        // What an expression of `DISTINCT ON` or `ORDER BY` names: an output column, or an
+        // expression of the input.
+        let target = |e: &Expr| -> Option<usize> {
+            match ordinal(e) {
+                Some(i) => Some(i),
+                None => match e {
+                    Expr::Identifier(id)
+                        if output.iter().filter(|(n, _)| *n == ident(id)).count() == 1 =>
+                    {
+                        output.iter().position(|(n, _)| *n == ident(id))
+                    }
+                    e => output_exprs.iter().position(|o| o.is_some_and(|o| o == e)),
+                },
+            }
+        };
+        for e in on {
+            let t = match ordinal(e) {
+                Some(i) if i >= output.len() => {
+                    return Err(PgError::new(
+                        "42P10",
+                        format!(
+                            "SELECT DISTINCT ON position {} is not in select list",
+                            i + 1
+                        ),
+                    ));
+                }
+                Some(i) => OrderTarget::Output(i),
+                None => match target(e) {
+                    Some(i) => OrderTarget::Output(i),
+                    None => {
+                        self.output_expr(e, scope)?;
+                        OrderTarget::Input
+                    }
+                },
+            };
+            self.bound.borrow_mut().order.insert(ptr(e), t);
+        }
+        let same = |a: &Expr, b: &Expr| match (target(a), target(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        };
+        for o in order.iter().take(on.len()) {
+            if !on.iter().any(|e| same(e, &o.expr)) {
+                return Err(PgError::new(
+                    "42P10",
+                    "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn condition(&self, expr: &Expr, t: Ty, clause: &str) -> Result<(), PgError> {
@@ -1432,6 +1678,14 @@ impl Binder<'_> {
                     self.condition(on, t, "JOIN/ON")?;
                 }
                 JoinConstraint::Using(names) => {
+                    // A right or full join has a column of each name of its own, of the value
+                    // of either side.
+                    let merged = matches!(
+                        join.join_operator,
+                        JoinOperator::Right(_)
+                            | JoinOperator::RightOuter(_)
+                            | JoinOperator::FullOuter(_)
+                    );
                     for name in names {
                         let name = object_name(name).join(".");
                         let left: Vec<usize> = (0..start)
@@ -1441,7 +1695,31 @@ impl Binder<'_> {
                             .filter(|i| columns[*i].name == name)
                             .collect();
                         match (left.as_slice(), right.as_slice()) {
-                            ([_], [r]) => columns[*r].hidden = true,
+                            ([l], [r]) => {
+                                let (l, r) = (*l, *r);
+                                columns[r].hidden = true;
+                                let m = if merged {
+                                    let t = unify(&[columns[l].ty, columns[r].ty], "JOIN/USING")?;
+                                    columns[l].hidden = true;
+                                    columns.push(Col {
+                                        qualifier: None,
+                                        name: name.clone(),
+                                        ty: t,
+                                        hidden: false,
+                                        system: false,
+                                    });
+                                    Some(columns.len() - 1)
+                                } else {
+                                    comparable(columns[l].ty, columns[r].ty, "=")?;
+                                    None
+                                };
+                                self.bound
+                                    .borrow_mut()
+                                    .using
+                                    .entry(ptr(join))
+                                    .or_default()
+                                    .push((l, r, m));
+                            }
                             ([], _) | (_, []) => {
                                 return Err(PgError::new(
                                     code::UNDEFINED_COLUMN,
@@ -1693,14 +1971,26 @@ impl Binder<'_> {
         let renamed: Vec<String> = alias
             .map(|a| a.columns.iter().map(|c| ident(&c.name)).collect())
             .unwrap_or_default();
-        let width = names.len();
+        let mut width = names.len();
         for (i, (name, t)) in names.into_iter().enumerate() {
             columns.push(Col {
                 qualifier: qualifier.clone(),
                 name: renamed.get(i).cloned().unwrap_or(name),
                 ty: t,
                 hidden: false,
+                system: false,
             });
+        }
+        // A table of the catalog has the system column `tableoid`.
+        if matches!(kind, FactorKind::Catalog(_)) {
+            columns.push(Col {
+                qualifier: qualifier.clone(),
+                name: "tableoid".to_string(),
+                ty: ty::OID,
+                hidden: false,
+                system: true,
+            });
+            width += 1;
         }
         self.bound.borrow_mut().factors.insert(
             ptr(factor),
@@ -1777,7 +2067,33 @@ impl Binder<'_> {
                 vec![("x".to_string(), element), ("n".to_string(), ty::INT4)]
             }
             other => {
-                return Err(unsupported(format!("the function {other} in FROM")));
+                if is_aggregate_name(other) || WINDOW_FUNCTIONS.contains(&other) {
+                    return Err(PgError::new(
+                        "42803",
+                        "aggregate functions are not allowed in functions in FROM",
+                    ));
+                }
+                let (kind, mut names) = match self.source.table_function(other, &types) {
+                    Some(columns) => {
+                        self.bound.borrow_mut().names.insert(other.to_string());
+                        (FactorKind::Table { ordinality }, columns)
+                    }
+                    // A function of one value is a relation of one row, named after it.
+                    None => {
+                        let t = self.scalar_type(other, args, &types)?;
+                        (
+                            FactorKind::Scalar { ordinality },
+                            vec![(single(other), output_of(t))],
+                        )
+                    }
+                };
+                if names.len() == 1 && alias.is_some_and(|a| a.columns.is_empty()) {
+                    names[0].0 = single(other);
+                }
+                if ordinality {
+                    names.push(("ordinality".to_string(), ty::INT8));
+                }
+                return Ok((kind, names, lateral));
             }
         };
         if ordinality {
@@ -1826,6 +2142,7 @@ impl Binder<'_> {
         Ok(())
     }
 
+    #[recursive::recursive]
     fn expr(&self, e: &Expr, scope: &TScope<'_>) -> Result<Ty, PgError> {
         if let Some(group) = scope.group
             && !scope.in_aggregate
@@ -1869,10 +2186,9 @@ impl Binder<'_> {
                         } else {
                             ty::INT8
                         }
-                    } else if n.parse::<f64>().is_ok() {
-                        ty::NUMERIC
                     } else {
-                        return Err(PgError::syntax(format!("invalid number {n}")));
+                        Dec::parse(n)?;
+                        ty::NUMERIC
                     }
                 }
                 Value::SingleQuotedString(_)
@@ -1925,6 +2241,7 @@ impl Binder<'_> {
             Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
                 let ta = self.expr(a, scope)?;
                 let tb = self.expr(b, scope)?;
+                comparable(ta, tb, "=")?;
                 self.coerce(a, tb);
                 self.coerce(b, ta);
                 ty::BOOL
@@ -1955,7 +2272,10 @@ impl Binder<'_> {
                 for item in list {
                     types.push(self.expr(item, scope)?);
                 }
-                let common = common_type(&types);
+                for item in &types[1..] {
+                    comparable(t, *item, "=")?;
+                }
+                let common = unify(&types, "IN")?;
                 self.coerce(expr, common);
                 for item in list {
                     self.coerce(item, common);
@@ -1977,8 +2297,8 @@ impl Binder<'_> {
                     }));
                 }
                 if width == 1 {
+                    comparable(t, columns[0].1, "=")?;
                     self.coerce(expr, columns[0].1);
-                    let _ = t;
                 }
                 ty::BOOL
             }
@@ -1988,6 +2308,8 @@ impl Binder<'_> {
                 let t = self.expr(expr, scope)?;
                 let tl = self.expr(low, scope)?;
                 let th = self.expr(high, scope)?;
+                comparable(t, tl, ">=")?;
+                comparable(t, th, "<=")?;
                 let common = common_type(&[t, tl, th]);
                 for e in [expr, low, high] {
                     self.coerce(e, common);
@@ -2057,6 +2379,17 @@ impl Binder<'_> {
                         }
                     }
                 };
+                if matches!(
+                    normalize_operator(compare_op)?,
+                    BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq
+                ) {
+                    comparable(t, element, &compare_op.to_string())?;
+                }
                 self.coerce(left, element);
                 ty::BOOL
             }
@@ -2108,13 +2441,13 @@ impl Binder<'_> {
                 if let (Some(o), Some(ot)) = (operand, operand_type) {
                     let mut all = when_types.clone();
                     all.push(ot);
-                    let common = common_type(&all);
+                    let common = unify(&all, "CASE/WHEN")?;
                     self.coerce(o, common);
                     for when in conditions {
                         self.coerce(&when.condition, common);
                     }
                 }
-                let common = match common_type(&results) {
+                let common = match unify(&results, "CASE")? {
                     ty::UNKNOWN => ty::TEXT,
                     t => t,
                 };
@@ -2142,7 +2475,7 @@ impl Binder<'_> {
                 for item in &array.elem {
                     types.push(self.expr(item, scope)?);
                 }
-                let common = match common_type(&types) {
+                let common = match unify(&types, "ARRAY")? {
                     ty::UNKNOWN => ty::TEXT,
                     t => t,
                 };
@@ -2390,7 +2723,7 @@ impl Binder<'_> {
             | BinaryOperator::LtEq
             | BinaryOperator::Gt
             | BinaryOperator::GtEq => {
-                let common = common_type(&[lt, rt]);
+                let common = comparable(lt, rt, &op.to_string())?;
                 self.coerce(left, common);
                 self.coerce(right, common);
                 ty::BOOL
@@ -2526,6 +2859,7 @@ impl Binder<'_> {
         })
     }
 
+    #[recursive::recursive]
     fn function(&self, e: &Expr, f: &Function, scope: &TScope<'_>) -> Result<Ty, PgError> {
         let name = function_name(f)?;
         if f.null_treatment.is_some() || !f.within_group.is_empty() {
@@ -2599,13 +2933,20 @@ impl Binder<'_> {
             types.push(self.expr(arg, scope)?);
         }
         let _ = e;
+        self.scalar_type(&name, &args, &types)
+    }
+
+    /// The type of the function `name` of one value, with `args` of `types`, which it
+    /// coerces as the function reads them.
+    fn scalar_type(&self, name: &str, args: &[&Expr], types: &[Ty]) -> Result<Ty, PgError> {
+        let name = name.to_string();
         Ok(match name.as_str() {
             "coalesce" | "greatest" | "least" => {
                 if args.is_empty() {
                     return Err(PgError::syntax(format!("{name} needs arguments")));
                 }
-                let common = common_type(&types);
-                for arg in &args {
+                let common = unify(types, &name.to_uppercase())?;
+                for arg in args {
                     self.coerce(arg, common);
                 }
                 if common == ty::UNKNOWN {
@@ -2615,10 +2956,10 @@ impl Binder<'_> {
                 }
             }
             "nullif" => {
-                let [a, b] = args.as_slice() else {
+                let [a, b] = args else {
                     return Err(undefined_function("nullif"));
                 };
-                let common = common_type(&types);
+                let common = comparable(types[0], types[1], "=")?;
                 self.coerce(a, common);
                 self.coerce(b, common);
                 if types[0] == ty::UNKNOWN {
@@ -2628,37 +2969,38 @@ impl Binder<'_> {
                 }
             }
             "unnest" => {
-                let [arg] = args.as_slice() else {
+                let [arg] = args else {
                     return Err(unsupported(
                         "unnest of more than one array in a select list",
                     ));
                 };
                 self.array_argument(arg, types[0], "unnest")?
             }
-            "generate_series" => self.series_type(&args, &types)?,
+            "generate_series" => self.series_type(args, types)?,
             "generate_subscripts" => {
-                self.subscripts_args(&args, &types)?;
+                self.subscripts_args(args, types)?;
                 ty::INT4
             }
             "_pg_expandarray" => {
-                let [arg] = args.as_slice() else {
+                let [arg] = args else {
                     return Err(undefined_function("_pg_expandarray"));
                 };
                 ty::EXPANDED | self.array_argument(arg, types[0], "_pg_expandarray")?
             }
-            _ => match general_type(&name, &types) {
+            _ => match general_type(&name, types) {
                 Some(t) => {
-                    for (arg, at) in args.iter().zip(&types) {
+                    let kinds = general_signature(&name, types)?;
+                    for (i, (arg, at)) in args.iter().zip(types).enumerate() {
                         if *at == ty::UNKNOWN {
-                            self.coerce(arg, ty::TEXT);
+                            self.coerce(arg, kinds.get(i).copied().unwrap_or(ty::TEXT));
                         }
                     }
                     t
                 }
-                None => match self.source.function_type(&name, &types) {
+                None => match self.source.function_type(&name, types) {
                     Some(t) => {
                         self.bound.borrow_mut().names.insert(name.clone());
-                        for (arg, at) in args.iter().zip(&types) {
+                        for (arg, at) in args.iter().zip(types) {
                             if *at == ty::UNKNOWN {
                                 self.coerce(arg, ty::TEXT);
                             }
@@ -2988,6 +3330,7 @@ fn children(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+#[recursive::recursive]
 fn has_subquery(e: &Expr) -> bool {
     match e {
         Expr::Exists { .. } | Expr::Subquery(_) | Expr::InSubquery { .. } => true,
@@ -3001,6 +3344,7 @@ fn has_subquery(e: &Expr) -> bool {
     }
 }
 
+#[recursive::recursive]
 fn contains_aggregate(e: &Expr) -> bool {
     match e {
         Expr::Function(f) if is_aggregate(f) => true,
@@ -3009,6 +3353,7 @@ fn contains_aggregate(e: &Expr) -> bool {
 }
 
 /// The window functions of `e`, outside of subqueries.
+#[recursive::recursive]
 fn window_functions<'e>(e: &'e Expr, out: &mut Vec<&'e Function>) {
     match e {
         Expr::Function(f) if f.over.is_some() => out.push(f),
@@ -3021,6 +3366,7 @@ fn window_functions<'e>(e: &'e Expr, out: &mut Vec<&'e Function>) {
 }
 
 /// Whether `e` reads a column of the scope `depth` scopes out of it, or has a subquery.
+#[recursive::recursive]
 fn reads_scope(e: &Expr, bound: &Bound, depth: usize) -> bool {
     if has_subquery(e) {
         return true;
@@ -3034,6 +3380,7 @@ fn reads_scope(e: &Expr, bound: &Bound, depth: usize) -> bool {
 }
 
 /// The columns of this scope that `e` reads, or `None` if it has a subquery.
+#[recursive::recursive]
 fn local_columns(e: &Expr, bound: &Bound, out: &mut Vec<usize>) -> bool {
     if has_subquery(e) {
         return false;
@@ -3048,6 +3395,7 @@ fn local_columns(e: &Expr, bound: &Bound, out: &mut Vec<usize>) -> bool {
 
 /// Whether the query names `name` as a relation, as a recursive CTE refers to itself.
 fn references_name(query: &Query, name: &str) -> bool {
+    #[recursive::recursive]
     fn in_set(body: &SetExpr, name: &str) -> bool {
         match body {
             SetExpr::Select(select) => select.from.iter().any(|t| {
@@ -3217,6 +3565,149 @@ fn escape_of(value: Option<&Value>) -> Result<Option<char>, PgError> {
     }
 }
 
+/// `t`, or `text` for a value of no type, as a result column takes it.
+fn output_of(t: Ty) -> Ty {
+    if t == ty::UNKNOWN { ty::TEXT } else { t }
+}
+
+/// The category of a type, as PostgreSQL's `typcategory`, of those whose values the
+/// evaluator tells apart; `None` for others.
+fn category(t: Ty) -> Option<char> {
+    match t {
+        ty::BOOL => Some('B'),
+        t if is_integer(t) || is_float(t) => Some('N'),
+        t if is_text(t) && t != ty::UNKNOWN => Some('S'),
+        ty::TIMESTAMP | ty::TIMESTAMPTZ | 1082 => Some('D'),
+        ty::INT2VECTOR | ty::OIDVECTOR => Some('A'),
+        t if element_of(t).is_some() => Some('A'),
+        _ => None,
+    }
+}
+
+/// The common type of values of `types` that `what` (`UNION`, `CASE`, ...) resolves, or an
+/// error if they have none, as PostgreSQL's.
+fn unify(types: &[Ty], what: &str) -> Result<Ty, PgError> {
+    let known: Vec<Ty> = types
+        .iter()
+        .copied()
+        .filter(|t| *t != ty::UNKNOWN)
+        .collect();
+    if let Some(first) = known.first() {
+        for t in &known[1..] {
+            if let (Some(a), Some(b)) = (category(*first), category(*t))
+                && a != b
+            {
+                return Err(PgError::new(
+                    code::DATATYPE_MISMATCH,
+                    format!(
+                        "{what} types {} and {} cannot be matched",
+                        type_name(*first),
+                        type_name(*t)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(common_type(types))
+}
+
+/// The type that `a op b` compares values of `a` and `b` as, or an error if there is no such
+/// operator.
+fn comparable(a: Ty, b: Ty, op: &str) -> Result<Ty, PgError> {
+    if let (Some(x), Some(y)) = (category(a), category(b))
+        && x != y
+    {
+        return Err(PgError::new(
+            code::UNDEFINED_FUNCTION,
+            format!(
+                "operator does not exist: {} {op} {}",
+                type_name(a),
+                type_name(b)
+            ),
+        ));
+    }
+    Ok(common_type(&[a, b]))
+}
+
+/// The types that the arguments of PostgreSQL's function `name` take, as an untyped literal
+/// is read as: an error if there is no function of `name` and arguments of `types`.
+fn general_signature(name: &str, types: &[Ty]) -> Result<Vec<Ty>, PgError> {
+    // What an argument may be: text, an integer, a number, an array, a boolean or anything.
+    const T: u8 = b'T';
+    const I: u8 = b'I';
+    const N: u8 = b'N';
+    const A: u8 = b'A';
+    const B: u8 = b'B';
+    const X: u8 = b'X';
+    let (min, kinds, variadic): (usize, &[u8], bool) = match name {
+        "lower" | "upper" | "initcap" | "reverse" | "quote_ident" | "length" | "char_length"
+        | "character_length" | "octet_length" | "ascii" => (1, &[T], false),
+        "btrim" | "ltrim" | "rtrim" => (1, &[T, T], false),
+        "replace" | "translate" => (3, &[T, T, T], false),
+        "left" | "right" | "repeat" => (2, &[T, I], false),
+        "substr" | "substring" => (2, &[T, I, I], false),
+        "concat" | "num_nulls" | "num_nonnulls" | "json_build_object" | "json_build_array" => {
+            (0, &[X], true)
+        }
+        "concat_ws" | "format" => (1, &[T, X], true),
+        "split_part" => (3, &[T, T, I], false),
+        "regexp_replace" => (3, &[T, T, T, T], false),
+        "array_to_string" => (2, &[A, T, T], false),
+        "quote_literal" | "quote_nullable" | "to_json" | "pg_typeof" => (1, &[X], false),
+        "lpad" | "rpad" => (2, &[T, I, T], false),
+        "chr" => (1, &[I], false),
+        "strpos" | "starts_with" => (2, &[T, T], false),
+        "string_to_array" | "regexp_split_to_array" => (2, &[T, T, T], false),
+        "array_length" | "array_upper" | "array_lower" => (2, &[A, I], false),
+        "cardinality" | "array_ndims" => (1, &[A], false),
+        "array_position" => (2, &[A, X, I], false),
+        "array_append" | "array_remove" => (2, &[A, X], false),
+        "array_prepend" => (2, &[X, A], false),
+        "array_cat" => (2, &[A, A], false),
+        "abs" | "ceil" | "ceiling" | "floor" => (1, &[N], false),
+        "mod" => (2, &[N, N], false),
+        "round" | "trunc" => (1, &[N, I], false),
+        "now" | "statement_timestamp" | "transaction_timestamp" | "clock_timestamp" => {
+            (0, &[], false)
+        }
+        "parse_ident" => (1, &[T, B], false),
+        _ => (0, &[X], true),
+    };
+    let kind = |i: usize| kinds.get(i).or(kinds.last()).copied().unwrap_or(X);
+    let fits = types.len() >= min
+        && (variadic || types.len() <= kinds.len())
+        && types.iter().enumerate().all(|(i, t)| {
+            *t == ty::UNKNOWN
+                || match kind(i) {
+                    T => is_text(*t) || *t == ty::PG_NODE_TREE,
+                    I => is_integer(*t) && !is_reg(*t) && *t != ty::OID,
+                    N => (is_integer(*t) && !is_reg(*t)) || is_float(*t),
+                    A => element_of(*t).is_some(),
+                    B => *t == ty::BOOL,
+                    _ => true,
+                }
+        });
+    if !fits {
+        return Err(undefined_function(&format!(
+            "{name}({})",
+            types
+                .iter()
+                .map(|t| type_name(*t))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok((0..types.len())
+        .map(|i| match kind(i) {
+            I => ty::INT4,
+            N => ty::NUMERIC,
+            A => ty::TEXT_ARRAY,
+            B => ty::BOOL,
+            _ => ty::TEXT,
+        })
+        .collect())
+}
+
 /// The type of the result of PostgreSQL's function `name` that does not read the catalog.
 fn general_type(name: &str, args: &[Ty]) -> Option<Ty> {
     let first = args.first().copied().unwrap_or(ty::UNKNOWN);
@@ -3224,11 +3715,11 @@ fn general_type(name: &str, args: &[Ty]) -> Option<Ty> {
         "lower" | "upper" | "btrim" | "ltrim" | "rtrim" | "replace" | "left" | "right"
         | "substr" | "substring" | "concat" | "concat_ws" | "split_part" | "regexp_replace"
         | "array_to_string" | "quote_ident" | "quote_literal" | "quote_nullable" | "repeat"
-        | "lpad" | "rpad" | "initcap" | "translate" | "chr" | "reverse" => ty::TEXT,
+        | "lpad" | "rpad" | "initcap" | "translate" | "chr" | "reverse" | "format" => ty::TEXT,
         "length" | "char_length" | "character_length" | "octet_length" | "strpos" | "ascii"
         | "array_length" | "array_upper" | "array_lower" | "cardinality" | "array_position"
         | "array_ndims" | "num_nulls" | "num_nonnulls" => ty::INT4,
-        "string_to_array" | "regexp_split_to_array" => ty::TEXT_ARRAY,
+        "string_to_array" | "regexp_split_to_array" | "parse_ident" => ty::TEXT_ARRAY,
         "array_append" | "array_cat" | "array_remove" => {
             if element_of(first).is_some() {
                 first
@@ -3354,6 +3845,7 @@ enum Key {
     Bool(bool),
     Text(String),
     Float(u64),
+    Numeric(i128, u32),
     List(Vec<Key>),
 }
 
@@ -3363,6 +3855,13 @@ fn key(cell: &Cell) -> Key {
         Cell::Int(v) => Key::Int(*v),
         Cell::Float(v) if v.fract() == 0.0 && v.abs() < 9.0e15 => Key::Int(*v as i64),
         Cell::Float(v) => Key::Float(v.to_bits()),
+        Cell::Numeric(v) => {
+            let v = v.normalized();
+            match (v.scale, i64::try_from(v.mantissa)) {
+                (0, Ok(i)) => Key::Int(i),
+                _ => Key::Numeric(v.mantissa, v.scale),
+            }
+        }
         Cell::Bool(v) => Key::Bool(*v),
         Cell::Text(v) => Key::Text(v.clone()),
         Cell::List(values) | Cell::Record(values) => Key::List(values.iter().map(key).collect()),
@@ -3406,6 +3905,9 @@ fn compare(a: &Cell, b: &Cell) -> Option<Ordering> {
             Some(x.len().cmp(&y.len()))
         }
         (Cell::List(_) | Cell::Record(_), _) | (_, Cell::List(_) | Cell::Record(_)) => None,
+        (Cell::Numeric(_) | Cell::Int(_), Cell::Numeric(_) | Cell::Int(_)) => {
+            Some(a.to_dec()?.cmp(b.to_dec()?))
+        }
         _ => match (a.to_float(), b.to_float()) {
             (Some(x), Some(y)) => x.partial_cmp(&y),
             _ => Some(a.to_text()?.cmp(&b.to_text()?)),
@@ -3653,6 +4155,7 @@ pub(crate) fn output_cell(cell: Cell, t: Ty, source: &dyn Source) -> Result<Cell
             Ok(Cell::Int(in_range(v, t)?))
         }
         (ty::INT2VECTOR | ty::OIDVECTOR, Cell::List(_)) => Ok(cell),
+        (ty::NUMERIC, Cell::Float(f)) => Ok(Cell::Numeric(Dec::from_float(*f)?)),
         (_, Cell::Record(_)) => Ok(Cell::Text(cell.to_text().unwrap_or_default())),
         _ if output_type(t) == ty::TEXT && t != ty::TEXT => {
             Ok(Cell::Text(cell.to_text().unwrap_or_default()))
@@ -3705,6 +4208,7 @@ pub(crate) fn run(
         windows: RefCell::new(HashMap::new()),
         srf: RefCell::new(HashMap::new()),
         ticks: Counter::new(0),
+        bytes: Counter::new(0),
     };
     eval.query(query, None)
 }
@@ -3717,6 +4221,8 @@ struct Eval<'a> {
     windows: RefCell<HashMap<usize, Arc<Vec<Cell>>>>,
     srf: RefCell<HashMap<usize, Cell>>,
     ticks: Counter<u64>,
+    /// The bytes of the rows the query has made, which [`MAX_BYTES`] bounds.
+    bytes: Counter<usize>,
 }
 
 /// A part of a `FROM` clause that is joined as one: a factor of a chain of inner joins, or a
@@ -3735,6 +4241,47 @@ struct FromContext<'s, 'p> {
 }
 
 impl Eval<'_> {
+    /// Counts the bytes of `rows` against the query's budget, before they are kept.
+    fn charge(&self, rows: &[Row]) -> Result<(), PgError> {
+        for row in rows {
+            self.charge_row(row)?;
+        }
+        Ok(())
+    }
+
+    fn charge_row(&self, row: &[Cell]) -> Result<(), PgError> {
+        let bytes = self.bytes.get() + row.iter().map(cell_bytes).sum::<usize>() + 24;
+        self.bytes.set(bytes);
+        if bytes > MAX_BYTES {
+            return Err(PgError::new(
+                "54000",
+                format!(
+                    "a query of the system catalogs may hold at most {} MiB of rows",
+                    MAX_BYTES >> 20
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sorts `items` by `compare`, until the query is canceled or out of time.
+    fn sort<T>(
+        &self,
+        items: &mut [T],
+        compare: impl Fn(&T, &T) -> Ordering,
+    ) -> Result<(), PgError> {
+        let mut failed = None;
+        items.sort_by(|a, b| {
+            if failed.is_none()
+                && let Err(error) = self.tick()
+            {
+                failed = Some(error);
+            }
+            compare(a, b)
+        });
+        failed.map_or(Ok(()), Err)
+    }
+
     fn tick(&self) -> Result<(), PgError> {
         let n = self.ticks.get() + 1;
         self.ticks.set(n);
@@ -3744,6 +4291,7 @@ impl Eval<'_> {
         Ok(())
     }
 
+    #[recursive::recursive]
     fn query(&self, query: &Query, parent: Option<&Scope<'_>>) -> Result<Vec<Row>, PgError> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
@@ -3765,8 +4313,18 @@ impl Eval<'_> {
         let (mut rows, keys) = self.set_expr(&query.body, parent, order)?;
         if !order.is_empty() {
             let mut indexed: Vec<(Vec<Cell>, Row)> = keys.into_iter().zip(rows).collect();
-            indexed.sort_by(|(a, _), (b, _)| order_keys(order, a, b));
-            rows = indexed.into_iter().map(|(_, row)| row).collect();
+            self.sort(&mut indexed, |(a, _), (b, _)| order_keys(order, a, b))?;
+            let distinct_on = matches!(
+                query.body.as_ref(),
+                SetExpr::Select(select) if matches!(select.distinct, Some(Distinct::On(_)))
+            );
+            let (sorted, keys): (Vec<Row>, Vec<Vec<Cell>>) =
+                indexed.into_iter().map(|(k, row)| (row, k)).unzip();
+            rows = if distinct_on {
+                distinct_on_rows(sorted, keys, order.len()).0
+            } else {
+                sorted
+            };
         }
         let empty = Scope::new(&[], parent);
         let (mut limit, mut offset) = (None, None);
@@ -3798,13 +4356,29 @@ impl Eval<'_> {
                 None => Cell::Int(1),
             });
         }
-        if let Some(offset) = offset.as_ref().and_then(Cell::to_int) {
+        // A null limit or offset is none; a value that is not an integer is an error, not
+        // the absence of a limit.
+        let integer = |value: Option<Cell>, what: &str| -> Result<Option<i64>, PgError> {
+            match value {
+                None | Some(Cell::Null) => Ok(None),
+                Some(value) => value.to_int().map(Some).ok_or_else(|| {
+                    PgError::new(
+                        code::INVALID_TEXT_REPRESENTATION,
+                        format!(
+                            "invalid input syntax for type bigint in {what}: \"{}\"",
+                            value.to_text().unwrap_or_default()
+                        ),
+                    )
+                }),
+            }
+        };
+        if let Some(offset) = integer(offset, "OFFSET")? {
             if offset < 0 {
                 return Err(PgError::new("2201X", "OFFSET must not be negative"));
             }
             rows = rows.into_iter().skip(offset as usize).collect();
         }
-        if let Some(limit) = limit.as_ref().and_then(Cell::to_int) {
+        if let Some(limit) = integer(limit, "LIMIT")? {
             if limit < 0 {
                 return Err(PgError::new("2201W", "LIMIT must not be negative"));
             }
@@ -3834,6 +4408,7 @@ impl Eval<'_> {
         let mut working = Vec::new();
         for row in anchor {
             if all || seen.insert(row.iter().map(key).collect()) {
+                self.charge_row(&row)?;
                 result.push(row.clone());
                 working.push(row);
             }
@@ -3854,6 +4429,7 @@ impl Eval<'_> {
             for row in next {
                 self.tick()?;
                 if all || seen.insert(row.iter().map(key).collect()) {
+                    self.charge_row(&row)?;
                     result.push(row.clone());
                     working.push(row);
                 }
@@ -3866,6 +4442,7 @@ impl Eval<'_> {
     }
 
     /// The rows of `body`, with the keys of `order` for each.
+    #[recursive::recursive]
     fn set_expr(
         &self,
         body: &SetExpr,
@@ -3881,11 +4458,15 @@ impl Eval<'_> {
                 set_quantifier,
                 right,
             } => {
-                let (left, _) = self.set_expr(left, parent, &[])?;
-                let (right, _) = self.set_expr(right, parent, &[])?;
+                let left_rows = self.set_expr(left, parent, &[])?.0;
+                let left_rows = self.as_output(left, body, left_rows)?;
+                let right_rows = self.set_expr(right, parent, &[])?.0;
+                let right_rows = self.as_output(right, body, right_rows)?;
+                let (left, right) = (left_rows, right_rows);
                 let all = matches!(set_quantifier, SetQuantifier::All);
                 match op {
                     SetOperator::Union => {
+                        self.charge(&right)?;
                         let mut rows = left;
                         rows.extend(right);
                         if all { rows } else { distinct(rows) }
@@ -3954,6 +4535,50 @@ impl Eval<'_> {
         Ok((rows, keys))
     }
 
+    /// The rows of the branch `branch` of the set operation `body`, as values of its columns.
+    fn as_output(
+        &self,
+        branch: &SetExpr,
+        body: &SetExpr,
+        rows: Vec<Row>,
+    ) -> Result<Vec<Row>, PgError> {
+        let (Some(from), Some(to)) = (
+            self.bound.outputs.get(&ptr(branch)),
+            self.bound.outputs.get(&ptr(body)),
+        ) else {
+            return Ok(rows);
+        };
+        let unknown = self.bound.unknown.get(&ptr(branch));
+        let casts: Vec<Option<(Ty, Ty)>> = from
+            .iter()
+            .zip(to.iter())
+            .enumerate()
+            .map(|(i, ((_, f), (_, t)))| {
+                let f = if unknown.and_then(|u| u.get(i)) == Some(&true) {
+                    ty::UNKNOWN
+                } else {
+                    *f
+                };
+                (f != *t).then_some((f, *t))
+            })
+            .collect();
+        if casts.iter().all(Option::is_none) {
+            return Ok(rows);
+        }
+        rows.into_iter()
+            .map(|row| {
+                self.tick()?;
+                row.into_iter()
+                    .zip(&casts)
+                    .map(|(value, cast)| match cast {
+                        Some((f, t)) => self.cast(value, *f, *t),
+                        None => Ok(value),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     fn select(
         &self,
         select: &Select,
@@ -3997,6 +4622,7 @@ impl Eval<'_> {
                     Some(i) => groups[*i].1.push(row),
                     None => {
                         index.insert(k, groups.len());
+                        self.charge_row(&row)?;
                         groups.push((row.clone(), vec![row]));
                     }
                 }
@@ -4012,6 +4638,26 @@ impl Eval<'_> {
             rows.into_iter().map(|row| (row, None)).collect()
         };
 
+        // `HAVING` keeps groups before window functions are computed over those kept.
+        let groups: Vec<(Row, Option<Vec<Row>>)> = match &select.having {
+            Some(having) => {
+                let mut kept = Vec::new();
+                for (index, (row, group)) in groups.into_iter().enumerate() {
+                    self.tick()?;
+                    let scope = Scope {
+                        row: &row,
+                        group: group.as_deref(),
+                        index,
+                        parent,
+                    };
+                    if self.eval(having, &scope)?.to_bool() == Some(true) {
+                        kept.push((row, group));
+                    }
+                }
+                kept
+            }
+            None => groups,
+        };
         let mut windows = Vec::new();
         for item in &select.projection {
             if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
@@ -4037,6 +4683,10 @@ impl Eval<'_> {
             })
             .collect();
         let has_srf = srfs.iter().any(Option::is_some);
+        let distinct_on: &[Expr] = match &select.distinct {
+            Some(Distinct::On(on)) => on,
+            _ => &[],
+        };
         let mut out_rows = Vec::new();
         let mut keys = Vec::new();
         for (index, (row, group)) in groups.iter().enumerate() {
@@ -4047,11 +4697,6 @@ impl Eval<'_> {
                 index,
                 parent,
             };
-            if let Some(having) = &select.having
-                && self.eval(having, &scope)?.to_bool() != Some(true)
-            {
-                continue;
-            }
             let count = if has_srf {
                 let mut count = 0;
                 let mut sets = Vec::new();
@@ -4067,7 +4712,8 @@ impl Eval<'_> {
                             .insert(*f, set.get(k).cloned().unwrap_or(Cell::Null));
                     }
                     let out = self.project(select, &columns, &scope)?;
-                    keys.push(self.select_keys(order, &out, &scope)?);
+                    keys.push(self.row_keys(order, distinct_on, &out, &scope)?);
+                    self.charge_row(&out)?;
                     out_rows.push(out);
                 }
                 for (f, _) in &sets {
@@ -4082,7 +4728,8 @@ impl Eval<'_> {
             };
             for _ in 0..count {
                 let out = self.project(select, &columns, &scope)?;
-                keys.push(self.select_keys(order, &out, &scope)?);
+                keys.push(self.row_keys(order, distinct_on, &out, &scope)?);
+                self.charge_row(&out)?;
                 out_rows.push(out);
             }
         }
@@ -4099,7 +4746,32 @@ impl Eval<'_> {
             out_rows = kept_rows;
             keys = kept_keys;
         }
+        // Without an order, `DISTINCT ON` keeps any row of each of its values; with one, the
+        // query keeps the first once it has sorted them.
+        if !distinct_on.is_empty() && order.is_empty() {
+            let (rows, kept) = distinct_on_rows(out_rows, keys, 0);
+            out_rows = rows;
+            keys = kept;
+        }
         Ok((out_rows, keys))
+    }
+
+    /// The keys of a row: those of `order`, then the values of `DISTINCT ON`.
+    fn row_keys(
+        &self,
+        order: &[OrderByExpr],
+        distinct_on: &[Expr],
+        out: &[Cell],
+        scope: &Scope<'_>,
+    ) -> Result<Vec<Cell>, PgError> {
+        let mut keys = self.select_keys(order, out, scope)?;
+        for e in distinct_on {
+            keys.push(match self.bound.order.get(&ptr(e)) {
+                Some(OrderTarget::Output(i)) => out.get(*i).cloned().unwrap_or(Cell::Null),
+                _ => self.eval(e, scope)?,
+            });
+        }
+        Ok(keys)
     }
 
     fn project(
@@ -4115,7 +4787,7 @@ impl Eval<'_> {
                     columns
                         .iter()
                         .zip(scope.row)
-                        .filter(|(c, _)| !c.hidden)
+                        .filter(|(c, _)| !c.hidden && !c.system)
                         .map(|(_, v)| v.clone()),
                 ),
                 SelectItem::QualifiedWildcard(kind, _) => {
@@ -4129,7 +4801,7 @@ impl Eval<'_> {
                         columns
                             .iter()
                             .zip(scope.row)
-                            .filter(|(c, _)| c.qualifier == qualifier)
+                            .filter(|(c, _)| c.qualifier == qualifier && !c.system)
                             .map(|(_, v)| v.clone()),
                     );
                 }
@@ -4200,8 +4872,9 @@ impl Eval<'_> {
         }
         let mut values = vec![Cell::Null; rows.len()];
         for mut partition in partitions {
-            partition
-                .sort_by(|a, b| order_keys(&spec.order_by, &order_keys_of[*a], &order_keys_of[*b]));
+            self.sort(&mut partition, |a, b| {
+                order_keys(&spec.order_by, &order_keys_of[*a], &order_keys_of[*b])
+            })?;
             match name.as_str() {
                 "row_number" | "rank" | "dense_rank" => {
                     let mut rank = 0i64;
@@ -4225,14 +4898,20 @@ impl Eval<'_> {
                     }
                 }
                 _ => {
-                    let members: Vec<Row> = partition.iter().map(|i| rows[*i].0.clone()).collect();
-                    let scope = Scope {
-                        row: &rows[partition[0]].0,
-                        group: Some(&members),
-                        index: partition[0],
+                    // Each row of the window is a group of a grouped query, whose aggregates
+                    // its arguments may read.
+                    let inputs: Vec<(&[Cell], Option<&[Row]>)> = partition
+                        .iter()
+                        .map(|i| (rows[*i].0.as_slice(), rows[*i].1.as_deref()))
+                        .collect();
+                    let value = self.aggregate_inputs(
+                        f,
+                        &name,
+                        &inputs,
+                        partition[0],
                         parent,
-                    };
-                    let value = self.aggregate_over(f, &name, &scope, ty::UNKNOWN)?;
+                        ty::UNKNOWN,
+                    )?;
                     for i in &partition {
                         values[*i] = value.clone();
                     }
@@ -4335,13 +5014,21 @@ impl Eval<'_> {
         let mut applied = vec![false; pool.len()];
         let where_count = pool.len() - on_pool.len();
         for u in order {
+            // The units are joined as inner joins: once none of the rows is kept, the units
+            // left would join nothing, and are not read.
+            if rows.is_empty() {
+                return Ok(rows);
+            }
             let range = ranges[u];
             let unit = units[u];
             if range.2 && u != 0 {
                 let mut next = Vec::new();
                 for row in &rows {
                     self.tick()?;
-                    next.extend(self.unit_rows(unit, Some(row), &Filter::default(), context)?);
+                    let extended =
+                        self.unit_rows(unit, Some(row), &Filter::default(), &pool, context)?;
+                    self.charge(&extended)?;
+                    next.extend(extended);
                     if next.len() > MAX_ROWS {
                         return Err(too_large());
                     }
@@ -4349,7 +5036,7 @@ impl Eval<'_> {
                 rows = next;
             } else {
                 let filter = self.unit_filter(unit, &pool, &joined, &rows, context)?;
-                let right = self.unit_rows(unit, None, &filter, context)?;
+                let right = self.unit_rows(unit, None, &filter, &pool, context)?;
                 // The equalities of a column of the unit and of those joined before it.
                 let mut pairs = Vec::new();
                 for c in &pool {
@@ -4455,6 +5142,11 @@ impl Eval<'_> {
                     let l = layout(&join.relation)?;
                     end = end.max(l.start + l.width);
                     lateral |= l.lateral;
+                    for (_, _, merged) in self.bound.using.get(&ptr(join)).into_iter().flatten() {
+                        if let Some(m) = merged {
+                            end = end.max(m + 1);
+                        }
+                    }
                 }
                 (first.start, end - first.start, lateral)
             }
@@ -4616,6 +5308,8 @@ impl Eval<'_> {
             };
             if let Some((i, values)) = found {
                 let t = relation.columns.get(i).map_or(ty::TEXT, |c| c.1);
+                // A value is asked for once, however many times the condition names it.
+                let mut seen = HashSet::new();
                 let values: Vec<Cell> = values
                     .into_iter()
                     .filter_map(|v| match v {
@@ -4624,6 +5318,7 @@ impl Eval<'_> {
                         v if is_text(t) => v.to_text().map(Cell::Text),
                         v => Some(v),
                     })
+                    .filter(|v| seen.insert(key(v)))
                     .collect();
                 match filter.iter_mut().find(|(c, _)| *c == i) {
                     Some((_, existing)) => {
@@ -4673,6 +5368,7 @@ impl Eval<'_> {
                     if keep(&row)? {
                         matched = true;
                         right_matched[j] = true;
+                        self.charge_row(&row)?;
                         out.push(row);
                         if out.len() > MAX_ROWS {
                             return Err(too_large());
@@ -4680,6 +5376,7 @@ impl Eval<'_> {
                     }
                 }
                 if keep_left && !matched {
+                    self.charge_row(l)?;
                     out.push(l.clone());
                 }
             }
@@ -4707,6 +5404,7 @@ impl Eval<'_> {
                         Some(key) => k.push(key),
                         None => {
                             if keep_left {
+                                self.charge_row(l)?;
                                 out.push(l.clone());
                             }
                             continue 'left;
@@ -4720,6 +5418,7 @@ impl Eval<'_> {
                         if keep(&row)? {
                             matched = true;
                             right_matched[*j] = true;
+                            self.charge_row(&row)?;
                             out.push(row);
                         }
                     }
@@ -4728,6 +5427,7 @@ impl Eval<'_> {
                     return Err(too_large());
                 }
                 if keep_left && !matched {
+                    self.charge_row(l)?;
                     out.push(l.clone());
                 }
             }
@@ -4735,6 +5435,7 @@ impl Eval<'_> {
         if keep_right {
             for (j, r) in right.into_iter().enumerate() {
                 if !right_matched[j] {
+                    self.charge_row(&r)?;
                     out.push(r);
                 }
             }
@@ -4749,19 +5450,25 @@ impl Eval<'_> {
         unit: Unit<'_>,
         base: Option<&Row>,
         filter: &Filter,
+        pool: &[&Expr],
         context: &FromContext<'_, '_>,
     ) -> Result<Vec<Row>, PgError> {
         match unit {
             Unit::Factor(f) => self.factor_rows(f, base, filter, context),
-            Unit::Item(item) => self.item_rows(item, base, filter, context),
+            Unit::Item(item) => self.item_rows(item, base, filter, pool, context),
         }
     }
 
+    /// The rows of a table with joins, its factors read with what selects from them: the
+    /// conditions of their joins, and `pool`, the conditions of the `WHERE` clause and inner
+    /// joins around it. A condition of the pool may select from any factor, as the rows it
+    /// does not select are removed when it is applied after the join.
     fn item_rows(
         &self,
         item: &TableWithJoins,
         base: Option<&Row>,
         filter: &Filter,
+        pool: &[&Expr],
         context: &FromContext<'_, '_>,
     ) -> Result<Vec<Row>, PgError> {
         let mut rows = self.factor_rows(&item.relation, base, filter, context)?;
@@ -4834,21 +5541,22 @@ impl Eval<'_> {
                     }
                 }
             }
-            let mut using: Vec<(usize, usize, Ty)> = Vec::new();
-            if let JoinConstraint::Using(names) = constraint {
-                for name in names {
-                    let name = object_name(name).join(".");
-                    let l = (0..context.width).find(|i| {
-                        joined[*i]
-                            && context.columns[*i].name == name
-                            && !context.columns[*i].hidden
-                    });
-                    let r = (range.0..range.0 + range.1).find(|i| context.columns[*i].name == name);
-                    if let (Some(l), Some(r)) = (l, r) {
-                        using.push((l, r, context.columns[l].ty));
-                    }
-                }
-            }
+            let merged: Vec<(usize, usize, Option<usize>)> = self
+                .bound
+                .using
+                .get(&ptr(join))
+                .cloned()
+                .unwrap_or_default();
+            let using: Vec<(usize, usize, Ty)> = merged
+                .iter()
+                .map(|(l, r, _)| {
+                    (
+                        *l,
+                        *r,
+                        common_type(&[context.columns[*l].ty, context.columns[*r].ty]),
+                    )
+                })
+                .collect();
             if layout.lateral {
                 let mut next = Vec::new();
                 for row in &rows {
@@ -4869,12 +5577,16 @@ impl Eval<'_> {
                 }
                 rows = next;
             } else {
-                // The right side of an inner or left join is read with what selects from it.
-                let filter = if keep_right {
-                    Filter::default()
+                // The right side of an inner or left join is read with what selects from it;
+                // the conditions of the pool select from any side.
+                let mut conditions: Vec<&Expr> = if keep_right {
+                    Vec::new()
                 } else {
-                    self.factor_filter(&join.relation, &on_conjuncts, &joined, &rows, context)?
+                    on_conjuncts.clone()
                 };
+                conditions.extend(pool.iter().copied());
+                let filter =
+                    self.factor_filter(&join.relation, &conditions, &joined, &rows, context)?;
                 let right = self.factor_rows(&join.relation, None, &filter, context)?;
                 if using.is_empty() {
                     rows = self.hash_join(
@@ -4889,6 +5601,18 @@ impl Eval<'_> {
                     )?;
                 } else {
                     rows = self.using_join(rows, right, &using, range, keep_left, keep_right)?;
+                    for (l, r, m) in &merged {
+                        if let Some(m) = m {
+                            for row in &mut rows {
+                                row[*m] = if row[*l].is_null() {
+                                    row[*r].clone()
+                                } else {
+                                    row[*l].clone()
+                                };
+                            }
+                            joined[*m] = true;
+                        }
+                    }
                 }
             }
             mark(&mut joined, &join.relation);
@@ -4929,12 +5653,14 @@ impl Eval<'_> {
                 for j in candidates {
                     let mut row = l.clone();
                     row[start..start + width].clone_from_slice(&right[*j][start..start + width]);
+                    self.charge_row(&row)?;
                     out.push(row);
                     right_matched[*j] = true;
                     matched = true;
                 }
             }
             if keep_left && !matched {
+                self.charge_row(l)?;
                 out.push(l.clone());
             }
             if out.len() > MAX_ROWS {
@@ -4944,6 +5670,7 @@ impl Eval<'_> {
         if keep_right {
             for (j, r) in right.into_iter().enumerate() {
                 if !right_matched[j] {
+                    self.charge_row(&r)?;
                     out.push(r);
                 }
             }
@@ -4981,7 +5708,15 @@ impl Eval<'_> {
                 if rows.len() > MAX_ROWS {
                     return Err(too_large());
                 }
-                rows.into_iter().map(place).collect()
+                self.charge(&rows)?;
+                rows.into_iter()
+                    .map(|mut row| {
+                        row.truncate(relation.columns.len());
+                        row.resize(relation.columns.len(), Cell::Null);
+                        row.push(Cell::Int(i64::from(relation.oid)));
+                        place(row)
+                    })
+                    .collect()
             }
             (FactorKind::Cte(cte), _) => {
                 let rows = self
@@ -4990,6 +5725,7 @@ impl Eval<'_> {
                     .get(cte)
                     .cloned()
                     .ok_or_else(|| PgError::internal("a CTE that is not evaluated"))?;
+                self.charge(&rows)?;
                 rows.iter().cloned().map(place).collect()
             }
             (FactorKind::Derived, TableFactor::Derived { subquery, .. }) => {
@@ -5005,9 +5741,11 @@ impl Eval<'_> {
                 TableFactor::NestedJoin {
                     table_with_joins, ..
                 },
-            ) => self.item_rows(table_with_joins, base, &Filter::default(), context)?,
+            ) => self.item_rows(table_with_joins, base, &Filter::default(), &[], context)?,
             (FactorKind::Unnest { ordinality, .. }, _)
-            | (FactorKind::Function { ordinality, .. }, _) => {
+            | (FactorKind::Function { ordinality, .. }, _)
+            | (FactorKind::Table { ordinality }, _)
+            | (FactorKind::Scalar { ordinality }, _) => {
                 let (name, args): (String, Vec<&Expr>) = match factor {
                     TableFactor::Table {
                         name,
@@ -5031,7 +5769,13 @@ impl Eval<'_> {
                     .map(|a| self.eval(a, &scope_row))
                     .collect::<Result<Vec<_>, _>>()?;
                 let types: Vec<Ty> = args.iter().map(|a| self.bound.ty(a)).collect();
-                let mut rows: Vec<Row> = if name == "unnest" {
+                let mut rows: Vec<Row> = if let FactorKind::Scalar { .. } = layout.kind {
+                    vec![vec![self.scalar_value(&name, values, &types)?]]
+                } else if let FactorKind::Table { .. } = layout.kind {
+                    let rows = self.source.call_table(&name, &values)?;
+                    self.charge(&rows)?;
+                    rows
+                } else if name == "unnest" {
                     let lists: Vec<Vec<Cell>> = values
                         .into_iter()
                         .map(|v| match v {
@@ -5185,6 +5929,7 @@ impl Eval<'_> {
         Ok(self.eval(e, scope)?.to_bool())
     }
 
+    #[recursive::recursive]
     fn eval(&self, e: &Expr, scope: &Scope<'_>) -> Result<Cell, PgError> {
         Ok(match e {
             Expr::Identifier(id) => match self.column(e, scope) {
@@ -5234,10 +5979,7 @@ impl Eval<'_> {
             Expr::Value(value) => match &value.value {
                 Value::Number(n, _) => match n.parse::<i64>() {
                     Ok(i) => Cell::Int(i),
-                    Err(_) => n
-                        .parse::<f64>()
-                        .map(Cell::Float)
-                        .map_err(|_| PgError::syntax(format!("invalid number {n}")))?,
+                    Err(_) => numeric(n)?,
                 },
                 Value::SingleQuotedString(s)
                 | Value::EscapedStringLiteral(s)
@@ -5286,6 +6028,7 @@ impl Eval<'_> {
                             self.bound.ty(e),
                         )?),
                         Cell::Float(f) => Cell::Float(-f),
+                        Cell::Numeric(d) => Cell::Numeric(d.neg()),
                         Cell::Null => Cell::Null,
                         other => match other.to_float() {
                             Some(f) => Cell::Float(-f),
@@ -5482,8 +6225,7 @@ impl Eval<'_> {
                 }
             }
             Expr::Exists { subquery, negated } => {
-                let rows = self.query(subquery, Some(scope))?;
-                Cell::Bool(rows.is_empty() == *negated)
+                Cell::Bool(self.exists(subquery, scope)? != *negated)
             }
             Expr::Subquery(q) => {
                 let rows = self.query(q, Some(scope))?;
@@ -5579,6 +6321,50 @@ impl Eval<'_> {
             }
             other => return Err(unsupported(format!("the expression {other}"))),
         })
+    }
+
+    /// Whether `query` has a row, which a plain `SELECT` tells without evaluating its select
+    /// list, and stopping at its first row.
+    fn exists(&self, query: &Query, parent: &Scope<'_>) -> Result<bool, PgError> {
+        if query.with.is_none()
+            && query.limit_clause.is_none()
+            && query.fetch.is_none()
+            && let SetExpr::Select(select) = query.body.as_ref()
+            && !self.bound.grouped.contains(&ptr(select.as_ref()))
+            && select.having.is_none()
+            && select.projection.iter().all(|item| match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                    let mut windows = Vec::new();
+                    window_functions(e, &mut windows);
+                    srf_call(e).is_none() && windows.is_empty()
+                }
+                _ => true,
+            })
+            && let Some(columns) = self.bound.layouts.get(&ptr(select.as_ref())).cloned()
+        {
+            let context = FromContext {
+                width: columns.len(),
+                columns: &columns,
+                parent: Some(parent),
+            };
+            for row in self.from(select, &context)? {
+                self.tick()?;
+                match &select.selection {
+                    Some(selection) => {
+                        if self
+                            .eval(selection, &Scope::new(&row, Some(parent)))?
+                            .to_bool()
+                            == Some(true)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    None => return Ok(true),
+                }
+            }
+            return Ok(false);
+        }
+        Ok(!self.query(query, Some(parent))?.is_empty())
     }
 
     /// A string literal, as a value of the type it takes from where it is.
@@ -5762,6 +6548,20 @@ impl Eval<'_> {
                         _ => Some(x.checked_rem(y).unwrap_or(0)),
                     };
                     Cell::Int(in_range(result.ok_or_else(|| out_of_range(t))?, t)?)
+                } else if t == ty::NUMERIC {
+                    let (Some(x), Some(y)) = (a.to_dec(), b.to_dec()) else {
+                        return Err(PgError::new(
+                            code::INVALID_TEXT_REPRESENTATION,
+                            "invalid input syntax for type numeric",
+                        ));
+                    };
+                    Cell::Numeric(match op {
+                        BinaryOperator::Plus => x.add(y)?,
+                        BinaryOperator::Minus => x.add(y.neg())?,
+                        BinaryOperator::Multiply => x.mul(y)?,
+                        BinaryOperator::Divide => x.div(y)?,
+                        _ => x.rem(y)?,
+                    })
                 } else {
                     let (Some(x), Some(y)) = (a.to_float(), b.to_float()) else {
                         return Err(PgError::new(
@@ -5867,6 +6667,9 @@ impl Eval<'_> {
                     }
                     Cell::Int(in_range(f.round() as i64, to)?)
                 }
+                Cell::Numeric(d) => {
+                    Cell::Int(in_range(d.to_i64().ok_or_else(|| out_of_range(to))?, to)?)
+                }
                 Cell::Bool(b) if to == ty::INT4 => Cell::Int(i64::from(*b)),
                 Cell::Text(t) => {
                     let v = t.trim().parse::<i64>().map_err(|_| invalid(&value))?;
@@ -5878,7 +6681,14 @@ impl Eval<'_> {
                 }
                 other => return Err(invalid(other)),
             },
-            ty::FLOAT4 | ty::FLOAT8 | ty::NUMERIC => match &value {
+            ty::NUMERIC => match &value {
+                Cell::Int(i) => Cell::Numeric(Dec::from_int(*i)),
+                Cell::Numeric(_) => value,
+                Cell::Float(f) => Cell::Numeric(Dec::from_float(*f)?),
+                Cell::Text(t) => Cell::Numeric(Dec::parse(t)?),
+                other => return Err(invalid(other)),
+            },
+            ty::FLOAT4 | ty::FLOAT8 => match &value {
                 Cell::Bool(_) | Cell::List(_) | Cell::Record(_) => return Err(invalid(&value)),
                 other => Cell::Float(other.to_float().ok_or_else(|| invalid(other))?),
             },
@@ -5930,6 +6740,7 @@ impl Eval<'_> {
         })
     }
 
+    #[recursive::recursive]
     fn function(&self, e: &Expr, f: &Function, scope: &Scope<'_>) -> Result<Cell, PgError> {
         if let Some(value) = self.srf.borrow().get(&ptr(f)) {
             return Ok(value.clone());
@@ -5972,9 +6783,14 @@ impl Eval<'_> {
         if matches!(f.args, FunctionArguments::None) {
             return self.keyword(&name);
         }
-        match general_function(&name, &values, &types)? {
+        self.scalar_value(&name, values, &types)
+    }
+
+    /// The value of the function `name` of one value, of `values` of `types`.
+    fn scalar_value(&self, name: &str, values: Vec<Cell>, types: &[Ty]) -> Result<Cell, PgError> {
+        match general_function(name, &values, types)? {
             Some(value) => Ok(value),
-            None => self.source.call(&name, &values, &types),
+            None => self.source.call(name, &values, types),
         }
     }
 
@@ -5986,7 +6802,26 @@ impl Eval<'_> {
         scope: &Scope<'_>,
         result: Ty,
     ) -> Result<Cell, PgError> {
-        let group = scope.group.unwrap_or(&[]);
+        let inputs: Vec<(&[Cell], Option<&[Row]>)> = scope
+            .group
+            .unwrap_or(&[])
+            .iter()
+            .map(|row| (row.as_slice(), None))
+            .collect();
+        self.aggregate_inputs(f, name, &inputs, scope.index, scope.parent, result)
+    }
+
+    /// The value of the aggregate `f` over `inputs`, rows each with the group it stands for
+    /// if it is a row of a grouped query.
+    fn aggregate_inputs(
+        &self,
+        f: &Function,
+        name: &str,
+        inputs: &[(&[Cell], Option<&[Row]>)],
+        index: usize,
+        parent: Option<&Scope<'_>>,
+        result: Ty,
+    ) -> Result<Cell, PgError> {
         let (distinct, order) = match &f.args {
             FunctionArguments::List(list) => (
                 matches!(list.duplicate_treatment, Some(DuplicateTreatment::Distinct)),
@@ -6000,13 +6835,13 @@ impl Eval<'_> {
         let args = function_args(f);
         let star = args.is_empty();
         let mut values: Vec<(Vec<Cell>, Vec<Cell>)> = Vec::new();
-        for row in group {
+        for (row, group) in inputs {
             self.tick()?;
             let inner = Scope {
                 row,
-                group: None,
-                index: scope.index,
-                parent: scope.parent,
+                group: *group,
+                index,
+                parent,
             };
             if let Some(filter) = &f.filter
                 && self.condition(filter, &inner)? != Some(true)
@@ -6027,7 +6862,7 @@ impl Eval<'_> {
             values.push((arguments, keys));
         }
         if let Some(order) = order {
-            values.sort_by(|(_, a), (_, b)| order_keys(order, a, b));
+            self.sort(&mut values, |(_, a), (_, b)| order_keys(order, a, b))?;
         }
         if distinct {
             let mut seen = HashSet::new();
@@ -6051,21 +6886,35 @@ impl Eval<'_> {
                         .sum();
                     match i64::try_from(sum) {
                         Ok(sum) => Cell::Int(sum),
-                        Err(_) if result == ty::NUMERIC => Cell::Float(sum as f64),
+                        Err(_) if result != ty::INT8 => {
+                            Cell::Numeric(Dec::new(sum, 0).map_err(|_| out_of_range(ty::INT8))?)
+                        }
                         Err(_) => return Err(out_of_range(ty::INT8)),
                     }
-                } else {
+                } else if present.iter().any(|v| matches!(v, Cell::Float(_))) {
                     Cell::Float(present.iter().filter_map(|v| v.to_float()).sum())
+                } else {
+                    let mut sum = Dec::from_int(0);
+                    for v in &present {
+                        sum = sum.add(v.to_dec().ok_or_else(numeric_overflow)?)?;
+                    }
+                    Cell::Numeric(sum)
                 }
             }
             "avg" => {
                 if present.is_empty() {
                     Cell::Null
-                } else {
+                } else if present.iter().any(|v| matches!(v, Cell::Float(_))) {
                     Cell::Float(
                         present.iter().filter_map(|v| v.to_float()).sum::<f64>()
                             / present.len() as f64,
                     )
+                } else {
+                    let mut sum = Dec::from_int(0);
+                    for v in &present {
+                        sum = sum.add(v.to_dec().ok_or_else(numeric_overflow)?)?;
+                    }
+                    Cell::Numeric(sum.div(Dec::from_int(present.len() as i64))?)
                 }
             }
             "min" | "max" => present
@@ -6132,6 +6981,19 @@ impl Eval<'_> {
     }
 }
 
+/// The first of `rows` of each value of the keys after the first `skip`.
+fn distinct_on_rows(
+    rows: Vec<Row>,
+    keys: Vec<Vec<Cell>>,
+    skip: usize,
+) -> (Vec<Row>, Vec<Vec<Cell>>) {
+    let mut seen = HashSet::new();
+    rows.into_iter()
+        .zip(keys)
+        .filter(|(_, k)| seen.insert(k[skip.min(k.len())..].iter().map(key).collect::<Vec<_>>()))
+        .unzip()
+}
+
 fn distinct(rows: Vec<Row>) -> Vec<Row> {
     let mut seen = HashSet::new();
     rows.into_iter()
@@ -6164,6 +7026,7 @@ fn json(cell: &Cell) -> String {
         Cell::Int(v) => v.to_string(),
         Cell::Float(v) if v.is_finite() => v.to_string(),
         Cell::Float(v) => format!("\"{v}\""),
+        Cell::Numeric(v) => v.to_string(),
         Cell::Bool(v) => v.to_string(),
         Cell::Text(v) => serde_json::Value::String(v.clone()).to_string(),
         Cell::List(values) | Cell::Record(values) => format!(
@@ -6198,6 +7061,24 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
     let null = args.iter().any(Cell::is_null);
     let map_text = |f: &dyn Fn(String) -> String| text(0).map_or(Cell::Null, |t| Cell::Text(f(t)));
     Ok(Some(match name {
+        "coalesce" => args
+            .iter()
+            .find(|a| !a.is_null())
+            .cloned()
+            .unwrap_or(Cell::Null),
+        "format" => match text(0) {
+            Some(template) => Cell::Text(format(&template, &args[1..])?),
+            None => Cell::Null,
+        },
+        "parse_ident" => match text(0) {
+            Some(name) => Cell::List(
+                parse_ident(&name, args.get(1).and_then(Cell::to_bool).unwrap_or(true))?
+                    .into_iter()
+                    .map(Cell::Text)
+                    .collect(),
+            ),
+            None => Cell::Null,
+        },
         "nullif" => match (args.first(), args.get(1)) {
             (Some(a), Some(b)) if compare(a, b) == Some(Ordering::Equal) => Cell::Null,
             (Some(a), _) => a.clone(),
@@ -6612,6 +7493,7 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
         }),
         "abs" => match args.first() {
             Some(Cell::Int(i)) => Cell::Int(i.checked_abs().ok_or_else(|| out_of_range(ty::INT8))?),
+            Some(Cell::Numeric(d)) => Cell::Numeric(d.abs()),
             Some(other) => other
                 .to_float()
                 .map_or(Cell::Null, |f| Cell::Float(f.abs())),
@@ -6622,6 +7504,13 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
                 return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
             }
             (Some(Cell::Int(a)), Some(Cell::Int(b))) => Cell::Int(a.checked_rem(*b).unwrap_or(0)),
+            (
+                Some(a @ (Cell::Int(_) | Cell::Numeric(_))),
+                Some(b @ (Cell::Int(_) | Cell::Numeric(_))),
+            ) => match (a.to_dec(), b.to_dec()) {
+                (Some(x), Some(y)) => Cell::Numeric(x.rem(y)?),
+                _ => Cell::Null,
+            },
             (Some(a), Some(b)) => match (a.to_float(), b.to_float()) {
                 (Some(_), Some(0.0)) => {
                     return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
@@ -6631,6 +7520,22 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
             },
             _ => Cell::Null,
         },
+        "round" | "trunc" | "ceil" | "ceiling" | "floor"
+            if !matches!(types.first(), Some(&ty::FLOAT4 | &ty::FLOAT8)) =>
+        {
+            match args.first().and_then(Cell::to_dec) {
+                Some(d) => {
+                    let digits = int(1).unwrap_or(0);
+                    Cell::Numeric(match name {
+                        "round" => d.round(digits)?,
+                        "trunc" => d.trunc(digits)?,
+                        "ceil" | "ceiling" => d.ceil()?,
+                        _ => d.floor()?,
+                    })
+                }
+                None => Cell::Null,
+            }
+        }
         "round" | "trunc" | "ceil" | "ceiling" | "floor" => {
             match args.first().and_then(Cell::to_float) {
                 Some(f) => {
@@ -6650,6 +7555,568 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
         }
         _ => return Ok(None),
     }))
+}
+
+/// An exact decimal, as PostgreSQL's `numeric`: `mantissa / 10^scale`, whose scale is the
+/// number of digits it is written with after its point. The evaluator holds at most 38 digits
+/// of one, and fails rather than round a value that needs more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Dec {
+    mantissa: i128,
+    scale: u32,
+}
+
+/// The most digits of a decimal of the evaluator.
+const DEC_DIGITS: u32 = 38;
+
+fn numeric_overflow() -> PgError {
+    PgError::new(
+        code::NUMERIC_VALUE_OUT_OF_RANGE,
+        format!(
+            "value overflows numeric format: queries of the system catalogs hold numbers of at most {DEC_DIGITS} digits"
+        ),
+    )
+}
+
+fn pow10(n: u32) -> Result<i128, PgError> {
+    10i128.checked_pow(n).ok_or_else(numeric_overflow)
+}
+
+impl Dec {
+    pub(crate) fn from_int(value: i64) -> Dec {
+        Dec {
+            mantissa: i128::from(value),
+            scale: 0,
+        }
+    }
+
+    fn new(mantissa: i128, scale: u32) -> Result<Dec, PgError> {
+        if scale > DEC_DIGITS || mantissa.unsigned_abs() >= 10u128.pow(DEC_DIGITS) {
+            return Err(numeric_overflow());
+        }
+        Ok(Dec { mantissa, scale })
+    }
+
+    /// A number as PostgreSQL's `numeric_in` reads it: digits, a point and an exponent.
+    pub(crate) fn parse(text: &str) -> Result<Dec, PgError> {
+        let invalid = || {
+            PgError::new(
+                code::INVALID_TEXT_REPRESENTATION,
+                format!("invalid input syntax for type numeric: \"{text}\""),
+            )
+        };
+        let trimmed = text.trim();
+        if [
+            "nan",
+            "infinity",
+            "+infinity",
+            "-infinity",
+            "inf",
+            "+inf",
+            "-inf",
+        ]
+        .contains(&trimmed.to_ascii_lowercase().as_str())
+        {
+            return Err(PgError::unsupported(
+                "special numeric values are not supported in queries of the system catalogs",
+            ));
+        }
+        let (negative, rest) = match trimmed.as_bytes().first() {
+            Some(b'-') => (true, &trimmed[1..]),
+            Some(b'+') => (false, &trimmed[1..]),
+            _ => (false, trimmed),
+        };
+        let (number, exponent) = match rest.find(['e', 'E']) {
+            Some(i) => (
+                &rest[..i],
+                rest[i + 1..].parse::<i64>().map_err(|_| invalid())?,
+            ),
+            None => (rest, 0),
+        };
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        if (whole.is_empty() && fraction.is_empty())
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        let digits = format!("{whole}{fraction}");
+        let digits = digits.trim_start_matches('0');
+        let mut scale = fraction.len() as i64 - exponent;
+        let mut digits = digits.to_string();
+        if scale < 0 {
+            digits.extend(std::iter::repeat_n(
+                '0',
+                usize::try_from(-scale).unwrap_or(0),
+            ));
+            scale = 0;
+        }
+        if digits.len() > DEC_DIGITS as usize || scale > i64::from(DEC_DIGITS) {
+            return Err(numeric_overflow());
+        }
+        let mantissa: i128 = if digits.is_empty() {
+            0
+        } else {
+            digits.parse().map_err(|_| invalid())?
+        };
+        Dec::new(
+            if negative { -mantissa } else { mantissa },
+            u32::try_from(scale).map_err(|_| numeric_overflow())?,
+        )
+    }
+
+    /// A `float8` as `numeric`, by the digits that write it.
+    pub(crate) fn from_float(value: f64) -> Result<Dec, PgError> {
+        if !value.is_finite() {
+            return Err(PgError::unsupported(
+                "special numeric values are not supported in queries of the system catalogs",
+            ));
+        }
+        Dec::parse(&format!("{value}"))
+    }
+
+    pub(crate) fn to_f64(self) -> f64 {
+        self.to_string().parse().unwrap_or(f64::NAN)
+    }
+
+    /// The value, rounded half away from zero to an integer, if it fits an `int8`.
+    pub(crate) fn to_i64(self) -> Option<i64> {
+        let rounded = self.round(0).ok()?;
+        i64::try_from(rounded.mantissa).ok()
+    }
+
+    fn rescale(self, scale: u32) -> Result<Dec, PgError> {
+        if scale >= self.scale {
+            Dec::new(
+                self.mantissa
+                    .checked_mul(pow10(scale - self.scale)?)
+                    .ok_or_else(numeric_overflow)?,
+                scale,
+            )
+        } else {
+            self.round(i64::from(scale))
+        }
+    }
+
+    pub(crate) fn add(self, other: Dec) -> Result<Dec, PgError> {
+        let scale = self.scale.max(other.scale);
+        let (a, b) = (self.rescale(scale)?, other.rescale(scale)?);
+        Dec::new(
+            a.mantissa
+                .checked_add(b.mantissa)
+                .ok_or_else(numeric_overflow)?,
+            scale,
+        )
+    }
+
+    pub(crate) fn neg(self) -> Dec {
+        Dec {
+            mantissa: -self.mantissa,
+            scale: self.scale,
+        }
+    }
+
+    pub(crate) fn abs(self) -> Dec {
+        Dec {
+            mantissa: self.mantissa.abs(),
+            scale: self.scale,
+        }
+    }
+
+    pub(crate) fn mul(self, other: Dec) -> Result<Dec, PgError> {
+        Dec::new(
+            self.mantissa
+                .checked_mul(other.mantissa)
+                .ok_or_else(numeric_overflow)?,
+            self.scale + other.scale,
+        )
+    }
+
+    /// The weight of the leading base-10000 digit of PostgreSQL's representation, and the
+    /// digit.
+    fn weight(self) -> (i64, i128) {
+        if self.mantissa == 0 {
+            return (0, 0);
+        }
+        let digits = self.mantissa.unsigned_abs().to_string();
+        let exponent = digits.len() as i64 - 1 - i64::from(self.scale);
+        let weight = exponent.div_euclid(4);
+        let lead = usize::try_from(exponent - 4 * weight + 1).unwrap_or(1);
+        let first = digits[..lead.min(digits.len())]
+            .parse::<i128>()
+            .unwrap_or(0)
+            * 10i128.pow(u32::try_from(lead.saturating_sub(digits.len())).unwrap_or(0));
+        (weight, first)
+    }
+
+    /// `self / other`, with the scale PostgreSQL's `select_div_scale` gives a quotient.
+    pub(crate) fn div(self, other: Dec) -> Result<Dec, PgError> {
+        if other.mantissa == 0 {
+            return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
+        }
+        let (w1, f1) = self.weight();
+        let (w2, f2) = other.weight();
+        let mut qweight = w1 - w2;
+        if f1 <= f2 {
+            qweight -= 1;
+        }
+        let scale = (16 - qweight * 4)
+            .max(i64::from(self.scale))
+            .max(i64::from(other.scale))
+            .clamp(0, 1000);
+        let scale = u32::try_from(scale).map_err(|_| numeric_overflow())?;
+        // self / other = (m1 * 10^(scale + s2 - s1)) / m2 / 10^scale.
+        let shift = i64::from(scale) + i64::from(other.scale) - i64::from(self.scale);
+        let (numerator, denominator) = if shift >= 0 {
+            (
+                self.mantissa
+                    .checked_mul(pow10(
+                        u32::try_from(shift).map_err(|_| numeric_overflow())?,
+                    )?)
+                    .ok_or_else(numeric_overflow)?,
+                other.mantissa,
+            )
+        } else {
+            (
+                self.mantissa,
+                other
+                    .mantissa
+                    .checked_mul(pow10(
+                        u32::try_from(-shift).map_err(|_| numeric_overflow())?,
+                    )?)
+                    .ok_or_else(numeric_overflow)?,
+            )
+        };
+        Dec::new(divide_rounded(numerator, denominator), scale)
+    }
+
+    /// The remainder of `self / other` truncated, as PostgreSQL's `numeric_mod`.
+    pub(crate) fn rem(self, other: Dec) -> Result<Dec, PgError> {
+        if other.mantissa == 0 {
+            return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
+        }
+        let scale = self.scale.max(other.scale);
+        let (a, b) = (self.rescale(scale)?, other.rescale(scale)?);
+        Dec::new(a.mantissa % b.mantissa, scale)
+    }
+
+    /// The value rounded half away from zero to `digits` after its point.
+    pub(crate) fn round(self, digits: i64) -> Result<Dec, PgError> {
+        self.to_digits(digits, |q, r, d| {
+            if 2 * r.unsigned_abs() >= d.unsigned_abs() {
+                q + if r < 0 { -1 } else { 1 }
+            } else {
+                q
+            }
+        })
+    }
+
+    pub(crate) fn trunc(self, digits: i64) -> Result<Dec, PgError> {
+        self.to_digits(digits, |q, _, _| q)
+    }
+
+    pub(crate) fn floor(self) -> Result<Dec, PgError> {
+        self.to_digits(0, |q, r, _| if r < 0 { q - 1 } else { q })
+    }
+
+    pub(crate) fn ceil(self) -> Result<Dec, PgError> {
+        self.to_digits(0, |q, r, _| if r > 0 { q + 1 } else { q })
+    }
+
+    /// The value with `digits` digits after its point (none, and zeros before it, if
+    /// negative), its quotient adjusted by `adjust` from the remainder of what is cut.
+    fn to_digits(
+        self,
+        digits: i64,
+        adjust: impl Fn(i128, i128, i128) -> i128,
+    ) -> Result<Dec, PgError> {
+        let digits = digits.clamp(-i64::from(DEC_DIGITS), i64::from(DEC_DIGITS));
+        let scale = u32::try_from(digits.max(0)).unwrap_or(0);
+        if digits >= i64::from(self.scale) {
+            return self.rescale(scale);
+        }
+        let cut = u32::try_from(i64::from(self.scale) - digits).unwrap_or(0);
+        if cut > DEC_DIGITS {
+            return Ok(Dec { mantissa: 0, scale });
+        }
+        let divisor = pow10(cut)?;
+        let q = self.mantissa / divisor;
+        let r = self.mantissa % divisor;
+        let q = adjust(q, r, divisor);
+        let restore = u32::try_from((-digits).max(0)).unwrap_or(0);
+        Dec::new(
+            q.checked_mul(pow10(restore)?)
+                .ok_or_else(numeric_overflow)?,
+            scale,
+        )
+    }
+
+    /// The value without the zeros that end its fraction, as values that compare equal have.
+    fn normalized(self) -> Dec {
+        let mut out = self;
+        while out.scale > 0 && out.mantissa % 10 == 0 {
+            out.mantissa /= 10;
+            out.scale -= 1;
+        }
+        out
+    }
+
+    pub(crate) fn cmp(self, other: Dec) -> Ordering {
+        let int = |d: Dec| d.mantissa / 10i128.pow(d.scale);
+        let frac =
+            |d: Dec, scale: u32| (d.mantissa % 10i128.pow(d.scale)) * 10i128.pow(scale - d.scale);
+        match int(self).cmp(&int(other)) {
+            Ordering::Equal => {
+                let scale = self.scale.max(other.scale);
+                frac(self, scale).cmp(&frac(other, scale))
+            }
+            other => other,
+        }
+    }
+}
+
+/// `n / d` rounded half away from zero.
+fn divide_rounded(n: i128, d: i128) -> i128 {
+    let q = n / d;
+    let r = n % d;
+    if 2 * r.unsigned_abs() >= d.unsigned_abs() {
+        if (n < 0) == (d < 0) { q + 1 } else { q - 1 }
+    } else {
+        q
+    }
+}
+
+impl std::fmt::Display for Dec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let digits = self.mantissa.unsigned_abs().to_string();
+        let scale = self.scale as usize;
+        let digits = if digits.len() <= scale {
+            format!("{}{digits}", "0".repeat(scale + 1 - digits.len()))
+        } else {
+            digits
+        };
+        let (whole, fraction) = digits.split_at(digits.len() - scale);
+        if self.mantissa < 0 {
+            f.write_str("-")?;
+        }
+        f.write_str(whole)?;
+        if scale > 0 {
+            write!(f, ".{fraction}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A `numeric` written out in digits, as a value.
+pub(crate) fn numeric(text: &str) -> Result<Cell, PgError> {
+    Ok(Cell::Numeric(Dec::parse(text)?))
+}
+
+/// PostgreSQL's `format`: `template` with its `%s`, `%I`, `%L` and `%%` replaced, each of
+/// them with an optional position (`%2$s`), the flag `-` and a width.
+fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
+    let invalid = |message: &str| PgError::new(code::INVALID_PARAMETER_VALUE, message.to_string());
+    let too_few = || invalid("too few arguments for format()");
+    let mut out = String::new();
+    let mut chars = template.chars().peekable();
+    let mut next = 0usize;
+    // A number of the template, as a position or a width.
+    let number =
+        |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Result<Option<usize>, PgError> {
+            let mut digits = String::new();
+            while let Some(c) = chars.peek().copied().filter(char::is_ascii_digit) {
+                digits.push(c);
+                chars.next();
+            }
+            if digits.is_empty() {
+                return Ok(None);
+            }
+            digits
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n <= i32::MAX as usize)
+                .map(Some)
+                .ok_or_else(|| invalid("number is out of range"))
+        };
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+        // An argument's position, `n$`.
+        let mut position = None;
+        let mut width: Option<i64> = None;
+        let mut left = false;
+        let first = number(&mut chars)?;
+        if first.is_some() && chars.peek() == Some(&'$') {
+            chars.next();
+            position = first;
+            if position == Some(0) {
+                return Err(invalid(
+                    "format specifies argument 0, but arguments are numbered from 1",
+                ));
+            }
+        } else if let Some(w) = first {
+            width = Some(w as i64);
+        }
+        if width.is_none() {
+            while chars.peek() == Some(&'-') {
+                chars.next();
+                left = true;
+            }
+            if chars.peek() == Some(&'*') {
+                chars.next();
+                let index = match number(&mut chars)? {
+                    Some(n) if chars.peek() == Some(&'$') => {
+                        chars.next();
+                        n.checked_sub(1).ok_or_else(|| {
+                            invalid(
+                                "format specifies argument 0, but arguments are numbered from 1",
+                            )
+                        })?
+                    }
+                    Some(_) => return Err(invalid("unterminated format() type specifier")),
+                    None => {
+                        next += 1;
+                        next - 1
+                    }
+                };
+                let value = args.get(index).ok_or_else(too_few)?;
+                width = match value {
+                    Cell::Null => None,
+                    v => Some(
+                        v.to_int()
+                            .ok_or_else(|| invalid("width argument is not an integer"))?,
+                    ),
+                };
+            } else if let Some(w) = number(&mut chars)? {
+                width = Some(w as i64);
+            }
+        }
+        let index = match position {
+            Some(p) => p - 1,
+            None => {
+                next += 1;
+                next - 1
+            }
+        };
+        let kind = chars
+            .next()
+            .ok_or_else(|| invalid("unterminated format() type specifier"))?;
+        let value = args.get(index).ok_or_else(too_few)?;
+        let text = match kind {
+            's' => value.to_text().unwrap_or_default(),
+            'I' => quote_ident(&value.to_text().ok_or_else(|| {
+                PgError::new(
+                    "22004",
+                    "null values cannot be formatted as an SQL identifier",
+                )
+            })?),
+            'L' => value
+                .to_text()
+                .map_or_else(|| "NULL".to_string(), |t| quote_literal(&t)),
+            other => {
+                return Err(invalid(&format!(
+                    "unrecognized format() type specifier \"{other}\""
+                )));
+            }
+        };
+        if position.is_some() {
+            next = index + 1;
+        }
+        let (left, width) = match width {
+            Some(w) if w < 0 => (true, w.unsigned_abs() as usize),
+            Some(w) => (left, w as usize),
+            None => (left, 0),
+        };
+        let pad = width.saturating_sub(text.chars().count());
+        if pad > 1 << 24 {
+            return Err(PgError::new("54000", "requested length too large"));
+        }
+        if left {
+            out.push_str(&text);
+            out.extend(std::iter::repeat_n(' ', pad));
+        } else {
+            out.extend(std::iter::repeat_n(' ', pad));
+            out.push_str(&text);
+        }
+    }
+    Ok(out)
+}
+
+/// PostgreSQL's `parse_ident`: the parts of a qualified name, unquoted, and lowercased unless
+/// quoted; if not `strict`, what follows a valid name is ignored.
+fn parse_ident(text: &str, strict: bool) -> Result<Vec<String>, PgError> {
+    let invalid = |detail: &str| {
+        let mut error = PgError::new(
+            code::INVALID_PARAMETER_VALUE,
+            format!("string is not a valid identifier: \"{text}\""),
+        );
+        error.detail = Some(detail.to_string());
+        error
+    };
+    let mut parts = Vec::new();
+    let mut chars = text.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut part = String::new();
+        match chars.peek().copied() {
+            Some('"') => {
+                chars.next();
+                loop {
+                    match chars.next() {
+                        Some('"') if chars.peek() == Some(&'"') => {
+                            chars.next();
+                            part.push('"');
+                        }
+                        Some('"') => break,
+                        Some(c) => part.push(c),
+                        None => return Err(invalid("String has unclosed double quotes.")),
+                    }
+                }
+                if part.is_empty() {
+                    return Err(invalid("Quoted identifier must not be empty."));
+                }
+            }
+            Some(c) if c.is_alphabetic() || c == '_' => {
+                while let Some(c) = chars
+                    .peek()
+                    .copied()
+                    .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                {
+                    part.extend(c.to_lowercase());
+                    chars.next();
+                }
+            }
+            _ => {
+                return Err(invalid(if parts.is_empty() {
+                    "No valid identifier before \".\"."
+                } else {
+                    "No valid identifier after \".\"."
+                }));
+            }
+        }
+        parts.push(part);
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.peek() {
+            Some('.') => {
+                chars.next();
+            }
+            None => break,
+            Some(_) if strict => return Err(invalid("")),
+            Some(_) => break,
+        }
+    }
+    Ok(parts)
 }
 
 /// `name` quoted as an identifier if PostgreSQL would need it to be.
@@ -6768,6 +8235,7 @@ pub(crate) enum Reference {
 /// Calls `f` with each relation and function that `query` names, by PostgreSQL's rules for
 /// identifiers.
 pub(crate) fn references(query: &Query, f: &mut dyn FnMut(Reference)) {
+    #[recursive::recursive]
     fn walk_query(query: &Query, f: &mut dyn FnMut(Reference)) {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
@@ -6783,6 +8251,7 @@ pub(crate) fn references(query: &Query, f: &mut dyn FnMut(Reference)) {
             }
         }
     }
+    #[recursive::recursive]
     fn walk_set(body: &SetExpr, f: &mut dyn FnMut(Reference)) {
         match body {
             SetExpr::Select(select) => {
@@ -6872,6 +8341,7 @@ pub(crate) fn references(query: &Query, f: &mut dyn FnMut(Reference)) {
             _ => {}
         }
     }
+    #[recursive::recursive]
     fn walk_expr(e: &Expr, f: &mut dyn FnMut(Reference)) {
         match e {
             Expr::Function(function) => {
@@ -6968,6 +8438,7 @@ mod tests {
                 _ => "e",
             };
             Some(RelationRef {
+                oid: 1,
                 schema: "pg_catalog",
                 name,
                 columns,
@@ -7180,7 +8651,6 @@ mod tests {
     fn unsupported_sql_is_rejected_rather_than_answered() {
         for sql in [
             "SELECT name INTO TEMP copy FROM t",
-            "SELECT DISTINCT ON (kind) name FROM t",
             "SELECT name FROM t FOR UPDATE",
             "SELECT name FROM t FETCH FIRST 1 ROW WITH TIES",
             "SELECT sum(id) OVER (ORDER BY id) FROM t",
@@ -7370,6 +8840,20 @@ mod tests {
     }
 
     #[test]
+    fn relations_joined_to_no_rows_are_not_read() {
+        let source = fixture();
+        let query = parse(
+            "SELECT u.note FROM t, u, t AS t2 WHERE t.name = 'none' AND u.t_id = t.id AND t2.id = u.t_id",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert!(run(&query, &bound, &source, &[]).unwrap().is_empty());
+        let scans = source.scans.borrow();
+        assert_eq!(scans.len(), 1, "{scans:?}");
+        assert_eq!(scans[0].0, "t");
+    }
+
+    #[test]
     fn arrays_parse_as_postgresql_writes_them() {
         assert_eq!(
             parse_array("{a,\"b c\",NULL,\"x\\\"y\"}").unwrap(),
@@ -7382,5 +8866,337 @@ mod tests {
                 text("{\"a b\"}")
             ]]
         );
+    }
+
+    #[test]
+    fn numeric_is_exact() {
+        let num = |v: &str| Cell::Numeric(Dec::parse(v).unwrap());
+        assert_eq!(
+            rows(
+                "SELECT 0.1::numeric + 0.2::numeric = 0.3::numeric, 0.1 + 0.2, \
+                 9007199254740993.0 = 9007199254740992.0, 1.0 / 3, avg(x), round(2.5), \
+                 round(-2.5), round(1234.5678, -2), trunc(1.29, 1), 7.5 % 2, sum(x) \
+                 FROM (VALUES (1), (2)) v(x)",
+                &[]
+            ),
+            vec![vec![
+                Cell::Bool(true),
+                num("0.3"),
+                Cell::Bool(false),
+                num("0.33333333333333333333"),
+                num("1.5000000000000000"),
+                num("3"),
+                num("-3"),
+                num("1200"),
+                num("1.2"),
+                num("1.5"),
+                Cell::Int(3),
+            ]]
+        );
+        assert_eq!(num("0.30").to_text().unwrap(), "0.30");
+        assert_eq!(error("SELECT 1.0 / 0"), code::DIVISION_BY_ZERO);
+        assert_eq!(
+            error("SELECT 99999999999999999999999999999999999999.0 * 10"),
+            code::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+    }
+
+    #[test]
+    fn format_writes_strings_identifiers_and_literals() {
+        assert_eq!(
+            rows(
+                "SELECT format('%s|%I|%L|%%|%2$s|%-5s|', 'a b', 'Ab', E'o''k\\\\', 'x'), \
+                 format('%L', NULL), format('%I.%I', 'public', 'My T'), format('\"%s\".\"%s\"', 'a', 'b'), \
+                 format('%s', NULL), format(NULL), format('%3s|', 'a'), format('%s %s', 1, true)",
+                &[]
+            ),
+            vec![vec![
+                text("a b|\"Ab\"|E'o''k\\\\'|%|Ab|o'k\\ |"),
+                text("NULL"),
+                text("public.\"My T\""),
+                text("\"a\".\"b\""),
+                text(""),
+                Cell::Null,
+                text("  a|"),
+                text("1 t"),
+            ]]
+        );
+        assert_eq!(
+            error("SELECT format('%s %s', 'a')"),
+            code::INVALID_PARAMETER_VALUE
+        );
+        assert_eq!(error("SELECT format('%I', NULL)"), "22004");
+        assert_eq!(
+            error("SELECT format('%x', 1)"),
+            code::INVALID_PARAMETER_VALUE
+        );
+        // Metabase's columns of a table.
+        assert_eq!(
+            rows(
+                "SELECT FORMAT('%s', t.name) AS a, FORMAT('\"%s\".\"%s\"', 'public', t.name) AS b \
+                 FROM t WHERE t.id = 1",
+                &[]
+            ),
+            vec![vec![text("a"), text("\"public\".\"a\"")]]
+        );
+    }
+
+    #[test]
+    fn parse_ident_splits_qualified_names() {
+        assert_eq!(
+            rows(
+                "SELECT parse_ident('  \"SomeSchema\" . someTable '), parse_ident('a.b c', false)",
+                &[]
+            ),
+            vec![vec![
+                Cell::List(vec![text("SomeSchema"), text("sometable")]),
+                Cell::List(vec![text("a"), text("b")]),
+            ]]
+        );
+        assert_eq!(
+            error("SELECT parse_ident('a.')"),
+            code::INVALID_PARAMETER_VALUE
+        );
+        assert_eq!(
+            error("SELECT parse_ident('a b')"),
+            code::INVALID_PARAMETER_VALUE
+        );
+    }
+
+    #[test]
+    fn functions_of_one_value_are_relations_of_one_row() {
+        // Grafana's schemas of the search path.
+        assert_eq!(
+            rows(
+                "SELECT CASE WHEN trim(s[i]) = '\"$user\"' THEN 'me' ELSE trim(s[i]) END \
+                 FROM generate_series(array_lower(string_to_array('\"$user\", public', ','), 1), \
+                 array_upper(string_to_array('\"$user\", public', ','), 1)) AS i, \
+                 string_to_array('\"$user\", public', ',') s ORDER BY 1",
+                &[]
+            ),
+            vec![vec![text("me")], vec![text("public")]]
+        );
+        assert_eq!(
+            rows("SELECT x, y.y FROM lower('AB') x, lower('C') y", &[]),
+            vec![vec![text("ab"), text("c")]]
+        );
+        assert_eq!(
+            rows("SELECT * FROM answer()", &[]),
+            vec![vec![Cell::Int(42)]]
+        );
+        assert_eq!(error("SELECT * FROM nope()"), code::UNDEFINED_FUNCTION);
+        assert_eq!(error("SELECT * FROM count(1)"), "42803");
+    }
+
+    #[test]
+    fn incompatible_types_and_signatures_are_errors() {
+        assert_eq!(
+            error("SELECT true UNION ALL SELECT 'x'::text"),
+            code::DATATYPE_MISMATCH
+        );
+        assert_eq!(error("SELECT true = 123"), code::UNDEFINED_FUNCTION);
+        assert_eq!(error("SELECT lower(1, 2)"), code::UNDEFINED_FUNCTION);
+        assert_eq!(error("SELECT lower(1)"), code::UNDEFINED_FUNCTION);
+        assert_eq!(error("SELECT left('abc')"), code::UNDEFINED_FUNCTION);
+        assert_eq!(
+            error("SELECT CASE WHEN true THEN 1 ELSE 'x'::text END"),
+            code::DATATYPE_MISMATCH
+        );
+        assert_eq!(error("SELECT 1 IN ('a'::text)"), code::UNDEFINED_FUNCTION);
+        // Untyped literals and nulls take the type of the other branch, and each branch's
+        // values are of the result's type.
+        assert_eq!(
+            types("SELECT NULL UNION ALL SELECT id FROM t"),
+            vec![ty::INT4]
+        );
+        assert_eq!(
+            rows("SELECT 1 UNION ALL SELECT 2.5 UNION ALL SELECT NULL", &[]),
+            vec![
+                vec![Cell::Numeric(Dec::from_int(1))],
+                vec![Cell::Numeric(Dec::parse("2.5").unwrap())],
+                vec![Cell::Null],
+            ]
+        );
+        assert_eq!(
+            rows("SELECT 'a' UNION SELECT name FROM t WHERE id = 1", &[]),
+            vec![vec![text("a")]]
+        );
+    }
+
+    #[test]
+    fn limits_are_integers_or_errors() {
+        assert_eq!(
+            rows("SELECT id FROM t ORDER BY id LIMIT 3 / 2", &[]).len(),
+            1
+        );
+        assert_eq!(rows("SELECT id FROM t LIMIT NULL", &[]).len(), 3);
+        assert_eq!(
+            error("SELECT id FROM t LIMIT 'not an integer'"),
+            code::INVALID_TEXT_REPRESENTATION
+        );
+    }
+
+    #[test]
+    fn distinct_on_keeps_the_first_row_of_each_value() {
+        assert_eq!(
+            rows(
+                "SELECT DISTINCT ON (kind) kind, id FROM t ORDER BY kind, id DESC",
+                &[]
+            ),
+            vec![vec![text("r"), Cell::Int(3)], vec![text("v"), Cell::Int(2)]]
+        );
+        assert_eq!(
+            rows("SELECT DISTINCT ON (1) kind FROM t ORDER BY 1", &[]),
+            vec![vec![text("r")], vec![text("v")]]
+        );
+        assert_eq!(
+            error("SELECT DISTINCT ON (kind) kind, id FROM t ORDER BY id"),
+            "42P10"
+        );
+    }
+
+    #[test]
+    fn windows_read_the_groups_having_keeps() {
+        assert_eq!(
+            rows(
+                "SELECT k, row_number() OVER (ORDER BY k) FROM (VALUES (1), (2)) v(k) \
+                 GROUP BY k HAVING k > 1",
+                &[]
+            ),
+            vec![vec![Cell::Int(2), Cell::Int(1)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT k, sum(count(*)) OVER () FROM (VALUES (1), (2), (3)) v(k) GROUP BY k ORDER BY k",
+                &[]
+            ),
+            vec![
+                vec![Cell::Int(1), Cell::Int(3)],
+                vec![Cell::Int(2), Cell::Int(3)],
+                vec![Cell::Int(3), Cell::Int(3)],
+            ]
+        );
+    }
+
+    #[test]
+    fn full_joins_using_merge_their_keys() {
+        assert_eq!(
+            rows(
+                "SELECT k, a.k, b.k FROM (VALUES (1)) a(k) FULL JOIN (VALUES (2)) b(k) USING (k) \
+                 ORDER BY 1",
+                &[]
+            ),
+            vec![
+                vec![Cell::Int(1), Cell::Int(1), Cell::Null],
+                vec![Cell::Int(2), Cell::Null, Cell::Int(2)],
+            ]
+        );
+        assert_eq!(
+            rows(
+                "SELECT * FROM (VALUES (1)) a(k) RIGHT JOIN (VALUES (2)) b(k) USING (k)",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)]]
+        );
+    }
+
+    #[test]
+    fn exists_does_not_evaluate_its_select_list() {
+        assert_eq!(
+            rows(
+                "SELECT EXISTS (SELECT 1 / 0 FROM t), EXISTS (SELECT 1 FROM e)",
+                &[]
+            ),
+            vec![vec![Cell::Bool(true), Cell::Bool(false)]]
+        );
+    }
+
+    #[test]
+    fn a_value_named_twice_is_read_once() {
+        assert_eq!(rows("SELECT id FROM t WHERE id IN (1, 1)", &[]).len(), 1);
+        let query = parse("SELECT id FROM t WHERE id IN (1, 1, 2)").unwrap();
+        let source = fixture();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        run(&query, &bound, &source, &[]).unwrap();
+        assert_eq!(
+            source.scans.borrow()[0].1.values(0).unwrap(),
+            &[Cell::Int(1), Cell::Int(2)]
+        );
+    }
+
+    #[test]
+    fn long_chains_of_operators_are_evaluated_or_refused_before_they_are_built() {
+        let chain = |n: usize| format!("SELECT {}1 FROM t WHERE id = 1", "1+".repeat(n));
+        assert_eq!(rows(&chain(1500), &[]), vec![vec![Cell::Int(1501)]]);
+        assert_eq!(error(&chain(100_000)), "54001");
+        let any = |n: usize| {
+            format!(
+                "SELECT count(*) FROM t WHERE {}",
+                vec!["id = 1"; n].join(" OR ")
+            )
+        };
+        assert_eq!(rows(&any(600), &[]), vec![vec![Cell::Int(1)]]);
+        let unions = |n: usize| vec!["SELECT id FROM t"; n].join(" UNION ALL ");
+        assert_eq!(
+            rows(&format!("SELECT count(*) FROM ({}) u", unions(500)), &[]).len(),
+            1
+        );
+        assert_eq!(error(&unions(5000)), "54001");
+    }
+
+    #[test]
+    fn conditions_on_the_nullable_side_of_outer_joins_filter_after_the_join() {
+        assert_eq!(
+            rows(
+                "SELECT t.id FROM t LEFT JOIN u ON u.t_id = t.id WHERE u.note IS NULL ORDER BY 1",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)], vec![Cell::Int(3)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT t.id, u.note FROM t LEFT JOIN u ON u.t_id = t.id WHERE u.note = 'x'",
+                &[]
+            ),
+            vec![vec![Cell::Int(1), text("x")]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT count(*) FROM t JOIN u ON u.t_id = t.id WHERE u.t_id IN (1, 1)",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT count(*) FROM u RIGHT JOIN t ON u.t_id = t.id WHERE t.id IN (1, 2, 2)",
+                &[]
+            ),
+            vec![vec![Cell::Int(3)]]
+        );
+    }
+
+    #[test]
+    fn an_offset_goes_with_fetch_first() {
+        assert_eq!(
+            rows(
+                "SELECT id FROM t ORDER BY id OFFSET 1 ROWS FETCH NEXT 1 ROW ONLY",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)]]
+        );
+        assert_eq!(
+            error("SELECT id FROM t LIMIT 1 FETCH FIRST 1 ROW ONLY"),
+            code::SYNTAX_ERROR
+        );
+    }
+
+    #[test]
+    fn tables_of_the_catalog_have_their_oid() {
+        assert_eq!(
+            rows("SELECT tableoid, id FROM t WHERE id = 1", &[]),
+            vec![vec![Cell::Int(1), Cell::Int(1)]]
+        );
+        assert_eq!(types("SELECT * FROM t").len(), 3);
     }
 }

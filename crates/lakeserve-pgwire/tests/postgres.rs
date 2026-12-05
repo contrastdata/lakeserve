@@ -2222,6 +2222,188 @@ fn primary_keys_are_constraints_and_indexes_of_the_catalog() {
 }
 
 #[test]
+fn an_index_is_found_wherever_the_catalog_tells_of_it() {
+    with_client(|client| async move {
+        client
+            .batch_execute("CREATE TABLE gprobe (id INT NOT NULL)")
+            .await
+            .unwrap();
+        client
+            .batch_execute("ALTER TABLE gprobe SET IDENTIFIER FIELDS id")
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT relkind FROM pg_catalog.pg_class WHERE relname = 'gprobe_pkey'",
+                vec![texts(&["i"])],
+            ),
+            (
+                "SELECT 'gprobe_pkey'::regclass::text, 'public.gprobe_pkey'::regclass::oid = \
+                 (SELECT indexrelid FROM pg_catalog.pg_index WHERE indrelid = 'gprobe'::regclass)",
+                vec![texts(&["gprobe_pkey", "t"])],
+            ),
+            (
+                "SELECT hasindexes FROM pg_catalog.pg_tables WHERE tablename = 'gprobe'",
+                vec![texts(&["t"])],
+            ),
+            (
+                "SELECT relname FROM pg_catalog.pg_class \
+                 WHERE relkind = 'i' AND relnamespace = 'public'::regnamespace",
+                vec![texts(&["gprobe_pkey"])],
+            ),
+            (
+                "SELECT indexname FROM pg_catalog.pg_indexes WHERE tablename = 'gprobe'",
+                vec![texts(&["gprobe_pkey"])],
+            ),
+        ] {
+            assert_eq!(simple_rows(&client, sql).await, expected, "{sql}");
+        }
+        // An index outside the search path is named with its schema, as its table is.
+        for sql in [
+            "CREATE SCHEMA elsewhere",
+            "CREATE TABLE elsewhere.gprobe (id INT NOT NULL)",
+            "ALTER TABLE elsewhere.gprobe SET IDENTIFIER FIELDS id",
+        ] {
+            client.batch_execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT indrelid::regclass::text, indexrelid::regclass::text, \
+                 indexrelid = 'elsewhere.gprobe_pkey'::regclass \
+                 FROM pg_catalog.pg_index WHERE indrelid = 'elsewhere.gprobe'::regclass",
+            )
+            .await,
+            vec![texts(&["elsewhere.gprobe", "elsewhere.gprobe_pkey", "t"])]
+        );
+    });
+}
+
+#[test]
+fn queries_of_bi_tools_and_drivers_are_answered_as_postgresql_answers_them() {
+    with_client(|client| async move {
+        client
+            .batch_execute("CREATE TABLE gtable (id INT)")
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            // Metabase names and quotes with format().
+            (
+                "SELECT format('%I.%I', 'public', 'Mixed Case'), format('%L', 'it''s'), \
+                 format('%s-%s', 1, NULL), format('%2$s %1$s|%-4s|', 'a', 'b')",
+                vec![texts(&[
+                    "public.\"Mixed Case\"",
+                    "'it''s'",
+                    "1-",
+                    "b a|b   |",
+                ])],
+            ),
+            (
+                "SELECT parse_ident('public.\"Mixed Case\"')",
+                vec![texts(&["{public,\"Mixed Case\"}"])],
+            ),
+            // Grafana's query builder lists the tables of the search path.
+            (
+                "select quote_ident(table_name) as \"table\" from information_schema.tables \
+                 where quote_ident(table_schema) not in ('information_schema', 'pg_catalog', \
+                 '_timescaledb_cache', '_timescaledb_catalog', '_timescaledb_internal', \
+                 '_timescaledb_config', 'timescaledb_information', 'timescaledb_experimental') \
+                 and table_type = 'BASE TABLE' and quote_ident(table_schema) IN (SELECT CASE \
+                 WHEN trim(s[i]) = '\"$user\"' THEN user ELSE trim(s[i]) END FROM \
+                 generate_series(array_lower(string_to_array(current_setting('search_path'),','),1), \
+                 array_upper(string_to_array(current_setting('search_path'),','),1)) as i, \
+                 string_to_array(current_setting('search_path'),',') s)",
+                vec![texts(&["gtable"])],
+            ),
+            // pgAdmin's first statement.
+            (
+                "SELECT set_config('bytea_output','hex',false) FROM pg_show_all_settings() \
+                 WHERE name = 'bytea_output'",
+                vec![texts(&["hex"])],
+            ),
+            // pgjdbc's getSQLKeywords.
+            (
+                "SELECT count(*), count(*) FILTER (WHERE catcode = 'R') FROM pg_catalog.pg_get_keywords()",
+                vec![texts(&["471", "78"])],
+            ),
+            // SQLAlchemy and DBeaver read settings the server does not have.
+            (
+                "SELECT current_setting('max_index_keys'), \
+                 (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'default_table_access_method')",
+                vec![texts(&["32", "heap"])],
+            ),
+            // DBeaver's navigator reads catalogs that have nothing to tell.
+            (
+                "SELECT (SELECT count(*) FROM pg_catalog.pg_aggregate), \
+                 (SELECT count(*) FROM pg_catalog.pg_conversion), \
+                 (SELECT count(*) FROM pg_catalog.pg_subscription WHERE subenabled), \
+                 pg_catalog.pg_stat_get_numscans('gtable'::regclass)",
+                vec![texts(&["0", "0", "0", "0"])],
+            ),
+            (
+                "SELECT DISTINCT ON (nspname = 'public') nspname = 'public', nspname \
+                 FROM pg_catalog.pg_namespace \
+                 WHERE nspname IN ('public', 'pg_catalog', 'information_schema') \
+                 ORDER BY nspname = 'public', nspname DESC",
+                vec![texts(&["f", "pg_catalog"]), texts(&["t", "public"])],
+            ),
+        ] {
+            assert_eq!(simple_rows(&client, sql).await, expected, "{sql}");
+        }
+        assert_eq!(
+            fails(&client, "SELECT * FROM pg_catalog.pg_class, count(1)").await,
+            SqlState::GROUPING_ERROR
+        );
+        assert_eq!(
+            fails(
+                &client,
+                "SELECT oid FROM pg_catalog.pg_class UNION SELECT 'a'::text"
+            )
+            .await,
+            SqlState::DATATYPE_MISMATCH
+        );
+    });
+}
+
+#[test]
+fn regprocedure_names_functions_by_their_signatures() {
+    with_client(|client| async move {
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT 'int4in(cstring)'::regprocedure::text, \
+                 'pg_catalog.numeric_in(cstring, oid, integer)'::regprocedure::oid, \
+                 1701::regprocedure::text, \
+                 pg_catalog.to_regprocedure('int4in(text)') IS NULL",
+            )
+            .await,
+            vec![texts(&[
+                "int4in(cstring)",
+                "1701",
+                "numeric_in(cstring,oid,integer)",
+                "t"
+            ])]
+        );
+        for (sql, state) in [
+            (
+                "SELECT 'int4in'::regprocedure",
+                SqlState::INVALID_TEXT_REPRESENTATION,
+            ),
+            (
+                "SELECT 'int4in(integer)'::regprocedure",
+                SqlState::UNDEFINED_FUNCTION,
+            ),
+            (
+                "SELECT 'int4in(nosuchtype)'::regprocedure",
+                SqlState::UNDEFINED_OBJECT,
+            ),
+        ] {
+            assert_eq!(fails(&client, sql).await, state, "{sql}");
+        }
+    });
+}
+
+#[test]
 fn a_temporary_view_has_an_oid_of_its_own() {
     with_client(|client| async move {
         client
