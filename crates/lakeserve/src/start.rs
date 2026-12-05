@@ -2,12 +2,11 @@
 //! directory, its tables in Iceberg there, and the web UI on a local address.
 
 use std::error::Error;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use lakeserve_spark_connect::auth::Password;
+use lakeserve_spark_connect::auth::{Password, write_password_files};
 
 use crate::cli::{CoordinatorArgs, StartArgs};
 use crate::config::Config;
@@ -159,9 +158,10 @@ pub(crate) fn ensure_password(
     Ok(Some(file))
 }
 
-/// Writes a new password to `file`, readable by its owner only, as `--password-file` reads it:
-/// the password of `LAKESERVE_PASSWORD`, or else one asked for twice on the terminal after
-/// `reason`. An existing file is left as it is, and is an error.
+/// Writes a new password to `file`, and its SCRAM-SHA-256 verifier for PostgreSQL clients to
+/// `<file>.scram`, both readable by their owner only, as `--password-file` reads them: the
+/// password of `LAKESERVE_PASSWORD`, or else one asked for twice on the terminal after `reason`.
+/// An existing file is left as it is, and is an error.
 pub(crate) fn create_password_file(file: &Path, reason: &str) -> Result<(), Box<dyn Error>> {
     let plain = match std::env::var(PASSWORD_VARIABLE) {
         Ok(plain) => plain,
@@ -184,14 +184,7 @@ pub(crate) fn create_password_file(file: &Path, reason: &str) -> Result<(), Box<
     if plain.is_empty() {
         return Err("the password is empty".into());
     }
-    let stored = Password::new(&plain)?.to_stored();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-        .map_err(|e| format!("cannot create the password file {}: {e}", file.display()))?
-        .write_all(format!("{stored}\n").as_bytes())?;
+    write_password_files(file, &Password::new(&plain)?)?;
     Ok(())
 }
 

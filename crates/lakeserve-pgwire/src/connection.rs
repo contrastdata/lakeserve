@@ -527,6 +527,9 @@ async fn authenticate(
             }
         }
         PasswordAuth::Scram => {
+            let verifier = authenticator.scram_verifier().map_err(|reason| {
+                PgError::fatal(code::INVALID_AUTHORIZATION_SPECIFICATION, reason)
+            })?;
             out.authentication_sasl(&[MECHANISM]);
             out.flush(stream).await?;
             let mut body = read_auth_message(stream).await?;
@@ -548,19 +551,29 @@ async fn authenticate(
             }
             let client_first = String::from_utf8(body.split_to(len as usize).to_vec())
                 .map_err(|_| PgError::protocol("a SCRAM message is not UTF-8"))?;
-            let (exchange, server_first) =
-                ScramExchange::start(authenticator.scram_verifier(), &client_first)?;
+            let (exchange, server_first) = ScramExchange::start(verifier, &client_first)?;
             out.authentication(11, server_first.as_bytes());
             out.flush(stream).await?;
             let body = read_auth_message(stream).await?;
             let client_final = String::from_utf8(body.to_vec())
                 .map_err(|_| PgError::protocol("a SCRAM message is not UTF-8"))?;
-            match exchange.finish(&client_final)? {
-                Some(server_final) => out.authentication(12, server_final.as_bytes()),
-                None => {
-                    authenticator.refuse_proof(source);
-                    return Err(password_failed(user));
+            let client_final = ScramExchange::parse_final(&client_final)?;
+            let mut server_final = None;
+            let verdict = authenticator.check_proof(source, || {
+                server_final = exchange.verify(&client_final);
+                server_final.is_some()
+            });
+            match (verdict, server_final) {
+                (Verdict::Admitted, Some(server_final)) => {
+                    out.authentication(12, server_final.as_bytes());
                 }
+                (Verdict::Throttled { seconds }, _) => {
+                    return Err(PgError::fatal(
+                        code::INVALID_PASSWORD,
+                        too_many_attempts(seconds),
+                    ));
+                }
+                _ => return Err(password_failed(user)),
             }
         }
     }

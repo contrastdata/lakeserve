@@ -56,6 +56,7 @@ lakeserve-execution = { path = "../lakeserve-execution" }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 lakeserve-source = { path = "../lakeserve-source" }
 arrow-schema = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
