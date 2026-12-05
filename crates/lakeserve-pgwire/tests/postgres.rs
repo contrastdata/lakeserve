@@ -733,3 +733,596 @@ fn a_coordinator_places_postgresql_queries_on_its_workers() {
         .await;
     });
 }
+
+/// A client that speaks the protocol by hand, for what drivers do not send.
+struct Raw {
+    stream: tokio::net::TcpStream,
+}
+
+/// A NUL-terminated string, as the protocol writes strings.
+fn cstr(s: &str) -> Vec<u8> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    bytes
+}
+
+impl Raw {
+    /// Connects with the protocol `3.minor`, and reads what the server sends up to its first
+    /// `ReadyForQuery`, or its first error.
+    async fn connect(address: SocketAddr, minor: u32) -> (Raw, Vec<(u8, Vec<u8>)>) {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut body = (3u32 << 16 | minor).to_be_bytes().to_vec();
+        body.extend(cstr("user"));
+        body.extend(cstr("tester"));
+        body.extend(cstr("database"));
+        body.extend(cstr("default"));
+        body.push(0);
+        let mut packet = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+        packet.extend(body);
+        stream.write_all(&packet).await.unwrap();
+        let mut raw = Raw { stream };
+        let mut messages = Vec::new();
+        loop {
+            let message = raw.read().await;
+            let tag = message.0;
+            messages.push(message);
+            if tag == b'Z' || tag == b'E' {
+                return (raw, messages);
+            }
+        }
+    }
+
+    async fn send(&mut self, tag: u8, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let mut message = vec![tag];
+        message.extend(((body.len() + 4) as u32).to_be_bytes());
+        message.extend(body);
+        self.stream.write_all(&message).await.unwrap();
+    }
+
+    async fn read(&mut self) -> (u8, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; 5];
+        self.stream.read_exact(&mut head).await.unwrap();
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        self.stream.read_exact(&mut body).await.unwrap();
+        (head[0], body)
+    }
+
+    /// The messages up to `ReadyForQuery`: their tags, and the SQLSTATE of each error.
+    async fn cycle(&mut self) -> (String, Vec<String>) {
+        let mut tags = String::new();
+        let mut codes = Vec::new();
+        loop {
+            let (tag, body) = self.read().await;
+            tags.push(char::from(tag));
+            if tag == b'E' {
+                let mut fields = body.split(|b| *b == 0);
+                codes.extend(fields.by_ref().find_map(|field| {
+                    field
+                        .strip_prefix(b"C")
+                        .map(|code| String::from_utf8_lossy(code).into_owned())
+                }));
+            }
+            if tag == b'Z' {
+                return (tags, codes);
+            }
+        }
+    }
+
+    async fn parse(&mut self, name: &str, sql: &str) {
+        let mut body = cstr(name);
+        body.extend(cstr(sql));
+        body.extend(0u16.to_be_bytes());
+        self.send(b'P', &body).await;
+    }
+
+    async fn bind(&mut self, portal: &str, statement: &str, result_formats: &[i16]) {
+        let mut body = cstr(portal);
+        body.extend(cstr(statement));
+        body.extend(0u16.to_be_bytes());
+        body.extend(0u16.to_be_bytes());
+        body.extend((result_formats.len() as u16).to_be_bytes());
+        for format in result_formats {
+            body.extend(format.to_be_bytes());
+        }
+        self.send(b'B', &body).await;
+    }
+
+    async fn execute(&mut self, portal: &str) {
+        let mut body = cstr(portal);
+        body.extend(0i32.to_be_bytes());
+        self.send(b'E', &body).await;
+    }
+
+    async fn sync(&mut self) {
+        self.send(b'S', &[]).await;
+    }
+
+    async fn query(&mut self, sql: &str) {
+        self.send(b'Q', &cstr(sql)).await;
+    }
+}
+
+#[test]
+fn the_extended_protocol_recovers_and_refuses_as_postgresql_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let (mut raw, messages) = Raw::connect(address, 0).await;
+                assert_eq!(messages.last().unwrap().0, b'Z', "{messages:?}");
+                assert!(messages.iter().all(|(tag, _)| *tag != b'v'));
+
+                // After an error, a pipelined simple query is discarded up to the `Sync`.
+                let mut describe = vec![b'S'];
+                describe.extend(cstr("missing"));
+                raw.send(b'D', &describe).await;
+                raw.query("SHOW application_name").await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("EZ".to_string(), vec!["26000".to_string()])
+                );
+                raw.query("SELECT 1").await;
+                assert_eq!(raw.cycle().await.0, "TDCZ");
+
+                // A function call fails at once, in a cycle of its own.
+                let mut call = 1u32.to_be_bytes().to_vec();
+                call.extend(0u16.to_be_bytes());
+                call.extend(0u16.to_be_bytes());
+                call.extend(0u16.to_be_bytes());
+                raw.send(b'F', &call).await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("EZ".to_string(), vec!["0A000".to_string()])
+                );
+
+                // A statement with a semicolon after it is that statement.
+                raw.parse("", "SHOW application_name;").await;
+                raw.bind("", "", &[]).await;
+                raw.execute("").await;
+                raw.sync().await;
+                assert_eq!(raw.cycle().await.0, "12DCZ");
+
+                // Formats are checked.
+                raw.parse("one", "SELECT 1").await;
+                raw.bind("", "one", &[2]).await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("1EZ".to_string(), vec!["22023".to_string()])
+                );
+                raw.bind("", "one", &[0, 1]).await;
+                raw.execute("").await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("2EZ".to_string(), vec!["08P01".to_string()])
+                );
+
+                // A named portal is not bound twice.
+                raw.query("BEGIN").await;
+                assert_eq!(raw.cycle().await.0, "CZ");
+                raw.bind("p", "one", &[]).await;
+                raw.bind("p", "one", &[]).await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("2EZ".to_string(), vec!["42P03".to_string()])
+                );
+                raw.query("ROLLBACK").await;
+                assert_eq!(raw.cycle().await.0, "CZ");
+
+                // A parameter number past the protocol's counts is refused before anything
+                // is made of it.
+                raw.parse("", "SELECT $4294967295").await;
+                raw.sync().await;
+                assert_eq!(
+                    raw.cycle().await,
+                    ("EZ".to_string(), vec!["42P02".to_string()])
+                );
+
+                // A client of protocol 3.2 is told the server speaks 3.0.
+                let (_raw, messages) = Raw::connect(address, 2).await;
+                let (tag, body) = &messages[0];
+                assert_eq!(*tag, b'v', "{messages:?}");
+                assert_eq!(body[..4], 196_608u32.to_be_bytes());
+                assert_eq!(messages.last().unwrap().0, b'Z', "{messages:?}");
+            },
+        ),
+    );
+}
+
+#[test]
+fn statements_keep_their_shapes_results_and_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let mut client = connect(address, "").await;
+
+                // A prepared statement whose result type changed fails rather than send rows
+                // that the client decodes by the old type.
+                client
+                    .batch_execute("CREATE TABLE ct (n INT)")
+                    .await
+                    .unwrap();
+                client
+                    .batch_execute("INSERT INTO ct VALUES (1)")
+                    .await
+                    .unwrap();
+                let statement = client.prepare("SELECT n FROM ct").await.unwrap();
+                let rows = client.query(&statement, &[]).await.unwrap();
+                assert_eq!(rows[0].get::<_, i32>(0), 1);
+                client.batch_execute("DROP TABLE ct").await.unwrap();
+                client
+                    .batch_execute("CREATE TABLE ct (n REAL)")
+                    .await
+                    .unwrap();
+                client
+                    .batch_execute("INSERT INTO ct VALUES (1)")
+                    .await
+                    .unwrap();
+                let error = client.query(&statement, &[]).await.unwrap_err();
+                assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+
+                // Describing EXPLAIN ANALYZE does not run what it explains.
+                client
+                    .batch_execute("CREATE TABLE e (a INT)")
+                    .await
+                    .unwrap();
+                if let Ok(explain) = client
+                    .prepare("EXPLAIN ANALYZE INSERT INTO e VALUES (1)")
+                    .await
+                {
+                    assert_eq!(explain.columns()[0].name(), "plan");
+                }
+                if let Ok(explain) = client.prepare("EXPLAIN INSERT INTO e VALUES (1)").await {
+                    assert_eq!(explain.columns()[0].name(), "plan");
+                }
+                assert_eq!(
+                    simple_rows(&client, "SELECT count(*) FROM e").await,
+                    vec![vec![Some("0".to_string())]]
+                );
+
+                // A write that starts with WITH is a write.
+                client
+                    .batch_execute("CREATE TABLE w (a INT)")
+                    .await
+                    .unwrap();
+                let error = client
+                    .batch_execute(
+                        "WITH s AS (SELECT 1 AS a) INSERT INTO w SELECT a FROM s; \
+                         WITH s AS (SELECT 2 AS a) INSERT INTO w SELECT a FROM s",
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+                client.batch_execute("BEGIN").await.unwrap();
+                client
+                    .batch_execute("WITH s AS (SELECT 1 AS a) INSERT INTO w SELECT a FROM s")
+                    .await
+                    .unwrap();
+                let error = client
+                    .batch_execute("WITH s AS (SELECT 2 AS a) INSERT INTO w SELECT a FROM s")
+                    .await
+                    .unwrap_err();
+                assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+                client.batch_execute("ROLLBACK").await.unwrap();
+                assert_eq!(
+                    simple_rows(&client, "SELECT count(*) FROM w").await,
+                    vec![vec![Some("1".to_string())]]
+                );
+
+                // A query in parentheses returns its rows.
+                assert_eq!(
+                    simple_rows(&client, "(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1").await,
+                    vec![vec![Some("1".to_string())], vec![Some("2".to_string())]]
+                );
+                let rows = client
+                    .query("(SELECT 1 AS a) UNION ALL (SELECT 2)", &[])
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 2);
+
+                // Savepoints, which Lakeserve cannot roll back to, are refused.
+                client.batch_execute("BEGIN").await.unwrap();
+                let error = client.batch_execute("SAVEPOINT p").await.unwrap_err();
+                assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+                let error = client.batch_execute("ROLLBACK TO p").await.unwrap_err();
+                assert_eq!(
+                    code(&error),
+                    SqlState::IN_FAILED_SQL_TRANSACTION,
+                    "{error:?}"
+                );
+                client.batch_execute("ROLLBACK").await.unwrap();
+
+                // A value that cannot be encoded fails its statement, and leaves the
+                // connection in step.
+                let error = client
+                    .simple_query("SELECT date_from_unix_date(100000000)")
+                    .await
+                    .unwrap_err();
+                assert!(error.code().is_some(), "{error:?}");
+                assert_eq!(
+                    simple_rows(&client, "SELECT 3").await,
+                    vec![vec![Some("3".to_string())]]
+                );
+
+                // A session command's portal sends rows a few at a time.
+                let transaction = client.transaction().await.unwrap();
+                let show = transaction.prepare("SHOW ALL").await.unwrap();
+                let portal = transaction.bind(&show, &[]).await.unwrap();
+                assert_eq!(transaction.query_portal(&portal, 1).await.unwrap().len(), 1);
+                assert_eq!(transaction.query_portal(&portal, 2).await.unwrap().len(), 2);
+
+                // The end of a transaction closes its portals.
+                let ids = transaction
+                    .prepare("SELECT id FROM range(5) ORDER BY id")
+                    .await
+                    .unwrap();
+                let portal = transaction.bind(&ids, &[]).await.unwrap();
+                assert_eq!(transaction.query_portal(&portal, 1).await.unwrap().len(), 1);
+                transaction.batch_execute("COMMIT").await.unwrap();
+                let error = transaction.query_portal(&portal, 1).await.unwrap_err();
+                assert_eq!(code(&error), SqlState::INVALID_CURSOR_NAME, "{error:?}");
+                drop(transaction);
+                assert_eq!(
+                    simple_rows(&client, "SELECT 4").await,
+                    vec![vec![Some("4".to_string())]]
+                );
+            },
+        ),
+    );
+}
+
+#[test]
+fn startup_selects_the_database_before_its_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let client = connect(address, "").await;
+                client
+                    .batch_execute("CREATE SCHEMA analytics")
+                    .await
+                    .unwrap();
+                client
+                    .batch_execute("CREATE TABLE analytics.only_here (a INT)")
+                    .await
+                    .unwrap();
+                client
+                    .batch_execute("INSERT INTO analytics.only_here VALUES (7)")
+                    .await
+                    .unwrap();
+
+                let analytics = connect(address, "options='-c search_path=analytics'").await;
+                assert_eq!(
+                    simple_rows(&analytics, "SHOW search_path").await,
+                    vec![vec![Some("analytics".to_string())]]
+                );
+                assert_eq!(
+                    simple_rows(&analytics, "SELECT a FROM only_here").await,
+                    vec![vec![Some("7".to_string())]]
+                );
+
+                // A setting that is not valid fails the startup.
+                let url = |extra: &str| {
+                    format!(
+                        "host={} port={} user=tester dbname=default {extra}",
+                        address.ip(),
+                        address.port()
+                    )
+                };
+                let error = tokio_postgres::connect(&url("options='-c no_such_setting=1'"), NoTls)
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(code(&error), SqlState::UNDEFINED_OBJECT, "{error:?}");
+                let error =
+                    tokio_postgres::connect(&url("options='-c TimeZone=Nowhere/Nothing'"), NoTls)
+                        .await
+                        .err()
+                        .unwrap();
+                assert_eq!(code(&error), SqlState::INVALID_PARAMETER_VALUE, "{error:?}");
+
+                // A connection idle in its transaction past its timeout is closed.
+                let idle = connect(address, "").await;
+                idle.batch_execute("SET idle_in_transaction_session_timeout = 200")
+                    .await
+                    .unwrap();
+                idle.batch_execute("BEGIN").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                assert!(idle.simple_query("SELECT 1").await.is_err());
+                assert!(idle.is_closed());
+            },
+        ),
+    );
+}
+
+/// A server configuration with a self-signed certificate for `localhost` in `dir`, and a
+/// connector that trusts it.
+fn tls_pair(
+    dir: &Path,
+) -> (
+    Arc<rustls::ServerConfig>,
+    tokio_postgres_rustls::MakeRustlsConnect,
+) {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), certified.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), certified.signing_key.serialize_pem()).unwrap();
+    let server =
+        lakeserve_pgwire::tls::server_config(&dir.join("cert.pem"), &dir.join("key.pem")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certified.cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    (
+        server,
+        tokio_postgres_rustls::MakeRustlsConnect::new(client),
+    )
+}
+
+#[test]
+fn a_full_endpoint_cancels_refuses_and_frees_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tls, connector) = tls_pair(dir.path());
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint {
+                tls: Some(tls),
+                max_connections: 1,
+                ..Default::default()
+            },
+            None,
+            |address| async move {
+                let url = |extra: &str| {
+                    format!(
+                        "host=localhost port={} user=tester dbname=default {extra}",
+                        address.port()
+                    )
+                };
+                let (client, connection) = tokio_postgres::connect(&url(""), NoTls).await.unwrap();
+                let connection = tokio::spawn(connection);
+                assert_eq!(
+                    simple_rows(&client, "SHOW max_connections").await,
+                    vec![vec![Some("1".to_string())]]
+                );
+
+                // Others are refused, after TLS for those that ask for it.
+                let error = tokio_postgres::connect(&url(""), NoTls)
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS, "{error:?}");
+                let error = tokio_postgres::connect(&url("sslmode=prefer"), connector.clone())
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS, "{error:?}");
+
+                // A cancel request needs no place.
+                let token = client.cancel_token();
+                let cancel = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    token.cancel_query(NoTls).await.unwrap();
+                });
+                let error = client
+                    .simple_query("SELECT sum(id) FROM range(1000000000000)")
+                    .await
+                    .unwrap_err();
+                assert_eq!(code(&error), SqlState::QUERY_CANCELED, "{error:?}");
+                cancel.await.unwrap();
+                drop(client);
+                connection.await.unwrap().unwrap();
+
+                // A client that goes away while its statement runs frees its place.
+                let connect_again = || async {
+                    for _ in 0..100 {
+                        if let Ok((client, connection)) =
+                            tokio_postgres::connect(&url(""), NoTls).await
+                        {
+                            return (client, tokio::spawn(connection));
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    panic!("the endpoint kept its only place");
+                };
+                let (client, connection) = connect_again().await;
+                drop(client);
+                connection.await.unwrap().unwrap();
+                let mut raw = loop {
+                    let (raw, messages) = Raw::connect(address, 0).await;
+                    if messages.last().unwrap().0 == b'Z' {
+                        break raw;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                raw.query("SELECT sum(id) FROM range(1000000000000)").await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                drop(raw);
+                let (client, _connection) = connect_again().await;
+                assert_eq!(
+                    simple_rows(&client, "SELECT 5").await,
+                    vec![vec![Some("5".to_string())]]
+                );
+            },
+        ),
+    );
+}
+
+#[test]
+fn a_server_that_requires_tls_refuses_connections_in_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tls, connector) = tls_pair(dir.path());
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint {
+                tls: Some(tls),
+                require_tls: true,
+                ..Default::default()
+            },
+            None,
+            |address| async move {
+                let url = |extra: &str| {
+                    format!(
+                        "host=localhost port={} user=tester dbname=default {extra}",
+                        address.port()
+                    )
+                };
+                let error = tokio_postgres::connect(&url("sslmode=disable"), NoTls)
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(
+                    code(&error),
+                    SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                    "{error:?}"
+                );
+                let (client, connection) =
+                    tokio_postgres::connect(&url("sslmode=require"), connector)
+                        .await
+                        .unwrap();
+                tokio::spawn(connection);
+                assert_eq!(
+                    simple_rows(&client, "SELECT 6").await,
+                    vec![vec![Some("6".to_string())]]
+                );
+            },
+        ),
+    );
+}
