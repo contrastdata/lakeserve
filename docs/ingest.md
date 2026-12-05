@@ -132,9 +132,15 @@ schema fits them again.
 Dropping a table discards the rows in its journal that were not yet committed, even though they
 were acknowledged. The server notices within a few seconds when rows wait, and within a minute
 otherwise. It deletes the journal and logs a warning with the number of rows. Requests for the
-table get `404`. For up to a second after the drop, ingest may still know the name as the dropped
-table: a request in that second can be answered `200` and its rows discarded with the journal,
-also when the table was created again meanwhile.
+table get `404`.
+
+A drop through the server (`DROP TABLE`, `DROP DATABASE ... CASCADE`, or `ALTER TABLE ...
+RENAME TO`, from any client) waits for the requests for the table that are being written to its
+journal, and requests that arrive while it runs wait for it to end. So a request answered `200`
+after the drop is in the table that has the name then, or is answered `404` if there is none.
+A table dropped by another engine or another server is noticed later: for up to a second after
+such a drop, a request for its name can still be answered `200` and its rows discarded with the
+journal, also when the table was created again meanwhile.
 
 A table created again under the same name is a new table with a new journal starting at
 sequence 1. It gets none of the old table's rows.

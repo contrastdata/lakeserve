@@ -11,6 +11,8 @@ use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_catalog::manager::drops::DropListeners;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::activity::ActivityTracker;
@@ -118,6 +120,15 @@ impl SessionSink {
                     .map_err(IngestError::sink)
             }
         }
+    }
+
+    /// The listeners of the drops that the sessions of the server make.
+    pub(crate) async fn drop_listeners(&self) -> Result<Arc<DropListeners>, IngestError> {
+        let ctx = self.session().await?;
+        let manager = ctx
+            .extension::<CatalogManager>()
+            .map_err(IngestError::sink)?;
+        Ok(Arc::clone(manager.drop_listeners()))
     }
 
     /// The table that `name` names now, as SQL resolves the name in a new session.

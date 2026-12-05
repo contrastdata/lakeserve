@@ -337,19 +337,12 @@ async fn a_table_replaced_under_its_name_gets_none_of_the_rows_of_the_one_before
         .unwrap();
     engine.sql("DROP TABLE spans").await;
     engine.sql(CREATE).await;
-    // The name is the new table's once ingest asks the catalog again, a second later at most.
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let new = loop {
-        let (table, _) = ingest
-            .append("spans", Rows::Ndjson(line(2).as_bytes()))
-            .await
-            .unwrap();
-        if table != old {
-            break table;
-        }
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    // The drop went through this server: the name is the new table's at once.
+    let (new, _) = ingest
+        .append("spans", Rows::Ndjson(line(2).as_bytes()))
+        .await
+        .unwrap();
+    assert_ne!(new, old);
     gate.0.store(false, Ordering::Release);
     until(&ingest, |status| {
         status.len() == 1 && status[0].table == new && status[0].buffered_rows == 0
@@ -379,5 +372,111 @@ async fn a_journal_whose_table_is_gone_at_the_start_does_not_stop_the_start() {
     })
     .await;
     assert_eq!(ids(&engine, "other").await, "7");
+    ingest.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_right_after_a_drop_is_not_acknowledged_into_the_dropped_table() {
+    let engine = Engine::new();
+    engine.sql(CREATE).await;
+    let (ingest, gate) = held(&engine).await;
+    let (old, _) = ingest
+        .append("spans", Rows::Ndjson(line(1).as_bytes()))
+        .await
+        .unwrap();
+    engine.sql("DROP TABLE spans").await;
+    // Ingest looked the name up a moment ago, and still does not take rows for it.
+    let error = ingest
+        .append("spans", Rows::Ndjson(line(2).as_bytes()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, IngestError::TableNotFound(_)), "{error:?}");
+    engine.sql(CREATE).await;
+    let (new, _) = ingest
+        .append("spans", Rows::Ndjson(line(3).as_bytes()))
+        .await
+        .unwrap();
+    assert_ne!(new, old);
+    gate.0.store(false, Ordering::Release);
+    until(&ingest, |status| {
+        status.len() == 1 && status[0].table == new && status[0].buffered_rows == 0
+    })
+    .await;
+    assert_eq!(ids(&engine, "spans").await, "3");
+    ingest.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_during_drops_are_never_acknowledged_into_a_table_dropped_before() {
+    let engine = Engine::new();
+    engine.sql(CREATE).await;
+    let ingest = engine.ingest().await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Requests go on all the time; each records when it was answered.
+    let senders: Vec<_> = (0..4i64)
+        .map(|client| {
+            let ingest = Arc::clone(&ingest);
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                let mut answered = vec![];
+                let mut id = client * 1_000_000;
+                while !stop.load(Ordering::Acquire) {
+                    id += 1;
+                    let sent = tokio::time::Instant::now();
+                    let result = ingest
+                        .append("spans", Rows::Ndjson(line(id).as_bytes()))
+                        .await;
+                    if let Ok((table, _)) = result {
+                        answered.push((id, table, sent));
+                    }
+                }
+                answered
+            })
+        })
+        .collect();
+    let mut drops = vec![];
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        engine.sql("DROP TABLE spans").await;
+        let dropped = tokio::time::Instant::now();
+        engine.sql(CREATE).await;
+        drops.push(dropped);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stop.store(true, Ordering::Release);
+    let mut answered = vec![];
+    for sender in senders {
+        answered.extend(sender.await.unwrap());
+    }
+    let last = answered
+        .iter()
+        .filter(|(_, _, sent)| *sent > drops[drops.len() - 1])
+        .map(|(_, table, _)| table.clone())
+        .next()
+        .unwrap();
+    until(&ingest, |status| {
+        status.len() == 1 && status[0].table == last && status[0].buffered_rows == 0
+    })
+    .await;
+    // Every request sent after the last drop returned was acknowledged into the table that is
+    // there now, and its row is in it.
+    let present: std::collections::HashSet<i64> = ids(&engine, "spans")
+        .await
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(|id| id.parse().unwrap())
+        .collect();
+    let after: Vec<_> = answered
+        .iter()
+        .filter(|(_, _, sent)| *sent > drops[drops.len() - 1])
+        .collect();
+    assert!(!after.is_empty());
+    for (id, table, _) in after {
+        assert_eq!(*table, last);
+        assert!(
+            present.contains(id),
+            "row {id} was acknowledged and is not in the table"
+        );
+    }
     ingest.shutdown().await;
 }

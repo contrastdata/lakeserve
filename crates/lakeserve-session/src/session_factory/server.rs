@@ -11,6 +11,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_expr::registry::FunctionRegistry;
+use lakeserve_catalog::manager::drops::DropListeners;
 use lakeserve_catalog::manager::pins::TablePins;
 use lakeserve_catalog::provider::CatalogCacheManager;
 use lakeserve_catalog::temp_view::TemporaryViewManager;
@@ -90,6 +91,8 @@ pub struct ServerSessionFactory {
     global_temporary_views: Arc<TemporaryViewManager>,
     /// The states of tables that the queries of sessions with a maximum staleness read.
     table_pins: Arc<TablePins>,
+    /// The listeners of the tables that the sessions drop, which they all share.
+    drop_listeners: Arc<DropListeners>,
     iceberg_cache: Arc<IcebergMetadataCache>,
     commit_observers: Arc<CommitObservers>,
     cardinality_history: Option<Arc<CardinalityHistory>>,
@@ -159,6 +162,7 @@ impl ServerSessionFactory {
             catalog_providers,
             global_temporary_views: Arc::default(),
             table_pins: Arc::default(),
+            drop_listeners: Arc::default(),
             iceberg_cache,
             commit_observers,
             cardinality_history,
@@ -209,7 +213,8 @@ impl ServerSessionFactory {
                     &self.catalog_providers,
                     &self.global_temporary_views,
                 )?
-                .with_table_pins(Arc::clone(&self.table_pins)),
+                .with_table_pins(Arc::clone(&self.table_pins))
+                .with_drop_listeners(Arc::clone(&self.drop_listeners)),
             ))
             .with_extension(Arc::clone(&self.iceberg_cache))
             .with_extension(Arc::clone(&self.commit_observers))

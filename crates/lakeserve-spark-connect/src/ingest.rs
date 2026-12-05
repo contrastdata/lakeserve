@@ -8,8 +8,10 @@
 //!
 //! A table that is dropped while its journal holds rows loses them: the service finds that the
 //! table is gone, or is another table of the same name, and deletes the journal with a line in
-//! the log.
+//! the log. A drop through this server is told to the service as it happens ([`fence`]): no
+//! request is acknowledged into a table that such a drop took away before the acknowledgement.
 
+mod fence;
 pub(crate) mod http;
 mod sink;
 #[cfg(test)]
@@ -22,6 +24,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use datafusion::arrow::array::RecordBatch;
+use futures::future::BoxFuture;
+use lakeserve_catalog::manager::drops::{DropListener, DroppedName};
 use lakeserve_common::config::{IngestConfig as IngestSettings, IngestSync};
 use lakeserve_ingest::{Ingest, IngestConfig, SyncMode};
 pub use lakeserve_ingest::{
@@ -34,10 +38,13 @@ use lakeserve_sql_analyzer::parser::parse_object_name;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use self::fence::DropFence;
 pub use self::sink::{CommitObserver, SEQUENCE_PROPERTY};
 use self::sink::{SessionSink, display_name, table_name};
 
 /// How long the table that a name resolved to is used for the name without asking its catalog.
+/// A drop through this server ends it at once; a drop by another engine is seen once it has
+/// passed.
 const NAME_MAX_AGE: Duration = Duration::from_secs(1);
 
 /// How often the service looks for tables that are gone among those whose ingest is failing,
@@ -130,8 +137,11 @@ fn journal_config(settings: &IngestSettings, directory: &str) -> IngestConfig {
 pub struct IngestService {
     ingest: Ingest,
     sink: Arc<SessionSink>,
-    /// The tables that names of requests resolved to, and when.
-    names: Mutex<HashMap<Vec<String>, (TableId, Instant)>>,
+    /// The tables that names of requests resolved to, when, and at which generation of the
+    /// fence.
+    names: Mutex<HashMap<Vec<String>, (TableId, Instant, u64)>>,
+    /// Keeps appends and the drops of this server apart.
+    fence: Arc<DropFence>,
     limits: Limits,
     reaper: Mutex<Option<JoinHandle<()>>>,
 }
@@ -172,9 +182,15 @@ impl IngestService {
             ingest,
             sink,
             names: Mutex::default(),
+            fence: Arc::default(),
             limits,
             reaper: Mutex::new(None),
         });
+        service
+            .sink
+            .drop_listeners()
+            .await?
+            .add(&(Arc::clone(&service) as Arc<dyn DropListener>));
         let reaper = tokio::spawn(reap(Arc::downgrade(&service)));
         *lock(&service.reaper) = Some(reaper);
         let _ = hooks.running.0.set(Arc::clone(&service));
@@ -185,28 +201,24 @@ impl IngestService {
         self.limits
     }
 
-    /// The table that `name` names: a SQL table name, which resolves against the server's
-    /// default catalog and database.
-    async fn table(&self, name: &str) -> Result<TableId, IngestError> {
-        let parts: Vec<String> = parse_object_name(name)
-            .and_then(from_ast_object_name)
-            .map_err(|error| {
-                IngestError::InvalidInput(format!("the table name {name:?}: {error}"))
-            })?
-            .into();
-        let known = lock(&self.names).get(&parts).cloned();
-        if let Some((table, at)) = known
+    /// The table that `parts`, a SQL table name, names as of `generation` of the fence; the
+    /// name resolves against the server's default catalog and database.
+    async fn table(&self, parts: &[String], generation: u64) -> Result<TableId, IngestError> {
+        let known = lock(&self.names).get(parts).cloned();
+        if let Some((table, at, known_at)) = known
+            && known_at == generation
             && at.elapsed() < NAME_MAX_AGE
         {
             return Ok(table);
         }
-        match self.sink.resolve(&parts).await {
+        match self.sink.resolve(parts).await {
             Ok(table) => {
-                lock(&self.names).insert(parts, (table.clone(), Instant::now()));
+                lock(&self.names)
+                    .insert(parts.to_vec(), (table.clone(), Instant::now(), generation));
                 Ok(table)
             }
             Err(error) => {
-                lock(&self.names).remove(&parts);
+                lock(&self.names).remove(parts);
                 Err(error)
             }
         }
@@ -219,7 +231,22 @@ impl IngestService {
         name: &str,
         rows: Rows<'_>,
     ) -> Result<(TableId, Receipt), IngestError> {
-        let table = self.table(name).await?;
+        let parts: Vec<String> = parse_object_name(name)
+            .and_then(from_ast_object_name)
+            .map_err(|error| {
+                IngestError::InvalidInput(format!("the table name {name:?}: {error}"))
+            })?
+            .into();
+        // Held until the rows are in the journal, so that a drop of the table waits for them,
+        // and the table is looked up again if a drop started meanwhile.
+        let (table, _appending) = loop {
+            let generation = self.fence.generation();
+            let table = self.table(&parts, generation).await?;
+            if let Some(appending) = self.fence.enter(table_name(&table), generation) {
+                break (table, appending);
+            }
+            self.fence.settled(table_name(&table)).await;
+        };
         if let Some(status) = self.ingest.table_status(&table)
             && status.stalled
         {
@@ -323,7 +350,7 @@ impl IngestService {
             if !matches!(self.sink.is_gone(&status.table).await, Ok(true)) {
                 continue;
             }
-            lock(&self.names).retain(|_, (table, _)| *table != status.table);
+            lock(&self.names).retain(|_, (table, _, _)| *table != status.table);
             match self.ingest.discard(&status.table).await {
                 Ok(rows) => log::warn!(
                     "the table {} is gone (dropped, or replaced by another of its name): its \
@@ -358,6 +385,12 @@ async fn reap(service: Weak<IngestService>) {
         };
         looks += 1;
         service.discard_gone(looks % REAP_ALL_EVERY == 0).await;
+    }
+}
+
+impl DropListener for IngestService {
+    fn dropping<'a>(&'a self, name: &'a DroppedName) -> BoxFuture<'a, Box<dyn Send>> {
+        Box::pin(async move { Box::new(self.fence.dropping(name).await) as Box<dyn Send> })
     }
 }
 

@@ -4967,6 +4967,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lakeserve-catalog",
  "lakeserve-common",
  "lakeserve-common-datafusion",
  "lakeserve-data-source",

@@ -14,6 +14,7 @@ use crate::lakehouse::{
     resolve_lakehouse_table_status,
 };
 use crate::manager::CatalogManager;
+use crate::manager::drops::DroppedName;
 use crate::manager::pins::PinnedTable;
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
@@ -171,9 +172,18 @@ impl CatalogManager {
                 "Cannot rename a table across catalogs".into(),
             ));
         }
+        let dropping = self
+            .drop_listeners
+            .dropping(&DroppedName {
+                catalog: provider.get_name().to_string(),
+                database: database.clone().into(),
+                table: Some(name.to_string()),
+            })
+            .await;
         let renamed = provider
             .rename_table(&database, &name, &target_database, &target_name)
             .await;
+        drop(dropping);
         self.table_changed(&provider, &database, &name, TableChange::Replaced);
         self.table_changed(
             &provider,
@@ -391,8 +401,17 @@ impl CatalogManager {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
+        let dropping = self
+            .drop_listeners
+            .dropping(&DroppedName {
+                catalog: provider.get_name().to_string(),
+                database: database.clone().into(),
+                table: Some(table.to_string()),
+            })
+            .await;
         let dropped = provider.drop_table(&database, &table, options).await;
         self.table_changed(&provider, &database, &table, TableChange::Replaced);
+        drop(dropping);
         dropped
     }
 

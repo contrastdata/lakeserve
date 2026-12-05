@@ -5,6 +5,7 @@ use tokio::time::Instant;
 
 use crate::error::CatalogResult;
 use crate::manager::CatalogManager;
+use crate::manager::drops::DroppedName;
 use crate::provider::{CreateDatabaseOptions, DropDatabaseOptions, Namespace};
 use crate::utils::{match_pattern, quote_names_if_needed};
 
@@ -95,7 +96,16 @@ impl CatalogManager {
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
         let (provider, database) = self.resolve_database(database)?;
+        let dropping = self
+            .drop_listeners
+            .dropping(&DroppedName {
+                catalog: provider.get_name().to_string(),
+                database: database.clone().into(),
+                table: None,
+            })
+            .await;
         let dropped = provider.drop_database(&database, options).await;
+        drop(dropping);
         // Its tables went with it, if it had any: no session reads a state of one any longer,
         // whether or not the catalog got to dropping them all.
         let catalog = provider.get_name();

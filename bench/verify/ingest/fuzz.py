@@ -71,8 +71,7 @@ SHAPES = ["plain", "day", "bucket", "sorted", "identity"]
 NDJSON_TYPES = ["application/x-ndjson", "application/jsonl", "application/x-jsonlines", "application/json",
                 "text/plain", "application/x-www-form-urlencoded", None]
 ARROW = "application/vnd.apache.arrow.stream"
-NAME_GRACE = 1.5
-ACROSS_DROP = "acknowledged during a DROP and CREATE or within a second after"
+ACROSS_DROP = "acknowledged during a DROP TABLE"
 EVENTS = {"insert": 6, "update": 6, "delete": 5, "merge": 5, "alter": 3, "bad_body": 5, "oversized": 2,
           "drop_create": 2, "rewrite_data_files": 5, "rewrite_manifests": 2, "expire_snapshots": 4,
           "kill": 5, "kill_publication": 4, "kill_commit": 4, "kill_statement": 4, "restart": 3, "disk_full": 3}
@@ -268,7 +267,7 @@ class Fuzz:
         self.export_count = 0
         self.probe = None
         self.lags, self.durable_acks, self.published_acks = [], [], []
-        self.counts = {"requests": {}, "rows_acked": 0, "rows_uncertain_present": 0, "rows_uncertain_absent": 0, "rows_acknowledged_and_dropped": 0,
+        self.counts = {"requests": {}, "rows_acked": 0, "rows_uncertain_present": 0, "rows_uncertain_absent": 0, "rows_acknowledged_during_drop": 0,
                        "events": {}, "checkpoints": 0, "rows_compared": 0, "pyiceberg_reads": 0, "duckdb_reads": 0,
                        "lakeserve_reads": 0, "published_checked": 0, "server_starts": 0}
         self.notes = {}
@@ -422,12 +421,22 @@ class Fuzz:
         self.settle(request, outcome, status, answer)
         return rows
 
+    def during_drop(self, request):
+        """Whether the request ran during a DROP TABLE: it may have been acknowledged into the
+        dropped table's journal, which the drop discards. Also when it ran on into the CREATE
+        that follows and was answered before the model has the new table."""
+        return any(request.answered > start and (request.sent < (dropped or float("inf")) or created is None)
+                   for slot, start, dropped, created in self.drops if slot is request.slot)
+
     def overlaps_drop(self, request):
-        """Whether the request ran during a DROP and CREATE, or within a second after it, while
-        ingest may still resolve the name to the dropped table (and acknowledge rows into its
-        journal, which is then discarded)."""
-        return any(request.sent < (end or float("inf")) + NAME_GRACE and request.answered > start
-                   for start, end in self.drops)
+        """Whether the request ran before the table it names was there again: a `404` is right."""
+        return any(request.answered > start and request.sent < (created or float("inf"))
+                   for slot, start, _, created in self.drops if slot is request.slot)
+
+    def sent_after_drop(self, request):
+        """Whether the request was sent after the last DROP TABLE of its table returned."""
+        dropped = [d for slot, _, d, _ in self.drops if slot is request.slot and d is not None]
+        return bool(dropped) and request.sent > max(dropped)
 
     def settle(self, request, outcome, status, answer):
         """Records what a request became in the model of its table."""
@@ -435,7 +444,8 @@ class Fuzz:
         rows = request.hi - request.lo
         with self.lock:
             current = slot.table
-            dropped = current is not table or self.overlaps_drop(request)
+            dropped = self.overlaps_drop(request)
+            during = self.during_drop(request)
             if outcome == "refused" or (outcome == "answer" and status in (400, 404, 413, 415, 429, 503)):
                 if outcome == "answer" and status in (400, 415):
                     raise Failure("refused", f"{slot.name}: {request.format} body of {rows} rows (ids "
@@ -455,11 +465,15 @@ class Fuzz:
                 raise Failure("answer", f"{slot.name}: 202 without wait=published: {answer}")
             if request.wait == "published" and answer.get("published") is not (status == 200):
                 raise Failure("answer", f"{slot.name}: wait=published answered {status} with {answer}")
-            if dropped:
+            if during:
                 current.grow(request.hi)
                 current.uncertain.append((request.lo, request.hi, request.stamp, ACROSS_DROP))
-                self.note("acknowledged across a DROP and CREATE")
+                self.note("acknowledged during a DROP TABLE")
                 return
+            if current is not table and self.sent_after_drop(request):
+                self.note("acknowledged after a DROP TABLE, into the table created again")
+                table = current
+                table.grow(request.hi)
             sequence = answer.get("sequence")
             if sequence in table.sequences:
                 raise Failure("sequence", f"{slot.name}: sequence {sequence} acknowledged twice, for ids "
@@ -944,7 +958,7 @@ class Fuzz:
     def drop_create(self, slot):
         old = slot.table
         self.say(f"{slot.name}: DROP TABLE and CREATE TABLE again")
-        window = [time.time(), None]
+        window = [slot, time.time(), None, None]
         with self.lock:
             self.drops.append(window)
             self.epoch += 1
@@ -959,11 +973,13 @@ class Fuzz:
             else:
                 raise Failure("drop", f"DROP TABLE {slot.name} failed and the table is there: "
                                       f"{error.message[:1000]}") from None
+        with self.lock:
+            window[2] = time.time()
         table = self.create(slot, columns=old.columns, next_stamp=old.next_stamp + 1)
         with self.lock:
             table.grow(slot.blocks.next_id)
             slot.table = table
-            window[1] = time.time()
+            window[3] = time.time()
 
     def event(self, kind):
         rng = self.rng
@@ -1081,8 +1097,8 @@ class Fuzz:
             if present == 0:
                 self.counts["rows_uncertain_absent"] += hi - lo
                 if why == ACROSS_DROP:
-                    self.note("requests acknowledged during or just after a DROP and CREATE whose rows are gone")
-                    self.counts["rows_acknowledged_and_dropped"] += hi - lo
+                    self.note("requests acknowledged during a DROP TABLE whose rows are gone")
+                    self.counts["rows_acknowledged_during_drop"] += hi - lo
             elif present == hi - lo:
                 table.stamps[lo:hi] = stamp
                 self.counts["rows_uncertain_present"] += hi - lo

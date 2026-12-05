@@ -139,7 +139,8 @@ after later commits deleted. `--avoid metadata_cleanup` leaves the property out.
 of large strings can run out of memory (`memory.limit` 6 GiB, about 3.4 GiB held by its writers for
 a table of 100 MB); the run notes it and goes on.
 
-Behaviour the suite models instead of failing on: for about a second after `DROP TABLE` (the name
-cache of ingest), a request for the name can still be acknowledged into the dropped table's
-journal, whose rows are then discarded. Such requests count as unanswered, and
-`rows_acknowledged_and_dropped` counts the rows lost that way.
+Behaviour the suite models instead of failing on: a request that runs while `DROP TABLE` runs can
+be acknowledged into the dropped table's journal, whose rows are then discarded. Such requests
+count as unanswered, and `rows_acknowledged_during_drop` counts the rows lost that way. A request
+sent after the `DROP TABLE` returned and acknowledged is an ordinary acknowledgement into the
+table created again: its rows must be there.
