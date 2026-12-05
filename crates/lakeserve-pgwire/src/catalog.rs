@@ -4037,6 +4037,7 @@ fn function_type(name: &str) -> Option<Ty> {
         "to_regnamespace" => ty::REGNAMESPACE,
         "to_regrole" => ty::REGROLE,
         "pg_my_temp_schema" => ty::OID,
+        "pg_advisory_unlock_all" => ty::VOID,
         _ => return None,
     })
 }
@@ -4062,6 +4063,7 @@ fn function_arity(name: &str) -> (usize, usize) {
         | "pg_jit_available"
         | "pg_is_wal_replay_paused"
         | "pg_my_temp_schema"
+        | "pg_advisory_unlock_all"
         | "inet_server_addr"
         | "inet_client_addr"
         | "inet_server_port"
@@ -4538,6 +4540,8 @@ impl Source for CatalogSource<'_> {
             "pg_is_wal_replay_paused" => {
                 return Err(PgError::new("55000", "recovery is not in progress"));
             }
+            // Lakeserve takes no advisory locks, so a session holds none to release.
+            "pg_advisory_unlock_all" => Cell::Text(String::new()),
             other => {
                 return Err(PgError::new(
                     code::UNDEFINED_FUNCTION,

@@ -153,6 +153,9 @@ LANGUAGE`), temporary tables, `LOCAL` and `GLOBAL` ones included (use `CREATE TE
 `NOTIFY`, `COPY`, `PREPARE` and `EXECUTE` in SQL (drivers' prepared statements work),
 two-phase commit and the function call protocol. `CLOSE ALL` and `UNLISTEN *`, which drivers send
 to reset a pooled connection, succeed and do nothing, as there is nothing for them to close.
+Advisory locks (`pg_advisory_lock`, `pg_try_advisory_lock` and their `xact` and `unlock`
+variants) fail with `0A000`; `pg_advisory_unlock_all()`, which asyncpg's pool sends when it
+releases a connection, does nothing, as the session holds no advisory lock.
 
 A prepared statement keeps the result types that describing it told the client. If what it reads
 changes so that an execution would return other types, as when a table is replaced, the execution

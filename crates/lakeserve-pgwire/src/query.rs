@@ -73,6 +73,7 @@ pub(crate) mod ty {
     pub const REGTYPE: u32 = 2206;
     pub const RECORD: u32 = 2249;
     pub const REGNAMESPACE: u32 = 4089;
+    pub const VOID: u32 = 2278;
     pub const REGROLE: u32 = 4096;
     /// A row of `information_schema._pg_expandarray`, `(x, n)`, whose `x` is of the type that
     /// this is or'ed with.
@@ -531,6 +532,13 @@ fn function_name(function: &Function) -> Result<String, PgError> {
         }
         _ => Err(undefined_function(&parts.join("."))),
     }
+}
+
+/// Whether `name` takes or releases an advisory lock, which Lakeserve cannot take; releasing all
+/// of them, `pg_advisory_unlock_all`, has nothing to do and is not one of these.
+fn is_advisory_lock(name: &str) -> bool {
+    (name.starts_with("pg_advisory_") || name.starts_with("pg_try_advisory_"))
+        && name != "pg_advisory_unlock_all"
 }
 
 fn undefined_function(name: &str) -> PgError {
@@ -2986,6 +2994,11 @@ impl Binder<'_> {
                     return Err(undefined_function("_pg_expandarray"));
                 };
                 ty::EXPANDED | self.array_argument(arg, types[0], "_pg_expandarray")?
+            }
+            name if is_advisory_lock(name) => {
+                return Err(PgError::unsupported(format!(
+                    "{name}: Lakeserve does not support advisory locks"
+                )));
             }
             _ => match general_type(&name, types) {
                 Some(t) => {
@@ -8985,6 +8998,14 @@ mod tests {
             vec![vec![Cell::Int(42)]]
         );
         assert_eq!(error("SELECT * FROM nope()"), code::UNDEFINED_FUNCTION);
+        assert_eq!(
+            error("SELECT pg_advisory_lock(1)"),
+            code::FEATURE_NOT_SUPPORTED
+        );
+        assert_eq!(
+            error("SELECT pg_try_advisory_xact_lock(1, 2)"),
+            code::FEATURE_NOT_SUPPORTED
+        );
         assert_eq!(error("SELECT * FROM count(1)"), "42803");
     }
 
