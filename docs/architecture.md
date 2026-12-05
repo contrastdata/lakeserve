@@ -129,6 +129,7 @@ how to add to it. Next in size are `lakeserve-physical-optimizer`, `lakeserve-co
 | `lakeserve-catalog-system` | The read-only `system` catalog, read from the system store | `provider.rs`, `service.rs` |
 | `lakeserve-source` | Traits a data source implements: `DataSource`, `LakeSource` | `datasource.rs`, `lakesource.rs` |
 | `lakeserve-data-source` | Parquet, CSV, JSON, text, binary and Arrow files: listing, scans, writes, options | `listing/`, `formats/` |
+| `lakeserve-ingest` | Buffered ingest without the engine: a journal per table, group commit, a publisher that commits appends exactly once | `service.rs`, `table.rs`, `journal/` |
 | `lakeserve-storage` | Reads from object stores: block cache, Parquet prefetch, decompressed pages, metadata caches | `block_cache/`, `parquet.rs` |
 | `lakeserve-object-store` | Per-URL S3, local and in-memory stores, wrapped in the server's layers | `registry.rs`, `layers/` |
 | `lakeserve-system-store` | In-process storage behind the system tables (memory or fjall) | `engine/`, `backend/` |
