@@ -275,11 +275,10 @@ impl std::fmt::Debug for ScramVerifier {
 impl ScramVerifier {
     /// The verifier of `plain` with a new random salt and `iterations`.
     fn new(plain: &str, iterations: u32) -> Result<Self, String> {
-        let mut salt = vec![0; SALT_BYTES];
-        SystemRandom::new()
-            .fill(&mut salt)
-            .map_err(|_| "cannot generate a salt".to_string())?;
-        Ok(Self::derive(plain, salt, iterations))
+        let salt: [u8; SALT_BYTES] = ring::rand::generate(&SystemRandom::new())
+            .map_err(|_| "cannot generate a salt".to_string())?
+            .expose();
+        Ok(Self::derive(plain, salt.to_vec(), iterations))
     }
 
     /// The verifier of `plain` with `salt` and `iterations`.
