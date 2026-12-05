@@ -6,8 +6,8 @@
 #![expect(clippy::expect_used)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use datafusion::common::DataFusionError;
@@ -78,6 +78,8 @@ impl AfterRefusal {
 /// about the table as `after_refusal` says, first for the outcome check and then for retries.
 struct RefusingCatalog {
     metadata_location: String,
+    /// When set, apply the pointer update before refusing its replay.
+    published: Option<Arc<Mutex<Option<String>>>>,
     after_refusal: [AfterRefusal; 2],
     reads_after_refusal: AtomicUsize,
     attempts: AtomicUsize,
@@ -94,7 +96,10 @@ impl RefusingCatalog {
         let properties = match answer {
             AfterRefusal::Answers => vec![(
                 "metadata_location".to_string(),
-                self.metadata_location.clone(),
+                self.published
+                    .as_ref()
+                    .and_then(|published| published.lock().expect("published pointer").clone())
+                    .unwrap_or_else(|| self.metadata_location.clone()),
             )],
             AfterRefusal::AnswersWithoutLocation => vec![],
             AfterRefusal::NotSupported => {
@@ -200,8 +205,17 @@ impl CatalogProvider for RefusingCatalog {
         &self,
         _database: &Namespace,
         _table: &str,
-        _options: AlterTableOptions,
+        options: AlterTableOptions,
     ) -> CatalogResult<()> {
+        if let Some(published) = &self.published {
+            let AlterTableOptions::SetTableProperties { properties } = options else {
+                unreachable!()
+            };
+            *published.lock().expect("published pointer") = Some(
+                crate::lake_source::metadata_location_from_properties(&properties)
+                    .expect("metadata pointer update"),
+            );
+        }
         self.attempts.fetch_add(1, Ordering::SeqCst);
         Err(CatalogError::Conflict(
             "the metadata location moved".to_string(),
@@ -254,6 +268,7 @@ struct Fixture {
     metadata_location: String,
     metadata: TableMetadata,
     properties: Vec<(String, String)>,
+    published: Option<Arc<Mutex<Option<String>>>>,
 }
 
 /// The table, which has a current snapshot if `with_snapshot`, and retries a commit `retries`
@@ -335,6 +350,7 @@ async fn table(with_snapshot: bool, retries: u32) -> Fixture {
         metadata_location: format!("{TABLE}{}", bootstrap.metadata_file),
         metadata,
         properties,
+        published: None,
     }
 }
 
@@ -407,6 +423,7 @@ async fn refused_write(
 ) -> (bool, Option<DataFusionError>, usize) {
     let catalog = Arc::new(RefusingCatalog {
         metadata_location: fixture.metadata_location,
+        published: fixture.published,
         after_refusal,
         reads_after_refusal: AtomicUsize::new(0),
         attempts: AtomicUsize::new(0),
@@ -651,4 +668,83 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
         failures.is_empty(),
         "catalog retry must keep pointer authority: {failures:#?}"
     );
+}
+
+#[tokio::test]
+async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() {
+    for (pointer, commit) in [
+        (
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+        (
+            MetadataPointerAuthority::StorageDiscovery,
+            CommitAuthority::Filesystem,
+        ),
+    ] {
+        for retries in [0, 1] {
+            for answer in [
+                AfterRefusal::Answers,
+                AfterRefusal::AnswersWithoutLocation,
+                AfterRefusal::NotSupported,
+                AfterRefusal::Fails,
+            ] {
+                let published = Arc::new(Mutex::new(None));
+                let mut fixture = table(false, retries).await;
+                fixture.published = Some(Arc::clone(&published));
+                let store = Arc::clone(&fixture.store);
+                let (kept, error, attempts) = refused_write(
+                    fixture,
+                    [answer; 2],
+                    lakehouse_table(pointer, commit),
+                    false,
+                )
+                .await;
+
+                // Once lookups recover, a new reader sees the pointer the catalog actually applied,
+                // not a storage listing or the writer's cached metadata.
+                let location = published.lock().expect("published pointer").clone();
+                assert!(location.is_some(), "the pointer update took effect");
+                let session = SessionContext::new();
+                let table_url = Url::parse(TABLE).expect("table URL");
+                session
+                    .runtime_env()
+                    .register_object_store(&table_url, store);
+                let cache = crate::cache::IcebergMetadataCache::new(&Default::default());
+                let recovered = crate::table::Table::load_with_metadata_location(
+                    session.runtime_env().as_ref(),
+                    &cache,
+                    table_url,
+                    location,
+                )
+                .await
+                .expect("read the committed catalog pointer");
+                let files = IcebergCommitExec::current_live_files(
+                    recovered.store_context(),
+                    recovered.metadata(),
+                )
+                .await
+                .expect("read the committed manifest list and manifests");
+                assert_eq!(
+                    files
+                        .iter()
+                        .map(|file| file.file_path())
+                        .collect::<Vec<_>>(),
+                    vec![DATA_FILE],
+                    "the committed snapshot still references the written data"
+                );
+                assert!(
+                    attempts == 1
+                        && kept
+                        && if answer == AfterRefusal::Answers {
+                            error.is_none()
+                        } else {
+                            error.as_ref().is_some_and(may_have_committed)
+                        },
+                    "committed first-snapshot CAS must succeed or report unknown: {commit:?}, \
+                 retries: {retries}, {answer:?}, attempts: {attempts}, kept: {kept}, error: {error:?}"
+                );
+            }
+        }
+    }
 }
