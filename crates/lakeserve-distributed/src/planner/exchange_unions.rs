@@ -702,4 +702,58 @@ mod placement_tests {
         let (_, exchanged) = place(&plan, &cheap).await;
         assert!(exchanged.is_some());
     }
+
+    /// `SELECT a FROM l WHERE a IN (SELECT a FROM r)` as a partitioned semi join.
+    fn semi_joined(left: &str, right: &str, bytes: usize) -> Arc<dyn ExecutionPlan> {
+        let join = hash_join(
+            hashed(scan(left, bytes)),
+            hashed(scan(right, bytes)),
+            JoinType::LeftSemi,
+            PartitionMode::Partitioned,
+        )
+        .build_exec()
+        .unwrap();
+        Arc::new(ProjectionExec::try_new(vec![(a(), "a".to_string())], join).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_union_without_a_repartition_above_runs_each_branch_as_a_stage() {
+        let options = DistributedOptions::default();
+        let workers = workers();
+        let config = ConfigOptions::default();
+        for (bytes, staged) in [(64 << 20, true), (1 << 20, false)] {
+            // `SELECT a FROM (... UNION ALL ...)`: no hash repartition to give each branch an
+            // exchange by, so the union and the joins at the top of its branches stay here.
+            let union = UnionExec::try_new(vec![
+                semi_joined("l1", "r1", bytes),
+                semi_joined("l2", "r2", bytes),
+            ])
+            .unwrap();
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(union));
+            let mut planner = planner(&workers, &options).await;
+            let cut = planner.cut_checked(Arc::clone(&plan), &config).unwrap();
+            let residue = coordinator_residue(cut.as_ref().unwrap()).unwrap();
+            assert!(
+                residue.iter().any(|name| name == "HashJoinExec"),
+                "{residue:?}"
+            );
+            let branches = planner
+                .union_branch_stages(&plan, cut.as_ref(), &config)
+                .unwrap();
+            // Past what an exchange costs, each branch runs on the workers, and the coordinator
+            // unions what they return; below it, the coordinator joins the gathered scans.
+            assert_eq!(branches.is_some(), staged);
+            if let Some(branches) = branches {
+                assert_eq!(coordinator_residue(&branches).unwrap(), ["UnionExec"]);
+                let mut gathers = 0;
+                branches
+                    .apply(|node| {
+                        gathers += usize::from(node.is::<GatherExec>());
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                    .unwrap();
+                assert_eq!(gathers, 2);
+            }
+        }
+    }
 }

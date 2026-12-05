@@ -177,6 +177,24 @@ config_namespace! {
         /// places it there itself: a semi or anti join, or one above an aggregate or another
         /// join, hands its scans none.
         pub runtime_filter_scan_inject: bool, default = true
+        /// How long the producers of a stage further under a join's probe side wait, before
+        /// their scans read, for the join's runtime filter, when its keys pass to those scans
+        /// through the stages between, as through an aggregate grouped by them: `x IN (SELECT k
+        /// FROM t GROUP BY k HAVING ...)` aggregates only the groups of the keys of `x`. Such a
+        /// filter is forwarded to the stages the probe stage reads when they read at least
+        /// `runtime_filter_scan_forwarded_min_ratio` times the build side's estimated rows, so
+        /// that its build costs little next to what it saves; not when the build side is an
+        /// aggregation by the keys of a table they read, whose keys are all theirs; and not where
+        /// the build would wait, through other forwarded filters, for them. The build's own
+        /// inputs may take a while, hence a wait longer than
+        /// `runtime_filter_scan_partitioned_wait_ms`; a build that gives up on its filter tells
+        /// them at once. A filter late by then is applied by the probe exchange's writer alone.
+        /// 0 forwards none.
+        pub runtime_filter_scan_forwarded_wait_ms: u64, default = 10_000
+        /// How many times the build side's estimated rows the producers of a stage further under
+        /// a join's probe side must read, by the statistics of their scans' files, for the join's
+        /// runtime filter to be forwarded to their scans (`runtime_filter_scan_forwarded_wait_ms`).
+        pub runtime_filter_scan_forwarded_min_ratio: usize, default = 64
         /// The parts in which a scan below a top-N reads each of its file ranges, which carry the
         /// bounds of the ordered columns over their pages, so that the scan takes first those that
         /// may hold the first rows and rules out the others by the top-N's filter as it opens

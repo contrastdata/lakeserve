@@ -306,6 +306,14 @@ message RuntimeFilterUse {
   optional uint64 scan_filter = 5;
   // How long the producer waits for the filter before its scans read, in milliseconds.
   uint64 scan_wait_ms = 6;
+  // The exchange whose producers apply the filter in their scans, if not `exchange`'s: a stage
+  // further under the probe side, whose scans read the join's dynamic filter through the stages
+  // between (an aggregate grouped by the join's keys, say). Its writer does not apply the filter,
+  // whose keys are not its rows' columns.
+  optional uint32 scan_exchange = 7;
+  // The partitions of `exchange`, by which such a producer finds the owner of a partitioned
+  // join's part that holds a row's keys; 0 for those of the producer's own exchange.
+  uint32 partitions = 8;
 }
 
 // One owner's part of a runtime filter: a Bloom filter of the build keys it read.
@@ -323,6 +331,9 @@ message RuntimeFilterPart {
   uint32 filter = 8;
   uint32 chunk = 9;
   uint32 chunks = 10;
+  // The owner gave up on its part, as when it held more keys than the filter may: the filter
+  // will not be complete, and the producers waiting for it stop. No words.
+  bool abandoned = 11;
 }
 
 message ShuffleStage {
