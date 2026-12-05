@@ -117,6 +117,73 @@ def q4(path: Path) -> str:
     return "\n".join(out)
 
 
+
+
+QUERIES = ["point_lookup", "service_last_hour", "p99_by_model_day", "top100_traces_day",
+           "error_rate_service_hour", "text_search_hour", "count"]
+
+
+def q3(root: Path) -> str:
+    """Query latency per size: one table per phase (after the load, cold, during ingest)."""
+    res = []
+    for f in sorted(root.glob("*/results.jsonl")):
+        phase, config = f.parent.name.split("-", 1)
+        for l in f.read_text().splitlines():
+            r = json.loads(l)
+            r["config"], r["phase"] = config, phase
+            res.append(r)
+    out = []
+    configs = ["ls-on", "ls-off", "ch"]
+    for size in ["1M", "10M", "100M"]:
+        rows = [r for r in res if r.get("kind") == "query" and str(r.get("label", "")).startswith(size + "-")]
+        if not rows:
+            continue
+        out.append(f"\n### {size} rows\n")
+        for kind, title in [("after", "after ingest stopped: median (min) of warm repetitions, seconds"),
+                            ("cold", "cold: one run after a restart and page-cache eviction, seconds"),
+                            ("during", "while ingesting 2,000 rows/s: median (min), seconds")]:
+            sel = [r for r in rows if r["label"].endswith(kind)]
+            if not sel:
+                continue
+            out.append(f"\n{title}\n")
+            out.append("| Query | " + " | ".join(configs) + " | answers equal (after) |")
+            out.append("|---|" + "--:|" * len(configs) + "---|")
+            for q in QUERIES:
+                cells, hashes = [], {}
+                for c in configs:
+                    m = [r for r in sel if r["config"] == c and r["query"] == q]
+                    if not m:
+                        cells.append("-")
+                        continue
+                    r = m[-1]
+                    if r.get("errors") and r.get("median") is None:
+                        cells.append("ERR: " + r["errors"][0][:60])
+                        continue
+                    if kind == "cold":
+                        cells.append(f"{r['median']:.3f}")
+                    else:
+                        cells.append(f"{r['median']:.3f} ({r['min']:.3f})" + (f" {len(r['errors'])} err" if r.get("errors") else ""))
+                    hashes[c] = r.get("answer_hash")
+                if all(c == "-" for c in cells):
+                    continue
+                eq = ""
+                if kind == "after" and len(hashes) > 1:
+                    if q in ("p99_by_model_day",):
+                        eq = "n/a (approximate percentiles differ by engine)"
+                    elif q == "count":
+                        eq = "see check"
+                    else:
+                        eq = "yes" if len(set(hashes.values())) == 1 else "NO: " + ", ".join(f"{k}={v[:6] if v else v}" for k, v in hashes.items())
+                out.append(f"| {q} | " + " | ".join(cells) + f" | {eq} |")
+    checks = [r for r in res if r.get("kind") == "check"]
+    out.append("\nCorrectness checks:\n")
+    out.append("| Run | Point | Rows in table | Acknowledged | Unknown | Result | Visible after (s) |")
+    out.append("|---|---|--:|--:|--:|---|--:|")
+    for r in checks:
+        out.append(f"| {r['phase']}-{r['config']} | {r['label']} | {r['got']['rows']:,} | {r['expected'].get('rows', 0):,} | {r['expected'].get('unknown_rows', 0)} | {'PASS' if r['pass'] else 'FAIL'}{'' if r['exact'] else ' (not exact)'} | {r.get('wait_visible_s', -1):.1f} |")
+    return "\n".join(out)
+
+
 if __name__ == "__main__":
     kind, path = sys.argv[1], Path(sys.argv[2])
-    print({"q1": q1, "q4": q4}[kind](path))
+    print({"q1": q1, "q4": q4, "q3": q3}[kind](path))

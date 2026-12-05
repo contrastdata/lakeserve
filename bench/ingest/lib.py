@@ -92,12 +92,15 @@ class Server:
         if self.engine == "ls":
             import uuid
             key = threading.get_ident()
-            session = self.extra.setdefault("sessions", {}).setdefault(key, str(uuid.uuid4()))
+            sessions = self.extra.setdefault("sessions", {})
+            if key not in sessions:
+                sessions[key] = self._new_session()
+            session = sessions[key]
             status, body = http(f"{self.url}/v1/query", json.dumps({"sql": sql, "session": session}).encode(), timeout)
             value = json.loads(body or b"{}")
             if status == 400 and "SESSION_CLOSED" in str(value.get("error", "")):
                 # Idle past spark.session_timeout_secs: start another session.
-                session = self.extra["sessions"][key] = str(uuid.uuid4())
+                session = self.extra["sessions"][key] = self._new_session()
                 status, body = http(f"{self.url}/v1/query", json.dumps({"sql": sql, "session": session}).encode(), timeout)
                 value = json.loads(body or b"{}")
             if status != 200:
@@ -112,6 +115,16 @@ class Server:
             return []
         value = json.loads(body)
         return [[None if v is None else str(v) for v in row] for row in value["data"]]
+
+    def _new_session(self) -> str:
+        """A session with result reuse off, so that repeated queries are computed again (as
+        ClickHouse's query cache is off by default)."""
+        import uuid
+        session = str(uuid.uuid4())
+        status, body = http(f"{self.url}/v1/query", json.dumps({"sql": "SET lakeserve.reuse.enabled = false", "session": session}).encode(), 60)
+        if status != 200:
+            raise RuntimeError(f"lakeserve {status} on SET: {body[:300]!r}")
+        return session
 
     def scalar(self, sql: str):
         rows = self.query(sql)
