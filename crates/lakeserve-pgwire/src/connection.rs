@@ -47,7 +47,9 @@ use crate::lexer::significant;
 use crate::protocol::{
     FieldDescription, Frontend, Output, Startup, parse_frontend, read_message, read_startup,
 };
-use crate::session::{SERVER_VERSION, SessionCommand, Settings, parse_session_command};
+use crate::session::{
+    Changed, Discard, SERVER_VERSION, SessionCommand, Settings, parse_session_command,
+};
 use crate::translate::{
     ParamContext, Params, command_tag, first_keyword, insert_literals, insert_values_rows,
     is_query, param_hints, quote_identifier, returns_rows, translate, translate_with_casts,
@@ -301,7 +303,7 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     let _ = shared
         .server
         .session_manager()
-        .delete_session(session_id)
+        .delete_session(connection.session_id.clone())
         .await;
 }
 
@@ -1004,6 +1006,8 @@ impl Connection {
                 ));
             }
         }
+        let database = self.database().await?;
+        self.settings.connected(database);
         self.out.authentication(0, &[]);
         for (name, value) in self.settings.reported() {
             self.out.parameter_status(name, &value);
@@ -1016,20 +1020,49 @@ impl Connection {
 
     /// Sets `name`, and tells the client and Lakeserve of what changed.
     async fn apply_setting(&mut self, name: &str, value: Option<&str>) -> Result<(), PgError> {
-        let changed = self.settings.set(name, value)?;
-        if let Some((name, value)) = changed.report {
-            self.out.parameter_status(name, &value);
+        self.apply_setting_scoped(name, value, false).await
+    }
+
+    /// Sets `name` for the session, or until the transaction ends if `local`, and tells the
+    /// client and Lakeserve of what changed; if Lakeserve refuses the change, the setting
+    /// keeps its value. `set_config(name, value, is_local)` takes this too.
+    async fn apply_setting_scoped(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        local: bool,
+    ) -> Result<(), PgError> {
+        let saved = self.settings.clone();
+        let changed = self.settings.set_scoped(name, value, local)?;
+        if let Err(error) = self.apply_changes(vec![changed]).await {
+            self.settings = saved;
+            return Err(error);
         }
-        if let Some(time_zone) = changed.time_zone {
-            self.run_internal(format!(
-                "SET TIME ZONE {}",
-                crate::types::spark_string(&time_zone)
-            ))
-            .await?;
-        }
-        if let Some(database) = changed.database {
-            self.run_internal(format!("USE {}", quote_identifier(&database)))
+        Ok(())
+    }
+
+    /// Tells Lakeserve, then the client, of what settings changed.
+    async fn apply_changes(&mut self, changes: Vec<Changed>) -> Result<(), PgError> {
+        for changed in &changes {
+            if let Some(time_zone) = &changed.time_zone {
+                self.run_internal(format!(
+                    "SET TIME ZONE {}",
+                    crate::types::spark_string(time_zone)
+                ))
                 .await?;
+            }
+            if let Some(database) = &changed.database {
+                self.run_internal(format!("USE {}", quote_identifier(database)))
+                    .await?;
+            }
+        }
+        for changed in changes {
+            if let Some((name, value)) = changed.report {
+                self.out.parameter_status(name, &value);
+            }
+            if let Some(notice) = changed.notice {
+                self.out.error(&notice);
+            }
         }
         Ok(())
     }
@@ -1392,6 +1425,7 @@ impl Connection {
                     tables.push(table);
                 }
                 let mut columns: HashMap<String, u32> = HashMap::new();
+                let mut table_columns: HashMap<&String, HashMap<String, u32>> = HashMap::new();
                 let mut insert_columns: Vec<(String, u32)> = Vec::new();
                 for table in tables {
                     let Ok(Some(schema)) = self
@@ -1410,6 +1444,10 @@ impl Connection {
                         columns
                             .entry(field.name().to_ascii_lowercase())
                             .or_insert(type_oid);
+                        table_columns
+                            .entry(table)
+                            .or_default()
+                            .insert(field.name().to_ascii_lowercase(), type_oid);
                         if Some(table) == hints.insert_table.as_ref() {
                             insert_columns.push((field.name().to_ascii_lowercase(), type_oid));
                         }
@@ -1423,8 +1461,19 @@ impl Connection {
                         continue;
                     }
                     *slot = match context {
-                        ParamContext::Column { name, array } => {
-                            match columns.get(&name.to_ascii_lowercase()) {
+                        ParamContext::Column {
+                            qualifier,
+                            name,
+                            array,
+                        } => {
+                            // A qualifier that names no table read, as a subquery's alias,
+                            // leaves the column to any table.
+                            let columns = match qualifier.as_deref().and_then(|q| hints.table_of(q))
+                            {
+                                Some(table) => table_columns.get(table),
+                                None => Some(&columns),
+                            };
+                            match columns.and_then(|c| c.get(&name.to_ascii_lowercase())) {
                                 Some(type_oid) if *array => {
                                     type_info(*type_oid).map_or(0, |info| info.array)
                                 }
@@ -1633,6 +1682,9 @@ impl Connection {
         guard: &Guard,
     ) -> Result<Option<Rows>, PgError> {
         let sql = &statement.sql;
+        if is_write(sql) && self.settings.read_only() {
+            return Err(Settings::read_only_error());
+        }
         if is_write(sql) && self.transaction == Transaction::Block {
             if self.wrote {
                 return Err(PgError::unsupported(
@@ -1801,8 +1853,9 @@ impl Connection {
     ) -> Result<String, PgError> {
         let tag = command.tag().to_string();
         match command {
-            SessionCommand::Set { name, value } => {
-                self.apply_setting(name, value.as_deref()).await?;
+            SessionCommand::Set { name, value, local } => {
+                self.apply_setting_scoped(name, value.as_deref(), *local)
+                    .await?;
             }
             SessionCommand::Reset(Some(name)) => self.apply_setting(name, None).await?,
             SessionCommand::Reset(None) => self.reset().await?,
@@ -1827,48 +1880,100 @@ impl Connection {
                     .collect();
                 self.text_rows(&["name", "setting", "description"], rows, describe, formats);
             }
-            SessionCommand::Begin => {
+            SessionCommand::Begin(modes) => {
                 if self.transaction != Transaction::Idle {
                     self.out.error(&PgError::warning(
                         "there is already a transaction in progress",
                     ));
+                    self.settings.set_transaction(modes)?;
                 } else {
                     self.transaction = Transaction::Block;
                     self.wrote = false;
+                    self.settings.begin(modes);
                 }
             }
-            SessionCommand::Commit | SessionCommand::Rollback => {
+            SessionCommand::Commit { chain } | SessionCommand::Rollback { chain } => {
                 let failed = self.transaction == Transaction::Failed;
+                let commit = matches!(command, SessionCommand::Commit { .. }) && !failed;
                 if self.transaction == Transaction::Idle {
+                    if *chain {
+                        return Err(PgError::new(
+                            code::NO_ACTIVE_SQL_TRANSACTION,
+                            format!("{tag} AND CHAIN can only be used in transaction blocks"),
+                        ));
+                    }
                     self.out
                         .error(&PgError::warning("there is no transaction in progress"));
                 }
-                if matches!(command, SessionCommand::Rollback) && self.wrote {
+                if !commit && self.wrote {
                     self.out.error(&PgError::warning(
                         "the write of this transaction was already committed: Lakeserve commits each write as it runs",
                     ));
                 }
-                self.transaction = Transaction::Idle;
+                let changes = self.settings.end(commit, *chain);
+                self.transaction = if *chain {
+                    Transaction::Block
+                } else {
+                    Transaction::Idle
+                };
                 self.wrote = false;
+                self.apply_changes(changes).await?;
                 if failed {
                     return Ok("ROLLBACK".to_string());
                 }
             }
-            SessionCommand::Savepoint | SessionCommand::Release | SessionCommand::RollbackTo => {
-                if self.transaction == Transaction::Idle {
-                    return Err(PgError::new(
-                        code::NO_ACTIVE_SQL_TRANSACTION,
-                        format!("{tag} can only be used in transaction blocks"),
-                    ));
-                }
-                if matches!(command, SessionCommand::RollbackTo) {
-                    self.transaction = Transaction::Block;
+            SessionCommand::Savepoint(_)
+            | SessionCommand::Release(_)
+            | SessionCommand::RollbackTo(_)
+                if self.transaction == Transaction::Idle =>
+            {
+                return Err(PgError::new(
+                    code::NO_ACTIVE_SQL_TRANSACTION,
+                    format!("{tag} can only be used in transaction blocks"),
+                ));
+            }
+            SessionCommand::Savepoint(name) => self.settings.savepoint(name, self.wrote),
+            SessionCommand::Release(name) => self.settings.release(name)?,
+            SessionCommand::RollbackTo(name) => {
+                let changes = self.settings.rollback_to(name, self.wrote)?;
+                self.transaction = Transaction::Block;
+                self.apply_changes(changes).await?;
+            }
+            SessionCommand::SetTransaction(modes) => {
+                let changed = self.settings.set_transaction(modes)?;
+                self.apply_changes(vec![changed]).await?;
+            }
+            SessionCommand::SetSessionCharacteristics(modes) => {
+                let saved = self.settings.clone();
+                match self.settings.set_session_characteristics(modes) {
+                    Ok(changes) => self.apply_changes(changes).await?,
+                    Err(error) => {
+                        self.settings = saved;
+                        return Err(error);
+                    }
                 }
             }
-            SessionCommand::SetTransaction => {}
-            SessionCommand::Discard => {
+            SessionCommand::SetRole(role) => {
+                if let Some(role) = role
+                    && *role != self.user
+                {
+                    return Err(PgError::unsupported(format!(
+                        "roles are not supported by Lakeserve: the session's user is \"{}\"",
+                        self.user
+                    )));
+                }
+            }
+            SessionCommand::Discard(Discard::Plans | Discard::Sequences) => {}
+            SessionCommand::Discard(Discard::All) => {
+                if self.transaction != Transaction::Idle {
+                    return Err(PgError::new(
+                        "25001",
+                        "DISCARD ALL cannot run inside a transaction block",
+                    ));
+                }
                 self.statements.clear();
-                self.reset().await?;
+                self.portals.clear();
+                self.discard_session().await?;
             }
             SessionCommand::Deallocate(name) => match name {
                 Some(name) => {
@@ -1885,13 +1990,23 @@ impl Connection {
         Ok(tag)
     }
 
-    /// Resets every setting to its default.
+    /// Resets every setting to the value it connected with.
     async fn reset(&mut self) -> Result<(), PgError> {
-        let names: Vec<&'static str> = self.settings.all().into_iter().map(|(n, _, _)| n).collect();
-        for name in names {
-            let _ = self.apply_setting(name, None).await;
-        }
-        Ok(())
+        let changes = self.settings.reset_all();
+        self.apply_changes(changes).await
+    }
+
+    /// Replaces the session in Lakeserve with a new one, which has none of the old one's
+    /// temporary views, Spark settings or current database, and resets every setting.
+    async fn discard_session(&mut self) -> Result<(), PgError> {
+        let old = std::mem::replace(&mut self.session_id, Uuid::new_v4().to_string());
+        self.server()
+            .session_manager()
+            .delete_session(old)
+            .await
+            .map_err(|e| from_status(&Status::internal(e.to_string())))?;
+        let changes = self.settings.discard_all();
+        self.apply_changes(changes).await
     }
 
     fn text_rows(
@@ -1921,7 +2036,9 @@ fn is_transaction_end(kind: &Kind) -> bool {
     matches!(
         kind,
         Kind::Session(
-            SessionCommand::Commit | SessionCommand::Rollback | SessionCommand::RollbackTo
+            SessionCommand::Commit { .. }
+                | SessionCommand::Rollback { .. }
+                | SessionCommand::RollbackTo(_)
         )
     )
 }
