@@ -87,6 +87,10 @@ Limits are per table.
   get `429` with `Retry-After`. Nothing of a refused request is taken.
 - A body over `ingest.max_request_bytes` gets `413`. Send the rows in several requests.
 - All tables together make at most `ingest.max_commits_per_second` commits.
+- While [automatic table maintenance](maintenance.md#ingest) is far behind on a table (hard
+  pressure), ingest commits nothing to it and keeps taking its rows into the journal, up to the
+  limits above. `GET /v1/ingest` shows the table as `paused`. Maintenance merges the small files
+  that ingest's commits leave, as it does those of any write.
 
 ## Other writers of the table
 

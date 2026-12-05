@@ -49,8 +49,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   property `lakeserve.maintenance.enabled` say which tables it covers. A table that does not
   set `history.expire.max-snapshot-age-ms` keeps 5 days of snapshots and at most its newest
   500, so time travel on a `lakeserve start` database now reaches that far and no further.
-  `GET /v1/maintenance` and the `lakeserve_maintenance_*` metrics show what it does. See
-  [automatic table maintenance](docs/maintenance.md).
+  `GET /v1/maintenance` and the `lakeserve_maintenance_*` metrics show what it does. It merges
+  the files that buffered ingest commits, and ingest stops committing to a table while its
+  maintenance is far behind. See [automatic table maintenance](docs/maintenance.md).
 
 ### Faster
 

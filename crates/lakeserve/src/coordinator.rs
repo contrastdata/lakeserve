@@ -229,16 +229,20 @@ pub(crate) fn run_engine(
                 runtime: runtimes.handle(),
                 resources,
                 job_runners: Box::new(job_runners),
+                // Ingest holds a table's publication back while its maintenance is far
+                // behind. The commits of ingest reach maintenance through the server's commit
+                // observers, as every commit of its sessions does, so ingest tells no one.
+                ingest: IngestHooks {
+                    gate: maintenance.gate(),
+                    observer: None,
+                    running: ingest,
+                },
                 maintenance: lakeserve_spark_connect::maintenance::MaintenanceHooks {
                     running: maintenance,
                 },
                 admission: admission_control(Arc::clone(&admission)),
                 queries,
                 password: None,
-                ingest: IngestHooks {
-                    running: ingest,
-                    ..Default::default()
-                },
             },
             admission,
         };
