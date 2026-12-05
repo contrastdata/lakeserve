@@ -66,10 +66,13 @@ the snapshots, branches and tags the model expects to remain, by time travel, an
   sequence number, positions the file has), a file has one deletion vector at most, and the data
   files' records less the deleted positions are the model's row count;
 - version 3: row id ranges of a snapshot's files are apart and below `next-row-id`; and from the data
-  files themselves, row ids are unique, and a row that no statement wrote again keeps its row id and
-  last-updated sequence number through rewrites and other rows' changes;
+  files themselves, after every step of the small size, row ids are unique, a row that the step did
+  not write keeps its row id and last-updated sequence number (through rewrites and other rows'
+  changes), and a row that an `UPDATE` or `MERGE` wrote again keeps its row id and has a later
+  sequence number;
 - after a `rewrite_data_files`: its counts are the files that left and came, nothing outside the input
-  size range was rewritten, and `rewrite-all` leaves no old data file and no position delete;
+  size range was rewritten, `rewrite-all` leaves no old data file, and no position delete file or
+  deletion vector that names a replaced file remains;
 - after an `expire_snapshots`: the snapshots, branches and tags that remain are those that Iceberg's
   rules keep (`metadata.retained`, after `RemoveSnapshots` of the reference implementation), every
   file that only expired snapshots reached is gone, no other file is, and the counts add up;
@@ -83,8 +86,9 @@ snapshots from the table's metadata file in the warehouse directory, and their r
 with the model in the same way; pyiceberg's branches and tags and DuckDB's snapshot list are compared
 with the metadata. Spark is not used.
 
-What is sampled: when a table has more snapshots than a size checks at once (12, 3, 1), a random
-subset is read by time travel after each step, and twice as many at the end. Above a size's row
+What is sampled: when a table has more snapshots than a size checks at once (30, 3, 1), a random
+subset is read by time travel after each step, twice as many when the other readers read too, and
+at the end all of them (`large`: 6). Above a size's row
 limit (4 million at `medium`, always at `large`), a time travel read exports `id` and `v` only, which
 are compared with the model exactly, and Lakeserve itself counts the rows whose other columns are not
 what the two give (maps and variants are skipped there); main is compared in full by all three
@@ -106,6 +110,8 @@ in order, and `server/server.log`. Step N draws from a generator seeded by the s
 `--skip 3,7-9` replays the run without those steps, and `--shrink` searches for a shorter run that fails
 the same check at the same step (by halving, within `--shrink-budget` seconds) and prints its command.
 Kills and races depend on timing: their replay takes the same decisions and may not fail again.
+`--avoid KINDS` leaves out kinds of step (`race`, `kill`, ...) or the `where` argument, for a known
+failure that would hide others.
 
 A campaign, here an hour with two small workers and one each of the others:
 
@@ -128,5 +134,16 @@ A server takes 6, 10 and 20 GiB of memory at most (`memory.limit`) and runs at a
 Equality deletes (no SQL engine writes them), writes by other engines between Lakeserve's, object
 stores (the warehouse is a local directory), REST and Glue catalogs, `zorder`, `uuid`, `fixed`, `time`
 and nanosecond timestamps, tables with encryption keys or `gc.enabled=false`, and more than one
-writer at a time besides the race step. The row an `UPDATE` writes is not checked for the row id it
-keeps.
+writer at a time besides the race step.
+
+Two things the suite steps around, which are Lakeserve's to fix:
+
+- `UPDATE` and `MERGE` cannot write a variant computed from a row (`Unsupported CAST from
+  Struct(...)`). A variant column is therefore written by `INSERT` alone, its value a function of
+  the row's id, never added by `ALTER TABLE`, and a table with one gets no `MERGE` that inserts.
+- With `write.delete.granularity=partition`, a position delete file names no data file in the
+  metadata, so `rewrite_data_files` leaves it when it replaces the files whose rows it deletes
+  (as Iceberg's does), and `remove-dangling-deletes` does not take it either, since the new files
+  keep the sequence number of the snapshot that was read. Reads are right, and the file goes
+  when the partition is rewritten again after a later commit with `remove-dangling-deletes`. A run
+  notes how often it saw this.
