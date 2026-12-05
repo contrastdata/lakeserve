@@ -226,6 +226,8 @@ pub(crate) enum Cell {
     Null,
     Int(i64),
     Float(f64),
+    /// A value of `numeric`, exact.
+    Numeric(Dec),
     Bool(bool),
     Text(String),
     List(Vec<Cell>),
@@ -234,7 +236,7 @@ pub(crate) enum Cell {
 }
 
 impl Cell {
-    fn is_null(&self) -> bool {
+    pub fn is_null(&self) -> bool {
         matches!(self, Cell::Null)
     }
 
@@ -244,6 +246,7 @@ impl Cell {
             Cell::Null => return None,
             Cell::Int(v) => v.to_string(),
             Cell::Float(v) => v.to_string(),
+            Cell::Numeric(v) => v.to_string(),
             Cell::Bool(v) => if *v { "t" } else { "f" }.to_string(),
             Cell::Text(v) => v.clone(),
             Cell::List(values) => format!(
@@ -275,6 +278,7 @@ impl Cell {
         match self {
             Cell::Int(v) => Some(*v),
             Cell::Float(v) => Some(v.round() as i64),
+            Cell::Numeric(v) => v.to_i64(),
             Cell::Bool(v) => Some(i64::from(*v)),
             Cell::Text(v) => v.trim().parse().ok(),
             _ => None,
@@ -285,7 +289,19 @@ impl Cell {
         match self {
             Cell::Int(v) => Some(*v as f64),
             Cell::Float(v) => Some(*v),
+            Cell::Numeric(v) => Some(v.to_f64()),
             Cell::Text(v) => v.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// The value as an exact decimal, if it is a number.
+    pub fn to_dec(&self) -> Option<Dec> {
+        match self {
+            Cell::Int(v) => Some(Dec::from_int(*v)),
+            Cell::Numeric(v) => Some(*v),
+            Cell::Float(v) => Dec::from_float(*v).ok(),
+            Cell::Text(v) => Dec::parse(v).ok(),
             _ => None,
         }
     }
@@ -380,7 +396,7 @@ const MAX_ROWS: usize = 5_000_000;
 /// The most iterations of a recursive query.
 const MAX_RECURSION: usize = 10_000;
 
-fn too_large() -> PgError {
+pub(crate) fn too_large() -> PgError {
     PgError::new(
         "54000",
         format!("a query of the system catalogs may hold at most {MAX_ROWS} rows"),
@@ -1869,10 +1885,9 @@ impl Binder<'_> {
                         } else {
                             ty::INT8
                         }
-                    } else if n.parse::<f64>().is_ok() {
-                        ty::NUMERIC
                     } else {
-                        return Err(PgError::syntax(format!("invalid number {n}")));
+                        Dec::parse(n)?;
+                        ty::NUMERIC
                     }
                 }
                 Value::SingleQuotedString(_)
@@ -3354,6 +3369,7 @@ enum Key {
     Bool(bool),
     Text(String),
     Float(u64),
+    Numeric(i128, u32),
     List(Vec<Key>),
 }
 
@@ -3363,6 +3379,13 @@ fn key(cell: &Cell) -> Key {
         Cell::Int(v) => Key::Int(*v),
         Cell::Float(v) if v.fract() == 0.0 && v.abs() < 9.0e15 => Key::Int(*v as i64),
         Cell::Float(v) => Key::Float(v.to_bits()),
+        Cell::Numeric(v) => {
+            let v = v.normalized();
+            match (v.scale, i64::try_from(v.mantissa)) {
+                (0, Ok(i)) => Key::Int(i),
+                _ => Key::Numeric(v.mantissa, v.scale),
+            }
+        }
         Cell::Bool(v) => Key::Bool(*v),
         Cell::Text(v) => Key::Text(v.clone()),
         Cell::List(values) | Cell::Record(values) => Key::List(values.iter().map(key).collect()),
@@ -3406,6 +3429,9 @@ fn compare(a: &Cell, b: &Cell) -> Option<Ordering> {
             Some(x.len().cmp(&y.len()))
         }
         (Cell::List(_) | Cell::Record(_), _) | (_, Cell::List(_) | Cell::Record(_)) => None,
+        (Cell::Numeric(_) | Cell::Int(_), Cell::Numeric(_) | Cell::Int(_)) => {
+            Some(a.to_dec()?.cmp(b.to_dec()?))
+        }
         _ => match (a.to_float(), b.to_float()) {
             (Some(x), Some(y)) => x.partial_cmp(&y),
             _ => Some(a.to_text()?.cmp(&b.to_text()?)),
@@ -3653,6 +3679,7 @@ pub(crate) fn output_cell(cell: Cell, t: Ty, source: &dyn Source) -> Result<Cell
             Ok(Cell::Int(in_range(v, t)?))
         }
         (ty::INT2VECTOR | ty::OIDVECTOR, Cell::List(_)) => Ok(cell),
+        (ty::NUMERIC, Cell::Float(f)) => Ok(Cell::Numeric(Dec::from_float(*f)?)),
         (_, Cell::Record(_)) => Ok(Cell::Text(cell.to_text().unwrap_or_default())),
         _ if output_type(t) == ty::TEXT && t != ty::TEXT => {
             Ok(Cell::Text(cell.to_text().unwrap_or_default()))
@@ -5234,10 +5261,7 @@ impl Eval<'_> {
             Expr::Value(value) => match &value.value {
                 Value::Number(n, _) => match n.parse::<i64>() {
                     Ok(i) => Cell::Int(i),
-                    Err(_) => n
-                        .parse::<f64>()
-                        .map(Cell::Float)
-                        .map_err(|_| PgError::syntax(format!("invalid number {n}")))?,
+                    Err(_) => numeric(n)?,
                 },
                 Value::SingleQuotedString(s)
                 | Value::EscapedStringLiteral(s)
@@ -5286,6 +5310,7 @@ impl Eval<'_> {
                             self.bound.ty(e),
                         )?),
                         Cell::Float(f) => Cell::Float(-f),
+                        Cell::Numeric(d) => Cell::Numeric(d.neg()),
                         Cell::Null => Cell::Null,
                         other => match other.to_float() {
                             Some(f) => Cell::Float(-f),
@@ -5762,6 +5787,20 @@ impl Eval<'_> {
                         _ => Some(x.checked_rem(y).unwrap_or(0)),
                     };
                     Cell::Int(in_range(result.ok_or_else(|| out_of_range(t))?, t)?)
+                } else if t == ty::NUMERIC {
+                    let (Some(x), Some(y)) = (a.to_dec(), b.to_dec()) else {
+                        return Err(PgError::new(
+                            code::INVALID_TEXT_REPRESENTATION,
+                            "invalid input syntax for type numeric",
+                        ));
+                    };
+                    Cell::Numeric(match op {
+                        BinaryOperator::Plus => x.add(y)?,
+                        BinaryOperator::Minus => x.add(y.neg())?,
+                        BinaryOperator::Multiply => x.mul(y)?,
+                        BinaryOperator::Divide => x.div(y)?,
+                        _ => x.rem(y)?,
+                    })
                 } else {
                     let (Some(x), Some(y)) = (a.to_float(), b.to_float()) else {
                         return Err(PgError::new(
@@ -5867,6 +5906,7 @@ impl Eval<'_> {
                     }
                     Cell::Int(in_range(f.round() as i64, to)?)
                 }
+                Cell::Numeric(d) => Cell::Int(in_range(d.to_i64().ok_or_else(|| out_of_range(to))?, to)?),
                 Cell::Bool(b) if to == ty::INT4 => Cell::Int(i64::from(*b)),
                 Cell::Text(t) => {
                     let v = t.trim().parse::<i64>().map_err(|_| invalid(&value))?;
@@ -5878,7 +5918,14 @@ impl Eval<'_> {
                 }
                 other => return Err(invalid(other)),
             },
-            ty::FLOAT4 | ty::FLOAT8 | ty::NUMERIC => match &value {
+            ty::NUMERIC => match &value {
+                Cell::Int(i) => Cell::Numeric(Dec::from_int(*i)),
+                Cell::Numeric(_) => value,
+                Cell::Float(f) => Cell::Numeric(Dec::from_float(*f)?),
+                Cell::Text(t) => Cell::Numeric(Dec::parse(t)?),
+                other => return Err(invalid(other)),
+            },
+            ty::FLOAT4 | ty::FLOAT8 => match &value {
                 Cell::Bool(_) | Cell::List(_) | Cell::Record(_) => return Err(invalid(&value)),
                 other => Cell::Float(other.to_float().ok_or_else(|| invalid(other))?),
             },
@@ -6051,21 +6098,35 @@ impl Eval<'_> {
                         .sum();
                     match i64::try_from(sum) {
                         Ok(sum) => Cell::Int(sum),
-                        Err(_) if result == ty::NUMERIC => Cell::Float(sum as f64),
+                        Err(_) if result != ty::INT8 => {
+                            Cell::Numeric(Dec::new(sum, 0).map_err(|_| out_of_range(ty::INT8))?)
+                        }
                         Err(_) => return Err(out_of_range(ty::INT8)),
                     }
-                } else {
+                } else if present.iter().any(|v| matches!(v, Cell::Float(_))) {
                     Cell::Float(present.iter().filter_map(|v| v.to_float()).sum())
+                } else {
+                    let mut sum = Dec::from_int(0);
+                    for v in &present {
+                        sum = sum.add(v.to_dec().ok_or_else(numeric_overflow)?)?;
+                    }
+                    Cell::Numeric(sum)
                 }
             }
             "avg" => {
                 if present.is_empty() {
                     Cell::Null
-                } else {
+                } else if present.iter().any(|v| matches!(v, Cell::Float(_))) {
                     Cell::Float(
                         present.iter().filter_map(|v| v.to_float()).sum::<f64>()
                             / present.len() as f64,
                     )
+                } else {
+                    let mut sum = Dec::from_int(0);
+                    for v in &present {
+                        sum = sum.add(v.to_dec().ok_or_else(numeric_overflow)?)?;
+                    }
+                    Cell::Numeric(sum.div(Dec::from_int(present.len() as i64))?)
                 }
             }
             "min" | "max" => present
@@ -6164,6 +6225,7 @@ fn json(cell: &Cell) -> String {
         Cell::Int(v) => v.to_string(),
         Cell::Float(v) if v.is_finite() => v.to_string(),
         Cell::Float(v) => format!("\"{v}\""),
+        Cell::Numeric(v) => v.to_string(),
         Cell::Bool(v) => v.to_string(),
         Cell::Text(v) => serde_json::Value::String(v.clone()).to_string(),
         Cell::List(values) | Cell::Record(values) => format!(
@@ -6612,6 +6674,7 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
         }),
         "abs" => match args.first() {
             Some(Cell::Int(i)) => Cell::Int(i.checked_abs().ok_or_else(|| out_of_range(ty::INT8))?),
+            Some(Cell::Numeric(d)) => Cell::Numeric(d.abs()),
             Some(other) => other
                 .to_float()
                 .map_or(Cell::Null, |f| Cell::Float(f.abs())),
@@ -6622,6 +6685,12 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
                 return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
             }
             (Some(Cell::Int(a)), Some(Cell::Int(b))) => Cell::Int(a.checked_rem(*b).unwrap_or(0)),
+            (Some(a @ (Cell::Int(_) | Cell::Numeric(_))), Some(b @ (Cell::Int(_) | Cell::Numeric(_)))) => {
+                match (a.to_dec(), b.to_dec()) {
+                    (Some(x), Some(y)) => Cell::Numeric(x.rem(y)?),
+                    _ => Cell::Null,
+                }
+            }
             (Some(a), Some(b)) => match (a.to_float(), b.to_float()) {
                 (Some(_), Some(0.0)) => {
                     return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
@@ -6631,6 +6700,22 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
             },
             _ => Cell::Null,
         },
+        "round" | "trunc" | "ceil" | "ceiling" | "floor"
+            if !matches!(types.first(), Some(&ty::FLOAT4 | &ty::FLOAT8)) =>
+        {
+            match args.first().and_then(Cell::to_dec) {
+                Some(d) => {
+                    let digits = int(1).unwrap_or(0);
+                    Cell::Numeric(match name {
+                        "round" => d.round(digits)?,
+                        "trunc" => d.trunc(digits)?,
+                        "ceil" | "ceiling" => d.ceil()?,
+                        _ => d.floor()?,
+                    })
+                }
+                None => Cell::Null,
+            }
+        }
         "round" | "trunc" | "ceil" | "ceiling" | "floor" => {
             match args.first().and_then(Cell::to_float) {
                 Some(f) => {
@@ -6650,6 +6735,342 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
         }
         _ => return Ok(None),
     }))
+}
+
+/// An exact decimal, as PostgreSQL's `numeric`: `mantissa / 10^scale`, whose scale is the
+/// number of digits it is written with after its point. The evaluator holds at most 38 digits
+/// of one, and fails rather than round a value that needs more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Dec {
+    mantissa: i128,
+    scale: u32,
+}
+
+/// The most digits of a decimal of the evaluator.
+const DEC_DIGITS: u32 = 38;
+
+fn numeric_overflow() -> PgError {
+    PgError::new(
+        code::NUMERIC_VALUE_OUT_OF_RANGE,
+        format!(
+            "value overflows numeric format: queries of the system catalogs hold numbers of at most {DEC_DIGITS} digits"
+        ),
+    )
+}
+
+fn pow10(n: u32) -> Result<i128, PgError> {
+    10i128.checked_pow(n).ok_or_else(numeric_overflow)
+}
+
+impl Dec {
+    pub(crate) fn from_int(value: i64) -> Dec {
+        Dec {
+            mantissa: i128::from(value),
+            scale: 0,
+        }
+    }
+
+    fn new(mantissa: i128, scale: u32) -> Result<Dec, PgError> {
+        if scale > DEC_DIGITS || mantissa.unsigned_abs() >= 10u128.pow(DEC_DIGITS) {
+            return Err(numeric_overflow());
+        }
+        Ok(Dec { mantissa, scale })
+    }
+
+    /// A number as PostgreSQL's `numeric_in` reads it: digits, a point and an exponent.
+    pub(crate) fn parse(text: &str) -> Result<Dec, PgError> {
+        let invalid = || {
+            PgError::new(
+                code::INVALID_TEXT_REPRESENTATION,
+                format!("invalid input syntax for type numeric: \"{text}\""),
+            )
+        };
+        let trimmed = text.trim();
+        if ["nan", "infinity", "+infinity", "-infinity", "inf", "+inf", "-inf"]
+            .contains(&trimmed.to_ascii_lowercase().as_str())
+        {
+            return Err(PgError::unsupported(
+                "special numeric values are not supported in queries of the system catalogs",
+            ));
+        }
+        let (negative, rest) = match trimmed.as_bytes().first() {
+            Some(b'-') => (true, &trimmed[1..]),
+            Some(b'+') => (false, &trimmed[1..]),
+            _ => (false, trimmed),
+        };
+        let (number, exponent) = match rest.find(['e', 'E']) {
+            Some(i) => (
+                &rest[..i],
+                rest[i + 1..].parse::<i64>().map_err(|_| invalid())?,
+            ),
+            None => (rest, 0),
+        };
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        if (whole.is_empty() && fraction.is_empty())
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        let digits = format!("{whole}{fraction}");
+        let digits = digits.trim_start_matches('0');
+        let mut scale = fraction.len() as i64 - exponent;
+        let mut digits = digits.to_string();
+        if scale < 0 {
+            digits.extend(std::iter::repeat_n('0', usize::try_from(-scale).unwrap_or(0)));
+            scale = 0;
+        }
+        if digits.len() > DEC_DIGITS as usize || scale > i64::from(DEC_DIGITS) {
+            return Err(numeric_overflow());
+        }
+        let mantissa: i128 = if digits.is_empty() {
+            0
+        } else {
+            digits.parse().map_err(|_| invalid())?
+        };
+        Dec::new(
+            if negative { -mantissa } else { mantissa },
+            u32::try_from(scale).map_err(|_| numeric_overflow())?,
+        )
+    }
+
+    /// A `float8` as `numeric`, by the digits that write it.
+    pub(crate) fn from_float(value: f64) -> Result<Dec, PgError> {
+        if !value.is_finite() {
+            return Err(PgError::unsupported(
+                "special numeric values are not supported in queries of the system catalogs",
+            ));
+        }
+        Dec::parse(&format!("{value}"))
+    }
+
+    pub(crate) fn to_f64(self) -> f64 {
+        self.to_string().parse().unwrap_or(f64::NAN)
+    }
+
+    /// The value, rounded half away from zero to an integer, if it fits an `int8`.
+    pub(crate) fn to_i64(self) -> Option<i64> {
+        let rounded = self.round(0).ok()?;
+        i64::try_from(rounded.mantissa).ok()
+    }
+
+    fn rescale(self, scale: u32) -> Result<Dec, PgError> {
+        if scale >= self.scale {
+            Dec::new(
+                self.mantissa
+                    .checked_mul(pow10(scale - self.scale)?)
+                    .ok_or_else(numeric_overflow)?,
+                scale,
+            )
+        } else {
+            self.round(i64::from(scale))
+        }
+    }
+
+    pub(crate) fn add(self, other: Dec) -> Result<Dec, PgError> {
+        let scale = self.scale.max(other.scale);
+        let (a, b) = (self.rescale(scale)?, other.rescale(scale)?);
+        Dec::new(
+            a.mantissa
+                .checked_add(b.mantissa)
+                .ok_or_else(numeric_overflow)?,
+            scale,
+        )
+    }
+
+    pub(crate) fn neg(self) -> Dec {
+        Dec {
+            mantissa: -self.mantissa,
+            scale: self.scale,
+        }
+    }
+
+    pub(crate) fn abs(self) -> Dec {
+        Dec {
+            mantissa: self.mantissa.abs(),
+            scale: self.scale,
+        }
+    }
+
+    pub(crate) fn mul(self, other: Dec) -> Result<Dec, PgError> {
+        Dec::new(
+            self.mantissa
+                .checked_mul(other.mantissa)
+                .ok_or_else(numeric_overflow)?,
+            self.scale + other.scale,
+        )
+    }
+
+    /// The weight of the leading base-10000 digit of PostgreSQL's representation, and the
+    /// digit.
+    fn weight(self) -> (i64, i128) {
+        if self.mantissa == 0 {
+            return (0, 0);
+        }
+        let digits = self.mantissa.unsigned_abs().to_string();
+        let exponent = digits.len() as i64 - 1 - i64::from(self.scale);
+        let weight = exponent.div_euclid(4);
+        let lead = usize::try_from(exponent - 4 * weight + 1).unwrap_or(1);
+        let first = digits[..lead.min(digits.len())].parse::<i128>().unwrap_or(0)
+            * 10i128.pow(u32::try_from(lead.saturating_sub(digits.len())).unwrap_or(0));
+        (weight, first)
+    }
+
+    /// `self / other`, with the scale PostgreSQL's `select_div_scale` gives a quotient.
+    pub(crate) fn div(self, other: Dec) -> Result<Dec, PgError> {
+        if other.mantissa == 0 {
+            return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
+        }
+        let (w1, f1) = self.weight();
+        let (w2, f2) = other.weight();
+        let mut qweight = w1 - w2;
+        if f1 <= f2 {
+            qweight -= 1;
+        }
+        let scale = (16 - qweight * 4)
+            .max(i64::from(self.scale))
+            .max(i64::from(other.scale))
+            .clamp(0, 1000);
+        let scale = u32::try_from(scale).map_err(|_| numeric_overflow())?;
+        // self / other = (m1 * 10^(scale + s2 - s1)) / m2 / 10^scale.
+        let shift = i64::from(scale) + i64::from(other.scale) - i64::from(self.scale);
+        let (numerator, denominator) = if shift >= 0 {
+            (
+                self.mantissa
+                    .checked_mul(pow10(u32::try_from(shift).map_err(|_| numeric_overflow())?)?)
+                    .ok_or_else(numeric_overflow)?,
+                other.mantissa,
+            )
+        } else {
+            (
+                self.mantissa,
+                other
+                    .mantissa
+                    .checked_mul(pow10(u32::try_from(-shift).map_err(|_| numeric_overflow())?)?)
+                    .ok_or_else(numeric_overflow)?,
+            )
+        };
+        Dec::new(divide_rounded(numerator, denominator), scale)
+    }
+
+    /// The remainder of `self / other` truncated, as PostgreSQL's `numeric_mod`.
+    pub(crate) fn rem(self, other: Dec) -> Result<Dec, PgError> {
+        if other.mantissa == 0 {
+            return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
+        }
+        let scale = self.scale.max(other.scale);
+        let (a, b) = (self.rescale(scale)?, other.rescale(scale)?);
+        Dec::new(a.mantissa % b.mantissa, scale)
+    }
+
+    /// The value rounded half away from zero to `digits` after its point.
+    pub(crate) fn round(self, digits: i64) -> Result<Dec, PgError> {
+        self.to_digits(digits, |q, r, d| {
+            if 2 * r.unsigned_abs() >= d.unsigned_abs() {
+                q + if r < 0 { -1 } else { 1 }
+            } else {
+                q
+            }
+        })
+    }
+
+    pub(crate) fn trunc(self, digits: i64) -> Result<Dec, PgError> {
+        self.to_digits(digits, |q, _, _| q)
+    }
+
+    pub(crate) fn floor(self) -> Result<Dec, PgError> {
+        self.to_digits(0, |q, r, _| if r < 0 { q - 1 } else { q })
+    }
+
+    pub(crate) fn ceil(self) -> Result<Dec, PgError> {
+        self.to_digits(0, |q, r, _| if r > 0 { q + 1 } else { q })
+    }
+
+    /// The value with `digits` digits after its point (none, and zeros before it, if
+    /// negative), its quotient adjusted by `adjust` from the remainder of what is cut.
+    fn to_digits(
+        self,
+        digits: i64,
+        adjust: impl Fn(i128, i128, i128) -> i128,
+    ) -> Result<Dec, PgError> {
+        let digits = digits.clamp(-i64::from(DEC_DIGITS), i64::from(DEC_DIGITS));
+        let scale = u32::try_from(digits.max(0)).unwrap_or(0);
+        if digits >= i64::from(self.scale) {
+            return self.rescale(scale);
+        }
+        let cut = u32::try_from(i64::from(self.scale) - digits).unwrap_or(0);
+        if cut > DEC_DIGITS {
+            return Ok(Dec { mantissa: 0, scale });
+        }
+        let divisor = pow10(cut)?;
+        let q = self.mantissa / divisor;
+        let r = self.mantissa % divisor;
+        let q = adjust(q, r, divisor);
+        let restore = u32::try_from((-digits).max(0)).unwrap_or(0);
+        Dec::new(
+            q.checked_mul(pow10(restore)?).ok_or_else(numeric_overflow)?,
+            scale,
+        )
+    }
+
+    /// The value without the zeros that end its fraction, as values that compare equal have.
+    fn normalized(self) -> Dec {
+        let mut out = self;
+        while out.scale > 0 && out.mantissa % 10 == 0 {
+            out.mantissa /= 10;
+            out.scale -= 1;
+        }
+        out
+    }
+
+    pub(crate) fn cmp(self, other: Dec) -> Ordering {
+        let int = |d: Dec| d.mantissa / 10i128.pow(d.scale);
+        let frac = |d: Dec, scale: u32| (d.mantissa % 10i128.pow(d.scale)) * 10i128.pow(scale - d.scale);
+        match int(self).cmp(&int(other)) {
+            Ordering::Equal => {
+                let scale = self.scale.max(other.scale);
+                frac(self, scale).cmp(&frac(other, scale))
+            }
+            other => other,
+        }
+    }
+}
+
+/// `n / d` rounded half away from zero.
+fn divide_rounded(n: i128, d: i128) -> i128 {
+    let q = n / d;
+    let r = n % d;
+    if 2 * r.unsigned_abs() >= d.unsigned_abs() {
+        if (n < 0) == (d < 0) { q + 1 } else { q - 1 }
+    } else {
+        q
+    }
+}
+
+impl std::fmt::Display for Dec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let digits = self.mantissa.unsigned_abs().to_string();
+        let scale = self.scale as usize;
+        let digits = if digits.len() <= scale {
+            format!("{}{digits}", "0".repeat(scale + 1 - digits.len()))
+        } else {
+            digits
+        };
+        let (whole, fraction) = digits.split_at(digits.len() - scale);
+        if self.mantissa < 0 {
+            f.write_str("-")?;
+        }
+        f.write_str(whole)?;
+        if scale > 0 {
+            write!(f, ".{fraction}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A `numeric` written out in digits, as a value.
+pub(crate) fn numeric(text: &str) -> Result<Cell, PgError> {
+    Ok(Cell::Numeric(Dec::parse(text)?))
 }
 
 /// `name` quoted as an identifier if PostgreSQL would need it to be.
@@ -7383,4 +7804,38 @@ mod tests {
             ]]
         );
     }
+
+    #[test]
+    fn numeric_is_exact() {
+        let num = |v: &str| Cell::Numeric(Dec::parse(v).unwrap());
+        assert_eq!(
+            rows(
+                "SELECT 0.1::numeric + 0.2::numeric = 0.3::numeric, 0.1 + 0.2, \
+                 9007199254740993.0 = 9007199254740992.0, 1.0 / 3, avg(x), round(2.5), \
+                 round(-2.5), round(1234.5678, -2), trunc(1.29, 1), 7.5 % 2, sum(x) \
+                 FROM (VALUES (1), (2)) v(x)",
+                &[]
+            ),
+            vec![vec![
+                Cell::Bool(true),
+                num("0.3"),
+                Cell::Bool(false),
+                num("0.33333333333333333333"),
+                num("1.5000000000000000"),
+                num("3"),
+                num("-3"),
+                num("1200"),
+                num("1.2"),
+                num("1.5"),
+                Cell::Int(3),
+            ]]
+        );
+        assert_eq!(num("0.30").to_text().unwrap(), "0.30");
+        assert_eq!(error("SELECT 1.0 / 0"), code::DIVISION_BY_ZERO);
+        assert_eq!(
+            error("SELECT 99999999999999999999999999999999999999.0 * 10"),
+            code::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+    }
+
 }
