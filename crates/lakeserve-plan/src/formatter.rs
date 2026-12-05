@@ -445,6 +445,9 @@ impl PlanFormatter for SparkPlanFormatter {
                 }
             }
             "positive" => Ok(format!("(+ {})", arguments.one()?)),
+            // PostgreSQL's text of a value, which the PostgreSQL endpoint writes `x::text` as, is
+            // named as the cast it stands for.
+            "pg_text" => Ok(arguments.two()?.1.to_string()),
             "==" => {
                 let (left, right) = arguments.two()?;
                 Ok(format!("({left} = {right})"))

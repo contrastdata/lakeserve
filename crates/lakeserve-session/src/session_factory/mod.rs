@@ -5,7 +5,7 @@ use datafusion::common::Result;
 use datafusion::common::config::ParquetOptions;
 use datafusion::common::parquet_config::DFParquetWriterVersion;
 use datafusion::prelude::SessionContext;
-pub use job_runner::SessionJobRunnerFactory;
+pub use job_runner::{RuntimeJobRunnerFactory, SessionJobRunnerFactory};
 use lakeserve_common::config::{ParquetConfig, ParquetWriterVersion, TemporaryFileCompression};
 pub use server::{ServerSessionFactory, ServerSessionInfo, ServerSessionMutator};
 

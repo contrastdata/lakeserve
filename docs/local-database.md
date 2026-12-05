@@ -60,8 +60,20 @@ Clients present it as follows:
 
 - Spark Connect: `sc://host:15002/;password=...`, or an `authorization` header.
 - HTTP: `Basic` (any user name) or `Bearer`. A browser asks for it with its own dialog.
+- PostgreSQL: the password of the connection, which clients send with SCRAM-SHA-256.
 
 See [passwords](cli.md#passwords) for the full rules.
+
+## PostgreSQL clients
+
+`start` also speaks PostgreSQL's wire protocol on `127.0.0.1:15432`, so `psql`, PostgreSQL drivers
+and BI tools connect with a `postgres://` URL:
+
+```sh
+psql postgres://127.0.0.1:15432/default
+```
+
+See [PostgreSQL endpoint](postgres.md) for what it supports.
 
 ## SQL client
 
