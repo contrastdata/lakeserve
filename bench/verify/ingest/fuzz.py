@@ -990,6 +990,9 @@ class Fuzz:
         table = self.create(slot, columns=old.columns, next_stamp=old.next_stamp + 1)
         with self.lock:
             table.grow(slot.blocks.next_id)
+            # A request acknowledged during the drop may have waited for it to end and found the
+            # table created again before the model has it: its rows may be in either table.
+            table.uncertain.extend(entry for entry in old.uncertain if entry[3] == ACROSS_DROP)
             slot.table = table
             window[3] = time.time()
 
