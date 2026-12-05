@@ -184,6 +184,8 @@ pub struct Assessment {
     pub headroom: Headroom,
     /// Actions worth running now, most urgent first, at most [`MAX_CANDIDATES`].
     pub candidates: Vec<Planned>,
+    /// The keys of the candidates that relieve hard pressure.
+    pub relieving: Vec<PlanKey>,
 }
 
 impl Assessment {
@@ -192,6 +194,17 @@ impl Assessment {
         self.candidates
             .iter()
             .find(|candidate| !blocked(&candidate.key))
+    }
+
+    /// The pressure that holds publication back: hard only while an action that relieves it
+    /// is not set aside. Publication held back for work that makes no progress would wait for
+    /// ever while the journal grows.
+    pub fn pressure_unless(&self, blocked: impl Fn(&PlanKey) -> bool) -> Pressure {
+        if self.pressure == Pressure::Hard && self.relieving.iter().all(blocked) {
+            Pressure::Soft
+        } else {
+            self.pressure
+        }
     }
 }
 
@@ -555,6 +568,11 @@ impl Policy {
             Pressure::None
         };
         candidates.truncate(MAX_CANDIDATES);
+        let relieving = candidates
+            .iter()
+            .filter(|candidate| candidate.class <= CLASS_HARD_MANIFESTS)
+            .map(|candidate| candidate.planned.key.clone())
+            .collect();
         headroom.files = headroom.files.max(1);
         headroom.bytes = headroom.bytes.max(1);
         Assessment {
@@ -565,6 +583,7 @@ impl Policy {
                 .into_iter()
                 .map(|candidate| candidate.planned)
                 .collect(),
+            relieving,
         }
     }
 

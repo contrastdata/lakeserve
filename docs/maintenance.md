@@ -96,7 +96,9 @@ as it does behind any concurrent writer, and can be run again. See
 A table whose maintenance is far behind is under hard pressure: a partition with 128 small
 files (`maintenance.hard_small_files`) or 8 target sizes of them, or 5,000 snapshots that can
 expire. [Buffered ingest](ingest.md) then stops committing to that table until maintenance has
-caught up, while it keeps accepting rows into its journal.
+caught up, while it keeps accepting rows into its journal. While the work that would relieve
+the pressure is set aside, because it made no progress, the pressure counts as soft and ingest
+commits again: maintenance that cannot catch up never holds ingest back for good.
 
 ## Seeing what it does
 

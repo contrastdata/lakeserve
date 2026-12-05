@@ -146,7 +146,9 @@ impl Shared {
 
     /// Publishes an assessment as soon as it is made, before any action runs, so that
     /// pressure does not wait for a long rewrite to end.
-    fn assessed(&self, table: &TableId, assessment: &Assessment, now_ms: i64) {
+    /// Pressure is hard only while what relieves it is not set aside (see
+    /// [`Assessment::pressure_unless`]).
+    fn assessed(&self, table: &TableId, assessment: &Assessment, blocked: &[PlanKey], now_ms: i64) {
         let mut tables = self.lock();
         let Some(cell) = tables.get_mut(table).filter(|cell| cell.listed) else {
             return;
@@ -154,9 +156,11 @@ impl Shared {
         cell.debt = Some(assessment.debt);
         cell.headroom = assessment.headroom;
         cell.checked_at_ms = Some(now_ms);
-        let raised = cell.pressure.send_if_modified(|pressure| {
-            std::mem::replace(pressure, assessment.pressure) != assessment.pressure
-        }) && assessment.pressure == Pressure::Hard;
+        let now = assessment.pressure_unless(|key| blocked.contains(key));
+        let raised = cell
+            .pressure
+            .send_if_modified(|pressure| std::mem::replace(pressure, now) != now)
+            && now == Pressure::Hard;
         if raised {
             Metrics::add(&self.metrics.hard_pressure_raised, 1);
         }
@@ -365,7 +369,7 @@ async fn table_job(
     let started_at_ms = clock.now_ms();
     let assessment = policy.assess(&state, started_at_ms);
     drop(state);
-    shared.assessed(&table, &assessment, started_at_ms);
+    shared.assessed(&table, &assessment, &blocked, started_at_ms);
     let Some(planned) = assessment.next(|key| blocked.contains(key)).cloned() else {
         return JobOutput::Table(TableResult::Idle);
     };

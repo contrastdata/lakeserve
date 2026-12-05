@@ -567,6 +567,26 @@ async fn work_that_never_progresses_is_tried_less_and_less_often() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn hard_pressure_falls_while_the_work_that_relieves_it_is_set_aside() {
+    let backend = FakeBackend::new();
+    let c = table("c");
+    backend.add(&c, crowded_model());
+    backend.script(&c, [Scripted::Nothing; 8]);
+    let scheduler = start(&backend, config());
+    let pressure = scheduler.pressure();
+    tokio::time::sleep(secs(0.05)).await;
+    assert_eq!(pressure.get(&c), Pressure::Hard);
+
+    tokio::time::sleep(secs(0.4)).await;
+    let status = scheduler.status();
+    let stalled = status.table(&c).unwrap();
+    assert!(!stalled.blocked.is_empty(), "{stalled:?}");
+    assert_eq!(stalled.phase, Phase::Idle, "{stalled:?}");
+    assert_eq!(pressure.get(&c), Pressure::Soft, "{stalled:?}");
+    scheduler.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn pressure_rises_to_hard_and_falls_as_work_is_done() {
     let backend = FakeBackend::new();
     let (a, c) = (table("a"), table("c"));
