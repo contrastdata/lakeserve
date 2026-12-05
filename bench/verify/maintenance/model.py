@@ -54,8 +54,7 @@ def _variant(k):
 @dataclasses.dataclass(frozen=True)
 class Kind:
     """A column type with its generator: the SQL type, the SQL expression over k, the Arrow type and
-    the Arrow values of an array of k. A kind `by_id` is written by inserts only, and its k is that
-    of stamp 0: Lakeserve cannot assign a variant in UPDATE."""
+    the Arrow values of an array of k."""
 
     name: str
     sql_type: str
@@ -66,7 +65,6 @@ class Kind:
     promoted: str = None
     versions: tuple = (2, 3)
     max_rows: int = None
-    by_id: bool = False
 
 
 def _part(modulus):
@@ -134,7 +132,7 @@ KINDS = {kind.name: kind for kind in [
          pa.map_(pa.string(), pa.int32()), _map),
     Kind("variant", "VARIANT", """parse_json(concat('{"a":', CAST(k AS STRING), '}'))""",
          pa.struct([pa.field("value", pa.binary(), False), pa.field("metadata", pa.binary(), False)]), _variant,
-         versions=(3,), max_rows=200_000, by_id=True),
+         versions=(3,), max_rows=200_000),
 ]}
 
 PARTITIONABLE = {"part4": ["{c}"], "part8": ["{c}"], "ts": ["days({c})"], "str": ["truncate(2, {c})"],
@@ -156,17 +154,11 @@ class Column:
     def sql_type(self):
         return KINDS[self.kind].sql_type
 
-    @property
-    def by_id(self):
-        return KINDS[self.kind].by_id
-
-    def sql(self, k, stamp=None, row="id"):
-        """The column's value as SQL over the key `k` of the row whose id is `row`; with `stamp`,
-        the SQL of the row's stamp, of a row written at any time (else of one written now)."""
+    def sql(self, k, stamp=None):
+        """The column's value as SQL over the key `k` of a row; with `stamp`, the SQL of the row's
+        stamp, of a row written at any time (else of one written now)."""
         kind = KINDS[self.kind]
         text = kind.sql
-        if kind.by_id:
-            k = key_sql(0, row)
         if self.z_since is not None:
             z = "k" if stamp is None else f"CASE WHEN {stamp} >= {self.z_since} THEN k END"
             text = text[:-1] + f", 'z', {z})"
@@ -184,7 +176,7 @@ class Column:
     def expected(self, ids, stamps):
         """The column's values in the rows (ids, stamps), as an Arrow array of its type."""
         kind = KINDS[self.kind]
-        k = keys(ids, np.zeros_like(stamps) if kind.by_id else stamps)
+        k = keys(ids, stamps)
         if self.z_since is not None:
             values = _struct(k, with_z=stamps >= self.z_since)
         else:

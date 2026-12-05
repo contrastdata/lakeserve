@@ -9,6 +9,7 @@ import os
 import urllib.parse
 
 import fastavro
+import numpy as np
 
 DATA, POSITION_DELETES, EQUALITY_DELETES = 0, 1, 2
 EXISTING, ADDED, DELETED = 0, 1, 2
@@ -298,7 +299,7 @@ class Metadata:
         snapshot = self.load(snapshot)
         data = {entry.path: entry for entry in snapshot.data}
         removed = 0
-        applied = []
+        applied = {}
         for entry in snapshot.deletes:
             if entry.content == EQUALITY_DELETES:
                 return None
@@ -317,10 +318,8 @@ class Metadata:
                                     f"{target.records} rows")
                 if (entry.spec_id, entry.partition) != (target.spec_id, target.partition):
                     raise Violation(f"snapshot {snapshot.id}: {entry.path} deletes from {path} of another partition")
-                applied.append(positions)
-        if applied:
-            removed += pa.concat_tables(applied).group_by(["file_path", "pos"]).aggregate([]).num_rows
-        return removed
+                applied.setdefault(path, []).append(positions.column("pos").to_numpy())
+        return removed + sum(np.unique(np.concatenate(chunks)).size for chunks in applied.values())
 
 
 def retained(metadata, now_ms, older_than_ms=None, retain_last=None, snapshot_ids=()):

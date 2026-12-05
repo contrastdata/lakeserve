@@ -208,12 +208,12 @@ class Table:
             return self.stamps.copy()
         return np.concatenate([self.stamps, np.full(size - len(self.stamps), model.ABSENT, dtype=np.int16)])
 
-    def values(self, k, row="id"):
-        return ", ".join(c.sql(k, row=row) for c in self.columns)
+    def values(self, k):
+        return ", ".join(c.sql(k) for c in self.columns)
 
     def assignments(self, stamp, k):
         """The SET list of an update to `stamp`: every column that an update can write."""
-        return ", ".join([f"v = {stamp}", *[f"{c.name} = {c.sql(k)}" for c in self.columns if not c.by_id]])
+        return ", ".join([f"v = {stamp}", *[f"{c.name} = {c.sql(k)}" for c in self.columns]])
 
     def column_names(self):
         return ", ".join(["id", "v", *[c.name for c in self.columns]])
@@ -701,15 +701,9 @@ class Fuzz:
         if updates:
             clauses.append(f"WHEN MATCHED THEN UPDATE SET {table.assignments(stamp, 's.k')}")
         inserts = rng.random() < 0.8 or not clauses
-        if inserts and any(c.by_id for c in table.columns):
-            # Lakeserve cannot compute a variant from a row in MERGE or UPDATE.
-            inserts = False
-            if not clauses:
-                updates = True
-                clauses.append(f"WHEN MATCHED THEN UPDATE SET {table.assignments(stamp, 's.k')}")
         if inserts:
             clauses.append(f"WHEN NOT MATCHED THEN INSERT ({table.column_names()}) VALUES (s.id, {stamp}, "
-                           f"{table.values('s.k', 's.id')})")
+                           f"{table.values('s.k')})")
         if updates:
             changed[source[matched & ~deleted]] = stamp
         changed[source[deleted]] = model.ABSENT
@@ -753,7 +747,7 @@ class Fuzz:
         if choice == "add" or not free:
             pool = [k for k, kind in model.KINDS.items() if table.version in kind.versions
                     and (kind.max_rows is None or self.args.size == "small") and not k.startswith("part")
-                    and k not in ("long", "flt_dbl", "dec20") and not kind.by_id]
+                    and k not in ("long", "flt_dbl", "dec20")]
             column = table.column(rng.choice(pool), since=table.next_stamp)
             position = ""
             if rng.random() < 0.4:

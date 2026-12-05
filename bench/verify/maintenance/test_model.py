@@ -61,9 +61,8 @@ def test_a_column_is_null_in_rows_written_before_it():
 
 
 def test_sql_replaces_the_key_and_nothing_else():
-    assert model.Column("c", "variant").sql("s.k", row="s.id") == (
-        """parse_json(concat('{"a":', CAST((s.id * 31 + 0) AS STRING), '}'))""")
-    assert model.Column("c", "big").sql("s.k", row="s.id") == "s.k * 7 + 3"
+    assert model.Column("c", "variant").sql("s.k") == """parse_json(concat('{"a":', CAST(s.k AS STRING), '}'))"""
+    assert model.Column("c", "big").sql("s.k") == "s.k * 7 + 3"
     assert model.Column("c", "ts").sql("s.k").startswith("timestamp_micros(1600000000000000 + (s.k % 500000)")
     assert model.Column("c", "struct", 0, 2).sql("k").endswith("'z', k) END")
 
@@ -111,10 +110,10 @@ def test_the_ancestors_of_a_tag_are_kept_only_while_young():
     assert md.retained(table(snapshots, refs), 1000, older_than_ms=250, retain_last=1)[0] == {4, 3, 10, 9}
 
 
-def test_a_variant_keeps_the_value_of_its_insert():
+def test_a_variant_takes_the_value_of_the_last_write():
     column = model.Column("c", "variant")
     one, other = (column.expected(np.array([5]), np.array([stamp])).to_pylist() for stamp in (1, 9))
-    assert one == other
+    assert one != other
 
 
 def test_listed_snapshots_expire_unless_a_ref_names_them():

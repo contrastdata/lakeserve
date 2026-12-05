@@ -136,14 +136,9 @@ stores (the warehouse is a local directory), REST and Glue catalogs, `zorder`, `
 and nanosecond timestamps, tables with encryption keys or `gc.enabled=false`, and more than one
 writer at a time besides the race step.
 
-Two things the suite steps around, which are Lakeserve's to fix:
-
-- `UPDATE` and `MERGE` cannot write a variant computed from a row (`Unsupported CAST from
-  Struct(...)`). A variant column is therefore written by `INSERT` alone, its value a function of
-  the row's id, never added by `ALTER TABLE`, and a table with one gets no `MERGE` that inserts.
-- With `write.delete.granularity=partition`, a position delete file names no data file in the
-  metadata, so `rewrite_data_files` leaves it when it replaces the files whose rows it deletes
-  (as Iceberg's does), and `remove-dangling-deletes` does not take it either, since the new files
-  keep the sequence number of the snapshot that was read. Reads are right, and the file goes
-  when the partition is rewritten again after a later commit with `remove-dangling-deletes`. A run
-  notes how often it saw this.
+One thing the suite steps around, which is Lakeserve's to fix: with
+`write.delete.granularity=partition`, a position delete file names no data file in the metadata, so
+`rewrite_data_files` leaves it when it replaces the files whose rows it deletes (as Iceberg's does),
+and `remove-dangling-deletes` does not take it either, since the new files keep the sequence number
+of the snapshot that was read. Reads are right, and the file goes when the partition is rewritten
+again after a later commit with `remove-dangling-deletes`. A run notes how often it saw this.
