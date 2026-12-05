@@ -187,3 +187,29 @@ async fn a_sort_rewrite_of_large_strings_spills_in_a_small_pool() -> Result<()> 
     assert_eq!(rows_of(&tables.sql(CONTENT).await?)?, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_rewrite_that_runs_out_of_memory_returns_all_it_reserved() -> Result<()> {
+    let tables = local().await?;
+    tables
+        .sql(&format!(
+            "CREATE TABLE t ({COLUMNS}) USING iceberg TBLPROPERTIES ('format-version' = '2')"
+        ))
+        .await?;
+    for start in (0..12_000).step_by(3_000) {
+        tables.sql(&insert(start, start + 3_000)).await?;
+    }
+    let before = rows_of(&tables.sql(CONTENT).await?)?;
+    let (tables, pool) = limited(tables, 4 << 20)?;
+    let failed = tables
+        .sql(
+            "CALL spark_catalog.system.rewrite_data_files(table => 't', strategy => 'sort', \
+             sort_order => 'id DESC NULLS LAST', options => map('rewrite-all', 'true'))",
+        )
+        .await;
+    assert!(failed.is_err(), "the rewrite fit 4 MiB");
+    assert_eq!(pool.inner.reserved(), 0);
+    assert_eq!(rows_of(&tables.sql(CONTENT).await?)?, before);
+    assert_eq!(pool.inner.reserved(), 0);
+    Ok(())
+}
