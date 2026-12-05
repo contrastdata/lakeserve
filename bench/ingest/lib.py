@@ -93,6 +93,11 @@ class Server:
             session = self.extra.setdefault("sessions", {}).setdefault(key, str(uuid.uuid4()))
             status, body = http(f"{self.url}/v1/query", json.dumps({"sql": sql, "session": session}).encode(), timeout)
             value = json.loads(body or b"{}")
+            if status == 400 and "SESSION_CLOSED" in str(value.get("error", "")):
+                # Idle past spark.session_timeout_secs: start another session.
+                session = self.extra["sessions"][key] = str(uuid.uuid4())
+                status, body = http(f"{self.url}/v1/query", json.dumps({"sql": sql, "session": session}).encode(), timeout)
+                value = json.loads(body or b"{}")
             if status != 200:
                 raise RuntimeError(f"lakeserve {status}: {value.get('error', body[:500])}")
             if value.get("truncated"):
