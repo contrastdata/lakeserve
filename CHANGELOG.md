@@ -12,6 +12,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `bucket`, ...) writes each file group with one writer. Every writer took rows of every group,
   so a binpack could leave as many files as it read, and a rewrite of many small files could fail
   with `Failed to allocate additional ... for IcebergWriter`.
+- A write into many partitions of an Iceberg table closes its least recently written files when
+  the memory pool refuses what its open files hold, instead of failing with `Failed to allocate
+  additional ... for IcebergWriter`. Each open file holds the Bloom filters of its integer and
+  string columns, so a few hundred open files could fill a server's pool.
 - `UPDATE` and `MERGE` can write a `VARIANT` value computed from the row, and any struct whose
   table type has required fields. They failed with `Unsupported CAST from Struct(...)`.
 - `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
