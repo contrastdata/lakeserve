@@ -2,6 +2,7 @@
 //! and transaction commands the endpoint answers itself.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono_tz::Tz;
@@ -39,6 +40,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "Sets the application name to be reported in statistics and logs.",
     ),
     ("bytea_output", "hex", "Sets the output format for bytea."),
+    (
+        "default_table_access_method",
+        "heap",
+        "Sets the default table access method for new tables.",
+    ),
     (
         "client_encoding",
         "UTF8",
@@ -137,6 +143,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "63",
         "Shows the maximum identifier length.",
     ),
+    (
+        "max_index_keys",
+        "32",
+        "Shows the maximum number of index keys.",
+    ),
     ("row_security", "on", "Enable row security."),
     (
         "search_path",
@@ -212,16 +223,21 @@ const SETTINGS: &[(&str, &str, &str)] = &[
 
 /// The canonical name of the setting `name`, in any case.
 fn canonical(name: &str) -> Option<&'static str> {
-    let name = if name.eq_ignore_ascii_case("timezone") {
-        "TimeZone"
-    } else {
-        name
-    };
+    // Spark's setting of the session's time zone is PostgreSQL's, so that the two never differ.
+    let name =
+        if name.eq_ignore_ascii_case("timezone") || name.eq_ignore_ascii_case(SPARK_TIME_ZONE) {
+            "TimeZone"
+        } else {
+            name
+        };
     SETTINGS
         .iter()
         .map(|(n, _, _)| *n)
         .find(|n| n.eq_ignore_ascii_case(name))
 }
+
+/// Spark's name of the session's time zone.
+const SPARK_TIME_ZONE: &str = "spark.sql.session.timeZone";
 
 /// The settings whose values only the endpoint can change.
 const FIXED: &[&str] = &[
@@ -232,15 +248,26 @@ const FIXED: &[&str] = &[
     "lc_collate",
     "lc_ctype",
     "max_identifier_length",
+    "max_index_keys",
     "max_connections",
     "in_hot_standby",
     "is_superuser",
 ];
 
+/// The values of the settings by name, shared between the snapshots that hold them, so that a
+/// savepoint or a statement's rollback point copies none of them.
+type Values = Arc<BTreeMap<&'static str, String>>;
+
+/// The most savepoints a transaction block may hold at once.
+const MAX_SAVEPOINTS: usize = 10_000;
+
+/// The longest value a setting may take, in bytes.
+const MAX_SETTING_BYTES: usize = 64 << 10;
+
 /// The values of the settings, and what Lakeserve takes from them.
 #[derive(Clone, Debug, PartialEq)]
 struct Snapshot {
-    values: BTreeMap<&'static str, String>,
+    values: Values,
     time_zone: Tz,
     statement_timeout: Option<Duration>,
 }
@@ -262,6 +289,8 @@ struct Scope {
     session: Snapshot,
     characteristics: Characteristics,
     savepoints: Vec<Savepoint>,
+    /// Whether a query has run in the block, after which its characteristics are fixed.
+    queried: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -279,11 +308,11 @@ struct Savepoint {
 /// returns to the value the client connected with.
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
-    values: BTreeMap<&'static str, String>,
+    values: Values,
     pub time_zone: Tz,
     pub statement_timeout: Option<Duration>,
     /// What `RESET` returns to: the defaults, with what the client set on connecting.
-    reset_values: BTreeMap<&'static str, String>,
+    reset_values: Values,
     /// The database the session started in, which a `search_path` without a database of its
     /// own makes current.
     startup_database: Option<String>,
@@ -357,18 +386,118 @@ fn parse_isolation(value: &str) -> Result<&'static str, PgError> {
     }
 }
 
+/// The schemas of a `search_path`, as PostgreSQL splits it: at commas outside double quotes,
+/// with a quoted name taken as written and an unquoted one folded to lower case.
+fn search_path_schemas(value: &str) -> Vec<String> {
+    let mut schemas = Vec::new();
+    let mut chars = value.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut schema = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                schema.push(c);
+            }
+            while chars.peek().is_some_and(|c| *c != ',') {
+                chars.next();
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                schema.push(c);
+                chars.next();
+            }
+            schema = schema.trim().to_lowercase();
+        }
+        schemas.push(schema);
+        if chars.next().is_none() {
+            return schemas;
+        }
+    }
+}
+
 /// The database that a `search_path` names first, if any.
 fn search_path_database(value: &str) -> Option<String> {
-    value
-        .split(',')
-        .map(|schema| schema.trim().trim_matches('"').to_string())
-        .find(|schema| {
-            !schema.is_empty()
-                && schema != "$user"
-                && schema != "public"
-                && schema != "pg_catalog"
-                && schema != "information_schema"
-        })
+    search_path_schemas(value).into_iter().find(|schema| {
+        !schema.is_empty()
+            && schema != "$user"
+            && schema != "public"
+            && schema != "pg_catalog"
+            && schema != "information_schema"
+    })
+}
+
+/// `name` as an element of a list setting such as `search_path`: in double quotes unless it
+/// is a plain lower-case name, as PostgreSQL writes it.
+fn quote_list_element(name: &str) -> String {
+    let plain = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
+    if plain {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+/// `DateStyle` as Lakeserve gives it: dates written in ISO style, and read month before day.
+fn parse_date_style(value: &str) -> Result<String, PgError> {
+    let invalid = || {
+        PgError::new(
+            code::INVALID_PARAMETER_VALUE,
+            format!("invalid value for parameter \"DateStyle\": \"{value}\""),
+        )
+    };
+    let mut style = None;
+    let mut order = None;
+    for word in value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+    {
+        let (is_style, word) = match word.to_ascii_uppercase().as_str() {
+            "ISO" => (true, "ISO"),
+            "SQL" => (true, "SQL"),
+            "POSTGRES" => (true, "Postgres"),
+            "GERMAN" => (true, "German"),
+            "MDY" | "US" | "NONEURO" | "NONEUROPEAN" => (false, "MDY"),
+            "DMY" | "EURO" | "EUROPEAN" => (false, "DMY"),
+            "YMD" => (false, "YMD"),
+            "DEFAULT" => continue,
+            _ => return Err(invalid()),
+        };
+        let slot = if is_style { &mut style } else { &mut order };
+        if slot.is_some_and(|s| s != word) {
+            return Err(invalid().with_hint("Conflicting \"datestyle\" specifications."));
+        }
+        *slot = Some(word);
+    }
+    if style.is_some_and(|s| s != "ISO") {
+        return Err(PgError::unsupported(format!(
+            "DateStyle {value} is not supported: Lakeserve writes dates in ISO style"
+        )));
+    }
+    if order.is_some_and(|o| o != "MDY") {
+        return Err(PgError::unsupported(format!(
+            "DateStyle {value} is not supported: Lakeserve reads dates with the month before the day (MDY)"
+        )));
+    }
+    Ok("ISO, MDY".to_string())
 }
 
 fn read_only_transaction() -> PgError {
@@ -383,16 +512,31 @@ fn no_savepoint(name: &str) -> PgError {
 }
 
 impl Settings {
+    /// The settings of a session of `user` in the server's time zone, which is the one a new
+    /// session of Lakeserve starts in, so that the client and Lakeserve agree on it.
     pub fn new(user: &str) -> Self {
+        Self::in_time_zone(
+            user,
+            lakeserve_common::utils::datetime::get_system_timezone(),
+        )
+    }
+
+    /// The settings of a session of `user` that starts in `time_zone`, or in UTC if
+    /// PostgreSQL does not know it.
+    pub fn in_time_zone(user: &str, time_zone: &str) -> Self {
+        let (time_zone, name) =
+            parse_time_zone(time_zone).unwrap_or_else(|_| (chrono_tz::UTC, "UTC".to_string()));
         let mut values: BTreeMap<&'static str, String> = SETTINGS
             .iter()
             .map(|(name, default, _)| (*name, (*default).to_string()))
             .collect();
         values.insert("session_authorization", user.to_string());
+        values.insert("TimeZone", name);
+        let values = Arc::new(values);
         Self {
             reset_values: values.clone(),
             values,
-            time_zone: chrono_tz::UTC,
+            time_zone,
             statement_timeout: None,
             startup_database: None,
             scope: None,
@@ -408,7 +552,7 @@ impl Settings {
 
     /// Shows `value` for `name`, a setting that the server sets, such as `max_connections`.
     pub fn show_server_setting(&mut self, name: &'static str, value: String) {
-        self.values.insert(name, value);
+        Arc::make_mut(&mut self.values).insert(name, value);
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -473,7 +617,7 @@ impl Settings {
     /// Restores `snapshot`, and tells what changed.
     fn restore(&mut self, snapshot: Snapshot) -> Vec<Changed> {
         let mut changes = Vec::new();
-        for (name, value) in &snapshot.values {
+        for (name, value) in snapshot.values.iter() {
             if self.values.get(name) == Some(value) {
                 continue;
             }
@@ -555,6 +699,14 @@ impl Settings {
             Some(value) => value.trim().to_string(),
             None => self.reset_values.get(name).cloned().unwrap_or_default(),
         };
+        if value.len() > MAX_SETTING_BYTES {
+            return Err(PgError::new(
+                code::INVALID_PARAMETER_VALUE,
+                format!(
+                    "the value of parameter \"{name}\" is too long: Lakeserve takes at most {MAX_SETTING_BYTES} bytes"
+                ),
+            ));
+        }
         let mut target = self.snapshot();
         let mut changed = self.normalize(&mut target, name, value)?;
         let value = target.values.get(name).cloned().unwrap_or_default();
@@ -583,7 +735,13 @@ impl Settings {
         let mut changed = Changed::default();
         let value = match name {
             "client_encoding" => {
-                let normalized = value.to_ascii_uppercase().replace(['-', '_'], "");
+                // PostgreSQL compares encoding names by their letters and digits alone, so that
+                // `'utf-8'`, quotes included, names UTF8.
+                let normalized: String = value
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
                 if !matches!(normalized.as_str(), "UTF8" | "UNICODE") {
                     return Err(PgError::unsupported(format!(
                         "the encoding {value} is not supported: Lakeserve sends UTF8 only"
@@ -591,13 +749,10 @@ impl Settings {
                 }
                 "UTF8".to_string()
             }
-            "DateStyle" => {
-                if !value.to_ascii_uppercase().contains("ISO") && !value.is_empty() {
-                    return Err(PgError::unsupported(format!(
-                        "DateStyle {value} is not supported: Lakeserve writes dates in ISO style"
-                    )));
-                }
-                "ISO, MDY".to_string()
+            "DateStyle" => parse_date_style(&value)?,
+            "idle_session_timeout" | "idle_in_transaction_session_timeout" | "lock_timeout" => {
+                parse_duration_ms(&value)?;
+                value
             }
             "IntervalStyle" => {
                 if !value.eq_ignore_ascii_case("postgres") {
@@ -652,16 +807,14 @@ impl Settings {
             }
             _ => value,
         };
-        target.values.insert(name, value);
+        Arc::make_mut(&mut target.values).insert(name, value);
         Ok(changed)
     }
 
     /// Returns every setting to the value it connected with, as `RESET ALL` does.
     pub fn reset_all(&mut self) -> Vec<Changed> {
         let mut target = self.snapshot();
-        for (name, value) in &self.reset_values {
-            target.values.insert(name, value.clone());
-        }
+        target.values = Arc::clone(&self.reset_values);
         if let Some(value) = self.reset_values.get("TimeZone")
             && let Ok((tz, _)) = parse_time_zone(value)
         {
@@ -713,6 +866,7 @@ impl Settings {
             session: snapshot,
             characteristics,
             savepoints: Vec::new(),
+            queried: false,
         }));
     }
 
@@ -748,6 +902,41 @@ impl Settings {
                 ..Changed::default()
             });
         };
+        let in_savepoint = !scope.savepoints.is_empty();
+        if modes.read_only == Some(false) && scope.characteristics.read_only {
+            if scope
+                .savepoints
+                .last()
+                .is_some_and(|s| s.characteristics.read_only)
+            {
+                return Err(PgError::new(
+                    "25001",
+                    "cannot set transaction read-write mode inside a read-only transaction",
+                ));
+            }
+            if scope.queried {
+                return Err(PgError::new(
+                    "25001",
+                    "transaction read-write mode must be set before any query",
+                ));
+            }
+        }
+        if let Some(isolation) = modes.isolation
+            && isolation != scope.characteristics.isolation
+        {
+            if scope.queried {
+                return Err(PgError::new(
+                    "25001",
+                    "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+                ));
+            }
+            if in_savepoint {
+                return Err(PgError::new(
+                    "25001",
+                    "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction",
+                ));
+            }
+        }
         if let Some(read_only) = modes.read_only {
             scope.characteristics.read_only = read_only;
         }
@@ -755,6 +944,14 @@ impl Settings {
             scope.characteristics.isolation = isolation;
         }
         Ok(Changed::default())
+    }
+
+    /// Notes that a query has run in the transaction block, if one is open: its read-write
+    /// mode and isolation level can no longer change.
+    pub fn statement_ran(&mut self) {
+        if let Some(scope) = &mut self.scope {
+            scope.queried = true;
+        }
     }
 
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION`: the defaults of later blocks.
@@ -775,10 +972,20 @@ impl Settings {
         Ok(changes)
     }
 
-    /// `SAVEPOINT name`, which the block sets after a write if `wrote`.
-    pub fn savepoint(&mut self, name: &str, wrote: bool) {
+    /// `SAVEPOINT name`, which the block sets after a write if `wrote`. A savepoint shares
+    /// the settings it restores with the session, and a block holds at most [`MAX_SAVEPOINTS`].
+    pub fn savepoint(&mut self, name: &str, wrote: bool) -> Result<(), PgError> {
         let current = self.snapshot();
         if let Some(scope) = &mut self.scope {
+            if scope.savepoints.len() >= MAX_SAVEPOINTS {
+                return Err(PgError::new(
+                    code::PROGRAM_LIMIT_EXCEEDED,
+                    format!(
+                        "too many savepoints: a transaction block holds at most {MAX_SAVEPOINTS}"
+                    ),
+                )
+                .with_hint("release savepoints that are no longer needed"));
+            }
             scope.savepoints.push(Savepoint {
                 name: name.to_string(),
                 wrote,
@@ -787,6 +994,7 @@ impl Settings {
                 characteristics: scope.characteristics.clone(),
             });
         }
+        Ok(())
     }
 
     /// `RELEASE SAVEPOINT name`: forgets it and the savepoints after it.
@@ -922,6 +1130,9 @@ pub(crate) enum SessionCommand {
     SetRole(Option<String>),
     Discard(Discard),
     Deallocate(Option<String>),
+    /// `CLOSE ALL` and `UNLISTEN *`, which have nothing to undo, as Lakeserve opens no cursors
+    /// and listens to no channels, but which drivers send to reset a pooled connection: its tag.
+    Nothing(&'static str),
 }
 
 impl SessionCommand {
@@ -944,6 +1155,7 @@ impl SessionCommand {
             SessionCommand::Discard(Discard::Sequences) => "DISCARD SEQUENCES",
             SessionCommand::Deallocate(None) => "DEALLOCATE ALL",
             SessionCommand::Deallocate(Some(_)) => "DEALLOCATE",
+            SessionCommand::Nothing(tag) => tag,
         }
     }
 }
@@ -1034,6 +1246,24 @@ fn savepoint_name(tokens: &[Token<'_>]) -> Result<String, PgError> {
     }
 }
 
+/// The dotted name `a.b.c` of words at `start` in `tokens`, as written, and the index after
+/// it, if it has more than one part.
+fn dotted_name(tokens: &[Token<'_>], start: usize) -> Option<(String, usize)> {
+    let mut name = String::new();
+    let mut j = start;
+    loop {
+        let token = tokens.get(j).filter(|t| t.kind == Kind::Word)?;
+        name.push_str(token.text);
+        if tokens.get(j + 1).is_some_and(|t| t.kind == Kind::Period) {
+            name.push('.');
+            j += 2;
+        } else {
+            break;
+        }
+    }
+    (j > start).then_some((name, j + 1))
+}
+
 /// The session command that `sql` is, if it is one; `None` for what Lakeserve runs, such as
 /// Spark's `SET key=value` with a dotted key.
 pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>, PgError> {
@@ -1110,6 +1340,12 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
                 ));
             }
         },
+        "close" if tokens.len() == 2 && word(1, "all") => {
+            SessionCommand::Nothing("CLOSE CURSOR ALL")
+        }
+        "unlisten" if tokens.len() == 2 && tokens[1].text == "*" => {
+            SessionCommand::Nothing("UNLISTEN")
+        }
         "deallocate" => {
             let mut i = 1;
             if word(i, "prepare") {
@@ -1142,6 +1378,22 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
             }
         }
         "reset" => match tokens.get(1) {
+            None => {
+                return Err(PgError::unsupported(
+                    "RESET without a name is not supported: it would reset Spark's settings, the session's time zone among them, apart from PostgreSQL's",
+                )
+                .with_hint("use RESET ALL, or RESET a setting by name"));
+            }
+            Some(_)
+                if dotted_name(&tokens, 1)
+                    .is_some_and(|(n, _)| n.eq_ignore_ascii_case(SPARK_TIME_ZONE)) =>
+            {
+                if dotted_name(&tokens, 1).is_some_and(|(_, end)| end == tokens.len()) {
+                    SessionCommand::Reset(Some("TimeZone".into()))
+                } else {
+                    return Err(PgError::syntax("RESET takes only the name of a setting"));
+                }
+            }
             Some(t) if t.is("all") && tokens.len() == 2 => SessionCommand::Reset(None),
             Some(t) if t.is("role") && tokens.len() == 2 => SessionCommand::SetRole(None),
             Some(t) if t.is("session") && word(2, "authorization") && tokens.len() == 3 => {
@@ -1187,6 +1439,31 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
                 };
                 return Ok(Some(SessionCommand::SetRole(role)));
             }
+            if let Some((dotted, after)) = dotted_name(&tokens, i)
+                && dotted.eq_ignore_ascii_case(SPARK_TIME_ZONE)
+            {
+                // Spark's `SET spark.sql.session.timeZone = zone` sets PostgreSQL's TimeZone.
+                let Some(equals) = tokens
+                    .get(after)
+                    .filter(|t| t.kind == Kind::Operator && t.text == "=")
+                else {
+                    return Ok(None);
+                };
+                let value = match &tokens[after + 1..] {
+                    [] => return Err(PgError::syntax(format!("{SPARK_TIME_ZONE} needs a value"))),
+                    [t] if t.kind == Kind::String => t.value().into_owned(),
+                    _ => sql[equals.start + 1..]
+                        .trim()
+                        .trim_end_matches(';')
+                        .trim()
+                        .to_string(),
+                };
+                return Ok(Some(SessionCommand::Set {
+                    name: "TimeZone".into(),
+                    value: Some(value),
+                    local,
+                }));
+            }
             let (name, value_start) = if word(i, "time") && word(i + 1, "zone") {
                 ("TimeZone".to_string(), i + 2)
             } else {
@@ -1215,11 +1492,18 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
             let value = if values.len() == 1 && (values[0].is("default") || values[0].is("local")) {
                 None
             } else {
+                // A list of names keeps their quotes, as PostgreSQL's `search_path` does, so that
+                // `"a, b"` stays one name.
+                let list = name.eq_ignore_ascii_case("search_path");
                 let mut parts: Vec<String> = Vec::new();
                 let mut current = String::new();
                 for token in values {
                     match token.kind {
                         Kind::Comma => parts.push(std::mem::take(&mut current)),
+                        Kind::String | Kind::QuotedIdent if list => {
+                            current.push_str(&quote_list_element(&token.value()));
+                        }
+                        Kind::Word if list => current.push_str(&token.value()),
                         Kind::String | Kind::QuotedIdent => current.push_str(&token.value()),
                         _ => current.push_str(token.text),
                     }
@@ -1239,7 +1523,7 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1249,7 +1533,7 @@ mod tests {
             parse_session_command("SET search_path TO public, \"my schema\"").unwrap(),
             Some(SessionCommand::Set {
                 name: "search_path".into(),
-                value: Some("public, my schema".into()),
+                value: Some("public, \"my schema\"".into()),
                 local: false
             })
         );
@@ -1300,7 +1584,7 @@ mod tests {
 
     #[test]
     fn settings_validate_and_report() {
-        let mut settings = Settings::new("me");
+        let mut settings = Settings::in_time_zone("me", "UTC");
         let changed = settings.set("timezone", Some("america/new_york")).unwrap();
         assert_eq!(changed.time_zone.as_deref(), Some("America/New_York"));
         assert_eq!(
@@ -1398,6 +1682,9 @@ mod tests {
             SessionCommand::SetRole(Some("bob".into()))
         );
         assert_eq!(parse("DISCARD ALL"), SessionCommand::Discard(Discard::All));
+        assert_eq!(parse("CLOSE ALL").tag(), "CLOSE CURSOR ALL");
+        assert_eq!(parse("UNLISTEN *").tag(), "UNLISTEN");
+        assert_eq!(parse_session_command("UNLISTEN orders").unwrap(), None);
         for (sql, code) in [
             (
                 "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
@@ -1416,7 +1703,7 @@ mod tests {
 
     #[test]
     fn transactions_scope_settings_and_end_them() {
-        let mut settings = Settings::new("me");
+        let mut settings = Settings::in_time_zone("me", "UTC");
         settings.set("application_name", Some("startup")).unwrap();
         settings.connected("default".into());
         // SET LOCAL outside a block warns and changes nothing.
@@ -1464,7 +1751,7 @@ mod tests {
 
     #[test]
     fn read_only_transactions_and_chains_keep_their_characteristics() {
-        let mut settings = Settings::new("me");
+        let mut settings = Settings::in_time_zone("me", "UTC");
         settings.connected("default".into());
         assert!(!settings.read_only());
         settings.begin(&TransactionModes {
@@ -1512,13 +1799,13 @@ mod tests {
 
     #[test]
     fn savepoints_roll_back_only_what_they_can() {
-        let mut settings = Settings::new("me");
+        let mut settings = Settings::in_time_zone("me", "UTC");
         settings.connected("default".into());
         assert_eq!(settings.release("a").unwrap_err().code, "3B001");
         settings.begin(&TransactionModes::default());
-        settings.savepoint("a", false);
+        settings.savepoint("a", false).unwrap();
         settings.set("application_name", Some("inner")).unwrap();
-        settings.savepoint("b", false);
+        settings.savepoint("b", false).unwrap();
         // Nothing was written after `a`: rolling back to it is exact, settings included.
         let changes = settings.rollback_to("a", false).unwrap();
         assert_eq!(settings.get("application_name"), Some(""));
@@ -1530,7 +1817,7 @@ mod tests {
         let error = settings.rollback_to("a", true).unwrap_err();
         assert_eq!(error.code, code::FEATURE_NOT_SUPPORTED);
         // A savepoint set after the write can be rolled back to.
-        settings.savepoint("c", true);
+        settings.savepoint("c", true).unwrap();
         settings.rollback_to("c", true).unwrap();
         settings.release("a").unwrap();
         assert_eq!(settings.rollback_to("c", true).unwrap_err().code, "3B001");
@@ -1538,7 +1825,7 @@ mod tests {
 
     #[test]
     fn search_path_reset_and_unsupported_modes() {
-        let mut settings = Settings::new("me");
+        let mut settings = Settings::in_time_zone("me", "UTC");
         settings.connected("start".into());
         assert_eq!(
             settings
@@ -1598,5 +1885,210 @@ mod tests {
             settings.set("server_version", Some("1")).unwrap_err().code,
             "55P02"
         );
+    }
+
+    #[test]
+    fn encoding_names_compare_by_their_letters_and_digits() {
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        for name in ["'utf-8'", "utf8", "UTF_8", "\"Unicode\""] {
+            settings.set("client_encoding", Some(name)).unwrap();
+            assert_eq!(settings.get("client_encoding"), Some("UTF8"), "{name}");
+        }
+        assert_eq!(
+            settings
+                .set("client_encoding", Some("'latin-1'"))
+                .unwrap_err()
+                .code,
+            code::FEATURE_NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn a_quoted_search_path_keeps_its_names_whole() {
+        let parse = |sql: &str| match parse_session_command(sql).unwrap().unwrap() {
+            SessionCommand::Set { value, .. } => value.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let value = parse("SET search_path TO \"east, west\"");
+        assert_eq!(value, "\"east, west\"");
+        assert_eq!(
+            parse("SET search_path = 'east, west', public"),
+            "\"east, west\", public"
+        );
+        assert_eq!(
+            parse("SET search_path TO Analytics, \"Mixed\""),
+            "analytics, \"Mixed\""
+        );
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        settings.connected("start".into());
+        let changed = settings.set("search_path", Some(&value)).unwrap();
+        assert_eq!(changed.database.as_deref(), Some("east, west"));
+        assert_eq!(settings.get("search_path"), Some("\"east, west\""));
+        assert_eq!(
+            search_path_schemas("\"$user\", Public, \"a\"\"b\""),
+            vec!["$user", "public", "a\"b"]
+        );
+    }
+
+    #[test]
+    fn settings_refuse_what_they_would_not_honor() {
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        for (name, value) in [
+            ("idle_session_timeout", "nonsense"),
+            ("idle_in_transaction_session_timeout", "5 fortnights"),
+        ] {
+            assert_eq!(
+                settings.set(name, Some(value)).unwrap_err().code,
+                code::INVALID_PARAMETER_VALUE,
+                "{name}"
+            );
+            assert_eq!(settings.get(name), Some("0"));
+        }
+        settings.set("idle_session_timeout", Some("5s")).unwrap();
+        assert_eq!(
+            settings
+                .set("DateStyle", Some("ISO, DMY"))
+                .unwrap_err()
+                .code,
+            code::FEATURE_NOT_SUPPORTED
+        );
+        assert_eq!(
+            settings
+                .set("DateStyle", Some("ISO, MDY, DMY"))
+                .unwrap_err()
+                .code,
+            code::INVALID_PARAMETER_VALUE
+        );
+        settings.set("DateStyle", Some("us, iso")).unwrap();
+        assert_eq!(settings.get("DateStyle"), Some("ISO, MDY"));
+        let long = "x".repeat(MAX_SETTING_BYTES + 1);
+        assert!(settings.set("application_name", Some(&long)).is_err());
+    }
+
+    #[test]
+    fn spark_s_time_zone_is_postgresql_s() {
+        assert_eq!(
+            parse_session_command("SET spark.sql.session.timeZone = America/New_York").unwrap(),
+            Some(SessionCommand::Set {
+                name: "TimeZone".into(),
+                value: Some("America/New_York".into()),
+                local: false
+            })
+        );
+        assert_eq!(
+            parse_session_command("set spark.sql.session.timezone='UTC'").unwrap(),
+            Some(SessionCommand::Set {
+                name: "TimeZone".into(),
+                value: Some("UTC".into()),
+                local: false
+            })
+        );
+        assert_eq!(
+            parse_session_command("RESET spark.sql.session.timeZone").unwrap(),
+            Some(SessionCommand::Reset(Some("TimeZone".into())))
+        );
+        assert_eq!(
+            parse_session_command("RESET").unwrap_err().code,
+            code::FEATURE_NOT_SUPPORTED
+        );
+        assert_eq!(
+            parse_session_command("SET spark.sql.ansi.enabled = true").unwrap(),
+            None
+        );
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        let changed = settings
+            .set("spark.sql.session.timeZone", Some("Asia/Tokyo"))
+            .unwrap();
+        assert_eq!(changed.time_zone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(settings.get("TimeZone"), Some("Asia/Tokyo"));
+        // A session starts in the zone it is given, which Lakeserve's session starts in too.
+        let settings = Settings::in_time_zone("me", "America/New_York");
+        assert_eq!(settings.get("TimeZone"), Some("America/New_York"));
+        assert_eq!(settings.time_zone, chrono_tz::America::New_York);
+        assert_eq!(
+            Settings::in_time_zone("me", "Not/AZone").get("TimeZone"),
+            Some("UTC")
+        );
+    }
+
+    #[test]
+    fn a_transaction_s_characteristics_are_fixed_once_it_queries() {
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        settings.connected("default".into());
+        let read_only = TransactionModes {
+            read_only: Some(true),
+            isolation: None,
+        };
+        let read_write = TransactionModes {
+            read_only: Some(false),
+            isolation: None,
+        };
+        settings.begin(&read_only);
+        // Before any query the mode may change.
+        settings.set_transaction(&read_write).unwrap();
+        settings.set_transaction(&read_only).unwrap();
+        settings.statement_ran();
+        assert_eq!(
+            settings.set_transaction(&read_write).unwrap_err().code,
+            "25001"
+        );
+        assert_eq!(
+            settings
+                .set("transaction_read_only", Some("off"))
+                .unwrap_err()
+                .code,
+            "25001"
+        );
+        assert!(settings.read_only());
+        assert_eq!(
+            settings
+                .set_transaction(&TransactionModes {
+                    read_only: None,
+                    isolation: Some("read uncommitted"),
+                })
+                .unwrap_err()
+                .code,
+            "25001"
+        );
+        settings.end(false, false);
+        // Inside a savepoint of a read-only block, read-write is refused.
+        settings.begin(&read_only);
+        settings.savepoint("s", false).unwrap();
+        assert_eq!(
+            settings.set_transaction(&read_write).unwrap_err().code,
+            "25001"
+        );
+        settings.end(false, false);
+        // A new block starts afresh.
+        settings.begin(&read_only);
+        settings.set_transaction(&read_write).unwrap();
+        assert!(!settings.read_only());
+    }
+
+    #[test]
+    fn savepoints_share_their_settings_and_are_bounded() {
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        settings.connected("default".into());
+        settings.begin(&TransactionModes::default());
+        for i in 0..MAX_SAVEPOINTS {
+            settings.savepoint(&format!("s{i}"), false).unwrap();
+        }
+        let scope = settings.scope.as_ref().unwrap();
+        // Every savepoint shares the one copy of the values.
+        assert!(
+            scope
+                .savepoints
+                .iter()
+                .all(|s| Arc::ptr_eq(&s.current.values, &settings.values))
+        );
+        assert_eq!(
+            settings.savepoint("one_more", false).unwrap_err().code,
+            code::PROGRAM_LIMIT_EXCEEDED
+        );
+        settings.release("s1").unwrap();
+        settings.savepoint("again", false).unwrap();
+        settings.set("application_name", Some("x")).unwrap();
+        settings.rollback_to("s0", false).unwrap();
+        assert_eq!(settings.get("application_name"), Some(""));
     }
 }

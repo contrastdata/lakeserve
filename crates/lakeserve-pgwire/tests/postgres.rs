@@ -436,8 +436,9 @@ fn parameters_and_results_keep_their_postgresql_types() {
                 let raw = rows[0].get::<_, Raw>(0).0;
                 assert_eq!(raw.len(), 16, "{raw:?}");
                 let micros = i64::from_be_bytes(raw[..8].try_into().unwrap());
-                let days = i64::from(i32::from_be_bytes(raw[8..12].try_into().unwrap()));
-                assert_eq!(micros + days * 86_400_000_000, 86_401_000_000);
+                let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+                // The day stays a day, apart from the second.
+                assert_eq!((days, micros), (1, 1_000_000));
 
                 // Variants nested in arrays and maps are their JSON, and a map whose keys are
                 // not strings is an array of entries.
@@ -2442,4 +2443,274 @@ fn client_metadata_queries_are_answered() {
         .await;
         assert_eq!(rows, vec![texts(&["0", "r", "f", "", "p", "heap"])]);
     });
+}
+
+#[test]
+fn quoted_values_are_read_as_postgresql_reads_them() {
+    with_client(|client| async move {
+        client
+            .batch_execute(
+                "CREATE TABLE typed_values (i int, n numeric(5,2), b bytea, ia int[], ta text[])",
+            )
+            .await
+            .unwrap();
+        // A value PostgreSQL refuses is refused, whatever Spark's ANSI mode, and writes nothing.
+        client
+            .batch_execute("SET spark.sql.ansi.enabled = false")
+            .await
+            .unwrap();
+        for (sql, state) in [
+            (
+                "INSERT INTO typed_values (i) VALUES ('not an integer')",
+                SqlState::INVALID_TEXT_REPRESENTATION,
+            ),
+            (
+                "INSERT INTO typed_values (n) VALUES ('1234.5')",
+                SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                "INSERT INTO typed_values (ia) VALUES ('{1,x}')",
+                SqlState::INVALID_TEXT_REPRESENTATION,
+            ),
+            ("SELECT 'abc'::int", SqlState::INVALID_TEXT_REPRESENTATION),
+        ] {
+            assert_eq!(fails(&client, sql).await, state, "{sql}");
+        }
+        assert_eq!(
+            simple_rows(&client, "SELECT count(*) FROM typed_values").await,
+            vec![texts(&["0"])]
+        );
+        // bytea's escapes are its bytes, and an array's text its elements.
+        affected(
+            &client,
+            r"INSERT INTO typed_values VALUES ('7', '12.345', '\x00ff', '{1,2,NULL}', '{}')",
+        )
+        .await;
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT i, n, b, octet_length(b), ia, ta FROM typed_values"
+            )
+            .await,
+            vec![vec![
+                Some("7".into()),
+                Some("12.35".into()),
+                Some(r"\x00ff".into()),
+                Some("2".into()),
+                Some("{1,2,NULL}".into()),
+                Some("{}".into()),
+            ]]
+        );
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT '\\x00ff'::bytea, '{1,2}'::int[], CAST(0.0000000000000000001 AS numeric), \
+                 (ARRAY[10,20])[1], (ARRAY[10,20])[0], (NULL::int) = ANY('{}'::int[])"
+            )
+            .await,
+            vec![vec![
+                Some(r"\x00ff".into()),
+                Some("{1,2}".into()),
+                Some("0.0000000000000000001".into()),
+                Some("10".into()),
+                None,
+                Some("f".into()),
+            ]]
+        );
+        assert_eq!(
+            fails(&client, "SELECT CAST(1 AS numeric(60,40))").await,
+            SqlState::FEATURE_NOT_SUPPORTED
+        );
+        // A timestamp without a time zone has its epoch as if at UTC, whatever the session's.
+        client
+            .batch_execute("SET TIME ZONE 'America/New_York'")
+            .await
+            .unwrap();
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT EXTRACT(EPOCH FROM TIMESTAMP '1970-01-01 00:00:00'), \
+                 EXTRACT(EPOCH FROM TIMESTAMPTZ '1970-01-01 00:00:00+00'), \
+                 date_part('epoch', INTERVAL '1 day'), to_timestamp(0) = TIMESTAMPTZ 'epoch'"
+            )
+            .await,
+            vec![texts(&["0", "0", "86400", "t"])]
+        );
+        // Functions that Spark means otherwise keep PostgreSQL's meaning, or fail.
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT log(100), to_char(DATE '2024-12-30', 'YYYY-MM-DD'), \
+                 to_char(DATE '2024-03-05', 'FMDay'), concat('a', NULL, 'b')"
+            )
+            .await,
+            vec![texts(&["2", "2024-12-30", "Tuesday", "ab"])]
+        );
+        assert_eq!(
+            fails(&client, "SELECT regexp_replace('aa', 'a', 'b')").await,
+            SqlState::FEATURE_NOT_SUPPORTED
+        );
+        // Lakeserve comments on tables and columns.
+        for sql in [
+            "COMMENT ON TABLE typed_values IS 'typed'",
+            "COMMENT ON COLUMN typed_values.i IS 'an int'",
+        ] {
+            client.batch_execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT obj_description('typed_values'::regclass), col_description('typed_values'::regclass, 1)"
+            )
+            .await,
+            vec![texts(&["typed", "an int"])]
+        );
+        assert_eq!(
+            fails(&client, "CREATE TABLE broken (, a int)").await,
+            SqlState::SYNTAX_ERROR
+        );
+    });
+}
+
+#[test]
+fn settings_and_bound_intervals_keep_postgresql_s_meaning() {
+    use tokio_postgres::types::{Format, FromSql, IsNull, ToSql, Type, to_sql_checked};
+
+    type BoxError = Box<dyn std::error::Error + Sync + Send>;
+
+    #[derive(Debug)]
+    struct Text(&'static str);
+
+    impl ToSql for Text {
+        fn to_sql(&self, _: &Type, out: &mut bytes::BytesMut) -> Result<IsNull, BoxError> {
+            out.extend_from_slice(self.0.as_bytes());
+            Ok(IsNull::No)
+        }
+
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+
+        fn encode_format(&self, _: &Type) -> Format {
+            Format::Text
+        }
+
+        to_sql_checked!();
+    }
+
+    struct Raw(Vec<u8>);
+
+    impl<'a> FromSql<'a> for Raw {
+        fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
+            Ok(Raw(raw.to_vec()))
+        }
+
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                // asyncpg names the encoding `'utf-8'`, quotes included.
+                let client = connect(address, r"options='-c client_encoding=\'utf-8\''").await;
+                assert_eq!(
+                    simple_rows(&client, "SHOW client_encoding").await,
+                    vec![texts(&["UTF8"])]
+                );
+                // A bound interval keeps its days apart from its time, and one too long for
+                // Lakeserve fails rather than becoming NULL.
+                let interval = client
+                    .prepare_typed("SELECT $1", &[Type::INTERVAL])
+                    .await
+                    .unwrap();
+                for (text, expected) in [("1 day", (0, 1)), ("24 hours", (86_400_000_000, 0))] {
+                    let rows = client.query(&interval, &[&Text(text)]).await.unwrap();
+                    let raw = rows[0].get::<_, Raw>(0).0;
+                    let micros = i64::from_be_bytes(raw[..8].try_into().unwrap());
+                    let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+                    assert_eq!((micros, days), expected, "{text}");
+                }
+                let error = client
+                    .query(&interval, &[&Text("100000000 hours")])
+                    .await
+                    .unwrap_err();
+                assert_eq!(code(&error), SqlState::INTERVAL_FIELD_OVERFLOW, "{error:?}");
+
+                // Spark's setting of the time zone is PostgreSQL's.
+                client
+                    .batch_execute("SET spark.sql.session.timeZone = 'Asia/Tokyo'")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    simple_rows(&client, "SELECT current_timezone()").await,
+                    vec![texts(&["Asia/Tokyo"])]
+                );
+                assert_eq!(
+                    simple_rows(&client, "SHOW TimeZone").await,
+                    vec![texts(&["Asia/Tokyo"])]
+                );
+                assert_eq!(
+                    fails(&client, "RESET").await,
+                    SqlState::FEATURE_NOT_SUPPORTED
+                );
+
+                // A quoted name in search_path is one name, not two.
+                client.batch_execute("CREATE DATABASE east").await.unwrap();
+                assert!(
+                    client
+                        .batch_execute("SET search_path TO \"east, west\"")
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    simple_rows(&client, "SELECT current_database()").await,
+                    vec![texts(&["default"])]
+                );
+                client
+                    .batch_execute("SET search_path TO east, public")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    simple_rows(&client, "SELECT current_database()").await,
+                    vec![texts(&["east"])]
+                );
+
+                // Settings Lakeserve cannot honour fail rather than being reported.
+                assert_eq!(
+                    fails(&client, "SET idle_session_timeout TO 'nonsense'").await,
+                    SqlState::INVALID_PARAMETER_VALUE
+                );
+                assert_eq!(
+                    fails(&client, "SET DateStyle TO 'ISO, DMY'").await,
+                    SqlState::FEATURE_NOT_SUPPORTED
+                );
+                assert_eq!(
+                    simple_rows(&client, "SHOW max_index_keys").await,
+                    vec![texts(&["32"])]
+                );
+                assert_eq!(
+                    simple_rows(&client, "SHOW default_table_access_method").await,
+                    vec![texts(&["heap"])]
+                );
+                // A read-only transaction stays read-only once it has queried.
+                client.batch_execute("BEGIN READ ONLY").await.unwrap();
+                client.simple_query("SELECT 1").await.unwrap();
+                let error = client
+                    .batch_execute("SET TRANSACTION READ WRITE")
+                    .await
+                    .unwrap_err();
+                assert_eq!(code(&error).code(), "25001", "{error:?}");
+                client.batch_execute("ROLLBACK").await.unwrap();
+            },
+        ),
+    );
 }
