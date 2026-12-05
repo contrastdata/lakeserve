@@ -4097,3 +4097,458 @@ fn literals_casts_and_errors_keep_postgresql_s_values() {
         );
     });
 }
+
+/// Serves the endpoint over a fresh catalog and runs `test` with its address.
+fn with_address<F, Fut>(test: F)
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            test,
+        ),
+    );
+}
+
+/// The table OID and column number of each column of a `RowDescription`.
+fn row_description_origins(body: &[u8]) -> Vec<(u32, i16)> {
+    let count = i16::from_be_bytes([body[0], body[1]]);
+    let mut at = 2;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        at += body[at..].iter().position(|b| *b == 0).unwrap() + 1;
+        let table = u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+        let column = i16::from_be_bytes(body[at + 4..at + 6].try_into().unwrap());
+        out.push((table, column));
+        at += 18;
+    }
+    out
+}
+
+#[test]
+fn oids_and_column_origins_are_the_same_on_every_connection() {
+    with_address(|address| async move {
+        let first = connect(address, "").await;
+        for sql in [
+            "CREATE TABLE oid_a (x INT)",
+            "CREATE TABLE oid_b (id INT NOT NULL, t STRING)",
+        ] {
+            first.batch_execute(sql).await.unwrap();
+        }
+        let oid_of = |rows: Vec<Vec<Option<String>>>| -> u32 {
+            rows[0][0].as_deref().unwrap().parse().unwrap()
+        };
+        let b = oid_of(simple_rows(&first, "SELECT 'oid_b'::regclass::oid").await);
+        // Another connection that meets the tables in another order gives them the same OIDs,
+        // and finds a table by an OID it has not given out itself.
+        let second = connect(address, "").await;
+        let a = oid_of(simple_rows(&second, "SELECT 'oid_a'::regclass::oid").await);
+        assert_ne!(a, b);
+        assert_eq!(
+            oid_of(simple_rows(&second, "SELECT 'oid_b'::regclass::oid").await),
+            b
+        );
+        let third = connect(address, "").await;
+        assert_eq!(
+            simple_rows(
+                &third,
+                &format!("SELECT relname FROM pg_catalog.pg_class WHERE oid = {b}")
+            )
+            .await,
+            vec![texts(&["oid_b"])]
+        );
+        // OIDs are of user objects, which clients read as positive 32-bit integers.
+        assert!((16_384..=i32::MAX as u32).contains(&b));
+
+        // A result tells the table and column of each plain column reference.
+        let statement = first
+            .prepare("SELECT t, ob.id, id + 1 AS n FROM oid_b ob WHERE id = $1")
+            .await
+            .unwrap();
+        let origins: Vec<_> = statement
+            .columns()
+            .iter()
+            .map(|c| (c.table_oid(), c.column_id()))
+            .collect();
+        assert_eq!(
+            origins,
+            vec![(Some(b), Some(2)), (Some(b), Some(1)), (None, None)]
+        );
+        let statement = first
+            .prepare("SELECT * FROM oid_a, public.oid_b")
+            .await
+            .unwrap();
+        let origins: Vec<_> = statement
+            .columns()
+            .iter()
+            .map(|c| (c.table_oid(), c.column_id()))
+            .collect();
+        assert_eq!(
+            origins,
+            vec![(Some(a), Some(1)), (Some(b), Some(1)), (Some(b), Some(2))]
+        );
+        let statement = first
+            .prepare("SELECT c.relname, oid FROM pg_catalog.pg_class c")
+            .await
+            .unwrap();
+        let origins: Vec<_> = statement
+            .columns()
+            .iter()
+            .map(|c| (c.table_oid(), c.column_id()))
+            .collect();
+        assert_eq!(origins, vec![(Some(1259), Some(2)), (Some(1259), Some(1))]);
+        // What a driver asks of a column by its origin, as pgjdbc's `isNullable`.
+        assert_eq!(
+            simple_rows(
+                &first,
+                &format!(
+                    "SELECT a.attname, a.attnotnull FROM pg_catalog.pg_attribute a \
+                     WHERE a.attrelid = {b} AND a.attnum = 1"
+                )
+            )
+            .await,
+            vec![texts(&["id", "t"])]
+        );
+
+        // A simple query's description tells them too.
+        let (mut raw, _) = Raw::connect(address, 0).await;
+        raw.query("SELECT t, id, 1 FROM oid_b").await;
+        let (tag, body) = raw.read().await;
+        assert_eq!(tag, b'T');
+        assert_eq!(row_description_origins(&body), vec![(b, 2), (b, 1), (0, 0)]);
+        assert_eq!(raw.cycle().await.0, "CZ");
+    });
+}
+
+#[test]
+fn pgadmin_reads_the_catalog_objects_and_functions_it_needs() {
+    with_client(|client| async move {
+        for relation in [
+            "pg_seclabels",
+            "pg_seclabel",
+            "pg_shseclabel",
+            "pg_stat_database",
+            "pg_statio_all_indexes",
+            "pg_statio_user_indexes",
+            "pg_shdepend",
+            "pg_opfamily",
+            "pg_available_extensions",
+            "pg_available_extension_versions",
+            "pg_available_extensions()",
+            "pg_available_extension_versions()",
+            "pg_stats",
+            "pg_db_role_setting",
+        ] {
+            assert_eq!(
+                simple_rows(
+                    &client,
+                    &format!("SELECT count(*) FROM pg_catalog.{relation}")
+                )
+                .await,
+                vec![texts(&["0"])],
+                "{relation}"
+            );
+        }
+        // The columns of PostgreSQL 16's statistics and lock views.
+        for sql in [
+            "SELECT seq_tup_read, idx_scan, n_tup_ins, n_tup_newpage_upd, last_autoanalyze, \
+             autoanalyze_count FROM pg_catalog.pg_stat_all_tables",
+            "SELECT page, tuple, virtualxid, transactionid, classid, objid, objsubid, \
+             virtualtransaction, fastpath, waitstart FROM pg_catalog.pg_locks",
+            "SELECT idx_blks_read, idx_blks_hit FROM pg_catalog.pg_statio_all_indexes",
+        ] {
+            assert_eq!(
+                simple_rows(&client, sql).await,
+                Vec::<Vec<_>>::new(),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT lanname, lanplcallfoid, laninline, lanvalidator, lanacl \
+                 FROM pg_catalog.pg_language WHERE lanname = 'sql'"
+            )
+            .await,
+            vec![vec![
+                Some("sql".to_string()),
+                Some("0".to_string()),
+                Some("0".to_string()),
+                Some("2248".to_string()),
+                None
+            ]]
+        );
+
+        // pgAdmin finds a key's constraint from its index by their dependency.
+        for sql in [
+            "CREATE TABLE keyed (c INT NOT NULL, a INT NOT NULL, b INT NOT NULL, v STRING)",
+            "ALTER TABLE keyed SET IDENTIFIER FIELDS c, a, b",
+        ] {
+            client.batch_execute(sql).await.unwrap();
+        }
+        let rows = simple_rows(
+            &client,
+            "SELECT cls.relname, con.conname, con.conkey, pg_catalog.pg_get_constraintdef(con.oid) \
+             FROM pg_catalog.pg_index idx \
+             JOIN pg_catalog.pg_class cls ON cls.oid=indexrelid \
+             LEFT JOIN pg_catalog.pg_depend dep ON (dep.classid = cls.tableoid AND \
+                 dep.objid = cls.oid AND dep.refobjsubid = '0' AND \
+                 dep.refclassid=(SELECT oid FROM pg_catalog.pg_class WHERE relname='pg_constraint') AND \
+                 dep.deptype='i') \
+             LEFT OUTER JOIN pg_catalog.pg_constraint con ON (con.tableoid = dep.refclassid AND \
+                 con.oid = dep.refobjid) \
+             WHERE indrelid = 'keyed'::regclass::oid AND contype='p'",
+        )
+        .await;
+        // Iceberg keeps identifier fields as a set: a key lists them in column order.
+        assert_eq!(
+            rows,
+            vec![texts(&[
+                "keyed_pkey",
+                "keyed_pkey",
+                "{1,2,3}",
+                "PRIMARY KEY (c, a, b)"
+            ])]
+        );
+        let rows = simple_rows(
+            &client,
+            "SELECT classid::regclass, refclassid::regclass, refobjsubid, deptype \
+             FROM pg_catalog.pg_depend WHERE refobjid = 'keyed'::regclass ORDER BY 1, 3",
+        )
+        .await;
+        assert_eq!(rows.len(), 6);
+        assert!(rows.iter().all(|r| r[3].as_deref() == Some("a")));
+
+        // Functions of pgAdmin's queries.
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT substring('fillfactor=70' FROM 'fillfactor=([0-9]*)'), \
+                 substring(relname FROM 'pg_c.*'), substring('x' FROM 'y'), \
+                 substring('hello' FROM 2 FOR 3) \
+                 FROM pg_catalog.pg_class WHERE oid = 1259"
+            )
+            .await,
+            vec![vec![
+                Some("70".to_string()),
+                Some("pg_class".to_string()),
+                None,
+                Some("ell".to_string())
+            ]]
+        );
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT pg_catalog.row_to_json(t) FROM (SELECT \
+                 (SELECT count(*) FROM pg_catalog.pg_stat_activity) AS \"Total\", \
+                 'x' AS b, NULL AS c) t"
+            )
+            .await,
+            vec![texts(&[r#"{"Total":1,"b":"x","c":null}"#])]
+        );
+        client
+            .batch_execute("SET TimeZone = 'America/New_York'")
+            .await
+            .unwrap();
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT pg_catalog.to_char(TIMESTAMPTZ '2024-07-04 12:05:06+00', \
+                 'YYYY-MM-DD HH24:MI:SS TZ OF FMMonth Dy') FROM pg_catalog.pg_class WHERE oid = 1259"
+            )
+            .await,
+            vec![texts(&["2024-07-04 08:05:06 EDT -04 July Thu"])]
+        );
+        let rows = simple_rows(
+            &client,
+            "SELECT pg_catalog.to_char(backend_start, 'YYYY-MM-DD HH24:MI:SS TZ'), \
+             array_to_string(pg_catalog.pg_blocking_pids(pid), ', ') \
+             FROM pg_catalog.pg_stat_activity",
+        )
+        .await;
+        let started = rows[0][0].as_deref().unwrap();
+        assert!(
+            started.ends_with(" EST") || started.ends_with(" EDT"),
+            "{started}"
+        );
+        assert_eq!(rows[0][1].as_deref(), Some(""));
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT proargtypes::regtype[], format_type(194, NULL), format_type(28, NULL), \
+                 (SELECT pg_typeof(indkey) FROM pg_catalog.pg_index LIMIT 1) \
+                 FROM pg_catalog.pg_proc WHERE proname = 'array_in'"
+            )
+            .await,
+            vec![texts(&[
+                "{cstring,oid,integer}",
+                "pg_node_tree",
+                "xid",
+                "int2vector"
+            ])]
+        );
+        // pgAdmin's privileges of a schema, its dashboard's activity, and its database
+        // properties.
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT (d).grantee, (d).privilege_type FROM \
+                 (SELECT pg_catalog.aclexplode(nsp.nspacl) AS d FROM pg_catalog.pg_namespace nsp) a"
+            )
+            .await,
+            Vec::<Vec<_>>::new()
+        );
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT EXTRACT(EPOCH FROM TIMESTAMPTZ '2024-01-01 00:01:00.5+00' - \
+                 TIMESTAMPTZ '2024-01-01 00:00:00+00'), \
+                 ROUND((extract(epoch from now() - backend_start) / 60)::numeric, 2) >= 0, \
+                 extract(epoch from now() - query_start) \
+                 FROM pg_catalog.pg_stat_activity"
+            )
+            .await,
+            vec![vec![
+                Some("60.500000".to_string()),
+                Some("t".to_string()),
+                None
+            ]]
+        );
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT acldefault('d', 10), (a).grantee, (a).grantor, (a).privilege_type, \
+                 (a).is_grantable FROM (SELECT aclexplode(acldefault('d', 10)) AS a) s"
+            )
+            .await,
+            [
+                ["0", "TEMPORARY"],
+                ["0", "CONNECT"],
+                ["10", "CREATE"],
+                ["10", "TEMPORARY"],
+                ["10", "CONNECT"]
+            ]
+            .iter()
+            .map(|[grantee, privilege]| texts(&[
+                "{=Tc/tester,tester=CTc/tester}",
+                grantee,
+                "10",
+                privilege,
+                "f"
+            ]))
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT pg_catalog.current_setting('default_tablespace')"
+            )
+            .await,
+            vec![texts(&[""])]
+        );
+        client
+            .batch_execute(
+                "SET default_tablespace = pg_default; SET plan_cache_mode = force_custom_plan",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fails(&client, "SET default_tablespace = fast").await,
+            SqlState::INVALID_PARAMETER_VALUE
+        );
+        assert_eq!(
+            fails(&client, "SET plan_cache_mode = sometimes").await,
+            SqlState::INVALID_PARAMETER_VALUE
+        );
+    });
+}
+
+#[test]
+fn pg_sleep_and_pg_cancel_backend_stop_as_postgresql_s_do() {
+    with_address(|address| async move {
+        let client = connect(address, "").await;
+        assert_eq!(
+            simple_rows(&client, "SELECT pg_sleep(0.05), pg_sleep(0)").await,
+            vec![texts(&["", ""])]
+        );
+        client
+            .batch_execute("SET statement_timeout = '200ms'")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            fails(&client, "SELECT pg_sleep(30)").await,
+            SqlState::QUERY_CANCELED
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        client
+            .batch_execute("RESET statement_timeout")
+            .await
+            .unwrap();
+
+        // Another connection of the same user cancels a statement by its process ID.
+        let sleeper = connect(address, "").await;
+        let pid: i32 = simple_rows(&sleeper, "SELECT pg_backend_pid()").await[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sleeping = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let error = sleeper
+                .simple_query("SELECT pg_sleep(60)")
+                .await
+                .unwrap_err();
+            (error.code().cloned(), started.elapsed(), sleeper)
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            simple_rows(&client, &format!("SELECT pg_cancel_backend({pid})")).await,
+            vec![texts(&["t"])]
+        );
+        let (code, elapsed, sleeper) = sleeping.await.unwrap();
+        assert_eq!(code, Some(SqlState::QUERY_CANCELED));
+        assert!(elapsed < Duration::from_secs(10));
+        // The canceled connection goes on.
+        assert_eq!(simple_rows(&sleeper, "SELECT 1").await, vec![texts(&["1"])]);
+        assert_eq!(
+            simple_rows(&client, "SELECT pg_cancel_backend(1)").await,
+            vec![texts(&["f"])]
+        );
+
+        // Another user's connection may be neither canceled nor terminated.
+        let other = connect(address, "user=other").await;
+        assert_eq!(
+            fails(&other, &format!("SELECT pg_cancel_backend({pid})")).await,
+            SqlState::INSUFFICIENT_PRIVILEGE
+        );
+        assert_eq!(
+            fails(&other, &format!("SELECT pg_terminate_backend({pid})")).await,
+            SqlState::INSUFFICIENT_PRIVILEGE
+        );
+
+        // `pg_terminate_backend` ends the connection.
+        assert_eq!(
+            simple_rows(&client, &format!("SELECT pg_terminate_backend({pid})")).await,
+            vec![texts(&["t"])]
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if sleeper.simple_query("SELECT 1").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(ended.is_ok());
+    });
+}
