@@ -40,6 +40,8 @@ pub(crate) struct PgConfig {
     pub password_auth: PasswordAuth,
     /// The most PostgreSQL connections open at once.
     pub max_connections: usize,
+    /// Whether PostgreSQL clients must connect over TLS, which needs the TLS files.
+    pub require_tls: bool,
 }
 
 impl Default for PgConfig {
@@ -47,6 +49,7 @@ impl Default for PgConfig {
         Self {
             password_auth: PasswordAuth::Scram,
             max_connections: 256,
+            require_tls: false,
         }
     }
 }

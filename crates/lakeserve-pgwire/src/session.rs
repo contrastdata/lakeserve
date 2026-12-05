@@ -256,6 +256,11 @@ impl Settings {
         }
     }
 
+    /// Shows `value` for `name`, a setting that the server sets, such as `max_connections`.
+    pub fn show_server_setting(&mut self, name: &'static str, value: String) {
+        self.values.insert(name, value);
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         canonical(name).and_then(|name| self.values.get(name).map(String::as_str))
     }

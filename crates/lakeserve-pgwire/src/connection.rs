@@ -8,14 +8,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
-use datafusion::arrow::array::RecordBatch;
+use bytes::{Buf, Bytes, BytesMut};
+use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_spark_connect::auth::{Authenticator, Verdict, too_many_attempts};
 use lakeserve_spark_connect::entrypoint::Endpoint;
@@ -26,13 +27,15 @@ use lakeserve_spark_connect::spark::connect::execute_plan_response::{
 use lakeserve_spark_connect::spark::connect::{
     ExecutePlanResponse, LocalRelation, Relation, relation,
 };
+use lakeserve_sql_analyzer::parser::parse_one_statement;
+use lakeserve_sql_analyzer::statement::from_ast_statement;
 use log::{debug, warn};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::ServerConfig;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
@@ -42,12 +45,15 @@ use uuid::Uuid;
 
 use crate::auth::{MECHANISM, ScramExchange};
 use crate::catalog::{self, CatalogSession, Oids, is_catalog_query};
-use crate::error::{PgError, code, from_status};
+use crate::error::{PgError, Severity, code, from_status, is_session_closed, session_closed};
 use crate::lexer::significant;
 use crate::protocol::{
-    FieldDescription, Frontend, Output, Startup, parse_frontend, read_message, read_startup,
+    FieldDescription, Frontend, Output, Startup, check_length, parse_frontend, read_body,
+    read_startup,
 };
-use crate::session::{SERVER_VERSION, SessionCommand, Settings, parse_session_command};
+use crate::session::{
+    SERVER_VERSION, SessionCommand, Settings, parse_duration_ms, parse_session_command,
+};
 use crate::translate::{
     ParamContext, Params, command_tag, first_keyword, insert_literals, insert_values_rows,
     is_query, param_hints, quote_identifier, returns_rows, translate, translate_with_casts,
@@ -62,8 +68,25 @@ use crate::types::{
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// The largest message a client may send before it has authenticated.
 const MAX_STARTUP_MESSAGE_BYTES: usize = 64 * 1024;
-/// How much output is buffered before it is sent while rows stream.
+/// How much output is buffered before it is sent.
 const FLUSH_BYTES: usize = 256 * 1024;
+/// How many bytes of messages a connection reads ahead of the one it handles, which bounds
+/// pipelining: past this, the client waits for the server to catch up.
+const QUEUED_BYTES: usize = 1 << 20;
+/// What a queued message costs beyond its bytes, so that many tiny messages are bounded too.
+const QUEUED_MESSAGE_COST: usize = 64;
+/// How many bytes of client messages the connections of an endpoint hold at once, read but not
+/// yet handled; a message that would pass it ends its connection, as PostgreSQL's out of memory.
+const INPUT_BYTES: usize = 1 << 30;
+/// How many connections may be starting up, beyond `max_connections`: the TLS handshakes,
+/// startup packets, cancel requests and refusals that hold no session.
+const EXTRA_HANDSHAKES: usize = 64;
+/// The largest parameter number, as PostgreSQL's 16-bit parameter counts allow.
+const MAX_PARAMS: usize = u16::MAX as usize;
+/// The most named prepared statements a connection keeps.
+const MAX_STATEMENTS: usize = 10_000;
+/// The most portals a connection keeps open, each of which may hold an execution.
+const MAX_PORTALS: usize = 1_000;
 /// The database names a client may connect to that stand for the session's default database.
 const DEFAULT_DATABASES: &[&str] = &["postgres", "template1"];
 
@@ -87,6 +110,8 @@ pub struct PgEndpoint {
     pub password_auth: PasswordAuth,
     /// The most connections open at once.
     pub max_connections: usize,
+    /// Whether clients must connect over TLS, which needs `tls`.
+    pub require_tls: bool,
 }
 
 impl Default for PgEndpoint {
@@ -95,6 +120,7 @@ impl Default for PgEndpoint {
             tls: None,
             password_auth: PasswordAuth::Scram,
             max_connections: 256,
+            require_tls: false,
         }
     }
 }
@@ -114,6 +140,10 @@ struct Shared {
     backends: Mutex<HashMap<i32, Arc<Backend>>>,
     /// When the endpoint started, in microseconds since the epoch.
     started: i64,
+    /// A place for each of the `max_connections` sessions.
+    slots: Arc<Semaphore>,
+    /// The bytes of client messages read and not yet handled, of [`INPUT_BYTES`].
+    input: Arc<Semaphore>,
 }
 
 /// What a cancel request needs of a connection: its key, and the statement it runs.
@@ -186,14 +216,23 @@ pub async fn serve(
     config: PgEndpoint,
 ) {
     let tls = config.tls.clone().map(TlsAcceptor::from);
-    let slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    if config.require_tls && tls.is_none() {
+        warn!(
+            "the PostgreSQL endpoint requires TLS but has no certificate: it refuses every client"
+        );
+    }
+    let handshakes = Arc::new(Semaphore::new(
+        config.max_connections.max(1) + EXTRA_HANDSHAKES,
+    ));
     let shared = Arc::new(Shared {
         server,
         authenticator,
-        config,
         tls,
         backends: Mutex::new(HashMap::new()),
         started: chrono::Utc::now().timestamp_micros(),
+        slots: Arc::new(Semaphore::new(config.max_connections.max(1))),
+        input: Arc::new(Semaphore::new(INPUT_BYTES)),
+        config,
     });
     let mut connections = JoinSet::new();
     loop {
@@ -207,18 +246,16 @@ pub async fn serve(
                         continue;
                     }
                 };
+                // A connection starts with a place among the handshakes, which bounds the
+                // clients that may hold the server before they have a session; past it, the
+                // connection is closed at once.
+                let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
+                    debug!("refusing a PostgreSQL connection from {peer}: too many handshakes");
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let shared = Arc::clone(&shared);
-                let slot = Arc::clone(&slots).try_acquire_owned();
-                connections.spawn(async move {
-                    match slot {
-                        Ok(_slot) => handle(stream, peer, shared).await,
-                        Err(_) => refuse(stream, PgError::fatal(
-                            code::TOO_MANY_CONNECTIONS,
-                            "sorry, too many clients already",
-                        )).await,
-                    }
-                });
+                connections.spawn(handle(stream, peer, shared, handshake));
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
@@ -230,22 +267,15 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Io for T {}
 
-/// Answers a client with a fatal error before its startup, and closes the connection.
-async fn refuse(mut stream: TcpStream, error: PgError) {
-    // A client reads the error only after its startup packet; one that sent a cancel request
-    // or nothing at all just sees the connection close.
-    if let Ok(Ok(Some(Startup::Connect { .. }))) =
-        tokio::time::timeout(Duration::from_secs(5), read_startup(&mut stream)).await
-    {
-        let mut out = Output::default();
-        out.error(&error);
-        let _ = out.flush(&mut stream).await;
-    }
-}
-
-async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
+async fn handle(
+    stream: TcpStream,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+    handshake: OwnedSemaphorePermit,
+) {
     let source = Some(peer.ip());
     let started = tokio::time::timeout(STARTUP_TIMEOUT, start(stream, source, &shared)).await;
+    drop(handshake);
     let (stream, startup) = match started {
         Ok(Ok(Some(started))) => started,
         Ok(Ok(None)) => return,
@@ -253,7 +283,7 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
             if let Some(stream) = stream.as_mut() {
                 let mut out = Output::default();
                 out.error(&error);
-                let _ = out.flush(stream).await;
+                let _ = tokio::time::timeout(STARTUP_TIMEOUT, out.flush(stream)).await;
             }
             debug!(
                 "PostgreSQL connection from {peer} failed to start: {}",
@@ -266,6 +296,19 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     let (pid, backend) = shared.register();
     let session_id = Uuid::new_v4().to_string();
     let (reader, writer) = tokio::io::split(stream);
+    let closed = CancellationToken::new();
+    let (messages, inbox) = mpsc::channel(64);
+    let reading = tokio::spawn(read_messages(
+        reader,
+        messages,
+        closed.clone(),
+        Arc::clone(&shared.input),
+    ));
+    let mut settings = Settings::new(&startup.user);
+    settings.show_server_setting(
+        "max_connections",
+        shared.config.max_connections.max(1).to_string(),
+    );
     let mut connection = Connection {
         writer: Box::new(writer),
         out: Output::default(),
@@ -274,30 +317,35 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         user: startup.user.clone(),
         pid,
         backend: Arc::clone(&backend),
-        settings: Settings::new(&startup.user),
+        settings,
         oids: Mutex::new(Oids::default()),
         transaction: Transaction::Idle,
         wrote: false,
         statements: HashMap::new(),
         portals: HashMap::new(),
+        closed,
     };
-    let mut reader = BufReader::new(reader);
+    let mut inbox = inbox;
     match connection.begin(&startup, backend.secret).await {
         Ok(()) => {
-            if let Err(error) = connection.run(&mut reader).await {
+            if let Err(error) = connection.run(&mut inbox).await {
                 debug!("PostgreSQL connection from {peer} ended: {}", error.message);
-                if error.code != code::SUCCESSFUL_COMPLETION {
+                if error.code != code::SUCCESSFUL_COMPLETION && !connection.closed.is_cancelled() {
                     connection.out.error(&error);
-                    let _ = connection.flush().await;
+                    let _ = tokio::time::timeout(STARTUP_TIMEOUT, connection.flush()).await;
                 }
             }
         }
         Err(error) => {
             connection.out.error(&error);
-            let _ = connection.flush().await;
+            let _ = tokio::time::timeout(STARTUP_TIMEOUT, connection.flush()).await;
         }
     }
+    reading.abort();
     shared.unregister(pid);
+    // The portals hold the executions they stream, which end as they are dropped.
+    connection.portals.clear();
+    drop(startup);
     let _ = shared
         .server
         .session_manager()
@@ -305,12 +353,91 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         .await;
 }
 
-/// What a client asked for in its startup packet.
+/// A message from the client, with the input budget it holds until it is handled.
+struct Incoming {
+    tag: u8,
+    body: Bytes,
+    _queued: OwnedSemaphorePermit,
+    _input: Option<OwnedSemaphorePermit>,
+}
+
+/// Reads the client's messages ahead of the connection, which handles them in turn, until the
+/// client terminates or the connection closes: `closed` is cancelled when the client goes away
+/// without terminating, which stops what the connection runs. It reads at most
+/// [`QUEUED_BYTES`] ahead, and holds the endpoint's `input` for what it has read.
+async fn read_messages(
+    mut reader: ReadHalf<Box<dyn Io>>,
+    messages: mpsc::Sender<Result<Incoming, PgError>>,
+    closed: CancellationToken,
+    input: Arc<Semaphore>,
+) {
+    let queue = Arc::new(Semaphore::new(QUEUED_BYTES));
+    loop {
+        let mut head = [0u8; 5];
+        if reader.read_exact(&mut head).await.is_err() {
+            closed.cancel();
+            return;
+        }
+        let tag = head[0];
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        if let Err(error) = check_length(tag, len) {
+            let _ = messages.send(Err(error)).await;
+            return;
+        }
+        let cost = (len + QUEUED_MESSAGE_COST).min(QUEUED_BYTES) as u32;
+        let Ok(queued) = Arc::clone(&queue).acquire_many_owned(cost).await else {
+            return;
+        };
+        let mut held: Option<OwnedSemaphorePermit> = None;
+        let mut refused = None;
+        let mut body = BytesMut::new();
+        let read = read_body(&mut reader, &mut body, len - 4, |part| {
+            match Arc::clone(&input).try_acquire_many_owned(part as u32) {
+                Ok(permit) => {
+                    match held.as_mut() {
+                        Some(held) => held.merge(permit),
+                        None => held = Some(permit),
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    let error = PgError::fatal(
+                        code::OUT_OF_MEMORY,
+                        "out of memory: the server holds too much input from its clients",
+                    );
+                    refused = Some(error.clone());
+                    Err(error)
+                }
+            }
+        })
+        .await;
+        if read.is_err() {
+            match refused {
+                Some(error) => {
+                    let _ = messages.send(Err(error)).await;
+                }
+                None => closed.cancel(),
+            }
+            return;
+        }
+        let incoming = Incoming {
+            tag,
+            body: body.freeze(),
+            _queued: queued,
+            _input: held,
+        };
+        if messages.send(Ok(incoming)).await.is_err() || tag == b'X' {
+            return;
+        }
+    }
+}
+
+/// What a client asked for in its startup packet, and its place among the sessions.
 struct StartupParams {
     user: String,
     database: Option<String>,
-    minor: u16,
     params: Vec<(String, String)>,
+    _slot: OwnedSemaphorePermit,
 }
 
 type StartError = (Option<Box<dyn Io>>, PgError);
@@ -372,7 +499,8 @@ async fn start(
                     return Ok(None);
                 }
                 Startup::Connect { minor, params } => {
-                    return finish_start(Box::new(stream), minor, params, source, shared).await;
+                    return finish_start(Box::new(stream), false, minor, params, source, shared)
+                        .await;
                 }
             }
         }
@@ -384,7 +512,7 @@ async fn start(
     };
     match startup {
         Startup::Connect { minor, params } => {
-            finish_start(stream, minor, params, source, shared).await
+            finish_start(stream, true, minor, params, source, shared).await
         }
         Startup::Cancel { pid, secret } => {
             shared.cancel(pid, &secret);
@@ -397,9 +525,11 @@ async fn start(
     }
 }
 
-/// Reads the client's startup parameters and authenticates it.
+/// Reads the client's startup parameters, gives it a place among the sessions and authenticates
+/// it. `encrypted` tells whether the connection is in TLS.
 async fn finish_start(
     mut stream: Box<dyn Io>,
+    encrypted: bool,
     minor: u16,
     params: Vec<(String, String)>,
     source: Option<IpAddr>,
@@ -407,6 +537,7 @@ async fn finish_start(
 ) -> Result<Option<(Box<dyn Io>, StartupParams)>, StartError> {
     let mut user = None;
     let mut database = None;
+    let mut unknown = Vec::new();
     for (name, value) in &params {
         match name.as_str() {
             "user" => user = Some(value.clone()),
@@ -420,6 +551,7 @@ async fn finish_start(
                     ),
                 ));
             }
+            name if name.starts_with("_pq_.") => unknown.push(name.to_string()),
             _ => {}
         }
     }
@@ -435,11 +567,40 @@ async fn finish_start(
             ));
         }
     };
+    if shared.config.require_tls && !encrypted {
+        return Err((
+            Some(stream),
+            PgError::fatal(
+                code::INVALID_AUTHORIZATION_SPECIFICATION,
+                "the server accepts only connections encrypted with TLS",
+            )
+            .with_hint("connect with sslmode=require"),
+        ));
+    }
+    let Ok(slot) = Arc::clone(&shared.slots).try_acquire_owned() else {
+        return Err((
+            Some(stream),
+            PgError::fatal(
+                code::TOO_MANY_CONNECTIONS,
+                "sorry, too many clients already",
+            ),
+        ));
+    };
+    // A client that asks for a newer protocol, or for options, is told what the server speaks
+    // before it authenticates.
+    if minor > 0 || !unknown.is_empty() {
+        let mut out = Output::default();
+        out.negotiate_protocol_version(0, &unknown);
+        if out.flush(&mut stream).await.is_err() {
+            return Ok(None);
+        }
+    }
     if let Some(authenticator) = &shared.authenticator
         && let Err(error) = authenticate(
             &mut stream,
             authenticator,
             shared.config.password_auth,
+            encrypted,
             source,
             &user,
         )
@@ -452,10 +613,15 @@ async fn finish_start(
         StartupParams {
             user,
             database,
-            minor,
             params,
+            _slot: slot,
         },
     )))
+}
+
+/// Whether a client may send its password in clear: over TLS, or from this host.
+fn may_take_password_in_clear(encrypted: bool, source: Option<IpAddr>) -> bool {
+    encrypted || source.is_some_and(|ip| ip.to_canonical().is_loopback())
 }
 
 fn password_failed(user: &str) -> PgError {
@@ -499,6 +665,7 @@ async fn authenticate(
     stream: &mut Box<dyn Io>,
     authenticator: &Authenticator,
     method: PasswordAuth,
+    encrypted: bool,
     source: Option<IpAddr>,
     user: &str,
 ) -> Result<(), PgError> {
@@ -511,6 +678,13 @@ async fn authenticate(
     let mut out = Output::default();
     match method {
         PasswordAuth::Password => {
+            if !may_take_password_in_clear(encrypted, source) {
+                return Err(PgError::fatal(
+                    code::INVALID_AUTHORIZATION_SPECIFICATION,
+                    "the server takes a password in clear only over TLS",
+                )
+                .with_hint("connect with sslmode=require"));
+            }
             out.authentication(3, &[]);
             out.flush(stream).await?;
             let mut body = read_auth_message(stream).await?;
@@ -630,11 +804,160 @@ fn is_write(sql: &str) -> bool {
     )
 }
 
-/// The largest parameter number in `sql`.
-fn param_count(sql: &str) -> usize {
-    significant(sql)
-        .map(|tokens| tokens.iter().filter_map(|t| t.param()).max().unwrap_or(0))
-        .unwrap_or(0)
+/// What a statement of Lakeserve's is, as Lakeserve parses it, which tells whether it returns
+/// rows, whether it writes, and its tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// A query, whose rows Lakeserve tells without running it.
+    Query,
+    /// A command that lists something and changes nothing, such as `SHOW TABLES`, whose rows
+    /// are told only by running it.
+    Listing,
+    /// `EXPLAIN`, whose one column of text is told without running it.
+    Explain,
+    /// A command that commits a write.
+    Write(WriteKind),
+    /// A command that changes only the session, such as `USE`.
+    Command,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteKind {
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    Other,
+}
+
+impl Shape {
+    /// The shape of `spark_sql`, the translation of `sql`, as Lakeserve parses it, or as the
+    /// first word of `sql` tells if it does not parse: then it fails as it runs.
+    fn of(spark_sql: &str, sql: &str) -> Shape {
+        match parse_one_statement(spark_sql).and_then(from_ast_statement) {
+            Ok(spec::Plan::Query(_)) => Shape::Query,
+            Ok(spec::Plan::Command(command)) => Shape::of_command(command.node),
+            Err(_) => Shape::of_keyword(sql),
+        }
+    }
+
+    fn of_command(node: spec::CommandNode) -> Shape {
+        use spec::CommandNode as C;
+        match node {
+            C::WithRelations { root, .. } => Shape::of_command(root.node),
+            C::Explain { .. } => Shape::Explain,
+            C::ShowString { .. }
+            | C::HtmlString { .. }
+            | C::CurrentDatabase
+            | C::CurrentCatalog
+            | C::ListDatabases { .. }
+            | C::ListCatalogs { .. }
+            | C::ShowTableProperties { .. }
+            | C::ShowTables { .. }
+            | C::ShowTableExtended { .. }
+            | C::ShowFunctions { .. }
+            | C::ListTables { .. }
+            | C::ListViews { .. }
+            | C::ListFunctions { .. }
+            | C::ListColumns { .. }
+            | C::GetDatabase { .. }
+            | C::GetTable { .. }
+            | C::GetFunction { .. }
+            | C::DatabaseExists { .. }
+            | C::TableExists { .. }
+            | C::FunctionExists { .. }
+            | C::IsCached { .. }
+            | C::DescribeQuery { .. }
+            | C::DescribeFunction { .. }
+            | C::DescribeCatalog { .. }
+            | C::DescribeDatabase { .. }
+            | C::DescribeTable { .. } => Shape::Listing,
+            C::SetCurrentDatabase { .. }
+            | C::SetCurrentCatalog { .. }
+            | C::SetVariable { .. }
+            | C::ResetVariable { .. }
+            | C::CacheTable { .. }
+            | C::UncacheTable { .. }
+            | C::ClearCache
+            | C::CreateTemporaryView { .. }
+            | C::DropTemporaryView { .. }
+            | C::RegisterFunction { .. }
+            | C::RegisterTableFunction { .. } => Shape::Command,
+            C::InsertInto { .. } => Shape::Write(WriteKind::Insert),
+            C::Update { .. } => Shape::Write(WriteKind::Update),
+            C::Delete { .. } => Shape::Write(WriteKind::Delete),
+            C::MergeInto { .. } => Shape::Write(WriteKind::Merge),
+            _ => Shape::Write(WriteKind::Other),
+        }
+    }
+
+    fn of_keyword(sql: &str) -> Shape {
+        if is_write(sql) {
+            return Shape::Write(match first_keyword(sql).as_str() {
+                "insert" => WriteKind::Insert,
+                "update" => WriteKind::Update,
+                "delete" => WriteKind::Delete,
+                "merge" => WriteKind::Merge,
+                _ => WriteKind::Other,
+            });
+        }
+        if is_query(sql) {
+            Shape::Query
+        } else if first_keyword(sql) == "explain" {
+            Shape::Explain
+        } else if returns_rows(sql) {
+            Shape::Listing
+        } else {
+            Shape::Command
+        }
+    }
+
+    fn returns_rows(self) -> bool {
+        matches!(self, Shape::Query | Shape::Listing | Shape::Explain)
+    }
+
+    fn is_write(self) -> bool {
+        matches!(self, Shape::Write(_))
+    }
+
+    /// The tag of a `CommandComplete` for `sql` of this shape, which affected or returned
+    /// `rows` rows: a query is a `SELECT` however it is written, as a write is by what it does.
+    fn tag(self, sql: &str, rows: u64) -> String {
+        match self {
+            Shape::Query => format!("SELECT {rows}"),
+            Shape::Write(WriteKind::Insert) => format!("INSERT 0 {rows}"),
+            Shape::Write(WriteKind::Update) => format!("UPDATE {rows}"),
+            Shape::Write(WriteKind::Delete) => format!("DELETE {rows}"),
+            Shape::Write(WriteKind::Merge) => format!("MERGE {rows}"),
+            _ => command_tag(sql, rows),
+        }
+    }
+}
+
+/// The largest parameter number in `sql`, which must be from 1 to [`MAX_PARAMS`].
+fn param_count(sql: &str) -> Result<usize, PgError> {
+    let Ok(tokens) = significant(sql) else {
+        return Ok(0);
+    };
+    let mut count = 0;
+    for token in tokens
+        .iter()
+        .filter(|t| t.kind == crate::lexer::Kind::Param)
+    {
+        match token.param() {
+            Some(n @ 1..=MAX_PARAMS) => count = count.max(n),
+            _ => {
+                return Err(PgError::new(
+                    code::UNDEFINED_PARAMETER,
+                    format!(
+                        "there is no parameter {}: parameters are numbered from $1 to ${MAX_PARAMS}",
+                        token.text
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(count)
 }
 
 /// A prepared statement.
@@ -642,6 +965,27 @@ struct Prepared {
     sql: String,
     kind: Kind,
     param_types: Vec<u32>,
+    /// The rows that a `Describe` of the statement told the client of, which every execution
+    /// must keep to: a client decodes the rows by them.
+    described: Mutex<Option<Option<SchemaRef>>>,
+}
+
+impl Prepared {
+    fn new(sql: String, kind: Kind, param_types: Vec<u32>) -> Self {
+        Self {
+            sql,
+            kind,
+            param_types,
+            described: Mutex::new(None),
+        }
+    }
+
+    fn described(&self) -> Option<Option<SchemaRef>> {
+        self.described
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// A bound statement, and its rows once it runs.
@@ -654,6 +998,26 @@ struct Portal {
     running: Option<Running>,
     /// Whether it ran to its end, after which executing it again completes with no rows.
     done: bool,
+}
+
+impl Portal {
+    fn new(statement: Arc<Prepared>, params: Vec<Value>, formats: Vec<i16>) -> Self {
+        Self {
+            statement,
+            params,
+            formats,
+            described: None,
+            running: None,
+            done: false,
+        }
+    }
+
+    /// The rows the client was told of, by a `Describe` of the portal or of its statement.
+    fn described(&self) -> Option<Option<SchemaRef>> {
+        self.described
+            .clone()
+            .or_else(|| self.statement.described())
+    }
 }
 
 /// Where a statement's rows come from.
@@ -752,22 +1116,53 @@ struct Column {
     binary: bool,
 }
 
+/// A batch partly sent: its encoders, kept so that each fetch of a few rows does not encode the
+/// batch again, and the row it is sent up to.
+struct Pending {
+    batch: RecordBatch,
+    encoders: Vec<ColumnEncoder>,
+    row: usize,
+}
+
 /// A statement's rows as they are sent.
 struct Running {
     rows: Rows,
     columns: Option<Vec<Column>>,
-    /// A batch partly sent, and the row it is sent up to.
-    batch: Option<(RecordBatch, usize)>,
+    pending: Option<Pending>,
     sent: u64,
     /// The original statement, for its tag.
     sql: String,
+    shape: Shape,
+    /// The tag of a statement whose tag does not count its rows, such as `SHOW`.
+    tag: Option<String>,
 }
 
-/// What stops a statement: a cancel request, and its timeout.
+impl Running {
+    fn new(rows: Rows, sql: String, shape: Shape) -> Self {
+        Self {
+            rows,
+            columns: None,
+            pending: None,
+            sent: 0,
+            sql,
+            shape,
+            tag: None,
+        }
+    }
+
+    fn tag(&self) -> String {
+        self.tag
+            .clone()
+            .unwrap_or_else(|| self.shape.tag(&self.sql, self.sent))
+    }
+}
+
+/// What stops a statement: a cancel request, its timeout, and the client going away.
 #[derive(Clone)]
 struct Guard {
     token: CancellationToken,
     deadline: Option<Instant>,
+    closed: CancellationToken,
 }
 
 impl Guard {
@@ -780,11 +1175,42 @@ impl Guard {
         };
         tokio::select! {
             biased;
+            () = self.closed.cancelled() => Err(client_gone()),
             () = self.token.cancelled() => Err(PgError::canceled()),
             () = timeout => Err(PgError::timed_out()),
             result = work => result,
         }
     }
+
+    /// Fails if the statement was stopped meanwhile, for work that runs without yielding.
+    fn check(&self) -> Result<(), PgError> {
+        if self.closed.is_cancelled() {
+            Err(client_gone())
+        } else if self.token.is_cancelled() {
+            Err(PgError::canceled())
+        } else if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(PgError::timed_out())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The error of a connection that would keep more than `limit` of `what`.
+fn too_many(what: &str, limit: usize) -> PgError {
+    PgError::new(
+        code::PROGRAM_LIMIT_EXCEEDED,
+        format!("a connection keeps at most {limit} {what}"),
+    )
+    .with_hint("close or deallocate what is no longer used")
+}
+
+/// The error that ends a connection whose client went away.
+fn client_gone() -> PgError {
+    PgError::fatal(code::CONNECTION_FAILURE, "the client closed the connection")
 }
 
 fn is_binary(formats: &[i16], i: usize) -> bool {
@@ -874,6 +1300,8 @@ struct Connection {
     wrote: bool,
     statements: HashMap<String, Arc<Prepared>>,
     portals: HashMap<String, Portal>,
+    /// Cancelled when the client goes away without terminating.
+    closed: CancellationToken,
 }
 
 impl Connection {
@@ -898,7 +1326,14 @@ impl Connection {
             .session_manager()
             .get_or_create_session_context(self.session_id.clone(), self.user.clone())
             .await
-            .map_err(|e| from_status(&Status::internal(e.to_string())))
+            .map_err(|e| {
+                let message = e.to_string();
+                if is_session_closed(None, &message) {
+                    session_closed()
+                } else {
+                    from_status(&Status::internal(message))
+                }
+            })
     }
 
     /// The session's current database, which stands for the schema `public`.
@@ -927,6 +1362,7 @@ impl Connection {
                 .settings
                 .statement_timeout
                 .map(|timeout| Instant::now() + timeout),
+            closed: self.closed.clone(),
         }
     }
 
@@ -943,20 +1379,25 @@ impl Connection {
         let guard = Guard {
             token: CancellationToken::new(),
             deadline: None,
+            closed: self.closed.clone(),
         };
-        let stream = self
-            .server()
-            .execute_sql_responses(self.session_id.clone(), self.user.clone(), sql, None)
-            .await
-            .map_err(|status| from_status(&status))?;
+        let stream = guard
+            .run(async {
+                self.server()
+                    .execute_sql_responses(self.session_id.clone(), self.user.clone(), sql, None)
+                    .await
+                    .map_err(|status| from_status(&status))
+            })
+            .await?;
         let mut rows = Rows::spark(stream);
         while rows.next(&guard).await?.is_some() {}
         Ok(())
     }
 
-    /// Tells the client it is in, after its authentication.
+    /// Tells the client it is in, after its authentication: in the database it named, with the
+    /// settings it gave, which must all be valid.
     async fn begin(&mut self, startup: &StartupParams, secret: i32) -> Result<(), PgError> {
-        let mut unknown = Vec::new();
+        let mut settings = Vec::new();
         for (name, value) in &startup.params {
             match name.as_str() {
                 "user" | "database" | "replication" => {}
@@ -966,28 +1407,31 @@ impl Connection {
                     while let Some(word) = words.next() {
                         let setting = if word == "-c" {
                             words.next().unwrap_or_default()
+                        } else if let Some(setting) =
+                            word.strip_prefix("-c").or_else(|| word.strip_prefix("--"))
+                        {
+                            setting
                         } else {
-                            word.strip_prefix("-c")
-                                .or_else(|| word.strip_prefix("--"))
-                                .unwrap_or_default()
+                            return Err(PgError::fatal(
+                                code::PROTOCOL_VIOLATION,
+                                format!("invalid command-line argument for server process: {word}"),
+                            ));
                         };
-                        if let Some((name, value)) = setting.split_once('=') {
-                            let _ = self
-                                .apply_setting(&name.replace('-', "_"), Some(value))
-                                .await;
-                        }
+                        let Some((name, value)) = setting.split_once('=') else {
+                            return Err(PgError::fatal(
+                                code::SYNTAX_ERROR,
+                                format!("--{setting} requires a value"),
+                            ));
+                        };
+                        settings.push((name.replace('-', "_"), value.to_string()));
                     }
                 }
-                name if name.starts_with("_pq_.") => unknown.push(name.to_string()),
-                name => {
-                    let _ = self.apply_setting(name, Some(value)).await;
-                }
+                name if name.starts_with("_pq_.") => {}
+                name => settings.push((name.to_string(), value.clone())),
             }
         }
-        self.out.buf.clear();
-        if startup.minor > 0 || !unknown.is_empty() {
-            self.out.negotiate_protocol_version(0, &unknown);
-        }
+        // The database comes first, so that a `search_path` among the settings is the last word
+        // on the session's database, as it is on what `SHOW search_path` reports.
         if let Some(database) = &startup.database
             && !database.is_empty()
             && !DEFAULT_DATABASES.contains(&database.as_str())
@@ -995,15 +1439,29 @@ impl Connection {
             let used = self
                 .run_internal(format!("USE {}", quote_identifier(database)))
                 .await;
-            // libpq names the user's database when the client names none, which Lakeserve
-            // seldom has: the session stays in its default database then.
-            if used.is_err() && *database != startup.user {
-                return Err(PgError::fatal(
-                    code::INVALID_CATALOG_NAME,
-                    format!("database \"{database}\" does not exist"),
-                ));
+            match used {
+                Ok(()) => {}
+                Err(error) if error.severity == Severity::Fatal => return Err(error),
+                // libpq names the user's database when the client names none, which Lakeserve
+                // seldom has: the session stays in its default database then.
+                Err(_) if *database == startup.user => {}
+                Err(_) => {
+                    return Err(PgError::fatal(
+                        code::INVALID_CATALOG_NAME,
+                        format!("database \"{database}\" does not exist"),
+                    ));
+                }
             }
         }
+        for (name, value) in &settings {
+            if let Err(error) = self.apply_setting(name, Some(value)).await {
+                return Err(PgError {
+                    severity: Severity::Fatal,
+                    ..error
+                });
+            }
+        }
+        self.out.buf.clear();
         self.out.authentication(0, &[]);
         for (name, value) in self.settings.reported() {
             self.out.parameter_status(name, &value);
@@ -1034,14 +1492,49 @@ impl Connection {
         Ok(())
     }
 
-    async fn run<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> Result<(), PgError> {
+    /// How long the connection may wait for its client's next message, as PostgreSQL's
+    /// `idle_session_timeout` and `idle_in_transaction_session_timeout`.
+    fn idle_timeout(&self) -> Option<(Duration, PgError)> {
+        let (setting, error) = match self.transaction {
+            Transaction::Idle => (
+                "idle_session_timeout",
+                PgError::fatal(
+                    code::IDLE_SESSION_TIMEOUT,
+                    "terminating connection due to idle-session timeout",
+                ),
+            ),
+            Transaction::Block | Transaction::Failed => (
+                "idle_in_transaction_session_timeout",
+                PgError::fatal(
+                    code::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+                    "terminating connection due to idle-in-transaction timeout",
+                ),
+            ),
+        };
+        let timeout = parse_duration_ms(self.settings.get(setting)?).ok()?;
+        (!timeout.is_zero()).then_some((timeout, error))
+    }
+
+    async fn run(
+        &mut self,
+        inbox: &mut mpsc::Receiver<Result<Incoming, PgError>>,
+    ) -> Result<(), PgError> {
         // After an error in the extended protocol, messages are skipped until `Sync`.
         let mut skipping = false;
         loop {
-            let Some((tag, body)) = read_message(reader).await? else {
+            let next = match self.idle_timeout() {
+                Some((timeout, error)) => match tokio::time::timeout(timeout, inbox.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => return Err(error),
+                },
+                None => inbox.recv().await,
+            };
+            // A client that went away has its pipelined messages dropped with it.
+            let Some(incoming) = next.filter(|_| !self.closed.is_cancelled()) else {
                 return Ok(());
             };
-            let message = parse_frontend(tag, body)?;
+            let incoming = incoming?;
+            let message = parse_frontend(incoming.tag, incoming.body.clone())?;
             match message {
                 Frontend::Terminate => return Ok(()),
                 Frontend::Sync => {
@@ -1052,21 +1545,30 @@ impl Connection {
                     self.out.ready_for_query(self.transaction.status());
                     self.flush().await?;
                 }
+                // What follows an error in the extended protocol is discarded up to its `Sync`,
+                // a simple query and a function call among it.
+                _ if skipping => {}
                 Frontend::Flush => self.flush().await?,
                 Frontend::Query(sql) => {
-                    skipping = false;
                     self.simple_query(&sql).await?;
                     self.out.ready_for_query(self.transaction.status());
                     self.flush().await?;
                 }
-                _ if skipping => {}
+                Frontend::FunctionCall => {
+                    // A cycle of its own, as libpq's `PQfn` waits for `ReadyForQuery`.
+                    self.fail(&PgError::unsupported(
+                        "the function call protocol is not supported by Lakeserve",
+                    ));
+                    self.out.ready_for_query(self.transaction.status());
+                    self.flush().await?;
+                }
                 Frontend::Password => {
                     return Err(PgError::protocol("unexpected password message"));
                 }
                 Frontend::CopyData | Frontend::CopyDone | Frontend::CopyFail => {}
                 message => {
                     if let Err(error) = self.extended(message).await {
-                        if error.severity == crate::error::Severity::Fatal {
+                        if error.severity == Severity::Fatal {
                             return Err(error);
                         }
                         self.fail(&error);
@@ -1074,6 +1576,8 @@ impl Connection {
                     }
                 }
             }
+            drop(incoming);
+            self.flush_if_full().await?;
         }
     }
 
@@ -1085,7 +1589,31 @@ impl Connection {
         }
     }
 
+    /// The shape of `statement` of Lakeserve's, translated with nulls for its parameters.
+    async fn shape_of(&self, statement: &str) -> Shape {
+        let Ok(database) = self.database().await else {
+            return Shape::of_keyword(statement);
+        };
+        match translate(statement, &Literals(vec![]), &database) {
+            Ok(translation) => Shape::of(&translation.sql, statement),
+            Err(_) => Shape::of_keyword(statement),
+        }
+    }
+
     async fn simple_query(&mut self, sql: &str) -> Result<(), PgError> {
+        // A simple query ends the unnamed statement and portal, as PostgreSQL's does.
+        self.statements.remove("");
+        self.portals.remove("");
+        let result = self.simple_statements(sql).await;
+        // Outside a transaction block a simple query runs in a transaction of its own, whose
+        // end closes the portals.
+        if self.transaction == Transaction::Idle {
+            self.portals.clear();
+        }
+        result
+    }
+
+    async fn simple_statements(&mut self, sql: &str) -> Result<(), PgError> {
         let statements = match crate::lexer::split_statements(sql) {
             Ok(statements) => statements,
             Err(error) => {
@@ -1097,46 +1625,45 @@ impl Connection {
             self.out.empty_query_response();
             return Ok(());
         }
-        // Several statements in one query run in one implicit transaction in PostgreSQL;
-        // Lakeserve commits each write on its own, so only one of them may write.
-        let writes = statements.iter().filter(|s| is_write(s)).count();
-        if statements.len() > 1 && writes > 1 && self.transaction != Transaction::Failed {
-            self.fail(
-                &PgError::unsupported(
-                    "several writes in one query: Lakeserve commits each write on its own",
-                )
-                .with_hint("send each write as a query of its own"),
-            );
-            return Ok(());
-        }
-        for statement in statements {
-            let kind = match classify(statement) {
-                Ok(Kind::Empty) => continue,
-                Ok(kind) => kind,
+        let mut kinds = Vec::with_capacity(statements.len());
+        for statement in &statements {
+            match classify(statement) {
+                Ok(Kind::Empty) => {}
+                Ok(kind) => kinds.push((*statement, kind)),
                 Err(error) => {
                     self.fail(&error);
                     return Ok(());
                 }
-            };
-            let prepared = Arc::new(Prepared {
-                sql: statement.to_string(),
-                kind,
-                param_types: vec![],
-            });
-            let mut portal = Portal {
-                statement: prepared,
-                params: vec![],
-                formats: vec![],
-                described: None,
-                running: None,
-                done: false,
-            };
+            }
+        }
+        // Several statements in one query run in one implicit transaction in PostgreSQL;
+        // Lakeserve commits each write on its own, so only one of them may write.
+        if kinds.len() > 1 && self.transaction != Transaction::Failed {
+            let mut writes = 0;
+            for (statement, kind) in &kinds {
+                if matches!(kind, Kind::Lakeserve) && self.shape_of(statement).await.is_write() {
+                    writes += 1;
+                }
+            }
+            if writes > 1 {
+                self.fail(
+                    &PgError::unsupported(
+                        "several writes in one query: Lakeserve commits each write on its own",
+                    )
+                    .with_hint("send each write as a query of its own"),
+                );
+                return Ok(());
+            }
+        }
+        for (statement, kind) in kinds {
+            let prepared = Arc::new(Prepared::new(statement.to_string(), kind, vec![]));
+            let mut portal = Portal::new(prepared, vec![], vec![]);
             let guard = self.guard();
             let result = self.execute(&mut portal, 0, true, &guard).await;
             self.unguard();
             match result {
                 Ok(_) => {}
-                Err(error) if error.severity == crate::error::Severity::Fatal => return Err(error),
+                Err(error) if error.severity == Severity::Fatal => return Err(error),
                 Err(error) => {
                     self.fail(&error);
                     return Ok(());
@@ -1156,26 +1683,15 @@ impl Connection {
                         format!("prepared statement \"{name}\" already exists"),
                     ));
                 }
-                let statements = crate::lexer::split_statements(&query)?;
-                if statements.iter().filter(|s| !s.trim().is_empty()).count() > 1 {
-                    return Err(PgError::syntax(
-                        "cannot insert multiple commands into a prepared statement",
-                    ));
+                if !name.is_empty() && self.statements.len() >= MAX_STATEMENTS {
+                    return Err(too_many("prepared statements", MAX_STATEMENTS));
                 }
-                let kind = classify(&query)?;
-                let param_types = self.param_types(&query, &kind, &types).await?;
-                if let Kind::Lakeserve = kind {
-                    let literals = null_literals(&param_types);
-                    translate(&query, &literals, &self.database().await?)?;
-                }
-                self.statements.insert(
-                    name,
-                    Arc::new(Prepared {
-                        sql: query,
-                        kind,
-                        param_types,
-                    }),
-                );
+                // Planning what a statement's parameters are can read tables: it is stopped as
+                // a statement is.
+                let guard = self.guard();
+                let prepared = guard.run(self.prepare(&query, &types)).await;
+                self.unguard();
+                self.statements.insert(name, Arc::new(prepared?));
                 self.out.parse_complete();
             }
             Frontend::Bind {
@@ -1186,6 +1702,15 @@ impl Connection {
                 result_formats,
             } => {
                 let prepared = self.statement(&statement)?;
+                if !portal.is_empty() && self.portals.contains_key(&portal) {
+                    return Err(PgError::new(
+                        code::DUPLICATE_CURSOR,
+                        format!("portal \"{portal}\" already exists"),
+                    ));
+                }
+                if !self.portals.contains_key(&portal) && self.portals.len() >= MAX_PORTALS {
+                    return Err(too_many("open portals", MAX_PORTALS));
+                }
                 if params.len() != prepared.param_types.len() {
                     return Err(PgError::new(
                         code::PROTOCOL_VIOLATION,
@@ -1206,6 +1731,16 @@ impl Connection {
                         ),
                     ));
                 }
+                if let Some(format) = param_formats
+                    .iter()
+                    .chain(&result_formats)
+                    .find(|f| !matches!(f, 0 | 1))
+                {
+                    return Err(PgError::new(
+                        code::INVALID_PARAMETER_VALUE,
+                        format!("unsupported format code: {format}"),
+                    ));
+                }
                 let values = params
                     .iter()
                     .enumerate()
@@ -1221,17 +1756,8 @@ impl Connection {
                 if self.transaction == Transaction::Failed && !is_transaction_end(&prepared.kind) {
                     return Err(aborted());
                 }
-                self.portals.insert(
-                    portal,
-                    Portal {
-                        statement: prepared,
-                        params: values,
-                        formats: result_formats,
-                        described: None,
-                        running: None,
-                        done: false,
-                    },
-                );
+                self.portals
+                    .insert(portal, Portal::new(prepared, values, result_formats));
                 self.out.bind_complete();
             }
             Frontend::Describe {
@@ -1239,13 +1765,20 @@ impl Connection {
                 name,
             } => {
                 let prepared = self.statement(&name)?;
-                self.out.parameter_description(&prepared.param_types);
                 let literals = null_literals(&prepared.param_types);
-                let schema = self.describe(&prepared, &literals).await?;
-                match schema {
-                    Some(schema) => self.out.row_description(&fields_of(&schema, &[])),
+                let guard = self.guard();
+                let schema = guard.run(self.describe(&prepared, &literals, &guard)).await;
+                self.unguard();
+                let schema = schema?;
+                self.out.parameter_description(&prepared.param_types);
+                match &schema {
+                    Some(schema) => self.out.row_description(&fields_of(schema, &[])),
                     None => self.out.no_data(),
                 }
+                *prepared
+                    .described
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(schema);
             }
             Frontend::Describe { portal: true, name } => {
                 let mut portal = self.portals.remove(&name).ok_or_else(|| {
@@ -1254,15 +1787,26 @@ impl Connection {
                         format!("portal \"{name}\" does not exist"),
                     )
                 })?;
-                let schema = match &portal.described {
-                    Some(schema) => Ok(schema.clone()),
+                let schema = match portal.described() {
+                    Some(schema) => Ok(schema),
                     None => {
                         let literals =
                             Literals(literals_of(&portal.params, &portal.statement.param_types));
                         let statement = Arc::clone(&portal.statement);
-                        self.describe(&statement, &literals).await
+                        let guard = self.guard();
+                        let schema = guard
+                            .run(self.describe(&statement, &literals, &guard))
+                            .await;
+                        self.unguard();
+                        schema
                     }
                 };
+                let schema = schema.and_then(|schema| {
+                    if let Some(schema) = &schema {
+                        check_formats(&portal.formats, schema.fields().len())?;
+                    }
+                    Ok(schema)
+                });
                 let schema = match schema {
                     Ok(schema) => schema,
                     Err(error) => {
@@ -1297,7 +1841,10 @@ impl Connection {
                     portal.running = None;
                     portal.done = true;
                 }
-                self.portals.insert(name, portal);
+                // A portal that ended its transaction block is closed with the others then.
+                if result.is_err() || !self.ended_transaction(&portal) {
+                    self.portals.insert(name, portal);
+                }
                 result?;
             }
             Frontend::Close { portal, name } => {
@@ -1308,12 +1855,36 @@ impl Connection {
                 }
                 self.out.close_complete();
             }
-            Frontend::FunctionCall => {
-                return Err(PgError::unsupported("the function call protocol"));
-            }
             _ => return Err(PgError::protocol("unexpected message")),
         }
         Ok(())
+    }
+
+    /// Whether `portal` ran the end of a transaction block, which closes the portals.
+    fn ended_transaction(&self, portal: &Portal) -> bool {
+        matches!(
+            portal.statement.kind,
+            Kind::Session(SessionCommand::Commit | SessionCommand::Rollback)
+        ) && self.transaction == Transaction::Idle
+    }
+
+    /// The statement `query` that a `Parse` names, with the parameter types the client `given`.
+    async fn prepare(&self, query: &str, given: &[u32]) -> Result<Prepared, PgError> {
+        let statements = crate::lexer::split_statements(query)?;
+        let mut statements = statements.into_iter().filter(|s| !s.trim().is_empty());
+        let query = statements.next().unwrap_or_default();
+        if statements.next().is_some() {
+            return Err(PgError::syntax(
+                "cannot insert multiple commands into a prepared statement",
+            ));
+        }
+        let kind = classify(query)?;
+        let param_types = self.param_types(query, &kind, given).await?;
+        if let Kind::Lakeserve = kind {
+            let literals = null_literals(&param_types);
+            translate(query, &literals, &self.database().await?)?;
+        }
+        Ok(Prepared::new(query.to_string(), kind, param_types))
     }
 
     fn statement(&self, name: &str) -> Result<Arc<Prepared>, PgError> {
@@ -1355,7 +1926,7 @@ impl Connection {
         kind: &Kind,
         given: &[u32],
     ) -> Result<Vec<u32>, PgError> {
-        let count = param_count(sql).max(given.len());
+        let count = param_count(sql)?.max(given.len());
         let mut types = vec![0u32; count];
         types[..given.len()].copy_from_slice(given);
         if types.iter().all(|t| *t != 0) {
@@ -1452,12 +2023,14 @@ impl Connection {
         Ok(types)
     }
 
-    /// The rows that `statement` returns with `literals` for its parameters, without
-    /// running it if it can be told otherwise.
+    /// The rows that `statement` returns with `literals` for its parameters, never by running
+    /// what could change anything or take as long as running it: a query is planned, and only
+    /// a command that lists something runs.
     async fn describe(
-        &mut self,
+        &self,
         statement: &Prepared,
         literals: &Literals,
+        guard: &Guard,
     ) -> Result<Option<SchemaRef>, PgError> {
         match &statement.kind {
             Kind::Empty => Ok(None),
@@ -1465,54 +2038,51 @@ impl Connection {
                 .map(|names| text_schema(&names.iter().map(String::as_str).collect::<Vec<_>>()))),
             Kind::Catalog => {
                 let described = match self.plan_catalog(&statement.sql).await {
-                    Ok(query) => query.describe(param_count(&statement.sql)),
+                    Ok(query) => query.describe(param_count(&statement.sql)?),
                     Err(error) => Err(error),
                 };
                 match described {
                     Ok(schema) => Ok(Some(schema)),
                     Err(error) if error.code == code::UNDEFINED_TABLE => {
-                        let fallback = Prepared {
-                            sql: statement.sql.clone(),
-                            kind: Kind::Lakeserve,
-                            param_types: statement.param_types.clone(),
-                        };
-                        Box::pin(self.describe(&fallback, literals)).await
+                        let fallback = Prepared::new(
+                            statement.sql.clone(),
+                            Kind::Lakeserve,
+                            statement.param_types.clone(),
+                        );
+                        Box::pin(self.describe(&fallback, literals, guard)).await
                     }
                     Err(error) => Err(error),
                 }
             }
             Kind::Lakeserve => {
-                if !returns_rows(&statement.sql) {
-                    return Ok(None);
-                }
                 let database = self.database().await?;
                 let translation = translate(&statement.sql, literals, &database)?;
-                if is_query(&statement.sql) {
-                    return self
+                match Shape::of(&translation.sql, &statement.sql) {
+                    Shape::Query => self
                         .server()
                         .describe_sql(self.session_id.clone(), self.user.clone(), translation.sql)
                         .await
-                        .map_err(|status| from_status(&status));
+                        .map_err(|status| from_status(&status)),
+                    // `EXPLAIN` answers its plan as one column of text, and `EXPLAIN ANALYZE`
+                    // runs what it explains: neither is run to be described.
+                    Shape::Explain => Ok(Some(text_schema(&["plan"]))),
+                    // A command that lists something tells its rows only by running; it changes
+                    // nothing.
+                    Shape::Listing => {
+                        let stream = self
+                            .server()
+                            .execute_sql_responses(
+                                self.session_id.clone(),
+                                self.user.clone(),
+                                translation.sql,
+                                guard.deadline,
+                            )
+                            .await
+                            .map_err(|status| from_status(&status))?;
+                        Rows::spark(stream).schema(guard).await
+                    }
+                    Shape::Write(_) | Shape::Command => Ok(None),
                 }
-                // A command that lists something, as `SHOW TABLES`, tells its rows only by
-                // running; it changes nothing.
-                let guard = self.guard();
-                let result = async {
-                    let stream = self
-                        .server()
-                        .execute_sql_responses(
-                            self.session_id.clone(),
-                            self.user.clone(),
-                            translation.sql,
-                            guard.deadline,
-                        )
-                        .await
-                        .map_err(|status| from_status(&status))?;
-                    Rows::spark(stream).schema(&guard).await
-                }
-                .await;
-                self.unguard();
-                result
             }
         }
     }
@@ -1535,28 +2105,36 @@ impl Connection {
             return Ok(false);
         }
         if portal.running.is_none() {
-            let rows = match &statement.kind {
+            let running = match &statement.kind {
                 Kind::Empty => {
                     self.out.empty_query_response();
                     return Ok(false);
                 }
-                Kind::Session(command) => {
-                    let tag = self
-                        .session_command(command, describe, &portal.formats)
-                        .await?;
-                    self.out.command_complete(&tag);
-                    return Ok(false);
-                }
+                Kind::Session(command) => match guard.run(self.session_command(command)).await? {
+                    SessionOutcome::Done(tag) => {
+                        self.out.command_complete(&tag);
+                        return Ok(false);
+                    }
+                    SessionOutcome::Rows(running) => running,
+                },
                 Kind::Catalog => {
-                    let result = match self.plan_catalog(&statement.sql).await {
-                        Ok(query) => query.run(&portal.params),
-                        Err(error) => Err(error),
-                    };
+                    let result = guard
+                        .run(async {
+                            let query = self.plan_catalog(&statement.sql).await?;
+                            let result = query.run(&portal.params);
+                            guard.check()?;
+                            result
+                        })
+                        .await;
                     match result {
-                        Ok((schema, batches)) => Rows::batches(schema, batches),
+                        Ok((schema, batches)) => Running::new(
+                            Rows::batches(schema, batches),
+                            statement.sql.clone(),
+                            Shape::Query,
+                        ),
                         Err(error) if error.code == code::UNDEFINED_TABLE => {
                             match self.start_lakeserve(&statement, portal, guard).await? {
-                                Some(rows) => rows,
+                                Some(running) => running,
                                 None => return Ok(false),
                             }
                         }
@@ -1564,24 +2142,16 @@ impl Connection {
                     }
                 }
                 Kind::Lakeserve => match self.start_lakeserve(&statement, portal, guard).await? {
-                    Some(rows) => rows,
+                    Some(running) => running,
                     None => return Ok(false),
                 },
             };
-            portal.running = Some(Running {
-                rows,
-                columns: None,
-                batch: None,
-                sent: 0,
-                sql: statement.sql.clone(),
-            });
+            portal.running = Some(running);
         }
         self.send_portal(portal, &statement, max, describe, guard)
             .await
     }
 
-    /// Starts `statement` in Lakeserve: its rows, or `None` if it is a command, which has run
-    /// to its end and been completed.
     /// The Spark types that the string literals of `INSERT ... VALUES` are cast to, from the
     /// columns they are written to, by token index: PostgreSQL types a quoted value from its
     /// column, where Spark does not write a string into a column of another type.
@@ -1624,14 +2194,25 @@ impl Connection {
             .collect())
     }
 
+    /// Starts `statement` in Lakeserve: its rows, or `None` if it is a command, which has run
+    /// to its end and been completed.
     async fn start_lakeserve(
         &mut self,
         statement: &Prepared,
         portal: &Portal,
         guard: &Guard,
-    ) -> Result<Option<Rows>, PgError> {
+    ) -> Result<Option<Running>, PgError> {
         let sql = &statement.sql;
-        if is_write(sql) && self.transaction == Transaction::Block {
+        let literals = Literals(literals_of(&portal.params, &statement.param_types));
+        let translation = guard
+            .run(async {
+                let database = self.database().await?;
+                let casts = self.insert_casts(sql, &database).await?;
+                translate_with_casts(sql, &literals, &database, &casts)
+            })
+            .await?;
+        let shape = Shape::of(&translation.sql, sql);
+        if shape.is_write() && self.transaction == Transaction::Block {
             if self.wrote {
                 return Err(PgError::unsupported(
                     "a second write in a transaction block: Lakeserve commits each write on its own, so a transaction can hold one write",
@@ -1640,10 +2221,6 @@ impl Connection {
             }
             self.wrote = true;
         }
-        let literals = Literals(literals_of(&portal.params, &statement.param_types));
-        let database = self.database().await?;
-        let casts = self.insert_casts(sql, &database).await?;
-        let translation = translate_with_casts(sql, &literals, &database, &casts)?;
         for notice in &translation.notices {
             self.out.error(notice);
         }
@@ -1661,16 +2238,17 @@ impl Connection {
             })
             .await?;
         let mut rows = Rows::spark(stream);
-        if !returns_rows(sql) {
+        if !shape.returns_rows() {
             while rows.next(guard).await?.is_some() {}
             let count = insert_values_rows(sql).unwrap_or(0);
-            self.out.command_complete(&command_tag(sql, count));
+            self.out.command_complete(&shape.tag(sql, count));
             return Ok(None);
         }
-        Ok(Some(rows))
+        Ok(Some(Running::new(rows, sql.clone(), shape)))
     }
 
-    /// Sends the rows of a running portal, after their description if `describe`.
+    /// Sends the rows of a running portal, after their description if `describe`. Rows that
+    /// differ from what a `Describe` told the client fail before any of them is sent.
     async fn send_portal(
         &mut self,
         portal: &mut Portal,
@@ -1683,24 +2261,39 @@ impl Connection {
             return Ok(false);
         };
         if running.columns.is_none() {
-            let schema = match &portal.described {
-                Some(schema) => schema.clone(),
-                None => running.rows.schema(guard).await?,
-            };
-            let schema = match schema {
+            let described = portal.described();
+            let schema = match running.rows.schema(guard).await? {
                 Some(schema) => Some(schema),
-                // A query with no rows may send no schema: Lakeserve tells it.
-                None if is_query(&running.sql) => {
-                    let literals = Literals(literals_of(&portal.params, &statement.param_types));
-                    let translation = translate(&running.sql, &literals, &self.database().await?)?;
-                    self.server()
-                        .describe_sql(self.session_id.clone(), self.user.clone(), translation.sql)
-                        .await
-                        .map_err(|status| from_status(&status))?
-                }
-                None => None,
+                None => match &described {
+                    Some(schema) => schema.clone(),
+                    // A query with no rows may send no schema: Lakeserve tells it.
+                    None if running.shape == Shape::Query => {
+                        let literals =
+                            Literals(literals_of(&portal.params, &statement.param_types));
+                        let sql = running.sql.clone();
+                        guard
+                            .run(async {
+                                let translation =
+                                    translate(&sql, &literals, &self.database().await?)?;
+                                self.server()
+                                    .describe_sql(
+                                        self.session_id.clone(),
+                                        self.user.clone(),
+                                        translation.sql,
+                                    )
+                                    .await
+                                    .map_err(|status| from_status(&status))
+                            })
+                            .await?
+                    }
+                    None => None,
+                },
             };
+            if let Some(described) = &described {
+                check_unchanged(described.as_ref(), schema.as_ref())?;
+            }
             if let Some(schema) = &schema {
+                check_formats(&portal.formats, schema.fields().len())?;
                 if describe {
                     self.out
                         .row_description(&fields_of(schema, &portal.formats));
@@ -1716,8 +2309,7 @@ impl Connection {
             portal.running = Some(running);
             return Ok(true);
         }
-        self.out
-            .command_complete(&command_tag(&running.sql, running.sent));
+        self.out.command_complete(&running.tag());
         Ok(false)
     }
 
@@ -1739,30 +2331,46 @@ impl Connection {
                 // still suspends, as PostgreSQL's does.
                 return Ok(true);
             }
-            let (batch, offset) = match running.batch.take() {
+            let Pending {
+                batch,
+                encoders,
+                row: offset,
+            } = match running.pending.take() {
                 Some(pending) => pending,
-                None => match running.rows.next(guard).await? {
-                    Some(batch) => (batch, 0),
-                    None => return Ok(false),
-                },
+                None => {
+                    let Some(batch) = running.rows.next(guard).await? else {
+                        return Ok(false);
+                    };
+                    if batch.num_columns() != columns.len() {
+                        return Err(PgError::internal(format!(
+                            "a result has {} columns where {} were described",
+                            batch.num_columns(),
+                            columns.len()
+                        )));
+                    }
+                    let schema = batch.schema();
+                    let encoders = batch
+                        .columns()
+                        .iter()
+                        .zip(schema.fields())
+                        .zip(&columns)
+                        .map(|((array, field), column)| {
+                            ColumnEncoder::try_new(
+                                field,
+                                array,
+                                column.oid,
+                                column.binary,
+                                &context,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Pending {
+                        batch,
+                        encoders,
+                        row: 0,
+                    }
+                }
             };
-            if batch.num_columns() != columns.len() {
-                return Err(PgError::internal(format!(
-                    "a result has {} columns where {} were described",
-                    batch.num_columns(),
-                    columns.len()
-                )));
-            }
-            let schema = batch.schema();
-            let encoders = batch
-                .columns()
-                .iter()
-                .zip(schema.fields())
-                .zip(&columns)
-                .map(|((array, field), column)| {
-                    ColumnEncoder::try_new(field, array, column.oid, column.binary, &context)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
             let end = if max == 0 {
                 batch.num_rows()
             } else {
@@ -1775,7 +2383,11 @@ impl Connection {
                         self.out.put_null();
                     } else {
                         let value = self.out.begin_value();
-                        encoder.write(row, &mut self.out.buf)?;
+                        if let Err(error) = encoder.write(row, &mut self.out.buf) {
+                            // The row is taken back, so that the error follows whole messages.
+                            self.out.abandon_data_row(at);
+                            return Err(error);
+                        }
                         self.out.end_value(value);
                     }
                 }
@@ -1787,18 +2399,20 @@ impl Connection {
             sent += end - offset;
             running.sent += (end - offset) as u64;
             if end < batch.num_rows() {
-                running.batch = Some((batch, end));
+                running.pending = Some(Pending {
+                    batch,
+                    encoders,
+                    row: end,
+                });
             }
         }
     }
 
-    /// Runs a session command and sends its rows: its tag.
+    /// Runs a session command: its tag, or the rows it shows.
     async fn session_command(
         &mut self,
         command: &SessionCommand,
-        describe: bool,
-        formats: &[i16],
-    ) -> Result<String, PgError> {
+    ) -> Result<SessionOutcome, PgError> {
         let tag = command.tag().to_string();
         match command {
             SessionCommand::Set { name, value } => {
@@ -1814,7 +2428,7 @@ impl Connection {
                     )
                 })?;
                 let column = name.to_ascii_lowercase();
-                self.text_rows(&[column.as_str()], vec![vec![value]], describe, formats);
+                return text_rows(&[column.as_str()], vec![vec![value]], tag);
             }
             SessionCommand::ShowAll => {
                 let rows = self
@@ -1825,7 +2439,7 @@ impl Connection {
                         vec![name.to_string(), value, description.to_string()]
                     })
                     .collect();
-                self.text_rows(&["name", "setting", "description"], rows, describe, formats);
+                return text_rows(&["name", "setting", "description"], rows, tag);
             }
             SessionCommand::Begin => {
                 if self.transaction != Transaction::Idle {
@@ -1850,8 +2464,10 @@ impl Connection {
                 }
                 self.transaction = Transaction::Idle;
                 self.wrote = false;
+                // The end of a transaction closes its portals, as their cursors end with it.
+                self.portals.clear();
                 if failed {
-                    return Ok("ROLLBACK".to_string());
+                    return Ok(SessionOutcome::Done("ROLLBACK".to_string()));
                 }
             }
             SessionCommand::Savepoint | SessionCommand::Release | SessionCommand::RollbackTo => {
@@ -1861,9 +2477,12 @@ impl Connection {
                         format!("{tag} can only be used in transaction blocks"),
                     ));
                 }
-                if matches!(command, SessionCommand::RollbackTo) {
-                    self.transaction = Transaction::Block;
-                }
+                // Lakeserve commits each write as it runs, so there is nothing a savepoint could
+                // roll back to: one that pretended to would keep what its client undid.
+                return Err(PgError::unsupported(
+                    "savepoints are not supported by Lakeserve, which commits each write as it runs",
+                )
+                .with_hint("end the transaction with COMMIT or ROLLBACK instead"));
             }
             SessionCommand::SetTransaction => {}
             SessionCommand::Discard => {
@@ -1882,7 +2501,7 @@ impl Connection {
                 None => self.statements.clear(),
             },
         }
-        Ok(tag)
+        Ok(SessionOutcome::Done(tag))
     }
 
     /// Resets every setting to its default.
@@ -1893,36 +2512,84 @@ impl Connection {
         }
         Ok(())
     }
+}
 
-    fn text_rows(
-        &mut self,
-        names: &[&str],
-        rows: Vec<Vec<String>>,
-        describe: bool,
-        formats: &[i16],
-    ) {
-        if describe {
-            let schema = text_schema(names);
-            self.out.row_description(&fields_of(&schema, formats));
-        }
-        for row in rows {
-            let at = self.out.begin_data_row(row.len());
-            for value in row {
-                let start = self.out.begin_value();
-                self.out.buf.extend_from_slice(value.as_bytes());
-                self.out.end_value(start);
-            }
-            self.out.end_data_row(at);
-        }
+/// What a session command did: completed with its tag, or showed rows.
+enum SessionOutcome {
+    Done(String),
+    Rows(Running),
+}
+
+/// The text rows of a session command, under columns `names`, which complete with `tag`.
+fn text_rows(
+    names: &[&str],
+    rows: Vec<Vec<String>>,
+    tag: String,
+) -> Result<SessionOutcome, PgError> {
+    let schema = text_schema(names);
+    let columns = (0..names.len())
+        .map(|i| {
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|row| row[i].as_str()),
+            )) as ArrayRef
+        })
+        .collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+    let mut running = Running::new(
+        Rows::batches(schema, vec![batch]),
+        String::new(),
+        Shape::Listing,
+    );
+    running.tag = Some(tag);
+    Ok(SessionOutcome::Rows(running))
+}
+
+/// Fails if the rows of `schema` differ in their types from the rows that a `Describe` told the
+/// client of, `described`: the client would decode them by the types it was told.
+fn check_unchanged(
+    described: Option<&SchemaRef>,
+    schema: Option<&SchemaRef>,
+) -> Result<(), PgError> {
+    let types = |schema: Option<&SchemaRef>| -> Vec<u32> {
+        schema
+            .map(|schema| {
+                schema
+                    .fields()
+                    .iter()
+                    .map(|field| pg_type_of(field).0)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if types(described) == types(schema) {
+        Ok(())
+    } else {
+        Err(
+            PgError::unsupported("cached plan must not change result type").with_hint(
+                "prepare the statement again: what it reads changed since it was described",
+            ),
+        )
     }
+}
+
+/// Fails unless `formats` gives one format for every column of `columns`, or one for all.
+fn check_formats(formats: &[i16], columns: usize) -> Result<(), PgError> {
+    if formats.len() > 1 && formats.len() != columns {
+        return Err(PgError::new(
+            code::PROTOCOL_VIOLATION,
+            format!(
+                "bind message has {} result formats but query has {columns} columns",
+                formats.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn is_transaction_end(kind: &Kind) -> bool {
     matches!(
         kind,
-        Kind::Session(
-            SessionCommand::Commit | SessionCommand::Rollback | SessionCommand::RollbackTo
-        )
+        Kind::Session(SessionCommand::Commit | SessionCommand::Rollback)
     )
 }
 
@@ -1952,6 +2619,7 @@ fn literals_of(values: &[Value], types: &[u32]) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1965,8 +2633,102 @@ mod tests {
 
     #[test]
     fn parameters_are_counted_by_their_largest_number() {
-        assert_eq!(param_count("SELECT $1, $3"), 3);
-        assert_eq!(param_count("SELECT '$1'"), 0);
+        assert_eq!(param_count("SELECT $1, $3").unwrap(), 3);
+        assert_eq!(param_count("SELECT '$1'").unwrap(), 0);
+    }
+
+    #[test]
+    fn parameter_numbers_past_the_protocol_s_count_are_refused() {
+        assert_eq!(param_count("SELECT $65535").unwrap(), 65_535);
+        for sql in [
+            "SELECT $0",
+            "SELECT $65536",
+            "SELECT $4294967296",
+            "SELECT $99999999999999999999999",
+        ] {
+            let error = param_count(sql).unwrap_err();
+            assert_eq!(error.code, code::UNDEFINED_PARAMETER, "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_are_told_by_how_lakeserve_parses_them() {
+        let shape = |sql: &str| Shape::of(sql, sql);
+        assert_eq!(
+            shape("WITH src AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM src"),
+            Shape::Write(WriteKind::Insert)
+        );
+        assert_eq!(shape("(SELECT 1) UNION (SELECT 2)"), Shape::Query);
+        assert_eq!(shape("WITH x AS (SELECT 1) SELECT * FROM x"), Shape::Query);
+        assert_eq!(shape("EXPLAIN SELECT 1"), Shape::Explain);
+        assert_eq!(shape("SHOW TABLES"), Shape::Listing);
+        assert_eq!(
+            shape("CREATE TABLE t (a INT)"),
+            Shape::Write(WriteKind::Other)
+        );
+        assert_eq!(
+            shape("DELETE FROM t WHERE a = 1"),
+            Shape::Write(WriteKind::Delete)
+        );
+        assert_eq!(shape("USE analytics"), Shape::Command);
+        // What does not parse is told by its first word, and fails as it runs.
+        assert_eq!(shape("INSERT INTO"), Shape::Write(WriteKind::Insert));
+    }
+
+    #[test]
+    fn tags_name_what_a_statement_did() {
+        let sql = "WITH src AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM src";
+        assert_eq!(Shape::of(sql, sql).tag(sql, 1), "INSERT 0 1");
+        let sql = "(SELECT 1) UNION (SELECT 2)";
+        assert_eq!(Shape::of(sql, sql).tag(sql, 2), "SELECT 2");
+    }
+
+    fn schema_of(types: &[datafusion::arrow::datatypes::DataType]) -> SchemaRef {
+        Arc::new(Schema::new(
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Field::new(format!("c{i}"), t.clone(), true))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    #[test]
+    fn a_described_result_must_keep_its_types() {
+        use datafusion::arrow::datatypes::DataType;
+        let int = schema_of(&[DataType::Int32]);
+        let float = schema_of(&[DataType::Float32]);
+        assert!(check_unchanged(Some(&int), Some(&schema_of(&[DataType::Int32]))).is_ok());
+        let error = check_unchanged(Some(&int), Some(&float)).unwrap_err();
+        assert_eq!(error.code, code::FEATURE_NOT_SUPPORTED);
+        assert!(check_unchanged(None, Some(&int)).is_err());
+        assert!(check_unchanged(Some(&int), None).is_err());
+        assert!(check_unchanged(None, None).is_ok());
+    }
+
+    #[test]
+    fn result_formats_must_match_the_columns() {
+        assert!(check_formats(&[], 3).is_ok());
+        assert!(check_formats(&[1], 3).is_ok());
+        assert!(check_formats(&[0, 1, 1], 3).is_ok());
+        assert_eq!(
+            check_formats(&[0, 1], 3).unwrap_err().code,
+            code::PROTOCOL_VIOLATION
+        );
+    }
+
+    #[test]
+    fn a_password_in_clear_crosses_only_tls_or_this_host() {
+        let remote: IpAddr = "203.0.113.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(!may_take_password_in_clear(false, Some(remote)));
+        assert!(may_take_password_in_clear(true, Some(remote)));
+        assert!(may_take_password_in_clear(false, Some(mapped)));
+        assert!(may_take_password_in_clear(
+            false,
+            Some(IpAddr::from([127, 0, 0, 1]))
+        ));
+        assert!(!may_take_password_in_clear(false, None));
     }
 
     #[test]
