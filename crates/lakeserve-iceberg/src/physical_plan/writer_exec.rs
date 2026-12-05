@@ -539,6 +539,7 @@ impl ExecutionPlan for IcebergWriterExec {
             &self.write_context,
             &self.options.requirements,
             self.input.output_ordering().is_some(),
+            target_file_size_bytes,
             context.session_config().target_partitions(),
             input_partitions,
         );
@@ -891,16 +892,25 @@ impl ExecutionPlan for IcebergWriterExec {
     }
 }
 
+/// The target size up to which a writer encodes a file's row groups itself: a file then ends by
+/// what it wrote, which the row groups that tasks encode do not say until they are written, and
+/// a small file would end at the uncompressed estimate of its first row groups.
+const MAX_INLINE_FILE_BYTES: u64 = 16 << 20;
+
 /// The row groups each data file of a writer encodes at the same time: the cores beyond the
-/// writers, shared among them, when a file has no row order to keep and a writer has one file
-/// open at a time.
+/// writers, shared among them, when a file has no row order to keep, a writer has one file
+/// open at a time, and files are larger than [`MAX_INLINE_FILE_BYTES`].
 fn row_group_encoders(
     write_context: &IcebergWriteContext,
     requirements: &WriteRequirements,
     ordered_input: bool,
+    target_file_size_bytes: u64,
     cores: usize,
     writers: usize,
 ) -> usize {
+    if target_file_size_bytes <= MAX_INLINE_FILE_BYTES {
+        return 1;
+    }
     let partitioned = write_context
         .unbound_writer_partition_spec()
         .fields
