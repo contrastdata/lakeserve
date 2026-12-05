@@ -9145,6 +9145,38 @@ mod tests {
     }
 
     #[test]
+    fn conditions_on_the_nullable_side_of_outer_joins_filter_after_the_join() {
+        assert_eq!(
+            rows(
+                "SELECT t.id FROM t LEFT JOIN u ON u.t_id = t.id WHERE u.note IS NULL ORDER BY 1",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)], vec![Cell::Int(3)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT t.id, u.note FROM t LEFT JOIN u ON u.t_id = t.id WHERE u.note = 'x'",
+                &[]
+            ),
+            vec![vec![Cell::Int(1), text("x")]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT count(*) FROM t JOIN u ON u.t_id = t.id WHERE u.t_id IN (1, 1)",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT count(*) FROM u RIGHT JOIN t ON u.t_id = t.id WHERE t.id IN (1, 2, 2)",
+                &[]
+            ),
+            vec![vec![Cell::Int(3)]]
+        );
+    }
+
+    #[test]
     fn an_offset_goes_with_fetch_first() {
         assert_eq!(
             rows(
