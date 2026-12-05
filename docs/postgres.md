@@ -22,7 +22,10 @@ refused with `3D000`. Selecting the database, and the session commands below (`S
 `SHOW`, `BEGIN`, ...), need no place among the queries, so a server at capacity still lets clients
 in and answers them; catalog queries need none either. Other statements, `SELECT 1` included,
 wait for a place as every query does (see [admission](configuration.md)): give connection pools a
-health check such as `SHOW server_version`, or room in the admission settings.
+health check such as `SHOW server_version`, or room in the admission settings. A burst of
+statements that all arrive at once, as when 2,000 connections send their first statement in the
+same instant, can exceed what admission queues, and the excess fails with `53000`; retry it, or
+open a pool's connections over a moment rather than together.
 
 The database is selected before the settings of the startup packet and of `options` (such as
 `options='-c search_path=analytics'`) are applied, so a `search_path` there has the last word.
@@ -182,6 +185,19 @@ changed are undone, as in PostgreSQL. After an error, a block refuses statements
 `ROLLBACK TO SAVEPOINT`, as in PostgreSQL. The end of a transaction closes its portals, as
 PostgreSQL's does.
 
+The one-write limit shows in tools that write several statements in one transaction:
+
+- SQLAlchemy's `MetaData.create_all()` of two or more tables fails at the second `CREATE TABLE`,
+  and an ORM session's `add_all()` of several objects fails at the second `INSERT` with drivers
+  that send one `INSERT` per row (psycopg 3, asyncpg; psycopg2 sends one multi-row `INSERT`).
+  The statements before the failure stay committed. Use an engine or connection with
+  `isolation_level="AUTOCOMMIT"`, so that each statement commits on its own.
+- pgJDBC's `executeBatch()` inside a transaction fails at the batch's second statement. For bulk
+  writes, connect with `reWriteBatchedInserts=true` and autocommit on: the driver then sends
+  multi-row `INSERT`s, each one Iceberg commit (5,000 rows took 0.4 s, where a plain batch commits
+  once per row, about 80 ms each). With `reWriteBatchedInserts` inside a transaction, the batch
+  still fails past its first rewritten statement (256 rows).
+
 | Command | Behaviour |
 |---|---|
 | `BEGIN READ ONLY`, `SET TRANSACTION READ ONLY`, `default_transaction_read_only = on` | Writes fail with `25006`, as in PostgreSQL. As in PostgreSQL, a block cannot turn read-write, nor change its isolation level, once it has run a query, nor turn read-write inside a savepoint (`25001`). |
@@ -232,7 +248,20 @@ them. These change behaviour:
 A cancel request (`Ctrl-C` in `psql`, `pg_cancel_backend`-style client calls) stops the statement
 that the connection runs and fails it with `57014`. A cancelled write may still commit if it was
 already committing, as with any write that stops partway; see
-[Consistency and durability](consistency.md).
+[Consistency and durability](consistency.md). Cancel requests and `statement_timeout` take effect
+within about a second however busy the server is: connections, timers and cancel requests are
+served apart from the threads that run queries' operators, and operators that work long without
+producing a row, as a join whose condition rejects every pair, yield to other queries as they go.
+
+With `pg.require_tls`, a cancel request sent in clear is ignored, so the statement runs to its end
+(or its `statement_timeout`). Drivers differ in how they send it:
+
+| Cancels in clear, ignored under `pg.require_tls` | Cancels over TLS, works |
+|---|---|
+| psycopg2 (libpq 17), psycopg 3 `cancel()`, node-postgres (`pg`), pgJDBC (`Statement.cancel()`, `setQueryTimeout`) | psycopg 3 `cancel_safe()`, Npgsql, postgres.js, asyncpg |
+
+pgx and sqlx close the connection when a context or future is cancelled, which stops the
+statement too. With a driver of the first column, use `statement_timeout` instead.
 
 A client that goes away without terminating, as when its process is killed, has the statement it
 runs stopped at once, and its session closed, rather than when the statement would next send rows,
@@ -331,7 +360,10 @@ answered by the endpoint from Lakeserve's catalog, with PostgreSQL's columns:
 - Tables of objects Lakeserve does not have, such as `pg_trigger`, `pg_sequence`,
   `pg_aggregate`, `pg_subscription` and the text search catalogs, are empty, and statistics views
   such as `pg_stat_user_indexes` have no rows; `pg_stat_get_numscans()` and the other statistics
-  functions count zero.
+  functions count zero. Not every PostgreSQL catalog table, view, column or function is provided:
+  a query of one that is not fails with `42P01` (`42703` for a column, `42883` for a function),
+  so a tool feature that reads it, such as a statistics or dependencies panel, fails with that
+  error rather than showing other data.
 - `pg_settings`, `pg_show_all_settings()` and `current_setting()` report the session's settings,
   and fixed values of PostgreSQL's that clients read, such as `block_size`, `max_index_keys` and
   `default_table_access_method` (`heap`). `pg_get_keywords()` lists PostgreSQL 16's keywords.
