@@ -124,8 +124,11 @@ mod tests {
 
     use super::*;
 
+    /// A commit as an observer saw it: the table, the kind, the files and bytes it added.
+    type Told = (Option<Vec<String>>, TableCommitKind, u64, u64);
+
     #[derive(Default)]
-    struct Seen(Mutex<Vec<(Option<Vec<String>>, TableCommitKind, u64, u64)>>);
+    struct Seen(Mutex<Vec<Told>>);
 
     impl CommitObserver for Seen {
         fn committed(&self, commit: &TableCommit<'_>) {

@@ -1320,7 +1320,7 @@ mod tests {
 
         let catalogs = r#"catalog.list = [
             { type = "iceberg_local", name = "local", warehouse = "/tmp/warehouse" },
-            { type = "memory", name = "scratch" },
+            { type = "memory", name = "scratch", initial_database = ["default"] },
         ]"#;
         let config = load_with_file("maintenance", catalogs).unwrap();
         assert_eq!(
