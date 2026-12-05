@@ -162,6 +162,23 @@ PostgreSQL types map back in DDL and casts: `text`, `varchar(n)` and `char(n)` t
 to `STRING`, `uuid` to `STRING`, `bytea` to `BINARY`, `timestamp` to `TIMESTAMP_NTZ`, and
 `timestamptz` to `TIMESTAMP`.
 
+In `json` results, a `VARIANT` nested in an array, struct or map is written as its JSON value. A
+map whose keys are strings is a JSON object; any other map is an array of
+`{"key": ..., "value": ...}` objects, so that no two keys can collide. A `DECIMAL` with a negative
+scale is described as PostgreSQL 15 describes it, such as `numeric(3,-2)`, and an array of
+decimals carries its elements' type modifier. A text value that holds a NUL character fails with
+`22021`, as PostgreSQL's text cannot hold one; send such values as `BINARY`. A date or timestamp
+outside PostgreSQL's range fails with `22008` in both formats.
+
+Parameters of every type above are decoded to a value of that type in both formats, so a text
+`interval` parameter is an `interval`, never `text`. A `timestamptz` parameter written without an
+offset is of the session's `TimeZone`; a local time that a change of clocks skips takes the offset
+before the change, and one that occurs twice the offset after it, as PostgreSQL reads them. What
+Lakeserve cannot hold fails rather than changing its value: `numeric` `NaN` and infinities, dates
+and timestamps of `infinity`, and the time `24:00:00` fail with `0A000`; a `numeric` of more than
+38 digits fails with `22003`. Parameters of other types, such as `timetz` or `xml`, and arrays of
+more than one dimension or with a lower bound other than 1, fail with `0A000`.
+
 ## System catalogs
 
 Queries of `pg_catalog` and `information_schema`, and calls of functions such as `version()`,
