@@ -19,12 +19,12 @@ use std::sync::Arc;
 
 use regex::{Regex, RegexBuilder};
 use sqlparser::ast::{
-    AccessExpr, BinaryOperator, CastKind, DataType as SqlType, Distinct, DuplicateTreatment, Expr,
-    Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr,
-    Ident, JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
-    SetQuantifier, Statement, Subscript, TableAlias, TableFactor, TableWithJoins, UnaryOperator,
-    Value, WindowType,
+    AccessExpr, BinaryOperator, CastKind, DataType as SqlType, DateTimeField, Distinct,
+    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+    FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, LimitClause, ObjectName,
+    ObjectNamePart, OrderByExpr, OrderByKind, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, Subscript,
+    TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, WindowType,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
@@ -78,6 +78,8 @@ pub(crate) mod ty {
     /// A row of `information_schema._pg_expandarray`, `(x, n)`, whose `x` is of the type that
     /// this is or'ed with.
     pub const EXPANDED: u32 = 0x8000_0000;
+    /// A row of `aclexplode`, `(grantor, grantee, privilege_type, is_grantable)`.
+    pub const ACL_ROW: u32 = 0x7fff_0001;
 }
 
 /// Whether values of `t` are integers.
@@ -152,8 +154,8 @@ fn lower_bound(t: Ty) -> i64 {
 }
 
 /// The name of `t`, for messages.
-fn type_name(t: Ty) -> String {
-    if t & ty::EXPANDED != 0 {
+pub(crate) fn type_name(t: Ty) -> String {
+    if t & ty::EXPANDED != 0 || t == ty::ACL_ROW {
         return "record".to_string();
     }
     pg_type(t).map_or_else(|| t.to_string(), |p| p.name.to_string())
@@ -504,7 +506,7 @@ pub(crate) fn too_large() -> PgError {
     )
 }
 
-fn ident(ident: &Ident) -> String {
+pub(crate) fn ident(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
     } else {
@@ -512,7 +514,7 @@ fn ident(ident: &Ident) -> String {
     }
 }
 
-fn object_name(name: &ObjectName) -> Vec<String> {
+pub(crate) fn object_name(name: &ObjectName) -> Vec<String> {
     name.0
         .iter()
         .map(|part| match part {
@@ -579,11 +581,20 @@ const AGGREGATES: &[&str] = &[
 
 const WINDOW_FUNCTIONS: &[&str] = &["row_number", "rank", "dense_rank"];
 
+/// The fields of a row of `aclexplode`.
+const ACL_ROW_FIELDS: [(&str, Ty); 4] = [
+    ("grantor", ty::OID),
+    ("grantee", ty::OID),
+    ("privilege_type", ty::TEXT),
+    ("is_grantable", ty::BOOL),
+];
+
 const SET_RETURNING: &[&str] = &[
     "unnest",
     "generate_series",
     "generate_subscripts",
     "_pg_expandarray",
+    "aclexplode",
 ];
 
 fn is_aggregate_name(name: &str) -> bool {
@@ -761,6 +772,9 @@ pub(crate) struct Bound {
     unknown: HashMap<usize, Vec<bool>>,
     /// The catalog relations and columns the query names, as a source decides what to read.
     pub names: HashSet<String>,
+    /// The rows that a whole-row reference such as `row_to_json(t)` reads: how many scopes
+    /// out, and the name and index of each column of its relation.
+    whole_rows: HashMap<usize, (usize, Vec<(String, usize)>)>,
 }
 
 impl Bound {
@@ -2074,6 +2088,16 @@ impl Binder<'_> {
                 let element = self.array_argument(arg, types[0], "_pg_expandarray")?;
                 vec![("x".to_string(), element), ("n".to_string(), ty::INT4)]
             }
+            "aclexplode" => {
+                let [arg] = args else {
+                    return Err(undefined_function("aclexplode"));
+                };
+                self.array_argument(arg, types[0], "aclexplode")?;
+                ACL_ROW_FIELDS
+                    .iter()
+                    .map(|(name, t)| ((*name).to_string(), *t))
+                    .collect()
+            }
             other => {
                 if is_aggregate_name(other) || WINDOW_FUNCTIONS.contains(&other) {
                     return Err(PgError::new(
@@ -2172,6 +2196,11 @@ impl Binder<'_> {
                     Ok(t) => t,
                     Err(error) => match keyword_function(&name) {
                         Some(t) => t,
+                        None if error.code == code::UNDEFINED_COLUMN
+                            && self.whole_row(e, scope, &name) =>
+                        {
+                            ty::RECORD
+                        }
                         None => return Err(error),
                     },
                 }
@@ -2508,7 +2537,18 @@ impl Binder<'_> {
             } => {
                 self.expr(expr, scope)?;
                 self.coerce(expr, ty::TEXT);
-                for e in [substring_from, substring_for].into_iter().flatten() {
+                // `FROM` a string is a regular expression whose match, or whose first
+                // parenthesized part, is the substring.
+                if let Some(from) = substring_from {
+                    let pattern = is_text(self.expr(from, scope)?);
+                    if pattern && substring_for.is_some() {
+                        return Err(unsupported(
+                            "SUBSTRING with a SQL regular expression and an escape character",
+                        ));
+                    }
+                    self.coerce(from, if pattern { ty::TEXT } else { ty::INT4 });
+                }
+                if let Some(e) = substring_for {
                     self.expr(e, scope)?;
                     self.coerce(e, ty::INT4);
                 }
@@ -2538,12 +2578,57 @@ impl Binder<'_> {
                 self.coerce(r#in, ty::TEXT);
                 ty::INT4
             }
+            Expr::Extract {
+                field: DateTimeField::Epoch,
+                expr: inner,
+                ..
+            } => {
+                // The seconds of a time, or between two, as pgAdmin's dashboard reads them.
+                let times = match epoch_operands(inner) {
+                    (a, Some(b)) => vec![a, b],
+                    (a, None) => vec![a],
+                };
+                for time in times {
+                    let t = self.expr(time, scope)?;
+                    if !matches!(t, ty::TIMESTAMP | ty::TIMESTAMPTZ | ty::UNKNOWN) {
+                        return Err(unsupported(format!("EXTRACT(EPOCH FROM {})", type_name(t))));
+                    }
+                    self.coerce(time, ty::TIMESTAMPTZ);
+                }
+                ty::NUMERIC
+            }
             other => return Err(unsupported(format!("the expression {other}"))),
         };
         Ok(self.note(e, t))
     }
 
     /// Resolves a column reference.
+    /// Binds `e`, a reference to the relation `name` as a whole, as `row_to_json(t)` reads
+    /// one: whether a relation of the scope has that name.
+    fn whole_row(&self, e: &Expr, scope: &TScope<'_>, name: &str) -> bool {
+        let mut level = Some(scope);
+        let mut depth = 0;
+        while let Some(s) = level {
+            let columns: Vec<(String, usize)> = s
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.qualifier.as_deref() == Some(name) && !c.system)
+                .map(|(i, c)| (c.name.clone(), i))
+                .collect();
+            if !columns.is_empty() {
+                self.bound
+                    .borrow_mut()
+                    .whole_rows
+                    .insert(ptr(e), (depth, columns));
+                return true;
+            }
+            level = s.parent;
+            depth += 1;
+        }
+        false
+    }
+
     fn column(
         &self,
         e: &Expr,
@@ -2673,6 +2758,20 @@ impl Binder<'_> {
                         .lower
                         .insert(ptr(element), lower_bound(t));
                     t = element_type;
+                }
+                AccessExpr::Dot(Expr::Identifier(field)) if t == ty::ACL_ROW => {
+                    let name = ident(field);
+                    let index = ACL_ROW_FIELDS
+                        .iter()
+                        .position(|(n, _)| *n == name)
+                        .ok_or_else(|| {
+                            PgError::new(
+                                code::UNDEFINED_COLUMN,
+                                format!("column \"{name}\" not found in data type record"),
+                            )
+                        })?;
+                    self.bound.borrow_mut().fields.insert(ptr(element), index);
+                    t = ACL_ROW_FIELDS[index].1;
                 }
                 AccessExpr::Dot(Expr::Identifier(field)) if t & ty::EXPANDED != 0 => {
                     let (index, field_type) = match ident(field).as_str() {
@@ -2994,6 +3093,13 @@ impl Binder<'_> {
                     return Err(undefined_function("_pg_expandarray"));
                 };
                 ty::EXPANDED | self.array_argument(arg, types[0], "_pg_expandarray")?
+            }
+            "aclexplode" => {
+                let [arg] = args else {
+                    return Err(undefined_function("aclexplode"));
+                };
+                self.array_argument(arg, types[0], "aclexplode")?;
+                ty::ACL_ROW
             }
             name if is_advisory_lock(name) => {
                 return Err(PgError::unsupported(format!(
@@ -3666,7 +3772,9 @@ fn general_signature(name: &str, types: &[Ty]) -> Result<Vec<Ty>, PgError> {
         "split_part" => (3, &[T, T, I], false),
         "regexp_replace" => (3, &[T, T, T, T], false),
         "array_to_string" => (2, &[A, T, T], false),
-        "quote_literal" | "quote_nullable" | "to_json" | "pg_typeof" => (1, &[X], false),
+        "quote_literal" | "quote_nullable" | "to_json" | "row_to_json" | "pg_typeof" => {
+            (1, &[X], false)
+        }
         "lpad" | "rpad" => (2, &[T, I, T], false),
         "chr" => (1, &[I], false),
         "strpos" | "starts_with" => (2, &[T, T], false),
@@ -3760,7 +3868,7 @@ fn general_type(name: &str, args: &[Ty]) -> Option<Ty> {
         "now" | "statement_timestamp" | "transaction_timestamp" | "clock_timestamp" => {
             ty::TIMESTAMPTZ
         }
-        "json_build_object" | "json_build_array" | "to_json" => ty::JSON,
+        "json_build_object" | "json_build_array" | "to_json" | "row_to_json" => ty::JSON,
         "pg_typeof" => ty::REGTYPE,
         _ => return None,
     })
@@ -4132,6 +4240,7 @@ pub(crate) fn output_type(t: Ty) -> Ty {
         ty::INT2VECTOR => ty::INT2_ARRAY,
         ty::OIDVECTOR => ty::OID_ARRAY,
         t if is_reg(t) || t & ty::EXPANDED != 0 => ty::TEXT,
+        t if element_of(t).is_some_and(is_reg) => ty::TEXT_ARRAY,
         ty::RECORD | ty::UNKNOWN | ty::PG_NODE_TREE | ty::XID | ty::ACLITEM => ty::TEXT,
         t if crate::types::type_info(t).is_none() => ty::TEXT,
         t => t,
@@ -4148,6 +4257,19 @@ pub(crate) fn output_cell(cell: Cell, t: Ty, source: &dyn Source) -> Result<Cell
             Some(oid) => Cell::Text(source.reg_out(t, oid)),
             None => cell,
         });
+    }
+    if let (Some(element), Cell::List(items)) = (element_of(t), &cell)
+        && is_reg(element)
+    {
+        return Ok(Cell::List(
+            items
+                .iter()
+                .map(|item| match item.to_int() {
+                    Some(oid) => Cell::Text(source.reg_out(element, oid)),
+                    None => Cell::Null,
+                })
+                .collect(),
+        ));
     }
     match (t, &cell) {
         (ty::INT2 | ty::INT4 | ty::INT8 | ty::OID, Cell::Int(v)) => {
@@ -5843,6 +5965,69 @@ impl Eval<'_> {
         self.series(&name, &values, &types)
     }
 
+    /// The rows of `aclexplode` of `item`, a privilege as `grantee=privileges/grantor` writes
+    /// it, in the order of PostgreSQL's privilege bits.
+    fn explode_acl(&self, item: &str, out: &mut Vec<Cell>) -> Result<(), PgError> {
+        const PRIVILEGES: [(char, &str); 15] = [
+            ('a', "INSERT"),
+            ('r', "SELECT"),
+            ('w', "UPDATE"),
+            ('d', "DELETE"),
+            ('D', "TRUNCATE"),
+            ('x', "REFERENCES"),
+            ('t', "TRIGGER"),
+            ('X', "EXECUTE"),
+            ('U', "USAGE"),
+            ('C', "CREATE"),
+            ('T', "TEMPORARY"),
+            ('c', "CONNECT"),
+            ('s', "SET"),
+            ('A', "ALTER SYSTEM"),
+            ('m', "MAINTAIN"),
+        ];
+        let invalid = || {
+            PgError::new(
+                code::INVALID_TEXT_REPRESENTATION,
+                format!("invalid input syntax for type aclitem: \"{item}\""),
+            )
+        };
+        let (grantee, rest) = item.split_once('=').ok_or_else(invalid)?;
+        let (privileges, grantor) = rest.split_once('/').ok_or_else(invalid)?;
+        let role = |name: &str| -> Result<i64, PgError> {
+            if name.is_empty() {
+                return Ok(0);
+            }
+            let name = name
+                .strip_prefix('"')
+                .and_then(|n| n.strip_suffix('"'))
+                .map_or_else(|| name.to_string(), |n| n.replace("\"\"", "\""));
+            self.source.reg_in(ty::REGROLE, &name)
+        };
+        let (grantee, grantor) = (role(grantee)?, role(grantor)?);
+        let mut granted: Vec<(char, bool)> = Vec::new();
+        for c in privileges.chars() {
+            match c {
+                '*' => match granted.last_mut() {
+                    Some(last) => last.1 = true,
+                    None => return Err(invalid()),
+                },
+                c if PRIVILEGES.iter().any(|(p, _)| *p == c) => granted.push((c, false)),
+                _ => return Err(invalid()),
+            }
+        }
+        for (c, name) in PRIVILEGES {
+            if let Some((_, grantable)) = granted.iter().find(|(p, _)| *p == c) {
+                out.push(Cell::Record(vec![
+                    Cell::Int(grantor),
+                    Cell::Int(grantee),
+                    Cell::Text(name.to_string()),
+                    Cell::Bool(*grantable),
+                ]));
+            }
+        }
+        Ok(())
+    }
+
     /// The values of `generate_series`, `generate_subscripts` and `_pg_expandarray`.
     fn series(&self, name: &str, values: &[Cell], types: &[Ty]) -> Result<Vec<Cell>, PgError> {
         Ok(match name {
@@ -5892,6 +6077,16 @@ impl Eval<'_> {
                 }
                 out
             }
+            "aclexplode" => match values.first() {
+                Some(Cell::List(items)) => {
+                    let mut out = Vec::new();
+                    for item in items.iter().filter_map(Cell::to_text) {
+                        self.explode_acl(&item, &mut out)?;
+                    }
+                    out
+                }
+                _ => vec![],
+            },
             "_pg_expandarray" => {
                 let Some(Cell::List(items)) = values.first() else {
                     return Ok(vec![]);
@@ -5938,6 +6133,18 @@ impl Eval<'_> {
         )
     }
 
+    /// The columns of the row that `e`, a whole-row reference, reads, with their names.
+    fn whole_row(&self, e: &Expr, scope: &Scope<'_>) -> Option<Vec<(String, Cell)>> {
+        let (depth, columns) = self.bound.whole_rows.get(&ptr(e))?;
+        let row = scope.up(*depth).map_or(&[][..], |s| s.row);
+        Some(
+            columns
+                .iter()
+                .map(|(name, i)| (name.clone(), row.get(*i).cloned().unwrap_or(Cell::Null)))
+                .collect(),
+        )
+    }
+
     fn condition(&self, e: &Expr, scope: &Scope<'_>) -> Result<Option<bool>, PgError> {
         Ok(self.eval(e, scope)?.to_bool())
     }
@@ -5947,7 +6154,10 @@ impl Eval<'_> {
         Ok(match e {
             Expr::Identifier(id) => match self.column(e, scope) {
                 Some(value) => value,
-                None => self.keyword(&ident(id))?,
+                None => match self.whole_row(e, scope) {
+                    Some(fields) => Cell::Record(fields.into_iter().map(|(_, v)| v).collect()),
+                    None => self.keyword(&ident(id))?,
+                },
             },
             Expr::CompoundIdentifier(_) => self
                 .column(e, scope)
@@ -6274,6 +6484,14 @@ impl Eval<'_> {
                 ..
             } => {
                 let text = self.eval(inner, scope)?;
+                if let Some(f) = substring_from
+                    && is_text(self.bound.ty(f))
+                {
+                    return match (text.to_text(), self.eval(f, scope)?.to_text()) {
+                        (Some(text), Some(pattern)) => regex_substring(&text, &pattern),
+                        _ => Ok(Cell::Null),
+                    };
+                }
                 let from = match substring_from {
                     Some(f) => self.eval(f, scope)?.to_int(),
                     None => Some(1),
@@ -6329,6 +6547,34 @@ impl Eval<'_> {
                         hay.find(&needle)
                             .map_or(0, |i| hay[..i].chars().count() as i64 + 1),
                     ),
+                    _ => Cell::Null,
+                }
+            }
+            Expr::Extract {
+                field: DateTimeField::Epoch,
+                expr: inner,
+                ..
+            } => {
+                let (a, b) = epoch_operands(inner);
+                let a = self.eval(a, scope)?.to_int();
+                let b = match b {
+                    Some(b) => match self.eval(b, scope)?.to_int() {
+                        Some(b) => Some(b),
+                        None => return Ok(Cell::Null),
+                    },
+                    None => Some(0),
+                };
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        let micros = i128::from(a) - i128::from(b);
+                        let sign = if micros < 0 { "-" } else { "" };
+                        let micros = micros.unsigned_abs();
+                        Cell::Numeric(Dec::parse(&format!(
+                            "{sign}{}.{:06}",
+                            micros / 1_000_000,
+                            micros % 1_000_000
+                        ))?)
+                    }
                     _ => Cell::Null,
                 }
             }
@@ -6779,6 +7025,37 @@ impl Eval<'_> {
             return self.aggregate_over(f, &name, scope, self.bound.ty(e));
         }
         let args = function_args(f);
+        if let ("row_to_json" | "to_json", [arg]) = (name.as_str(), args.as_slice()) {
+            let fields = match self.whole_row(arg, scope) {
+                Some(fields) => Some(fields),
+                None => match self.eval(arg, scope)? {
+                    Cell::Null => return Ok(Cell::Null),
+                    Cell::Record(values) if name == "row_to_json" => Some(
+                        values
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| (format!("f{}", i + 1), v))
+                            .collect(),
+                    ),
+                    value if name == "to_json" => return Ok(Cell::Text(json(&value))),
+                    _ => {
+                        return Err(undefined_function(&format!(
+                            "row_to_json({})",
+                            type_name(self.bound.ty(arg))
+                        )));
+                    }
+                },
+            };
+            if let Some(fields) = fields {
+                let members: Vec<String> = fields
+                    .iter()
+                    .map(|(key, value)| {
+                        format!("{}:{}", serde_json::Value::String(key.clone()), json(value))
+                    })
+                    .collect();
+                return Ok(Cell::Text(format!("{{{}}}", members.join(","))));
+            }
+        }
         if name == "coalesce" {
             for arg in &args {
                 let value = self.eval(arg, scope)?;
@@ -7047,6 +7324,36 @@ fn json(cell: &Cell) -> String {
             values.iter().map(json).collect::<Vec<_>>().join(",")
         ),
     }
+}
+
+/// The times of `EXTRACT(EPOCH FROM e)`: `e`, or the two that `e` subtracts.
+fn epoch_operands(e: &Expr) -> (&Expr, Option<&Expr>) {
+    match e {
+        Expr::Nested(inner) => epoch_operands(inner),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Minus,
+            right,
+        } => (left, Some(right)),
+        other => (other, None),
+    }
+}
+
+/// `substring(text FROM pattern)`: the first match of the regular expression `pattern` in
+/// `text`, or of its first parenthesized part if it has one, or null.
+fn regex_substring(text: &str, pattern: &str) -> Result<Cell, PgError> {
+    let re = regex(pattern, false)?;
+    Ok(match re.captures(text) {
+        Some(captures) => {
+            let part = if re.captures_len() > 1 {
+                captures.get(1)
+            } else {
+                captures.get(0)
+            };
+            part.map_or(Cell::Null, |m| Cell::Text(m.as_str().to_string()))
+        }
+        None => Cell::Null,
+    })
 }
 
 fn substring(text: &Cell, from: i64, length: Option<i64>) -> Result<Cell, PgError> {

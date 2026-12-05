@@ -61,6 +61,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "Sets the display format for date and time values.",
     ),
     (
+        "default_tablespace",
+        "",
+        "Sets the default tablespace to create tables and indexes in.",
+    ),
+    (
         "default_transaction_isolation",
         "read committed",
         "Sets the transaction isolation level of each new transaction.",
@@ -132,6 +137,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "lock_timeout",
         "0",
         "Sets the maximum allowed duration of any wait for a lock.",
+    ),
+    (
+        "plan_cache_mode",
+        "auto",
+        "Controls the planner's selection of custom or generic plan.",
     ),
     (
         "max_connections",
@@ -787,6 +797,29 @@ impl Settings {
                     )));
                 }
                 user
+            }
+            // Lakeserve plans each execution of a prepared statement with its values.
+            "plan_cache_mode" => {
+                let mode = value.to_ascii_lowercase();
+                if !matches!(
+                    mode.as_str(),
+                    "auto" | "force_custom_plan" | "force_generic_plan"
+                ) {
+                    return Err(PgError::new(
+                        code::INVALID_PARAMETER_VALUE,
+                        format!("invalid value for parameter \"plan_cache_mode\": \"{value}\""),
+                    ));
+                }
+                mode
+            }
+            "default_tablespace" => {
+                // Lakeserve's tables are in their catalogs' storage, which no tablespace names.
+                if !value.is_empty() && value != "pg_default" {
+                    return Err(PgError::unsupported(format!(
+                        "the tablespace {value}: Lakeserve has only pg_default"
+                    )));
+                }
+                value
             }
             "default_transaction_read_only" => read_only_value(parse_bool(name, &value)?),
             "default_transaction_isolation" => parse_isolation(&value)?.to_string(),

@@ -1077,6 +1077,10 @@ impl<'a> JsonNode<'a> {
 
 /// Each value of `array`, a column of `field`, as JSON text.
 fn json_strings(field: &FieldRef, array: &ArrayRef) -> Result<StringArray, PgError> {
+    // A column of text typed `json`, as the catalog's `row_to_json` returns, holds JSON already.
+    if array.data_type().is_string() {
+        return Ok(cast(array, &DataType::Utf8)?.as_string().clone());
+    }
     let options = EncoderOptions::default().with_explicit_nulls(true);
     let mut node = JsonNode::try_new(field, array.as_ref(), &options)?;
     let mut builder = StringBuilder::with_capacity(array.len(), array.len() * 16);

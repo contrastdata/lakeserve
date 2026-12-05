@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use datafusion::arrow::array::{
     ArrayRef, BooleanBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder,
@@ -37,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{PgError, code};
 use crate::lexer::{Kind, significant};
+use crate::origins;
 use crate::query::{
     self, Bound, Cell, Filter, Reference, RelationRef, Row, Source, Ty, element_of, ty,
 };
@@ -54,6 +56,7 @@ const FIRST_OID: u32 = 16_384;
 /// The OIDs of the catalogs that `pg_description` names objects by.
 const PG_CLASS_OID: u32 = 1259;
 const PG_NAMESPACE_OID: u32 = 2615;
+const PG_CONSTRAINT_OID: u32 = 2606;
 /// The access method of indexes, `btree`.
 const BTREE_OID: u32 = 403;
 
@@ -66,6 +69,8 @@ const MAX_DETAILS: usize = 10_000;
 const MAX_PASSES: usize = 8;
 /// How many requests to the catalog a query makes at once.
 const CONCURRENCY: usize = 16;
+/// The longest a query's `pg_sleep` calls sleep: a year.
+const MAX_SLEEP_MICROS: u64 = 365 * 24 * 3600 * 1_000_000;
 
 /// What an OID of the connection names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -219,7 +224,13 @@ pub(crate) struct CatalogSession {
     pub settings: Vec<(&'static str, String, &'static str)>,
     pub application_name: String,
     pub started: i64,
+    /// Cancels the statement of another connection of the server by its process ID, or ends
+    /// the connection if asked to: whether there is such a connection.
+    pub signal: Option<Signal>,
 }
+
+/// What `pg_cancel_backend` and `pg_terminate_backend` ask of the server's connections.
+pub(crate) type Signal = Arc<dyn Fn(i32, bool) -> Result<bool, PgError> + Send + Sync>;
 
 /// What stops a catalog query: a cancel request, and its timeout.
 #[derive(Clone)]
@@ -323,6 +334,10 @@ struct CatalogData {
     looked_up: HashSet<(u32, String)>,
     resolved: HashSet<u32>,
     details: usize,
+    /// How many of the query's `pg_sleep` calls have slept.
+    slept: usize,
+    /// What the query's `pg_cancel_backend` and `pg_terminate_backend` calls found.
+    signals: HashMap<(i32, bool), bool>,
 }
 
 impl CatalogData {
@@ -365,6 +380,10 @@ enum Need {
     Lookup(u32, String),
     Detail(u32),
     Resolve(u32),
+    /// The `pg_sleep` call of this number in the evaluation, for this many microseconds.
+    Sleep(usize, u64),
+    /// A `pg_cancel_backend` of this process ID, or a `pg_terminate_backend` if set.
+    Signal(i32, bool),
 }
 
 /// A row of `pg_type`.
@@ -438,6 +457,7 @@ fn pg_proc(oid: u32) -> Option<&'static PgProc> {
 static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (826, "pg_catalog", "pg_default_acl", false),
     (1213, "pg_catalog", "pg_tablespace", false),
+    (1214, "pg_catalog", "pg_shdepend", false),
     (1247, "pg_catalog", "pg_type", false),
     (1249, "pg_catalog", "pg_attribute", false),
     (1255, "pg_catalog", "pg_proc", false),
@@ -465,6 +485,8 @@ static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (2617, "pg_catalog", "pg_operator", false),
     (2618, "pg_catalog", "pg_rewrite", false),
     (2620, "pg_catalog", "pg_trigger", false),
+    (2753, "pg_catalog", "pg_opfamily", false),
+    (2964, "pg_catalog", "pg_db_role_setting", false),
     (3079, "pg_catalog", "pg_extension", false),
     (3118, "pg_catalog", "pg_foreign_table", false),
     (3256, "pg_catalog", "pg_policy", false),
@@ -474,6 +496,8 @@ static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (3466, "pg_catalog", "pg_event_trigger", false),
     (3501, "pg_catalog", "pg_enum", false),
     (3541, "pg_catalog", "pg_range", false),
+    (3592, "pg_catalog", "pg_shseclabel", false),
+    (3596, "pg_catalog", "pg_seclabel", false),
     (3600, "pg_catalog", "pg_ts_dict", false),
     (3601, "pg_catalog", "pg_ts_parser", false),
     (3602, "pg_catalog", "pg_ts_config", false),
@@ -490,9 +514,13 @@ static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (12038, "pg_catalog", "pg_matviews", true),
     (12043, "pg_catalog", "pg_indexes", true),
     (12048, "pg_catalog", "pg_sequences", true),
+    (12053, "pg_catalog", "pg_stats", true),
     (12068, "pg_catalog", "pg_publication_tables", true),
     (12073, "pg_catalog", "pg_locks", true),
+    (12081, "pg_catalog", "pg_available_extensions", true),
+    (12085, "pg_catalog", "pg_available_extension_versions", true),
     (12090, "pg_catalog", "pg_prepared_xacts", true),
+    (12099, "pg_catalog", "pg_seclabels", true),
     (12104, "pg_catalog", "pg_settings", true),
     (12126, "pg_catalog", "pg_timezone_names", true),
     (12142, "pg_catalog", "pg_stat_all_tables", true),
@@ -501,9 +529,12 @@ static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (12179, "pg_catalog", "pg_statio_user_tables", true),
     (12183, "pg_catalog", "pg_stat_all_indexes", true),
     (12192, "pg_catalog", "pg_stat_user_indexes", true),
+    (12196, "pg_catalog", "pg_statio_all_indexes", true),
+    (12205, "pg_catalog", "pg_statio_user_indexes", true),
     (12222, "pg_catalog", "pg_stat_activity", true),
     (12253, "pg_catalog", "pg_stat_gssapi", true),
     (12257, "pg_catalog", "pg_replication_slots", true),
+    (12266, "pg_catalog", "pg_stat_database", true),
     (13329, "information_schema", "check_constraints", true),
     (13364, "information_schema", "columns", true),
     (13369, "information_schema", "constraint_column_usage", true),
@@ -762,6 +793,31 @@ static PG_TYPES: &[PgType] = &[
     pg_type!(
         1008, "_regproc", -1, false, 'b', 'A', false, ',', 24, 0, 750, 751, 2400, 2401, 0, 0, 'i',
         'x', 0
+    ),
+    pg_type!(
+        2210,
+        "_regclass",
+        -1,
+        false,
+        'b',
+        'A',
+        false,
+        ',',
+        2205,
+        0,
+        750,
+        751,
+        2400,
+        2401,
+        0,
+        0,
+        'i',
+        'x',
+        0
+    ),
+    pg_type!(
+        2211, "_regtype", -1, false, 'b', 'A', false, ',', 2206, 0, 750, 751, 2400, 2401, 0, 0,
+        'i', 'x', 0
     ),
     pg_type!(
         1009, "_text", -1, false, 'b', 'A', false, ',', 25, 0, 750, 751, 2400, 2401, 0, 0, 'i',
@@ -2100,6 +2156,35 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
         ("pg_catalog", "pg_rewrite") => {
             "oid oid, rulename name, ev_class oid, ev_type char, ev_enabled char, is_instead bool, ev_qual pg_node_tree, ev_action pg_node_tree"
         }
+        ("pg_catalog", "pg_db_role_setting") => "setdatabase oid, setrole oid, setconfig text[]",
+        ("pg_catalog", "pg_stats") => {
+            "schemaname name, tablename name, attname name, inherited bool, null_frac float4, avg_width int4, n_distinct float4, most_common_vals anyarray, most_common_freqs float4[], histogram_bounds anyarray, correlation float4, most_common_elems anyarray, most_common_elem_freqs float4[], elem_count_histogram float4[]"
+        }
+        ("pg_catalog", "pg_seclabel") => {
+            "objoid oid, classoid oid, objsubid int4, provider text, label text"
+        }
+        ("pg_catalog", "pg_shseclabel") => "objoid oid, classoid oid, provider text, label text",
+        ("pg_catalog", "pg_seclabels") => {
+            "objoid oid, classoid oid, objsubid int4, objtype text, objnamespace oid, objname text, provider text, label text"
+        }
+        ("pg_catalog", "pg_stat_database") => {
+            "datid oid, datname name, numbackends int4, xact_commit int8, xact_rollback int8, blks_read int8, blks_hit int8, tup_returned int8, tup_fetched int8, tup_inserted int8, tup_updated int8, tup_deleted int8, conflicts int8, temp_files int8, temp_bytes int8, deadlocks int8, checksum_failures int8, checksum_last_failure timestamptz, blk_read_time float8, blk_write_time float8, session_time float8, active_time float8, idle_in_transaction_time float8, sessions int8, sessions_abandoned int8, sessions_fatal int8, sessions_killed int8, stats_reset timestamptz"
+        }
+        ("pg_catalog", "pg_statio_all_indexes") | ("pg_catalog", "pg_statio_user_indexes") => {
+            "relid oid, indexrelid oid, schemaname name, relname name, indexrelname name, idx_blks_read int8, idx_blks_hit int8"
+        }
+        ("pg_catalog", "pg_available_extensions") => {
+            "name name, default_version text, installed_version text, comment text"
+        }
+        ("pg_catalog", "pg_available_extension_versions") => {
+            "name name, version text, installed bool, superuser bool, trusted bool, relocatable bool, schema name, requires name[], comment text"
+        }
+        ("pg_catalog", "pg_shdepend") => {
+            "dbid oid, classid oid, objid oid, objsubid int4, refclassid oid, refobjid oid, refobjsubid int4, deptype char"
+        }
+        ("pg_catalog", "pg_opfamily") => {
+            "oid oid, opfmethod oid, opfname name, opfnamespace oid, opfowner oid"
+        }
         ("pg_catalog", "pg_depend") => {
             "classid oid, objid oid, objsubid int4, refclassid oid, refobjid oid, refobjsubid int4, deptype char"
         }
@@ -2107,7 +2192,7 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
             "rngtypid oid, rngsubtype oid, rngmultitypid oid, rngcollation oid, rngsubopc oid, rngcanonical regproc, rngsubdiff regproc"
         }
         ("pg_catalog", "pg_language") => {
-            "oid oid, lanname name, lanowner oid, lanispl bool, lanpltrusted bool"
+            "oid oid, lanname name, lanowner oid, lanispl bool, lanpltrusted bool, lanplcallfoid oid, laninline oid, lanvalidator oid, lanacl aclitem[]"
         }
         ("pg_catalog", "pg_operator") => {
             "oid oid, oprname name, oprnamespace oid, oprowner oid, oprkind char, oprcanmerge bool, oprcanhash bool, oprleft oid, oprright oid, oprresult oid, oprcom oid, oprnegate oid, oprcode regproc, oprrest regproc, oprjoin regproc"
@@ -2125,13 +2210,13 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
             "datid oid, datname name, pid int4, leader_pid int4, usesysid oid, usename name, application_name text, client_addr text, client_hostname text, client_port int4, backend_start timestamptz, xact_start timestamptz, query_start timestamptz, state_change timestamptz, wait_event_type text, wait_event text, state text, backend_xid int8, backend_xmin int8, query_id int8, query text, backend_type text"
         }
         ("pg_catalog", "pg_stat_user_tables") | ("pg_catalog", "pg_stat_all_tables") => {
-            "relid oid, schemaname name, relname name, seq_scan int8, n_live_tup int8, n_dead_tup int8"
+            "relid oid, schemaname name, relname name, seq_scan int8, last_seq_scan timestamptz, seq_tup_read int8, idx_scan int8, last_idx_scan timestamptz, idx_tup_fetch int8, n_tup_ins int8, n_tup_upd int8, n_tup_del int8, n_tup_hot_upd int8, n_tup_newpage_upd int8, n_live_tup int8, n_dead_tup int8, n_mod_since_analyze int8, n_ins_since_vacuum int8, last_vacuum timestamptz, last_autovacuum timestamptz, last_analyze timestamptz, last_autoanalyze timestamptz, vacuum_count int8, autovacuum_count int8, analyze_count int8, autoanalyze_count int8"
         }
         ("pg_catalog", "pg_statio_user_tables") => {
-            "relid oid, schemaname name, relname name, heap_blks_read int8, heap_blks_hit int8"
+            "relid oid, schemaname name, relname name, heap_blks_read int8, heap_blks_hit int8, idx_blks_read int8, idx_blks_hit int8, toast_blks_read int8, toast_blks_hit int8, tidx_blks_read int8, tidx_blks_hit int8"
         }
         ("pg_catalog", "pg_locks") => {
-            "locktype text, database oid, relation oid, pid int4, mode text, granted bool"
+            "locktype text, database oid, relation oid, page int4, tuple int2, virtualxid text, transactionid xid, classid oid, objid oid, objsubid int2, virtualtransaction text, pid int4, mode text, granted bool, fastpath bool, waitstart timestamptz"
         }
         ("pg_catalog", "pg_prepared_xacts") => {
             "transaction int8, gid text, prepared timestamptz, owner name, database name"
@@ -2257,6 +2342,10 @@ fn relation_of(
                         .map(|i| i as i64 + 1)
                 })
                 .collect::<Option<Vec<_>>>()?;
+            // Iceberg keeps a table's identifier fields as a set: a key lists them in the
+            // order of the table's columns.
+            let mut attnums = attnums;
+            attnums.sort_unstable();
             let name = name.clone().unwrap_or_else(|| {
                 if primary {
                     format!("{}_pkey", status.name)
@@ -2333,6 +2422,7 @@ async fn load(
     data: &mut CatalogData,
     needs: Vec<Need>,
     ctx: &SessionContext,
+    session: &CatalogSession,
     oids: &Mutex<Oids>,
     interrupt: &Interrupt,
 ) -> Result<(), PgError> {
@@ -2347,12 +2437,23 @@ async fn load(
     let mut lookups = Vec::new();
     let mut details = Vec::new();
     let mut pending: HashSet<Need> = HashSet::new();
+    let mut sleep = (0usize, 0u64);
     for need in needs {
         if !pending.insert(need.clone()) {
             continue;
         }
         match need {
             Need::Namespaces => {}
+            Need::Sleep(call, micros) => {
+                sleep = (sleep.0.max(call + 1), sleep.1.saturating_add(micros));
+            }
+            Need::Signal(pid, terminate) => {
+                let found = match &session.signal {
+                    Some(signal) => signal(pid, terminate)?,
+                    None => false,
+                };
+                data.signals.insert((pid, terminate), found);
+            }
             Need::List(ns) => {
                 if !data.listed.contains(&ns) && namespace(ns).is_some() {
                     lists.push(ns);
@@ -2389,6 +2490,16 @@ async fn load(
                 }
             }
         }
+    }
+    if sleep.0 > data.slept {
+        let duration = Duration::from_micros(sleep.1.min(MAX_SLEEP_MICROS));
+        interrupt
+            .run(async {
+                tokio::time::sleep(duration).await;
+                Ok(())
+            })
+            .await?;
+        data.slept = sleep.0;
     }
     // A lookup reads a table in full, as a detail does.
     if data.details + details.len() + lookups.len() > MAX_DETAILS {
@@ -2648,6 +2759,8 @@ struct CatalogSource<'a> {
     /// What the evaluation needs, in the order it found it, and as a set.
     needs: RefCell<Vec<Need>>,
     needed: RefCell<HashSet<Need>>,
+    /// How many `pg_sleep` calls the evaluation has made.
+    sleeps: RefCell<usize>,
 }
 
 /// The values a filter keeps of a column, as OIDs, each once, as a scan returns a row for
@@ -3355,6 +3468,72 @@ impl CatalogSource<'_> {
         out
     }
 
+    /// What the keys of Lakeserve's tables depend on, as PostgreSQL records it: the index of a
+    /// key on its constraint, internally, and both on the columns of their table, automatically.
+    fn pg_depend(&self, filter: &Filter) -> Vec<Row> {
+        let classes = |i: usize| oid_values(filter.values(i));
+        let wanted = |values: &Option<Vec<u32>>, class: u32| {
+            values.as_ref().is_none_or(|v| v.contains(&class))
+        };
+        let (classid, refclassid) = (classes(0), classes(3));
+        if !(wanted(&classid, PG_CLASS_OID) || wanted(&classid, PG_CONSTRAINT_OID))
+            || !(wanted(&refclassid, PG_CLASS_OID) || wanted(&refclassid, PG_CONSTRAINT_OID))
+        {
+            return vec![];
+        }
+        let objects = oid_values(filter.values(1));
+        let referenced = oid_values(filter.values(4));
+        let relations: Vec<&Relation> = match (objects, referenced) {
+            (Some(objects), _) => self.key_relations(Some(objects), None),
+            (None, Some(referenced)) => {
+                let mut out: Vec<&Relation> = Vec::new();
+                for oid in referenced {
+                    let relation = match self.key_of(oid) {
+                        Some((relation, _)) => Some(relation),
+                        None if oid >= FIRST_OID => self.detailed(oid),
+                        None => None,
+                    };
+                    if let Some(relation) = relation
+                        && !out.iter().any(|r| r.oid == relation.oid)
+                    {
+                        out.push(relation);
+                    }
+                }
+                out
+            }
+            (None, None) => self.key_relations(None, None),
+        };
+        let mut out = Vec::new();
+        for relation in relations {
+            for key in &relation.keys {
+                out.push(row![
+                    PG_CLASS_OID,
+                    key.index,
+                    0i32,
+                    PG_CONSTRAINT_OID,
+                    key.oid,
+                    0i32,
+                    'i'
+                ]);
+                for column in &key.columns {
+                    for (class, object) in [(PG_CONSTRAINT_OID, key.oid), (PG_CLASS_OID, key.index)]
+                    {
+                        out.push(row![
+                            class,
+                            object,
+                            0i32,
+                            PG_CLASS_OID,
+                            relation.oid,
+                            *column as i32,
+                            'a'
+                        ]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn pg_index(&self, filter: &Filter) -> Vec<Row> {
         let mut out = Vec::new();
         for relation in
@@ -3767,9 +3946,30 @@ impl CatalogSource<'_> {
                 Cell::Null
             ]],
             ("pg_catalog", "pg_language") => vec![
-                row![12u32, "internal", USER_OID, false, false],
-                row![14u32, "sql", USER_OID, false, true],
+                row![
+                    12u32,
+                    "internal",
+                    USER_OID,
+                    false,
+                    false,
+                    0u32,
+                    0u32,
+                    2246u32,
+                    Cell::Null
+                ],
+                row![
+                    14u32,
+                    "sql",
+                    USER_OID,
+                    false,
+                    true,
+                    0u32,
+                    0u32,
+                    2248u32,
+                    Cell::Null
+                ],
             ],
+            ("pg_catalog", "pg_depend") => self.pg_depend(filter),
             ("pg_catalog", "pg_stat_activity") => vec![row![
                 Cell::Null,
                 database.clone(),
@@ -4117,7 +4317,10 @@ fn function_type(name: &str) -> Option<Ty> {
         "to_regnamespace" => ty::REGNAMESPACE,
         "to_regrole" => ty::REGROLE,
         "pg_my_temp_schema" => ty::OID,
-        "pg_advisory_unlock_all" => ty::VOID,
+        "pg_advisory_unlock_all" | "pg_sleep" => ty::VOID,
+        "pg_cancel_backend" | "pg_terminate_backend" => ty::BOOL,
+        "pg_blocking_pids" => 1007,
+        "acldefault" => 1034,
         _ => return None,
     })
 }
@@ -4188,10 +4391,16 @@ fn function_arity(name: &str) -> (usize, usize) {
         | "pg_stat_get_blocks_fetched"
         | "pg_stat_get_blocks_hit"
         | "pg_stat_get_live_tuples"
-        | "pg_stat_get_dead_tuples" => (1, 1),
-        "format_type" | "col_description" | "shobj_description" | "pg_get_serial_sequence" => {
-            (2, 2)
-        }
+        | "pg_stat_get_dead_tuples"
+        | "pg_sleep"
+        | "pg_cancel_backend"
+        | "pg_blocking_pids" => (1, 1),
+        "pg_terminate_backend" => (1, 2),
+        "format_type"
+        | "col_description"
+        | "shobj_description"
+        | "pg_get_serial_sequence"
+        | "acldefault" => (2, 2),
         "pg_get_expr" => (2, 3),
         "pg_get_constraintdef"
         | "pg_get_viewdef"
@@ -4289,6 +4498,11 @@ impl Source for CatalogSource<'_> {
     }
 
     fn function_type(&self, name: &str, args: &[Ty]) -> Option<Ty> {
+        // `to_char` is Lakeserve's in other queries: a catalog query, as pgAdmin's of
+        // `pg_stat_activity`, formats its own times.
+        if name == "to_char" {
+            return (args.len() == 2).then_some(ty::TEXT);
+        }
         let (min, max) = function_arity(name);
         (min..=max)
             .contains(&args.len())
@@ -4305,6 +4519,12 @@ impl Source for CatalogSource<'_> {
                 "word text, catcode char, barelabel bool, catdesc text, baredesc text",
             )),
             "pg_show_all_settings" => table_spec("pg_catalog", "pg_settings").map(columns),
+            "pg_available_extensions" => {
+                Some(columns("name name, default_version text, comment text"))
+            }
+            "pg_available_extension_versions" => Some(columns(
+                "name name, version text, superuser bool, trusted bool, relocatable bool, schema name, requires name[], comment text",
+            )),
             _ => None,
         }
     }
@@ -4337,6 +4557,8 @@ impl Source for CatalogSource<'_> {
                 })
                 .collect(),
             "pg_show_all_settings" => self.setting_rows(),
+            // Lakeserve has no extensions to install.
+            "pg_available_extensions" | "pg_available_extension_versions" => vec![],
             other => {
                 return Err(PgError::new(
                     code::UNDEFINED_FUNCTION,
@@ -4351,7 +4573,6 @@ impl Source for CatalogSource<'_> {
         let text = |i: usize| args.get(i).and_then(Cell::to_text);
         let oid_arg = |i: usize| int(i).and_then(|v| u32::try_from(v).ok());
         let session = self.session;
-        let _ = types;
         Ok(match name {
             "version" => Cell::Text(format!(
                 "PostgreSQL {SERVER_VERSION} (Lakeserve {}) on {}, compiled by rustc",
@@ -4420,7 +4641,7 @@ impl Source for CatalogSource<'_> {
                 }
             }
             "format_type" => match int(0) {
-                Some(oid) => Cell::Text(type_sql_name(oid as u32, int(1).unwrap_or(-1) as i32)),
+                Some(oid) => Cell::Text(format_type(oid as u32, int(1).unwrap_or(-1) as i32)),
                 None => Cell::Null,
             },
             "pg_get_userbyid" => match oid_arg(0) {
@@ -4622,6 +4843,110 @@ impl Source for CatalogSource<'_> {
             }
             // Lakeserve takes no advisory locks, so a session holds none to release.
             "pg_advisory_unlock_all" => Cell::Text(String::new()),
+            "pg_sleep" => {
+                let seconds = match args.first() {
+                    Some(Cell::Int(v)) => *v as f64,
+                    Some(Cell::Float(v)) => *v,
+                    Some(Cell::Numeric(v)) => v.to_string().parse().unwrap_or(0.0),
+                    Some(Cell::Text(v)) => v.trim().parse().map_err(|_| {
+                        PgError::new(
+                            code::INVALID_TEXT_REPRESENTATION,
+                            format!("invalid input syntax for type double precision: \"{v}\""),
+                        )
+                    })?,
+                    _ => 0.0,
+                };
+                let call = {
+                    let mut sleeps = self.sleeps.borrow_mut();
+                    *sleeps += 1;
+                    *sleeps - 1
+                };
+                if call >= self.data.slept {
+                    let micros = if seconds.is_nan() || seconds <= 0.0 {
+                        0
+                    } else {
+                        (seconds * 1e6).min(MAX_SLEEP_MICROS as f64) as u64
+                    };
+                    self.need(Need::Sleep(call, micros));
+                }
+                Cell::Text(String::new())
+            }
+            // No connection waits on another's locks: Lakeserve takes none.
+            "pg_blocking_pids" => Cell::List(vec![]),
+            "acldefault" => match (text(0), oid_arg(1)) {
+                (Some(kind), Some(owner)) => {
+                    let owner = if owner == USER_OID {
+                        session.user.clone()
+                    } else {
+                        return Err(PgError::new(
+                            code::UNDEFINED_OBJECT,
+                            format!("role with OID {owner} does not exist"),
+                        ));
+                    };
+                    let owner = query::quote_ident(&owner);
+                    let (public, privileges) = match kind.as_str() {
+                        "c" => ("", ""),
+                        "r" => ("", "arwdDxt"),
+                        "s" => ("", "rwU"),
+                        "d" => ("Tc", "CTc"),
+                        "f" => ("X", "X"),
+                        "l" => ("U", "U"),
+                        "L" => ("", "rw"),
+                        "n" => ("", "UC"),
+                        "p" => ("", ""),
+                        "t" => ("", "C"),
+                        "F" | "S" => ("", "U"),
+                        "T" => ("U", "U"),
+                        other => {
+                            return Err(PgError::internal(format!(
+                                "unrecognized object type abbreviation: {other}"
+                            )));
+                        }
+                    };
+                    let mut items = Vec::new();
+                    if !public.is_empty() {
+                        items.push(Cell::Text(format!("={public}/{owner}")));
+                    }
+                    if !privileges.is_empty() {
+                        items.push(Cell::Text(format!("{owner}={privileges}/{owner}")));
+                    }
+                    Cell::List(items)
+                }
+                _ => Cell::Null,
+            },
+            "to_char" => match (args.first(), text(1)) {
+                (Some(Cell::Null), _) | (_, None) => Cell::Null,
+                (Some(Cell::Int(micros)), Some(format))
+                    if matches!(types.first(), Some(&ty::TIMESTAMPTZ | &ty::TIMESTAMP)) =>
+                {
+                    let zone = (types.first() == Some(&ty::TIMESTAMPTZ)).then(|| {
+                        self.setting("TimeZone")
+                            .and_then(|z| z.parse::<chrono_tz::Tz>().ok())
+                            .unwrap_or(chrono_tz::UTC)
+                    });
+                    Cell::Text(to_char_timestamp(*micros, zone, &format)?)
+                }
+                _ => {
+                    return Err(PgError::unsupported(format!(
+                        "to_char of {} in a query of the system catalogs",
+                        crate::query::type_name(types.first().copied().unwrap_or(ty::UNKNOWN))
+                    )));
+                }
+            },
+            "pg_cancel_backend" | "pg_terminate_backend" => match int(0) {
+                Some(pid) => {
+                    let terminate = name == "pg_terminate_backend";
+                    let pid = i32::try_from(pid).unwrap_or(0);
+                    match self.data.signals.get(&(pid, terminate)) {
+                        Some(found) => Cell::Bool(*found),
+                        None => {
+                            self.need(Need::Signal(pid, terminate));
+                            Cell::Null
+                        }
+                    }
+                }
+                None => Cell::Null,
+            },
             other => {
                 return Err(PgError::new(
                     code::UNDEFINED_FUNCTION,
@@ -4819,17 +5144,11 @@ impl Source for CatalogSource<'_> {
                     })
                 }
             }
-            ty::REGTYPE => (oid != 0).then(|| type_sql_name(oid, -1)),
+            ty::REGTYPE => (oid != 0 && pg_type(oid).is_some()).then(|| format_type(oid, -1)),
             ty::REGPROC | ty::REGPROCEDURE if oid == 0 => return "-".to_string(),
             ty::REGPROC => pg_proc(oid).map(|p| p.1.to_string()),
             ty::REGPROCEDURE => pg_proc(oid).map(|p| {
-                let args: Vec<String> =
-                    p.3.iter()
-                        .map(|t| match (type_sql_name(*t, -1), pg_type(*t)) {
-                            (name, Some(pg)) if name == "unknown" => pg.name.to_string(),
-                            (name, _) => name,
-                        })
-                        .collect();
+                let args: Vec<String> = p.3.iter().map(|t| format_type(*t, -1)).collect();
                 format!("{}({})", p.1, args.join(","))
             }),
             ty::REGNAMESPACE => self.namespace_name(oid),
@@ -5213,6 +5532,8 @@ pub(crate) struct CatalogQuery<'a> {
     ctx: SessionContext,
     session: CatalogSession,
     oids: &'a Mutex<Oids>,
+    /// The table and column number of each column of the result that reads a catalog table's.
+    origins: Option<Vec<Option<(u32, i16)>>>,
 }
 
 /// Binds `sql`, a catalog query with parameters of the types `given` (0 where the client gave
@@ -5240,16 +5561,22 @@ pub(crate) fn plan<'a>(
         names: &names,
         needs: RefCell::new(Vec::new()),
         needed: RefCell::new(HashSet::new()),
+        sleeps: RefCell::new(0),
     };
     let Some(bound) = query::bind(&query, &source, given)? else {
         return Ok(None);
     };
+    let origins = origins::tables(&query).and_then(|names| {
+        let tables = names.iter().map(system_table).collect::<Option<Vec<_>>>()?;
+        origins::origins(&query, &tables, bound.columns.len())
+    });
     Ok(Some(CatalogQuery {
         query,
         bound,
         ctx: ctx.clone(),
         session,
         oids,
+        origins,
     }))
 }
 
@@ -5261,7 +5588,15 @@ impl CatalogQuery<'_> {
 
     /// The columns of the query's result, which binding tells without reading the catalog.
     pub fn describe(&self) -> SchemaRef {
-        schema(&self.bound.columns)
+        self.schema()
+    }
+
+    fn schema(&self) -> SchemaRef {
+        let schema = schema(&self.bound.columns);
+        match &self.origins {
+            Some(found) => origins::with_origins(&schema, found),
+            None => schema,
+        }
     }
 
     /// Runs the query with `params`, reading what it selects of the catalog, until `interrupt`
@@ -5272,7 +5607,7 @@ impl CatalogQuery<'_> {
         interrupt: Interrupt,
     ) -> Result<(SchemaRef, Vec<RecordBatch>), PgError> {
         let params: Vec<Cell> = params.iter().map(cell).collect::<Result<_, _>>()?;
-        let schema = schema(&self.bound.columns);
+        let schema = self.schema();
         let mut data = CatalogData::default();
         let mut previous: Vec<Need> = Vec::new();
         for _ in 0..MAX_PASSES {
@@ -5285,6 +5620,7 @@ impl CatalogQuery<'_> {
                 names: &self.bound.names,
                 needs: RefCell::new(Vec::new()),
                 needed: RefCell::new(HashSet::new()),
+                sleeps: RefCell::new(0),
             };
             // The values of the result are written as their types in the pass, as writing
             // an OID as a name may need what the catalog has not read yet.
@@ -5310,7 +5646,15 @@ impl CatalogQuery<'_> {
             {
                 return result.map(|_| (Arc::clone(&schema), vec![]));
             }
-            load(&mut data, needs.clone(), &self.ctx, self.oids, &interrupt).await?;
+            load(
+                &mut data,
+                needs.clone(),
+                &self.ctx,
+                &self.session,
+                self.oids,
+                &interrupt,
+            )
+            .await?;
             previous = needs;
         }
         Err(PgError::new(
@@ -5318,6 +5662,349 @@ impl CatalogQuery<'_> {
             "the query needs too many reads of the catalog",
         ))
     }
+}
+
+/// A template pattern of `to_char`, and what it writes.
+type Pattern<'a> = (&'static str, &'a dyn Fn(&str) -> String);
+
+/// `to_char` of a `timestamp`, or of a `timestamptz` shown in `zone`, with PostgreSQL's
+/// template patterns for dates and times; other characters are copied.
+fn to_char_timestamp(
+    micros: i64,
+    zone: Option<chrono_tz::Tz>,
+    format: &str,
+) -> Result<String, PgError> {
+    use chrono::{Datelike, Offset, TimeZone, Timelike};
+    use chrono_tz::OffsetName;
+    let utc = chrono::DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| PgError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range"))?;
+    let (t, offset, abbreviation) = match zone {
+        Some(zone) => {
+            let local = zone.from_utc_datetime(&utc.naive_utc());
+            let offset = local.offset().fix().local_minus_utc();
+            let abbreviation = local.offset().abbreviation().map(str::to_string);
+            (local.naive_local(), Some(offset), abbreviation)
+        }
+        None => (utc.naive_utc(), None, None),
+    };
+    let numeric_offset = |offset: i32| {
+        let sign = if offset < 0 { '-' } else { '+' };
+        let (h, m) = (offset.abs() / 3600, offset.abs() % 3600 / 60);
+        if m == 0 {
+            format!("{sign}{h:02}")
+        } else {
+            format!("{sign}{h:02}:{m:02}")
+        }
+    };
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let cased = |name: &str, pattern: &str| -> String {
+        if pattern.chars().all(|c| c.is_ascii_uppercase()) {
+            name.to_uppercase()
+        } else if pattern.chars().all(|c| c.is_ascii_lowercase()) {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        }
+    };
+    let mut out = String::new();
+    let mut rest = format;
+    let mut fill = true;
+    while let Some(c) = rest.chars().next() {
+        if c == '"' {
+            let inner = &rest[1..];
+            let end = inner.find('"').unwrap_or(inner.len());
+            out.push_str(&inner[..end]);
+            rest = inner.get(end + 1..).unwrap_or("");
+            continue;
+        }
+        if rest.starts_with("FM") || rest.starts_with("fm") {
+            fill = false;
+            rest = &rest[2..];
+            continue;
+        }
+        let number = |value: i64, width: usize| {
+            if fill {
+                format!("{value:0width$}")
+            } else {
+                value.to_string()
+            }
+        };
+        let name = |name: String, width: usize| {
+            if fill { format!("{name:width$}") } else { name }
+        };
+        let hour12 = i64::from(if t.hour() % 12 == 0 {
+            12
+        } else {
+            t.hour() % 12
+        });
+        let patterns: &[Pattern<'_>] = &[
+            ("HH24", &|_| number(i64::from(t.hour()), 2)),
+            ("HH12", &|_| number(hour12, 2)),
+            ("HH", &|_| number(hour12, 2)),
+            ("MI", &|_| number(i64::from(t.minute()), 2)),
+            ("SSSSS", &|_| {
+                number(i64::from(t.num_seconds_from_midnight()), 1)
+            }),
+            ("SSSS", &|_| {
+                number(i64::from(t.num_seconds_from_midnight()), 1)
+            }),
+            ("SS", &|_| number(i64::from(t.second()), 2)),
+            ("MS", &|_| number(i64::from(t.nanosecond() / 1_000_000), 3)),
+            ("US", &|_| number(i64::from(t.nanosecond() / 1_000), 6)),
+            ("YYYY", &|_| number(i64::from(t.year()), 4)),
+            ("YYY", &|_| number(i64::from(t.year() % 1000), 3)),
+            ("YY", &|_| number(i64::from(t.year() % 100), 2)),
+            ("MONTH", &|p| name(cased(MONTHS[t.month0() as usize], p), 9)),
+            ("Month", &|p| name(cased(MONTHS[t.month0() as usize], p), 9)),
+            ("month", &|p| name(cased(MONTHS[t.month0() as usize], p), 9)),
+            ("MON", &|p| cased(&MONTHS[t.month0() as usize][..3], p)),
+            ("Mon", &|p| cased(&MONTHS[t.month0() as usize][..3], p)),
+            ("mon", &|p| cased(&MONTHS[t.month0() as usize][..3], p)),
+            ("MM", &|_| number(i64::from(t.month()), 2)),
+            ("DAY", &|p| {
+                name(
+                    cased(DAYS[t.weekday().num_days_from_sunday() as usize], p),
+                    9,
+                )
+            }),
+            ("Day", &|p| {
+                name(
+                    cased(DAYS[t.weekday().num_days_from_sunday() as usize], p),
+                    9,
+                )
+            }),
+            ("day", &|p| {
+                name(
+                    cased(DAYS[t.weekday().num_days_from_sunday() as usize], p),
+                    9,
+                )
+            }),
+            ("DY", &|p| {
+                cased(&DAYS[t.weekday().num_days_from_sunday() as usize][..3], p)
+            }),
+            ("Dy", &|p| {
+                cased(&DAYS[t.weekday().num_days_from_sunday() as usize][..3], p)
+            }),
+            ("dy", &|p| {
+                cased(&DAYS[t.weekday().num_days_from_sunday() as usize][..3], p)
+            }),
+            ("DDD", &|_| number(i64::from(t.ordinal()), 3)),
+            ("DD", &|_| number(i64::from(t.day()), 2)),
+            ("D", &|_| {
+                number(i64::from(t.weekday().number_from_sunday()), 1)
+            }),
+            ("AM", &|_| {
+                if t.hour() < 12 { "AM" } else { "PM" }.to_string()
+            }),
+            ("PM", &|_| {
+                if t.hour() < 12 { "AM" } else { "PM" }.to_string()
+            }),
+            ("am", &|_| {
+                if t.hour() < 12 { "am" } else { "pm" }.to_string()
+            }),
+            ("pm", &|_| {
+                if t.hour() < 12 { "am" } else { "pm" }.to_string()
+            }),
+            ("TZH", &|_| {
+                let offset = offset.unwrap_or(0);
+                format!(
+                    "{}{:02}",
+                    if offset < 0 { '-' } else { '+' },
+                    offset.abs() / 3600
+                )
+            }),
+            ("TZM", &|_| {
+                format!("{:02}", offset.unwrap_or(0).abs() % 3600 / 60)
+            }),
+            ("TZ", &|_| match (&abbreviation, offset) {
+                (Some(a), _) => a.to_uppercase(),
+                (None, Some(o)) => numeric_offset(o),
+                (None, None) => String::new(),
+            }),
+            ("tz", &|_| match (&abbreviation, offset) {
+                (Some(a), _) => a.to_lowercase(),
+                (None, Some(o)) => numeric_offset(o),
+                (None, None) => String::new(),
+            }),
+            ("OF", &|_| offset.map(numeric_offset).unwrap_or_default()),
+        ];
+        match patterns.iter().find(|(p, _)| rest.starts_with(p)) {
+            Some((pattern, render)) => {
+                out.push_str(&render(pattern));
+                rest = &rest[pattern.len()..];
+                fill = true;
+            }
+            None => {
+                let skip = if c == '\\' && rest.len() > 1 { 1 } else { 0 };
+                let next = rest[skip..].chars().next().unwrap_or(c);
+                out.push(next);
+                rest = &rest[skip + next.len_utf8()..];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The SQL name of the type `oid` with `modifier`, as `format_type` gives it: of the types of
+/// Lakeserve's columns, and of the catalog's own, as `pg_node_tree` and `int2vector`.
+fn format_type(oid: u32, modifier: i32) -> String {
+    match oid {
+        ty::INT2VECTOR => return "int2vector".to_string(),
+        ty::OIDVECTOR => return "oidvector".to_string(),
+        ty::UNKNOWN => return "unknown".to_string(),
+        _ => {}
+    }
+    let name = type_sql_name(oid, modifier);
+    if name != "unknown" {
+        return name;
+    }
+    match pg_type(oid) {
+        Some(t) if t.category == 'A' && t.elem != 0 => format!("{}[]", format_type(t.elem, -1)),
+        Some(t) => t.name.to_string(),
+        None => "???".to_string(),
+    }
+}
+
+/// The catalog table that `name` names, as a catalog query reads it.
+fn system_table(name: &origins::TableName) -> Option<origins::Table> {
+    let (schema, table) = match name.parts.as_slice() {
+        [table] => ("pg_catalog", table.as_str()),
+        [schema, table] => (schema.as_str(), table.as_str()),
+        _ => return None,
+    };
+    let (oid, ..) = system_relation_named(schema, table)?;
+    let spec = table_spec(schema, table)?;
+    Some(origins::Table {
+        oid: *oid,
+        name: name.alias.clone().unwrap_or_else(|| table.to_string()),
+        schema: name
+            .alias
+            .is_none()
+            .then(|| name.parts.first().cloned())
+            .flatten()
+            .filter(|_| name.parts.len() == 2),
+        columns: columns(spec).into_iter().map(|(c, _)| c).collect(),
+    })
+}
+
+/// `schema`, the result of `sql`, a query of Lakeserve's tables, with the table and column
+/// number of each column that reads a column of a table as its metadata, as a
+/// `RowDescription` tells them. The tables are those the session's catalog has now, with
+/// the OIDs that the catalog queries give them.
+pub(crate) async fn with_table_origins(
+    sql: &str,
+    schema: SchemaRef,
+    ctx: &SessionContext,
+    oids: &Mutex<Oids>,
+) -> SchemaRef {
+    let Ok(query) = query::parse(sql) else {
+        return schema;
+    };
+    let Some(names) = origins::tables(&query) else {
+        return schema;
+    };
+    let Some(tables) = user_tables(&names, ctx, oids).await else {
+        return schema;
+    };
+    match origins::origins(&query, &tables, schema.fields().len()) {
+        Some(found) => origins::with_origins(&schema, &found),
+        None => schema,
+    }
+}
+
+/// The tables of Lakeserve's catalog that `names` name, as a query of Lakeserve's reads them:
+/// `None` unless each is a table or view.
+async fn user_tables(
+    names: &[origins::TableName],
+    ctx: &SessionContext,
+    oids: &Mutex<Oids>,
+) -> Option<Vec<origins::Table>> {
+    let manager = ctx.extension::<CatalogManager>().ok()?;
+    let current: Vec<String> = Vec::<Arc<str>>::from(manager.default_database().ok()?)
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let default_catalog = manager.default_catalog().ok()?.to_string();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let path = match name.parts.as_slice() {
+            [table] => vec![table.clone()],
+            [schema, table] if schema == PUBLIC => {
+                let mut path = current.clone();
+                path.push(table.clone());
+                path
+            }
+            [schema, table] if schema != "pg_catalog" && schema != "information_schema" => {
+                vec![schema.clone(), table.clone()]
+            }
+            _ => return None,
+        };
+        let status = manager.get_table_or_view(&path).await.ok()?;
+        let columns = match &status.kind {
+            TableKind::Table { columns, .. }
+            | TableKind::View { columns, .. }
+            | TableKind::TemporaryView { columns, .. }
+            | TableKind::GlobalTemporaryView { columns, .. } => {
+                columns.iter().map(|c| c.name.clone()).collect()
+            }
+        };
+        let key = if is_temporary(&status.kind) {
+            ObjectKey::TempRelation {
+                name: status.name.clone(),
+            }
+        } else {
+            ObjectKey::Relation {
+                catalog: status
+                    .catalog
+                    .clone()
+                    .unwrap_or_else(|| default_catalog.clone()),
+                database: if status.database.is_empty() {
+                    path[..path.len() - 1].to_vec()
+                } else {
+                    status.database.clone()
+                },
+                name: status.name.clone(),
+            }
+        };
+        let oid = oids.lock().unwrap_or_else(PoisonError::into_inner).of(key);
+        out.push(origins::Table {
+            oid,
+            name: name
+                .alias
+                .clone()
+                .or_else(|| name.parts.last().cloned())
+                .unwrap_or_default(),
+            schema: if name.alias.is_none() && name.parts.len() == 2 {
+                name.parts.first().cloned()
+            } else {
+                None
+            },
+            columns,
+        });
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -5392,6 +6079,7 @@ mod tests {
             settings: vec![("bytea_output", "hex".to_string(), "")],
             application_name: String::new(),
             started: 0,
+            signal: None,
         }
     }
 
@@ -5438,6 +6126,7 @@ mod tests {
             names: &names,
             needs: RefCell::new(Vec::new()),
             needed: RefCell::new(HashSet::new()),
+            sleeps: RefCell::new(0),
         };
         let bound = query::bind(&query, &binding, &[])?.unwrap();
         let source = CatalogSource {
@@ -5566,6 +6255,7 @@ mod tests {
             names: &names,
             needs: RefCell::new(Vec::new()),
             needed: RefCell::new(HashSet::new()),
+            sleeps: RefCell::new(0),
         };
         let bound = query::bind(&query, &binding, &[]).unwrap().unwrap();
         let source = CatalogSource {
@@ -5696,5 +6386,73 @@ mod tests {
         let array = pg_type(1007).unwrap();
         assert_eq!(array.receive, 2400);
         assert_eq!(pg_proc(2400).unwrap().1, "array_recv");
+    }
+
+    #[test]
+    fn oids_are_stable_and_distinct() {
+        let key = |name: &str| ObjectKey::Relation {
+            catalog: "local".to_string(),
+            database: vec!["shop".to_string()],
+            name: name.to_string(),
+        };
+        let (mut first, mut second) = (Oids::default(), Oids::default());
+        let a = first.of(key("a"));
+        let b = first.of(key("b"));
+        // Another registry meeting them in another order gives each the same OID.
+        assert_eq!(second.of(key("b")), b);
+        assert_eq!(second.of(key("a")), a);
+        assert_ne!(a, b);
+        assert!((FIRST_OID..=i32::MAX as u32).contains(&a));
+        // The OIDs of a table and of a temporary view of its name differ.
+        assert_ne!(
+            first.of(ObjectKey::TempRelation {
+                name: "a".to_string()
+            }),
+            a
+        );
+        // An object whose OID another already has takes the next one free.
+        let mut taken = Oids::default();
+        taken.by_oid.insert(a, key("other"));
+        assert_eq!(taken.of(key("a")), a + 1);
+        assert_eq!(taken.key(a + 1), Some(&key("a")));
+        assert_eq!(taken.of(key("a")), a + 1);
+    }
+
+    #[test]
+    fn to_char_writes_postgresql_s_template_patterns() {
+        // 2024-07-04 12:05:06.123456 UTC.
+        let micros = 1_720_094_706_123_456;
+        let new_york = Some(chrono_tz::America::New_York);
+        assert_eq!(
+            to_char_timestamp(micros, new_york, "YYYY-MM-DD HH24:MI:SS TZ").unwrap(),
+            "2024-07-04 08:05:06 EDT"
+        );
+        assert_eq!(
+            to_char_timestamp(micros, new_york, "HH12:MI AM tz OF MS US").unwrap(),
+            "08:05 AM edt -04 123 123456"
+        );
+        assert_eq!(
+            to_char_timestamp(micros, None, "Day DD Mon YYYY \"at\" HH24").unwrap(),
+            "Thursday  04 Jul 2024 at 12"
+        );
+        assert_eq!(
+            to_char_timestamp(
+                micros,
+                Some(chrono_tz::Asia::Kolkata),
+                "FMDD FMMonth TZH:TZM"
+            )
+            .unwrap(),
+            "4 July +05:30"
+        );
+    }
+
+    #[test]
+    fn format_type_names_the_catalog_s_own_types() {
+        assert_eq!(format_type(194, -1), "pg_node_tree");
+        assert_eq!(format_type(28, -1), "xid");
+        assert_eq!(format_type(ty::INT2VECTOR, -1), "int2vector");
+        assert_eq!(format_type(2211, -1), "regtype[]");
+        assert_eq!(format_type(ty::INT4, -1), "integer");
+        assert_eq!(format_type(999_999, -1), "???");
     }
 }

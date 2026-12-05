@@ -11,6 +11,7 @@ mod catalog;
 mod connection;
 mod error;
 mod lexer;
+mod origins;
 mod protocol;
 mod query;
 mod session;

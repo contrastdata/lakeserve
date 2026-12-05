@@ -172,7 +172,11 @@ struct Shared {
 /// What a cancel request needs of a connection: its key, and the statement it runs.
 struct Backend {
     secret: i32,
+    /// The user the connection runs as, whom `pg_cancel_backend` checks.
+    user: String,
     running: Mutex<Option<Active>>,
+    /// Cancelled by `pg_terminate_backend`: the connection ends.
+    terminate: CancellationToken,
 }
 
 /// A statement that a connection runs: what cancels it, and its place among what a stopping
@@ -205,7 +209,7 @@ impl Backend {
 }
 
 impl Shared {
-    fn register(&self) -> (i32, Arc<Backend>) {
+    fn register(&self, user: &str) -> (i32, Arc<Backend>) {
         let random = SystemRandom::new();
         let mut backends = self.backends.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -221,7 +225,9 @@ impl Shared {
             }
             let backend = Arc::new(Backend {
                 secret,
+                user: user.to_string(),
                 running: Mutex::new(None),
+                terminate: CancellationToken::new(),
             });
             backends.insert(pid, Arc::clone(&backend));
             return (pid, backend);
@@ -233,6 +239,39 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&pid);
+    }
+
+    /// Cancels the statement that the connection `pid` runs, or ends the connection if
+    /// `terminate`, as `user` asks with `pg_cancel_backend` or `pg_terminate_backend`: whether
+    /// there is such a connection, which must run as `user`.
+    fn signal(&self, pid: i32, user: &str, terminate: bool) -> Result<bool, PgError> {
+        let backend = self
+            .backends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&pid)
+            .cloned();
+        let Some(backend) = backend else {
+            return Ok(false);
+        };
+        if backend.user != user {
+            let (what, whose) = if terminate {
+                ("terminate process", "terminated")
+            } else {
+                ("cancel query", "canceled")
+            };
+            return Err(
+                PgError::new("42501", format!("permission denied to {what}")).with_hint(format!(
+                    "only the role whose process is being {whose} may do this"
+                )),
+            );
+        }
+        if terminate {
+            backend.terminate.cancel();
+        } else {
+            backend.cancel_running();
+        }
+        Ok(true)
     }
 
     /// Cancels the statement that the connection `pid` runs, if `secret` is its key.
@@ -396,7 +435,7 @@ async fn handle(
             return;
         }
     };
-    let (pid, backend) = shared.register();
+    let (pid, backend) = shared.register(&startup.user);
     let (reader, writer) = tokio::io::split(stream);
     let closed = CancellationToken::new();
     let (messages, inbox) = mpsc::channel(64);
@@ -488,6 +527,7 @@ async fn run_until_closed(
     tokio::select! {
         ran = &mut run => return ran,
         () = closing.cancelled() => {}
+        () = backend.terminate.cancelled() => {}
     }
     // What still runs is stopped, a statement of the endpoint's own as well as an execution,
     // which the server interrupted.
@@ -1538,10 +1578,11 @@ fn fields_of(schema: &Schema, formats: &[i16]) -> Vec<FieldDescription> {
         .enumerate()
         .map(|(i, field)| {
             let (type_oid, type_modifier) = pg_type_of(field);
+            let (table_oid, column) = crate::origins::origin_of(field);
             FieldDescription {
                 name: field.name().clone(),
-                table_oid: 0,
-                column: 0,
+                table_oid,
+                column,
                 type_oid,
                 type_len: type_len(type_oid),
                 type_modifier,
@@ -2511,6 +2552,28 @@ impl Connection {
                 .unwrap_or_default()
                 .to_string(),
             started: self.shared.started,
+            signal: {
+                let shared = Arc::clone(&self.shared);
+                let user = self.user.clone();
+                Some(Arc::new(move |pid, terminate| {
+                    shared.signal(pid, &user, terminate)
+                }))
+            },
+        }
+    }
+
+    /// `schema`, the result of `sql`, with the tables and columns its columns read.
+    async fn with_table_origins(&self, sql: &str, schema: SchemaRef) -> SchemaRef {
+        if schema
+            .fields()
+            .iter()
+            .any(|f| f.metadata().contains_key(crate::origins::TABLE_KEY))
+        {
+            return schema;
+        }
+        match self.context().await {
+            Ok(ctx) => catalog::with_table_origins(sql, schema, &ctx, &self.shared.oids).await,
+            Err(_) => schema,
         }
     }
 
@@ -2675,11 +2738,23 @@ impl Connection {
                 let database = self.database().await?;
                 let translation = translate(&statement.sql, literals, &database)?;
                 match Shape::of(&translation.sql, &statement.sql) {
-                    Shape::Query => self
-                        .server()
-                        .describe_sql(self.session_id.clone(), self.user.clone(), translation.sql)
-                        .await
-                        .map_err(|status| from_status(&status)),
+                    Shape::Query => {
+                        let schema = self
+                            .server()
+                            .describe_sql(
+                                self.session_id.clone(),
+                                self.user.clone(),
+                                translation.sql,
+                            )
+                            .await
+                            .map_err(|status| from_status(&status))?;
+                        match schema {
+                            Some(schema) => {
+                                Ok(Some(self.with_table_origins(&statement.sql, schema).await))
+                            }
+                            None => Ok(None),
+                        }
+                    }
                     // `EXPLAIN` answers its plan as one column of text, and `EXPLAIN ANALYZE`
                     // runs what it explains: neither is run to be described.
                     Shape::Explain { .. } => Ok(Some(text_schema(&["plan"]))),
@@ -2946,6 +3021,21 @@ impl Connection {
             if let Some(described) = &described {
                 check_unchanged(described.as_ref(), schema.as_ref())?;
             }
+            let schema = match schema {
+                Some(schema)
+                    if describe
+                        && running.shape == Shape::Query
+                        && matches!(running.rows.source, Source::Spark(..)) =>
+                {
+                    let sql = running.sql.clone();
+                    Some(
+                        guard
+                            .run(async { Ok(self.with_table_origins(&sql, schema).await) })
+                            .await?,
+                    )
+                }
+                schema => schema,
+            };
             if let Some(schema) = &schema {
                 check_formats(&portal.formats, schema.fields().len())?;
                 check_columns(schema.fields().len())?;
