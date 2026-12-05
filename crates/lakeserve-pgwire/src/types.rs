@@ -5,23 +5,28 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use bytes::{BufMut, BytesMut};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike};
+use chrono::{
+    DateTime, Datelike, MappedLocalTime, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta,
+    TimeZone, Utc,
+};
 use chrono_tz::Tz;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Date32Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, GenericListArray, Int16Array, Int32Array, Int64Array,
-    IntervalMonthDayNanoArray, OffsetSizeTrait, StringArray, StringBuilder, Time64MicrosecondArray,
-    TimestampMicrosecondArray, UInt32Array,
+    IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray, OffsetSizeTrait,
+    StringArray, StringBuilder, Time64MicrosecondArray, TimestampMicrosecondArray, UInt32Array,
 };
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, IntervalMonthDayNano, IntervalUnit, TimeUnit,
+    ArrowNativeType, DataType, DurationMicrosecondType, DurationMillisecondType,
+    DurationNanosecondType, DurationSecondType, Field, FieldRef, IntervalMonthDayNano,
+    IntervalUnit, TimeUnit,
 };
-use datafusion::arrow::json::writer::{
-    Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder,
-};
+use datafusion::arrow::json::writer::{EncoderOptions, NullableEncoder, make_encoder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use lakeserve_common_datafusion::variant::is_variant_storage_field;
+use parquet_variant_compute::VariantArray;
 
 use crate::error::{PgError, code};
 
@@ -30,6 +35,7 @@ pub(crate) mod oid {
     pub const BOOL: u32 = 16;
     pub const BYTEA: u32 = 17;
     pub const CHAR: u32 = 18;
+    pub const NAME: u32 = 19;
     pub const INT8: u32 = 20;
     pub const INT2: u32 = 21;
     pub const INT4: u32 = 23;
@@ -39,6 +45,7 @@ pub(crate) mod oid {
     pub const JSON: u32 = 114;
     pub const FLOAT4: u32 = 700;
     pub const FLOAT8: u32 = 701;
+    pub const UNKNOWN: u32 = 705;
     pub const BPCHAR: u32 = 1042;
     pub const VARCHAR: u32 = 1043;
     pub const DATE: u32 = 1082;
@@ -153,19 +160,31 @@ pub(crate) fn type_sql_name(oid: u32, modifier: i32) -> String {
         oid::TIME => "time without time zone",
         oid::TIMETZ => "time with time zone",
         oid::CHAR => "\"char\"",
-        oid::NUMERIC if modifier >= 4 => {
-            let m = modifier - 4;
-            return format!("numeric({},{})", m >> 16, m & 0xffff);
+        oid::NUMERIC if numeric_typmod_parts(modifier).is_some() => {
+            let (precision, scale) = numeric_typmod_parts(modifier).unwrap_or_default();
+            return format!("numeric({precision},{scale})");
         }
         oid => match type_info(oid) {
             Some(info) if info.element != 0 => {
-                return format!("{}[]", type_sql_name(info.element, -1));
+                return format!("{}[]", type_sql_name(info.element, modifier));
             }
             Some(info) => info.name,
             None => "unknown",
         },
     };
     base.to_string()
+}
+
+/// The type modifier of `numeric(precision, scale)`: PostgreSQL keeps the scale, which may be
+/// negative, in the low 11 bits.
+fn numeric_typmod(precision: u8, scale: i8) -> i32 {
+    ((i32::from(precision) << 16) | (i32::from(scale) & 0x7ff)) + 4
+}
+
+/// The precision and scale of a `numeric` type modifier, if it has them.
+pub(crate) fn numeric_typmod_parts(modifier: i32) -> Option<(i32, i32)> {
+    let m = modifier.checked_sub(4).filter(|m| *m >= 0)?;
+    Some(((m >> 16) & 0xffff, ((m & 0x7ff) ^ 0x400) - 0x400))
 }
 
 /// The field metadata key by which the catalog's schemas name the PostgreSQL type of a column
@@ -200,10 +219,7 @@ fn pg_type_of_data_type(data_type: &DataType) -> (u32, i32) {
         DataType::Decimal32(p, s)
         | DataType::Decimal64(p, s)
         | DataType::Decimal128(p, s)
-        | DataType::Decimal256(p, s) => {
-            let scale = (*s).max(0) as i32;
-            (oid::NUMERIC, ((i32::from(*p) << 16) | scale) + 4)
-        }
+        | DataType::Decimal256(p, s) => (oid::NUMERIC, numeric_typmod(*p, *s)),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => (oid::TEXT, -1),
         DataType::Binary
         | DataType::LargeBinary
@@ -219,30 +235,26 @@ fn pg_type_of_data_type(data_type: &DataType) -> (u32, i32) {
         | DataType::LargeList(element)
         | DataType::FixedSizeList(element, _)
         | DataType::ListView(element)
-        | DataType::LargeListView(element) => match array_type_of(element) {
-            Some(array) => (array, -1),
-            None => (oid::JSON, -1),
-        },
+        | DataType::LargeListView(element) => array_type_of(element).unwrap_or((oid::JSON, -1)),
         DataType::Struct(_) | DataType::Map(_, _) | DataType::Union(_, _) => (oid::JSON, -1),
         DataType::Null => (oid::TEXT, -1),
         _ => (oid::TEXT, -1),
     }
 }
 
-/// The array type of a list of `element`, if PostgreSQL has one; lists of lists, structs and
-/// maps are sent as JSON.
-fn array_type_of(element: &Field) -> Option<u32> {
-    let (element, _) = pg_type_of(element);
+/// The array type of a list of `element`, with its elements' type modifier, if PostgreSQL has
+/// one; lists of lists, structs and maps are sent as JSON.
+fn array_type_of(element: &Field) -> Option<(u32, i32)> {
+    let (element, modifier) = pg_type_of(element);
     let info = type_info(element)?;
     (info.element == 0 && info.array != 0 && element != oid::JSON && element != oid::JSONB)
-        .then_some(info.array)
+        .then_some((info.array, modifier))
 }
 
 /// The length that a `RowDescription` gives for `oid`.
 pub(crate) fn type_len(oid: u32) -> i16 {
     type_info(oid).map_or(-1, |info| info.len)
 }
-
 /// The Spark SQL type of a PostgreSQL type, as parameters and casts take it.
 pub(crate) fn spark_type_of(oid: u32) -> String {
     match oid {
@@ -305,6 +317,55 @@ const PG_EPOCH_DAYS: i32 = 10_957;
 /// Microseconds from 1970-01-01 to 2000-01-01.
 const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
 
+/// Microseconds in a day, an hour and a minute.
+const DAY_MICROS: i64 = 86_400_000_000;
+const HOUR_MICROS: i64 = 3_600_000_000;
+const MINUTE_MICROS: i64 = 60_000_000;
+/// The first day of PostgreSQL's dates, 4714-11-24 BC, and the day after their last,
+/// 5874898-01-01, in days from 1970-01-01.
+const DATE_MIN_UNIX_DAYS: i64 = -2_440_588;
+const DATE_END_UNIX_DAYS: i64 = 2_145_042_906;
+/// The first instant of PostgreSQL's timestamps, 4714-11-24 00:00 BC, in microseconds from
+/// 1970-01-01. Every later 64-bit count of microseconds is before their end.
+const TIMESTAMP_MIN_UNIX_MICROS: i64 = -210_866_803_200_000_000;
+/// The most elements a binary array parameter may have.
+const MAX_ARRAY_PARAM_ELEMENTS: usize = 1 << 20;
+
+/// SQLSTATEs that only this module raises.
+const CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
+const INTERVAL_FIELD_OVERFLOW: &str = "22015";
+const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
+
+fn date_out_of_range() -> PgError {
+    PgError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range")
+}
+
+fn timestamp_out_of_range() -> PgError {
+    PgError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range")
+}
+
+fn interval_out_of_range() -> PgError {
+    PgError::new(INTERVAL_FIELD_OVERFLOW, "interval out of range")
+}
+
+fn nul_in_text() -> PgError {
+    PgError::new(
+        CHARACTER_NOT_IN_REPERTOIRE,
+        "invalid byte sequence for encoding \"UTF8\": 0x00",
+    )
+    .with_hint("PostgreSQL's text cannot hold a NUL character; send such values as bytea")
+}
+
+/// Fails if `text` holds a NUL, which PostgreSQL's text cannot, and a client reading it as a C
+/// string would cut short.
+fn reject_nul(text: &str) -> Result<&str, PgError> {
+    if text.as_bytes().contains(&0) {
+        Err(nul_in_text())
+    } else {
+        Ok(text)
+    }
+}
+
 /// A column of a batch, ready to write its values in one format.
 pub(crate) struct ColumnEncoder {
     values: Values,
@@ -326,11 +387,11 @@ enum Values {
     Date(Date32Array),
     Time(Time64MicrosecondArray),
     Timestamp(TimestampMicrosecondArray, Option<Tz>),
-    Interval(IntervalMonthDayNanoArray),
+    Interval(Intervals),
     Uuid(FixedSizeBinaryArray),
     List {
         offsets: Vec<usize>,
-        nulls: Option<datafusion::arrow::buffer::NullBuffer>,
+        nulls: Option<NullBuffer>,
         element: u32,
         values: Box<ColumnEncoder>,
     },
@@ -342,6 +403,104 @@ enum TextKind {
     Numeric,
     Json,
     Jsonb,
+}
+
+/// An interval as PostgreSQL holds it: months, days and microseconds, each apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PgInterval {
+    pub months: i32,
+    pub days: i32,
+    pub micros: i64,
+}
+
+impl From<IntervalMonthDayNano> for PgInterval {
+    fn from(value: IntervalMonthDayNano) -> Self {
+        Self {
+            months: value.months,
+            days: value.days,
+            micros: value.nanoseconds / 1000,
+        }
+    }
+}
+
+/// A column of intervals or durations, each of whose values becomes a [`PgInterval`] without
+/// passing through a narrower unit.
+enum Intervals {
+    MonthDayNano(IntervalMonthDayNanoArray),
+    DayTime(IntervalDayTimeArray),
+    YearMonth(IntervalYearMonthArray),
+    Duration(ArrayRef, TimeUnit),
+}
+
+impl Intervals {
+    fn try_new(array: &ArrayRef) -> Result<Self, PgError> {
+        Ok(match array.data_type() {
+            DataType::Interval(IntervalUnit::DayTime) => {
+                Self::DayTime(array.as_primitive().clone())
+            }
+            DataType::Interval(IntervalUnit::YearMonth) => {
+                Self::YearMonth(array.as_primitive().clone())
+            }
+            DataType::Duration(unit) => Self::Duration(Arc::clone(array), *unit),
+            _ => Self::MonthDayNano(
+                cast(array, &DataType::Interval(IntervalUnit::MonthDayNano))?
+                    .as_primitive()
+                    .clone(),
+            ),
+        })
+    }
+
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::MonthDayNano(a) => a.is_null(row),
+            Self::DayTime(a) => a.is_null(row),
+            Self::YearMonth(a) => a.is_null(row),
+            Self::Duration(a, _) => a.is_null(row),
+        }
+    }
+
+    fn value(&self, row: usize) -> Result<PgInterval, PgError> {
+        Ok(match self {
+            Self::MonthDayNano(a) => a.value(row).into(),
+            Self::DayTime(a) => {
+                let v = a.value(row);
+                PgInterval {
+                    months: 0,
+                    days: v.days,
+                    micros: i64::from(v.milliseconds) * 1000,
+                }
+            }
+            Self::YearMonth(a) => PgInterval {
+                months: a.value(row),
+                days: 0,
+                micros: 0,
+            },
+            Self::Duration(a, unit) => {
+                let micros = match unit {
+                    TimeUnit::Second => a
+                        .as_primitive::<DurationSecondType>()
+                        .value(row)
+                        .checked_mul(1_000_000),
+                    TimeUnit::Millisecond => a
+                        .as_primitive::<DurationMillisecondType>()
+                        .value(row)
+                        .checked_mul(1000),
+                    TimeUnit::Microsecond => {
+                        Some(a.as_primitive::<DurationMicrosecondType>().value(row))
+                    }
+                    TimeUnit::Nanosecond => {
+                        Some(a.as_primitive::<DurationNanosecondType>().value(row) / 1000)
+                    }
+                }
+                .ok_or_else(interval_out_of_range)?;
+                PgInterval {
+                    months: 0,
+                    days: 0,
+                    micros,
+                }
+            }
+        })
+    }
 }
 
 fn cast(array: &ArrayRef, to: &DataType) -> Result<ArrayRef, PgError> {
@@ -357,7 +516,8 @@ fn cast(array: &ArrayRef, to: &DataType) -> Result<ArrayRef, PgError> {
 
 impl ColumnEncoder {
     /// The encoder of `array`, a column of `field` that the client is told is of type `oid`,
-    /// in the binary format if `binary`.
+    /// in the binary format if `binary`. It converts every value of `array`, so a caller that
+    /// sends only some rows passes only those.
     pub fn try_new(
         field: &FieldRef,
         array: &ArrayRef,
@@ -411,11 +571,7 @@ impl ColumnEncoder {
                     .clone(),
                     Some(context.time_zone),
                 ),
-                oid::INTERVAL => Values::Interval(
-                    cast(&array, &DataType::Interval(IntervalUnit::MonthDayNano))?
-                        .as_primitive()
-                        .clone(),
-                ),
+                oid::INTERVAL => Values::Interval(Intervals::try_new(&array)?),
                 oid::UUID => match array.data_type() {
                     DataType::FixedSizeBinary(16) => {
                         Values::Uuid(array.as_fixed_size_binary().clone())
@@ -457,7 +613,8 @@ impl ColumnEncoder {
         }
     }
 
-    /// Writes the value of `row`, which is not null, to `out`.
+    /// Writes the value of `row`, which is not null, to `out`. On an error `out` may hold part
+    /// of the value; [`write_row`] takes it back.
     pub fn write(&self, row: usize, out: &mut BytesMut) -> Result<(), PgError> {
         if self.binary {
             self.write_binary(row, out)
@@ -478,7 +635,13 @@ impl ColumnEncoder {
                 out.put_slice(format_float(f64::from(a.value(row)), true).as_bytes())
             }
             Values::Float64(a) => out.put_slice(format_float(a.value(row), false).as_bytes()),
-            Values::Text(a, _) => out.put_slice(a.value(row).as_bytes()),
+            Values::Text(a, kind) => {
+                let value = a.value(row);
+                if *kind == TextKind::Text {
+                    reject_nul(value)?;
+                }
+                out.put_slice(value.as_bytes())
+            }
             Values::Bytes(a) => {
                 out.put_slice(b"\\x");
                 for b in a.value(row) {
@@ -486,11 +649,11 @@ impl ColumnEncoder {
                 }
             }
             Values::Date(a) => out.put_slice(format_date(a.value(row))?.as_bytes()),
-            Values::Time(a) => out.put_slice(format_time(a.value(row)).as_bytes()),
+            Values::Time(a) => out.put_slice(format_time(checked_time(a.value(row))?).as_bytes()),
             Values::Timestamp(a, tz) => {
                 out.put_slice(format_timestamp(a.value(row), tz.as_ref())?.as_bytes())
             }
-            Values::Interval(a) => out.put_slice(format_interval(a.value(row)).as_bytes()),
+            Values::Interval(a) => out.put_slice(format_interval(a.value(row)?).as_bytes()),
             Values::Uuid(a) => out.put_slice(
                 uuid::Uuid::from_slice(a.value(row))
                     .map_err(PgError::internal)?
@@ -531,7 +694,8 @@ impl ColumnEncoder {
             Values::Float32(a) => out.put_f32(a.value(row)),
             Values::Float64(a) => out.put_f64(a.value(row)),
             Values::Text(a, kind) => match kind {
-                TextKind::Text | TextKind::Json => out.put_slice(a.value(row).as_bytes()),
+                TextKind::Text => out.put_slice(reject_nul(a.value(row))?.as_bytes()),
+                TextKind::Json => out.put_slice(a.value(row).as_bytes()),
                 TextKind::Jsonb => {
                     out.put_u8(1);
                     out.put_slice(a.value(row).as_bytes());
@@ -539,12 +703,12 @@ impl ColumnEncoder {
                 TextKind::Numeric => numeric_to_binary(a.value(row), out)?,
             },
             Values::Bytes(a) => out.put_slice(a.value(row)),
-            Values::Date(a) => out.put_i32(a.value(row) - PG_EPOCH_DAYS),
-            Values::Time(a) => out.put_i64(a.value(row)),
-            Values::Timestamp(a, _) => out.put_i64(a.value(row) - PG_EPOCH_MICROS),
+            Values::Date(a) => out.put_i32(pg_date(a.value(row))?),
+            Values::Time(a) => out.put_i64(checked_time(a.value(row))?),
+            Values::Timestamp(a, _) => out.put_i64(pg_timestamp(a.value(row))?),
             Values::Interval(a) => {
-                let v = a.value(row);
-                out.put_i64(v.nanoseconds / 1000);
+                let v = a.value(row)?;
+                out.put_i64(v.micros);
                 out.put_i32(v.days);
                 out.put_i32(v.months);
             }
@@ -557,10 +721,17 @@ impl ColumnEncoder {
             } => {
                 let (start, end) = (offsets[row], offsets[row + 1]);
                 let has_null = (start..end).any(|i| values.is_null(i));
+                if start == end {
+                    // PostgreSQL's empty array has no dimensions.
+                    out.put_i32(0);
+                    out.put_i32(0);
+                    out.put_u32(*element);
+                    return Ok(());
+                }
                 out.put_i32(1);
                 out.put_i32(i32::from(has_null));
                 out.put_u32(*element);
-                out.put_i32((end - start) as i32);
+                out.put_i32(i32::try_from(end - start).map_err(|_| value_too_large())?);
                 out.put_i32(1);
                 for i in start..end {
                     if values.is_null(i) {
@@ -569,7 +740,8 @@ impl ColumnEncoder {
                         let at = out.len();
                         out.put_i32(0);
                         values.write_binary(i, out)?;
-                        let len = (out.len() - at - 4) as i32;
+                        let len =
+                            i32::try_from(out.len() - at - 4).map_err(|_| value_too_large())?;
                         out[at..at + 4].copy_from_slice(&len.to_be_bytes());
                     }
                 }
@@ -577,6 +749,38 @@ impl ColumnEncoder {
         }
         Ok(())
     }
+}
+
+fn value_too_large() -> PgError {
+    PgError::new(PROGRAM_LIMIT_EXCEEDED, "a value is too large to send")
+}
+
+/// Writes the values of `row` of a batch's `encoders` as a `DataRow` holds them after its count
+/// of columns: each as its length and bytes, or -1 if it is null. On an error, `out` is left as
+/// it was, so that the caller can take back the row it began and send the error in its place;
+/// the messages before it stay whole.
+pub(crate) fn write_row(
+    encoders: &[ColumnEncoder],
+    row: usize,
+    out: &mut BytesMut,
+) -> Result<(), PgError> {
+    let start = out.len();
+    let result = encoders.iter().try_for_each(|encoder| {
+        if encoder.is_null(row) {
+            out.put_i32(-1);
+            return Ok(());
+        }
+        let at = out.len();
+        out.put_i32(0);
+        encoder.write(row, out)?;
+        let len = i32::try_from(out.len() - at - 4).map_err(|_| value_too_large())?;
+        out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+        Ok(())
+    });
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
 }
 
 /// Writes formatted text into a buffer.
@@ -614,7 +818,8 @@ fn put_array_element(out: &mut BytesMut, text: &[u8]) {
     out.put_u8(b'"');
 }
 
-/// The values of a list column, whose elements are of type `element`.
+/// The values of a list column, whose elements are of type `element`. Only the elements the
+/// list's rows hold are converted, however many more its values array has.
 fn list_values(
     array: &ArrayRef,
     element: u32,
@@ -628,21 +833,16 @@ fn list_values(
         context: &EncodeContext,
         field: &FieldRef,
     ) -> Result<Values, PgError> {
-        let offsets = list
-            .value_offsets()
-            .iter()
-            .map(|o| o.as_usize())
-            .collect::<Vec<_>>();
+        let offsets = list.value_offsets();
+        let first = offsets.first().map_or(0, |o| o.as_usize());
+        let last = offsets.last().map_or(0, |o| o.as_usize());
+        let values = list.values().slice(first, last - first);
         Ok(Values::List {
-            offsets,
+            offsets: offsets.iter().map(|o| o.as_usize() - first).collect(),
             nulls: list.nulls().cloned(),
             element,
             values: Box::new(ColumnEncoder::try_new(
-                field,
-                list.values(),
-                element,
-                binary,
-                context,
+                field, &values, element, binary, context,
             )?),
         })
     }
@@ -684,58 +884,194 @@ fn text_strings(array: &ArrayRef) -> Result<StringArray, PgError> {
     }
 }
 
-/// Encodes Lakeserve's variant columns, wherever they are nested, as their JSON.
-#[derive(Debug)]
-struct VariantAsJson;
-
-struct OwnedJson(StringArray);
-
-impl Encoder for OwnedJson {
-    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.0.value(idx).as_bytes());
-    }
+/// A column written as JSON. Lists, structs and maps are walked here, with the fields their
+/// types name, so that Lakeserve's variants are found wherever they are nested; Arrow's encoder
+/// writes the other values.
+enum JsonNode<'a> {
+    Leaf(NullableEncoder<'a>),
+    Variant(VariantArray),
+    List {
+        offsets: Vec<usize>,
+        nulls: Option<NullBuffer>,
+        values: Box<JsonNode<'a>>,
+    },
+    Struct {
+        names: Vec<Vec<u8>>,
+        nulls: Option<NullBuffer>,
+        fields: Vec<JsonNode<'a>>,
+    },
+    /// A map, written as an object if its keys are strings, and otherwise as an array of
+    /// `{"key": …, "value": …}` objects, which no two keys can collide in.
+    Map {
+        offsets: Vec<usize>,
+        nulls: Option<NullBuffer>,
+        keys: Box<JsonNode<'a>>,
+        values: Box<JsonNode<'a>>,
+        string_keys: bool,
+    },
 }
 
-impl EncoderFactory for VariantAsJson {
-    fn make_default_encoder<'a>(
-        &self,
+fn json_string(name: &str) -> Vec<u8> {
+    serde_json::to_vec(name).unwrap_or_else(|_| b"\"\"".to_vec())
+}
+
+impl<'a> JsonNode<'a> {
+    fn try_new(
         field: &'a FieldRef,
         array: &'a dyn Array,
-        _options: &'a EncoderOptions,
-    ) -> Result<Option<NullableEncoder<'a>>, datafusion::arrow::error::ArrowError> {
-        if !is_variant_storage_field(field) {
-            return Ok(None);
+        options: &'a EncoderOptions,
+    ) -> Result<Self, PgError> {
+        if is_variant_storage_field(field) {
+            return Ok(Self::Variant(VariantArray::try_new(array)?));
         }
-        let json = variant_json(array)?;
-        let nulls = json.nulls().cloned();
-        Ok(Some(NullableEncoder::new(Box::new(OwnedJson(json)), nulls)))
+        Ok(match array.data_type() {
+            DataType::List(child) => {
+                let list = array.as_list::<i32>();
+                Self::List {
+                    offsets: list.value_offsets().iter().map(|o| o.as_usize()).collect(),
+                    nulls: list.nulls().cloned(),
+                    values: Box::new(Self::try_new(child, list.values().as_ref(), options)?),
+                }
+            }
+            DataType::LargeList(child) => {
+                let list = array.as_list::<i64>();
+                Self::List {
+                    offsets: list.value_offsets().iter().map(|o| o.as_usize()).collect(),
+                    nulls: list.nulls().cloned(),
+                    values: Box::new(Self::try_new(child, list.values().as_ref(), options)?),
+                }
+            }
+            DataType::FixedSizeList(child, size) => {
+                let list = array.as_fixed_size_list();
+                let size = usize::try_from(*size).map_err(PgError::internal)?;
+                Self::List {
+                    offsets: (0..=list.len()).map(|i| i * size).collect(),
+                    nulls: list.nulls().cloned(),
+                    values: Box::new(Self::try_new(child, list.values().as_ref(), options)?),
+                }
+            }
+            DataType::Struct(fields) => {
+                let array = array.as_struct();
+                Self::Struct {
+                    names: fields.iter().map(|f| json_string(f.name())).collect(),
+                    nulls: array.nulls().cloned(),
+                    fields: fields
+                        .iter()
+                        .zip(array.columns())
+                        .map(|(field, column)| Self::try_new(field, column.as_ref(), options))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            DataType::Map(entries, _) => {
+                let map = array.as_map();
+                let DataType::Struct(entry_fields) = entries.data_type() else {
+                    return Err(PgError::internal("a map's entries are not a struct"));
+                };
+                let (Some(key_field), Some(value_field)) =
+                    (entry_fields.first(), entry_fields.get(1))
+                else {
+                    return Err(PgError::internal("a map's entries lack a key or a value"));
+                };
+                if map.keys().null_count() > 0 {
+                    return Err(PgError::internal("a map has a null key"));
+                }
+                let string_keys = matches!(
+                    key_field.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                );
+                Self::Map {
+                    offsets: map.value_offsets().iter().map(|o| o.as_usize()).collect(),
+                    nulls: map.nulls().cloned(),
+                    keys: Box::new(Self::try_new(key_field, map.keys().as_ref(), options)?),
+                    values: Box::new(Self::try_new(value_field, map.values().as_ref(), options)?),
+                    string_keys,
+                }
+            }
+            _ => Self::Leaf(make_encoder(field, array, options)?),
+        })
     }
-}
 
-/// The JSON of each value of a variant column.
-fn variant_json(array: &dyn Array) -> Result<StringArray, datafusion::arrow::error::ArrowError> {
-    use parquet_variant_json::VariantToJson;
-    let variant = parquet_variant_compute::VariantArray::try_new(array)?;
-    let mut json = StringBuilder::new();
-    for i in 0..variant.len() {
-        if variant.is_null(i) {
-            json.append_null();
-        } else {
-            json.append_value(variant.value(i).to_json_string()?);
+    fn is_null(&self, idx: usize) -> bool {
+        match self {
+            Self::Leaf(encoder) => encoder.is_null(idx),
+            Self::Variant(array) => array.is_null(idx),
+            Self::List { nulls, .. } | Self::Struct { nulls, .. } | Self::Map { nulls, .. } => {
+                nulls.as_ref().is_some_and(|n| n.is_null(idx))
+            }
         }
     }
-    Ok(json.finish())
+
+    /// Writes the value at `idx`, or `null`.
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) -> Result<(), PgError> {
+        if self.is_null(idx) {
+            out.extend_from_slice(b"null");
+            return Ok(());
+        }
+        match self {
+            Self::Leaf(encoder) => encoder.encode(idx, out),
+            Self::Variant(array) => {
+                use parquet_variant_json::VariantToJson;
+                out.extend_from_slice(array.value(idx).to_json_string()?.as_bytes());
+            }
+            Self::List {
+                offsets, values, ..
+            } => {
+                out.push(b'[');
+                for (i, element) in (offsets[idx]..offsets[idx + 1]).enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    values.encode(element, out)?;
+                }
+                out.push(b']');
+            }
+            Self::Struct { names, fields, .. } => {
+                out.push(b'{');
+                for (i, (name, field)) in names.iter().zip(fields).enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(name);
+                    out.push(b':');
+                    field.encode(idx, out)?;
+                }
+                out.push(b'}');
+            }
+            Self::Map {
+                offsets,
+                keys,
+                values,
+                string_keys,
+                ..
+            } => {
+                out.push(if *string_keys { b'{' } else { b'[' });
+                for (i, entry) in (offsets[idx]..offsets[idx + 1]).enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    if *string_keys {
+                        keys.encode(entry, out)?;
+                        out.push(b':');
+                        values.encode(entry, out)?;
+                    } else {
+                        out.extend_from_slice(b"{\"key\":");
+                        keys.encode(entry, out)?;
+                        out.extend_from_slice(b",\"value\":");
+                        values.encode(entry, out)?;
+                        out.push(b'}');
+                    }
+                }
+                out.push(if *string_keys { b'}' } else { b']' });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Each value of `array`, a column of `field`, as JSON text.
 fn json_strings(field: &FieldRef, array: &ArrayRef) -> Result<StringArray, PgError> {
-    if is_variant_storage_field(field) {
-        return Ok(variant_json(array.as_ref())?);
-    }
-    let options = EncoderOptions::default()
-        .with_explicit_nulls(true)
-        .with_encoder_factory(Arc::new(VariantAsJson));
-    let mut encoder = make_encoder(field, array.as_ref(), &options)?;
+    let options = EncoderOptions::default().with_explicit_nulls(true);
+    let mut node = JsonNode::try_new(field, array.as_ref(), &options)?;
     let mut builder = StringBuilder::with_capacity(array.len(), array.len() * 16);
     let mut buf = Vec::new();
     for row in 0..array.len() {
@@ -743,7 +1079,7 @@ fn json_strings(field: &FieldRef, array: &ArrayRef) -> Result<StringArray, PgErr
             builder.append_null();
         } else {
             buf.clear();
-            encoder.encode(row, &mut buf);
+            node.encode(row, &mut buf)?;
             builder.append_value(String::from_utf8_lossy(&buf));
         }
     }
@@ -785,7 +1121,7 @@ pub(crate) fn format_float(value: f64, single: bool) -> String {
     }
 }
 
-fn bc_year(year: i32) -> (i32, bool) {
+fn bc_year(year: i64) -> (i64, bool) {
     if year <= 0 {
         (1 - year, true)
     } else {
@@ -793,14 +1129,65 @@ fn bc_year(year: i32) -> (i32, bool) {
     }
 }
 
+/// The proleptic Gregorian year, month and day of a day counted from 1970-01-01, for every day
+/// a 64-bit count can hold.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Fails unless `days` from 1970-01-01 is a day PostgreSQL's dates hold.
+fn check_date(days: i64) -> Result<i64, PgError> {
+    if (DATE_MIN_UNIX_DAYS..DATE_END_UNIX_DAYS).contains(&days) {
+        Ok(days)
+    } else {
+        Err(date_out_of_range())
+    }
+}
+
+/// A date of Arrow's, in days from 1970-01-01, as PostgreSQL's binary form counts it, from
+/// 2000-01-01.
+fn pg_date(days: i32) -> Result<i32, PgError> {
+    let days = check_date(i64::from(days))? - i64::from(PG_EPOCH_DAYS);
+    i32::try_from(days).map_err(|_| date_out_of_range())
+}
+
+/// A timestamp of Arrow's, in microseconds from 1970-01-01, as PostgreSQL's binary form counts
+/// it, from 2000-01-01.
+fn pg_timestamp(micros: i64) -> Result<i64, PgError> {
+    if micros < TIMESTAMP_MIN_UNIX_MICROS {
+        return Err(timestamp_out_of_range());
+    }
+    micros
+        .checked_sub(PG_EPOCH_MICROS)
+        .ok_or_else(timestamp_out_of_range)
+}
+
+/// Fails unless `micros` is a time of day, from 00:00:00 to 24:00:00 as PostgreSQL's hold.
+fn checked_time(micros: i64) -> Result<i64, PgError> {
+    if (0..=DAY_MICROS).contains(&micros) {
+        Ok(micros)
+    } else {
+        Err(PgError::new(
+            code::DATETIME_FIELD_OVERFLOW,
+            "time out of range",
+        ))
+    }
+}
+
 fn format_date(days: i32) -> Result<String, PgError> {
-    let date = NaiveDate::from_num_days_from_ce_opt(days + 719_163)
-        .ok_or_else(|| PgError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"))?;
-    let (year, bc) = bc_year(date.year());
+    let (year, month, day) = civil_from_days(check_date(i64::from(days))?);
+    let (year, bc) = bc_year(year);
     Ok(format!(
-        "{year:04}-{:02}-{:02}{}",
-        date.month(),
-        date.day(),
+        "{year:04}-{month:02}-{day:02}{}",
         if bc { " BC" } else { "" }
     ))
 }
@@ -825,28 +1212,39 @@ fn format_time(micros: i64) -> String {
     )
 }
 
-fn format_timestamp(micros: i64, tz: Option<&Tz>) -> Result<String, PgError> {
-    let utc = DateTime::from_timestamp_micros(micros)
-        .ok_or_else(|| PgError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range"))?;
-    let (local, offset): (NaiveDateTime, Option<i32>) = match tz {
-        None => (utc.naive_utc(), None),
-        Some(tz) => {
-            let local = tz.from_utc_datetime(&utc.naive_utc());
-            (
-                local.naive_local(),
-                Some(local.offset().fix().local_minus_utc()),
-            )
-        }
+/// The offset of `tz` from UTC at `micros` from 1970-01-01, in seconds. An instant beyond the
+/// years chrono reckons takes the offset of the same moment of a 400-year cycle that it does,
+/// which has the same calendar and so the same rules.
+fn tz_offset(tz: &Tz, micros: i64) -> i32 {
+    const CYCLE_SECONDS: i64 = 146_097 * 86_400;
+    let seconds = micros.div_euclid(1_000_000);
+    let seconds = if seconds > 400 * CYCLE_SECONDS {
+        seconds.rem_euclid(CYCLE_SECONDS) + 5 * CYCLE_SECONDS
+    } else if seconds < -400 * CYCLE_SECONDS {
+        seconds.rem_euclid(CYCLE_SECONDS) - 5 * CYCLE_SECONDS
+    } else {
+        seconds
     };
-    let (year, bc) = bc_year(local.year());
+    DateTime::from_timestamp(seconds, 0).map_or(0, |utc| {
+        tz.offset_from_utc_datetime(&utc.naive_utc())
+            .fix()
+            .local_minus_utc()
+    })
+}
+
+fn format_timestamp(micros: i64, tz: Option<&Tz>) -> Result<String, PgError> {
+    if micros < TIMESTAMP_MIN_UNIX_MICROS {
+        return Err(timestamp_out_of_range());
+    }
+    let offset = tz.map(|tz| tz_offset(tz, micros));
+    let local = micros
+        .checked_add(i64::from(offset.unwrap_or(0)) * 1_000_000)
+        .ok_or_else(timestamp_out_of_range)?;
+    let (year, month, day) = civil_from_days(local.div_euclid(DAY_MICROS));
+    let (year, bc) = bc_year(year);
     let mut text = format!(
-        "{year:04}-{:02}-{:02} {:02}:{:02}:{:02}{}",
-        local.month(),
-        local.day(),
-        local.hour(),
-        local.minute(),
-        local.second(),
-        fraction(local.nanosecond() / 1000)
+        "{year:04}-{month:02}-{day:02} {}",
+        format_time(local.rem_euclid(DAY_MICROS))
     );
     if let Some(offset) = offset {
         let sign = if offset < 0 { '-' } else { '+' };
@@ -866,7 +1264,8 @@ fn format_timestamp(micros: i64, tz: Option<&Tz>) -> Result<String, PgError> {
 }
 
 /// An interval as PostgreSQL's default `IntervalStyle`, `postgres`, writes it.
-pub(crate) fn format_interval(value: IntervalMonthDayNano) -> String {
+pub(crate) fn format_interval(value: impl Into<PgInterval>) -> String {
+    let value = value.into();
     let mut parts = Vec::new();
     let plural = |n: i64, unit: &str| {
         if n.abs() == 1 {
@@ -886,7 +1285,7 @@ pub(crate) fn format_interval(value: IntervalMonthDayNano) -> String {
     if value.days != 0 {
         parts.push(plural(i64::from(value.days), "day"));
     }
-    let micros = value.nanoseconds / 1000;
+    let micros = value.micros;
     if micros != 0 || parts.is_empty() {
         let sign = if micros < 0 { "-" } else { "" };
         let micros = micros.unsigned_abs();
@@ -902,31 +1301,195 @@ pub(crate) fn format_interval(value: IntervalMonthDayNano) -> String {
     parts.join(" ")
 }
 
-/// Writes the numeric of text `text` in PostgreSQL's binary form: base-10000 digits with a
-/// weight, a sign and a display scale.
-pub(crate) fn numeric_to_binary(text: &str, out: &mut BytesMut) -> Result<(), PgError> {
-    let invalid = || {
-        PgError::new(
-            code::INVALID_TEXT_REPRESENTATION,
-            format!("invalid input syntax for type numeric: \"{text}\""),
-        )
+/// PostgreSQL's limits on a numeric: the digits before its point, and its display scale.
+const NUMERIC_MAX_INTEGER_DIGITS: i64 = 131_072;
+const NUMERIC_MAX_SCALE: i64 = 0x3fff;
+/// The digits of Lakeserve's widest decimal type.
+const DECIMAL_MAX_PRECISION: i64 = 38;
+
+/// A numeric's value: a number, or one of PostgreSQL's special values.
+#[derive(Debug, PartialEq)]
+enum Numeric {
+    NaN,
+    Infinity { negative: bool },
+    Finite(FiniteNumeric),
+}
+
+/// A finite numeric, kept as its significant digits and where its point falls, so that no
+/// exponent is ever expanded into digits.
+#[derive(Debug, PartialEq)]
+struct FiniteNumeric {
+    negative: bool,
+    /// The digits from the first that is not zero to the last that is not; none for zero.
+    digits: Vec<u8>,
+    /// The value is 0.d₁d₂… × 10^point.
+    point: i64,
+    /// The digits written after the point.
+    scale: i64,
+}
+
+fn numeric_overflow() -> PgError {
+    PgError::new(
+        code::NUMERIC_VALUE_OUT_OF_RANGE,
+        "value overflows numeric format",
+    )
+}
+
+impl FiniteNumeric {
+    /// The number from `digits` (each 0 to 9) with `int_len` of them before the point, times
+    /// 10^`exponent`, written with `scale` digits after the point.
+    fn new(
+        negative: bool,
+        digits: &[u8],
+        int_len: i64,
+        exponent: i64,
+        scale: i64,
+    ) -> Result<Self, PgError> {
+        if !(0..=NUMERIC_MAX_SCALE).contains(&scale) {
+            return Err(numeric_overflow());
+        }
+        let (Some(first), Some(last)) = (
+            digits.iter().position(|&d| d != 0),
+            digits.iter().rposition(|&d| d != 0),
+        ) else {
+            return Ok(Self {
+                negative: false,
+                digits: Vec::new(),
+                point: 0,
+                scale,
+            });
+        };
+        let point = int_len - first as i64 + exponent;
+        if point > NUMERIC_MAX_INTEGER_DIGITS {
+            return Err(numeric_overflow());
+        }
+        Ok(Self {
+            negative,
+            digits: digits[first..=last].to_vec(),
+            point,
+            scale,
+        })
+    }
+
+    /// The digits needed to hold the number with its scale: those before the point, and the
+    /// scale.
+    fn precision(&self) -> i64 {
+        let integer = if self.digits.is_empty() {
+            0
+        } else {
+            self.point.max(0)
+        };
+        (integer + self.scale).max(1)
+    }
+
+    /// The digit at `power` of ten.
+    fn digit(&self, power: i64) -> u8 {
+        usize::try_from(self.point - 1 - power)
+            .ok()
+            .and_then(|i| self.digits.get(i))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The number written out in digits, as PostgreSQL writes it. Its length is that of its
+    /// precision, which the caller bounds.
+    fn plain(&self) -> String {
+        let mut text = String::new();
+        if self.negative {
+            text.push('-');
+        }
+        let integer = if self.digits.is_empty() {
+            0
+        } else {
+            self.point.max(0)
+        };
+        if integer == 0 {
+            text.push('0');
+        }
+        for power in (0..integer).rev() {
+            text.push(char::from(b'0' + self.digit(power)));
+        }
+        if self.scale > 0 {
+            text.push('.');
+            for power in 1..=self.scale {
+                text.push(char::from(b'0' + self.digit(-power)));
+            }
+        }
+        text
+    }
+
+    /// Writes the number in PostgreSQL's binary form: base-10000 digits with a weight, a sign
+    /// and a display scale.
+    fn write_binary(&self, out: &mut BytesMut) -> Result<(), PgError> {
+        let scale = u16::try_from(self.scale).map_err(|_| numeric_overflow())?;
+        if self.digits.is_empty() {
+            out.put_i16(0);
+            out.put_i16(0);
+            out.put_u16(0);
+            out.put_u16(scale);
+            return Ok(());
+        }
+        // The digit at power p of ten falls in the group of weight floor(p / 4).
+        let weight = (self.point - 1).div_euclid(4);
+        let last = (self.point - self.digits.len() as i64).div_euclid(4);
+        let count = usize::try_from(weight - last + 1).map_err(|_| numeric_overflow())?;
+        let mut groups = vec![0i16; count];
+        for (i, &d) in self.digits.iter().enumerate() {
+            let power = self.point - 1 - i as i64;
+            let group = (weight - power.div_euclid(4)) as usize;
+            groups[group] += i16::from(d) * 10i16.pow(power.rem_euclid(4) as u32);
+        }
+        out.put_i16(i16::try_from(count).map_err(|_| numeric_overflow())?);
+        out.put_i16(i16::try_from(weight).map_err(|_| numeric_overflow())?);
+        out.put_u16(if self.negative { 0x4000 } else { 0 });
+        out.put_u16(scale);
+        for group in groups {
+            out.put_i16(group);
+        }
+        Ok(())
+    }
+}
+
+/// An exponent of a numeric's text, which PostgreSQL bounds by half of a 32-bit integer.
+fn parse_exponent(text: &str) -> Option<Result<i64, PgError>> {
+    let (negative, digits) = match text.as_bytes().first()? {
+        b'-' => (true, &text[1..]),
+        b'+' => (false, &text[1..]),
+        _ => (false, text),
     };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for b in digits.bytes() {
+        value = value * 10 + i64::from(b - b'0');
+        if value >= i64::from(i32::MAX / 2) {
+            return Some(Err(numeric_overflow()));
+        }
+    }
+    Some(Ok(if negative { -value } else { value }))
+}
+
+/// A numeric's text: digits with a point, a sign and an exponent, or one of `NaN`, `Infinity`
+/// and `-Infinity`.
+fn parse_numeric(text: &str) -> Result<Numeric, PgError> {
+    let invalid = || invalid_input("numeric", text);
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("nan") {
-        out.put_i16(0);
-        out.put_i16(0);
-        out.put_u16(0xC000);
-        out.put_u16(0);
-        return Ok(());
+        return Ok(Numeric::NaN);
     }
-    let (negative, unsigned) = match trimmed.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    let (negative, unsigned) = match trimmed.as_bytes().first() {
+        Some(b'-') => (true, &trimmed[1..]),
+        Some(b'+') => (false, &trimmed[1..]),
+        _ => (false, trimmed),
     };
+    if unsigned.eq_ignore_ascii_case("infinity") || unsigned.eq_ignore_ascii_case("inf") {
+        return Ok(Numeric::Infinity { negative });
+    }
     let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
         Some(i) => (
             &unsigned[..i],
-            unsigned[i + 1..].parse::<i32>().map_err(|_| invalid())?,
+            parse_exponent(&unsigned[i + 1..]).ok_or_else(invalid)??,
         ),
         None => (unsigned, 0),
     };
@@ -937,109 +1500,114 @@ pub(crate) fn numeric_to_binary(text: &str, out: &mut BytesMut) -> Result<(), Pg
     {
         return Err(invalid());
     }
-    // The digits, and how many of them are before the point.
-    let mut digits: Vec<u8> = int_part
+    let digits: Vec<u8> = int_part
         .bytes()
         .chain(frac_part.bytes())
         .map(|b| b - b'0')
         .collect();
-    let mut point = int_part.len() as i32 + exponent;
-    let scale = (frac_part.len() as i32 - exponent).max(0) as u16;
-    // Pad so that the point falls on a group of four digits.
-    while point < 0 {
-        digits.insert(0, 0);
-        point += 1;
-    }
-    let lead = (4 - point.rem_euclid(4)) % 4;
-    for _ in 0..lead {
-        digits.insert(0, 0);
-    }
-    point += lead;
-    while (digits.len() as i32) < point || !digits.len().is_multiple_of(4) {
-        digits.push(0);
-    }
-    let mut groups: Vec<i16> = digits
-        .chunks(4)
-        .map(|c| c.iter().fold(0i16, |acc, &d| acc * 10 + i16::from(d)))
-        .collect();
-    let mut weight = point / 4 - 1;
-    while groups.first() == Some(&0) {
-        groups.remove(0);
-        weight -= 1;
-    }
-    while groups.last() == Some(&0) {
-        groups.pop();
-    }
-    if groups.is_empty() {
-        weight = 0;
-    }
-    out.put_i16(groups.len() as i16);
-    out.put_i16(weight as i16);
-    out.put_u16(if negative && !groups.is_empty() {
-        0x4000
-    } else {
-        0
-    });
-    out.put_u16(scale);
-    for group in groups {
-        out.put_i16(group);
+    let scale = (frac_part.len() as i64 - exponent).max(0);
+    Ok(Numeric::Finite(FiniteNumeric::new(
+        negative,
+        &digits,
+        int_part.len() as i64,
+        exponent,
+        scale,
+    )?))
+}
+
+/// Writes the numeric of text `text` in PostgreSQL's binary form.
+pub(crate) fn numeric_to_binary(text: &str, out: &mut BytesMut) -> Result<(), PgError> {
+    let special = |out: &mut BytesMut, sign: u16| {
+        out.put_i16(0);
+        out.put_i16(0);
+        out.put_u16(sign);
+        out.put_u16(0);
+    };
+    match parse_numeric(text)? {
+        Numeric::NaN => special(out, 0xC000),
+        Numeric::Infinity { negative: false } => special(out, 0xD000),
+        Numeric::Infinity { negative: true } => special(out, 0xF000),
+        Numeric::Finite(number) => number.write_binary(out)?,
     }
     Ok(())
 }
 
-/// The text of a numeric in PostgreSQL's binary form.
-pub(crate) fn numeric_from_binary(bytes: &[u8]) -> Result<String, PgError> {
-    let invalid = || PgError::new(code::INVALID_PARAMETER_VALUE, "invalid binary numeric");
+/// A numeric in PostgreSQL's binary form, which it checks as PostgreSQL's `numeric_recv` does:
+/// its length, sign, scale and digits. Digits that its scale hides are dropped.
+fn decode_numeric_binary(bytes: &[u8]) -> Result<Numeric, PgError> {
+    let invalid = || invalid_binary("numeric");
     if bytes.len() < 8 {
         return Err(invalid());
     }
     let read = |i: usize| i16::from_be_bytes([bytes[i], bytes[i + 1]]);
-    let count = read(0).max(0) as usize;
-    let weight = i32::from(read(2));
+    let count = usize::try_from(read(0)).map_err(|_| invalid())?;
+    let weight = i64::from(read(2));
     let sign = read(4) as u16;
-    let scale = read(6).max(0) as usize;
-    if sign == 0xC000 {
-        return Ok("NaN".into());
-    }
-    if bytes.len() < 8 + 2 * count {
+    let scale = read(6) as u16;
+    if bytes.len() != 8 + 2 * count || scale > NUMERIC_MAX_SCALE as u16 {
         return Err(invalid());
     }
-    let groups: Vec<i16> = (0..count).map(|i| read(8 + 2 * i)).collect();
-    let mut int_part = String::new();
-    let mut frac_part = String::new();
-    for (i, group) in groups.iter().enumerate() {
-        let position = weight - i as i32;
-        let text = format!("{group:04}");
-        if position >= 0 {
-            int_part.push_str(&text);
-        } else {
-            frac_part.push_str(&text);
+    let mut digits = Vec::with_capacity(4 * count);
+    for i in 0..count {
+        let group = read(8 + 2 * i);
+        if !(0..10_000).contains(&group) {
+            return Err(invalid());
+        }
+        digits
+            .extend([group / 1000, group / 100 % 10, group / 10 % 10, group % 10].map(|d| d as u8));
+    }
+    let negative = match sign {
+        0x0000 => false,
+        0x4000 => true,
+        0xC000 => return Ok(Numeric::NaN),
+        0xD000 => return Ok(Numeric::Infinity { negative: false }),
+        0xF000 => return Ok(Numeric::Infinity { negative: true }),
+        _ => return Err(invalid()),
+    };
+    // The first group's first digit is at power 4 × weight + 3 of ten.
+    let int_len = 4 * (weight + 1);
+    let shown = usize::try_from((int_len + i64::from(scale)).clamp(0, digits.len() as i64))
+        .unwrap_or_default();
+    digits.truncate(shown);
+    Ok(Numeric::Finite(FiniteNumeric::new(
+        negative,
+        &digits,
+        int_len,
+        0,
+        i64::from(scale),
+    )?))
+}
+
+/// The text of a numeric in PostgreSQL's binary form.
+#[cfg(test)]
+fn numeric_from_binary(bytes: &[u8]) -> Result<String, PgError> {
+    Ok(match decode_numeric_binary(bytes)? {
+        Numeric::NaN => "NaN".into(),
+        Numeric::Infinity { negative } => if negative { "-Infinity" } else { "Infinity" }.into(),
+        Numeric::Finite(number) => number.plain(),
+    })
+}
+
+/// A numeric parameter, which must fit Lakeserve's decimals: they hold neither PostgreSQL's
+/// special values nor more than 38 digits, and a value is never rounded or changed to fit.
+fn numeric_param(numeric: Numeric) -> Result<Value, PgError> {
+    match numeric {
+        Numeric::NaN | Numeric::Infinity { .. } => Err(PgError::unsupported(
+            "NaN and infinite numeric parameters are not supported: Lakeserve's decimals cannot hold them",
+        )),
+        Numeric::Finite(number) => {
+            let precision = number.precision();
+            if precision > DECIMAL_MAX_PRECISION {
+                return Err(PgError::new(
+                    code::NUMERIC_VALUE_OUT_OF_RANGE,
+                    format!(
+                        "a numeric parameter needs {precision} digits, but Lakeserve's decimals hold at most {DECIMAL_MAX_PRECISION}"
+                    ),
+                ));
+            }
+            Ok(Value::Numeric(number.plain()))
         }
     }
-    // Groups missing between the last digit and the point, or after the point.
-    if weight >= count as i32 {
-        for _ in 0..(weight - count as i32 + 1) {
-            int_part.push_str("0000");
-        }
-    }
-    if weight < -1 {
-        frac_part = "0000".repeat((-weight - 1) as usize) + &frac_part;
-    }
-    let int_part = int_part.trim_start_matches('0');
-    frac_part.truncate(scale);
-    while frac_part.len() < scale {
-        frac_part.push('0');
-    }
-    let mut text = String::new();
-    if sign == 0x4000 {
-        text.push('-');
-    }
-    text.push_str(if int_part.is_empty() { "0" } else { int_part });
-    if scale > 0 {
-        text.push('.');
-        text.push_str(&frac_part);
-    }
-    Ok(text)
 }
 
 /// A parameter's value, decoded from what the client bound.
@@ -1049,20 +1617,42 @@ pub(crate) enum Value {
     Bool(bool),
     Int(i64, u32),
     Float(f64, u32),
+    /// A number written out in digits, which fits a decimal of at most 38 of them.
     Numeric(String),
     Text(String),
     Bytes(Vec<u8>),
     Date(NaiveDate),
     Time(NaiveTime),
     Timestamp(NaiveDateTime),
-    Timestamptz(DateTime<chrono::Utc>),
-    Interval { months: i32, days: i32, micros: i64 },
+    Timestamptz(DateTime<Utc>),
+    Interval {
+        months: i32,
+        days: i32,
+        micros: i64,
+    },
     Array(Vec<Value>, u32),
+}
+
+impl From<PgInterval> for Value {
+    fn from(value: PgInterval) -> Self {
+        Value::Interval {
+            months: value.months,
+            days: value.days,
+            micros: value.micros,
+        }
+    }
 }
 
 fn invalid_input(type_name: &str, text: &str) -> PgError {
     PgError::new(
         code::INVALID_TEXT_REPRESENTATION,
+        format!("invalid input syntax for type {type_name}: \"{text}\""),
+    )
+}
+
+fn invalid_datetime(type_name: &str, text: &str) -> PgError {
+    PgError::new(
+        code::INVALID_DATETIME_FORMAT,
         format!("invalid input syntax for type {type_name}: \"{text}\""),
     )
 }
@@ -1074,60 +1664,114 @@ fn invalid_binary(type_name: &str) -> PgError {
     )
 }
 
+fn infinite(type_name: &str) -> PgError {
+    PgError::unsupported(format!(
+        "infinite {type_name} values are not supported: Lakeserve's cannot hold them"
+    ))
+}
+
 fn be<const N: usize>(bytes: &[u8], type_name: &str) -> Result<[u8; N], PgError> {
     bytes.try_into().map_err(|_| invalid_binary(type_name))
 }
 
-/// The value of a parameter of type `oid`, given in the binary format if `binary`.
-pub(crate) fn decode_param(oid: u32, binary: bool, bytes: &[u8]) -> Result<Value, PgError> {
+fn type_name(oid: u32) -> &'static str {
+    type_info(oid).map_or("unknown", |t| t.name)
+}
+
+/// The types of the parameters that are decoded: each to a value of its own type, in both
+/// formats. Any other type is refused rather than taken as text.
+fn scalar_param_supported(oid: u32) -> bool {
+    matches!(
+        oid,
+        oid::BOOL
+            | oid::BYTEA
+            | oid::CHAR
+            | oid::NAME
+            | oid::INT8
+            | oid::INT2
+            | oid::INT4
+            | oid::REGPROC
+            | oid::TEXT
+            | oid::OID
+            | oid::JSON
+            | oid::FLOAT4
+            | oid::FLOAT8
+            | oid::UNKNOWN
+            | oid::BPCHAR
+            | oid::VARCHAR
+            | oid::DATE
+            | oid::TIME
+            | oid::TIMESTAMP
+            | oid::TIMESTAMPTZ
+            | oid::INTERVAL
+            | oid::NUMERIC
+            | oid::REGCLASS
+            | oid::REGTYPE
+            | oid::UUID
+            | oid::JSONB
+    )
+}
+
+fn param_supported(oid: u32) -> bool {
+    scalar_param_supported(oid)
+        || type_info(oid).is_some_and(|t| t.element != 0 && scalar_param_supported(t.element))
+}
+
+/// The text of a parameter or of a text value in the binary format: UTF-8 without a NUL.
+fn param_text(bytes: &[u8]) -> Result<&str, PgError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        PgError::new(
+            CHARACTER_NOT_IN_REPERTOIRE,
+            "invalid byte sequence for encoding \"UTF8\" in a parameter",
+        )
+    })?;
+    reject_nul(text)
+}
+
+/// The value of a parameter of type `oid`, given in the binary format if `binary`. Text
+/// without an offset is of the session's `time_zone`.
+pub(crate) fn decode_param(
+    oid: u32,
+    binary: bool,
+    bytes: &[u8],
+    time_zone: &Tz,
+) -> Result<Value, PgError> {
+    if !param_supported(oid) {
+        return Err(PgError::unsupported(format!(
+            "parameters of type {} (OID {oid}) are not supported",
+            type_name(oid)
+        )));
+    }
     if binary {
         decode_binary(oid, bytes)
     } else {
-        let text = std::str::from_utf8(bytes).map_err(|_| {
-            PgError::new(
-                code::INVALID_TEXT_REPRESENTATION,
-                "a parameter is not UTF-8",
-            )
-        })?;
-        decode_text(oid, text)
+        decode_text(oid, param_text(bytes)?, time_zone)
     }
 }
 
+fn json_value(text: &str, type_name: &str) -> Result<Value, PgError> {
+    serde_json::from_str::<serde_json::Value>(text).map_err(|_| invalid_input(type_name, text))?;
+    Ok(Value::Text(text.to_string()))
+}
+
 fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, PgError> {
-    let name = type_info(oid).map_or("unknown", |t| t.name);
+    let name = type_name(oid);
     Ok(match oid {
         oid::BOOL => Value::Bool(be::<1>(bytes, name)?[0] != 0),
         oid::INT2 => Value::Int(i64::from(i16::from_be_bytes(be(bytes, name)?)), oid),
         oid::INT4 => Value::Int(i64::from(i32::from_be_bytes(be(bytes, name)?)), oid),
-        oid::OID => Value::Int(i64::from(u32::from_be_bytes(be(bytes, name)?)), oid::INT8),
+        oid::OID | oid::REGPROC | oid::REGCLASS | oid::REGTYPE => {
+            Value::Int(i64::from(u32::from_be_bytes(be(bytes, name)?)), oid::INT8)
+        }
         oid::INT8 => Value::Int(i64::from_be_bytes(be(bytes, name)?), oid),
         oid::FLOAT4 => Value::Float(f64::from(f32::from_be_bytes(be(bytes, name)?)), oid),
         oid::FLOAT8 => Value::Float(f64::from_be_bytes(be(bytes, name)?), oid),
-        oid::NUMERIC => Value::Numeric(numeric_from_binary(bytes)?),
+        oid::NUMERIC => numeric_param(decode_numeric_binary(bytes)?)?,
         oid::BYTEA => Value::Bytes(bytes.to_vec()),
-        oid::DATE => {
-            let days = i32::from_be_bytes(be(bytes, name)?);
-            Value::Date(
-                NaiveDate::from_num_days_from_ce_opt(days + PG_EPOCH_DAYS + 719_163).ok_or_else(
-                    || PgError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range"),
-                )?,
-            )
-        }
-        oid::TIME => {
-            let micros = i64::from_be_bytes(be(bytes, name)?);
-            Value::Time(
-                NaiveTime::from_num_seconds_from_midnight_opt(
-                    (micros / 1_000_000) as u32,
-                    ((micros % 1_000_000) * 1000) as u32,
-                )
-                .ok_or_else(|| invalid_binary(name))?,
-            )
-        }
+        oid::DATE => Value::Date(date_from_pg_days(i32::from_be_bytes(be(bytes, name)?))?),
+        oid::TIME => Value::Time(time_from_micros(i64::from_be_bytes(be(bytes, name)?))?),
         oid::TIMESTAMP | oid::TIMESTAMPTZ => {
-            let micros = i64::from_be_bytes(be(bytes, name)?) + PG_EPOCH_MICROS;
-            let utc = DateTime::from_timestamp_micros(micros).ok_or_else(|| {
-                PgError::new(code::DATETIME_FIELD_OVERFLOW, "timestamp out of range")
-            })?;
+            let utc = timestamp_from_pg_micros(i64::from_be_bytes(be(bytes, name)?), name)?;
             if oid == oid::TIMESTAMP {
                 Value::Timestamp(utc.naive_utc())
             } else {
@@ -1148,17 +1792,33 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, PgError> {
                 .hyphenated()
                 .to_string(),
         ),
-        oid::JSONB => {
-            let text = bytes.get(1..).ok_or_else(|| invalid_binary(name))?;
-            Value::Text(String::from_utf8(text.to_vec()).map_err(|_| invalid_binary(name))?)
+        oid::JSON => json_value(param_text(bytes)?, name)?,
+        oid::JSONB => match bytes.split_first() {
+            Some((1, body)) => json_value(param_text(body)?, name)?,
+            Some((version, _)) => {
+                return Err(PgError::new(
+                    code::INVALID_PARAMETER_VALUE,
+                    format!("unsupported jsonb version number {version}"),
+                ));
+            }
+            None => return Err(invalid_binary(name)),
+        },
+        oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::NAME | oid::UNKNOWN | oid::CHAR => {
+            Value::Text(param_text(bytes)?.to_string())
         }
         oid => match type_info(oid) {
             Some(info) if info.element != 0 => decode_binary_array(info.element, bytes)?,
-            _ => Value::Text(String::from_utf8(bytes.to_vec()).map_err(|_| invalid_binary(name))?),
+            _ => {
+                return Err(PgError::unsupported(format!(
+                    "parameters of type {name} (OID {oid}) are not supported"
+                )));
+            }
         },
     })
 }
 
+/// A one-dimensional array of elements of type `element` in PostgreSQL's binary form, whose
+/// header is checked whole before anything is reserved for its elements.
 fn decode_binary_array(element: u32, bytes: &[u8]) -> Result<Value, PgError> {
     let invalid = || invalid_binary("array");
     let read = |at: usize| -> Result<i32, PgError> {
@@ -1168,35 +1828,125 @@ fn decode_binary_array(element: u32, bytes: &[u8]) -> Result<Value, PgError> {
             .ok_or_else(invalid)
     };
     let dimensions = read(0)?;
-    if dimensions == 0 {
-        return Ok(Value::Array(vec![], element));
+    let flags = read(4)?;
+    let element_type = read(8)? as u32;
+    if flags != 0 && flags != 1 {
+        return Err(invalid());
     }
-    if dimensions != 1 {
-        return Err(PgError::unsupported(
-            "array parameters of more than one dimension are not supported",
+    if element_type != element {
+        return Err(PgError::new(
+            code::DATATYPE_MISMATCH,
+            format!(
+                "binary data has array element type {element_type} ({}) instead of expected {element} ({})",
+                type_name(element_type),
+                type_name(element)
+            ),
         ));
     }
-    let count = read(12)?.max(0) as usize;
+    match dimensions {
+        0 if bytes.len() == 12 => return Ok(Value::Array(vec![], element)),
+        1 => {}
+        2..=6 => {
+            return Err(PgError::unsupported(
+                "array parameters of more than one dimension are not supported",
+            ));
+        }
+        _ => return Err(invalid()),
+    }
+    let count = usize::try_from(read(12)?).map_err(|_| invalid())?;
+    let lower_bound = read(16)?;
+    if count > 0 && lower_bound != 1 {
+        return Err(PgError::unsupported(
+            "array parameters whose lower bound is not 1 are not supported",
+        ));
+    }
+    // Every element has at least its length.
+    if count > (bytes.len() - 20) / 4 {
+        return Err(invalid());
+    }
+    if count > MAX_ARRAY_PARAM_ELEMENTS {
+        return Err(PgError::new(
+            PROGRAM_LIMIT_EXCEEDED,
+            format!(
+                "array parameters of more than {MAX_ARRAY_PARAM_ELEMENTS} elements are not supported"
+            ),
+        ));
+    }
     let mut at = 20;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
         let len = read(at)?;
         at += 4;
-        if len < 0 {
+        if len == -1 {
             values.push(Value::Null);
-        } else {
-            let len = len as usize;
-            let value = bytes.get(at..at + len).ok_or_else(invalid)?;
-            values.push(decode_binary(element, value)?);
-            at += len;
+            continue;
         }
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|len| at.checked_add(len))
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(invalid)?;
+        values.push(decode_binary(element, &bytes[at..end])?);
+        at = end;
+    }
+    if at != bytes.len() {
+        return Err(invalid());
     }
     Ok(Value::Array(values, element))
 }
 
-/// The value of a parameter of type `oid` given as text.
-pub(crate) fn decode_text(oid: u32, text: &str) -> Result<Value, PgError> {
-    let name = type_info(oid).map_or("unknown", |t| t.name);
+fn date_from_unix_days(days: i64) -> Result<NaiveDate, PgError> {
+    i32::try_from(check_date(days)? + 719_163)
+        .ok()
+        .and_then(NaiveDate::from_num_days_from_ce_opt)
+        .ok_or_else(date_out_of_range)
+}
+
+/// A date in PostgreSQL's binary form, days from 2000-01-01.
+fn date_from_pg_days(days: i32) -> Result<NaiveDate, PgError> {
+    if days == i32::MIN || days == i32::MAX {
+        return Err(infinite("date"));
+    }
+    date_from_unix_days(i64::from(days) + i64::from(PG_EPOCH_DAYS))
+}
+
+/// A timestamp in PostgreSQL's binary form, microseconds from 2000-01-01.
+fn timestamp_from_pg_micros(micros: i64, type_name: &str) -> Result<DateTime<Utc>, PgError> {
+    if micros == i64::MIN || micros == i64::MAX {
+        return Err(infinite(type_name));
+    }
+    micros
+        .checked_add(PG_EPOCH_MICROS)
+        .filter(|unix| *unix >= TIMESTAMP_MIN_UNIX_MICROS)
+        .and_then(DateTime::from_timestamp_micros)
+        .ok_or_else(timestamp_out_of_range)
+}
+
+/// A time of day from microseconds after midnight. PostgreSQL's 24:00:00 is refused in both
+/// formats, as Lakeserve's times end before it.
+fn time_from_micros(micros: i64) -> Result<NaiveTime, PgError> {
+    if micros == DAY_MICROS {
+        return Err(PgError::unsupported(
+            "the time 24:00:00 is not supported: Lakeserve's times end at 23:59:59.999999",
+        ));
+    }
+    if !(0..DAY_MICROS).contains(&micros) {
+        return Err(PgError::new(
+            code::DATETIME_FIELD_OVERFLOW,
+            "time out of range",
+        ));
+    }
+    NaiveTime::from_num_seconds_from_midnight_opt(
+        (micros / 1_000_000) as u32,
+        ((micros % 1_000_000) * 1000) as u32,
+    )
+    .ok_or_else(|| invalid_binary("time"))
+}
+
+/// The value of a parameter of type `oid` given as text; text of a time without an offset is
+/// of `time_zone`.
+pub(crate) fn decode_text(oid: u32, text: &str, time_zone: &Tz) -> Result<Value, PgError> {
+    let name = type_name(oid);
     let trimmed = text.trim();
     Ok(match oid {
         oid::BOOL => match trimmed.to_ascii_lowercase().as_str() {
@@ -1220,6 +1970,11 @@ pub(crate) fn decode_text(oid: u32, text: &str) -> Result<Value, PgError> {
             }
             Value::Int(value, if oid == oid::OID { oid::INT8 } else { oid })
         }
+        // An object's OID, as the binary form gives it, or its name, which the catalog resolves.
+        oid::REGPROC | oid::REGCLASS | oid::REGTYPE => match trimmed.parse::<u32>() {
+            Ok(value) => Value::Int(i64::from(value), oid::INT8),
+            Err(_) => Value::Text(text.to_string()),
+        },
         oid::FLOAT4 | oid::FLOAT8 => {
             let value = match trimmed.to_ascii_lowercase().as_str() {
                 "nan" => f64::NAN,
@@ -1229,34 +1984,23 @@ pub(crate) fn decode_text(oid: u32, text: &str) -> Result<Value, PgError> {
             };
             Value::Float(value, oid)
         }
-        oid::NUMERIC => {
-            // Validated by writing it in the binary form.
-            numeric_to_binary(trimmed, &mut BytesMut::new())?;
-            Value::Numeric(trimmed.to_string())
-        }
+        oid::NUMERIC => numeric_param(parse_numeric(trimmed)?)?,
         oid::BYTEA => Value::Bytes(decode_bytea_text(text)?),
-        oid::DATE => Value::Date(parse_date(trimmed).ok_or_else(|| invalid_input("date", text))?),
-        oid::TIME => Value::Time(
-            NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f")
-                .or_else(|_| NaiveTime::parse_from_str(trimmed, "%H:%M"))
-                .map_err(|_| invalid_input("time", text))?,
-        ),
-        oid::TIMESTAMP => Value::Timestamp(
-            parse_timestamp(trimmed).ok_or_else(|| invalid_input("timestamp", text))?,
-        ),
+        oid::DATE => Value::Date(parse_datetime(trimmed, "date")?.local.date()),
+        oid::TIME => Value::Time(parse_time(trimmed)?),
+        oid::TIMESTAMP => Value::Timestamp(parse_datetime(trimmed, "timestamp")?.local),
         oid::TIMESTAMPTZ => Value::Timestamptz(
-            parse_timestamptz(trimmed)
-                .ok_or_else(|| invalid_input("timestamp with time zone", text))?,
+            parse_datetime(trimmed, "timestamp with time zone")?.instant(time_zone)?,
         ),
+        oid::INTERVAL => parse_interval(text)?.into(),
         oid::UUID => Value::Text(
             uuid::Uuid::parse_str(trimmed)
                 .map_err(|_| invalid_input("uuid", text))?
                 .hyphenated()
                 .to_string(),
         ),
-        oid::JSON | oid::JSONB => {
-            serde_json::from_str::<serde_json::Value>(text)
-                .map_err(|_| invalid_input("json", text))?;
+        oid::JSON | oid::JSONB => json_value(text, name)?,
+        oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::NAME | oid::UNKNOWN | oid::CHAR => {
             Value::Text(text.to_string())
         }
         oid => match type_info(oid) {
@@ -1265,12 +2009,16 @@ pub(crate) fn decode_text(oid: u32, text: &str) -> Result<Value, PgError> {
                     .into_iter()
                     .map(|element| match element {
                         None => Ok(Value::Null),
-                        Some(element) => decode_text(info.element, &element),
+                        Some(element) => decode_text(info.element, &element, time_zone),
                     })
                     .collect::<Result<_, _>>()?,
                 info.element,
             ),
-            _ => Value::Text(text.to_string()),
+            _ => {
+                return Err(PgError::unsupported(format!(
+                    "parameters of type {name} (OID {oid}) are not supported"
+                )));
+            }
         },
     })
 }
@@ -1317,52 +2065,517 @@ fn decode_bytea_text(text: &str) -> Result<Vec<u8>, PgError> {
     Ok(out)
 }
 
-fn parse_date(text: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
+/// A zone that a date and time's text names.
+#[derive(Debug)]
+enum Zone {
+    /// Seconds east of UTC.
+    Offset(i32),
+    Named(Tz),
 }
 
-fn parse_timestamp(text: &str) -> Option<NaiveDateTime> {
-    [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%dT%H:%M",
-    ]
-    .iter()
-    .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
-    .or_else(|| parse_date(text).and_then(|date| date.and_hms_opt(0, 0, 0)))
+/// A date and time as a parameter's text gives them, `2026-07-01 12:00:00.5+02`,
+/// `0001-12-31 BC` and the like.
+#[derive(Debug)]
+struct DateTimeText {
+    local: NaiveDateTime,
+    zone: Option<Zone>,
 }
 
-/// A `timestamptz` as text: with an offset such as `+05`, `+05:30` or `Z`, or without one, in
-/// UTC.
-fn parse_timestamptz(text: &str) -> Option<DateTime<chrono::Utc>> {
-    let text = text.trim();
-    if let Ok(t) = DateTime::parse_from_rfc3339(text) {
-        return Some(t.to_utc());
+impl DateTimeText {
+    /// The instant it names: at its zone, or else in `session` as PostgreSQL reads a local
+    /// time.
+    fn instant(&self, session: &Tz) -> Result<DateTime<Utc>, PgError> {
+        match &self.zone {
+            Some(Zone::Offset(seconds)) => self
+                .local
+                .checked_sub_signed(TimeDelta::seconds(i64::from(*seconds)))
+                .map(|t| t.and_utc()),
+            Some(Zone::Named(tz)) => resolve_local(tz, self.local),
+            None => resolve_local(session, self.local),
+        }
+        .ok_or_else(timestamp_out_of_range)
     }
-    let normalized = text.replace('T', " ");
-    // An offset of hours alone, as PostgreSQL writes `+00`.
-    let with_minutes = match normalized.rfind(['+', '-']) {
-        Some(i) if i > 10 && normalized[i + 1..].len() == 2 => format!("{normalized}:00"),
-        _ => normalized.clone(),
-    };
-    for format in [
-        "%Y-%m-%d %H:%M:%S%.f%:z",
-        "%Y-%m-%d %H:%M:%S%.f %:z",
-        "%Y-%m-%d %H:%M%:z",
-    ] {
-        if let Ok(t) = DateTime::parse_from_str(&with_minutes, format) {
-            return Some(t.to_utc());
+}
+
+/// The instant of the local time `local` in `tz`, by PostgreSQL's rules where clocks change: a
+/// time that a change skips over is read with the offset before the change, and a time that
+/// occurs twice with the offset after it.
+fn resolve_local(tz: &Tz, local: NaiveDateTime) -> Option<DateTime<Utc>> {
+    match tz.from_local_datetime(&local) {
+        MappedLocalTime::Single(t) => Some(t.to_utc()),
+        MappedLocalTime::Ambiguous(_, later) => Some(later.to_utc()),
+        MappedLocalTime::None => {
+            let before = (1..=48).find_map(|hours| {
+                tz.from_local_datetime(&local.checked_sub_signed(TimeDelta::hours(hours))?)
+                    .latest()
+            })?;
+            let offset = before.offset().fix().local_minus_utc();
+            local
+                .checked_sub_signed(TimeDelta::seconds(i64::from(offset)))
+                .map(|t| t.and_utc())
         }
     }
-    let without_utc = normalized
-        .strip_suffix(" UTC")
-        .or_else(|| normalized.strip_suffix('Z'))
-        .unwrap_or(&normalized);
-    parse_timestamp(without_utc).map(|t| t.and_utc())
 }
 
-/// The elements of a one-dimensional array's text, `{a,"b c",NULL}`.
+fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let at = text.len().checked_sub(suffix.len())?;
+    (text.is_char_boundary(at) && text[at..].eq_ignore_ascii_case(suffix)).then(|| &text[..at])
+}
+
+/// Splits a run of between `min` and `max` ASCII digits off the front of `text`.
+fn take_digits(text: &str, min: usize, max: usize) -> Option<(&str, &str)> {
+    let len = text.bytes().take_while(u8::is_ascii_digit).count();
+    (min..=max).contains(&len).then(|| text.split_at(len))
+}
+
+/// A date, `Y-MM-DD`, at the front of `text`, and what follows it.
+fn take_date(text: &str) -> Option<(i32, u32, u32, &str)> {
+    let (year, rest) = take_digits(text, 1, 9)?;
+    let (month, rest) = take_digits(rest.strip_prefix('-')?, 1, 2)?;
+    let (day, rest) = take_digits(rest.strip_prefix('-')?, 1, 2)?;
+    Some((
+        year.parse().ok()?,
+        month.parse().ok()?,
+        day.parse().ok()?,
+        rest,
+    ))
+}
+
+/// A time of day, `HH:MM[:SS[.ffffff]]`, at the front of `text`, as microseconds after
+/// midnight rounded to the microsecond, and what follows it. 24:00:00 is the end of the day.
+fn take_clock(text: &str) -> Option<(i64, &str)> {
+    let (hours, rest) = take_digits(text, 1, 2)?;
+    let (minutes, mut rest) = take_digits(rest.strip_prefix(':')?, 2, 2)?;
+    let mut seconds = "0";
+    let mut micros = 0i64;
+    if let Some(after) = rest.strip_prefix(':') {
+        (seconds, rest) = take_digits(after, 2, 2)?;
+        if let Some(after) = rest.strip_prefix('.') {
+            let (digits, after) = take_digits(after, 1, usize::MAX)?;
+            rest = after;
+            for (i, d) in digits.bytes().take(6).enumerate() {
+                micros += i64::from(d - b'0') * 10i64.pow(5 - i as u32);
+            }
+            if digits.as_bytes().get(6).is_some_and(|d| *d >= b'5') {
+                micros += 1;
+            }
+        }
+    }
+    let (hours, minutes, seconds): (i64, i64, i64) = (
+        hours.parse().ok()?,
+        minutes.parse().ok()?,
+        seconds.parse().ok()?,
+    );
+    if hours > 24 || minutes > 59 || seconds > 60 {
+        return None;
+    }
+    let total = hours * HOUR_MICROS + minutes * MINUTE_MICROS + seconds * 1_000_000 + micros;
+    (hours < 24 || total == DAY_MICROS).then_some((total, rest))
+}
+
+/// A zone after a date and time: none, `Z`, `UTC`, an offset such as `+05`, `-0330` or
+/// `+05:30`, or a name of the IANA database.
+fn parse_zone(text: &str) -> Option<Option<Zone>> {
+    if text.is_empty() {
+        return Some(None);
+    }
+    if ["z", "utc", "gmt", "zulu"]
+        .iter()
+        .any(|name| text.eq_ignore_ascii_case(name))
+    {
+        return Some(Some(Zone::Offset(0)));
+    }
+    if let Some(sign) = text.chars().next().filter(|c| matches!(c, '+' | '-')) {
+        let digits: String = text[1..].chars().filter(|c| *c != ':').collect();
+        if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let digits = if digits.len() % 2 == 1 {
+            format!("0{digits}")
+        } else {
+            digits
+        };
+        let field =
+            |i: usize| -> Option<i32> { digits.get(i..i + 2).map_or(Some(0), |f| f.parse().ok()) };
+        let (hours, minutes, seconds) = (field(0)?, field(2)?, field(4)?);
+        if hours > 15 || minutes > 59 || seconds > 59 {
+            return None;
+        }
+        let offset = hours * 3600 + minutes * 60 + seconds;
+        return Some(Some(Zone::Offset(if sign == '-' {
+            -offset
+        } else {
+            offset
+        })));
+    }
+    let tz = text.parse::<Tz>().ok().or_else(|| {
+        chrono_tz::TZ_VARIANTS
+            .iter()
+            .find(|tz| tz.name().eq_ignore_ascii_case(text))
+            .copied()
+    })?;
+    Some(Some(Zone::Named(tz)))
+}
+
+/// The text of a `date`, `timestamp` or `timestamptz` parameter. Years before 1 are written
+/// with ` BC`, as PostgreSQL writes them; its infinities are refused, as Lakeserve's types do
+/// not hold them.
+fn parse_datetime(text: &str, type_name: &str) -> Result<DateTimeText, PgError> {
+    let invalid = || invalid_datetime(type_name, text);
+    let lower = text.to_ascii_lowercase();
+    match lower.as_str() {
+        "infinity" | "+infinity" | "-infinity" => return Err(infinite(type_name)),
+        "epoch" => {
+            return Ok(DateTimeText {
+                local: DateTime::UNIX_EPOCH.naive_utc(),
+                zone: Some(Zone::Offset(0)),
+            });
+        }
+        "now" | "today" | "tomorrow" | "yesterday" => {
+            return Err(PgError::unsupported(format!(
+                "the special {type_name} value \"{text}\" is not supported in a parameter"
+            )));
+        }
+        _ => {}
+    }
+    let (rest, bc) = match strip_suffix_ignore_case(text, " bc") {
+        Some(rest) => (rest.trim_end(), true),
+        None => (
+            strip_suffix_ignore_case(text, " ad").map_or(text, str::trim_end),
+            false,
+        ),
+    };
+    let (year, month, day, mut rest) = take_date(rest).ok_or_else(invalid)?;
+    let mut micros = 0;
+    if let Some(after) = rest.strip_prefix(['T', 't', ' ']) {
+        let after = after.trim_start();
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            (micros, rest) = take_clock(after).ok_or_else(invalid)?;
+        }
+    }
+    let zone = parse_zone(rest.trim()).ok_or_else(invalid)?;
+    let year = match (bc, year) {
+        (true, 0) => return Err(invalid()),
+        (true, year) => 1 - year,
+        (false, year) => year,
+    };
+    let date = NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| {
+        PgError::new(
+            code::DATETIME_FIELD_OVERFLOW,
+            format!("date/time field value out of range: \"{text}\""),
+        )
+    })?;
+    check_date(i64::from(date.num_days_from_ce()) - 719_163)?;
+    let local = date
+        .and_time(NaiveTime::MIN)
+        .checked_add_signed(TimeDelta::microseconds(micros))
+        .ok_or_else(timestamp_out_of_range)?;
+    Ok(DateTimeText { local, zone })
+}
+
+/// The text of a `time` parameter. A zone after it is allowed and ignored, as PostgreSQL's
+/// `time` ignores it.
+fn parse_time(text: &str) -> Result<NaiveTime, PgError> {
+    if text.eq_ignore_ascii_case("allballs") {
+        return Ok(NaiveTime::MIN);
+    }
+    let invalid = || invalid_datetime("time", text);
+    let (micros, rest) = take_clock(text).ok_or_else(invalid)?;
+    parse_zone(rest.trim()).ok_or_else(invalid)?;
+    time_from_micros(micros)
+}
+
+/// A number of an interval's text: its digits, and how many of them are after the point.
+struct IntervalNumber {
+    value: i128,
+    scale: u32,
+}
+
+impl IntervalNumber {
+    fn parse(text: &str) -> Option<Self> {
+        let (negative, unsigned) = match text.as_bytes().first()? {
+            b'-' => (true, &text[1..]),
+            b'+' => (false, &text[1..]),
+            _ => (false, text),
+        };
+        let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        if (int_part.is_empty() && frac_part.is_empty())
+            || int_part.len() + frac_part.len() > 24
+            || !int_part
+                .bytes()
+                .chain(frac_part.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let value = int_part
+            .bytes()
+            .chain(frac_part.bytes())
+            .fold(0i128, |acc, d| acc * 10 + i128::from(d - b'0'));
+        Some(Self {
+            value: if negative { -value } else { value },
+            scale: frac_part.len() as u32,
+        })
+    }
+
+    fn denominator(&self) -> i128 {
+        10i128.pow(self.scale)
+    }
+}
+
+/// `a / b` rounded half away from zero.
+fn round_div(a: i128, b: i128) -> i128 {
+    let half = b / 2;
+    if a >= 0 {
+        (a + half) / b
+    } else {
+        (a - half) / b
+    }
+}
+
+/// An interval being added up from its text's fields, wide enough that no field overflows.
+#[derive(Default)]
+struct IntervalSum {
+    months: i128,
+    days: i128,
+    micros: i128,
+}
+
+impl IntervalSum {
+    /// Adds `number` of `unit`. A fraction of a month is spread over 30 days and of a day over
+    /// 24 hours, as PostgreSQL spreads them; a fraction of a year is rounded to months.
+    fn add(&mut self, number: &IntervalNumber, unit: &str) -> Option<()> {
+        let n = number.value;
+        let den = number.denominator();
+        let unit = unit.to_ascii_lowercase();
+        let micros_per = |micros: i128| Some(round_div(n.checked_mul(micros)?, den));
+        let spread_days = |sum: &mut Self, whole_days: i128, rest: i128| -> Option<()> {
+            sum.days = sum.days.checked_add(whole_days)?;
+            sum.micros = sum
+                .micros
+                .checked_add(round_div(rest.checked_mul(i128::from(DAY_MICROS))?, den))?;
+            Some(())
+        };
+        match unit.as_str() {
+            "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "microsecon" => {
+                self.micros = self.micros.checked_add(micros_per(1)?)?;
+            }
+            "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" | "millisecon" => {
+                self.micros = self.micros.checked_add(micros_per(1000)?)?;
+            }
+            "second" | "seconds" | "s" | "sec" | "secs" => {
+                self.micros = self.micros.checked_add(micros_per(1_000_000)?)?;
+            }
+            "minute" | "minutes" | "m" | "min" | "mins" => {
+                self.micros = self
+                    .micros
+                    .checked_add(micros_per(i128::from(MINUTE_MICROS))?)?;
+            }
+            "hour" | "hours" | "h" | "hr" | "hrs" => {
+                self.micros = self
+                    .micros
+                    .checked_add(micros_per(i128::from(HOUR_MICROS))?)?;
+            }
+            "day" | "days" | "d" => spread_days(self, n / den, n % den)?,
+            "week" | "weeks" | "w" => {
+                let n = n.checked_mul(7)?;
+                spread_days(self, n / den, n % den)?;
+            }
+            "month" | "months" | "mon" | "mons" => {
+                self.months = self.months.checked_add(n / den)?;
+                let days = (n % den).checked_mul(30)?;
+                spread_days(self, days / den, days % den)?;
+            }
+            "year" | "years" | "y" | "yr" | "yrs" => {
+                self.months = self
+                    .months
+                    .checked_add(round_div(n.checked_mul(12)?, den))?;
+            }
+            "decade" | "decades" | "dec" | "decs" => {
+                self.months = self
+                    .months
+                    .checked_add(round_div(n.checked_mul(120)?, den))?;
+            }
+            "century" | "centuries" | "c" | "cent" => {
+                self.months = self
+                    .months
+                    .checked_add(round_div(n.checked_mul(1200)?, den))?;
+            }
+            "millennium" | "millennia" | "mil" | "mils" => {
+                self.months = self
+                    .months
+                    .checked_add(round_div(n.checked_mul(12_000)?, den))?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+fn is_interval_unit(word: &str) -> bool {
+    IntervalSum::default()
+        .add(&IntervalNumber { value: 0, scale: 0 }, word)
+        .is_some()
+}
+
+/// A time of an interval's text, `[-]H:MM[:SS[.f]]` or `MM:SS.f`, in microseconds; its hours
+/// are not bounded.
+fn interval_clock(text: &str) -> Option<i128> {
+    let (negative, unsigned) = match text.as_bytes().first()? {
+        b'-' => (true, &text[1..]),
+        b'+' => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let fields: Vec<&str> = unsigned.split(':').collect();
+    let whole = |f: &str| -> Option<i128> {
+        (!f.is_empty() && f.len() <= 12 && f.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| f.parse().ok())
+            .flatten()
+    };
+    let seconds = |f: &str| -> Option<i128> {
+        let number = IntervalNumber::parse(f).filter(|_| !f.starts_with(['-', '+']))?;
+        Some(round_div(number.value * 1_000_000, number.denominator()))
+    };
+    let micros = match fields.as_slice() {
+        [minutes, secs] if secs.contains('.') => {
+            whole(minutes)? * i128::from(MINUTE_MICROS) + seconds(secs)?
+        }
+        [hours, minutes] => {
+            whole(hours)? * i128::from(HOUR_MICROS) + whole(minutes)? * i128::from(MINUTE_MICROS)
+        }
+        [hours, minutes, secs] => {
+            whole(hours)? * i128::from(HOUR_MICROS)
+                + whole(minutes)? * i128::from(MINUTE_MICROS)
+                + seconds(secs)?
+        }
+        _ => return None,
+    };
+    Some(if negative { -micros } else { micros })
+}
+
+/// An interval's ISO 8601 text after its `P`: `1Y2M3DT4H5M6.5S` and the like.
+fn parse_iso_interval(text: &str, sum: &mut IntervalSum) -> Option<()> {
+    let mut rest = text;
+    let mut time = false;
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(['T', 't']) {
+            if time {
+                return None;
+            }
+            time = true;
+            rest = after;
+            continue;
+        }
+        let len = rest
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+            .unwrap_or(rest.len());
+        let number = IntervalNumber::parse(&rest[..len])?;
+        let designator = rest[len..].chars().next()?.to_ascii_uppercase();
+        let unit = match (designator, time) {
+            ('Y', false) => "year",
+            ('M', false) => "month",
+            ('W', false) => "week",
+            ('D', false) => "day",
+            ('H', true) => "hour",
+            ('M', true) => "minute",
+            ('S', true) => "second",
+            _ => return None,
+        };
+        sum.add(&number, unit)?;
+        rest = &rest[len + 1..];
+    }
+    Some(())
+}
+
+/// The text of an `interval` parameter, as PostgreSQL reads it: fields such as `1 year 2 mons
+/// 3 days 04:05:06.5`, `@ 1 day ago`, `1-2` for years and months, a bare number of seconds,
+/// or ISO 8601's `P1Y2M3DT4H5M6S`. Every field is added up in integers, never in floating
+/// point.
+fn parse_interval(text: &str) -> Result<PgInterval, PgError> {
+    let invalid = || invalid_datetime("interval", text);
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "infinity" | "+infinity" | "-infinity") {
+        return Err(infinite("interval"));
+    }
+    let mut sum = IntervalSum::default();
+    if let Some(iso) = trimmed.strip_prefix(['P', 'p']) {
+        parse_iso_interval(iso, &mut sum).ok_or_else(invalid)?;
+    } else {
+        let mut tokens: Vec<&str> = trimmed
+            .strip_prefix('@')
+            .unwrap_or(trimmed)
+            .split_whitespace()
+            .collect();
+        let ago = tokens.last().is_some_and(|t| t.eq_ignore_ascii_case("ago"));
+        if ago {
+            tokens.pop();
+        }
+        if tokens.is_empty() {
+            return Err(invalid());
+        }
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = tokens[i];
+            i += 1;
+            if token.contains(':') {
+                sum.micros = sum
+                    .micros
+                    .checked_add(interval_clock(token).ok_or_else(invalid)?)
+                    .ok_or_else(interval_out_of_range)?;
+                continue;
+            }
+            let unsigned = token.trim_start_matches(['-', '+']);
+            if let Some((years, months)) = unsigned.split_once('-') {
+                // SQL's year-month form, `1-2`.
+                let years = IntervalNumber::parse(years).filter(|n| n.scale == 0 && n.value >= 0);
+                let months = IntervalNumber::parse(months).filter(|n| n.scale == 0 && n.value >= 0);
+                let (Some(years), Some(months)) = (years, months) else {
+                    return Err(invalid());
+                };
+                let total = years.value * 12 + months.value;
+                sum.months += if token.starts_with('-') {
+                    -total
+                } else {
+                    total
+                };
+                continue;
+            }
+            let len = token
+                .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+                .unwrap_or(token.len());
+            let number = IntervalNumber::parse(&token[..len]).ok_or_else(invalid)?;
+            let unit = if len < token.len() {
+                &token[len..]
+            } else if tokens.get(i).is_some_and(|t| is_interval_unit(t)) {
+                i += 1;
+                tokens[i - 1]
+            } else if tokens.get(i).is_some_and(|t| t.contains(':')) {
+                // SQL's day-time form, `1 02:03:04`.
+                "day"
+            } else {
+                "second"
+            };
+            sum.add(&number, unit).ok_or_else(invalid)?;
+        }
+        if ago {
+            sum.months = -sum.months;
+            sum.days = -sum.days;
+            sum.micros = -sum.micros;
+        }
+    }
+    Ok(PgInterval {
+        months: i32::try_from(sum.months).map_err(|_| interval_out_of_range())?,
+        days: i32::try_from(sum.days).map_err(|_| interval_out_of_range())?,
+        micros: i64::try_from(sum.micros).map_err(|_| interval_out_of_range())?,
+    })
+}
+
+/// The elements of a one-dimensional array's text, `{a,"b c",NULL}`. Only an element written
+/// without quotes or escapes can be the null token.
 fn parse_array_text(text: &str) -> Result<Vec<Option<String>>, PgError> {
     let invalid = || invalid_input("array", text);
     let inner = text
@@ -1381,41 +2594,56 @@ fn parse_array_text(text: &str) -> Result<Vec<Option<String>>, PgError> {
         }
         let mut element = String::new();
         let quoted = chars.peek() == Some(&'"');
+        let mut escaped = false;
         if quoted {
             chars.next();
             loop {
                 match chars.next() {
-                    Some('\\') => element.extend(chars.next()),
+                    Some('\\') => element.push(chars.next().ok_or_else(invalid)?),
                     Some('"') => break,
                     Some(c) => element.push(c),
                     None => return Err(invalid()),
                 }
             }
         } else {
+            // The length up to the last character that trailing whitespace does not follow,
+            // or that was escaped.
+            let mut kept = 0;
             while let Some(&c) = chars.peek() {
-                if c == ',' {
-                    break;
+                match c {
+                    ',' => break,
+                    '{' => {
+                        return Err(PgError::unsupported(
+                            "array parameters of more than one dimension are not supported",
+                        ));
+                    }
+                    '}' | '"' => return Err(invalid()),
+                    _ => {}
                 }
-                if c == '{' {
-                    return Err(PgError::unsupported(
-                        "array parameters of more than one dimension are not supported",
-                    ));
-                }
+                chars.next();
                 if c == '\\' {
-                    chars.next();
-                    element.extend(chars.next());
+                    element.push(chars.next().ok_or_else(invalid)?);
+                    escaped = true;
+                    kept = element.len();
                     continue;
                 }
                 element.push(c);
-                chars.next();
+                if !c.is_whitespace() {
+                    kept = element.len();
+                }
             }
-            element = element.trim().to_string();
+            element.truncate(kept);
+            if element.is_empty() && !escaped {
+                return Err(invalid());
+            }
         }
-        elements.push(if !quoted && element.eq_ignore_ascii_case("null") {
-            None
-        } else {
-            Some(element)
-        });
+        elements.push(
+            if !quoted && !escaped && element.eq_ignore_ascii_case("null") {
+                None
+            } else {
+                Some(element)
+            },
+        );
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
             chars.next();
         }
@@ -1442,6 +2670,13 @@ pub(crate) fn spark_string(value: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// Seconds of a count of microseconds, as a decimal literal's text with six places.
+fn decimal_seconds(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.unsigned_abs();
+    format!("{sign}{}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
 
 /// A parameter's value as a Spark SQL literal of its type, written from the decoded value and
@@ -1480,13 +2715,9 @@ pub(crate) fn render_literal(value: &Value, oid: u32) -> String {
             format!("CAST('{text}' AS {target})")
         }
         Value::Numeric(text) => {
-            if text.eq_ignore_ascii_case("nan") {
-                "CAST('NaN' AS DOUBLE)".into()
-            } else {
-                // The text was validated as digits, a point, a sign and an exponent.
-                let (precision, scale) = numeric_precision(text);
-                format!("CAST('{text}' AS DECIMAL({precision},{scale}))")
-            }
+            // The text was written by the decoder, in digits that fit a decimal.
+            let (precision, scale) = numeric_precision(text);
+            format!("CAST('{text}' AS DECIMAL({precision},{scale}))")
         }
         Value::Text(text) => spark_string(text),
         Value::Bytes(bytes) => {
@@ -1512,14 +2743,21 @@ pub(crate) fn render_literal(value: &Value, oid: u32) -> String {
             days,
             micros,
         } => {
-            let seconds = *micros as f64 / 1e6;
             if *months == 0 {
+                let whole_days = micros / DAY_MICROS;
+                let rest = micros % DAY_MICROS;
                 format!(
-                    "(INTERVAL '{days}' DAY + make_dt_interval(0, 0, 0, CAST('{seconds:e}' AS DECIMAL(18,6))))"
+                    "(INTERVAL '{days}' DAY + make_dt_interval({whole_days}, {}, {}, CAST('{}' AS DECIMAL(8,6))))",
+                    rest / HOUR_MICROS,
+                    rest % HOUR_MICROS / MINUTE_MICROS,
+                    decimal_seconds(rest % MINUTE_MICROS)
                 )
             } else {
                 format!(
-                    "make_interval(0, {months}, 0, {days}, 0, 0, CAST('{seconds:e}' AS DECIMAL(18,6)))"
+                    "make_interval(0, {months}, 0, {days}, {}, {}, CAST('{}' AS DECIMAL(8,6)))",
+                    micros / HOUR_MICROS,
+                    micros % HOUR_MICROS / MINUTE_MICROS,
+                    decimal_seconds(micros % MINUTE_MICROS)
                 )
             }
         }
@@ -1540,24 +2778,17 @@ pub(crate) fn render_literal(value: &Value, oid: u32) -> String {
     }
 }
 
-/// The precision and scale of a validated numeric literal, for its decimal type.
+/// The precision and scale of a numeric written out in digits, for its decimal type.
 fn numeric_precision(text: &str) -> (usize, usize) {
-    let mut bytes = BytesMut::new();
-    if numeric_to_binary(text, &mut bytes).is_err() || bytes.len() < 8 {
-        return (38, 10);
-    }
-    let scale = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
     let unsigned = text.trim_start_matches(['-', '+']);
-    let integer_digits = unsigned
-        .split(['.', 'e', 'E'])
-        .next()
-        .map_or(1, |i| i.trim_start_matches('0').len().max(1));
-    let precision = (integer_digits + scale).clamp(1, 38);
-    (precision, scale.min(precision))
+    let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let integer = int_part.trim_start_matches('0').len();
+    let scale = frac_part.len();
+    ((integer + scale).max(1), scale)
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1630,25 +2861,25 @@ mod tests {
     #[test]
     fn parameters_decode_from_text_and_binary() {
         assert_eq!(
-            decode_text(oid::INT4, " 42 ").unwrap(),
+            decode_text(oid::INT4, " 42 ", &chrono_tz::UTC).unwrap(),
             Value::Int(42, oid::INT4)
         );
-        assert!(decode_text(oid::INT2, "70000").is_err());
-        assert!(decode_text(oid::INT8, "1 OR 1=1").is_err());
+        assert!(decode_text(oid::INT2, "70000", &chrono_tz::UTC).is_err());
+        assert!(decode_text(oid::INT8, "1 OR 1=1", &chrono_tz::UTC).is_err());
         assert_eq!(
             decode_binary(oid::INT8, &7i64.to_be_bytes()).unwrap(),
             Value::Int(7, oid::INT8)
         );
         assert_eq!(
-            decode_text(oid::TIMESTAMPTZ, "2026-01-01 05:00:00+05").unwrap(),
+            decode_text(oid::TIMESTAMPTZ, "2026-01-01 05:00:00+05", &chrono_tz::UTC).unwrap(),
             Value::Timestamptz(DateTime::from_timestamp(1_767_225_600, 0).unwrap())
         );
         assert_eq!(
-            decode_text(1007, "{1,NULL, 3}").unwrap(),
+            decode_text(1007, "{1,NULL, 3}", &chrono_tz::UTC).unwrap(),
             Value::Array(vec![Value::Int(1, 23), Value::Null, Value::Int(3, 23)], 23)
         );
         assert_eq!(
-            decode_text(1009, r#"{"a,b","c\"d",NULL,"NULL"}"#).unwrap(),
+            decode_text(1009, r#"{"a,b","c\"d",NULL,"NULL"}"#, &chrono_tz::UTC).unwrap(),
             Value::Array(
                 vec![
                     Value::Text("a,b".into()),
@@ -1660,7 +2891,7 @@ mod tests {
             )
         );
         assert_eq!(
-            decode_text(oid::BYTEA, "\\x0aff").unwrap(),
+            decode_text(oid::BYTEA, "\\x0aff", &chrono_tz::UTC).unwrap(),
             Value::Bytes(vec![10, 255])
         );
     }
@@ -1684,5 +2915,486 @@ mod tests {
             render_literal(&Value::Bytes(vec![1, 171]), oid::BYTEA),
             "X'01AB'"
         );
+    }
+
+    fn utc() -> Tz {
+        chrono_tz::UTC
+    }
+
+    fn encode_one(array: ArrayRef, binary: bool) -> Result<Vec<u8>, PgError> {
+        let field: FieldRef = Arc::new(Field::new("c", array.data_type().clone(), true));
+        let (oid, _) = pg_type_of(&field);
+        let encoder =
+            ColumnEncoder::try_new(&field, &array, oid, binary, &EncodeContext::default())?;
+        let mut out = BytesMut::new();
+        encoder.write(0, &mut out)?;
+        Ok(out.to_vec())
+    }
+
+    fn text_of_one(array: ArrayRef) -> String {
+        String::from_utf8(encode_one(array, false).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn numeric_parameters_keep_their_value_or_fail() {
+        // An exponent sets the precision of the number it makes.
+        let value = decode_text(oid::NUMERIC, "1e3", &utc()).unwrap();
+        assert_eq!(value, Value::Numeric("1000".into()));
+        assert_eq!(
+            render_literal(&value, oid::NUMERIC),
+            "CAST('1000' AS DECIMAL(4,0))"
+        );
+        assert_eq!(
+            decode_text(oid::NUMERIC, "-1.50E-2", &utc()).unwrap(),
+            Value::Numeric("-0.0150".into())
+        );
+        // PostgreSQL's special values are refused in both formats, never made a number.
+        for text in ["NaN", "Infinity", "-inf"] {
+            let error = decode_text(oid::NUMERIC, text, &utc()).unwrap_err();
+            assert_eq!(error.code, code::FEATURE_NOT_SUPPORTED, "{text}");
+        }
+        for sign in [0xC000u16, 0xD000, 0xF000] {
+            let mut bytes = vec![0, 0, 0, 0];
+            bytes.extend(sign.to_be_bytes());
+            bytes.extend([0, 0]);
+            let error = decode_binary(oid::NUMERIC, &bytes).unwrap_err();
+            assert_eq!(error.code, code::FEATURE_NOT_SUPPORTED, "{sign:x}");
+        }
+        // Too many digits for a decimal fails rather than being clamped.
+        let error = decode_text(oid::NUMERIC, "1e40", &utc()).unwrap_err();
+        assert_eq!(error.code, code::NUMERIC_VALUE_OUT_OF_RANGE);
+        // Huge exponents are refused at once, without expanding them.
+        let started = std::time::Instant::now();
+        for text in [
+            "1e1000000000",
+            "1e-1000000000",
+            "1e131000",
+            "1e-20000",
+            "9e2147483647",
+        ] {
+            assert!(decode_text(oid::NUMERIC, text, &utc()).is_err(), "{text}");
+        }
+        let mut out = BytesMut::new();
+        numeric_to_binary("1e131000", &mut out).unwrap();
+        assert_eq!(&out[..8], &[0, 1, 0x7f, 0xee, 0, 0, 0, 0]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // The binary form is checked: its length, digits and sign.
+        assert!(decode_binary(oid::NUMERIC, &[0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x10]).is_err());
+        assert!(decode_binary(oid::NUMERIC, &[0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0]).is_err());
+        assert!(decode_binary(oid::NUMERIC, &[0, 0, 0, 0, 0x12, 0x34, 0, 0]).is_err());
+        assert!(decode_binary(oid::NUMERIC, &[0, 0, 0, 0, 0, 0, 0x40, 0]).is_err());
+        // A weight past what a decimal holds fails without writing out its digits.
+        let error = decode_binary(oid::NUMERIC, &[0, 1, 0x7f, 0xff, 0, 0, 0, 0, 0, 1]).unwrap_err();
+        assert_eq!(error.code, code::NUMERIC_VALUE_OUT_OF_RANGE);
+        // Digits hidden by the scale are dropped, as PostgreSQL's numeric_recv drops them.
+        assert_eq!(
+            decode_binary(oid::NUMERIC, &[0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0x11, 0x94]).unwrap(),
+            Value::Numeric("1.4".into())
+        );
+        let mut out = BytesMut::new();
+        numeric_to_binary("Infinity", &mut out).unwrap();
+        assert_eq!(&out[..], &[0, 0, 0, 0, 0xD0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn binary_array_headers_are_checked_whole() {
+        let header = |dims: i32, flags: i32, element: u32| {
+            let mut b = Vec::new();
+            b.extend(dims.to_be_bytes());
+            b.extend(flags.to_be_bytes());
+            b.extend(element.to_be_bytes());
+            b
+        };
+        let mut good = header(1, 0, oid::INT4);
+        good.extend(2i32.to_be_bytes());
+        good.extend(1i32.to_be_bytes());
+        for v in [5i32, 6] {
+            good.extend(4i32.to_be_bytes());
+            good.extend(v.to_be_bytes());
+        }
+        assert_eq!(
+            decode_binary(1007, &good).unwrap(),
+            Value::Array(vec![Value::Int(5, 23), Value::Int(6, 23)], 23)
+        );
+        let invalid = code::INVALID_PARAMETER_VALUE;
+        // A count that the body cannot hold fails before anything is reserved for it.
+        let mut huge = header(1, 0, oid::INT4);
+        huge.extend(i32::MAX.to_be_bytes());
+        huge.extend(1i32.to_be_bytes());
+        assert_eq!(decode_binary(1007, &huge).unwrap_err().code, invalid);
+        // Trailing bytes, after the elements or an empty header.
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(decode_binary(1007, &trailing).unwrap_err().code, invalid);
+        assert_eq!(
+            decode_binary(1007, &header(0, 0, oid::INT4)).unwrap(),
+            Value::Array(vec![], 23)
+        );
+        let mut empty = header(0, 0, oid::INT4);
+        empty.extend([0, 0, 0, 0]);
+        assert_eq!(decode_binary(1007, &empty).unwrap_err().code, invalid);
+        // The flags, the element type and the dimensions.
+        let mut flags = good.clone();
+        flags[7] = 2;
+        assert_eq!(decode_binary(1007, &flags).unwrap_err().code, invalid);
+        let mut element = good.clone();
+        element[8..12].copy_from_slice(&oid::INT8.to_be_bytes());
+        assert_eq!(
+            decode_binary(1007, &element).unwrap_err().code,
+            code::DATATYPE_MISMATCH
+        );
+        assert_eq!(
+            decode_binary(1007, &header(-1, 0, oid::INT4))
+                .unwrap_err()
+                .code,
+            invalid
+        );
+        // A lower bound other than 1 is refused rather than rebased.
+        let mut bound = good.clone();
+        bound[16..20].copy_from_slice(&0i32.to_be_bytes());
+        assert_eq!(
+            decode_binary(1007, &bound).unwrap_err().code,
+            code::FEATURE_NOT_SUPPORTED
+        );
+        // An element length that is negative but not -1, or past the end.
+        let mut length = good.clone();
+        length[20..24].copy_from_slice(&(-2i32).to_be_bytes());
+        assert_eq!(decode_binary(1007, &length).unwrap_err().code, invalid);
+        let mut past = good.clone();
+        past[20..24].copy_from_slice(&100i32.to_be_bytes());
+        assert_eq!(decode_binary(1007, &past).unwrap_err().code, invalid);
+    }
+
+    #[test]
+    fn timestamptz_text_without_an_offset_is_of_the_session_zone() {
+        let new_york = chrono_tz::America::New_York;
+        let instant = |text: &str| match decode_text(oid::TIMESTAMPTZ, text, &new_york).unwrap() {
+            Value::Timestamptz(t) => t.to_rfc3339(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(instant("2026-07-01 12:00:00"), "2026-07-01T16:00:00+00:00");
+        assert_eq!(
+            instant("2026-07-01 12:00:00+02"),
+            "2026-07-01T10:00:00+00:00"
+        );
+        assert_eq!(
+            instant("2026-07-01 12:00:00 Europe/Paris"),
+            "2026-07-01T10:00:00+00:00"
+        );
+        // A time that a change of clocks skips takes the offset before it; one that occurs
+        // twice takes the offset after it.
+        assert_eq!(instant("2018-03-11 02:30:00"), "2018-03-11T07:30:00+00:00");
+        assert_eq!(instant("2018-11-04 01:30:00"), "2018-11-04T06:30:00+00:00");
+        // PostgreSQL's own output reads back.
+        assert_eq!(
+            instant("2026-07-01 12:00:00-04"),
+            "2026-07-01T16:00:00+00:00"
+        );
+        assert_eq!(
+            decode_text(oid::DATE, "0001-12-31 BC", &utc()).unwrap(),
+            Value::Date(NaiveDate::from_ymd_opt(0, 12, 31).unwrap())
+        );
+        assert_eq!(
+            decode_text(oid::TIMESTAMP, "2026-01-01 24:00:00", &utc()).unwrap(),
+            Value::Timestamp(
+                NaiveDate::from_ymd_opt(2026, 1, 2)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn text_and_binary_parameters_decode_to_the_same_value() {
+        let binary = |micros: i64, days: i32, months: i32| {
+            let mut b = Vec::new();
+            b.extend(micros.to_be_bytes());
+            b.extend(days.to_be_bytes());
+            b.extend(months.to_be_bytes());
+            decode_binary(oid::INTERVAL, &b).unwrap()
+        };
+        for (text, micros, days, months) in [
+            ("1 day", 0, 1, 0),
+            (
+                "1 year 2 mons 3 days 04:00:05",
+                4 * HOUR_MICROS + 5_000_000,
+                3,
+                14,
+            ),
+            ("1 day -00:00:01.5", -1_500_000, 1, 0),
+            ("2777777:46:40", 10_000_000_000_000_000, 0, 0),
+            ("@ 2 hours ago", -2 * HOUR_MICROS, 0, 0),
+            ("1.5 months", 0, 15, 1),
+            ("1-2", 0, 0, 14),
+            (
+                "3 04:05:06",
+                4 * HOUR_MICROS + 5 * MINUTE_MICROS + 6_000_000,
+                3,
+                0,
+            ),
+            (
+                "P1Y2M3DT4H5M6.5S",
+                4 * HOUR_MICROS + 5 * MINUTE_MICROS + 6_500_000,
+                3,
+                14,
+            ),
+            ("90", 90_000_000, 0, 0),
+        ] {
+            assert_eq!(
+                decode_text(oid::INTERVAL, text, &utc()).unwrap(),
+                binary(micros, days, months),
+                "{text}"
+            );
+        }
+        assert!(decode_text(oid::INTERVAL, "1 fortnight", &utc()).is_err());
+        assert!(decode_text(oid::INTERVAL, "9999999999 years", &utc()).is_err());
+        // Every interval PostgreSQL writes reads back as itself.
+        for value in [
+            PgInterval {
+                months: -14,
+                days: -3,
+                micros: -1,
+            },
+            PgInterval {
+                months: 0,
+                days: 0,
+                micros: i64::MAX,
+            },
+            PgInterval {
+                months: 25,
+                days: 1,
+                micros: 1,
+            },
+        ] {
+            let text = format_interval(value);
+            assert_eq!(
+                decode_text(oid::INTERVAL, &text, &utc()).unwrap(),
+                Value::from(value),
+                "{text}"
+            );
+        }
+        // reg* types, which binary sends as OIDs.
+        assert_eq!(
+            decode_binary(oid::REGCLASS, &1259u32.to_be_bytes()).unwrap(),
+            decode_text(oid::REGCLASS, "1259", &utc()).unwrap()
+        );
+    }
+
+    #[test]
+    fn unsupported_parameter_types_and_invalid_json_are_refused() {
+        for oid in [oid::TIMETZ, 142, 2249, 999_999] {
+            for binary in [false, true] {
+                let error = decode_param(oid, binary, b"x", &utc()).unwrap_err();
+                assert_eq!(error.code, code::FEATURE_NOT_SUPPORTED, "{oid}");
+            }
+        }
+        assert_eq!(
+            decode_param(oid::JSONB, true, b"\x01{\"a\":1}", &utc()).unwrap(),
+            Value::Text("{\"a\":1}".into())
+        );
+        assert!(decode_param(oid::JSONB, true, b"\x02{\"a\":1}", &utc()).is_err());
+        assert!(decode_param(oid::JSONB, true, b"\x01{nope", &utc()).is_err());
+        assert!(decode_param(oid::JSON, true, b"{nope", &utc()).is_err());
+        // A NUL, which PostgreSQL's text cannot hold, in either format.
+        for binary in [false, true] {
+            let error = decode_param(oid::TEXT, binary, b"a\0b", &utc()).unwrap_err();
+            assert_eq!(error.code, CHARACTER_NOT_IN_REPERTOIRE);
+        }
+        assert_eq!(
+            decode_param(oid::BYTEA, true, b"a\0b", &utc()).unwrap(),
+            Value::Bytes(b"a\0b".to_vec())
+        );
+    }
+
+    #[test]
+    fn temporal_boundaries_are_the_same_in_both_formats() {
+        // PostgreSQL's infinities are refused, never added to an epoch.
+        for (oid, bytes) in [
+            (oid::DATE, i32::MAX.to_be_bytes().to_vec()),
+            (oid::DATE, i32::MIN.to_be_bytes().to_vec()),
+            (oid::TIMESTAMP, i64::MAX.to_be_bytes().to_vec()),
+            (oid::TIMESTAMPTZ, i64::MIN.to_be_bytes().to_vec()),
+        ] {
+            assert_eq!(
+                decode_binary(oid, &bytes).unwrap_err().code,
+                code::FEATURE_NOT_SUPPORTED
+            );
+        }
+        for oid in [oid::DATE, oid::TIMESTAMP, oid::TIMESTAMPTZ] {
+            let error = decode_text(oid, "infinity", &utc()).unwrap_err();
+            assert_eq!(error.code, code::FEATURE_NOT_SUPPORTED);
+        }
+        // 24:00:00, which Lakeserve's times do not hold, is refused alike in both formats.
+        let text = decode_text(oid::TIME, "24:00:00", &utc()).unwrap_err();
+        let binary = decode_binary(oid::TIME, &DAY_MICROS.to_be_bytes()).unwrap_err();
+        assert_eq!(text.code, code::FEATURE_NOT_SUPPORTED);
+        assert_eq!(binary.code, code::FEATURE_NOT_SUPPORTED);
+        // A date past chrono's years but in PostgreSQL's is written in both formats.
+        let far: ArrayRef = Arc::new(Date32Array::from(vec![110_000_000]));
+        assert_eq!(text_of_one(Arc::clone(&far)), "303139-10-10");
+        assert_eq!(
+            encode_one(far, true).unwrap(),
+            (110_000_000 - PG_EPOCH_DAYS).to_be_bytes()
+        );
+        // A date before PostgreSQL's fails in both formats, without overflowing.
+        for days in [i32::MIN, -2_440_589] {
+            let early: ArrayRef = Arc::new(Date32Array::from(vec![days]));
+            assert!(encode_one(Arc::clone(&early), false).is_err());
+            assert!(encode_one(early, true).is_err());
+        }
+        let early: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![i64::MIN]));
+        assert!(encode_one(Arc::clone(&early), false).is_err());
+        assert!(encode_one(early, true).is_err());
+        let first: ArrayRef = Arc::new(Date32Array::from(vec![-2_440_588]));
+        assert_eq!(text_of_one(first), "4714-11-24 BC");
+        let late: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![i64::MAX]));
+        assert_eq!(text_of_one(late), "294247-01-10 04:00:54.775807");
+    }
+
+    #[test]
+    fn large_durations_are_converted_exactly() {
+        let seconds: ArrayRef =
+            Arc::new(datafusion::arrow::array::DurationSecondArray::from(vec![
+                10_000_000_000,
+            ]));
+        assert_eq!(text_of_one(Arc::clone(&seconds)), "2777777:46:40");
+        let mut expected = 10_000_000_000_000_000i64.to_be_bytes().to_vec();
+        expected.extend([0; 8]);
+        assert_eq!(encode_one(seconds, true).unwrap(), expected);
+        let overflow: ArrayRef =
+            Arc::new(datafusion::arrow::array::DurationSecondArray::from(vec![
+                i64::MAX,
+            ]));
+        assert!(encode_one(overflow, false).is_err());
+        // A bound interval is written without floating point.
+        assert_eq!(
+            render_literal(
+                &Value::Interval {
+                    months: 0,
+                    days: 2,
+                    micros: 10_000_000_000_000_001
+                },
+                oid::INTERVAL
+            ),
+            "(INTERVAL '2' DAY + make_dt_interval(115740, 17, 46, CAST('40.000001' AS DECIMAL(8,6))))"
+        );
+        assert_eq!(
+            render_literal(
+                &Value::Interval {
+                    months: 1,
+                    days: 0,
+                    micros: -90_500_000
+                },
+                oid::INTERVAL
+            ),
+            "make_interval(0, 1, 0, 0, 0, -1, CAST('-30.500000' AS DECIMAL(8,6)))"
+        );
+    }
+
+    #[test]
+    fn a_failed_row_leaves_the_buffer_as_it_was() {
+        let field: FieldRef = Arc::new(Field::new("c", DataType::Utf8, true));
+        let good: ArrayRef = Arc::new(StringArray::from(vec!["ok", "ok"]));
+        let bad: ArrayRef = Arc::new(StringArray::from(vec!["fine", "a\0b"]));
+        let context = EncodeContext::default();
+        let encoders = [
+            ColumnEncoder::try_new(&field, &good, oid::TEXT, false, &context).unwrap(),
+            ColumnEncoder::try_new(&field, &bad, oid::TEXT, false, &context).unwrap(),
+        ];
+        let mut out = BytesMut::from(&b"before"[..]);
+        write_row(&encoders, 0, &mut out).unwrap();
+        let written = out.len();
+        let error = write_row(&encoders, 1, &mut out).unwrap_err();
+        assert_eq!(error.code, CHARACTER_NOT_IN_REPERTOIRE);
+        assert_eq!(out.len(), written);
+        assert_eq!(&out[..6], b"before");
+    }
+
+    #[test]
+    fn nested_values_are_written_as_json() {
+        use datafusion::arrow::array::{Int32Builder, MapBuilder, StringBuilder as Strings};
+        let mut map = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        map.keys().append_value(1);
+        map.values().append_value(5);
+        map.keys().append_value(2);
+        map.values().append_null();
+        map.append(true).unwrap();
+        assert_eq!(
+            text_of_one(Arc::new(map.finish())),
+            r#"[{"key":1,"value":5},{"key":2,"value":null}]"#
+        );
+        let mut map = MapBuilder::new(None, Strings::new(), Int32Builder::new());
+        map.keys().append_value("a\"b");
+        map.values().append_value(1);
+        map.append(true).unwrap();
+        assert_eq!(text_of_one(Arc::new(map.finish())), r#"{"a\"b":1}"#);
+    }
+
+    #[test]
+    fn decimal_type_modifiers_are_postgresql_s() {
+        assert_eq!(
+            pg_type_of_data_type(&DataType::Decimal128(3, -2)),
+            (oid::NUMERIC, 198_658)
+        );
+        assert_eq!(type_sql_name(oid::NUMERIC, 198_658), "numeric(3,-2)");
+        assert_eq!(numeric_typmod_parts(198_658), Some((3, -2)));
+        let list = DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Decimal128(10, 2),
+            true,
+        )));
+        assert_eq!(pg_type_of_data_type(&list), (1231, 655_366));
+        assert_eq!(type_sql_name(1231, 655_366), "numeric(10,2)[]");
+    }
+
+    #[test]
+    fn array_codecs_keep_postgresql_s_distinctions() {
+        assert_eq!(
+            decode_text(1009, r"{\NULL, a\ ,NULL}", &utc()).unwrap(),
+            Value::Array(
+                vec![
+                    Value::Text("NULL".into()),
+                    Value::Text("a ".into()),
+                    Value::Null
+                ],
+                25
+            )
+        );
+        assert!(decode_text(1009, "{a,,b}", &utc()).is_err());
+        let empty: ArrayRef = Arc::new(datafusion::arrow::array::ListArray::from_iter_primitive::<
+            datafusion::arrow::datatypes::Int32Type,
+            _,
+            _,
+        >(vec![Some(Vec::<Option<i32>>::new())]));
+        let mut expected = vec![0, 0, 0, 0, 0, 0, 0, 0];
+        expected.extend(oid::INT4.to_be_bytes());
+        assert_eq!(encode_one(Arc::clone(&empty), true).unwrap(), expected);
+        assert_eq!(text_of_one(empty), "{}");
+    }
+
+    #[test]
+    fn a_slice_of_a_list_converts_only_its_elements() {
+        let lists: ArrayRef = Arc::new(datafusion::arrow::array::ListArray::from_iter_primitive::<
+            datafusion::arrow::datatypes::Int32Type,
+            _,
+            _,
+        >(
+            (0..1000).map(|i| Some(vec![Some(i), Some(i + 1)]))
+        ));
+        let row = lists.slice(500, 1);
+        let field: FieldRef = Arc::new(Field::new("c", row.data_type().clone(), true));
+        let encoder =
+            ColumnEncoder::try_new(&field, &row, 1007, false, &EncodeContext::default()).unwrap();
+        let Values::List { values, .. } = &encoder.values else {
+            panic!("not a list");
+        };
+        let Values::Int32(elements) = &values.values else {
+            panic!("not integers");
+        };
+        assert_eq!(elements.len(), 2);
+        let mut out = BytesMut::new();
+        encoder.write(0, &mut out).unwrap();
+        assert_eq!(&out[..], b"{500,501}");
     }
 }

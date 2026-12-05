@@ -54,7 +54,7 @@ use crate::translate::{
 };
 use crate::types::{
     ColumnEncoder, EncodeContext, Value, decode_param, oid, pg_type_of, render_literal,
-    spark_cast_type, type_info, type_len,
+    spark_cast_type, type_info, type_len, write_row,
 };
 
 /// How long a client has to start up and authenticate, as PostgreSQL's
@@ -1206,6 +1206,7 @@ impl Connection {
                         ),
                     ));
                 }
+                let time_zone = self.settings.time_zone;
                 let values = params
                     .iter()
                     .enumerate()
@@ -1215,6 +1216,7 @@ impl Connection {
                             prepared.param_types[i],
                             is_binary(&param_formats, i),
                             bytes,
+                            &time_zone,
                         ),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1753,8 +1755,15 @@ impl Connection {
                     columns.len()
                 )));
             }
-            let schema = batch.schema();
-            let encoders = batch
+            let end = if max == 0 {
+                batch.num_rows()
+            } else {
+                batch.num_rows().min(offset + (max - sent))
+            };
+            // Only the rows sent now are converted.
+            let rows = batch.slice(offset, end - offset);
+            let schema = rows.schema();
+            let encoders = rows
                 .columns()
                 .iter()
                 .zip(schema.fields())
@@ -1763,21 +1772,12 @@ impl Connection {
                     ColumnEncoder::try_new(field, array, column.oid, column.binary, &context)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let end = if max == 0 {
-                batch.num_rows()
-            } else {
-                batch.num_rows().min(offset + (max - sent))
-            };
-            for row in offset..end {
+            for row in 0..rows.num_rows() {
+                let start = self.out.len();
                 let at = self.out.begin_data_row(encoders.len());
-                for encoder in &encoders {
-                    if encoder.is_null(row) {
-                        self.out.put_null();
-                    } else {
-                        let value = self.out.begin_value();
-                        encoder.write(row, &mut self.out.buf)?;
-                        self.out.end_value(value);
-                    }
+                if let Err(error) = write_row(&encoders, row, &mut self.out.buf) {
+                    self.out.buf.truncate(start);
+                    return Err(error);
                 }
                 self.out.end_data_row(at);
                 if self.out.len() >= FLUSH_BYTES {
