@@ -3542,3 +3542,154 @@ fn pool_resets_and_unknown_columns_answer_as_postgresql() {
         assert_eq!(error.message(), r#"column "nope" does not exist"#);
     });
 }
+
+/// What a test of the isolation of queries from connections measures: how long `run` took, and
+/// whether it succeeded.
+async fn timed<T>(run: impl Future<Output = T>) -> (Duration, T) {
+    let started = std::time::Instant::now();
+    let value = run.await;
+    (started.elapsed(), value)
+}
+
+/// The status line of `GET /` on the HTTP endpoint at `address`.
+async fn http_get(address: SocketAddr) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A query whose join condition rejects every pair: its operators work long without producing a
+/// row.
+const LONG_JOIN: &str = "SELECT count(*) FROM range(0, 40000) a CROSS JOIN range(0, 40000) b \
+                         WHERE a.id + b.id = 7";
+
+#[test]
+fn a_long_join_delays_neither_connections_nor_other_queries_nor_its_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    // The operators run on one thread of their own, as a server's run on threads apart from those
+    // that serve connections, so that the join would hold it if it did not yield.
+    static OPERATORS: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    let operators = OPERATORS
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_stack_size(config.runtime.stack_size)
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+        .handle()
+        .clone();
+    run(&config, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = pg_listener.local_addr().unwrap();
+        let http_address = http_listener.local_addr().unwrap();
+        let services = ServerServices {
+            runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
+            resources: Default::default(),
+            job_runners: Box::new(
+                lakeserve_session::session_factory::RuntimeJobRunnerFactory::new(
+                    Box::new(LocalJobs),
+                    operators,
+                ),
+            ),
+            admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
+            queries: Arc::default(),
+            password: None,
+        };
+        let http = lakeserve_spark_connect::http::HttpEndpoint {
+            listener: http_listener,
+            allowed_hosts: lakeserve_spark_connect::http::AllowedHosts::new(vec![]),
+            contrast_link: false,
+        };
+        let test = async move {
+            tokio::time::timeout(TIMEOUT, async move {
+                let client = connect(address, "").await;
+                let cancel = client.cancel_token();
+                let long = tokio::spawn(async move {
+                    let (took, result) = timed(client.simple_query(LONG_JOIN)).await;
+                    (took, result.err().map(|error| code(&error)))
+                });
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert!(
+                    !long.is_finished(),
+                    "the join ended too soon to test anything"
+                );
+
+                // A new connection, a session command, the HTTP endpoint and another query are
+                // all answered while the join runs.
+                let (took, other) = timed(async {
+                    let other = connect(address, "").await;
+                    assert_eq!(
+                        one(simple_rows(&other, "SHOW server_version").await),
+                        Some("16.6".to_string())
+                    );
+                    other
+                })
+                .await;
+                assert!(took < Duration::from_secs(3), "connected in {took:?}");
+                let (took, status) = timed(http_get(http_address)).await;
+                assert!(status.contains("200"), "{status}");
+                assert!(took < Duration::from_secs(3), "HTTP answered in {took:?}");
+                let (took, rows) =
+                    timed(simple_rows(&other, "SELECT count(*) FROM range(0, 10)")).await;
+                assert_eq!(one(rows), Some("10".to_string()));
+                assert!(took < Duration::from_secs(5), "a query took {took:?}");
+                assert!(
+                    !long.is_finished(),
+                    "the join ended before it was cancelled"
+                );
+
+                // A cancel request stops the join at once, and frees its thread.
+                let cancelled = std::time::Instant::now();
+                cancel.cancel_query(NoTls).await.unwrap();
+                let (_, failed) = long.await.unwrap();
+                assert_eq!(failed, Some(SqlState::QUERY_CANCELED));
+                let took = cancelled.elapsed();
+                assert!(took < Duration::from_secs(3), "cancelled in {took:?}");
+                let (took, rows) =
+                    timed(simple_rows(&other, "SELECT count(*) FROM range(0, 11)")).await;
+                assert_eq!(one(rows), Some("11".to_string()));
+                assert!(took < Duration::from_secs(5), "a query took {took:?}");
+
+                // So does its statement timeout.
+                simple_rows(&other, "SET statement_timeout = '1s'").await;
+                let (took, result) = timed(other.simple_query(LONG_JOIN)).await;
+                assert_eq!(
+                    result.err().map(|error| code(&error)),
+                    Some(SqlState::QUERY_CANCELED)
+                );
+                assert!(took < Duration::from_secs(4), "timed out in {took:?}");
+                let (took, rows) =
+                    timed(simple_rows(&other, "SELECT count(*) FROM range(0, 12)")).await;
+                assert_eq!(one(rows), Some("12".to_string()));
+                assert!(took < Duration::from_secs(5), "a query took {took:?}");
+            })
+            .await
+            .expect("the test timed out");
+        };
+        serve_with(
+            listener,
+            Some(http),
+            vec![endpoint(pg_listener, PgEndpoint::default())],
+            test,
+            Arc::clone(&config),
+            services,
+        )
+        .await
+        .unwrap();
+    });
+}
