@@ -270,7 +270,7 @@ pub(crate) fn spark_type_of(oid: u32) -> String {
         oid::TIME => "TIME".into(),
         oid::TIMESTAMP => "TIMESTAMP_NTZ".into(),
         oid::TIMESTAMPTZ => "TIMESTAMP".into(),
-        oid::INTERVAL => "INTERVAL DAY TO SECOND".into(),
+        oid::INTERVAL => "INTERVAL".into(),
         oid => match type_info(oid) {
             Some(info) if info.element != 0 => format!("ARRAY<{}>", spark_type_of(info.element)),
             _ => "STRING".into(),
@@ -335,6 +335,13 @@ const MAX_ARRAY_PARAM_ELEMENTS: usize = 1 << 20;
 const CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
 const INTERVAL_FIELD_OVERFLOW: &str = "22015";
 const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
+
+fn too_many_elements() -> PgError {
+    PgError::new(
+        PROGRAM_LIMIT_EXCEEDED,
+        format!("arrays of more than {MAX_ARRAY_PARAM_ELEMENTS} elements are not supported"),
+    )
+}
 
 fn date_out_of_range() -> PgError {
     PgError::new(code::DATETIME_FIELD_OVERFLOW, "date out of range")
@@ -1780,11 +1787,11 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, PgError> {
         }
         oid::INTERVAL => {
             let b: [u8; 16] = be(bytes, name)?;
-            Value::Interval {
-                micros: i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-                days: i32::from_be_bytes([b[8], b[9], b[10], b[11]]),
-                months: i32::from_be_bytes([b[12], b[13], b[14], b[15]]),
-            }
+            interval_value(
+                i32::from_be_bytes([b[12], b[13], b[14], b[15]]),
+                i32::from_be_bytes([b[8], b[9], b[10], b[11]]),
+                i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            )?
         }
         oid::UUID => Value::Text(
             uuid::Uuid::from_slice(bytes)
@@ -1865,12 +1872,7 @@ fn decode_binary_array(element: u32, bytes: &[u8]) -> Result<Value, PgError> {
         return Err(invalid());
     }
     if count > MAX_ARRAY_PARAM_ELEMENTS {
-        return Err(PgError::new(
-            PROGRAM_LIMIT_EXCEEDED,
-            format!(
-                "array parameters of more than {MAX_ARRAY_PARAM_ELEMENTS} elements are not supported"
-            ),
-        ));
+        return Err(too_many_elements());
     }
     let mut at = 20;
     let mut values = Vec::with_capacity(count);
@@ -1992,7 +1994,10 @@ pub(crate) fn decode_text(oid: u32, text: &str, time_zone: &Tz) -> Result<Value,
         oid::TIMESTAMPTZ => Value::Timestamptz(
             parse_datetime(trimmed, "timestamp with time zone")?.instant(time_zone)?,
         ),
-        oid::INTERVAL => parse_interval(text)?.into(),
+        oid::INTERVAL => {
+            let interval = parse_interval(text)?;
+            interval_value(interval.months, interval.days, interval.micros)?
+        }
         oid::UUID => Value::Text(
             uuid::Uuid::parse_str(trimmed)
                 .map_err(|_| invalid_input("uuid", text))?
@@ -2589,6 +2594,9 @@ fn parse_array_text(text: &str) -> Result<Vec<Option<String>>, PgError> {
     }
     let mut chars = inner.chars().peekable();
     loop {
+        if elements.len() >= MAX_ARRAY_PARAM_ELEMENTS {
+            return Err(too_many_elements());
+        }
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
             chars.next();
         }
@@ -2743,23 +2751,16 @@ pub(crate) fn render_literal(value: &Value, oid: u32) -> String {
             days,
             micros,
         } => {
-            if *months == 0 {
-                let whole_days = micros / DAY_MICROS;
-                let rest = micros % DAY_MICROS;
-                format!(
-                    "(INTERVAL '{days}' DAY + make_dt_interval({whole_days}, {}, {}, CAST('{}' AS DECIMAL(8,6))))",
-                    rest / HOUR_MICROS,
-                    rest % HOUR_MICROS / MINUTE_MICROS,
-                    decimal_seconds(rest % MINUTE_MICROS)
-                )
-            } else {
-                format!(
-                    "make_interval(0, {months}, 0, {days}, {}, {}, CAST('{}' AS DECIMAL(8,6)))",
-                    micros / HOUR_MICROS,
-                    micros % HOUR_MICROS / MINUTE_MICROS,
-                    decimal_seconds(micros % MINUTE_MICROS)
-                )
-            }
+            // Months, days and time stay apart, as in PostgreSQL: a day is not 24 hours across a
+            // change of offset. The decoder has checked that the time fits Lakeserve's.
+            format!(
+                "make_interval(0, {}, 0, {}, {}, {}, CAST('{}' AS DECIMAL(8,6)))",
+                int_literal(*months),
+                int_literal(*days),
+                micros / HOUR_MICROS,
+                micros % HOUR_MICROS / MINUTE_MICROS,
+                decimal_seconds(micros % MINUTE_MICROS)
+            )
         }
         Value::Array(values, element) => {
             if values.is_empty() {
@@ -2768,14 +2769,305 @@ pub(crate) fn render_literal(value: &Value, oid: u32) -> String {
                     spark_type_of(type_info(*element).map_or(oid::TEXT_ARRAY, |t| t.array))
                 )
             } else {
-                let elements = values
-                    .iter()
-                    .map(|v| render_literal(v, *element))
-                    .collect::<Vec<_>>();
-                format!("array({})", elements.join(", "))
+                let mut out = String::from("array(");
+                for (i, value) in values.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&render_literal(value, *element));
+                }
+                out.push(')');
+                out
             }
         }
     }
+}
+
+/// The Spark literal of the value that PostgreSQL reads from `text` as a value of type `oid`,
+/// so that what PostgreSQL refuses fails and what it takes keeps its meaning, rather than
+/// Spark reading the text by its own rules or, without ANSI mode, as NULL. `None` for a type
+/// whose text Lakeserve takes as it is, such as `text`. A `timestamptz` without an offset is
+/// of the session's time zone, which Lakeserve's session shares.
+pub(crate) fn typed_literal(oid: u32, text: &str) -> Result<Option<String>, PgError> {
+    let Some(info) = type_info(oid).filter(|t| t.element != 0) else {
+        return scalar_literal(oid, text);
+    };
+    if !scalar_param_supported(info.element) {
+        return Ok(None);
+    }
+    let elements = parse_array_text(text)?;
+    if elements.is_empty() {
+        return Ok(Some(format!("CAST(array() AS {})", spark_type_of(oid))));
+    }
+    let mut out = String::from("array(");
+    for (i, element) in elements.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        match element {
+            None => out.push_str(&render_literal(&Value::Null, info.element)),
+            Some(element) => out.push_str(
+                &scalar_literal(info.element, element)?.unwrap_or_else(|| spark_string(element)),
+            ),
+        }
+    }
+    out.push(')');
+    Ok(Some(out))
+}
+
+/// [`typed_literal`] of a type that is not an array.
+fn scalar_literal(oid: u32, text: &str) -> Result<Option<String>, PgError> {
+    let trimmed = text.trim();
+    if matches!(oid, oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ)
+        && let Some(special) = special_datetime(oid, trimmed)
+    {
+        return Ok(Some(special.to_string()));
+    }
+    match oid {
+        oid::TEXT
+        | oid::VARCHAR
+        | oid::BPCHAR
+        | oid::NAME
+        | oid::UNKNOWN
+        | oid::CHAR
+        | oid::OID
+        | oid::REGPROC
+        | oid::REGCLASS
+        | oid::REGTYPE => Ok(None),
+        oid::TIMESTAMPTZ => {
+            let parsed = parse_datetime(trimmed, "timestamp with time zone")?;
+            Ok(Some(if parsed.zone.is_some() {
+                render_literal(&Value::Timestamptz(parsed.instant(&chrono_tz::UTC)?), oid)
+            } else {
+                format!(
+                    "CAST(TIMESTAMP_NTZ '{}' AS TIMESTAMP)",
+                    parsed.local.format("%Y-%m-%d %H:%M:%S%.6f")
+                )
+            }))
+        }
+        oid if scalar_param_supported(oid) => Ok(Some(render_literal(
+            &decode_text(oid, text, &chrono_tz::UTC)?,
+            oid,
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// PostgreSQL's special values of dates and times that Lakeserve can give.
+fn special_datetime(oid: u32, text: &str) -> Option<&'static str> {
+    Some(match (oid, text.to_ascii_lowercase().as_str()) {
+        (oid::TIMESTAMPTZ, "now") => "current_timestamp()",
+        (oid::TIMESTAMPTZ, "today") => "CAST(current_date() AS TIMESTAMP)",
+        (oid::TIMESTAMPTZ, "tomorrow") => "CAST(date_add(current_date(), 1) AS TIMESTAMP)",
+        (oid::TIMESTAMPTZ, "yesterday") => "CAST(date_sub(current_date(), 1) AS TIMESTAMP)",
+        (oid::TIMESTAMPTZ, "epoch") => "TIMESTAMP '1970-01-01 00:00:00+00:00'",
+        (oid::TIMESTAMP, "now") => "CAST(current_timestamp() AS TIMESTAMP_NTZ)",
+        (oid::TIMESTAMP, "today") => "CAST(current_date() AS TIMESTAMP_NTZ)",
+        (oid::TIMESTAMP, "tomorrow") => "CAST(date_add(current_date(), 1) AS TIMESTAMP_NTZ)",
+        (oid::TIMESTAMP, "yesterday") => "CAST(date_sub(current_date(), 1) AS TIMESTAMP_NTZ)",
+        (oid::TIMESTAMP, "epoch") => "TIMESTAMP_NTZ '1970-01-01 00:00:00'",
+        (oid::DATE, "now" | "today") => "current_date()",
+        (oid::DATE, "tomorrow") => "date_add(current_date(), 1)",
+        (oid::DATE, "yesterday") => "date_sub(current_date(), 1)",
+        (oid::DATE, "epoch") => "DATE '1970-01-01'",
+        _ => return None,
+    })
+}
+
+/// The Spark literal of the value that a quoted `text` writes into a column of `field`, read
+/// as PostgreSQL reads a value of the column's type: a number is rounded to the column's scale
+/// and must fit its precision. `None` for a column whose values Lakeserve takes as text.
+pub(crate) fn column_literal(field: &Field, text: &str) -> Result<Option<String>, PgError> {
+    let data_type = match field.data_type() {
+        DataType::Dictionary(_, value) => value.as_ref(),
+        other => other,
+    };
+    let (oid, _) = pg_type_of(field);
+    if matches!(oid, oid::JSON | oid::JSONB) && !data_type.is_string() {
+        return Ok(None);
+    }
+    match data_type {
+        DataType::Decimal128(precision, scale) if *scale >= 0 => {
+            let Value::Numeric(number) = decode_text(oid::NUMERIC, text, &chrono_tz::UTC)? else {
+                return Err(invalid_input("numeric", text));
+            };
+            let number = fit_decimal(&number, *precision, *scale as u8)?;
+            return Ok(Some(format!(
+                "CAST('{number}' AS DECIMAL({precision},{scale}))"
+            )));
+        }
+        DataType::Int8 => {
+            let value = decode_text(oid::INT2, text, &chrono_tz::UTC)?;
+            if let Value::Int(n, _) = value
+                && i8::try_from(n).is_err()
+            {
+                return Err(PgError::new(
+                    code::NUMERIC_VALUE_OUT_OF_RANGE,
+                    format!("value \"{text}\" is out of range for type tinyint"),
+                ));
+            }
+            return Ok(Some(format!(
+                "CAST({} AS TINYINT)",
+                render_literal(&value, oid::INT2)
+            )));
+        }
+        _ => {}
+    }
+    let Some(literal) = typed_literal(oid, text)? else {
+        return Ok(None);
+    };
+    Ok(Some(match spark_cast_type(data_type) {
+        Some(spark) => format!("CAST({literal} AS {spark})"),
+        None => literal,
+    }))
+}
+
+/// A number written out in digits, rounded half away from zero to `scale` places as
+/// PostgreSQL rounds a value into `numeric(precision, scale)`, or the error of one too large
+/// for it.
+fn fit_decimal(number: &str, precision: u8, scale: u8) -> Result<String, PgError> {
+    let (negative, unsigned) = match number.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, number.strip_prefix('+').unwrap_or(number)),
+    };
+    let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let scale = usize::from(scale);
+    let mut digits: Vec<u8> = int_part.bytes().collect();
+    digits.extend(frac_part.bytes().take(scale));
+    digits.extend(std::iter::repeat_n(
+        b'0',
+        scale.saturating_sub(frac_part.len()),
+    ));
+    if frac_part.as_bytes().get(scale).is_some_and(|d| *d >= b'5') {
+        let mut i = digits.len();
+        loop {
+            if i == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if digits[i] == b'9' {
+                digits[i] = b'0';
+            } else {
+                digits[i] += 1;
+                break;
+            }
+        }
+    }
+    let (int_digits, frac_digits) = digits.split_at(digits.len() - scale);
+    let int_digits = std::str::from_utf8(int_digits).unwrap_or("0");
+    let frac_digits = std::str::from_utf8(frac_digits).unwrap_or("");
+    let int_digits = int_digits.trim_start_matches('0');
+    let allowed = usize::from(precision).saturating_sub(scale);
+    if int_digits.len() > allowed {
+        return Err(PgError::new(
+            code::NUMERIC_VALUE_OUT_OF_RANGE,
+            "numeric field overflow",
+        )
+        .with_hint(format!(
+            "A field with precision {precision}, scale {scale} must round to an absolute value less than 10^{allowed}."
+        )));
+    }
+    let zero = int_digits.is_empty() && frac_digits.bytes().all(|d| d == b'0');
+    let sign = if negative && !zero { "-" } else { "" };
+    let int_digits = if int_digits.is_empty() {
+        "0"
+    } else {
+        int_digits
+    };
+    Ok(if scale == 0 {
+        format!("{sign}{int_digits}")
+    } else {
+        format!("{sign}{int_digits}.{frac_digits}")
+    })
+}
+
+/// The seconds of an interval, as PostgreSQL's `EXTRACT(EPOCH FROM interval)` counts them: a
+/// year as 365.25 days and a month as 30, written as a Spark `DOUBLE`.
+pub(crate) fn interval_epoch(months: i32, days: i32, micros: i64) -> String {
+    let months = i128::from(months);
+    let total = i128::from(micros)
+        + i128::from(days) * i128::from(DAY_MICROS)
+        + (months % 12) * 30 * i128::from(DAY_MICROS)
+        + (months / 12) * 31_557_600 * 1_000_000;
+    let sign = if total < 0 { "-" } else { "" };
+    let total = total.unsigned_abs();
+    format!(
+        "CAST('{sign}{}.{:06}' AS DOUBLE)",
+        total / 1_000_000,
+        total % 1_000_000
+    )
+}
+
+/// [`interval_epoch`] of an interval's text, as PostgreSQL reads it.
+pub(crate) fn interval_text_epoch(text: &str) -> Result<String, PgError> {
+    let interval = parse_interval(text)?;
+    Ok(interval_epoch(
+        interval.months,
+        interval.days,
+        interval.micros,
+    ))
+}
+
+/// The months, days and microseconds of an interval that [`render_literal`] wrote.
+pub(crate) fn rendered_interval(literal: &str) -> Option<(i32, i32, i64)> {
+    let inner = literal
+        .strip_prefix("make_interval(0, ")?
+        .strip_suffix(" AS DECIMAL(8,6)))")?;
+    let mut fields = inner.split(", ");
+    let int = |field: Option<&str>| -> Option<i64> {
+        let field = field?;
+        if field == "(-2147483647 - 1)" {
+            return Some(i64::from(i32::MIN));
+        }
+        field.parse().ok()
+    };
+    let months = i32::try_from(int(fields.next())?).ok()?;
+    let _weeks = int(fields.next())?;
+    let days = i32::try_from(int(fields.next())?).ok()?;
+    let hours = int(fields.next())?;
+    let minutes = int(fields.next())?;
+    let seconds = fields.next()?.strip_prefix("CAST('")?.strip_suffix('\'')?;
+    let negative = seconds.starts_with('-');
+    let (whole, fraction) = seconds.trim_start_matches('-').split_once('.')?;
+    let mut second_micros =
+        whole.parse::<i64>().ok()? * 1_000_000 + fraction.parse::<i64>().ok()?;
+    if negative {
+        second_micros = -second_micros;
+    }
+    Some((
+        months,
+        days,
+        hours * HOUR_MICROS + minutes * MINUTE_MICROS + second_micros,
+    ))
+}
+
+/// An `int` as a Spark literal of that type, the least of them included.
+fn int_literal(value: i32) -> String {
+    if value == i32::MIN {
+        "(-2147483647 - 1)".into()
+    } else {
+        value.to_string()
+    }
+}
+
+/// The most microseconds an interval's time may hold in Lakeserve, whose intervals count
+/// nanoseconds in 64 bits.
+const MAX_INTERVAL_MICROS: i64 = i64::MAX / 1000;
+
+/// An interval that Lakeserve can hold exactly, or the error of one it cannot.
+fn interval_value(months: i32, days: i32, micros: i64) -> Result<Value, PgError> {
+    if micros.unsigned_abs() > MAX_INTERVAL_MICROS.unsigned_abs() {
+        return Err(PgError::new(
+            INTERVAL_FIELD_OVERFLOW,
+            "interval out of range: Lakeserve's intervals hold at most 2562047 hours besides their days and months",
+        ));
+    }
+    Ok(Value::Interval {
+        months,
+        days,
+        micros,
+    })
 }
 
 /// The precision and scale of a numeric written out in digits, for its decimal type.
@@ -3123,7 +3415,7 @@ mod tests {
                 14,
             ),
             ("1 day -00:00:01.5", -1_500_000, 1, 0),
-            ("2777777:46:40", 10_000_000_000_000_000, 0, 0),
+            ("2500000:00:00.000001", 9_000_000_000_000_001, 0, 0),
             ("@ 2 hours ago", -2 * HOUR_MICROS, 0, 0),
             ("1.5 months", 0, 15, 1),
             ("1-2", 0, 0, 14),
@@ -3148,6 +3440,52 @@ mod tests {
             );
         }
         assert!(decode_text(oid::INTERVAL, "1 fortnight", &utc()).is_err());
+        // An interval longer than Lakeserve's can hold fails rather than becoming NULL.
+        let mut long = 10_000_000_000_000_000i64.to_be_bytes().to_vec();
+        long.extend([0; 8]);
+        for error in [
+            decode_text(oid::INTERVAL, "2777777:46:40", &utc()).unwrap_err(),
+            decode_text(oid::INTERVAL, "100000000 hours", &utc()).unwrap_err(),
+            decode_binary(oid::INTERVAL, &long).unwrap_err(),
+        ] {
+            assert_eq!(error.code, INTERVAL_FIELD_OVERFLOW);
+        }
+        // A day and 24 hours stay apart.
+        assert_ne!(
+            decode_text(oid::INTERVAL, "1 day", &utc()).unwrap(),
+            decode_text(oid::INTERVAL, "24 hours", &utc()).unwrap()
+        );
+        assert_eq!(
+            render_literal(
+                &decode_text(oid::INTERVAL, "1 day", &utc()).unwrap(),
+                oid::INTERVAL
+            ),
+            "make_interval(0, 0, 0, 1, 0, 0, CAST('0.000000' AS DECIMAL(8,6)))"
+        );
+        for (months, days, micros) in [(14, -3, -90_500_001), (i32::MIN, 1, 9_000_000_000_000_001)]
+        {
+            let literal = render_literal(
+                &Value::Interval {
+                    months,
+                    days,
+                    micros,
+                },
+                oid::INTERVAL,
+            );
+            assert_eq!(
+                rendered_interval(&literal),
+                Some((months, days, micros)),
+                "{literal}"
+            );
+        }
+        assert_eq!(
+            interval_text_epoch("1 day").unwrap(),
+            "CAST('86400.000000' AS DOUBLE)"
+        );
+        assert_eq!(
+            interval_text_epoch("1 year 1 mon -00:00:00.5").unwrap(),
+            "CAST('34149599.500000' AS DOUBLE)"
+        );
         assert!(decode_text(oid::INTERVAL, "9999999999 years", &utc()).is_err());
         // Every interval PostgreSQL writes reads back as itself.
         for value in [
@@ -3159,7 +3497,7 @@ mod tests {
             PgInterval {
                 months: 0,
                 days: 0,
-                micros: i64::MAX,
+                micros: MAX_INTERVAL_MICROS,
             },
             PgInterval {
                 months: 25,
@@ -3267,17 +3605,17 @@ mod tests {
                 i64::MAX,
             ]));
         assert!(encode_one(overflow, false).is_err());
-        // A bound interval is written without floating point.
+        // A bound interval is written without floating point, its days apart from its time.
         assert_eq!(
             render_literal(
                 &Value::Interval {
                     months: 0,
                     days: 2,
-                    micros: 10_000_000_000_000_001
+                    micros: 9_000_000_000_000_001
                 },
                 oid::INTERVAL
             ),
-            "(INTERVAL '2' DAY + make_dt_interval(115740, 17, 46, CAST('40.000001' AS DECIMAL(8,6))))"
+            "make_interval(0, 0, 0, 2, 2500000, 0, CAST('0.000001' AS DECIMAL(8,6)))"
         );
         assert_eq!(
             render_literal(

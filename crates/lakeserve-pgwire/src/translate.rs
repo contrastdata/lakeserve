@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use crate::error::PgError;
 use crate::lexer::{Kind, Token, significant, tokenize};
-use crate::types::{oid, spark_string};
+use crate::types::{oid, spark_string, typed_literal};
 
 /// A statement rewritten into Spark SQL, with notices for the client about what changed.
 #[derive(Debug)]
@@ -103,9 +103,10 @@ pub(crate) fn map_type(tokens: &[Token<'_>]) -> Option<(String, usize, u32)> {
         "numeric" | "decimal" => {
             let (args, used) = type_arguments(&tokens[i..]);
             i += used;
+            // [`map_type_checked`] refuses what Lakeserve's decimals cannot hold.
             let spark = match args.as_slice() {
-                [p] => format!("DECIMAL({},0)", p.min(&38)),
-                [p, s] => format!("DECIMAL({},{})", p.min(&38), s.min(&38)),
+                [p] => format!("DECIMAL({p},0)"),
+                [p, s] => format!("DECIMAL({p},{s})"),
                 _ => "DECIMAL(38,18)".into(),
             };
             (spark, oid::NUMERIC)
@@ -146,7 +147,8 @@ pub(crate) fn map_type(tokens: &[Token<'_>]) -> Option<(String, usize, u32)> {
                 (false, true) => ("TIME".into(), oid::TIME),
             }
         }
-        "interval" => ("INTERVAL DAY TO SECOND".into(), oid::INTERVAL),
+        // A bare `INTERVAL` is a calendar interval, whose months, days and time stay apart.
+        "interval" => ("INTERVAL".into(), oid::INTERVAL),
         _ => return None,
     };
     // `type[]`, `type[n]` or `type ARRAY`.
@@ -173,6 +175,351 @@ pub(crate) fn map_type(tokens: &[Token<'_>]) -> Option<(String, usize, u32)> {
         });
     }
     Some((spark, i, oid))
+}
+
+/// [`map_type`], failing for a type modifier that Lakeserve's type cannot honor, rather than
+/// changing it: a `numeric` holds 1 to 38 digits, and a scale from 0 to its precision.
+pub(crate) fn map_type_checked(
+    tokens: &[Token<'_>],
+) -> Result<Option<(String, usize, u32)>, PgError> {
+    let Some(mapped) = map_type(tokens) else {
+        return Ok(None);
+    };
+    let i = if tokens.len() > 2 && tokens[0].is("pg_catalog") && tokens[1].kind == Kind::Period {
+        2
+    } else {
+        0
+    };
+    let name = tokens[i].value().to_ascii_lowercase();
+    let (args, _) = type_arguments(&tokens[i + 1..]);
+    match name.as_str() {
+        "numeric" | "decimal" => {
+            let valid = match args.as_slice() {
+                [] => true,
+                [p] => (1..=38).contains(p),
+                [p, s] => (1..=38).contains(p) && s <= p,
+                _ => false,
+            };
+            if !valid {
+                return Err(PgError::unsupported(format!(
+                    "the type numeric({}) is not supported by Lakeserve",
+                    args.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+                ))
+                .with_hint(
+                    "Lakeserve's decimals hold 1 to 38 digits, with a scale from 0 to their precision",
+                ));
+            }
+        }
+        "float" if args.first().is_some_and(|p| !(1..=53).contains(p)) => {
+            return Err(PgError::new(
+                crate::error::code::INVALID_PARAMETER_VALUE,
+                "precision for type float must be between 1 and 53 bits",
+            ));
+        }
+        _ => {}
+    }
+    Ok(Some(mapped))
+}
+
+/// Whether `tokens` start with a `numeric` without a precision, which in PostgreSQL holds any
+/// number exactly.
+fn bare_numeric(tokens: &[Token<'_>]) -> bool {
+    map_type(tokens).is_some_and(|(_, used, oid)| {
+        oid == oid::NUMERIC
+            && tokens[used - 1].is_identifier()
+            && matches!(
+                tokens[used - 1].value().to_ascii_lowercase().as_str(),
+                "numeric" | "decimal"
+            )
+    })
+}
+
+/// A number written in decimal digits as a Spark decimal of exactly its digits, or `None` for
+/// a number in another form; more digits than Lakeserve's decimals hold fail.
+fn number_decimal(text: &str) -> Result<Option<String>, PgError> {
+    let digits = text.replace('_', "");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Ok(None);
+    }
+    let digits = if digits.starts_with('.') {
+        format!("0{digits}")
+    } else {
+        digits
+    };
+    let (int_part, frac_part) = digits.split_once('.').unwrap_or((&digits, ""));
+    let scale = frac_part.len();
+    let precision = (int_part.trim_start_matches('0').len() + scale).max(1);
+    if precision > 38 {
+        return Err(PgError::unsupported(format!(
+            "the numeric {text} is not supported by Lakeserve: its decimals hold at most 38 digits"
+        )));
+    }
+    Ok(Some(format!(
+        "CAST('{digits}' AS DECIMAL({precision},{scale}))"
+    )))
+}
+
+/// An integer constant as a Spark literal of the integer type `oid`, if it fits it.
+fn integer_literal(text: &str, oid: u32) -> Option<String> {
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match oid {
+        oid::INT2 => text.parse::<i16>().ok().map(|n| format!("{n}S")),
+        oid::INT4 => text.parse::<i32>().ok().map(|n| n.to_string()),
+        oid::INT8 => text.parse::<i64>().ok().map(|n| format!("{n}L")),
+        _ => None,
+    }
+}
+
+/// Whether a parameter's literal is a decimal of exactly its digits, as a bound numeric is.
+fn is_decimal_literal(literal: &str) -> bool {
+    literal.starts_with("CAST('") && literal.contains("' AS DECIMAL(") && literal.ends_with("))")
+}
+
+/// The case in which PostgreSQL writes a name of a month or a day, or AM and PM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    Upper,
+    Lower,
+    Capitalized,
+}
+
+/// A part of a PostgreSQL date and time template.
+#[derive(Debug, PartialEq, Eq)]
+enum TemplatePart {
+    Literal(String),
+    /// A field, as Spark's pattern letters write it; with `pad`, a name that PostgreSQL pads
+    /// to nine characters.
+    Field {
+        spark: &'static str,
+        case: Case,
+        pad: bool,
+    },
+}
+
+/// The parts of a PostgreSQL date and time template, as `to_char`, `to_date` and
+/// `to_timestamp` take it; what has no equivalent in Spark's patterns fails.
+fn pg_template(format: &str) -> Result<Vec<TemplatePart>, PgError> {
+    // PostgreSQL's pattern, Spark's letters, and Spark's letters with FM.
+    const NUMERIC: &[(&str, &str, &str)] = &[
+        ("HH24", "HH", "H"),
+        ("HH12", "hh", "h"),
+        ("HH", "hh", "h"),
+        ("MI", "mm", "m"),
+        ("SS", "ss", "s"),
+        ("MS", "SSS", "SSS"),
+        ("US", "SSSSSS", "SSSSSS"),
+        ("YYYY", "yyyy", "y"),
+        ("YY", "yy", "yy"),
+        ("MM", "MM", "M"),
+        ("DDD", "DDD", "D"),
+        ("DD", "dd", "d"),
+        ("Q", "Q", "Q"),
+    ];
+    const NAMES: &[(&str, &str, bool)] = &[
+        ("MONTH", "MMMM", true),
+        ("MON", "MMM", false),
+        ("DAY", "EEEE", true),
+        ("DY", "EEE", false),
+        ("AM", "a", false),
+        ("PM", "a", false),
+    ];
+    const UNSUPPORTED: &[&str] = &[
+        "Y,YYY", "IYYY", "IYY", "IDDD", "SSSSS", "SSSS", "A.M.", "P.M.", "B.C.", "A.D.", "TZH",
+        "TZM", "YYY", "IW", "ID", "IY", "WW", "TZ", "OF", "CC", "RM", "BC", "AD", "TH", "FX", "W",
+        "J", "D", "Y", "I",
+    ];
+    let unsupported = |what: &str| {
+        PgError::unsupported(format!(
+            "the template pattern {what} is not supported by Lakeserve"
+        ))
+    };
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut rest = format;
+    while let Some(c) = rest.chars().next() {
+        if c == '"' {
+            let mut chars = rest[1..].char_indices();
+            let mut end = rest.len();
+            while let Some((k, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some((_, escaped)) = chars.next() {
+                            literal.push(escaped);
+                        }
+                    }
+                    '"' => {
+                        end = k + 2;
+                        break;
+                    }
+                    c => literal.push(c),
+                }
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let fill = rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("fm");
+        let at = if fill { &rest[2..] } else { rest };
+        let starts = |pattern: &str| {
+            at.len() >= pattern.len() && at[..pattern.len()].eq_ignore_ascii_case(pattern)
+        };
+        let mut part = None;
+        // The longest pattern that the template goes on with.
+        let field = NAMES
+            .iter()
+            .filter(|(n, ..)| starts(n))
+            .map(|(n, s, pad)| (*n, *s, *s, *pad))
+            .chain(
+                NUMERIC
+                    .iter()
+                    .filter(|(n, ..)| starts(n))
+                    .map(|(n, s, fm)| (*n, if fill { *fm } else { *s }, *s, false)),
+            )
+            .max_by_key(|(n, ..)| n.len());
+        let refused = UNSUPPORTED
+            .iter()
+            .filter(|p| starts(p))
+            .max_by_key(|p| p.len());
+        if let Some(pattern) = refused
+            && field.is_none_or(|(n, ..)| n.len() < pattern.len())
+        {
+            return Err(unsupported(pattern));
+        }
+        if let Some((pattern, spark, letters, pad)) = field {
+            let written = &at[..pattern.len()];
+            let mut chars = written.chars();
+            let case = match (chars.next(), chars.next()) {
+                (Some(a), Some(b)) if a.is_ascii_uppercase() && b.is_ascii_lowercase() => {
+                    Case::Capitalized
+                }
+                (Some(a), _) if a.is_ascii_lowercase() => Case::Lower,
+                _ => Case::Upper,
+            };
+            let name = letters.starts_with(['M', 'E', 'a']) && letters != "MM" && letters != "M";
+            part = Some((
+                TemplatePart::Field {
+                    spark,
+                    case: if name { case } else { Case::Upper },
+                    pad: pad && !fill,
+                },
+                pattern.len(),
+            ));
+        }
+        match part {
+            Some((field, len)) => {
+                let after = &at[len..];
+                if after.len() >= 2 && after[..2].eq_ignore_ascii_case("th") {
+                    return Err(unsupported("TH"));
+                }
+                if !literal.is_empty() {
+                    parts.push(TemplatePart::Literal(std::mem::take(&mut literal)));
+                }
+                parts.push(field);
+                rest = after;
+            }
+            None if fill => rest = &rest[2..],
+            None => {
+                literal.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    if !literal.is_empty() {
+        parts.push(TemplatePart::Literal(literal));
+    }
+    Ok(parts)
+}
+
+/// `to_char(x, format)` of a date or a timestamp `x`, written as Spark's `date_format`.
+fn to_char(x: &str, format: &str) -> Result<String, PgError> {
+    let parts = pg_template(format)?;
+    let numeric = format.split('"').step_by(2).any(|s| s.contains(['9', '0']));
+    if numeric
+        || !parts
+            .iter()
+            .any(|p| matches!(p, TemplatePart::Field { .. }))
+    {
+        return Err(
+            PgError::unsupported("to_char of a number is not supported by Lakeserve")
+                .with_hint("use format_number, or cast the number to text"),
+        );
+    }
+    let pieces: Vec<String> = parts
+        .iter()
+        .map(|part| match part {
+            TemplatePart::Literal(text) => spark_string(text),
+            TemplatePart::Field { spark, case, pad } => {
+                let mut piece = format!("date_format({x}, '{spark}')");
+                match case {
+                    Case::Upper if matches!(*spark, "MMM" | "MMMM" | "EEE" | "EEEE") => {
+                        piece = format!("upper({piece})")
+                    }
+                    Case::Lower => piece = format!("lower({piece})"),
+                    _ => {}
+                }
+                if *pad {
+                    piece = format!("rpad({piece}, 9, ' ')");
+                }
+                piece
+            }
+        })
+        .collect();
+    Ok(match pieces.as_slice() {
+        [one] => one.clone(),
+        _ => format!("concat({})", pieces.join(", ")),
+    })
+}
+
+/// Spark's pattern for parsing what a PostgreSQL template describes, as `to_date` and
+/// `to_timestamp` take it.
+fn spark_parse_pattern(format: &str) -> Result<String, PgError> {
+    let mut pattern = String::new();
+    for part in pg_template(format)? {
+        match part {
+            TemplatePart::Field { spark, .. } => pattern.push_str(spark),
+            TemplatePart::Literal(text) => {
+                for c in text.chars() {
+                    if c.is_ascii_alphabetic() {
+                        pattern.push('\'');
+                        pattern.push(c);
+                        pattern.push('\'');
+                    } else if c == '\'' {
+                        pattern.push_str("''");
+                    } else {
+                        pattern.push(c);
+                    }
+                }
+            }
+        }
+    }
+    Ok(pattern)
+}
+
+/// A replacement of PostgreSQL's `regexp_replace`, where `\\1` names a group and `\\&` the
+/// match, as Spark's writes it, with `$1` and `$0`.
+fn spark_replacement(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(d @ '1'..='9') => {
+                    out.push('$');
+                    out.push(d);
+                }
+                Some('&') => out.push_str("$0"),
+                Some('\\') | None => out.push_str("\\\\"),
+                Some(other) => {
+                    out.push_str("\\\\");
+                    out.push(other);
+                }
+            },
+            '$' => out.push_str("\\$"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The numbers of a type's `(p, s)`, if it has them, and how many tokens they take.
@@ -347,6 +694,81 @@ fn array_memberships(tokens: &[Token<'_>]) -> Result<HashMap<usize, Membership>,
     Ok(memberships)
 }
 
+/// The subscripts `x[i]` in `tokens`, by the index of their operand's first token: the
+/// brackets that follow the operand, in order. Brackets of a type, `int[]`, of Spark's map
+/// access, `m['key']`, and of `ARRAY[...]` are not subscripts.
+fn array_subscripts(tokens: &[Token<'_>]) -> Result<HashMap<usize, Vec<usize>>, PgError> {
+    let ddl = tokens
+        .first()
+        .is_some_and(|t| t.is("create") || t.is("alter"));
+    let mut subscripts: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (j, token) in tokens.iter().enumerate() {
+        if token.kind != Kind::LeftBracket || j == 0 {
+            continue;
+        }
+        let previous = &tokens[j - 1];
+        let after_operand = match previous.kind {
+            Kind::RightParen | Kind::RightBracket => true,
+            Kind::Word | Kind::QuotedIdent | Kind::BacktickIdent => {
+                !previous.is("array") && !is_keyword(previous)
+            }
+            _ => false,
+        };
+        let Some(close) = matching(tokens, j) else {
+            continue;
+        };
+        if !after_operand || close == j + 1 {
+            continue;
+        }
+        // The words of a type end before its brackets: after `::`, `AS`, or in DDL.
+        let mut run = j;
+        while run > 0 && tokens[run - 1].kind == Kind::Word {
+            run -= 1;
+        }
+        let typed = (run.max(1)..j).any(|k| {
+            let mut before = k - 1;
+            if tokens[before].kind == Kind::Period
+                && before >= 2
+                && tokens[before - 1].is("pg_catalog")
+            {
+                before -= 2;
+            }
+            map_type(&tokens[k..]).is_some_and(|(_, used, _)| k + used > j)
+                && (tokens[before].kind == Kind::DoubleColon || tokens[before].is("as") || ddl)
+        });
+        if typed {
+            continue;
+        }
+        let inner = &tokens[j + 1..close];
+        if let [index] = inner
+            && index.kind == Kind::String
+        {
+            continue;
+        }
+        let mut depth = 0i32;
+        for t in inner {
+            match t.kind {
+                Kind::LeftParen | Kind::LeftBracket => depth += 1,
+                Kind::RightParen | Kind::RightBracket => depth -= 1,
+                Kind::Colon if depth == 0 => {
+                    return Err(PgError::unsupported(
+                        "array slices, x[a:b], are not supported by Lakeserve",
+                    )
+                    .with_hint("use slice(x, start, length)"));
+                }
+                _ => {}
+            }
+        }
+        let start = operand_start(tokens, j).ok_or_else(|| {
+            PgError::unsupported(
+                "this subscripted expression is not supported by Lakeserve: put it in parentheses",
+            )
+        })?;
+        subscripts.entry(start).or_default().push(j);
+    }
+    Ok(subscripts)
+}
+
 /// The index of the first token of the simple operand that ends before `end`: a column, a
 /// parameter, a literal or a function call, qualified or cast.
 fn operand_start(tokens: &[Token<'_>], end: usize) -> Option<usize> {
@@ -419,59 +841,49 @@ pub(crate) fn translate(
     params: &dyn Params,
     database: &str,
 ) -> Result<Translation, PgError> {
-    translate_with_casts(sql, params, database, &HashMap::new())
+    translate_with_literals(sql, params, database, &HashMap::new())
 }
 
-/// [`translate`], casting the string literal at each significant token index in `casts` to
-/// its Spark type.
-pub(crate) fn translate_with_casts(
+/// [`translate`], writing the string literal at each significant token index in `literals`
+/// as the Spark literal given for it.
+pub(crate) fn translate_with_literals(
     sql: &str,
     params: &dyn Params,
     database: &str,
-    casts: &HashMap<usize, String>,
+    literals: &HashMap<usize, String>,
 ) -> Result<Translation, PgError> {
-    translate_within(sql, params, database, casts, MAX_TRANSLATED_BYTES)
+    translate_within(sql, params, database, literals, MAX_TRANSLATED_BYTES)
 }
 
-/// [`translate_with_casts`], failing if the translation would be longer than `limit` bytes.
+/// [`translate_with_literals`], failing if the translation would be longer than `limit` bytes.
 fn translate_within(
     sql: &str,
     params: &dyn Params,
     database: &str,
-    casts: &HashMap<usize, String>,
+    literals: &HashMap<usize, String>,
     limit: usize,
 ) -> Result<Translation, PgError> {
-    let all = tokenize(sql)?;
-    // What precedes each significant token: its space, with comments as a space, since
-    // PostgreSQL's comments nest and Spark's do not.
-    let mut gaps = Vec::new();
-    let mut gap = String::new();
-    let mut tokens = Vec::new();
-    for token in all {
-        match token.kind {
-            Kind::Space => gap.push_str(token.text),
-            Kind::Comment => gap.push(' '),
-            _ => {
-                gaps.push(std::mem::take(&mut gap));
-                tokens.push(token);
-            }
-        }
-    }
+    // The significant tokens, in place: what precedes each is read from `sql` as it is written.
+    let mut tokens = tokenize(sql)?;
+    tokens.retain(|t| !t.is_trivia());
     let mut notices = Vec::new();
     let closes = closing_tokens(&tokens)?;
     reject_unsupported(&tokens)?;
     let ddl = DdlRewrite::of(&tokens, &mut notices)?;
     let memberships = array_memberships(&tokens)?;
+    let subscripts = array_subscripts(&tokens)?;
     let relations = relation_positions(&tokens);
     let mut writer = Writer {
+        sql,
         tokens: &tokens,
-        gaps: &gaps,
         params,
         database,
         out: String::with_capacity(sql.len() + 16),
         ddl: &ddl,
-        casts,
+        literals,
         memberships: &memberships,
+        subscripts: &subscripts,
+        subscripted: None,
         closes: &closes,
         relations: &relations,
         depth: 0,
@@ -621,6 +1033,9 @@ fn reject_unsupported(tokens: &[Token<'_>]) -> Result<(), PgError> {
     let unsupported = |what: &str| -> PgError {
         PgError::unsupported(format!("{what} is not supported by Lakeserve"))
     };
+    let unsupported_plural = |what: &str| -> PgError {
+        PgError::unsupported(format!("{what} are not supported by Lakeserve"))
+    };
     match first.as_str() {
         "listen" | "unlisten" | "notify" => {
             return Err(unsupported("LISTEN/NOTIFY"));
@@ -640,9 +1055,19 @@ fn reject_unsupported(tokens: &[Token<'_>]) -> Result<(), PgError> {
             return Err(unsupported("SQL-level PREPARE and EXECUTE")
                 .with_hint("use the extended query protocol, as drivers do"));
         }
-        "declare" | "fetch" | "move" => return Err(unsupported("cursors")),
-        "comment" if tokens.get(1).is_some_and(|t| t.is("on")) => {
-            return Err(unsupported("COMMENT ON"));
+        "declare" | "fetch" | "move" => return Err(unsupported_plural("cursors")),
+        // Lakeserve comments on tables and their columns itself.
+        "comment"
+            if tokens.get(1).is_some_and(|t| t.is("on"))
+                && !tokens
+                    .get(2)
+                    .is_some_and(|t| t.is("table") || t.is("column")) =>
+        {
+            return Err(unsupported(&format!(
+                "COMMENT ON {}",
+                tokens.get(2).map_or("", |t| t.text).to_uppercase()
+            ))
+            .with_hint("Lakeserve comments on tables and columns"));
         }
         "create" | "alter" | "drop" => {
             let object = tokens
@@ -656,7 +1081,9 @@ fn reject_unsupported(tokens: &[Token<'_>]) -> Result<(), PgError> {
                         || t.is("if")
                         || t.is("not")
                         || t.is("exists")
-                        || t.is("concurrently"))
+                        || t.is("concurrently")
+                        || t.is("local")
+                        || t.is("global"))
                 })
                 .map(|t| t.text.to_ascii_lowercase())
                 .unwrap_or_default();
@@ -666,12 +1093,12 @@ fn reject_unsupported(tokens: &[Token<'_>]) -> Result<(), PgError> {
                         "Iceberg tables have no indexes; sort or partition the table instead",
                     ));
                 }
-                "trigger" | "event" => return Err(unsupported("triggers")),
-                "sequence" => return Err(unsupported("sequences")),
-                "extension" => return Err(unsupported("extensions")),
-                "type" | "domain" => return Err(unsupported("user-defined types")),
-                "role" | "user" | "group" => return Err(unsupported("roles")),
-                "procedure" => return Err(unsupported("procedures")),
+                "trigger" | "event" => return Err(unsupported_plural("triggers")),
+                "sequence" => return Err(unsupported_plural("sequences")),
+                "extension" => return Err(unsupported_plural("extensions")),
+                "type" | "domain" => return Err(unsupported_plural("user-defined types")),
+                "role" | "user" | "group" => return Err(unsupported_plural("roles")),
+                "procedure" => return Err(unsupported_plural("procedures")),
                 "rule" | "policy" | "publication" | "subscription" | "server" | "tablespace" => {
                     return Err(unsupported(&format!(
                         "{} {}",
@@ -679,11 +1106,11 @@ fn reject_unsupported(tokens: &[Token<'_>]) -> Result<(), PgError> {
                         object.to_uppercase()
                     )));
                 }
-                "language" => return Err(unsupported("procedural languages")),
+                "language" => return Err(unsupported_plural("procedural languages")),
                 "temp" | "temporary"
                     if first == "create" && tokens.iter().any(|t| t.is("table")) =>
                 {
-                    return Err(unsupported("temporary tables").with_hint(
+                    return Err(unsupported_plural("temporary tables").with_hint(
                         "use CREATE TEMPORARY VIEW ... AS SELECT for session-scoped data",
                     ));
                 }
@@ -693,7 +1120,7 @@ fn reject_unsupported(tokens: &[Token<'_>]) -> Result<(), PgError> {
                 && tokens.iter().any(|t| t.is("function"))
                 && tokens.iter().any(|t| t.is("language") || t.is("returns"))
             {
-                return Err(unsupported("functions in PL/pgSQL or SQL"));
+                return Err(unsupported_plural("functions in PL/pgSQL or SQL"));
             }
         }
         _ => {}
@@ -749,13 +1176,17 @@ struct DdlRewrite {
 
 impl DdlRewrite {
     fn of(tokens: &[Token<'_>], notices: &mut Vec<PgError>) -> Result<Self, PgError> {
-        let mut rewrite = Self {
-            dropped: vec![false; tokens.len()],
-            types: vec![None; tokens.len()],
-            after: vec![None; tokens.len()],
-        };
+        let mut rewrite = Self::default();
         let is_create_table = tokens.first().is_some_and(|t| t.is("create"))
             && tokens.iter().take(4).any(|t| t.is("table"));
+        let is_alter_table = tokens.first().is_some_and(|t| t.is("alter"))
+            && tokens.get(1).is_some_and(|t| t.is("table"));
+        // Only DDL is rewritten, and only it pays for the rewrite's tables.
+        if is_create_table || is_alter_table {
+            rewrite.dropped = vec![false; tokens.len()];
+            rewrite.types = vec![None; tokens.len()];
+            rewrite.after = vec![None; tokens.len()];
+        }
         if is_create_table {
             if let Some(unlogged) = tokens.iter().take(3).position(|t| t.is("unlogged")) {
                 rewrite.dropped[unlogged] = true;
@@ -780,9 +1211,7 @@ impl DdlRewrite {
                 rewrite.table_options(tokens, close + 1)?;
             }
         }
-        if tokens.first().is_some_and(|t| t.is("alter"))
-            && tokens.get(1).is_some_and(|t| t.is("table"))
-        {
+        if is_alter_table {
             for j in 0..tokens.len() {
                 if tokens[j].is("add") {
                     let mut k = j + 1;
@@ -809,7 +1238,7 @@ impl DdlRewrite {
                     }
                 } else if tokens[j].is("type")
                     && j >= 2
-                    && let Some((spark, used, _)) = map_type(&tokens[j + 1..])
+                    && let Some((spark, used, _)) = map_type_checked(&tokens[j + 1..])?
                 {
                     rewrite.types[j + 1] = Some((spark, used));
                 }
@@ -830,8 +1259,17 @@ impl DdlRewrite {
         let mut element = start;
         while element < end {
             let element_end = column_end(tokens, element, end);
+            if element_end == element {
+                return Err(PgError::syntax(format!(
+                    "syntax error at or near \"{}\"",
+                    tokens[element].text
+                )));
+            }
             elements.push((element, element_end));
             element = element_end + 1;
+        }
+        if end > start && tokens[end - 1].kind == Kind::Comma {
+            return Err(PgError::syntax("syntax error at or near \")\""));
         }
         // The columns of a table's `PRIMARY KEY (a, b)`, which are NOT NULL.
         let mut key_columns = Vec::new();
@@ -910,11 +1348,17 @@ impl DdlRewrite {
         key: bool,
         notices: &mut Vec<PgError>,
     ) -> Result<(), PgError> {
+        if start >= end || !tokens[start].is_identifier() {
+            return Err(PgError::syntax(format!(
+                "syntax error at or near \"{}\"",
+                tokens.get(start).map_or("", |t| t.text)
+            )));
+        }
         let name = tokens[start].value().into_owned();
         let type_start = start + 1;
         let mut j = type_start;
         let mut not_null = false;
-        if let Some((spark, used, _)) = map_type(&tokens[type_start..end]) {
+        if let Some((spark, used, _)) = map_type_checked(&tokens[type_start..end])? {
             let serial = tokens[type_start..type_start + used]
                 .iter()
                 .any(|t| t.kind == Kind::Word && t.text.to_ascii_lowercase().contains("serial"));
@@ -932,9 +1376,19 @@ impl DdlRewrite {
             j = spark_type_end(tokens, type_start, end);
         }
         let type_end = j;
+        // What a clause drops never reaches past the column's definition.
         let drop = |rewrite: &mut Self, from: usize, to: usize| {
-            for d in from..to {
+            for d in from..to.min(end) {
                 rewrite.dropped[d] = true;
+            }
+        };
+        let needs = |j: usize, what: &str| -> Result<(), PgError> {
+            if j < end {
+                Ok(())
+            } else {
+                Err(PgError::syntax(format!(
+                    "syntax error: {what} needs more in the definition of column \"{name}\""
+                )))
             }
         };
         while j < end {
@@ -949,6 +1403,7 @@ impl DdlRewrite {
                 drop(self, j, j + 1);
                 j += 1;
             } else if t.is("constraint") {
+                needs(j + 1, "CONSTRAINT")?;
                 drop(self, j, j + 2);
                 j += 2;
             } else if t.is("primary") && tokens.get(j + 1).is_some_and(|t| t.is("key")) {
@@ -975,6 +1430,7 @@ impl DdlRewrite {
                 if tokens.get(k).is_some_and(|t| t.kind == Kind::LeftParen) {
                     k = matching(tokens, k).map_or(end, |c| c + 1);
                 }
+                k = k.min(end);
                 while k < end
                     && (tokens[k].is("on")
                         || tokens[k].is("delete")
@@ -1003,13 +1459,17 @@ impl DdlRewrite {
                 drop(self, j, k);
                 j = k;
             } else if t.is("check") {
-                let k = matching(tokens, j + 1).map_or(end, |c| c + 1);
+                if tokens.get(j + 1).is_none_or(|t| t.kind != Kind::LeftParen) || j + 1 >= end {
+                    return Err(PgError::syntax("CHECK needs a condition in parentheses"));
+                }
+                let k = matching(tokens, j + 1).map_or(end, |c| (c + 1).min(end));
                 notices.push(PgError::notice(format!(
                     "Lakeserve does not enforce check constraints: dropped CHECK on column \"{name}\""
                 )));
                 drop(self, j, k);
                 j = k;
             } else if t.is("collate") {
+                needs(j + 1, "COLLATE")?;
                 drop(self, j, j + 2);
                 j += 2;
             } else if t.is("generated") && tokens[j..end].iter().any(|t| t.is("identity")) {
@@ -1168,17 +1628,37 @@ fn default_end(tokens: &[Token<'_>], start: usize, end: usize) -> usize {
     j
 }
 
+/// Appends the space between two tokens, with each comment as a space, since PostgreSQL's
+/// comments nest and Spark's do not.
+fn push_gap(out: &mut String, gap: &str) {
+    if !gap.contains(['-', '/']) {
+        out.push_str(gap);
+        return;
+    }
+    for token in tokenize(gap).unwrap_or_default() {
+        match token.kind {
+            Kind::Comment => out.push(' '),
+            _ => out.push_str(token.text),
+        }
+    }
+}
+
 struct Writer<'a, 'b> {
+    sql: &'a str,
     tokens: &'b [Token<'a>],
-    gaps: &'b [String],
     params: &'b dyn Params,
     database: &'b str,
     out: String,
     ddl: &'b DdlRewrite,
-    /// The Spark types that string literals are cast to, by token index.
-    casts: &'b HashMap<usize, String>,
+    /// The Spark literals that replace string literals, by token index.
+    literals: &'b HashMap<usize, String>,
     /// The `x = ANY(array)` comparisons, by the index of their first token.
     memberships: &'b HashMap<usize, Membership>,
+    /// The subscripts `x[i]` of arrays, by the index of their operand's first token: the
+    /// brackets that follow it.
+    subscripts: &'b HashMap<usize, Vec<usize>>,
+    /// The first token of the subscripted operand being written, which is written as itself.
+    subscripted: Option<usize>,
     /// The token that closes each `(` and `[`, by index.
     closes: &'b [usize],
     /// Whether each token starts the name of a relation.
@@ -1199,8 +1679,11 @@ impl<'a, 'b> Writer<'a, 'b> {
     /// its own if it would otherwise run into the word before it.
     fn emit(&mut self, j: usize, text: &str) {
         let skip = std::mem::take(&mut self.skip_gap);
-        if !skip && let Some(gap) = self.gaps.get(j) {
-            self.out.push_str(gap);
+        if !skip && let Some(token) = self.tokens.get(j) {
+            let start = j
+                .checked_sub(1)
+                .map_or(0, |p| self.tokens[p].start + self.tokens[p].text.len());
+            push_gap(&mut self.out, &self.sql[start..token.start]);
         }
         let joins = |c: char| c.is_alphanumeric() || c == '_';
         if self.out.ends_with(joins)
@@ -1209,6 +1692,23 @@ impl<'a, 'b> Writer<'a, 'b> {
             self.out.push(' ');
         }
         self.out.push_str(text);
+    }
+
+    /// The translation of the tokens from `start` to `end`, without the space before them,
+    /// as it would be written in place.
+    fn render(&mut self, start: usize, end: usize) -> Result<String, PgError> {
+        let at = self.out.len();
+        self.write(start, end, true)?;
+        let rendered = self.out.split_off(at);
+        Ok(rendered.trim_start().to_string())
+    }
+
+    /// Whether the tokens from `start` to `end` are `ARRAY[...]` of at least one element.
+    fn non_empty_array(&self, start: usize, end: usize) -> bool {
+        end > start + 3
+            && self.tokens[start].is("array")
+            && self.tokens[start + 1].kind == Kind::LeftBracket
+            && self.closes.get(start + 1) == Some(&(end - 1))
     }
 
     /// The token that closes the `(` or `[` at `open`.
@@ -1243,21 +1743,59 @@ impl<'a, 'b> Writer<'a, 'b> {
                 && let Some(membership) = self.memberships.get(&j)
             {
                 let membership = membership.clone();
-                self.emit(
-                    j,
-                    if membership.negated {
-                        "NOT array_contains("
-                    } else {
-                        "array_contains("
-                    },
-                );
-                self.write(membership.open + 1, membership.close, true)?;
-                self.out.push_str(", ");
+                let array = self.render(membership.open + 1, membership.close)?;
                 let outer = self.operand.replace(j);
-                self.write(j, membership.operator, true)?;
+                let operand = self.render(j, membership.operator)?;
                 self.operand = outer;
-                self.out.push(')');
+                let contains = if membership.negated {
+                    format!("NOT array_contains({array}, {operand})")
+                } else {
+                    format!("array_contains({array}, {operand})")
+                };
+                // An empty array holds nothing, not even an unknown value: `NULL = ANY('{}')` is
+                // false and `NULL <> ALL('{}')` true, where `array_contains` is NULL.
+                if self.non_empty_array(membership.open + 1, membership.close) {
+                    self.emit(j, &contains);
+                } else {
+                    let empty = if membership.negated { "true" } else { "false" };
+                    self.emit(
+                        j,
+                        &format!("(CASE WHEN size({array}) = 0 THEN {empty} ELSE {contains} END)"),
+                    );
+                }
                 j = membership.close + 1;
+                continue;
+            }
+            if self.subscripted != Some(j)
+                && let Some(brackets) = self.subscripts.get(&j)
+            {
+                // PostgreSQL's arrays count from 1, and an index out of bounds is NULL.
+                let brackets = brackets.clone();
+                let start = j;
+                let outer = self.subscripted.replace(j);
+                let mut element = self.render(j, brackets[0])?;
+                self.subscripted = outer;
+                for (n, &open) in brackets.iter().enumerate() {
+                    let close = self.close_of(open)?;
+                    let index = self.render(open + 1, close)?;
+                    let positive = self.tokens[open + 1..close].len() == 1
+                        && self.tokens[open + 1].kind == Kind::Number
+                        && self.tokens[open + 1]
+                            .text
+                            .parse::<u32>()
+                            .is_ok_and(|i| i >= 1);
+                    element = if positive {
+                        format!("try_element_at({element}, {index})")
+                    } else {
+                        format!(
+                            "(CASE WHEN ({index}) >= 1 THEN try_element_at({element}, {index}) END)"
+                        )
+                    };
+                    if n + 1 == brackets.len() {
+                        j = close + 1;
+                    }
+                }
+                self.emit(start, &element);
                 continue;
             }
             if self.ddl.dropped.get(j).copied().unwrap_or(false) {
@@ -1333,22 +1871,45 @@ impl<'a, 'b> Writer<'a, 'b> {
                 self.emit(j, token.text);
             }
             Kind::Word
-                if token.is("timestamp")
-                    && next.as_ref().is_some_and(|t| t.kind == Kind::String) =>
+                if !previous_is_period
+                    && !token.is("interval")
+                    && !(j > 0 && self.tokens[j - 1].is("as"))
+                    && let Some((_, used, _)) = map_type(&self.tokens[j..])
+                    && self.token(j + used).is_some_and(|t| t.kind == Kind::String) =>
             {
-                // PostgreSQL's `timestamp` has no time zone, which is Spark's `TIMESTAMP_NTZ`.
-                self.emit(j, "TIMESTAMP_NTZ");
+                // `type 'text'`: the value PostgreSQL reads from the text.
+                return self.write_typed_literal(j, used);
             }
             Kind::QuotedIdent => {
                 let quoted = quote_identifier(&token.value());
                 self.emit(j, &quoted);
             }
             Kind::String => {
-                let literal = spark_string(&token.value());
-                match self.casts.get(&j) {
-                    Some(spark) => self.emit(j, &format!("CAST({literal} AS {spark})")),
-                    None => self.emit(j, &literal),
+                if let Some(literal) = self.literals.get(&j) {
+                    let literal = literal.clone();
+                    self.emit(j, &literal);
+                } else if next.as_ref().is_some_and(|t| t.kind == Kind::DoubleColon)
+                    && let Some((_, used, oid)) = map_type_checked(&self.tokens[j + 2..])?
+                    && let Some(literal) = typed_literal(oid, &token.value())?
+                {
+                    // `'text'::type`: the value PostgreSQL reads from the text, which a bare
+                    // `numeric` keeps whole.
+                    self.emit(j, &literal);
+                    if bare_numeric(&self.tokens[j + 2..]) {
+                        return Ok(j + 2 + used);
+                    }
+                } else {
+                    self.emit(j, &spark_string(&token.value()));
                 }
+            }
+            Kind::Number
+                if next.as_ref().is_some_and(|t| t.kind == Kind::DoubleColon)
+                    && bare_numeric(&self.tokens[j + 2..])
+                    && let Some(decimal) = number_decimal(token.text)? =>
+            {
+                self.emit(j, &decimal);
+                let used = map_type(&self.tokens[j + 2..]).map_or(1, |(_, used, _)| used);
+                return Ok(j + 2 + used);
             }
             Kind::BitString => {
                 if token.text.starts_with(['X', 'x']) {
@@ -1366,10 +1927,18 @@ impl<'a, 'b> Writer<'a, 'b> {
                     return Err(too_long(self.limit));
                 }
                 self.emit(j, &literal);
+                // A bound numeric keeps its digits under a bare `::numeric`.
+                if next.as_ref().is_some_and(|t| t.kind == Kind::DoubleColon)
+                    && bare_numeric(&self.tokens[j + 2..])
+                    && is_decimal_literal(&literal)
+                {
+                    let used = map_type(&self.tokens[j + 2..]).map_or(1, |(_, used, _)| used);
+                    return Ok(j + 2 + used);
+                }
             }
             Kind::DoubleColon => {
                 self.emit(j, "::");
-                if let Some((spark, used, _)) = map_type(&self.tokens[j + 1..]) {
+                if let Some((spark, used, _)) = map_type_checked(&self.tokens[j + 1..])? {
                     self.out.push_str(&spark);
                     return Ok(j + 1 + used);
                 }
@@ -1415,9 +1984,45 @@ impl<'a, 'b> Writer<'a, 'b> {
                         && self.token(j + 3).is_some_and(|t| t.kind == Kind::Comma)) =>
             {
                 let close = self.close_of(j + 1)?;
-                self.emit(j, "(CAST(unix_micros(CAST(");
-                self.write(j + 4, close, true)?;
-                self.out.push_str(" AS TIMESTAMP)) AS DOUBLE) / 1000000)");
+                let epoch = if self.is_interval(j + 4, close) {
+                    // PostgreSQL counts a year of an interval as 365.25 days and a month as 30,
+                    // which Lakeserve's intervals do not tell apart: only a constant is known.
+                    self.interval_epoch(j + 4, close)?.ok_or_else(|| {
+                        PgError::unsupported(
+                            "EXTRACT(EPOCH FROM interval) of an interval other than a constant or a parameter is not supported by Lakeserve",
+                        )
+                    })?
+                } else {
+                    // A timestamp with a time zone is an instant; a date or a timestamp without
+                    // one is read as if at UTC, whatever the session's zone.
+                    let x = self.render(j + 4, close)?;
+                    format!(
+                        "(CASE WHEN typeof({x}) = 'timestamp' \
+                         THEN CAST(unix_micros(CAST({x} AS TIMESTAMP)) AS DOUBLE) / 1000000 \
+                         ELSE CAST(unix_date(CAST({x} AS DATE)) AS DOUBLE) * 86400 + hour({x}) * 3600 \
+                         + minute({x}) * 60 + CAST(extract(SECOND FROM {x}) AS DOUBLE) END)"
+                    )
+                };
+                self.emit(j, &epoch);
+                return Ok(close + 1);
+            }
+            Kind::Word
+                if (token.is("extract")
+                    && next.as_ref().is_some_and(|t| t.kind == Kind::LeftParen)
+                    && self.token(j + 2).is_some_and(|t| t.is("isodow"))
+                    && self.token(j + 3).is_some_and(|t| t.is("from")))
+                    || (token.is("date_part")
+                        && next.as_ref().is_some_and(|t| t.kind == Kind::LeftParen)
+                        && self.token(j + 2).is_some_and(|t| {
+                            t.kind == Kind::String && t.value().eq_ignore_ascii_case("isodow")
+                        })
+                        && self.token(j + 3).is_some_and(|t| t.kind == Kind::Comma)) =>
+            {
+                // PostgreSQL's isodow counts from Monday as 1 to Sunday as 7; Lakeserve's DOW,
+                // as PostgreSQL's dow, from Sunday as 0.
+                let close = self.close_of(j + 1)?;
+                let x = self.render(j + 4, close)?;
+                self.emit(j, &format!("((extract(DOW FROM {x}) + 6) % 7 + 1)"));
                 return Ok(close + 1);
             }
             Kind::Word
@@ -1437,6 +2042,9 @@ impl<'a, 'b> Writer<'a, 'b> {
                 if next.as_ref().is_some_and(|t| t.kind == Kind::LeftParen)
                     && !previous_is_period =>
             {
+                if let Some(next) = self.write_function(j)? {
+                    return Ok(next);
+                }
                 let renamed = match token.text.to_ascii_lowercase().as_str() {
                     "gen_random_uuid" | "uuid_generate_v4" => "uuid",
                     "array_agg" => return self.write_array_agg(j),
@@ -1477,12 +2085,42 @@ impl Writer<'_, '_> {
         let Some(as_at) = as_at else {
             return Ok(None);
         };
+        let tokens = self.tokens;
+        let mapped = map_type_checked(&tokens[as_at + 1..close])?
+            .filter(|(_, used, _)| as_at + 1 + used == close);
+        if let Some((spark, _, oid)) = &mapped
+            && as_at == j + 3
+        {
+            // A constant cast to a PostgreSQL type is the constant PostgreSQL reads.
+            let operand = &tokens[j + 2];
+            let bare = bare_numeric(&tokens[as_at + 1..close]);
+            let replacement = match operand.kind {
+                Kind::String => typed_literal(*oid, &operand.value())?.map(|literal| {
+                    if bare {
+                        literal
+                    } else {
+                        format!("CAST({literal} AS {spark})")
+                    }
+                }),
+                Kind::Number if bare => number_decimal(operand.text)?,
+                Kind::Number => integer_literal(operand.text, *oid),
+                Kind::Param if bare => {
+                    let literal = self.params.literal(operand.param().unwrap_or(0))?;
+                    is_decimal_literal(&literal).then_some(literal)
+                }
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                self.emit(j, &replacement);
+                return Ok(Some(close + 1));
+            }
+        }
         self.emit(j, self.tokens[j].text);
         self.emit(j + 1, "(");
         self.write(j + 2, as_at, false)?;
         self.emit(as_at, "AS");
-        match map_type(&self.tokens[as_at + 1..close]) {
-            Some((spark, used, _)) if as_at + 1 + used == close => self.emit(as_at + 1, &spark),
+        match mapped {
+            Some((spark, _, _)) => self.emit(as_at + 1, &spark),
             _ if as_at + 1 < close => {
                 // A type of Spark's passes through as written.
                 self.emit(as_at + 1, self.tokens[as_at + 1].text);
@@ -1491,6 +2129,278 @@ impl Writer<'_, '_> {
             _ => {}
         }
         self.emit(close, ")");
+        Ok(Some(close + 1))
+    }
+
+    /// Writes `type 'text'` at `j`, whose type takes `used` tokens, as the value PostgreSQL
+    /// reads from the text: the index after it.
+    fn write_typed_literal(&mut self, j: usize, used: usize) -> Result<usize, PgError> {
+        let tokens = self.tokens;
+        let Some((spark, _, oid)) = map_type_checked(&tokens[j..])? else {
+            return Err(PgError::syntax("a typed literal needs a type"));
+        };
+        let value = tokens[j + used].value();
+        let text = match typed_literal(oid, &value)? {
+            Some(literal) if bare_numeric(&tokens[j..]) => literal,
+            Some(literal) => format!("CAST({literal} AS {spark})"),
+            None => format!("CAST({} AS {spark})", spark_string(&value)),
+        };
+        self.emit(j, &text);
+        Ok(j + used + 1)
+    }
+
+    /// Whether the expression from `start` to `end` is known to be an interval: a literal,
+    /// a cast or a parameter of that type.
+    fn is_interval(&self, start: usize, end: usize) -> bool {
+        let tokens = &self.tokens[start..end];
+        let interval = |range: &[Token<'_>]| {
+            map_type(range)
+                .is_some_and(|(_, used, oid)| used == range.len() && oid == oid::INTERVAL)
+        };
+        match tokens {
+            [] => false,
+            [only] => {
+                only.kind == Kind::Param
+                    && self
+                        .params
+                        .literal(only.param().unwrap_or(0))
+                        .is_ok_and(|l| {
+                            l.starts_with("make_interval(")
+                                || l.starts_with("CAST(NULL AS INTERVAL")
+                        })
+            }
+            [first, second] if first.is("interval") && second.kind == Kind::String => true,
+            [first, .., last]
+                if first.kind == Kind::LeftParen
+                    && last.kind == Kind::RightParen
+                    && self.closes.get(start) == Some(&(end - 1)) =>
+            {
+                self.is_interval(start + 1, end - 1)
+            }
+            [first, .., last]
+                if first.is("cast")
+                    && last.kind == Kind::RightParen
+                    && self.closes.get(start + 1) == Some(&(end - 1)) =>
+            {
+                tokens
+                    .iter()
+                    .rposition(|t| t.is("as"))
+                    .is_some_and(|a| interval(&tokens[a + 1..tokens.len() - 1]))
+            }
+            _ => {
+                let mut depth = 0i32;
+                let mut cast = None;
+                for (k, t) in tokens.iter().enumerate() {
+                    match t.kind {
+                        Kind::LeftParen | Kind::LeftBracket => depth += 1,
+                        Kind::RightParen | Kind::RightBracket => depth -= 1,
+                        Kind::DoubleColon if depth == 0 => cast = Some(k),
+                        _ => {}
+                    }
+                }
+                cast.is_some_and(|k| interval(&tokens[k + 1..]))
+            }
+        }
+    }
+
+    /// PostgreSQL's epoch of the interval from `start` to `end`, if it is a constant: a
+    /// literal, a cast of a string, or a parameter.
+    fn interval_epoch(&self, start: usize, end: usize) -> Result<Option<String>, PgError> {
+        let tokens = &self.tokens[start..end];
+        Ok(match tokens {
+            [only] if only.kind == Kind::Param => {
+                let literal = self.params.literal(only.param().unwrap_or(0))?;
+                crate::types::rendered_interval(&literal).map(|(months, days, micros)| {
+                    crate::types::interval_epoch(months, days, micros)
+                })
+            }
+            [first, second] if first.is("interval") && second.kind == Kind::String => {
+                Some(crate::types::interval_text_epoch(&second.value())?)
+            }
+            [string, cast, ..] if string.kind == Kind::String && cast.kind == Kind::DoubleColon => {
+                Some(crate::types::interval_text_epoch(&string.value())?)
+            }
+            [cast, open, string, as_, ..]
+                if cast.is("cast")
+                    && open.kind == Kind::LeftParen
+                    && string.kind == Kind::String
+                    && as_.is("as") =>
+            {
+                Some(crate::types::interval_text_epoch(&string.value())?)
+            }
+            [first, .., last] if first.kind == Kind::LeftParen && last.kind == Kind::RightParen => {
+                self.interval_epoch(start + 1, end - 1)?
+            }
+            _ => None,
+        })
+    }
+
+    /// The arguments of the call whose `(` is at `open`: the ranges of their tokens.
+    fn arguments(&self, open: usize) -> Result<Vec<(usize, usize)>, PgError> {
+        let close = self.close_of(open)?;
+        let mut arguments = Vec::new();
+        if close == open + 1 {
+            return Ok(arguments);
+        }
+        let mut start = open + 1;
+        let mut k = open + 1;
+        while k < close {
+            match self.tokens[k].kind {
+                Kind::LeftParen | Kind::LeftBracket => k = self.close_of(k)?,
+                Kind::Comma => {
+                    arguments.push((start, k));
+                    start = k + 1;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        arguments.push((start, close));
+        Ok(arguments)
+    }
+
+    /// The value of the argument from `start` to `end` if it is one string literal.
+    fn string_argument(&self, (start, end): (usize, usize)) -> Option<String> {
+        (end == start + 1 && self.tokens[start].kind == Kind::String)
+            .then(|| self.tokens[start].value().into_owned())
+    }
+
+    /// Writes a call at `j` to a function that PostgreSQL and Spark both have but mean
+    /// differently by, as PostgreSQL means it, or fails if Lakeserve cannot: the index after
+    /// it, or `None` for a function that is written as it is.
+    fn write_function(&mut self, j: usize) -> Result<Option<usize>, PgError> {
+        let name = self.tokens[j].text.to_ascii_lowercase();
+        if !matches!(
+            name.as_str(),
+            "log"
+                | "trunc"
+                | "to_timestamp"
+                | "to_date"
+                | "to_char"
+                | "regexp_replace"
+                | "regexp_matches"
+                | "age"
+                | "concat"
+        ) {
+            return Ok(None);
+        }
+        let open = j + 1;
+        let close = self.close_of(open)?;
+        let args = self.arguments(open)?;
+        let unsupported =
+            |what: &str| PgError::unsupported(format!("{what} is not supported by Lakeserve"));
+        let text = match (name.as_str(), args.len()) {
+            // PostgreSQL's log of one argument is in base 10; Spark's is natural.
+            ("log", 1) => {
+                let x = self.render(args[0].0, args[0].1)?;
+                format!("log10({x})")
+            }
+            ("trunc", 1) => {
+                let x = self.render(args[0].0, args[0].1)?;
+                format!("({x} - ({x} % 1))")
+            }
+            // Spark's trunc of a date by a unit, which PostgreSQL has not.
+            ("trunc", 2) if self.string_argument(args[1]).is_some() => return Ok(None),
+            ("trunc", 2) => {
+                let places = &self.tokens[args[1].0..args[1].1];
+                let places: Option<i32> = match places {
+                    [n] if n.kind == Kind::Number => n.text.parse().ok(),
+                    [sign, n] if sign.text == "-" && n.kind == Kind::Number => {
+                        n.text.parse::<i32>().ok().map(|n| -n)
+                    }
+                    _ => None,
+                };
+                let places = places.filter(|p| (-38..=38).contains(p)).ok_or_else(|| {
+                    unsupported("trunc(x, n) with n other than a constant integer")
+                })?;
+                let unit = match usize::try_from(places) {
+                    Ok(0) => "1".to_string(),
+                    Ok(p) => format!("0.{}1", "0".repeat(p - 1)),
+                    Err(_) => format!("1{}", "0".repeat(places.unsigned_abs() as usize)),
+                };
+                let x = self.render(args[0].0, args[0].1)?;
+                format!("({x} - ({x} % {unit}))")
+            }
+            // PostgreSQL's to_timestamp of a number counts seconds from 1970.
+            ("to_timestamp", 1) => {
+                let x = self.render(args[0].0, args[0].1)?;
+                format!("timestamp_seconds({x})")
+            }
+            ("to_timestamp" | "to_date", 2) => {
+                let format = self.string_argument(args[1]).ok_or_else(|| {
+                    unsupported(&format!("{name} with a format that is not a constant"))
+                })?;
+                let pattern = spark_parse_pattern(&format)?;
+                let x = self.render(args[0].0, args[0].1)?;
+                let parsed = format!("{name}({x}, {})", spark_string(&pattern));
+                // PostgreSQL refuses text that does not match its format, where Spark without
+                // ANSI mode reads NULL.
+                format!(
+                    "(CASE WHEN ({x}) IS NULL THEN NULL ELSE coalesce({parsed}, raise_error(concat('invalid value for {name}: \"', {x}, '\" does not match the format ', {}))) END)",
+                    spark_string(&format)
+                )
+            }
+            ("to_char", 2) => {
+                let format = self
+                    .string_argument(args[1])
+                    .ok_or_else(|| unsupported("to_char with a format that is not a constant"))?;
+                let x = self.render(args[0].0, args[0].1)?;
+                to_char(&x, &format)?
+            }
+            ("regexp_replace", 4) => {
+                let flags = self.string_argument(args[3]).ok_or_else(|| {
+                    unsupported("regexp_replace with flags that are not constant")
+                })?;
+                let insensitive = match flags.as_str() {
+                    "g" => false,
+                    "gi" | "ig" => true,
+                    _ => {
+                        return Err(unsupported(&format!(
+                            "regexp_replace with the flags '{flags}'"
+                        ))
+                        .with_hint("Lakeserve replaces every match, as the flag 'g' does"));
+                    }
+                };
+                let pattern = if insensitive {
+                    let pattern = self.string_argument(args[1]).ok_or_else(|| {
+                        unsupported(
+                            "regexp_replace with the flag 'i' and a pattern that is not constant",
+                        )
+                    })?;
+                    spark_string(&format!("(?i){pattern}"))
+                } else {
+                    self.render(args[1].0, args[1].1)?
+                };
+                let replacement = self.string_argument(args[2]).ok_or_else(|| {
+                    unsupported("regexp_replace with a replacement that is not constant")
+                })?;
+                let x = self.render(args[0].0, args[0].1)?;
+                format!(
+                    "regexp_replace({x}, {pattern}, {})",
+                    spark_string(&spark_replacement(&replacement))
+                )
+            }
+            ("regexp_replace", 3) => {
+                return Err(unsupported("regexp_replace without the flag 'g'").with_hint(
+                    "PostgreSQL replaces the first match only, and Lakeserve every match: add 'g' to replace every match",
+                ));
+            }
+            ("regexp_matches", _) => {
+                return Err(unsupported("regexp_matches")
+                    .with_hint("use regexp_extract or regexp_extract_all"));
+            }
+            ("age", _) => {
+                return Err(unsupported("age")
+                    .with_hint("subtract the timestamps, or use datediff or months_between"));
+            }
+            // PostgreSQL's concat skips NULLs, where Spark's is NULL if any argument is.
+            ("concat", n) if n > 0 => {
+                let arguments = self.render(open + 1, close)?;
+                format!("concat_ws('', {arguments})")
+            }
+            _ => return Ok(None),
+        };
+        self.emit(j, &text);
         Ok(Some(close + 1))
     }
 
@@ -1690,7 +2600,19 @@ pub(crate) fn param_hints(sql: &str, database: &str) -> Result<ParamHints, PgErr
     let tokens = significant(sql)?;
     let mut hints = ParamHints::default();
     let layout = insert_layout(&tokens);
+    // Where the run of parameters, literals and commas that holds each token starts, carried
+    // forward so that a long `IN` list or `VALUES` tuple is read once.
+    let mut run_start = 0;
     for (j, token) in tokens.iter().enumerate() {
+        let in_run = |t: &Token<'_>| {
+            matches!(
+                t.kind,
+                Kind::Comma | Kind::Param | Kind::Number | Kind::String
+            )
+        };
+        if j == 0 || !in_run(&tokens[j - 1]) {
+            run_start = j;
+        }
         if token.is("from")
             || token.is("join")
             || token.is("into")
@@ -1786,7 +2708,7 @@ pub(crate) fn param_hints(sql: &str, database: &str) -> Result<ParamHints, PgErr
             }
         }
         // `col [NOT] IN (..., $n, ...)` and `col [NOT] BETWEEN $n AND $m`.
-        if let Some(column) = in_or_between_column(&tokens, j) {
+        if let Some(column) = in_or_between_column(&tokens, j, run_start) {
             hints.contexts.push((n, column_context(column, false)));
             continue;
         }
@@ -1834,18 +2756,13 @@ fn is_clause_word(token: &Token<'_>) -> bool {
         )
 }
 
-/// The column of the `IN` list or `BETWEEN` that the parameter at `j` is in.
-fn in_or_between_column(tokens: &[Token<'_>], j: usize) -> Option<(Option<String>, String)> {
-    // Back to the `(` of an IN list, over parameters and commas.
-    let mut k = j;
-    while k > 0
-        && (tokens[k - 1].kind == Kind::Comma
-            || tokens[k - 1].kind == Kind::Param
-            || tokens[k - 1].kind == Kind::Number
-            || tokens[k - 1].kind == Kind::String)
-    {
-        k -= 1;
-    }
+/// The column of the `IN` list or `BETWEEN` that the parameter at `j` is in; `k` is where
+/// the run of parameters, literals and commas before it starts, after the `(` of an IN list.
+fn in_or_between_column(
+    tokens: &[Token<'_>],
+    j: usize,
+    k: usize,
+) -> Option<(Option<String>, String)> {
     if k >= 3 && tokens[k - 1].kind == Kind::LeftParen && tokens[k - 2].is("in") {
         let mut c = k - 3;
         if tokens.get(c).is_some_and(|t| t.is("not")) {
@@ -1941,21 +2858,26 @@ fn insert_layout(tokens: &[Token<'_>]) -> Option<InsertLayout> {
 }
 
 /// The string literals that `INSERT ... VALUES` gives as column values, by significant token
-/// index, with the columns they are written to; PostgreSQL types them from their columns.
-pub(crate) fn insert_literals(sql: &str) -> Vec<(usize, ParamContext)> {
+/// index, with the columns they are written to and their values; PostgreSQL reads them as
+/// values of their columns' types.
+pub(crate) fn insert_literals(sql: &str) -> Vec<(usize, ParamContext, String)> {
     let Ok(tokens) = significant(sql) else {
         return vec![];
     };
     let Some(layout) = insert_layout(&tokens) else {
         return vec![];
     };
-    let mut literals: Vec<(usize, ParamContext)> = layout
+    let mut literals: Vec<(usize, ParamContext, String)> = layout
         .positions
         .keys()
         .filter(|&&j| tokens[j].kind == Kind::String)
-        .filter_map(|&j| layout.context(j).map(|context| (j, context)))
+        .filter_map(|&j| {
+            layout
+                .context(j)
+                .map(|context| (j, context, tokens[j].value().into_owned()))
+        })
         .collect();
-    literals.sort_by_key(|(j, _)| *j);
+    literals.sort_by_key(|(j, ..)| *j);
     literals
 }
 
@@ -2010,7 +2932,9 @@ mod tests {
         );
         assert_eq!(
             spark("SELECT EXTRACT(EPOCH FROM ts) FROM t WHERE name ~* 'ab' AND n !~ 'x'"),
-            "SELECT (CAST(unix_micros(CAST(ts AS TIMESTAMP)) AS DOUBLE) / 1000000) FROM t WHERE name RLIKE '(?i)ab' AND n NOT RLIKE 'x'"
+            "SELECT (CASE WHEN typeof(ts) = 'timestamp' THEN CAST(unix_micros(CAST(ts AS TIMESTAMP)) AS DOUBLE) / 1000000 \
+             ELSE CAST(unix_date(CAST(ts AS DATE)) AS DOUBLE) * 86400 + hour(ts) * 3600 + minute(ts) * 60 \
+             + CAST(extract(SECOND FROM ts) AS DOUBLE) END) FROM t WHERE name RLIKE '(?i)ab' AND n NOT RLIKE 'x'"
         );
         assert_eq!(
             spark("SELECT ARRAY[1, 2], gen_random_uuid() FROM t LIMIT ALL"),
@@ -2173,7 +3097,7 @@ mod tests {
         );
         assert_eq!(
             spark("SELECT lower(name)::text = ANY(x) FROM t"),
-            "SELECT array_contains(x, lower(name)::STRING) FROM t"
+            "SELECT (CASE WHEN size(x) = 0 THEN false ELSE array_contains(x, lower(name)::STRING) END) FROM t"
         );
         assert_eq!(
             spark("SELECT * FROM t WHERE id = ANY (SELECT id FROM s)"),
@@ -2194,23 +3118,25 @@ mod tests {
                     ParamContext::Insert {
                         index: 0,
                         name: Some("a".into())
-                    }
+                    },
+                    "2024-01-02 03:04:05+00".to_string()
                 ),
                 (
                     12,
                     ParamContext::Insert {
                         index: 1,
                         name: Some("b".into())
-                    }
+                    },
+                    "x".to_string()
                 ),
             ]
         );
-        let casts = HashMap::from([(10, "TIMESTAMP".to_string())]);
+        let literals = HashMap::from([(10, "TIMESTAMP '2024-01-02 03:04:05+00:00'".to_string())]);
         assert_eq!(
-            translate_with_casts(sql, &NoParams, "default", &casts)
+            translate_with_literals(sql, &NoParams, "default", &literals)
                 .unwrap()
                 .sql,
-            "INSERT INTO t (a, b) VALUES (CAST('2024-01-02 03:04:05+00' AS TIMESTAMP), 'x'), (now(), 'y'::STRING)"
+            "INSERT INTO t (a, b) VALUES (TIMESTAMP '2024-01-02 03:04:05+00:00', 'x'), (now(), 'y'::STRING)"
         );
         assert!(insert_literals("SELECT 'a'").is_empty());
     }
@@ -2275,7 +3201,7 @@ mod tests {
             spark(
                 "SELECT CAST(200 AS int8), CAST(x AS timestamp), CAST(f(a, b) AS double precision), CAST(y AS STRUCT<a: INT>) FROM t"
             ),
-            "SELECT CAST(200 AS BIGINT), CAST(x AS TIMESTAMP_NTZ), CAST(f(a, b) AS DOUBLE), CAST(y AS STRUCT<a: INT>) FROM t"
+            "SELECT 200L, CAST(x AS TIMESTAMP_NTZ), CAST(f(a, b) AS DOUBLE), CAST(y AS STRUCT<a: INT>) FROM t"
         );
         let hints = param_hints("SELECT CAST($1 AS int8), $2::oid", "default").unwrap();
         assert_eq!(
@@ -2304,7 +3230,8 @@ mod tests {
         }
         assert_eq!(
             spark("SELECT (1+2) = ANY(ARRAY[3]) FROM t WHERE(x)=ANY(y) OR NOT z = ANY(w)"),
-            "SELECT array_contains(array(3), (1+2)) FROM t WHERE array_contains(y, (x)) OR NOT array_contains(w, z)"
+            "SELECT array_contains(array(3), (1+2)) FROM t WHERE(CASE WHEN size(y) = 0 THEN false ELSE array_contains(y, (x)) END) \
+             OR NOT (CASE WHEN size(w) = 0 THEN false ELSE array_contains(w, z) END)"
         );
         assert_eq!(
             spark("SELECT id~'x', id!~*'y' FROM t"),
@@ -2353,7 +3280,10 @@ mod tests {
             index,
             name: Some(name.into()),
         };
-        assert_eq!(insert_literals(sql), vec![(17, insert(1, "b"))]);
+        assert_eq!(
+            insert_literals(sql),
+            vec![(17, insert(1, "b"), "2024-01-02".to_string())]
+        );
         assert_eq!(
             param_hints(sql, "default").unwrap().contexts,
             vec![(1, insert(0, "a")), (2, insert(1, "b"))]
@@ -2366,7 +3296,11 @@ mod tests {
         );
         let literals = insert_literals(&bulk);
         assert_eq!(literals.len(), rows);
-        assert!(literals.iter().all(|(_, c)| *c == insert(0, "a")));
+        assert!(
+            literals
+                .iter()
+                .all(|(_, c, v)| *c == insert(0, "a") && v == "x")
+        );
         assert_eq!(insert_values_rows(&bulk), Some(rows as u64));
     }
 
@@ -2453,6 +3387,229 @@ mod tests {
         assert!(translate_within(&sql, &params, "default", &HashMap::new(), 2000).is_ok());
         let error = translate_within(&sql, &params, "default", &HashMap::new(), 1000).unwrap_err();
         assert_eq!(error.code, "54000");
+    }
+
+    fn fails(sql: &str) -> PgError {
+        translate(sql, &NoParams, "default").unwrap_err()
+    }
+
+    #[test]
+    fn typed_strings_are_read_as_postgresql_reads_them() {
+        // bytea's escapes give their bytes, and an array's text its elements.
+        assert_eq!(
+            spark(r"SELECT '\x00ff'::bytea, '{1,2,NULL}'::int[], '{}'::text[]"),
+            "SELECT X'00FF'::BINARY, array(1, 2, CAST(NULL AS INT))::ARRAY<INT>, \
+             CAST(array() AS ARRAY<STRING>)::ARRAY<STRING>"
+        );
+        assert_eq!(
+            spark(r"SELECT CAST('\001\\' AS bytea), bytea '\x41'"),
+            "SELECT CAST(X'015C' AS BINARY), CAST(X'41' AS BINARY)"
+        );
+        // Typed literals PostgreSQL writes, with or without a time zone.
+        assert_eq!(
+            spark(
+                "SELECT TIMESTAMPTZ '2024-01-02 03:04:05+02', TIMESTAMP WITH TIME ZONE '2024-01-02 03:04:05', \
+                 timestamp '2024-01-02 03:04', date 'today', '5'::int"
+            ),
+            "SELECT CAST(TIMESTAMP '2024-01-02 01:04:05.000000+00:00' AS TIMESTAMP), \
+             CAST(CAST(TIMESTAMP_NTZ '2024-01-02 03:04:05.000000' AS TIMESTAMP) AS TIMESTAMP), \
+             CAST(TIMESTAMP_NTZ '2024-01-02 03:04:00.000000' AS TIMESTAMP_NTZ), \
+             CAST(current_date() AS DATE), 5::INT"
+        );
+        // What PostgreSQL refuses fails, rather than becoming NULL.
+        for (sql, code) in [
+            ("SELECT 'not an integer'::int", "22P02"),
+            ("SELECT CAST('2024-13-01' AS date)", "22008"),
+            ("SELECT '{1,x}'::int[]", "22P02"),
+            ("SELECT 'maybe'::boolean", "22P02"),
+        ] {
+            let error = fails(sql);
+            assert!(
+                error.code == code || error.code.starts_with("22"),
+                "{sql}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn numerics_keep_their_digits_and_refuse_what_decimals_cannot_hold() {
+        assert_eq!(
+            spark(
+                "SELECT CAST(0.0000000000000000001 AS numeric), '1.25'::numeric, 2::numeric, x::numeric"
+            ),
+            "SELECT CAST('0.0000000000000000001' AS DECIMAL(19,19)), CAST('1.25' AS DECIMAL(3,2)), \
+             CAST('2' AS DECIMAL(1,0)), x::DECIMAL(38,18)"
+        );
+        let params = vec!["CAST('0.0000000000000000001' AS DECIMAL(19,19))".to_string()];
+        assert_eq!(
+            translate("SELECT $1::numeric", &params, "default")
+                .unwrap()
+                .sql,
+            "SELECT CAST('0.0000000000000000001' AS DECIMAL(19,19))"
+        );
+        assert_eq!(spark("SELECT x::numeric(10,2)"), "SELECT x::DECIMAL(10,2)");
+        for sql in [
+            "SELECT x::numeric(60,40)",
+            "SELECT CAST(x AS decimal(5,6))",
+            "CREATE TABLE t (a numeric(39))",
+            "SELECT 1234567890123456789012345678901234567890::numeric",
+        ] {
+            assert_eq!(
+                fails(sql).code,
+                crate::error::code::FEATURE_NOT_SUPPORTED,
+                "{sql}"
+            );
+        }
+        // A constant integer cast stays a constant, as Spark's round needs its scale to be.
+        assert_eq!(
+            spark("SELECT ROUND(CAST(x AS NUMERIC), CAST(1 AS INTEGER))"),
+            "SELECT ROUND(CAST(x AS DECIMAL(38,18)), 1)"
+        );
+    }
+
+    #[test]
+    fn epoch_and_day_of_week_keep_postgresql_s_meaning() {
+        assert_eq!(
+            spark(
+                "SELECT date_part('epoch', INTERVAL '1 day'), EXTRACT(EPOCH FROM '1 mon'::interval)"
+            ),
+            "SELECT CAST('86400.000000' AS DOUBLE), CAST('2592000.000000' AS DOUBLE)"
+        );
+        assert_eq!(
+            fails("SELECT EXTRACT(EPOCH FROM x::interval) FROM t").code,
+            crate::error::code::FEATURE_NOT_SUPPORTED
+        );
+        assert_eq!(
+            spark("SELECT EXTRACT(DOW FROM d), date_part('isodow', d) FROM t"),
+            "SELECT EXTRACT(DOW FROM d), ((extract(DOW FROM d) + 6) % 7 + 1) FROM t"
+        );
+    }
+
+    #[test]
+    fn subscripts_count_from_one_and_empty_arrays_hold_nothing() {
+        assert_eq!(
+            spark("SELECT (ARRAY[10,20])[1], a[i], m['k'], x::int[], b[1][2] FROM t"),
+            "SELECT try_element_at((array(10,20)), 1), (CASE WHEN (i) >= 1 THEN try_element_at(a, i) END), \
+             m['k'], x::ARRAY<INT>, try_element_at(try_element_at(b, 1), 2) FROM t"
+        );
+        assert_eq!(
+            spark("CREATE TABLE t (a int[], b text ARRAY)"),
+            "CREATE TABLE t (a ARRAY<INT>, b ARRAY<STRING>)"
+        );
+        assert_eq!(
+            spark("SELECT * FROM t WHERE id <> ALL($$ {} $$::int[])"),
+            "SELECT * FROM t WHERE (CASE WHEN size(CAST(array() AS ARRAY<INT>)::ARRAY<INT>) = 0 THEN true \
+             ELSE NOT array_contains(CAST(array() AS ARRAY<INT>)::ARRAY<INT>, id) END)"
+        );
+        assert_eq!(
+            fails("SELECT a[1:2] FROM t").code,
+            crate::error::code::FEATURE_NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn functions_spark_means_differently_keep_postgresql_s_meaning() {
+        assert_eq!(
+            spark(
+                "SELECT log(x), log(2, x), trunc(x), trunc(x, 1), trunc(x, -2), trunc(d, 'MM') FROM t"
+            ),
+            "SELECT log10(x), log(2, x), (x - (x % 1)), (x - (x % 0.1)), (x - (x % 100)), trunc(d, 'MM') FROM t"
+        );
+        assert_eq!(
+            spark("SELECT to_timestamp(1700000000), concat(a, NULL, 'b') FROM t"),
+            "SELECT timestamp_seconds(1700000000), concat_ws('', a, NULL, 'b') FROM t"
+        );
+        assert_eq!(
+            spark("SELECT to_char(d, 'YYYY-MM-DD'), to_char(d, 'FMDay, DD Mon') FROM t"),
+            "SELECT concat(date_format(d, 'yyyy'), '-', date_format(d, 'MM'), '-', date_format(d, 'dd')), \
+             concat(date_format(d, 'EEEE'), ', ', date_format(d, 'dd'), ' ', date_format(d, 'MMM')) FROM t"
+        );
+        assert_eq!(
+            spark("SELECT to_char(d, 'Day') FROM t"),
+            "SELECT rpad(date_format(d, 'EEEE'), 9, ' ') FROM t"
+        );
+        assert_eq!(
+            spark_parse_pattern("YYYY-MM-DD\"T\"HH24:MI:SS").unwrap(),
+            "yyyy-MM-dd'T'HH:mm:ss"
+        );
+        assert_eq!(
+            spark(r"SELECT regexp_replace(s, '(a)(b)', '\2\1$', 'g') FROM t"),
+            r"SELECT regexp_replace(s, '(a)(b)', '$2$1\\$') FROM t"
+        );
+        for sql in [
+            "SELECT regexp_replace(s, 'a', 'b') FROM t",
+            "SELECT regexp_matches(s, 'a') FROM t",
+            "SELECT age(ts) FROM t",
+            "SELECT to_char(n, '999D99') FROM t",
+            "SELECT to_char(d, 'IW') FROM t",
+            "SELECT to_date(s, f) FROM t",
+            "SELECT trunc(x, n) FROM t",
+        ] {
+            assert_eq!(
+                fails(sql).code,
+                crate::error::code::FEATURE_NOT_SUPPORTED,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn comments_on_tables_and_columns_pass_to_lakeserve() {
+        assert_eq!(
+            spark("COMMENT ON TABLE public.t IS 'orders'"),
+            "COMMENT ON TABLE `default`.t IS 'orders'"
+        );
+        assert_eq!(
+            spark("COMMENT ON COLUMN public.t.\"Id\" IS NULL"),
+            "COMMENT ON COLUMN `default`.t.`Id` IS NULL"
+        );
+        assert_eq!(
+            fails("COMMENT ON INDEX i IS 'x'").code,
+            crate::error::code::FEATURE_NOT_SUPPORTED
+        );
+        let error = fails("CREATE LOCAL TEMPORARY TABLE x (a int)");
+        assert_eq!(error.code, crate::error::code::FEATURE_NOT_SUPPORTED);
+        assert_eq!(
+            error.message,
+            "temporary tables are not supported by Lakeserve"
+        );
+    }
+
+    #[test]
+    fn malformed_column_lists_are_syntax_errors() {
+        for sql in [
+            "CREATE TABLE t (, a int)",
+            "CREATE TABLE t (a int,, b int)",
+            "CREATE TABLE t (a int,)",
+            "CREATE TABLE t (a int CONSTRAINT)",
+            "ALTER TABLE t ADD COLUMN a int CONSTRAINT",
+            "ALTER TABLE t ADD COLUMN a int COLLATE",
+            "CREATE TABLE t (a int CHECK)",
+        ] {
+            assert_eq!(fails(sql).code, crate::error::code::SYNTAX_ERROR, "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_are_bounded_in_tokens_and_inferred_in_one_pass() {
+        let huge = format!("SELECT {}", "1,".repeat(crate::lexer::MAX_TOKENS));
+        assert_eq!(
+            fails(&huge).code,
+            crate::error::code::PROGRAM_LIMIT_EXCEEDED
+        );
+        // A wide IN list and a wide VALUES tuple are inferred without rescanning them.
+        let n = 60_000;
+        let list = (1..=n)
+            .map(|i| format!("${}", i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let started = std::time::Instant::now();
+        let hints =
+            param_hints(&format!("SELECT * FROM t WHERE id IN ({list})"), "default").unwrap();
+        assert_eq!(hints.contexts.len(), n);
+        let hints = param_hints(&format!("INSERT INTO t VALUES ({list})"), "default").unwrap();
+        assert_eq!(hints.contexts.len(), n);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

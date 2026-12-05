@@ -59,11 +59,11 @@ use crate::session::{
 };
 use crate::translate::{
     ParamContext, Params, command_tag, first_keyword, insert_literals, insert_values_rows,
-    is_query, param_hints, quote_identifier, returns_rows, translate, translate_with_casts,
+    is_query, param_hints, quote_identifier, returns_rows, translate, translate_with_literals,
 };
 use crate::types::{
-    ColumnEncoder, EncodeContext, Value, decode_param, oid, pg_type_of, render_literal,
-    spark_cast_type, type_info, type_len, write_row,
+    ColumnEncoder, EncodeContext, Value, column_literal, decode_param, oid, pg_type_of,
+    render_literal, type_info, type_len, write_row,
 };
 
 /// How long a client has to start up and authenticate, as PostgreSQL's
@@ -2293,9 +2293,9 @@ impl Connection {
             .await
     }
 
-    /// The Spark types that the string literals of `INSERT ... VALUES` are cast to, from the
-    /// columns they are written to, by token index: PostgreSQL types a quoted value from its
-    /// column, where Spark does not write a string into a column of another type.
+    /// The Spark literals that the string literals of `INSERT ... VALUES` are written as, by
+    /// token index: PostgreSQL reads a quoted value as a value of its column's type, and
+    /// refuses what that type does not take, where Spark would write NULL without ANSI mode.
     async fn insert_casts(
         &self,
         sql: &str,
@@ -2320,19 +2320,22 @@ impl Connection {
             return Ok(HashMap::new());
         };
         let fields = schema.fields();
-        Ok(literals
-            .into_iter()
-            .filter_map(|(j, context)| {
-                let ParamContext::Insert { index, name } = context else {
-                    return None;
-                };
-                let field = match name {
-                    Some(name) => fields.iter().find(|f| f.name().eq_ignore_ascii_case(&name)),
-                    None => fields.get(index),
-                }?;
-                spark_cast_type(field.data_type()).map(|spark| (j, spark))
-            })
-            .collect())
+        let mut replacements = HashMap::new();
+        for (j, context, value) in literals {
+            let ParamContext::Insert { index, name } = context else {
+                continue;
+            };
+            let field = match name {
+                Some(name) => fields.iter().find(|f| f.name().eq_ignore_ascii_case(&name)),
+                None => fields.get(index),
+            };
+            if let Some(field) = field
+                && let Some(literal) = column_literal(field, &value)?
+            {
+                replacements.insert(j, literal);
+            }
+        }
+        Ok(replacements)
     }
 
     /// Starts `statement` in Lakeserve: its rows, or `None` if it is a command, which has run
@@ -2349,7 +2352,7 @@ impl Connection {
             .run(async {
                 let database = self.database().await?;
                 let casts = self.insert_casts(sql, &database).await?;
-                translate_with_casts(sql, &literals, &database, &casts)
+                translate_with_literals(sql, &literals, &database, &casts)
             })
             .await?;
         let shape = Shape::of(&translation.sql, sql);
