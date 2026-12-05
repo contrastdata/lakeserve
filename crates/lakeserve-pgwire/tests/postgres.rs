@@ -486,6 +486,125 @@ fn parameters_and_results_keep_their_postgresql_types() {
 }
 
 #[test]
+fn a_prepared_numeric_keeps_its_description_whatever_precision_is_bound() {
+    use tokio_postgres::types::{Format, FromSql, IsNull, ToSql, Type, to_sql_checked};
+
+    type BoxError = Box<dyn std::error::Error + Sync + Send>;
+
+    /// A numeric parameter in text, whose precision and scale are its own.
+    #[derive(Debug)]
+    struct Text(&'static str);
+
+    impl ToSql for Text {
+        fn to_sql(&self, _: &Type, out: &mut bytes::BytesMut) -> Result<IsNull, BoxError> {
+            out.extend_from_slice(self.0.as_bytes());
+            Ok(IsNull::No)
+        }
+
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+
+        fn encode_format(&self, _: &Type) -> Format {
+            Format::Text
+        }
+
+        to_sql_checked!();
+    }
+
+    /// A numeric result, from PostgreSQL's binary format, as text.
+    struct Numeric(String);
+
+    impl<'a> FromSql<'a> for Numeric {
+        fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
+            let word = |i: usize| i16::from_be_bytes([raw[2 * i], raw[2 * i + 1]]);
+            let (count, weight, sign, scale) = (word(0), word(1), word(2), word(3) as usize);
+            let digit = |i: i32| {
+                if i < 0 || i >= i32::from(count) {
+                    0
+                } else {
+                    word(4 + i as usize)
+                }
+            };
+            let mut text = if sign == 0x4000 {
+                "-".to_string()
+            } else {
+                String::new()
+            };
+            if weight < 0 {
+                text.push('0');
+            }
+            for i in 0..=i32::from(weight) {
+                if i == 0 {
+                    text.push_str(&digit(i).to_string());
+                } else {
+                    text.push_str(&format!("{:04}", digit(i)));
+                }
+            }
+            if scale > 0 {
+                let mut fraction = String::new();
+                let mut i = i32::from(weight) + 1;
+                while fraction.len() < scale {
+                    fraction.push_str(&format!("{:04}", digit(i)));
+                    i += 1;
+                }
+                fraction.truncate(scale);
+                text.push('.');
+                text.push_str(&fraction);
+            }
+            Ok(Numeric(text))
+        }
+
+        fn accepts(ty: &Type) -> bool {
+            *ty == Type::NUMERIC
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), &[]);
+    run(
+        &config,
+        with_server(
+            Arc::clone(&config),
+            Box::new(LocalJobs),
+            PgEndpoint::default(),
+            None,
+            |address| async move {
+                let client = connect(address, "").await;
+                // Described with a null for its parameter, the column is a numeric of the widest
+                // precision; bound, it has the precision of its value: the same type to a client,
+                // which every execution must keep to.
+                let typed = client
+                    .prepare_typed("SELECT $1", &[Type::NUMERIC])
+                    .await
+                    .unwrap();
+                let cast = client.prepare("SELECT $1::numeric").await.unwrap();
+                // A bare `numeric` cast is a DECIMAL of a fixed scale, which pads the value.
+                let unpadded = |text: String| {
+                    if text.contains('.') {
+                        text.trim_end_matches('0').trim_end_matches('.').to_string()
+                    } else {
+                        text
+                    }
+                };
+                for (statement, padded) in [(&typed, false), (&cast, true)] {
+                    assert_eq!(statement.params(), &[Type::NUMERIC]);
+                    assert_eq!(statement.columns()[0].type_(), &Type::NUMERIC);
+                    for value in ["1.5", "12345678901234.123456", "-0.001", "1.5"] {
+                        let rows = client.query(statement, &[&Text(value)]).await.unwrap();
+                        let got = rows[0].get::<_, Numeric>(0).0;
+                        let got = if padded { unpadded(got) } else { got };
+                        assert_eq!(got, value);
+                    }
+                    let rows = client.query(statement, &[&None::<Text>]).await.unwrap();
+                    assert!(rows[0].get::<_, Option<Numeric>>(0).is_none());
+                }
+            },
+        ),
+    );
+}
+
+#[test]
 fn sessions_transactions_portals_and_cancellation_behave_as_postgresql() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), &[]);

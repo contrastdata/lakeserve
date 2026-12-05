@@ -137,7 +137,8 @@ A prepared statement keeps the result types that describing it told the client. 
 changes so that an execution would return other types, as when a table is replaced, the execution
 fails with `0A000` (`cached plan must not change result type`) before sending any row; prepare it
 again. Describing a statement never runs it, `EXPLAIN ANALYZE` included; only a command that lists
-something, such as `SHOW TABLES`, runs to tell its columns.
+something, such as `SHOW TABLES`, runs to tell its columns. Only the types count: a `numeric`
+described as `numeric(38,10)`, as a null parameter is, may return a value of another precision.
 A connection keeps at most 10,000 named prepared statements and 1,000 open portals (`54000` past
 them).
 
