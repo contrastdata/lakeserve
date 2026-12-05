@@ -66,6 +66,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the pages its filter keeps. These were skipped unless a file's column had the table's exact type
   and place. Bounds are read as the scan reads the column, by field ID, and widened to the
   table's type where the widening keeps values and order.
+- Joins under `SELECT DISTINCT`, under a `GROUP BY` with only `MIN`, `MAX` or `DISTINCT`
+  aggregates, and on the side of an `INTERSECT`, `EXCEPT`, `IN` or `EXISTS` that only filters
+  stop making a row for every match. An inner join there that returns the columns of one side only
+  returns each matching row of that side once, as a semi join; a broadcast join that must stay an
+  inner join first drops the duplicate keys of its probe side in each partition; and the filtering
+  side of a semi or anti join is made distinct on its keys before it is shuffled or broadcast,
+  where statistics count at least two rows for each key. TPC-DS q14a and q14b, `INTERSECT`s of
+  three joins of sales to items, ran 24% faster at SF100 on one node and 16-18% faster on a
+  cluster. Turn it off with `lakeserve.optimizer.duplicate_insensitive_joins`.
 - An aggregate over an inner join whose inputs both have many rows per join key, as in
   `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
   aggregates each input by its join key first and multiplies each side's sums and counts by the

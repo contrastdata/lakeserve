@@ -69,16 +69,16 @@ fn estimating_providers() -> Vec<Arc<dyn StatisticsProvider>> {
 /// The statistics the optimizer rules of a session estimate with: the session's registry when
 /// `datafusion.optimizer.use_statistics_registry` is set, as DataFusion's join selection uses
 /// it, and each operator's own estimate otherwise.
-pub(crate) struct SessionStatistics<'a> {
+pub struct SessionStatistics<'a> {
     registry: Option<Cow<'a, StatisticsRegistry>>,
 }
 
 impl SessionStatistics<'_> {
-    pub(crate) fn registry(&self) -> Option<&StatisticsRegistry> {
+    pub fn registry(&self) -> Option<&StatisticsRegistry> {
         self.registry.as_deref()
     }
 
-    pub(crate) fn compute(&self, plan: &dyn ExecutionPlan) -> Result<Arc<Statistics>> {
+    pub fn compute(&self, plan: &dyn ExecutionPlan) -> Result<Arc<Statistics>> {
         match &self.registry {
             Some(registry) => Ok(Arc::clone(registry.compute(plan)?.base_arc())),
             None => StatisticsContext::new().compute(plan, &StatisticsArgs::new()),
@@ -86,7 +86,7 @@ impl SessionStatistics<'_> {
     }
 }
 
-pub(crate) fn session_statistics(context: &dyn PhysicalOptimizerContext) -> SessionStatistics<'_> {
+pub fn session_statistics(context: &dyn PhysicalOptimizerContext) -> SessionStatistics<'_> {
     let registry = match planning_statistics_registry(context) {
         Some(registry) => Some(Cow::Borrowed(registry)),
         None if context.config_options().optimizer.use_statistics_registry => {
