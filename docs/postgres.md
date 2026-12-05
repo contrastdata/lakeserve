@@ -105,15 +105,22 @@ after the endpoint rewrites PostgreSQL's syntax into it:
 | `"Quoted"` identifiers, `U&"\0041"` | Backquoted identifiers. |
 | `x AS Alias` | `x AS alias`: an alias without quotes folds to lower case, so the result column is named as in PostgreSQL. Other unquoted identifiers keep their case and resolve case-insensitively, and a column without an alias is named by Lakeserve. |
 | `'it''s'`, `N'x'`, `E'\n'`, `E'\xC3\xA9'`, `U&'\0041'`, `U&'!0041' UESCAPE '!'`, `$$text$$` | String literals with the same value. Byte escapes in `E'...'` must make UTF-8, and no string may hold the character U+0000 (`22021`). |
-| `x::type`, `CAST(x AS type)`, `TIMESTAMP '...'` | Casts to Lakeserve's types (table below), the same for both forms; `timestamp` is `TIMESTAMP_NTZ`, `timestamptz` is `TIMESTAMP`. |
+| `x::type`, `CAST(x AS type)` | Casts to Lakeserve's types (table below), the same for both forms; `timestamp` is `TIMESTAMP_NTZ`, `timestamptz` is `TIMESTAMP`, `interval` is a calendar `INTERVAL`. A `numeric` type modifier that Lakeserve's decimals cannot hold (more than 38 digits, or a scale outside 0 to the precision), such as `numeric(60,40)`, fails with `0A000` rather than being narrowed. |
+| `'text'::type`, `CAST('text' AS type)`, `type 'text'` (`DATE '...'`, `TIMESTAMPTZ '...'`, `TIMESTAMP WITH TIME ZONE '...'`, `bytea '...'`, ...) | The value PostgreSQL reads from the text, checked as PostgreSQL checks it: text it refuses fails (`22P02`, `22007`, `22008`, ...) instead of becoming NULL, `'\x00ff'::bytea` is two bytes, `'{1,2,NULL}'::int[]` and `'{}'::int[]` are arrays, a `timestamptz` without an offset is of the session's `TimeZone`, and `'now'`, `'today'`, `'tomorrow'`, `'yesterday'` and `'epoch'` are the times they name. A constant or parameter cast to a bare `numeric` keeps all its digits, as PostgreSQL's unbounded `numeric` does; any other expression cast to a bare `numeric` becomes `DECIMAL(38,18)`. |
 | `~`, `~*`, `!~`, `!~*` | `RLIKE`, case-insensitive with `(?i)`. |
-| `x = ANY(array)`, `x <> ALL(array)` | `array_contains(array, x)` and its negation. The left operand must be a column, parameter, literal or function call, or be in parentheses: `(a + b) = ANY(array)`. Other operators with `ANY` or `ALL` and an array, and other operands, fail with `0A000`. |
+| `x = ANY(array)`, `x <> ALL(array)` | `array_contains(array, x)` and its negation; over an empty array they are false and true, even for a NULL `x`, as in PostgreSQL. The left operand must be a column, parameter, literal or function call, or be in parentheses: `(a + b) = ANY(array)`. Other operators with `ANY` or `ALL` and an array, and other operands, fail with `0A000`. |
 | `array_agg(x)` | An aggregate that keeps NULLs and is NULL over no rows, as PostgreSQL's. `array_agg(x ORDER BY y)` fails with `0A000`. |
+| `a[i]` | The `i`th element counting from 1, NULL when `i` is out of bounds, as PostgreSQL's (`try_element_at`). `m['key']` stays Spark's map access. Slices, `a[1:2]`, fail with `0A000`. |
+| `EXTRACT(EPOCH FROM x)`, `date_part('epoch', x)` | Seconds since 1970-01-01 00:00 UTC of a `timestamptz`; of a `timestamp` or `date` as if it were at UTC, whatever the session's time zone. For an interval, the constant's or parameter's seconds, counting a year as 365.25 days and a month as 30; the epoch of any other interval fails with `0A000`. `isodow` counts from Monday as 1. |
+| `log(x)`, `trunc(x)`, `trunc(x, n)`, `to_timestamp(seconds)`, `concat(...)` | PostgreSQL's meaning, not Spark's: `log10(x)`; truncation toward zero to `n` places (`n` a constant; the result keeps the scale of `x`); a `timestamptz` of seconds since 1970; concatenation that skips NULLs. `trunc(date, 'MM')` stays Spark's. |
+| `to_char(timestamp, template)`, `to_date(text, template)`, `to_timestamp(text, template)` | Spark's `date_format`, `to_date` and `to_timestamp` with the template rewritten: `YYYY`, `YY`, `MM`, `DD`, `DDD`, `HH`, `HH12`, `HH24`, `MI`, `SS`, `MS`, `US`, `Q`, `AM`/`PM`, the names `MONTH`, `Mon`, `DAY`, `Dy` in their cases (padded to nine characters without `FM`), `FM` and `"quoted"` text. Other patterns (ISO weeks, `TZ`, `TH`, ...), a template that is not a constant and `to_char` of a number fail with `0A000`; text that does not match the template fails. |
+| `regexp_replace(s, pattern, replacement, 'g')` | `regexp_replace` with `\1` and `\&` in the replacement made `$1` and `$0`; `'gi'` adds `(?i)` to a constant pattern. Without `'g'` PostgreSQL replaces only the first match, which Lakeserve cannot, so it fails with `0A000`, as do other flags, `regexp_matches` and `age`. |
+| `COMMENT ON TABLE`, `COMMENT ON COLUMN` | Lakeserve's own comments, which the catalogs and `obj_description` show. Comments on other objects fail with `0A000`. |
 | `public.t` | The session's current database, where a table is named (after `FROM`, `JOIN`, `INTO`, `TABLE`, ...) and in `public.t.column`. Elsewhere `public` is an alias like any other. |
 | `pg_catalog.lower(x)` | `lower(x)`. |
 | `CREATE TABLE` with PostgreSQL types, `SERIAL`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES`, `CHECK` | Lakeserve's types. `SERIAL` is a plain integer (`NOT NULL`, no default), `PRIMARY KEY`, of a column or of the table, makes its columns `NOT NULL`, `DEFAULT NULL` is no default, and other constraints are dropped, each with a notice. |
 | `$1`, `$2`, ... | Literals of the bound values. |
-| `INSERT ... VALUES ('2024-01-02 03:04:05+00', '10.5')` | Each quoted value cast to the type of the column it is inserted into, as PostgreSQL types it from the column. |
+| `INSERT ... VALUES ('2024-01-02 03:04:05+00', '10.5')` | Each quoted value read as a value of the column it is inserted into, as PostgreSQL types it from the column: by PostgreSQL's rules whatever Spark's ANSI mode, so text the type refuses fails (`22P02`) rather than writing NULL, a number is rounded to the column's scale and one too large for its precision fails with `22003`, `'\x...'` is bytes and `'{...}'` an array. |
 
 Spark SQL that has no PostgreSQL meaning, such as `SHOW TABLES` or `SET spark.sql.ansi.enabled =
 true`, runs as it is.
@@ -124,12 +131,13 @@ it. Where the client leaves a parameter's type to the server, the endpoint takes
 column it is compared with or inserted into (of the table or alias that qualifies it), `= ANY`
 or `<> ALL` of such a column, a cast (`$1::type` or `CAST($1 AS type)`), or `LIMIT`; otherwise it
 is `text`. A statement can name parameters `$1` to `$65535` (`42P02` otherwise), and nest
-parentheses and brackets 256 deep; deeper statements fail with `54001`.
+parentheses and brackets 256 deep; deeper statements fail with `54001`. A statement of more than
+4,000,000 tokens fails with `54000`; split such a bulk `INSERT`.
 
 Statements fail with `0A000` (feature not supported) for what Lakeserve has no equivalent of:
 the `RETURNING` clause, `INSERT ... ON CONFLICT` (use `MERGE INTO`), `SELECT ... FOR UPDATE`, `CREATE INDEX`,
 sequences, triggers, user-defined types, roles, `GRANT`, PL/pgSQL (`DO`, `CREATE FUNCTION ...
-LANGUAGE`), temporary tables (use `CREATE TEMPORARY VIEW`), cursors (`DECLARE`), `LISTEN` and
+LANGUAGE`), temporary tables, `LOCAL` and `GLOBAL` ones included (use `CREATE TEMPORARY VIEW`), cursors (`DECLARE`), `LISTEN` and
 `NOTIFY`, `COPY`, `PREPARE` and `EXECUTE` in SQL (drivers' prepared statements work),
 two-phase commit and the function call protocol.
 
@@ -159,7 +167,8 @@ PostgreSQL's does.
 | `BEGIN READ ONLY`, `SET TRANSACTION READ ONLY`, `default_transaction_read_only = on` | Writes fail with `25006`, as in PostgreSQL. |
 | `ISOLATION LEVEL READ COMMITTED` (or `READ UNCOMMITTED`) | Accepted: each statement reads what has committed when it starts. `REPEATABLE READ` and `SERIALIZABLE` fail with `0A000`. |
 | `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN` | End the block and start another with the same characteristics. |
-| `SAVEPOINT`, `RELEASE SAVEPOINT` | Work as in PostgreSQL, so drivers' and ORMs' nested transactions work. |
+| `SAVEPOINT`, `RELEASE SAVEPOINT` | Work as in PostgreSQL, so drivers' and ORMs' nested transactions work. A block holds at most 10,000 savepoints at once (`54000` past them). |
+| `SET TRANSACTION READ WRITE`, `SET TRANSACTION ISOLATION LEVEL` | Fail with `25001` once the block has run a query, and `READ WRITE` inside a savepoint of a read-only block, as in PostgreSQL. |
 | `ROLLBACK TO SAVEPOINT` | Clears an error and undoes the settings changed since the savepoint. If the block's write ran after the savepoint, it has committed and cannot be undone, so the command fails with `0A000`; roll back the transaction instead. |
 | `SET LOCAL` | Lasts until the transaction ends. `SET` in a block that rolls back is undone, as in PostgreSQL. |
 | `SET ROLE`, `SET SESSION AUTHORIZATION` | Only to the session's own user; any other fails with `0A000`. |
@@ -178,19 +187,23 @@ stale-data error; issue those writes as Core statements instead.
 (`client_encoding`, `DateStyle`, `extra_float_digits`, `application_name`, ...), most of which
 change nothing. Values that Lakeserve cannot honour fail with `0A000` rather than being reported,
 such as `standard_conforming_strings = off` (the endpoint always reads `'...'` strings with
-backslashes as ordinary characters) or a `DateStyle` other than ISO. `RESET` returns a setting to
+backslashes as ordinary characters) or a `DateStyle` other than ISO with month-day-year order;
+a value that a setting cannot take, such as `idle_session_timeout = 'soon'`, fails with `22023`,
+and a value longer than 64 KiB fails. `client_encoding` must name UTF8, compared by letters and
+digits alone as PostgreSQL compares it, so `'utf-8'` with its quotes is UTF8. `RESET` returns a setting to
 the value the client connected with, as in PostgreSQL. `RESET ALL` resets every setting;
 `DISCARD ALL` also replaces the session in Lakeserve, dropping its temporary views, Spark settings
 and prepared statements, and returns to the database the connection started in. `DISCARD TEMP`
-fails with `0A000`. These change behaviour:
+fails with `0A000`, as does `RESET` without a name, which in Spark would reset its settings and
+the session's time zone with them. These change behaviour:
 
 | Setting | Effect |
 |---|---|
-| `TimeZone` | The session's time zone (`spark.sql.session.timeZone`), and the zone `timestamptz` values are written in. |
+| `TimeZone` | The session's time zone (`spark.sql.session.timeZone`), and the zone `timestamptz` values are written in. A connection starts in the server's time zone, as a Lakeserve session does, and `SET spark.sql.session.timeZone = ...` sets `TimeZone`, so that the two always agree. |
 | `statement_timeout` | Cancels a statement that runs longer, with `57014`, including the planning of a `Parse` or `Describe`. `0` turns it off. |
 | `idle_in_transaction_session_timeout` | Closes a connection that waits longer than this inside a transaction block, with `25P03`. `0` (the default) turns it off. |
 | `idle_session_timeout` | Closes a connection that waits longer than this outside a transaction block, with `57P05`. `0` (the default) turns it off. |
-| `search_path` | Its first schema other than `public` and `pg_catalog` becomes the current database; a path without one, and `RESET search_path`, return to the database the connection started in. If the database does not exist, the setting keeps its value. |
+| `search_path` | Its first schema other than `public` and `pg_catalog` becomes the current database; a path without one, and `RESET search_path`, return to the database the connection started in. If the database does not exist, the setting keeps its value. A quoted name keeps its commas and case, `"east, west"` being one name, as `SHOW search_path` writes it back. |
 
 ### Cancellation
 
@@ -243,7 +256,10 @@ decimals carries its elements' type modifier. A text value that holds a NUL char
 outside PostgreSQL's range fails with `22008` in both formats.
 
 Parameters of every type above are decoded to a value of that type in both formats, so a text
-`interval` parameter is an `interval`, never `text`. A `timestamptz` parameter written without an
+`interval` parameter is an `interval`, never `text`; its months, days and time stay apart, so
+`1 day` and `24 hours` differ across a change of clocks, and one whose time exceeds Lakeserve's
+2,562,047 hours fails with `22015`. An array parameter or literal holds at most 1,048,576
+elements (`54000`). A `timestamptz` parameter written without an
 offset is of the session's `TimeZone`; a local time that a change of clocks skips takes the offset
 before the change, and one that occurs twice the offset after it, as PostgreSQL reads them. What
 Lakeserve cannot hold fails rather than changing its value: `numeric` `NaN` and infinities, dates
