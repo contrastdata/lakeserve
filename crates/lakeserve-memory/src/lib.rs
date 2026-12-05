@@ -14,11 +14,16 @@
 //! query hands to another runtime or thread works for the query: [`Tracked::inheriting`] and
 //! [`inheriting`].
 //!
+//! The parts of the server that are not queries, such as ingest, maintenance and the caches of
+//! decoded metadata, count what they hold the same way, each in an [`Area`] of its own:
+//! [`in_area`], [`InArea`] and [`AreaHeld`].
+//!
 //! The counts serve the memory governor, which admits growth against them, wakes when the server
 //! crosses its levels, holds back scans' fetches through the [`ScanGate`] past the budget and
 //! cancels the largest query past the hard limit.
 
 mod allocator;
+mod area;
 mod charged;
 mod gate;
 #[cfg(feature = "mimalloc")]
@@ -30,6 +35,7 @@ mod tracked;
 mod tracker;
 
 pub use allocator::{FLUSH_BYTES, TrackingAllocator};
+pub use area::{Area, AreaHeld, InArea, current_area, in_area, measured};
 pub use charged::{Charged, Shared};
 pub use gate::{GatePermit, ScanGate};
 pub use query::{MemoryExceeded, QueryMemory};

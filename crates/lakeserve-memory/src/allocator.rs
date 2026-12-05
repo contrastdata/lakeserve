@@ -10,6 +10,7 @@ use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::ptr;
 
+use crate::area::Area;
 use crate::query::QueryMemory;
 use crate::tracker::ServerMemory;
 
@@ -40,6 +41,9 @@ thread_local! {
     static SCOPED: Cell<isize> = const { Cell::new(0) };
     /// The query whose work the thread polls, or null.
     static SCOPE: Cell<*const QueryMemory> = const { Cell::new(ptr::null()) };
+    /// The part of the server the thread works for outside any query: an [`Area`]'s index, or
+    /// [`Area::NONE`].
+    static AREA: Cell<u8> = const { Cell::new(Area::NONE) };
     static STATE: Cell<ThreadState> = const { Cell::new(ThreadState::New) };
     static EXIT: ReportOnExit = const { ReportOnExit(Cell::new(None)) };
 }
@@ -135,7 +139,7 @@ fn record(server: &'static ServerMemory, delta: isize) {
 }
 
 /// Reports `pending` bytes to the server, and what the thread holds back for its scope to the
-/// query; arranges for the thread to report when it exits, the first time.
+/// query, or else to its area; arranges for the thread to report when it exits, the first time.
 #[cold]
 #[inline(never)]
 fn flush(server: &'static ServerMemory, pending: isize) {
@@ -145,6 +149,8 @@ fn flush(server: &'static ServerMemory, pending: isize) {
         // SAFETY: the scope is set only inside `in_scope`, which borrows the query's `Arc` on
         // this thread until it restores the scope before.
         unsafe { &*scope }.allocated().add(SCOPED.replace(0));
+    } else if let Some(area) = Area::from_index(AREA.get()) {
+        area.allocated().add(SCOPED.replace(0));
     }
     if STATE.get() == ThreadState::New {
         // Registering the destructor may allocate: in the meantime, the thread reports at once
@@ -160,15 +166,40 @@ fn flush(server: &'static ServerMemory, pending: isize) {
 }
 
 /// Makes `scope` the query this thread works for; returns the one before. What the thread
-/// allocated for the query before goes to it first.
+/// allocated for the query before, or for its area outside any query, goes to it first.
 pub(crate) fn exchange_scope(scope: *const QueryMemory) -> *const QueryMemory {
     let previous = SCOPE.replace(scope);
     let scoped = SCOPED.replace(0);
-    if !previous.is_null() && scoped != 0 {
-        // SAFETY: see `flush`; the caller is about to leave or enter within `previous`'s scope.
-        unsafe { &*previous }.allocated().add(scoped);
+    if scoped != 0 {
+        if !previous.is_null() {
+            // SAFETY: see `flush`; the caller is about to leave or enter within `previous`'s
+            // scope.
+            unsafe { &*previous }.allocated().add(scoped);
+        } else if let Some(area) = Area::from_index(AREA.get()) {
+            area.allocated().add(scoped);
+        }
     }
     previous
+}
+
+/// Makes the area of `index` the one this thread works for outside any query; returns the index
+/// of the one before. Outside any query, what the thread allocated for the area before goes to
+/// it first.
+pub(crate) fn exchange_area(index: u8) -> u8 {
+    if SCOPE.get().is_null() {
+        let scoped = SCOPED.replace(0);
+        if scoped != 0
+            && let Some(area) = Area::from_index(AREA.get())
+        {
+            area.allocated().add(scoped);
+        }
+    }
+    AREA.replace(index)
+}
+
+/// The index of the area this thread works for outside any query.
+pub(crate) fn area_index() -> u8 {
+    AREA.get()
 }
 
 /// The query this thread works for, or null.
