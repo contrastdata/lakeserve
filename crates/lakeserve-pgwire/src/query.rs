@@ -934,7 +934,12 @@ impl Binder<'_> {
             if fetch.percent {
                 return Err(unsupported("FETCH ... PERCENT"));
             }
-            if query.limit_clause.is_some() {
+            // `OFFSET n ROWS FETCH FIRST m ROWS ONLY` is one limit and its offset.
+            if matches!(
+                &query.limit_clause,
+                Some(LimitClause::LimitOffset { limit: Some(_), .. })
+                    | Some(LimitClause::OffsetCommaLimit { .. })
+            ) {
                 return Err(PgError::syntax("multiple LIMIT clauses not allowed"));
             }
         }
@@ -9033,6 +9038,21 @@ mod tests {
         let unions = |n: usize| vec!["SELECT id FROM t"; n].join(" UNION ALL ");
         assert_eq!(rows(&format!("SELECT count(*) FROM ({}) u", unions(500)), &[]).len(), 1);
         assert_eq!(error(&unions(5000)), "54001");
+    }
+
+    #[test]
+    fn an_offset_goes_with_fetch_first() {
+        assert_eq!(
+            rows(
+                "SELECT id FROM t ORDER BY id OFFSET 1 ROWS FETCH NEXT 1 ROW ONLY",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)]]
+        );
+        assert_eq!(
+            error("SELECT id FROM t LIMIT 1 FETCH FIRST 1 ROW ONLY"),
+            code::SYNTAX_ERROR
+        );
     }
 
     #[test]
