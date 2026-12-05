@@ -291,7 +291,10 @@ struct Fixture {
 /// The table, which has a current snapshot if `with_snapshot`, and retries a commit `retries`
 /// times.
 async fn table(with_snapshot: bool, retries: u32) -> Fixture {
-    let properties = table_properties(retries);
+    table_with_properties(with_snapshot, table_properties(retries)).await
+}
+
+async fn table_with_properties(with_snapshot: bool, properties: Vec<(String, String)>) -> Fixture {
     let table_url = Url::parse(TABLE).expect("table URL");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let store_ctx = StoreContext::new(Arc::clone(&store), &table_url).expect("store context");
@@ -794,14 +797,22 @@ async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() 
 /// Local commit overhead when a first-snapshot pointer swap exhausts its retries.
 /// Run with `cargo test --profile fast-release -p lakeserve-iceberg
 /// first_snapshot_cas_conflict_benchmark -- --ignored --nocapture --test-threads=1`.
+/// `COMMIT_BENCH_DEFAULTS=1` uses default retries and backoff (one commit); otherwise it
+/// measures 100 commits with retries disabled.
 #[tokio::test]
 #[ignore = "local commit benchmark"]
 #[expect(clippy::print_stdout)]
 async fn first_snapshot_cas_conflict_benchmark() {
-    let iterations = 100;
+    let defaults = std::env::var("COMMIT_BENCH_DEFAULTS").is_ok_and(|value| value == "1");
+    let iterations = if defaults { 1 } else { 100 };
     let mut elapsed = std::time::Duration::ZERO;
     for _ in 0..iterations {
-        let fixture = table(false, 0).await;
+        let fixture = if defaults {
+            table_with_properties(false, vec![("format-version".to_string(), "2".to_string())])
+                .await
+        } else {
+            table(false, 0).await
+        };
         let start = std::time::Instant::now();
         let result = refused_write(
             fixture,
@@ -815,7 +826,7 @@ async fn first_snapshot_cas_conflict_benchmark() {
         .await;
         elapsed += start.elapsed();
         let (kept, error, attempts) = std::hint::black_box(result);
-        assert!(kept && error.is_some() && attempts == 1);
+        assert!(kept && error.is_some() && attempts == if defaults { 5 } else { 1 });
     }
     println!(
         "{}",
