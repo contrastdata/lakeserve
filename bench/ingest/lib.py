@@ -85,9 +85,13 @@ class Server:
 
     # Queries -------------------------------------------------------------------------------
     def query(self, sql: str, timeout: float = 600.0) -> list[list]:
-        """Runs sql and returns its rows as lists of strings (None for NULL)."""
+        """Runs sql and returns its rows as lists of strings (None for NULL). Lakeserve queries of
+        one thread share a session (a sessionless request makes a new one each time)."""
         if self.engine == "ls":
-            status, body = http(f"{self.url}/v1/query", json.dumps({"sql": sql}).encode(), timeout)
+            import uuid
+            key = threading.get_ident()
+            session = self.extra.setdefault("sessions", {}).setdefault(key, str(uuid.uuid4()))
+            status, body = http(f"{self.url}/v1/query", json.dumps({"sql": sql, "session": session}).encode(), timeout)
             value = json.loads(body or b"{}")
             if status != 200:
                 raise RuntimeError(f"lakeserve {status}: {value.get('error', body[:500])}")
@@ -221,7 +225,7 @@ def start_clickhouse(data_dir: Path, label: str, log_dir: Path | None = None) ->
 
 
 # Load generator ----------------------------------------------------------------------------
-def gen(args: list[str], out: Path, log: Path | None = None) -> list[dict]:
+def gen(args: list[str], out: Path, log: Path | None = None, holder: list | None = None) -> list[dict]:
     """Runs the load generator on the generator CPUs; returns its JSON lines."""
     out.parent.mkdir(parents=True, exist_ok=True)
     before = out.read_text().count("\n") if out.exists() else 0
@@ -231,7 +235,10 @@ def gen(args: list[str], out: Path, log: Path | None = None) -> list[dict]:
     with open(log or out.with_suffix(".gen.log"), "ab") as f:
         f.write(("$ " + " ".join(cmd) + "\n").encode())
         f.flush()
-        r = subprocess.run(cmd, stdout=f, stderr=f, env=dict(os.environ, TOKIO_WORKER_THREADS="4"))
+        r = subprocess.Popen(cmd, stdout=f, stderr=f, env=dict(os.environ, TOKIO_WORKER_THREADS="4"))
+        if holder is not None:
+            holder.append(r)
+        r.wait()
     ru1 = resource.getrusage(resource.RUSAGE_CHILDREN)
     gen_cpu = (ru1.ru_utime - ru0.ru_utime) + (ru1.ru_stime - ru0.ru_stime)
     lines = out.read_text().splitlines()[before:]

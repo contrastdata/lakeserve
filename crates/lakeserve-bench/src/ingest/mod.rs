@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hdrhistogram::Histogram;
 
 use self::data::{Corpus, Rng, SpanGen, Sums, Width, mix, ndjson_row, sql_row};
-use self::target::{SendOutcome, Target, TargetKind};
+use self::target::{Conn, SendOutcome, Target, TargetKind};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum WidthArg {
@@ -355,7 +355,7 @@ impl Shared {
     }
 
     /// Sends one chunk with retries; returns whether it was acknowledged.
-    async fn send_chunk(&self, client: &reqwest::Client, chunk: &Chunk) -> bool {
+    async fn send_chunk(&self, client: &Conn, chunk: &Chunk) -> bool {
         let mut attempts = 0;
         loop {
             match self.target.send(client, chunk.body.clone()).await {
@@ -424,7 +424,7 @@ impl Shared {
     }
 
     /// Sends one batch; returns the time it took or None if any part failed.
-    async fn send_batch(&self, client: &reqwest::Client, first: u64, rows: u64, width: WidthArg) -> bool {
+    async fn send_batch(&self, client: &Conn, first: u64, rows: u64, width: WidthArg) -> bool {
         let chunks = build_batch(
             &self.generator,
             self.target.kind,
@@ -443,7 +443,7 @@ impl Shared {
 }
 
 async fn closed_client(shared: Arc<Shared>) -> Result<(), reqwest::Error> {
-    let client = Target::client()?;
+    let client = Conn::new()?;
     while !shared.stop.load(Ordering::Relaxed) {
         let Some((first, rows)) = shared.take_rows(shared.args.batch as u64) else {
             break;
@@ -464,7 +464,7 @@ async fn open_client(
     queue: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Instant>>>,
     taken: Arc<AtomicU64>,
 ) -> Result<(), reqwest::Error> {
-    let client = Target::client()?;
+    let client = Conn::new()?;
     loop {
         let due = {
             let mut q = queue.lock().await;
@@ -488,7 +488,7 @@ async fn open_client(
 }
 
 async fn fuzz_client(shared: Arc<Shared>, id: usize, generation: u64) -> Result<(), reqwest::Error> {
-    let client = Target::client()?;
+    let client = Conn::new()?;
     let mut rng = Rng::new(mix(shared.args.seed ^ mix(id as u64) ^ mix(generation << 20)));
     while !shared.stop.load(Ordering::Relaxed) && id < shared.fuzz_target_clients.load(Ordering::Relaxed) {
         let batch = rng.log_uniform(1, shared.args.fuzz_max_batch);
@@ -524,7 +524,7 @@ async fn fuzz_client(shared: Arc<Shared>, id: usize, generation: u64) -> Result<
 }
 
 async fn prober(shared: Arc<Shared>) -> Result<(), reqwest::Error> {
-    let client = Target::client()?;
+    let client = Conn::new()?;
     let run = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64) & 0xffff_ffff;
     let interval = Duration::from_millis(shared.args.probe_interval_ms);
     let poll = Duration::from_millis(shared.args.probe_poll_ms);
@@ -666,6 +666,16 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
         args,
     });
     let started_epoch = now_epoch();
+    {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                term.recv().await;
+                eprintln!("SIGTERM: finishing");
+                shared.stop.store(true, Ordering::Relaxed);
+            }
+        });
+    }
     let probe = (shared.args.probe_interval_ms > 0).then(|| tokio::spawn(prober(Arc::clone(&shared))));
     match mode {
         Mode::Closed => {
@@ -726,7 +736,10 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = take(&shared.window);
                     shared.measuring.store(true, Ordering::Relaxed);
                 }
-                while sent < total && shared.next_index.load(Ordering::Relaxed) < end_index {
+                while sent < total
+                    && shared.next_index.load(Ordering::Relaxed) < end_index
+                    && !shared.stop.load(Ordering::Relaxed)
+                {
                     ticker.tick().await;
                     let due_now = ((start.elapsed().as_secs_f64() / per_request).floor() as u64 + 1).min(total);
                     while sent < due_now {
@@ -757,7 +770,7 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
                     o.write(&line)?;
                 }
                 let short = stats.rows_per_s() < 0.9 * rate_v;
-                if overloaded || short || p99 > shared.args.stop_p99_ms || failed_share > shared.args.stop_error_share {
+                if shared.stop.load(Ordering::Relaxed) || overloaded || short || p99 > shared.args.stop_p99_ms || failed_share > shared.args.stop_error_share {
                     eprintln!("stopping the ramp after {rate_v} rows/s: overloaded={overloaded} short={short} p99={p99:.1} ms failed={failed_share:.4}");
                     break;
                 }
@@ -785,7 +798,7 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
             let mut phase_left = 0u32;
             let mut phase = 0u8;
             let deadline = Instant::now() + Duration::from_secs_f64(shared.args.duration);
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !shared.stop.load(Ordering::Relaxed) {
                 if phase_left == 0 {
                     let roll = rng.below(100);
                     if roll < 6 {

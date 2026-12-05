@@ -112,11 +112,18 @@ class Background:
         self.args, self.out = args, out
         self.lines: list[dict] = []
         self.error: str | None = None
+        self.procs: list = []
         self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def stop(self) -> None:
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+        self.thread.join()
 
     def run(self) -> None:
         try:
-            self.lines = lib.gen(self.args, self.out)
+            self.lines = lib.gen(self.args, self.out, holder=self.procs)
         except Exception as e:
             self.error = str(e)
 
@@ -208,8 +215,7 @@ class Run:
                                            "--rates", str(int(DENSITY)), "--duration", "100000",
                                            "--report-every", "0", "--label", f"during-{label}"]),
                             self.out / "gen.jsonl")
-            # A bounded run: stop it by duration instead of signals.
-            bg.args[bg.args.index("--duration") + 1] = "600"
+            bg.args[bg.args.index("--duration") + 1] = "3600"
             bg.thread.start()
             time.sleep(20)
         anchor = self.anchor()
@@ -237,7 +243,7 @@ class Run:
                         table_rows_approx=self.next_index)
             log(f"[{self.name}] {label} {name}: median {statistics.median(times) if times else None} min {min(times) if times else None} errors {len(errors)}")
         if bg:
-            bg.thread.join()
+            bg.stop()
             self.account(bg.summary())
             if bg.error:
                 self.event("generator_error", error=bg.error)
@@ -283,7 +289,7 @@ def run_small(a, config: str) -> None:
     r.start()
     assert r.server
     r.server.create_table()
-    s = r.load(1_000_000, "load-1M")
+    s = r.load(a.small_rows, "load-1M")
     r.event("loaded", rows_per_s=s["rows_per_s"], seconds=s["seconds"], errors=s["errors"])
     r.suite("1M-during", a.reps, during=True)
     r.check("after-1M")
@@ -312,7 +318,7 @@ def run_steady(a, config: str) -> None:
     r.check("after-steady")
     r.settle_sample(sampler, a.settle_minutes)
     if a.steady_q3:
-        s = r.load(max(0, 10_000_000 - r.next_index), "load-to-10M")
+        s = r.load(max(0, a.mid_rows - r.next_index), "load-to-10M")
         r.event("loaded_10M", rows_per_s=s["rows_per_s"], seconds=s["seconds"], errors=s["errors"], sample=sampler.sample())
         r.suite("10M-during", a.reps, during=True)
         r.check("after-10M")
@@ -356,6 +362,8 @@ def main() -> None:
     p.add_argument("--steady-seconds", type=float, default=3600)
     p.add_argument("--settle-minutes", type=float, default=11)
     p.add_argument("--large-rows", type=int, default=100_000_000)
+    p.add_argument("--small-rows", type=int, default=1_000_000)
+    p.add_argument("--mid-rows", type=int, default=10_000_000)
     p.add_argument("--steady-q3", action=argparse.BooleanOptionalAction, default=True)
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)

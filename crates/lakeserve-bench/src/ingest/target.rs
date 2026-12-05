@@ -29,6 +29,20 @@ pub struct Target {
     timeout: Duration,
 }
 
+/// One client connection. Lakeserve requests name a session of their own, so that a client does
+/// not create a session per request (a server keeps a used session for a minute and holds at
+/// most 1,024).
+pub struct Conn {
+    pub http: reqwest::Client,
+    pub session: String,
+}
+
+impl Conn {
+    pub fn new() -> reqwest::Result<Self> {
+        Ok(Self { http: Target::client()?, session: uuid::Uuid::new_v4().to_string() })
+    }
+}
+
 pub enum SendOutcome {
     /// Acknowledged: `published` is false for a `202`.
     Ack { published: bool },
@@ -79,7 +93,16 @@ impl Target {
     }
 
     /// Sends a body built by `crate::ingest::Batch`.
-    pub async fn send(&self, client: &reqwest::Client, body: bytes::Bytes) -> SendOutcome {
+    pub async fn send(&self, conn: &Conn, body: bytes::Bytes) -> SendOutcome {
+        let client = &conn.http;
+        let body = if self.kind == TargetKind::LsInsert && body.first() == Some(&b'{') {
+            let mut with_session = Vec::with_capacity(body.len() + 64);
+            with_session.extend_from_slice(format!("{{\"session\":\"{}\",", conn.session).as_bytes());
+            with_session.extend_from_slice(&body[1..]);
+            bytes::Bytes::from(with_session)
+        } else {
+            body
+        };
         let request = client.post(self.insert_url()).timeout(self.timeout).body(body);
         let request = match self.kind {
             TargetKind::LsInsert => request.header("content-type", "application/json"),
@@ -133,7 +156,8 @@ impl Target {
     }
 
     /// Runs `sql` and returns the first column of the first row as text.
-    pub async fn scalar(&self, client: &reqwest::Client, sql: &str) -> Result<String, String> {
+    pub async fn scalar(&self, conn: &Conn, sql: &str) -> Result<String, String> {
+        let client = &conn.http;
         if self.kind.is_clickhouse() {
             let response = client
                 .post(format!("{}/", self.base))
@@ -149,7 +173,7 @@ impl Target {
             }
             Ok(text.lines().next().unwrap_or_default().to_string())
         } else {
-            let body = serde_json::json!({ "sql": sql }).to_string();
+            let body = serde_json::json!({ "sql": sql, "session": conn.session }).to_string();
             let response = client
                 .post(format!("{}/v1/query", self.base))
                 .timeout(self.timeout)
