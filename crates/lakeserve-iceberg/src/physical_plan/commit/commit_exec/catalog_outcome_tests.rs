@@ -561,6 +561,7 @@ async fn a_refused_staged_create_deletes_its_files_only_when_the_table_lacks_its
 
 #[tokio::test]
 async fn catalog_retries_never_discover_metadata_from_storage() {
+    let mut failures = Vec::new();
     for (pointer, commit) in [
         (
             MetadataPointerAuthority::IcebergRest,
@@ -625,13 +626,20 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                     };
                     let unknown = !outcome_answer.tells()
                         && (!retries || retry_answer != AfterRefusal::Answers);
-                    assert_eq!(
-                        (attempts, kept, may_have_committed(&error)),
-                        (expected_attempts, unknown, unknown),
-                        "catalog retry must keep pointer authority: {commit:?}, with a snapshot: {with_snapshot}, outcome: {outcome_answer:?}, retry: {retry_answer:?}: {error}"
-                    );
+                    let actual = (attempts, kept, may_have_committed(&error));
+                    let expected = (expected_attempts, unknown, unknown);
+                    if actual != expected {
+                        failures.push(format!(
+                            "{commit:?}, with a snapshot: {with_snapshot}, outcome: {outcome_answer:?}, \
+                             retry: {retry_answer:?}: {actual:?} != {expected:?}: {error}"
+                        ));
+                    }
                 }
             }
         }
     }
+    assert!(
+        failures.is_empty(),
+        "catalog retry must keep pointer authority: {failures:#?}"
+    );
 }
