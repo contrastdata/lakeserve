@@ -2241,6 +2241,9 @@ impl Connection {
             return Ok(false);
         }
         if portal.running.is_none() {
+            if matches!(statement.kind, Kind::Catalog | Kind::Lakeserve) {
+                self.settings.statement_ran();
+            }
             let running = match &statement.kind {
                 Kind::Empty => {
                     self.out.empty_query_response();
@@ -2611,7 +2614,7 @@ impl Connection {
                     format!("{tag} can only be used in transaction blocks"),
                 ));
             }
-            SessionCommand::Savepoint(name) => self.settings.savepoint(name, self.wrote),
+            SessionCommand::Savepoint(name) => self.settings.savepoint(name, self.wrote)?,
             SessionCommand::Release(name) => self.settings.release(name)?,
             SessionCommand::RollbackTo(name) => {
                 let changes = self.settings.rollback_to(name, self.wrote)?;
