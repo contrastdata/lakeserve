@@ -46,12 +46,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tonic::{Code, Status};
 use tonic_types::StatusExt;
 use uuid::Uuid;
 
 use crate::auth::{Authenticator, Verdict, presented, too_many_attempts};
+use crate::entrypoint::EndpointShutdown;
 use crate::server::SparkConnectServer;
 use crate::spark::connect::data_type::Kind;
 use crate::spark::connect::execute_plan_response::{ResponseType, SqlCommandResult};
@@ -306,27 +308,47 @@ fn refusal(
     None
 }
 
-/// Serves HTTP on `endpoint` until it fails, to clients with the password of `authenticator` if
-/// there is one.
+/// Serves HTTP on `endpoint` until its listener fails or the server stops, to clients with the
+/// password of `authenticator` if there is one. Told to stop, it closes its listener, and each
+/// connection closes once its request in flight, if any, has its response; the connections still
+/// open once the server closes are dropped, and waited for.
 pub(crate) async fn serve_http(
     endpoint: HttpEndpoint,
     server: Arc<SparkConnectServer>,
     authenticator: Option<Arc<Authenticator>>,
-) -> std::io::Result<()> {
+    shutdown: EndpointShutdown,
+) {
     let HttpEndpoint {
         listener,
         allowed_hosts,
         contrast_link,
     } = endpoint;
-    info!("HTTP endpoint listening on {}", listener.local_addr()?);
+    if let Ok(address) = listener.local_addr() {
+        info!("HTTP endpoint listening on {address}");
+    }
     let allowed_hosts = Arc::new(allowed_hosts);
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut tasks = JoinSet::new();
     loop {
-        let connection = Arc::clone(&connections)
-            .acquire_owned()
-            .await
-            .map_err(std::io::Error::other)?;
-        let (stream, peer) = listener.accept().await?;
+        let accept = async {
+            let connection = Arc::clone(&connections)
+                .acquire_owned()
+                .await
+                .map_err(std::io::Error::other)?;
+            let (stream, peer) = listener.accept().await?;
+            Ok::<_, std::io::Error>((connection, stream, peer))
+        };
+        let (connection, stream, peer) = tokio::select! {
+            accepted = accept => match accepted {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    log::error!("the HTTP endpoint stopped: {e}");
+                    break;
+                }
+            },
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            () = shutdown.stopping.cancelled() => break,
+        };
         // As on the Spark Connect listener: a small response written in pieces is not held
         // back for the client's delayed acknowledgement of the previous one.
         if let Err(e) = stream.set_nodelay(true) {
@@ -335,7 +357,8 @@ pub(crate) async fn serve_http(
         let server = Arc::clone(&server);
         let authenticator = authenticator.clone();
         let allowed_hosts = Arc::clone(&allowed_hosts);
-        tokio::spawn(async move {
+        let stopping = shutdown.stopping.clone();
+        tasks.spawn(async move {
             let service = service_fn(move |request: Request<Incoming>| {
                 let server = Arc::clone(&server);
                 let authenticator = authenticator.clone();
@@ -363,15 +386,29 @@ pub(crate) async fn serve_http(
                     Ok::<_, Infallible>(response)
                 }
             });
-            if let Err(e) = http1_builder()
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
+            let serving = http1_builder().serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(serving);
+            let served = tokio::select! {
+                served = serving.as_mut() => served,
+                () = stopping.cancelled() => {
+                    serving.as_mut().graceful_shutdown();
+                    serving.await
+                }
+            };
+            if let Err(e) = served {
                 warn!("HTTP connection failed: {e}");
             }
             drop(connection);
         });
     }
+    drop(listener);
+    // The connections finish their requests while the server lets executions run, and those
+    // still open once it closes are dropped.
+    tokio::select! {
+        () = async { while tasks.join_next().await.is_some() {} } => {}
+        () = shutdown.closing.cancelled() => tasks.abort_all(),
+    }
+    while tasks.join_next().await.is_some() {}
 }
 
 /// The password that `request` presents in `Authorization`.

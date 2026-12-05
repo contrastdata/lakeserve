@@ -306,5 +306,6 @@ with the default `mimalloc` feature. mimalloc reads its other `MIMALLOC_` option
 
 On SIGINT or SIGTERM, a server stops accepting connections on every endpoint and lets running
 executions continue for `spark.shutdown_grace_secs` (5 seconds), whether Spark Connect, HTTP or
-PostgreSQL started them. It then interrupts the rest, closes PostgreSQL connections, and waits up
-to 10 more seconds for failed writes to clean up before exiting.
+PostgreSQL started them. Idle HTTP connections close at once, and the others as soon as their
+request is answered. It then interrupts the rest, closes PostgreSQL and HTTP connections, and waits
+up to 10 more seconds for failed writes to clean up before exiting.

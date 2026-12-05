@@ -128,21 +128,13 @@ where
     ));
     // The executions that run while the server stops, whatever endpoint started them.
     let executions = server.executions().clone();
+    // Told to stop, the HTTP endpoint closes its listener; the requests it is serving go on, and
+    // its connections close as the other endpoints' do.
     let http = http.map(|endpoint| {
         let server = Arc::clone(&server);
         let authenticator = authenticator.clone();
-        let stopping = shutdown.stopping.clone();
-        // Told to stop, it closes its listener; the requests it is serving go on.
-        tokio::spawn(async move {
-            tokio::select! {
-                served = serve_http(endpoint, server, authenticator) => {
-                    if let Err(e) = served {
-                        log::error!("the HTTP endpoint stopped: {e}");
-                    }
-                }
-                () = stopping.cancelled() => {}
-            }
-        })
+        let shutdown = shutdown.clone();
+        tokio::spawn(serve_http(endpoint, server, authenticator, shutdown))
     });
     let mut endpoints = endpoints
         .into_iter()
@@ -153,6 +145,7 @@ where
                 shutdown.clone(),
             ))
         })
+        .chain(http)
         .collect::<Vec<_>>();
     let result = {
         let service = SparkConnectServiceServer::from_arc(server)
@@ -229,9 +222,6 @@ where
         };
         result.map_err(|e| std::io::Error::other(e.to_string()))
     };
-    if let Some(http) = http {
-        http.abort();
-    }
     // The other endpoints close their connections, and are waited for.
     shutdown.closing.cancel();
     let joined = tokio::time::timeout(
