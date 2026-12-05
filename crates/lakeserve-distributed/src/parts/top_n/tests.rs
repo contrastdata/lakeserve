@@ -10,7 +10,7 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::object_store::memory::InMemory;
 use datafusion::object_store::path::Path;
 use datafusion::object_store::{ObjectStore, ObjectStoreExt};
-use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -687,4 +687,81 @@ async fn a_file_column_of_another_field_id_has_no_bounds_for_the_table_s() {
     assert!(pages(field("a", 1).with_data_type(DataType::Utf8)).is_empty());
     // A table column the file does not have.
     assert!(pages(field("c", 3)).is_empty());
+}
+
+#[tokio::test]
+async fn a_file_column_stored_narrower_has_bounds_in_the_table_s_type() {
+    use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, StringArray};
+    use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
+    use datafusion::parquet::file::metadata::PageIndexPolicy;
+    // As Snowflake writes an Iceberg table: `NUMBER` keys of `decimal(38, 0)` in the fewest
+    // digits their values take, after a column the table places later, under other names.
+    let with_id = |field: Field, id: u32| {
+        field.with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )]))
+    };
+    let comment: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..1_000).map(|i| format!("a comment longer than sixteen bytes {i}")),
+    ));
+    let key: ArrayRef = Arc::new(
+        Decimal128Array::from_iter_values(1_000..2_000)
+            .with_precision_and_scale(8, 0)
+            .unwrap(),
+    );
+    let count: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1_000));
+    let schema = Arc::new(Schema::new(vec![
+        with_id(Field::new("O_COMMENT", DataType::Utf8, false), 9),
+        with_id(Field::new("O_ORDERKEY", key.data_type().clone(), false), 1),
+        with_id(Field::new("O_COUNT", DataType::Int32, false), 2),
+    ]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![comment, key, count]).unwrap();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let store = InMemory::new();
+    let path = Path::from("snowflake.parquet");
+    store.put(&path, bytes.into()).await.unwrap();
+    let object = store.head(&path).await.unwrap();
+    let footer = DFParquetMetadata::new(&store, &object)
+        .with_page_index_policy(Some(PageIndexPolicy::Optional))
+        .fetch_metadata()
+        .await
+        .unwrap();
+    let rows = vec![(0, std::iter::once(0..1_000).collect())];
+    let row_groups = HashSet::from([0]);
+    let bounds = |field: Field| {
+        let pages = ColumnPages::of_file(&footer, &Schema::new(vec![field]), &[0], &row_groups);
+        let statistics = pages.first()?.bounds(&rows)?;
+        Some((
+            statistics.min_value.get_value()?.clone(),
+            statistics.max_value.get_value()?.clone(),
+        ))
+    };
+    let key = with_id(
+        Field::new("o_orderkey", DataType::Decimal128(38, 0), false),
+        1,
+    );
+    assert_eq!(
+        bounds(key),
+        Some((
+            ScalarValue::Decimal128(Some(1_000), 38, 0),
+            ScalarValue::Decimal128(Some(1_999), 38, 0)
+        ))
+    );
+    let count = with_id(Field::new("o_count", DataType::Int64, false), 2);
+    assert_eq!(
+        bounds(count),
+        Some((ScalarValue::Int64(Some(0)), ScalarValue::Int64(Some(999))))
+    );
+    // Narrowing, or a cast that need not keep the order, gives no bounds.
+    let narrower = with_id(
+        Field::new("o_orderkey", DataType::Decimal128(4, 0), false),
+        1,
+    );
+    assert_eq!(bounds(narrower), None);
+    let text = with_id(Field::new("o_count", DataType::Utf8, false), 2);
+    assert_eq!(bounds(text), None);
 }
