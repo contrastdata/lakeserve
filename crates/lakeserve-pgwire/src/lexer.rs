@@ -342,12 +342,24 @@ fn unterminated(what: &str, start: usize) -> PgError {
     PgError::syntax(format!("unterminated {what} at position {}", start + 1))
 }
 
+/// The most tokens, space and comments included, that a statement may have: what reads a
+/// statement holds a few words for each of its tokens, which must not grow without bound with
+/// the statement.
+pub(crate) const MAX_TOKENS: usize = 4_000_000;
+
 /// The tokens of `sql`, space and comments included, so that they put together give `sql`.
 pub(crate) fn tokenize(sql: &str) -> Result<Vec<Token<'_>>, PgError> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
     while i < sql.len() {
+        if tokens.len() >= MAX_TOKENS {
+            return Err(PgError::new(
+                crate::error::code::PROGRAM_LIMIT_EXCEEDED,
+                format!("statement is too long: it has more than {MAX_TOKENS} tokens"),
+            )
+            .with_hint("split a bulk INSERT into several statements"));
+        }
         let rest = &sql[i..];
         let Some(c) = rest.chars().next() else { break };
         let start = i;
