@@ -251,8 +251,8 @@ described or run.
 When the server stops (SIGINT or SIGTERM), the endpoint takes no more connections and lets the
 statements that run finish for `spark.shutdown_grace_secs`, as Spark Connect and HTTP do, including
 statements answered by the endpoint itself such as catalog queries. A connection that starts a new
-statement meanwhile is closed with `FATAL 57P01`. The server then interrupts the rest and closes
-every connection with `FATAL 57P01`. See [stopping](cli.md#stopping).
+statement meanwhile is closed with `FATAL 57P01`. The server then interrupts the rest, which fail
+with `57014`, and closes every connection with `FATAL 57P01`. See [stopping](cli.md#stopping).
 
 Failed statements are logged at `info` with their SQLSTATE and, for simple queries, their text
 (its first 1,000 characters).
