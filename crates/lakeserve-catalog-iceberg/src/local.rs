@@ -336,7 +336,7 @@ impl IcebergLocalCatalogProvider {
         let result = load_table_result(&location, &metadata)?;
         self.files
             .cache
-            .insert_table_metadata(location.clone(), Arc::new(metadata));
+            .insert_table_metadata(location.clone(), &metadata);
         self.table_states.committed(
             &Self::table_key(database, table),
             &location,
@@ -1306,17 +1306,13 @@ async fn fetch_table(
     let read = async {
         let location = table_metadata_location(table_url, file.location.as_ref())?;
         let bytes = load_metadata_file_bytes(&store, file.location.as_ref()).await?;
-        let metadata = TableMetadata::from_json(&bytes)
-            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+        let metadata = files.cache.decode_table_metadata(&location, &bytes)?;
         Ok::<_, datafusion::common::DataFusionError>((location, metadata))
     };
     let (location, metadata) = read
         .await
         .map_err(|e| FetchError::Unavailable(failed(e.to_string())))?;
     let result = load_table_result(&location, &metadata).map_err(FetchError::Failed)?;
-    files
-        .cache
-        .insert_table_metadata(location, Arc::new(metadata));
     Ok(Fetched::Loaded {
         result,
         etag: Some(tag),

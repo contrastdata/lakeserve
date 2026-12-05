@@ -64,9 +64,7 @@ pub async fn load_present_table_metadata(
         Err(error) if is_not_found(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let metadata = Arc::new(TableMetadata::from_json(&bytes).map_err(external_error)?);
-    cache.insert_table_metadata(location.to_string(), Arc::clone(&metadata));
-    Ok(Some(metadata))
+    cache.decode_table_metadata(location, &bytes).map(Some)
 }
 
 /// The error of a statement that needs the table's metadata file at `location` after later

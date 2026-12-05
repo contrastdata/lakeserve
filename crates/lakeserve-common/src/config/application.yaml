@@ -957,6 +957,17 @@
   description: How long a decoded table metadata file is kept after its last use, in seconds.
   experimental: false
 
+- key: iceberg.metadata_cache.size_limit
+  type: number
+  default: "0"
+  description: |
+    The most bytes of decoded Iceberg table metadata files the server keeps, as measured when
+    each was decoded; the least recently used goes first. `0` means a sixty-fourth of the
+    server's memory. A table that commits often writes a new metadata file each time, each of
+    them holding the table's snapshots, so the limit keeps the newest versions of the tables in
+    use rather than thousands of old ones. Not set aside from queries.
+  experimental: false
+
 - key: iceberg.snapshot_cache.max_entries
   type: number
   default: "256"
