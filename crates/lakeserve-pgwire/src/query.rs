@@ -8060,13 +8060,20 @@ impl Dec {
         }
         let digits = format!("{whole}{fraction}");
         let digits = digits.trim_start_matches('0');
-        let mut scale = fraction.len() as i64 - exponent;
+        // The precision is checked before the digits are widened by the exponent.
+        let mut scale = i64::try_from(fraction.len())
+            .ok()
+            .and_then(|f| f.checked_sub(exponent))
+            .ok_or_else(numeric_overflow)?;
         let mut digits = digits.to_string();
         if scale < 0 {
-            digits.extend(std::iter::repeat_n(
-                '0',
-                usize::try_from(-scale).unwrap_or(0),
-            ));
+            let zeros = usize::try_from(scale.unsigned_abs()).map_err(|_| numeric_overflow())?;
+            if !digits.is_empty() {
+                if digits.len().saturating_add(zeros) > DEC_DIGITS as usize {
+                    return Err(numeric_overflow());
+                }
+                digits.extend(std::iter::repeat_n('0', zeros));
+            }
             scale = 0;
         }
         if digits.len() > DEC_DIGITS as usize || scale > i64::from(DEC_DIGITS) {
@@ -8183,29 +8190,18 @@ impl Dec {
             .max(i64::from(other.scale))
             .clamp(0, 1000);
         let scale = u32::try_from(scale).map_err(|_| numeric_overflow())?;
-        // self / other = (m1 * 10^(scale + s2 - s1)) / m2 / 10^scale.
-        let shift = i64::from(scale) + i64::from(other.scale) - i64::from(self.scale);
-        let (numerator, denominator) = if shift >= 0 {
-            (
-                self.mantissa
-                    .checked_mul(pow10(
-                        u32::try_from(shift).map_err(|_| numeric_overflow())?,
-                    )?)
-                    .ok_or_else(numeric_overflow)?,
-                other.mantissa,
-            )
-        } else {
-            (
-                self.mantissa,
-                other
-                    .mantissa
-                    .checked_mul(pow10(
-                        u32::try_from(-shift).map_err(|_| numeric_overflow())?,
-                    )?)
-                    .ok_or_else(numeric_overflow)?,
-            )
-        };
-        Dec::new(divide_rounded(numerator, denominator), scale)
+        // self / other = (m1 * 10^(scale + s2 - s1)) / m2 / 10^scale, where the scale is at
+        // least s1. The numerator may be wider than the quotient, so the division is long.
+        let shift = u32::try_from(i64::from(scale) + i64::from(other.scale) - i64::from(self.scale))
+            .map_err(|_| numeric_overflow())?;
+        let quotient = long_divide(
+            self.mantissa.unsigned_abs(),
+            shift,
+            other.mantissa.unsigned_abs(),
+        )?;
+        let quotient = i128::try_from(quotient).map_err(|_| numeric_overflow())?;
+        let negative = (self.mantissa < 0) != (other.mantissa < 0);
+        Dec::new(if negative { -quotient } else { quotient }, scale)
     }
 
     /// The remainder of `self / other` truncated, as PostgreSQL's `numeric_mod`.
@@ -8293,15 +8289,50 @@ impl Dec {
     }
 }
 
-/// `n / d` rounded half away from zero.
-fn divide_rounded(n: i128, d: i128) -> i128 {
-    let q = n / d;
-    let r = n % d;
-    if 2 * r.unsigned_abs() >= d.unsigned_abs() {
-        if (n < 0) == (d < 0) { q + 1 } else { q - 1 }
-    } else {
-        q
+/// `n * 10^shift / d`, rounded half away from zero, digit by digit, so that the numerator
+/// needs not fit 128 bits; fails if the quotient has more than [`DEC_DIGITS`] digits.
+fn long_divide(n: u128, shift: u32, d: u128) -> Result<u128, PgError> {
+    let limit = 10u128.pow(DEC_DIGITS);
+    let digits = n.to_string();
+    let mut quotient: u128 = 0;
+    let mut remainder: u128 = 0;
+    let lead = digits.bytes().map(|b| u128::from(b - b'0'));
+    for digit in lead.chain(std::iter::repeat_n(0, shift as usize)) {
+        // remainder * 10 + digit, which may pass 128 bits as the remainder is below d, is
+        // at most ten times d: the digit of the quotient is how many times d fits it.
+        let (high, low) = widen_ten(remainder, digit);
+        let (mut high, mut low) = (high, low);
+        let mut q = 0u128;
+        while high > 0 || low >= d {
+            let (l, borrow) = low.overflowing_sub(d);
+            low = l;
+            high -= u128::from(borrow);
+            q += 1;
+        }
+        remainder = low;
+        quotient = quotient
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(q))
+            .filter(|v| *v < limit)
+            .ok_or_else(numeric_overflow)?;
     }
+    // `remainder` is below d, which is below 2^127, so that it doubles without overflow.
+    if 2 * remainder >= d {
+        quotient += 1;
+    }
+    if quotient >= limit {
+        return Err(numeric_overflow());
+    }
+    Ok(quotient)
+}
+
+/// `value * 10 + digit` as its high and low 128 bits.
+fn widen_ten(value: u128, digit: u128) -> (u128, u128) {
+    let mask = u128::from(u64::MAX);
+    let low = (value & mask) * 10 + digit;
+    let high = (value >> 64) * 10;
+    let (sum, carry) = (high << 64).overflowing_add(low);
+    ((high >> 64) + u128::from(carry), sum)
 }
 
 impl std::fmt::Display for Dec {
@@ -9778,6 +9809,39 @@ mod tests {
         };
         eval.sort(&mut pairs, |a, b| a.0.cmp(&b.0)).unwrap();
         assert_eq!(pairs, vec![(0, 'e'), (1, 'b'), (1, 'd'), (2, 'a'), (2, 'c')]);
+    }
+
+    #[test]
+    fn numeric_precision_and_division_are_checked_before_they_overflow() {
+        let num = |v: &str| Cell::Numeric(Dec::parse(v).unwrap());
+        assert_eq!(
+            rows(
+                "SELECT 12345678901234567890::numeric / 12345678901234567890::numeric, \
+                 99999999999999999999::numeric / 3, -7::numeric / 0.000003",
+                &[]
+            ),
+            vec![vec![
+                num("1.00000000000000000000"),
+                num("33333333333333333333"),
+                num("-2333333.333333333333"),
+            ]]
+        );
+        // An exponent that would take more digits than a value holds fails before they are
+        // written, whatever its size.
+        for text in [
+            "1e1000000000000000",
+            "1e9223372036854775807",
+            "1e-9223372036854775808",
+            "12e37",
+        ] {
+            assert_eq!(
+                Dec::parse(text).unwrap_err().code,
+                code::NUMERIC_VALUE_OUT_OF_RANGE,
+                "{text}"
+            );
+        }
+        assert_eq!(Dec::parse("1e37").unwrap(), Dec::parse(&format!("1{}", "0".repeat(37))).unwrap());
+        assert_eq!(Dec::parse("0e100").unwrap(), Dec::from_int(0));
     }
 
     #[test]
