@@ -392,7 +392,7 @@ answered by the endpoint from Lakeserve's catalog, with PostgreSQL's columns:
   `pg_aggregate`, `pg_subscription`, `pg_seclabel`, `pg_seclabels`, `pg_shdepend`,
   `pg_opfamily` and the text search catalogs, are empty, as are `pg_available_extensions` and
   `pg_available_extensions()`. Statistics views such as `pg_stat_database`,
-  `pg_stat_all_tables`, `pg_statio_all_indexes`, `pg_stats` and `pg_locks` have PostgreSQL 16's
+  `pg_stat_all_tables`, `pg_statio_all_indexes`, `pg_stat_replication`, `pg_stats` and `pg_locks` have PostgreSQL 16's
   columns and no rows; `pg_stat_get_numscans()` and the other statistics functions count zero,
   and `pg_blocking_pids()` is empty. `aclexplode()` of the catalog's privileges, which are all
   null, returns no rows.

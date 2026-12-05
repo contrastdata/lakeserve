@@ -3827,6 +3827,32 @@ fn expressions_of_the_catalog_are_pg_node_trees_that_pg_get_expr_reads() {
 }
 
 #[test]
+fn pgadmin_s_server_statistics_read_no_replication() {
+    with_client(|client| async move {
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT count(*) FROM pg_catalog.pg_stat_replication"
+            )
+            .await,
+            vec![texts(&["0"])]
+        );
+        assert_eq!(
+            simple_rows(
+                &client,
+                "SELECT pid, state || ' (' || sent_lsn || ' sent)', client_addr::text, \
+                 sync_priority::text, write_lag FROM pg_catalog.pg_stat_replication sa \
+                 WHERE (SELECT r.rolsuper OR r.oid = sa.usesysid FROM pg_catalog.pg_roles r \
+                 WHERE r.rolname = current_user)"
+            )
+            .await
+            .len(),
+            0
+        );
+    });
+}
+
+#[test]
 fn close_all_closes_the_portals_of_the_extended_protocol() {
     with_server_raw(|mut raw| async move {
         raw.query("BEGIN").await;

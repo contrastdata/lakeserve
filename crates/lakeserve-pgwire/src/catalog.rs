@@ -532,6 +532,7 @@ static SYSTEM_RELATIONS: &[(u32, &str, &str, bool)] = &[
     (12196, "pg_catalog", "pg_statio_all_indexes", true),
     (12205, "pg_catalog", "pg_statio_user_indexes", true),
     (12222, "pg_catalog", "pg_stat_activity", true),
+    (12227, "pg_catalog", "pg_stat_replication", true),
     (12253, "pg_catalog", "pg_stat_gssapi", true),
     (12257, "pg_catalog", "pg_replication_slots", true),
     (12266, "pg_catalog", "pg_stat_database", true),
@@ -2117,6 +2118,9 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
         }
         ("pg_catalog", "pg_stat_gssapi") => {
             "pid int4, gss_authenticated bool, principal text, encrypted bool, credentials_delegated bool"
+        }
+        ("pg_catalog", "pg_stat_replication") => {
+            "pid int4, usesysid oid, usename name, application_name text, client_addr text, client_hostname text, client_port int4, backend_start timestamptz, backend_xmin xid, state text, sent_lsn text, write_lsn text, flush_lsn text, replay_lsn text, write_lag interval, flush_lag interval, replay_lag interval, sync_priority int4, sync_state text, reply_time timestamptz"
         }
         ("pg_catalog", "pg_replication_slots") => {
             "slot_name name, plugin name, slot_type text, datoid oid, database name, temporary bool, active bool, active_pid int4, xmin xid, catalog_xmin xid, restart_lsn text, confirmed_flush_lsn text, wal_status text, safe_wal_size int8, two_phase bool, conflicting bool"
