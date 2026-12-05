@@ -157,6 +157,16 @@ struct Backend {
     running: Mutex<Option<CancellationToken>>,
 }
 
+impl Backend {
+    /// Whether the connection runs a statement.
+    fn is_running(&self) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
 impl Shared {
     fn register(&self) -> (i32, Arc<Backend>) {
         let random = SystemRandom::new();
@@ -363,14 +373,8 @@ async fn handle(
     let mut inbox = inbox;
     match connection.begin(&startup, backend.secret).await {
         Ok(()) => {
-            let closing = shared.closing.clone();
-            let ran = tokio::select! {
-                ran = connection.run(&mut inbox) => ran,
-                () = closing.cancelled() => Err(PgError::fatal(
-                    code::ADMIN_SHUTDOWN,
-                    "terminating connection due to administrator command",
-                )),
-            };
+            let ran =
+                run_until_closed(&mut connection, &mut inbox, &shared.closing, &backend).await;
             if let Err(error) = ran {
                 debug!("PostgreSQL connection from {peer} ended: {}", error.message);
                 if error.code != code::SUCCESSFUL_COMPLETION && !connection.closed.is_cancelled() {
@@ -397,6 +401,44 @@ async fn handle(
         .session_manager()
         .delete_session(connection.session_id.clone())
         .await;
+}
+
+/// How long a closing connection waits for the statement it runs, which the server interrupted
+/// before closing the connections, to tell its client so.
+const CLOSING_DRAIN: Duration = Duration::from_millis(500);
+
+/// Runs the connection until it ends, or until the server closes its connections: then the
+/// statement it runs, already interrupted, may still send its error, briefly, before the
+/// connection is ended with `57P01`.
+async fn run_until_closed(
+    connection: &mut Connection,
+    inbox: &mut mpsc::Receiver<Result<Incoming, PgError>>,
+    closing: &CancellationToken,
+    backend: &Backend,
+) -> Result<(), PgError> {
+    let run = connection.run(inbox);
+    tokio::pin!(run);
+    tokio::select! {
+        ran = &mut run => return ran,
+        () = closing.cancelled() => {}
+    }
+    let drained = tokio::time::timeout(CLOSING_DRAIN, async {
+        while backend.is_running() {
+            tokio::select! {
+                ran = &mut run => return Some(ran),
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        None
+    })
+    .await;
+    match drained {
+        Ok(Some(ran)) => ran,
+        _ => Err(PgError::fatal(
+            code::ADMIN_SHUTDOWN,
+            "terminating connection due to administrator command",
+        )),
+    }
 }
 
 /// A message from the client, with the input budget it holds until it is handled.
