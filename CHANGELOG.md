@@ -16,6 +16,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the memory pool refuses what its open files hold, instead of failing with `Failed to allocate
   additional ... for IcebergWriter`. Each open file holds the Bloom filters of its integer and
   string columns, so a few hundred open files could fill a server's pool.
+- `CREATE TABLE` with a `VARIANT` column in an Iceberg REST or local catalog stores Iceberg's
+  `variant` type, as `ALTER TABLE ... ADD COLUMN` does. It stored a
+  `struct<value: binary, metadata: binary>`, which other engines read as a struct.
 - `UPDATE` and `MERGE` can write a `VARIANT` value computed from the row, and any struct whose
   table type has required fields. They failed with `Unsupported CAST from Struct(...)`.
 - `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
