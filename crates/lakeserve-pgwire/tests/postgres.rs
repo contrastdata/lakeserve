@@ -1468,6 +1468,10 @@ fn an_open_connection_keeps_its_session_however_long_it_is_idle() {
                 }
                 let error = client.simple_query("SELECT 1").await.err().unwrap();
                 assert_eq!(code(&error), SqlState::ADMIN_SHUTDOWN, "{error:?}");
+                // The client may take the error before it reads the end of the connection that
+                // follows it: what it sends next finds the connection closed.
+                let error = client.simple_query("SELECT 1").await.err().unwrap();
+                assert!(error.is_closed(), "{error:?}");
                 assert!(client.is_closed());
             },
         ),
