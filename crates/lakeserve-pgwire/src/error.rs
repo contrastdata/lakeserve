@@ -312,8 +312,13 @@ fn sqlstate_of_condition(condition: Option<&str>) -> Option<&'static str> {
 /// The SQLSTATE that a message names, for errors without a Spark condition.
 pub(crate) fn sqlstate_of_message(message: &str, class: Option<&str>) -> &'static str {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("divide by zero") || lower.contains("division by zero") {
+    if lower.contains("divide by zero")
+        || lower.contains("division by zero")
+        || lower.contains("remainder by zero")
+    {
         code::DIVISION_BY_ZERO
+    } else if lower.contains("is missing value for non-generated column") {
+        code::NOT_NULL_VIOLATION
     } else if lower.contains("table or view not found")
         || lower.contains("table not found")
         || lower.contains("no table named")
@@ -380,6 +385,14 @@ mod tests {
                 code::SYNTAX_ERROR,
             ),
             ("divide by zero", code::DIVISION_BY_ZERO),
+            (
+                "Arithmetic overflow: Remainder by zero",
+                code::DIVISION_BY_ZERO,
+            ),
+            (
+                "invalid argument: INSERT is missing value for non-generated column `t`",
+                code::NOT_NULL_VIOLATION,
+            ),
             (
                 "invalid timestamp: not a time",
                 code::INVALID_DATETIME_FORMAT,
