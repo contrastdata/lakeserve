@@ -233,6 +233,9 @@ class Fuzz:
         os.makedirs(self.data, exist_ok=True)
         os.makedirs(self.exports, exist_ok=True)
         self.server = Server(args.binary, self.data, self.size["memory"])
+        # The model knows the snapshots of the steps alone: `lakeserve start` maintains tables
+        # by itself, and its compactions would be snapshots the model does not have.
+        self.server.env["LAKESERVE_MAINTENANCE__ENABLED"] = "false"
         self.session = None
         self.tables = []
         self.step = -1
