@@ -139,7 +139,8 @@ the `RETURNING` clause, `INSERT ... ON CONFLICT` (use `MERGE INTO`), `SELECT ...
 sequences, triggers, user-defined types, roles, `GRANT`, PL/pgSQL (`DO`, `CREATE FUNCTION ...
 LANGUAGE`), temporary tables, `LOCAL` and `GLOBAL` ones included (use `CREATE TEMPORARY VIEW`), cursors (`DECLARE`), `LISTEN` and
 `NOTIFY`, `COPY`, `PREPARE` and `EXECUTE` in SQL (drivers' prepared statements work),
-two-phase commit and the function call protocol.
+two-phase commit and the function call protocol. `CLOSE ALL` and `UNLISTEN *`, which drivers send
+to reset a pooled connection, succeed and do nothing, as there is nothing for them to close.
 
 A prepared statement keeps the result types that describing it told the client. If what it reads
 changes so that an execution would return other types, as when a table is replaced, the execution

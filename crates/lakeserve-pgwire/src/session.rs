@@ -1130,6 +1130,9 @@ pub(crate) enum SessionCommand {
     SetRole(Option<String>),
     Discard(Discard),
     Deallocate(Option<String>),
+    /// `CLOSE ALL` and `UNLISTEN *`, which have nothing to undo, as Lakeserve opens no cursors
+    /// and listens to no channels, but which drivers send to reset a pooled connection: its tag.
+    Nothing(&'static str),
 }
 
 impl SessionCommand {
@@ -1152,6 +1155,7 @@ impl SessionCommand {
             SessionCommand::Discard(Discard::Sequences) => "DISCARD SEQUENCES",
             SessionCommand::Deallocate(None) => "DEALLOCATE ALL",
             SessionCommand::Deallocate(Some(_)) => "DEALLOCATE",
+            SessionCommand::Nothing(tag) => tag,
         }
     }
 }
@@ -1336,6 +1340,12 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
                 ));
             }
         },
+        "close" if tokens.len() == 2 && word(1, "all") => {
+            SessionCommand::Nothing("CLOSE CURSOR ALL")
+        }
+        "unlisten" if tokens.len() == 2 && tokens[1].text == "*" => {
+            SessionCommand::Nothing("UNLISTEN")
+        }
         "deallocate" => {
             let mut i = 1;
             if word(i, "prepare") {
@@ -1672,6 +1682,9 @@ mod tests {
             SessionCommand::SetRole(Some("bob".into()))
         );
         assert_eq!(parse("DISCARD ALL"), SessionCommand::Discard(Discard::All));
+        assert_eq!(parse("CLOSE ALL").tag(), "CLOSE CURSOR ALL");
+        assert_eq!(parse("UNLISTEN *").tag(), "UNLISTEN");
+        assert_eq!(parse_session_command("UNLISTEN orders").unwrap(), None);
         for (sql, code) in [
             (
                 "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",

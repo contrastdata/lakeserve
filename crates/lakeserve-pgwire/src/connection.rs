@@ -2671,6 +2671,7 @@ impl Connection {
                 }
                 None => self.statements.clear(),
             },
+            SessionCommand::Nothing(_) => {}
         }
         Ok(SessionOutcome::Done(tag))
     }
