@@ -60,7 +60,8 @@ use datafusion_datasource::ScanCost;
 use futures::StreamExt;
 use lakeserve_common_datafusion::fingerprint::fingerprint_in;
 use lakeserve_common_datafusion::scan::{
-    FileBounds, FileBucket, FileBuckets, ParquetScanMetadata, parquet_scan,
+    FileBucket, FileBuckets, ParquetScanMetadata, bounds_tell_units_apart, parquet_scan,
+    unit_bounds,
 };
 use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 use lakeserve_common_datafusion::session::topology::PlacementClass;
@@ -258,19 +259,6 @@ fn unit_cost(unit: &PartitionedFile) -> u64 {
         .map_or_else(|| unit_bytes(unit), |cost| cost.0)
 }
 
-/// Bounds of every value of `column` in `unit`: Iceberg's file bounds, or exact statistics.
-fn unit_bounds(unit: &PartitionedFile, column: usize) -> Option<(&ScalarValue, &ScalarValue)> {
-    if let Some(FileBounds(statistics)) = unit.extensions.get::<FileBounds>() {
-        let column = statistics.column_statistics.get(column)?;
-        return Some((column.min_value.get_value()?, column.max_value.get_value()?));
-    }
-    let column = unit.statistics.as_deref()?.column_statistics.get(column)?;
-    match (&column.min_value, &column.max_value) {
-        (Precision::Exact(min), Precision::Exact(max)) => Some((min, max)),
-        _ => None,
-    }
-}
-
 /// The bucket of `unit`'s rows by the column `name`.
 fn unit_bucket<'a>(unit: &'a PartitionedFile, name: &str) -> Option<&'a FileBucket> {
     unit.extensions
@@ -367,41 +355,6 @@ fn worth_pruning(
         log::debug!("join pruning: every unit of a scan spans its keys' whole range");
     }
     prunable
-}
-
-/// Whether the bounds of `column` of `units` can tell some units from others: some unit's range
-/// is narrower than nine tenths of the range of all of them (or, for values without a distance,
-/// narrower at all). Units that each span the whole range hold any key a build within the range
-/// may have: a key set rules none out, and evaluating the build first would be work for nothing.
-fn bounds_tell_units_apart(units: &[&PartitionedFile], column: usize) -> bool {
-    let bounds: Vec<(&ScalarValue, &ScalarValue)> = units
-        .iter()
-        .filter_map(|unit| unit_bounds(unit, column))
-        .filter(|(lo, hi)| !lo.is_null() && !hi.is_null())
-        .collect();
-    let mut lowest: Option<&ScalarValue> = None;
-    let mut highest: Option<&ScalarValue> = None;
-    for (lo, hi) in &bounds {
-        if lowest.is_none_or(|l| (*lo).partial_cmp(l).is_some_and(|o| o.is_lt())) {
-            lowest = Some(lo);
-        }
-        if highest.is_none_or(|h| (*hi).partial_cmp(h).is_some_and(|o| o.is_gt())) {
-            highest = Some(hi);
-        }
-    }
-    let (Some(lowest), Some(highest)) = (lowest, highest) else {
-        return false;
-    };
-    let whole = highest.distance(lowest);
-    bounds
-        .iter()
-        .any(|(lo, hi)| match (whole, hi.distance(lo)) {
-            (Some(whole), Some(width)) => (width as u128) * 10 < (whole as u128) * 9,
-            _ => {
-                lo.partial_cmp(&lowest).is_some_and(|o| o.is_gt())
-                    || hi.partial_cmp(&highest).is_some_and(|o| o.is_lt())
-            }
-        })
 }
 
 /// The bytes the Parquet scans of `plan` read.
