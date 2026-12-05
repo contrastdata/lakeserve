@@ -100,7 +100,11 @@ impl SnapshotProducer<'_> {
         metadata: &ManifestMetadata,
         delete_files: &[DataFile],
     ) -> Result<Vec<String>, String> {
-        let key = format!("{:?}/{}", metadata.format_version, metadata.schema_id);
+        let data_sequence_number = self.added_data_sequence_number();
+        let key = format!(
+            "{:?}/{}/{data_sequence_number:?}",
+            metadata.format_version, metadata.schema_id
+        );
         if let Some((cached, locations)) = &statement.new_manifests
             && cached == &key
         {
@@ -112,13 +116,24 @@ impl SnapshotProducer<'_> {
             (ManifestContentType::Data, self.added_data_files.as_slice()),
             (ManifestContentType::Deletes, delete_files),
         ] {
+            let data_sequence_number =
+                data_sequence_number.filter(|_| content == ManifestContentType::Data);
             for (metadata, files) in
                 super::snapshot::manifest_inputs(metadata, &self.partition_specs, files, content)?
             {
                 let mut writer =
                     ManifestWriterBuilder::new(Some(snapshot_id), None, metadata).build();
                 for file in files {
-                    writer.add(file);
+                    match data_sequence_number {
+                        Some(sequence_number) => writer.add_entry(ManifestEntry::new(
+                            ManifestStatus::Added,
+                            Some(snapshot_id),
+                            Some(sequence_number),
+                            None,
+                            file,
+                        )),
+                        None => writer.add(file),
+                    }
                 }
                 locations.push(self.pend_manifest(statement, writer, None)?);
             }

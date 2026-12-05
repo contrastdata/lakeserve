@@ -111,6 +111,7 @@ impl IcebergProcedureType {
 
     pub(super) fn descriptor(self) -> Option<LakeProcedure> {
         let string = LakeProcedureDataType::Utf8;
+        let int = LakeProcedureDataType::Int32;
         let long = LakeProcedureDataType::Int64;
         let timestamp = LakeProcedureDataType::TimestampMicros;
         let (parameters, output, access) = match self {
@@ -174,6 +175,35 @@ impl IcebergProcedureType {
                     ),
                 ],
                 vec![LakeProcedureField::new("statistics_file", string, false)],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RewriteDataFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("strategy", string),
+                    LakeProcedureParameter::optional("sort_order", string),
+                    LakeProcedureParameter::optional("options", LakeProcedureDataType::StringMap),
+                    LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
+                ],
+                vec![
+                    LakeProcedureField::new("rewritten_data_files_count", int, false),
+                    LakeProcedureField::new("added_data_files_count", int, false),
+                    LakeProcedureField::new("rewritten_bytes_count", long, false),
+                    LakeProcedureField::new("failed_data_files_count", int, false),
+                    LakeProcedureField::new("removed_delete_files_count", int, false),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RewriteManifests => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("use_caching", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional("spec_id", int),
+                ],
+                vec![
+                    LakeProcedureField::new("rewritten_manifests_count", int, false),
+                    LakeProcedureField::new("added_manifests_count", int, false),
+                ],
                 LakeProcedureAccess::MetadataCommit,
             ),
             Self::RemoveOrphanFiles => (
@@ -240,13 +270,10 @@ impl IcebergProcedureType {
         })
     }
 
-    /// Whether the procedure is compaction, which Lakeserve leaves to Spark or the catalog's
+    /// Whether the procedure is table maintenance that Lakeserve leaves to Spark or the catalog's
     /// table optimizers.
     const fn maintains_tables(self) -> bool {
-        matches!(
-            self,
-            Self::RewriteDataFiles | Self::RewriteManifests | Self::RewritePositionDeleteFiles
-        )
+        matches!(self, Self::RewritePositionDeleteFiles)
     }
 
     pub(super) fn unsupported_reason(self) -> String {

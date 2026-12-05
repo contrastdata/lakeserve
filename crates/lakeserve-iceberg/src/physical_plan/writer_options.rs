@@ -84,6 +84,10 @@ pub struct IcebergWriterExecOptions {
     /// write commits, and how.
     #[serde(default)]
     pub statistics: Option<WriteStatisticsOptions>,
+    /// Whether the input carries the row lineage columns of the rows it rewrites, which a
+    /// format version 3 table keeps: `rewrite_data_files` moves rows without changing them.
+    #[serde(default)]
+    pub rewrite_lineage: bool,
 }
 
 /// How a writer sketches the rows it writes for the statistics of the snapshot its write
@@ -126,6 +130,7 @@ impl Default for IcebergWriterExecOptions {
             variant_inference_buffer_size_explicit: false,
             target_file_size: 134_217_728,
             statistics: None,
+            rewrite_lineage: false,
         }
     }
 }
@@ -153,6 +158,7 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             variant_inference_buffer_size_explicit: false,
             target_file_size: 134_217_728,
             statistics: None,
+            rewrite_lineage: false,
         }
     }
 }

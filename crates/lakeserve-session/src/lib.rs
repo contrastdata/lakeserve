@@ -47,6 +47,7 @@ mod tests {
     mod merge_on_read;
     mod remove_orphan_files;
     mod reuse;
+    mod rewrite_data_files;
     mod statistics_on_write;
     mod storage_credentials;
     mod tables;

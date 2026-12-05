@@ -20,6 +20,8 @@ mod expire_snapshots;
 mod logical;
 mod reachable;
 mod remove_orphan_files;
+pub(crate) mod rewrite_data_files;
+mod rewrite_manifests;
 pub(crate) mod snapshot;
 pub(crate) mod table;
 
@@ -29,6 +31,7 @@ use arguments::{
 pub(crate) use compute_table_stats::commit_table_stats;
 use descriptor::IcebergProcedureType;
 pub(crate) use logical::{IcebergProcedureNode, ProcedureInput};
+pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
 use table::{ProcedureTable, load_current_metadata};
 
@@ -79,6 +82,22 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     call.clone(),
                     input,
                     ProcedureInput::ComputeTableStats(plan),
+                )?),
+            });
+            return Ok(LakeProcedurePlan::coordinator(implementation));
+        }
+        if matches!(procedure_type, IcebergProcedureType::RewriteDataFiles) {
+            let LakeProcedurePlanningTarget::Table { info, predicates } = target else {
+                return plan_err!("Iceberg system procedures require a table target");
+            };
+            let (input, output) =
+                rewrite_data_files::plan_rewrite_data_files(session, *info, &predicates, call)
+                    .await?;
+            let implementation = LogicalPlan::Extension(Extension {
+                node: Arc::new(IcebergProcedureNode::try_new_with_input(
+                    call.clone(),
+                    input,
+                    ProcedureInput::RewriteDataFiles(output),
                 )?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));
@@ -187,6 +206,16 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::RewriteManifests => {
+            rewrite_manifests::rewrite_manifests(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                &invocation,
+            )
+            .await
+        }
         IcebergProcedureType::ExpireSnapshots => {
             expire_snapshots::expire_snapshots(
                 ctx,
@@ -219,21 +248,22 @@ mod tests {
             source.resolve_procedure(&namespace, "rollback_to_snapshot"),
             LakeProcedureResolution::Supported(_)
         ));
-        for maintenance in [
-            "rewrite_data_files",
-            "rewrite_manifests",
-            "rewrite_position_delete_files",
-        ] {
-            let resolution = source.resolve_procedure(&namespace, maintenance);
-            assert!(
-                matches!(
-                    &resolution,
-                    LakeProcedureResolution::Unsupported { reason }
-                        if reason.contains("table maintenance")
-                ),
-                "{maintenance}: {resolution:?}"
-            );
+        for supported in ["rewrite_data_files", "rewrite_manifests"] {
+            assert!(matches!(
+                source.resolve_procedure(&namespace, supported),
+                LakeProcedureResolution::Supported(_)
+            ));
         }
+        let maintenance = "rewrite_position_delete_files";
+        let resolution = source.resolve_procedure(&namespace, maintenance);
+        assert!(
+            matches!(
+                &resolution,
+                LakeProcedureResolution::Unsupported { reason }
+                    if reason.contains("table maintenance")
+            ),
+            "{maintenance}: {resolution:?}"
+        );
         assert_eq!(
             source.resolve_procedure(&namespace, "not_an_iceberg_procedure"),
             LakeProcedureResolution::Unrecognized
@@ -300,6 +330,8 @@ mod tests {
                 "rollback_to_snapshot",
                 "rollback_to_timestamp",
                 "set_current_snapshot",
+                "rewrite_data_files",
+                "rewrite_manifests",
                 "remove_orphan_files",
                 "expire_snapshots",
                 "ancestors_of",
