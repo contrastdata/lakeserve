@@ -77,7 +77,13 @@ EVENTS = {"insert": 6, "update": 6, "delete": 5, "merge": 5, "alter": 3, "bad_bo
           "kill": 5, "kill_publication": 4, "kill_commit": 4, "kill_statement": 4, "restart": 3, "disk_full": 3}
 KILLS = ("kill", "kill_publication", "kill_commit", "kill_statement")
 PAYLOAD_WEIGHTS = {"tiny": 40, "small": 28, "nullable": 15, "large": 13, "huge": 4}
-CONFLICT = mfuzz.CONFLICT + ("retry", "Conflict", "changed")
+CONFLICT = mfuzz.CONFLICT + ("retry", "changed")
+
+
+def lost_race(message):
+    """Whether an error says a statement lost to a concurrent commit, as the maintenance fuzz
+    reads it: in any case, as "Missing required files to delete" begins with a capital."""
+    return any(word in message.lower() for word in CONFLICT)
 
 
 class Server(mfuzz.Server):
@@ -705,7 +711,7 @@ class Fuzz:
                 return
             if error is not None and not error.commit_state_unknown:
                 self.say(f"    failed: {error.message[:300]}")
-                if not any(word in error.message for word in CONFLICT) and kill_after is None:
+                if not lost_race(error.message) and kill_after is None:
                     raise Failure("statement", f"{kind} failed: {error.message[:2000]}")
                 self.note(f"{kind} failed with a conflict" if kill_after is None else f"{kind} failed at a kill")
                 return
@@ -770,7 +776,7 @@ class Fuzz:
                 self.note(f"{kind} ran out of memory")
                 self.say(f"    ran out of memory: {error.message[:300]}")
                 return
-            if not any(word in error.message for word in CONFLICT):
+            if not lost_race(error.message):
                 raise Failure(kind, f"{sql}: {error.message[:2000]}") from None
             self.note(f"{kind} failed with a conflict")
             self.say(f"    failed: {error.message[:300]}")
@@ -952,7 +958,7 @@ class Fuzz:
             schema = next(s for s in fields["schemas"] if s["schema-id"] == fields["current-schema-id"])
             if any(f["name"] == column.name for f in schema["fields"]):
                 raise Failure("alter", f"ALTER TABLE failed ({error.message[:300]}) and the column is there") from None
-            if not any(word in error.message for word in CONFLICT):
+            if not lost_race(error.message):
                 raise Failure("alter", error.message[:2000]) from None
             self.note("ALTER TABLE failed with a conflict")
             return
