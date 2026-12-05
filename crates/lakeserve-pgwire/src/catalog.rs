@@ -4134,9 +4134,7 @@ fn function_signatures(name: &str) -> Option<&'static [&'static [Ty]]> {
         "shobj_description" | "obj_description" => &[&[OID], &[OID, NAME]],
         "pg_get_serial_sequence" => &[&[TEXT, TEXT]],
         "pg_get_expr" => &[&[PG_NODE_TREE, OID], &[PG_NODE_TREE, OID, BOOL]],
-        "pg_get_constraintdef" | "pg_get_triggerdef" | "pg_get_ruledef" => {
-            &[&[OID], &[OID, BOOL]]
-        }
+        "pg_get_constraintdef" | "pg_get_triggerdef" | "pg_get_ruledef" => &[&[OID], &[OID, BOOL]],
         "pg_get_viewdef" => &[&[TEXT], &[TEXT, BOOL], &[OID], &[OID, BOOL], &[OID, INT4]],
         "pg_get_indexdef" => &[&[OID], &[OID, INT4, BOOL]],
         "current_setting" => &[&[TEXT], &[TEXT, BOOL]],
@@ -4378,10 +4376,9 @@ impl Source for CatalogSource<'_> {
             ("pg_catalog", "pg_attrdef" | "pg_index") => &[0, 1],
             ("pg_catalog", "pg_constraint") => &[0, 7],
             ("pg_catalog", "pg_tables" | "pg_views" | "pg_indexes") => &[0, 1],
-            (
-                "information_schema",
-                "tables" | "columns" | "views" | "constraint_column_usage",
-            ) => &[1, 2],
+            ("information_schema", "tables" | "columns" | "views" | "constraint_column_usage") => {
+                &[1, 2]
+            }
             ("information_schema", "table_constraints" | "key_column_usage") => &[4, 5],
             _ => return false,
         };
@@ -5832,8 +5829,13 @@ mod tests {
         );
         // Names that would be looked up in more places than a query may read tables are read
         // by listing the schemas, and an index name of many parts names no table per part.
-        let names: Vec<String> = (0..MAX_DETAILS / 2 + 1).map(|i| format!("'t{i}'")).collect();
-        let sql = format!("SELECT relname FROM pg_class WHERE relname IN ({})", names.join(", "));
+        let names: Vec<String> = (0..MAX_DETAILS / 2 + 1)
+            .map(|i| format!("'t{i}'"))
+            .collect();
+        let sql = format!(
+            "SELECT relname FROM pg_class WHERE relname IN ({})",
+            names.join(", ")
+        );
         assert_eq!(
             needs(&sql, &data, &oids, &interrupt).unwrap(),
             vec![Need::List(public), Need::List(other_oid)]
@@ -5842,7 +5844,10 @@ mod tests {
         let names: Vec<String> = (0..200)
             .map(|i| format!("'{i}{}_key'", "_a".repeat(28)))
             .collect();
-        let sql = format!("SELECT relname FROM pg_class WHERE relname IN ({})", names.join(", "));
+        let sql = format!(
+            "SELECT relname FROM pg_class WHERE relname IN ({})",
+            names.join(", ")
+        );
         let needed = needs(&sql, &data, &oids, &interrupt).unwrap();
         assert_eq!(needed[..2], [Need::List(public), Need::List(other_oid)]);
         assert!(needed.len() <= 2 + 2 * names.len(), "{}", needed.len());
@@ -5893,9 +5898,15 @@ mod tests {
         // An untyped parameter takes the type of the overload it calls.
         let params = |sql: &str| bind(sql).unwrap().unwrap().params;
         assert_eq!(params("SELECT pg_get_userbyid($1)"), vec![ty::OID]);
-        assert_eq!(params("SELECT format_type($1, $2)"), vec![ty::OID, ty::INT4]);
+        assert_eq!(
+            params("SELECT format_type($1, $2)"),
+            vec![ty::OID, ty::INT4]
+        );
         assert_eq!(params("SELECT pg_get_viewdef($1)"), vec![ty::TEXT]);
-        assert_eq!(params("SELECT current_setting($1, $2)"), vec![ty::TEXT, ty::BOOL]);
+        assert_eq!(
+            params("SELECT current_setting($1, $2)"),
+            vec![ty::TEXT, ty::BOOL]
+        );
     }
 
     #[test]
