@@ -46,6 +46,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "Sets the default table access method for new tables.",
     ),
     (
+        "default_tablespace",
+        "",
+        "Sets the default tablespace to create tables and indexes in.",
+    ),
+    (
         "client_encoding",
         "UTF8",
         "Sets the client's character set encoding.",
@@ -61,6 +66,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "Sets the display format for date and time values.",
     ),
     (
+        "default_transaction_deferrable",
+        "off",
+        "Sets the default deferrable status of new transactions.",
+    ),
+    (
         "default_transaction_isolation",
         "read committed",
         "Sets the transaction isolation level of each new transaction.",
@@ -69,6 +79,16 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "default_transaction_read_only",
         "off",
         "Sets the default read-only status of new transactions.",
+    ),
+    (
+        "default_with_oids",
+        "off",
+        "WITH OIDS is no longer supported; this can only be false.",
+    ),
+    (
+        "escape_string_warning",
+        "on",
+        "Warn about backslash escapes in ordinary string literals.",
     ),
     (
         "extra_float_digits",
@@ -148,6 +168,16 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "32",
         "Shows the maximum number of index keys.",
     ),
+    (
+        "password_encryption",
+        "scram-sha-256",
+        "Chooses the algorithm for encrypting passwords.",
+    ),
+    (
+        "plan_cache_mode",
+        "auto",
+        "Controls the planner's selection of custom or generic plan.",
+    ),
     ("row_security", "on", "Enable row security."),
     (
         "search_path",
@@ -174,6 +204,7 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "lakeserve",
         "Sets the session user name.",
     ),
+    ("ssl", "off", "Shows whether SSL connections are enabled."),
     (
         "standard_conforming_strings",
         "on",
@@ -190,6 +221,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "Sets the current transaction's synchronization level.",
     ),
     (
+        "temp_tablespaces",
+        "",
+        "Sets the tablespace(s) to use for temporary tables and sort files.",
+    ),
+    (
         "TimeZone",
         "UTC",
         "Sets the time zone for displaying and interpreting time stamps.",
@@ -198,6 +234,11 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "timezone_abbreviations",
         "Default",
         "Selects a file of time zone abbreviations.",
+    ),
+    (
+        "transaction_deferrable",
+        "off",
+        "Whether to defer a read-only serializable transaction until it can be executed with no possible serialization failures.",
     ),
     (
         "transaction_isolation",
@@ -223,13 +264,13 @@ const SETTINGS: &[(&str, &str, &str)] = &[
 
 /// The canonical name of the setting `name`, in any case.
 fn canonical(name: &str) -> Option<&'static str> {
-    // Spark's setting of the session's time zone is PostgreSQL's, so that the two never differ.
-    let name =
-        if name.eq_ignore_ascii_case("timezone") || name.eq_ignore_ascii_case(SPARK_TIME_ZONE) {
-            "TimeZone"
-        } else {
-            name
-        };
+    // The engine's settings of the session's time zone are PostgreSQL's, so that the two never
+    // differ.
+    let name = if name.eq_ignore_ascii_case("timezone") || is_engine_time_zone(name) {
+        "TimeZone"
+    } else {
+        name
+    };
     SETTINGS
         .iter()
         .map(|(n, _, _)| *n)
@@ -238,6 +279,13 @@ fn canonical(name: &str) -> Option<&'static str> {
 
 /// Spark's name of the session's time zone.
 const SPARK_TIME_ZONE: &str = "spark.sql.session.timeZone";
+/// DataFusion's name of the session's time zone, which Lakeserve takes as Spark's.
+const DATAFUSION_TIME_ZONE: &str = "datafusion.execution.time_zone";
+
+/// Whether `name` is one of the engine's names of the session's time zone.
+pub(crate) fn is_engine_time_zone(name: &str) -> bool {
+    name.eq_ignore_ascii_case(SPARK_TIME_ZONE) || name.eq_ignore_ascii_case(DATAFUSION_TIME_ZONE)
+}
 
 /// The settings whose values only the endpoint can change.
 const FIXED: &[&str] = &[
@@ -252,6 +300,7 @@ const FIXED: &[&str] = &[
     "max_connections",
     "in_hot_standby",
     "is_superuser",
+    "ssl",
 ];
 
 /// The values of the settings by name, shared between the snapshots that hold them, so that a
@@ -270,6 +319,8 @@ struct Snapshot {
     values: Values,
     time_zone: Tz,
     statement_timeout: Option<Duration>,
+    /// The session's current database in Lakeserve, which `search_path` and `USE` set.
+    database: String,
 }
 
 /// A transaction's characteristics: whether it is read-only, and its isolation level.
@@ -311,6 +362,9 @@ pub(crate) struct Settings {
     values: Values,
     pub time_zone: Tz,
     pub statement_timeout: Option<Duration>,
+    /// The session's current database, which the session in Lakeserve must have: what
+    /// `search_path` or `USE` made current last, scoped as a setting.
+    database: String,
     /// What `RESET` returns to: the defaults, with what the client set on connecting.
     reset_values: Values,
     /// The database the session started in, which a `search_path` without a database of its
@@ -346,6 +400,8 @@ pub(crate) enum Discard {
     All,
     Plans,
     Sequences,
+    /// `DISCARD TEMP`: the session's temporary views, its only temporary objects.
+    Temp,
 }
 
 fn read_only_value(read_only: bool) -> String {
@@ -500,6 +556,13 @@ fn parse_date_style(value: &str) -> Result<String, PgError> {
     Ok("ISO, MDY".to_string())
 }
 
+fn invalid_value(name: &str, value: &str) -> PgError {
+    PgError::new(
+        code::INVALID_PARAMETER_VALUE,
+        format!("invalid value for parameter \"{name}\": \"{value}\""),
+    )
+}
+
 fn read_only_transaction() -> PgError {
     PgError::new(
         "25006",
@@ -538,6 +601,7 @@ impl Settings {
             values,
             time_zone,
             statement_timeout: None,
+            database: String::new(),
             startup_database: None,
             scope: None,
         }
@@ -547,7 +611,27 @@ impl Settings {
     /// session started in: the client has connected.
     pub fn connected(&mut self, database: String) {
         self.reset_values = self.values.clone();
+        self.database = database.clone();
         self.startup_database = Some(database);
+    }
+
+    /// The session's current database, which the session in Lakeserve must have.
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// Takes `database` as the session's current database, as `USE` made it in Lakeserve: as
+    /// a `SET` of the session, it lasts unless the transaction block rolls back. Whether it
+    /// changed.
+    pub fn used(&mut self, database: String) -> bool {
+        if self.database == database {
+            return false;
+        }
+        if let Some(scope) = &mut self.scope {
+            scope.session.database = database.clone();
+        }
+        self.database = database;
+        true
     }
 
     /// Shows `value` for `name`, a setting that the server sets, such as `max_connections`.
@@ -611,6 +695,7 @@ impl Settings {
             values: self.values.clone(),
             time_zone: self.time_zone,
             statement_timeout: self.statement_timeout,
+            database: self.database.clone(),
         }
     }
 
@@ -625,16 +710,21 @@ impl Settings {
             if REPORTED.contains(name) {
                 changed.report = Some((name, value.clone()));
             }
-            match *name {
-                "TimeZone" => changed.time_zone = Some(snapshot.time_zone.name().to_string()),
-                "search_path" => changed.database = self.database_of(value),
-                _ => {}
+            if *name == "TimeZone" {
+                changed.time_zone = Some(snapshot.time_zone.name().to_string());
             }
             changes.push(changed);
+        }
+        if snapshot.database != self.database {
+            changes.push(Changed {
+                database: Some(snapshot.database.clone()),
+                ..Changed::default()
+            });
         }
         self.values = snapshot.values;
         self.time_zone = snapshot.time_zone;
         self.statement_timeout = snapshot.statement_timeout;
+        self.database = snapshot.database;
         changes
     }
 
@@ -722,6 +812,7 @@ impl Settings {
         self.values = target.values;
         self.time_zone = target.time_zone;
         self.statement_timeout = target.statement_timeout;
+        self.database = target.database;
         Ok(changed)
     }
 
@@ -802,8 +893,58 @@ impl Settings {
                 value
             }
             "search_path" => {
-                changed.database = self.database_of(&value);
+                if let Some(database) = self.database_of(&value) {
+                    target.database = database.clone();
+                    changed.database = Some(database);
+                }
                 value
+            }
+            "plan_cache_mode" => {
+                let lower = value.to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "auto" | "force_generic_plan" | "force_custom_plan"
+                ) {
+                    return Err(invalid_value(name, &value).with_hint(
+                        "Available values: auto, force_generic_plan, force_custom_plan.",
+                    ));
+                }
+                lower
+            }
+            "default_table_access_method" => {
+                if !value.eq_ignore_ascii_case("heap") {
+                    return Err(invalid_value(name, &value).with_hint(format!(
+                        "Table access method \"{value}\" does not exist: Lakeserve has only heap."
+                    )));
+                }
+                "heap".to_string()
+            }
+            "default_tablespace" | "temp_tablespaces" => {
+                if !matches!(value.as_str(), "" | "pg_default") {
+                    return Err(invalid_value(name, &value).with_hint(format!(
+                        "Tablespace \"{value}\" does not exist: Lakeserve has only pg_default."
+                    )));
+                }
+                value
+            }
+            "default_with_oids" => {
+                if parse_bool(name, &value)? {
+                    return Err(PgError::unsupported(
+                        "tables declared WITH OIDS are not supported",
+                    ));
+                }
+                "off".to_string()
+            }
+            "escape_string_warning"
+            | "default_transaction_deferrable"
+            | "transaction_deferrable" => read_only_value(parse_bool(name, &value)?),
+            "password_encryption" => {
+                let lower = value.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "scram-sha-256" | "md5") {
+                    return Err(invalid_value(name, &value)
+                        .with_hint("Available values: md5, scram-sha-256."));
+                }
+                lower
             }
             _ => value,
         };
@@ -815,6 +956,13 @@ impl Settings {
     pub fn reset_all(&mut self) -> Vec<Changed> {
         let mut target = self.snapshot();
         target.values = Arc::clone(&self.reset_values);
+        if let Some(database) = self
+            .reset_values
+            .get("search_path")
+            .and_then(|path| self.database_of(path))
+        {
+            target.database = database;
+        }
         if let Some(value) = self.reset_values.get("TimeZone")
             && let Ok((tz, _)) = parse_time_zone(value)
         {
@@ -838,9 +986,7 @@ impl Settings {
         changes.retain(|changed| changed.report.is_some());
         changes.push(Changed {
             time_zone: Some(self.time_zone.name().to_string()),
-            database: self
-                .get("search_path")
-                .and_then(|path| self.database_of(path)),
+            database: Some(self.database.clone()),
             ..Changed::default()
         });
         changes
@@ -1136,8 +1282,11 @@ pub(crate) enum SessionCommand {
     SetRole(Option<String>),
     Discard(Discard),
     Deallocate(Option<String>),
-    /// `CLOSE ALL` and `UNLISTEN *`, which have nothing to undo, as Lakeserve opens no cursors
-    /// and listens to no channels, but which drivers send to reset a pooled connection: its tag.
+    /// `CLOSE ALL`, which closes the connection's portals, as drivers send it to reset a pooled
+    /// connection.
+    CloseAll,
+    /// `UNLISTEN *`, which has nothing to undo, as Lakeserve listens to no channels, but which
+    /// drivers send to reset a pooled connection: its tag.
     Nothing(&'static str),
 }
 
@@ -1159,6 +1308,8 @@ impl SessionCommand {
             SessionCommand::Discard(Discard::All) => "DISCARD ALL",
             SessionCommand::Discard(Discard::Plans) => "DISCARD PLANS",
             SessionCommand::Discard(Discard::Sequences) => "DISCARD SEQUENCES",
+            SessionCommand::Discard(Discard::Temp) => "DISCARD TEMP",
+            SessionCommand::CloseAll => "CLOSE CURSOR ALL",
             SessionCommand::Deallocate(None) => "DEALLOCATE ALL",
             SessionCommand::Deallocate(Some(_)) => "DEALLOCATE",
             SessionCommand::Nothing(tag) => tag,
@@ -1328,12 +1479,7 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
                 "all" => SessionCommand::Discard(Discard::All),
                 "plans" => SessionCommand::Discard(Discard::Plans),
                 "sequences" => SessionCommand::Discard(Discard::Sequences),
-                "temp" | "temporary" => {
-                    return Err(
-                        PgError::unsupported("DISCARD TEMP is not supported by Lakeserve")
-                            .with_hint("drop temporary views with DROP VIEW, or use DISCARD ALL"),
-                    );
-                }
+                "temp" | "temporary" => SessionCommand::Discard(Discard::Temp),
                 _ => {
                     return Err(PgError::syntax(format!(
                         "syntax error at or near \"{target}\""
@@ -1346,9 +1492,7 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
                 ));
             }
         },
-        "close" if tokens.len() == 2 && word(1, "all") => {
-            SessionCommand::Nothing("CLOSE CURSOR ALL")
-        }
+        "close" if tokens.len() == 2 && word(1, "all") => SessionCommand::CloseAll,
         "unlisten" if tokens.len() == 2 && tokens[1].text == "*" => {
             SessionCommand::Nothing("UNLISTEN")
         }
@@ -1390,10 +1534,7 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
                 )
                 .with_hint("use RESET ALL, or RESET a setting by name"));
             }
-            Some(_)
-                if dotted_name(&tokens, 1)
-                    .is_some_and(|(n, _)| n.eq_ignore_ascii_case(SPARK_TIME_ZONE)) =>
-            {
+            Some(_) if dotted_name(&tokens, 1).is_some_and(|(n, _)| is_engine_time_zone(&n)) => {
                 if dotted_name(&tokens, 1).is_some_and(|(_, end)| end == tokens.len()) {
                     SessionCommand::Reset(Some("TimeZone".into()))
                 } else {
@@ -1446,9 +1587,10 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
                 return Ok(Some(SessionCommand::SetRole(role)));
             }
             if let Some((dotted, after)) = dotted_name(&tokens, i)
-                && dotted.eq_ignore_ascii_case(SPARK_TIME_ZONE)
+                && is_engine_time_zone(&dotted)
             {
-                // Spark's `SET spark.sql.session.timeZone = zone` sets PostgreSQL's TimeZone.
+                // Spark's `SET spark.sql.session.timeZone = zone`, and DataFusion's
+                // `SET datafusion.execution.time_zone = zone`, set PostgreSQL's TimeZone.
                 let Some(equals) = tokens
                     .get(after)
                     .filter(|t| t.kind == Kind::Operator && t.text == "=")
@@ -1456,7 +1598,7 @@ pub(crate) fn parse_session_command(sql: &str) -> Result<Option<SessionCommand>,
                     return Ok(None);
                 };
                 let value = match &tokens[after + 1..] {
-                    [] => return Err(PgError::syntax(format!("{SPARK_TIME_ZONE} needs a value"))),
+                    [] => return Err(PgError::syntax(format!("{dotted} needs a value"))),
                     [t] if t.kind == Kind::String => t.value().into_owned(),
                     _ => sql[equals.start + 1..]
                         .trim()
@@ -1688,6 +1830,15 @@ mod tests {
             SessionCommand::SetRole(Some("bob".into()))
         );
         assert_eq!(parse("DISCARD ALL"), SessionCommand::Discard(Discard::All));
+        assert_eq!(
+            parse("DISCARD TEMP"),
+            SessionCommand::Discard(Discard::Temp)
+        );
+        assert_eq!(
+            parse("discard temporary"),
+            SessionCommand::Discard(Discard::Temp)
+        );
+        assert_eq!(parse("CLOSE ALL"), SessionCommand::CloseAll);
         assert_eq!(parse("CLOSE ALL").tag(), "CLOSE CURSOR ALL");
         assert_eq!(parse("UNLISTEN *").tag(), "UNLISTEN");
         assert_eq!(parse_session_command("UNLISTEN orders").unwrap(), None);
@@ -1697,7 +1848,6 @@ mod tests {
                 code::FEATURE_NOT_SUPPORTED,
             ),
             ("SET TRANSACTION SNAPSHOT '1'", code::FEATURE_NOT_SUPPORTED),
-            ("DISCARD TEMP", code::FEATURE_NOT_SUPPORTED),
             ("BEGIN READ SOMETIMES", code::SYNTAX_ERROR),
             ("COMMIT AND", code::SYNTAX_ERROR),
             ("SAVEPOINT", code::SYNTAX_ERROR),
@@ -2096,5 +2246,128 @@ mod tests {
         settings.set("application_name", Some("x")).unwrap();
         settings.rollback_to("s0", false).unwrap();
         assert_eq!(settings.get("application_name"), Some(""));
+    }
+
+    #[test]
+    fn datafusion_s_time_zone_is_postgresql_s_too() {
+        for sql in [
+            "SET datafusion.execution.time_zone = America/New_York",
+            "set DataFusion.Execution.Time_Zone = 'America/New_York'",
+        ] {
+            assert_eq!(
+                parse_session_command(sql).unwrap(),
+                Some(SessionCommand::Set {
+                    name: "TimeZone".into(),
+                    value: Some("America/New_York".into()),
+                    local: false
+                }),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            parse_session_command("RESET datafusion.execution.time_zone").unwrap(),
+            Some(SessionCommand::Reset(Some("TimeZone".into())))
+        );
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        let changed = settings
+            .set("datafusion.execution.time_zone", Some("Asia/Tokyo"))
+            .unwrap();
+        assert_eq!(changed.time_zone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(settings.get("TimeZone"), Some("Asia/Tokyo"));
+    }
+
+    #[test]
+    fn the_database_use_made_current_is_scoped_as_a_setting() {
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        settings.connected("start".into());
+        assert!(settings.used("used".into()));
+        assert!(!settings.used("used".into()));
+        assert_eq!(settings.database(), "used");
+        // A failed change is made on a copy, which leaves the database `USE` made current.
+        let mut staged = settings.clone();
+        staged.set("search_path", Some("other")).unwrap();
+        assert_eq!(staged.database(), "other");
+        assert_eq!(settings.database(), "used");
+        // A block that rolls back returns to the database current when it began, not to the
+        // one the session started in, and one that commits keeps what `USE` made current.
+        settings.begin(&TransactionModes::default());
+        settings.set("search_path", Some("other")).unwrap();
+        let changes = settings.end(false, false);
+        assert_eq!(
+            changes
+                .iter()
+                .filter_map(|c| c.database.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["used"]
+        );
+        assert_eq!(settings.database(), "used");
+        settings.begin(&TransactionModes::default());
+        settings.used("third".into());
+        let changes = settings.end(true, false);
+        assert!(changes.iter().all(|c| c.database.is_none()));
+        assert_eq!(settings.database(), "third");
+        settings.begin(&TransactionModes::default());
+        settings.used("fourth".into());
+        let changes = settings.end(false, false);
+        assert_eq!(
+            changes
+                .iter()
+                .filter_map(|c| c.database.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["third"]
+        );
+        // RESET ALL returns to the database the session started in.
+        let changes = settings.reset_all();
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.database.as_deref() == Some("start"))
+        );
+        assert_eq!(settings.database(), "start");
+    }
+
+    #[test]
+    fn settings_that_clients_read_are_taken_or_refused_as_postgresql_does() {
+        let mut settings = Settings::in_time_zone("me", "UTC");
+        for (name, value, shown) in [
+            ("plan_cache_mode", "force_custom_plan", "force_custom_plan"),
+            ("plan_cache_mode", "AUTO", "auto"),
+            ("default_tablespace", "", ""),
+            ("default_tablespace", "pg_default", "pg_default"),
+            ("temp_tablespaces", "", ""),
+            ("default_table_access_method", "HEAP", "heap"),
+            ("default_with_oids", "false", "off"),
+            ("escape_string_warning", "off", "off"),
+            ("default_transaction_deferrable", "true", "on"),
+            ("password_encryption", "md5", "md5"),
+        ] {
+            settings.set(name, Some(value)).unwrap();
+            assert_eq!(settings.get(name), Some(shown), "{name} = {value}");
+        }
+        assert_eq!(settings.get("ssl"), Some("off"));
+        for (name, value, code) in [
+            (
+                "plan_cache_mode",
+                "sometimes",
+                code::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "default_tablespace",
+                "fast_ssd",
+                code::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "default_table_access_method",
+                "columnar",
+                code::INVALID_PARAMETER_VALUE,
+            ),
+            ("default_with_oids", "on", code::FEATURE_NOT_SUPPORTED),
+            ("ssl", "on", "55P02"),
+        ] {
+            let error = settings.set(name, Some(value)).unwrap_err();
+            assert_eq!(error.code, code, "{name} = {value}");
+        }
+        assert_eq!(settings.get("default_table_access_method"), Some("heap"));
+        assert_eq!(settings.get("default_tablespace"), Some("pg_default"));
     }
 }
