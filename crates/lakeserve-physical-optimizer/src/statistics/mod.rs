@@ -69,6 +69,7 @@ fn estimating_providers() -> Vec<Arc<dyn StatisticsProvider>> {
 /// The statistics the optimizer rules of a session estimate with: the session's registry when
 /// `datafusion.optimizer.use_statistics_registry` is set, as DataFusion's join selection uses
 /// it, and each operator's own estimate otherwise.
+#[derive(Default)]
 pub(crate) struct SessionStatistics<'a> {
     registry: Option<Cow<'a, StatisticsRegistry>>,
 }
