@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use datafusion::common::DataFusionError;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -113,6 +114,8 @@ impl RefusingCatalog {
                 ));
             }
         };
+        let mut properties = properties;
+        properties.push(("table_type".to_string(), "iceberg".to_string()));
         Ok(TableStatus {
             catalog: Some("c".to_string()),
             database: database.clone().into(),
@@ -401,7 +404,7 @@ async fn refused_write(
     after_refusal: [AfterRefusal; 2],
     lakehouse_table: LakehouseExecutionContext,
     staged: bool,
-) -> (bool, String, usize) {
+) -> (bool, DataFusionError, usize) {
     let catalog = Arc::new(RefusingCatalog {
         metadata_location: fixture.metadata_location,
         after_refusal,
@@ -464,7 +467,7 @@ async fn refused_write(
         .expect("commit stream")
         .try_collect::<Vec<_>>()
         .await;
-    let error = result.expect_err("a refused commit fails").to_string();
+    let error = result.expect_err("a refused commit fails");
     let kept = fixture
         .store
         .head(&Path::from("table/data/a.parquet"))
@@ -474,8 +477,8 @@ async fn refused_write(
 }
 
 /// Whether `error` says that the write may have been committed.
-fn may_have_committed(error: &str) -> bool {
-    error.contains("cannot be read to tell whether the commit took effect")
+fn may_have_committed(error: &DataFusionError) -> bool {
+    super::is_commit_state_unknown(error)
 }
 
 const AFTER_REFUSAL: [AfterRefusal; 5] = [
@@ -522,7 +525,7 @@ async fn a_retry_that_cannot_read_the_table_says_the_refused_commit_may_have_tak
         .await;
         assert!(kept, "with a snapshot: {with_snapshot}: {error}");
         assert!(
-            may_have_committed(&error) && error.contains("the catalog did not answer"),
+            may_have_committed(&error) && error.to_string().contains("the catalog did not answer"),
             "with a snapshot: {with_snapshot}: {error}"
         );
     }
@@ -571,8 +574,39 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
             MetadataPointerAuthority::VersionedCatalog,
             CommitAuthority::VersionedCatalogCommit,
         ),
+        (
+            MetadataPointerAuthority::StorageDiscovery,
+            CommitAuthority::Filesystem,
+        ),
     ] {
+        let metadata_cas = matches!(
+            commit,
+            CommitAuthority::IcebergMetadataLocationCas | CommitAuthority::Filesystem
+        );
         for with_snapshot in [false, true] {
+            // The first-snapshot CAS path retries directly, without an outcome lookup.
+            if !with_snapshot && metadata_cas {
+                for answer in AFTER_REFUSAL {
+                    let (kept, error, attempts) = refused_write(
+                        table(false, 1).await,
+                        [answer; 2],
+                        lakehouse_table(pointer, commit),
+                        false,
+                    )
+                    .await;
+                    assert_eq!(
+                        attempts,
+                        if answer == AfterRefusal::Answers {
+                            2
+                        } else {
+                            1
+                        },
+                        "catalog retry must keep pointer authority: first-snapshot CAS, {answer:?}: {error}"
+                    );
+                    assert!(kept, "a first-snapshot CAS may have committed: {error}");
+                }
+                continue;
+            }
             for outcome_answer in AFTER_REFUSAL {
                 for retry_answer in AFTER_REFUSAL {
                     let (kept, error, attempts) = refused_write(
@@ -583,8 +617,7 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                     )
                     .await;
                     // CAS returns immediately if the refused swap's outcome cannot be read.
-                    let retries = outcome_answer.tells()
-                        || commit != CommitAuthority::IcebergMetadataLocationCas;
+                    let retries = outcome_answer.tells() || !metadata_cas;
                     let expected_attempts = if retries && retry_answer == AfterRefusal::Answers {
                         2
                     } else {
