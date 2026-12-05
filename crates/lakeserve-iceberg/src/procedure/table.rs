@@ -12,11 +12,17 @@ use crate::lake_source::{
     IcebergLakeSource, catalog_managed_iceberg_from_properties, metadata_location_from_properties,
     resolve_iceberg_metadata_location, validate_iceberg_lakehouse_storage_access,
 };
+use crate::operations::purge::is_not_found;
 use crate::spec::TableMetadata;
+use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
     load_metadata_file_bytes, metadata_location_to_object_path_string,
 };
 use crate::utils::external_error;
+
+/// How many times the table's current metadata is looked up when the file of the version found
+/// is gone before it is read.
+const CURRENT_METADATA_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub(crate) struct ProcedureTable {
@@ -133,24 +139,40 @@ pub(super) async fn load_current_metadata_file(
         .get_store(table_url)
         .map_err(external_error)?;
     let catalog_table = lakehouse_table.map(|context| context.catalog_table());
-    let catalog_info = match catalog_table {
-        Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
-        None => CatalogTableInfo::default(),
-    };
-    let recorded_metadata_location = catalog_info
-        .metadata_location
-        .or_else(|| metadata_location_from_properties(table_properties));
-    let metadata_location = resolve_iceberg_metadata_location(
-        lakehouse_table,
-        recorded_metadata_location,
-        catalog_info.is_catalog_managed_iceberg_table
-            || catalog_managed_iceberg_from_properties(table_properties),
-    )?;
-    let metadata_file = match metadata_location {
-        Some(location) => metadata_location_to_object_path_string(&location)?,
-        None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
-    };
-    let bytes = load_metadata_file_bytes(&object_store, &metadata_file).await?;
-    let metadata = TableMetadata::from_json(&bytes).map_err(external_error)?;
-    Ok((metadata_file, metadata))
+    let mut attempt = 1;
+    loop {
+        let catalog_info = match catalog_table {
+            Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
+            None => CatalogTableInfo::default(),
+        };
+        let recorded_metadata_location = catalog_info
+            .metadata_location
+            .or_else(|| metadata_location_from_properties(table_properties));
+        let metadata_location = resolve_iceberg_metadata_location(
+            lakehouse_table,
+            recorded_metadata_location,
+            catalog_info.is_catalog_managed_iceberg_table
+                || catalog_managed_iceberg_from_properties(table_properties),
+        )?;
+        let metadata_file = match &metadata_location {
+            Some(location) => metadata_location_to_object_path_string(location)?,
+            None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
+        };
+        match load_metadata_file_bytes(&object_store, &metadata_file).await {
+            Ok(bytes) => {
+                let metadata = TableMetadata::from_json(&bytes).map_err(external_error)?;
+                return Ok((metadata_file, metadata));
+            }
+            // Later commits replaced the version found and their clean-up deleted its file.
+            Err(error) if is_not_found(&error) && attempt < CURRENT_METADATA_ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(error) if is_not_found(&error) => {
+                return Err(metadata_file_gone(
+                    metadata_location.as_deref().unwrap_or(&metadata_file),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }

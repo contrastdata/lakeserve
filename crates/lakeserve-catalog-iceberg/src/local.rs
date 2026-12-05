@@ -50,11 +50,11 @@ use lakeserve_iceberg::operations::metadata_commit::{
 use lakeserve_iceberg::operations::purge::reachable_files;
 use lakeserve_iceberg::operations::staged::StagedTable;
 use lakeserve_iceberg::spec::{TableMetadata, TableRequirement, TableUpdate};
-use lakeserve_iceberg::table::load_table_metadata;
 use lakeserve_iceberg::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
     metadata_location_to_object_path_string, table_metadata_location,
 };
+use lakeserve_iceberg::table::{load_present_table_metadata, metadata_file_gone};
 use lakeserve_iceberg::utils::{
     file_url_from_absolute_path, parse_absolute_url, url_to_object_path,
 };
@@ -81,6 +81,9 @@ const NAMESPACE_MARKER: &str = ".namespace";
 /// How many files a dropped table deletes at once: its earlier metadata versions, and with
 /// `PURGE` its files outside its directory.
 const PURGE_DELETE_CONCURRENCY: usize = 64;
+/// How many times a table's current metadata is looked up when the file of the version found is
+/// gone before it is read.
+const CURRENT_METADATA_ATTEMPTS: u32 = 3;
 
 /// Where an `iceberg_local` catalog keeps its tables, and how long it holds their state.
 #[derive(Debug, Clone)]
@@ -204,21 +207,30 @@ impl IcebergLocalCatalogProvider {
         database: &Namespace,
         table: &str,
     ) -> CatalogResult<Option<(String, Arc<TableMetadata>)>> {
-        let result = match self.load_table_result(database, table, true).await {
-            Ok(result) => result,
-            Err(CatalogError::NotFound(..)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let location = result.metadata_location.clone().ok_or_else(|| {
-            CatalogError::Internal(format!(
-                "{} has no metadata location",
-                display_table(database, table)
-            ))
-        })?;
-        let file = metadata_location_to_object_path_string(&location)?;
-        let metadata =
-            load_table_metadata(&self.store()?, &self.files.cache, &location, &file).await?;
-        Ok(Some((location, metadata)))
+        // The file of the version found may be gone by the time it is read, when later commits
+        // replaced it and their clean-up deleted it: the table is then looked up again.
+        let mut attempt = 1;
+        loop {
+            let result = match self.load_table_result(database, table, true).await {
+                Ok(result) => result,
+                Err(CatalogError::NotFound(..)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let location = result.metadata_location.clone().ok_or_else(|| {
+                CatalogError::Internal(format!(
+                    "{} has no metadata location",
+                    display_table(database, table)
+                ))
+            })?;
+            let file = metadata_location_to_object_path_string(&location)?;
+            match load_present_table_metadata(&self.store()?, &self.files.cache, &location, &file)
+                .await?
+            {
+                Some(metadata) => return Ok(Some((location, metadata))),
+                None if attempt < CURRENT_METADATA_ATTEMPTS => attempt += 1,
+                None => return Err(metadata_file_gone(&location).into()),
+            }
+        }
     }
 
     /// Commits `updates` to the table if `base`, its metadata and the location of its file, or

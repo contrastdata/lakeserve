@@ -61,6 +61,7 @@ use crate::operations::metadata_commit::{
     MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
     apply_snapshot_updates, check_requirements, delete_removed_metadata_files,
 };
+use crate::operations::purge::is_not_found;
 use crate::operations::staged::StagedTable;
 use crate::operations::statistics_file::{WrittenStatistics, snapshot_statistics};
 use crate::operations::{CommitStatement, SnapshotProducer, SnapshotUpdateKind, Transaction};
@@ -74,12 +75,17 @@ use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Literal, MAIN_BRANCH, PartitionKey, PartitionSpec,
     Schema as IcebergSchema, StructType, TableMetadata, TableRequirement, Type,
 };
+use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
     metadata_location_to_object_path_string, table_metadata_location,
 };
 use crate::utils::metadata::metadata_files_for_version;
 use crate::utils::{external_error, get_object_store_from_context};
+
+/// How many times an attempt reads the table's current metadata again when the file it found is
+/// gone before it reads it, because later commits replaced it and their clean-up deleted it.
+const MAX_GONE_METADATA_READS: usize = 3;
 
 fn commit_count_batch(schema: SchemaRef, row_count: u64) -> Result<RecordBatch> {
     let row_count = i64::try_from(row_count).map_err(|e| {
@@ -1341,24 +1347,61 @@ impl ExecutionPlan for IcebergCommitExec {
                 let first_attempt = attempts.is_none();
                 let previous_outcome_unknown = std::mem::take(&mut last_outcome_unknown);
                 let read = async {
-                    let catalog_metadata_location = if first_attempt {
-                        catalog_metadata_location.clone()
-                    } else if let Some(catalog_table) = catalog_metadata_table {
-                        Self::load_catalog_metadata_location(&context, catalog_table).await?
-                    } else {
-                        catalog_metadata_location.clone()
-                    };
-                    let latest_meta = if first_attempt {
-                        initial_latest_meta.clone()
-                    } else if let Some(location) = catalog_metadata_location.as_deref() {
-                        metadata_location_to_object_path_string(location)?
-                    } else {
-                        crate::table::find_latest_metadata_file(&object_store, &table_url).await?
-                    };
-                    let bytes = load_metadata_file_bytes(&object_store, &latest_meta).await?;
-                    let table_meta = TableMetadata::from_json(&bytes)
-                        .map_err(external_error)?;
-                    Ok::<_, DataFusionError>((catalog_metadata_location, latest_meta, table_meta))
+                    // The first attempt starts from the state the statement was planned on, as
+                    // the cache holds it. Its file may be gone, when later commits replaced it
+                    // and their clean-up deleted it: the attempt then reads the table as it is
+                    // now, as a retry does, and validates against what was committed since.
+                    let mut planned = first_attempt;
+                    let mut gone = 0;
+                    loop {
+                        let catalog_metadata_location = if planned {
+                            catalog_metadata_location.clone()
+                        } else if let Some(catalog_table) = catalog_metadata_table {
+                            Self::load_catalog_metadata_location(&context, catalog_table).await?
+                        } else {
+                            catalog_metadata_location.clone()
+                        };
+                        let latest_meta = if planned {
+                            initial_latest_meta.clone()
+                        } else if let Some(location) = catalog_metadata_location.as_deref() {
+                            metadata_location_to_object_path_string(location)?
+                        } else {
+                            crate::table::find_latest_metadata_file(&object_store, &table_url)
+                                .await?
+                        };
+                        let cached = match (planned, catalog_metadata_location.as_deref()) {
+                            (true, Some(location)) => IcebergMetadataCache::of(
+                                context.session_config(),
+                            )
+                            .ok()
+                            .and_then(|cache| cache.table_metadata(location)),
+                            _ => None,
+                        };
+                        if let Some(table_meta) = cached {
+                            return Ok::<_, DataFusionError>((
+                                catalog_metadata_location,
+                                latest_meta,
+                                table_meta.as_ref().clone(),
+                            ));
+                        }
+                        match load_metadata_file_bytes(&object_store, &latest_meta).await {
+                            Ok(bytes) => {
+                                let table_meta =
+                                    TableMetadata::from_json(&bytes).map_err(external_error)?;
+                                return Ok((catalog_metadata_location, latest_meta, table_meta));
+                            }
+                            Err(error) if is_not_found(&error) && gone < MAX_GONE_METADATA_READS => {
+                                planned = false;
+                                gone += 1;
+                            }
+                            Err(error) if is_not_found(&error) => {
+                                return Err(metadata_file_gone(
+                                    catalog_metadata_location.as_deref().unwrap_or(&latest_meta),
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                 }
                 .await;
                 let (catalog_metadata_location, latest_meta, mut table_meta) = match read {

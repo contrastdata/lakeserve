@@ -45,6 +45,7 @@ mod tests {
     mod insert_partition;
     mod local_drop;
     mod merge_on_read;
+    mod metadata_cleanup;
     mod remove_orphan_files;
     mod reuse;
     mod rewrite_data_files;
