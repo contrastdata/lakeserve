@@ -12,6 +12,7 @@ use lakeserve_common_datafusion::session::activity::{ActivityTracker, RunningOpe
 use lakeserve_session::session_manager::SessionManager;
 use log::{Level, debug, log_enabled};
 use tokio::time::Instant;
+use tokio_util::task::TaskTracker;
 use tonic::codegen::tokio_stream::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
@@ -41,6 +42,9 @@ pub struct SparkConnectServer {
     session_manager: SessionManager,
     admission: AdmissionControl,
     queries: Arc<QueryCounters>,
+    /// The executions that cannot be reattached, each tracked until it ends, so that a stopping
+    /// server lets them finish within its grace period whatever endpoint started them.
+    executions: TaskTracker,
 }
 
 impl SparkConnectServer {
@@ -53,7 +57,13 @@ impl SparkConnectServer {
             session_manager,
             admission,
             queries,
+            executions: TaskTracker::new(),
         }
+    }
+
+    /// The executions that cannot be reattached and have not ended.
+    pub(crate) fn executions(&self) -> &TaskTracker {
+        &self.executions
     }
 
     /// Runs the SQL statement `sql` in a session as one execution, which cannot be reattached: a
@@ -123,6 +133,14 @@ impl SparkConnectServer {
         observed_server_side_session_id: Option<String>,
     ) -> SparkResult<(SessionContext, ExecutorMetadata, Arc<Execution>)> {
         let admitted = (self.admission)(deadline).await?;
+        // An execution that cannot be reattached ends with its client's request, which a
+        // stopping server waits for; one that can be reattached may run on without a request,
+        // and is interrupted once the other executions have ended.
+        let admitted: Box<dyn Send + Sync> = if reattachable {
+            admitted
+        } else {
+            Box::new((admitted, self.executions.token()))
+        };
         let operation_id = operation_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let ctx = self
             .session_manager

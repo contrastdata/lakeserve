@@ -103,7 +103,9 @@ impl Default for PgEndpoint {
 
 /// The endpoint on `listener`, for the server to serve with its sessions and password.
 pub fn endpoint(listener: TcpListener, config: PgEndpoint) -> Endpoint {
-    Box::new(move |server, authenticator| Box::pin(serve(listener, server, authenticator, config)))
+    Box::new(move |server, authenticator, shutdown| {
+        Box::pin(serve(listener, server, authenticator, config, shutdown))
+    })
 }
 
 /// What the connections of an endpoint share.
@@ -116,6 +118,8 @@ struct Shared {
     backends: Mutex<HashMap<i32, Arc<Backend>>>,
     /// When the endpoint started, in microseconds since the epoch.
     started: i64,
+    /// Cancelled when the server closes its connections as it stops.
+    closing: CancellationToken,
 }
 
 /// What a cancel request needs of a connection: its key, and the statement it runs.
@@ -180,12 +184,15 @@ impl Shared {
     }
 }
 
-/// Serves the endpoint on `listener` until the future is dropped, which closes its connections.
+/// Serves the endpoint on `listener` until `shutdown` tells it to stop taking connections, and
+/// its connections until it tells it to close them, or until the future is dropped, which closes
+/// them at once.
 pub async fn serve(
     listener: TcpListener,
     server: Arc<SparkConnectServer>,
     authenticator: Option<Arc<Authenticator>>,
     config: PgEndpoint,
+    shutdown: EndpointShutdown,
 ) {
     let tls = config.tls.clone().map(TlsAcceptor::from);
     let slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
@@ -196,6 +203,7 @@ pub async fn serve(
         tls,
         backends: Mutex::new(HashMap::new()),
         started: chrono::Utc::now().timestamp_micros(),
+        closing: shutdown.closing.clone(),
     });
     let mut connections = JoinSet::new();
     loop {
@@ -223,8 +231,18 @@ pub async fn serve(
                 });
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            () = shutdown.stopping.cancelled() => break,
         }
     }
+    // The server stops: no more connections, while those open run their statements on until it
+    // closes them, which tells each client; one still starting up is closed with the rest.
+    drop(listener);
+    shutdown.closing.cancelled().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.shutdown().await;
 }
 
 /// A connection's stream, in clear or in TLS.
@@ -302,7 +320,15 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
     let mut reader = BufReader::new(reader);
     match connection.begin(&startup, backend.secret).await {
         Ok(()) => {
-            if let Err(error) = connection.run(&mut reader).await {
+            let closing = shared.closing.clone();
+            let ran = tokio::select! {
+                ran = connection.run(&mut reader) => ran,
+                () = closing.cancelled() => Err(PgError::fatal(
+                    code::ADMIN_SHUTDOWN,
+                    "terminating connection due to administrator command",
+                )),
+            };
+            if let Err(error) = ran {
                 debug!("PostgreSQL connection from {peer} ended: {}", error.message);
                 if error.code != code::SUCCESSFUL_COMPLETION {
                     connection.out.error(&error);
