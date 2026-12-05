@@ -50,9 +50,11 @@ use crate::spill::SpillPlacement;
 /// for its sessions, connections, mesh streams and spill files.
 const RESERVED_DESCRIPTORS: u64 = 4096;
 
-/// The runtimes of a node: the queries', the mesh's, and the background queries'.
+/// The runtimes of a node: the sessions' and endpoints', the operators' of interactive queries,
+/// the mesh's, and the background queries'.
 pub(crate) struct Runtimes {
     queries: RuntimeManager,
+    operators: Runtime,
     mesh: Runtime,
     background: Runtime,
 }
@@ -66,8 +68,14 @@ impl Runtimes {
             .thread_name("mesh")
             .enable_all()
             .build()?;
+        let operators = tokio::runtime::Builder::new_multi_thread()
+            .thread_stack_size(config.runtime.stack_size)
+            .thread_name("operators")
+            .enable_all()
+            .build()?;
         Ok(Self {
             queries: RuntimeManager::try_new(&config.runtime)?,
+            operators,
             mesh,
             background: background_runtime(config.runtime.stack_size)?,
         })
@@ -75,6 +83,12 @@ impl Runtimes {
 
     pub(crate) fn handle(&self) -> RuntimeHandle {
         self.queries.handle()
+    }
+
+    /// Where the operators of interactive queries run, apart from the runtime that serves
+    /// connections and their timers: an operator that keeps its thread busy delays neither.
+    pub(crate) fn operators(&self) -> &Handle {
+        self.operators.handle()
     }
 
     pub(crate) fn mesh(&self) -> &Handle {

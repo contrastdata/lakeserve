@@ -78,8 +78,9 @@ impl SessionManagerActor {
                 return ActorAction::Continue;
             };
             // As in Spark, a session with an operation running does not expire, however long the
-            // operation runs; its idle time counts from when its last operation ends.
-            if tracker.running_operations() > 0 {
+            // operation runs; its idle time counts from when its last operation ends. Nor does a
+            // session that a connection leases, as a PostgreSQL connection does while it is open.
+            if tracker.running_operations() > 0 || tracker.leased() {
                 self.schedule_idle_session_probe(ctx, session_id, Instant::now());
                 return ActorAction::Continue;
             }

@@ -140,8 +140,8 @@ curl -s http://127.0.0.1:15080/v1/query -d '{"sql": "SELECT 1 AS one"}'
   and DuckDB can read. Small inserts into a local warehouse commit in milliseconds; through a
   REST catalog on object storage they take as long as the catalog's commit. Compaction and
   snapshot expiry stay with Spark or the catalog.
-- [Spark Connect](docs/spark-connect.md) and the [HTTP API](docs/http-api.md): what clients can
-  send.
+- [Spark Connect](docs/spark-connect.md), the [HTTP API](docs/http-api.md) and the
+  [PostgreSQL endpoint](docs/postgres.md): what clients can send.
 - [SQL statements](docs/sql-reference.md), [functions](docs/sql-functions.md) and
   [session settings](docs/sql-settings.md).
 - [Performance tuning](docs/performance-tuning.md), [capacity](docs/capacity.md) and

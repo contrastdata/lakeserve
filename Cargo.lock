@@ -215,7 +215,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 [[package]]
 name = "arrow"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -235,7 +235,7 @@ dependencies = [
 [[package]]
 name = "arrow-arith"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -248,7 +248,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -266,7 +266,7 @@ dependencies = [
 [[package]]
 name = "arrow-buffer"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "bytes",
  "half",
@@ -277,7 +277,7 @@ dependencies = [
 [[package]]
 name = "arrow-cast"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -298,7 +298,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -312,7 +312,7 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -324,7 +324,7 @@ dependencies = [
 [[package]]
 name = "arrow-ipc"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -339,7 +339,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -363,7 +363,7 @@ dependencies = [
 [[package]]
 name = "arrow-ord"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -375,7 +375,7 @@ dependencies = [
 [[package]]
 name = "arrow-row"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -387,7 +387,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "serde",
  "serde_core",
@@ -397,7 +397,7 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -410,7 +410,7 @@ dependencies = [
 [[package]]
 name = "arrow-string"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -421,6 +421,45 @@ dependencies = [
  "num-traits",
  "regex",
  "regex-syntax 0.8.11",
+]
+
+[[package]]
+name = "asn1-rs"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
+dependencies = [
+ "asn1-rs-derive",
+ "asn1-rs-impl",
+ "displaydoc",
+ "nom 7.1.3",
+ "num-traits",
+ "rusticata-macros",
+ "thiserror",
+ "time",
+]
+
+[[package]]
+name = "asn1-rs-derive"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "synstructure",
+]
+
+[[package]]
+name = "asn1-rs-impl"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -990,6 +1029,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "beef"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1015,7 +1060,7 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.8.0",
 ]
 
 [[package]]
@@ -1023,6 +1068,15 @@ name = "bit-vec"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
+
+[[package]]
+name = "bit-vec"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bitflags"
@@ -1524,6 +1578,12 @@ dependencies = [
 
 [[package]]
 name = "const-oid"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
@@ -1784,9 +1844,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
 name = "datafusion"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -1839,7 +1905,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1863,7 +1929,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1886,7 +1952,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -1912,7 +1978,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "futures",
  "log",
@@ -1922,7 +1988,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "async-compression",
@@ -1958,7 +2024,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -1982,7 +2048,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2005,7 +2071,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2028,7 +2094,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2062,12 +2128,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 
 [[package]]
 name = "datafusion-execution"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2093,7 +2159,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2118,7 +2184,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2129,7 +2195,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2162,7 +2228,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2182,7 +2248,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2194,7 +2260,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -2218,7 +2284,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2233,7 +2299,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2249,7 +2315,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2258,7 +2324,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2268,7 +2334,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "chrono",
@@ -2287,7 +2353,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2311,7 +2377,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2325,7 +2391,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "blake3",
@@ -2343,7 +2409,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2363,7 +2429,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -2400,7 +2466,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -2426,7 +2492,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2436,7 +2502,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -2446,7 +2512,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2461,7 +2527,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -2475,7 +2541,7 @@ dependencies = [
 [[package]]
 name = "datafusion-spark"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "bigdecimal",
@@ -2503,7 +2569,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.2.0"
-source = "git+https://github.com/contrastdata/contrast-datafusion?tag=contrast-55.2.0-4#2dd4069474c1be585631b82babfcda2addab6f4c"
+source = "git+https://github.com/contrastdata/contrast-datafusion?rev=59801b53ed77785db00b8f5b922067afb5092391#59801b53ed77785db00b8f5b922067afb5092391"
 dependencies = [
  "arrow",
  "bigdecimal",
@@ -2575,6 +2641,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "der"
+version = "0.7.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
+dependencies = [
+ "const-oid 0.9.6",
+ "der_derive",
+ "flagset",
+ "zeroize",
+]
+
+[[package]]
+name = "der-parser"
+version = "10.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
+dependencies = [
+ "asn1-rs",
+ "displaydoc",
+ "nom 7.1.3",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "rusticata-macros",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8034092389675178f570469e6c3b0465d3d30b4505c294a6550db47f3c17ad18"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2598,7 +2701,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
- "const-oid",
+ "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
 ]
@@ -2781,6 +2884,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
+
+[[package]]
 name = "fancy-regex"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2913,6 +3022,12 @@ dependencies = [
  "tempfile",
  "xxhash-rust",
 ]
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flatbuffers"
@@ -3134,7 +3249,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "wasi",
+ "wasi 0.11.1+wasi-snapshot-preview1",
  "wasm-bindgen",
 ]
 
@@ -3269,7 +3384,7 @@ dependencies = [
  "byteorder",
  "crossbeam-channel",
  "flate2",
- "nom",
+ "nom 8.0.0",
  "num-traits",
 ]
 
@@ -4245,6 +4360,7 @@ dependencies = [
  "lakeserve-memory",
  "lakeserve-mesh",
  "lakeserve-object-store",
+ "lakeserve-pgwire",
  "lakeserve-session",
  "lakeserve-spark-connect",
  "lakeserve-sql-analyzer",
@@ -4773,6 +4889,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakeserve-pgwire"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "datafusion",
+ "futures",
+ "lakeserve-catalog",
+ "lakeserve-common",
+ "lakeserve-common-datafusion",
+ "lakeserve-distributed",
+ "lakeserve-execution",
+ "lakeserve-mesh",
+ "lakeserve-session",
+ "lakeserve-spark-connect",
+ "lakeserve-sql-analyzer",
+ "lakeserve-telemetry",
+ "log",
+ "parquet-variant-compute",
+ "parquet-variant-json",
+ "rcgen",
+ "recursive",
+ "regex",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sqlparser",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tokio-rustls",
+ "tokio-util",
+ "tonic",
+ "tonic-types",
+ "uuid",
+]
+
+[[package]]
 name = "lakeserve-physical-optimizer"
 version = "0.2.0"
 dependencies = [
@@ -4952,6 +5111,7 @@ dependencies = [
  "lakeserve-sql-analyzer",
  "lakeserve-telemetry",
  "lazy_static",
+ "libc",
  "log",
  "monostate",
  "pbjson",
@@ -4967,6 +5127,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 3.0.9",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -5207,6 +5368,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libredox"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5411,6 +5581,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5427,7 +5603,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "30d65c71f1ce40ab09135ce117d742b9f8a19ff91a41a8b57ed50bc2de59c427"
 dependencies = [
  "libc",
- "wasi",
+ "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
 ]
 
@@ -5516,6 +5692,16 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "nom"
+version = "7.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
 ]
 
 [[package]]
@@ -5670,6 +5856,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-foundation"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
+name = "objc2-system-configuration"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7216bd11cbda54ccabcab84d523dc93b858ec75ecfb3a7d89513fa22464da396"
+dependencies = [
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "object"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5716,6 +5920,15 @@ dependencies = [
  "walkdir",
  "wasm-bindgen-futures",
  "web-time",
+]
+
+[[package]]
+name = "oid-registry"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
+dependencies = [
+ "asn1-rs",
 ]
 
 [[package]]
@@ -5899,7 +6112,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -5938,7 +6151,7 @@ checksum = "1131c54b167dd4e4799ce762e1ab01549ebb94d5bdd13e6ec1b467491c378e1f"
 [[package]]
 name = "parquet-variant"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -5953,7 +6166,7 @@ dependencies = [
 [[package]]
 name = "parquet-variant-compute"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -5969,7 +6182,7 @@ dependencies = [
 [[package]]
 name = "parquet-variant-json"
 version = "59.3.3"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-1#7d1954ae4e063c12ce189c8600d9df315e6a89b2"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?tag=contrast-59.3.3-2#3b9811f205b42b017426282c777cb14a17c0df76"
 dependencies = [
  "arrow-schema",
  "base64 0.23.1",
@@ -6046,6 +6259,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+dependencies = [
+ "base64 0.23.1",
+ "serde_core",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6070,6 +6293,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
 dependencies = [
  "phf_shared 0.12.1",
+]
+
+[[package]]
+name = "phf"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1562dc717473dbaa4c1f85a36410e03c047b2e7df7f45ee938fbef64ae7fadf"
+dependencies = [
+ "phf_shared 0.13.1",
+ "serde",
 ]
 
 [[package]]
@@ -6111,6 +6344,15 @@ name = "phf_shared"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266"
 dependencies = [
  "siphasher",
 ]
@@ -6198,6 +6440,39 @@ dependencies = [
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
  "serde",
+]
+
+[[package]]
+name = "postgres-protocol"
+version = "0.6.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
+dependencies = [
+ "base64 0.23.1",
+ "byteorder",
+ "bytes",
+ "fallible-iterator",
+ "hmac",
+ "md-5 0.11.0",
+ "memchr",
+ "rand 0.10.3",
+ "sha2",
+ "stringprep",
+]
+
+[[package]]
+name = "postgres-types"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3902ad2ac8331c9df9985aeeb2f8b194fbbdae9d9ad5f00c33e9cf6aa1536a08"
+dependencies = [
+ "bytes",
+ "chrono",
+ "fallible-iterator",
+ "postgres-protocol",
+ "serde_core",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -6316,7 +6591,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744"
 dependencies = [
  "bit-set",
- "bit-vec",
+ "bit-vec 0.8.0",
  "bitflags 2.13.2",
  "num-traits",
  "rand 0.9.5",
@@ -6642,6 +6917,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83cc7c8e8367375810f3aaec74e67c1eeecbd2a32efabeaaa7fd210dc61f0ceb"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "x509-parser",
+ "yasna",
+]
+
+[[package]]
 name = "readonly"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6899,6 +7188,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e6571957abe93757f0c6dd99182589054ace7da4102af4296ffcc8297eb3524"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "rusticata-macros"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
+dependencies = [
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -7348,6 +7646,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spki"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
+dependencies = [
+ "base64ct",
+ "der",
+]
+
+[[package]]
 name = "sqlparser"
 version = "0.62.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7393,6 +7701,17 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stringprep"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4df3d392d81bd458a8a621b8bffbd2302a12ffe288a9d931670948749463b1"
+dependencies = [
+ "unicode-bidi",
+ "unicode-normalization",
+ "unicode-properties",
+]
 
 [[package]]
 name = "strip-ansi-escapes"
@@ -7651,6 +7970,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
+name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7676,6 +8016,47 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "tokio-postgres"
+version = "0.7.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe2abe36f278f336bb3c4204c0e700afe15769872a68df39d4c1351e33a2cf69"
+dependencies = [
+ "async-trait",
+ "byteorder",
+ "bytes",
+ "fallible-iterator",
+ "futures-channel",
+ "futures-util",
+ "log",
+ "parking_lot",
+ "percent-encoding",
+ "phf 0.13.1",
+ "pin-project-lite",
+ "postgres-protocol",
+ "postgres-types",
+ "rand 0.10.3",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "whoami",
+]
+
+[[package]]
+name = "tokio-postgres-rustls"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27d684bad428a0f2481f42241f821db42c54e2dc81d8c00db8536c506b0a0144"
+dependencies = [
+ "const-oid 0.9.6",
+ "ring",
+ "rustls",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "x509-cert",
 ]
 
 [[package]]
@@ -8081,10 +8462,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dbc4bc3a9f746d862c45cb89d705aa10f187bb96c76001afab07a0d35ce60142"
 
 [[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unicode-segmentation"
@@ -8248,12 +8650,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "wasi"
+version = "0.14.7+wasi-0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "883478de20367e224c0090af9cf5f9fa85bed63a95c1abf3afc5c083ebc06e8c"
+dependencies = [
+ "wasip2",
+]
+
+[[package]]
 name = "wasip2"
 version = "1.0.4+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "wasite"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66fe902b4a6b8028a753d5424909b764ccf79b7a209eac9bf97e59cda9f71a42"
+dependencies = [
+ "wasi 0.14.7+wasi-0.2.4",
 ]
 
 [[package]]
@@ -8352,6 +8772,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "whoami"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626c4bac6755d76ffc12cb01b2eac751db1996b9e0041de9aa02c8c211ddc82c"
+dependencies = [
+ "libc",
+ "libredox",
+ "objc2-system-configuration",
+ "wasite",
+ "web-sys",
 ]
 
 [[package]]
@@ -8663,6 +9096,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "x509-cert"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
+dependencies = [
+ "const-oid 0.9.6",
+ "der",
+ "spki",
+ "tls_codec",
+]
+
+[[package]]
+name = "x509-parser"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
+dependencies = [
+ "asn1-rs",
+ "data-encoding",
+ "der-parser",
+ "lazy_static",
+ "nom 7.1.3",
+ "oid-registry",
+ "ring",
+ "rusticata-macros",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "xee-interpreter"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8873,6 +9336,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
+name = "yasna"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
+dependencies = [
+ "bit-vec 0.9.1",
+ "time",
+]
+
+[[package]]
 name = "yoke"
 version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8965,6 +9438,20 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
