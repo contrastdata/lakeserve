@@ -289,7 +289,7 @@ with the default `mimalloc` feature. mimalloc reads its other `MIMALLOC_` option
 | Variable | Read by | Meaning | Status |
 |---|---|---|---|
 | `MIMALLOC_PURGE_DELAY` | every role | Milliseconds before freed memory returns to the OS; the binary uses `500` unless set. | Internal |
-| `MIMALLOC_GENERIC_COLLECT` | every role | Allocations that miss mimalloc's free lists between its collections; the binary uses `1000000` unless set. | Internal |
+| `MIMALLOC_GENERIC_COLLECT` | every role | Allocations that miss mimalloc's free lists between its collections; the binary uses `1000` unless set. | Internal |
 | `MIMALLOC_ALLOW_THP` | every role | Transparent huge pages for mimalloc: `0` none, any other value all. Used when `memory.huge_pages` is not set. Until a server applies that setting, the binary asks for none unless this is set. | Internal |
 
 ## Stopping
