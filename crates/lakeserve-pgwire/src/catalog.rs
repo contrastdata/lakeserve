@@ -2941,23 +2941,40 @@ impl CatalogSource<'_> {
         if user_namespaces.as_ref().is_some_and(Vec::is_empty) {
             return out;
         }
+        let mut indexes: HashSet<u32> = HashSet::new();
         // An index is named by its OID; its relation is read to tell it.
         if let Some(oids) = &oids {
             for oid in oids {
                 if let Some((relation, key)) = self.key_of(*oid)
                     && key.index == *oid
+                    && indexes.insert(key.index)
                 {
                     out.push(self.index_row(relation, key));
                 }
             }
+        } else if let Some(names) = &names {
+            // An index is named after its table, whose keys are read to tell it.
+            let candidates: Vec<u32> = match &user_namespaces {
+                Some(n) => n.clone(),
+                None => self.namespaces().iter().map(|n| n.oid).collect(),
+            };
+            for (relation, key) in self.indexes_named(&candidates, names) {
+                if indexes.insert(key.index) {
+                    out.push(self.index_row(relation, key));
+                }
+            }
         }
-        let detail = self.has_name(&[
-            "relnatts",
-            "relhasindex",
-            "relchecks",
-            "pg_index",
-            "indexrelid",
-        ]);
+        // The relations' keys are read whenever the result may hold an index or tell of one.
+        let kinds = text_values(filter.values(16));
+        let keys = kinds.as_ref().is_none_or(|k| k.iter().any(|k| k == "i"));
+        let detail = keys
+            || self.has_name(&[
+                "relnatts",
+                "relhasindex",
+                "relchecks",
+                "pg_index",
+                "indexrelid",
+            ]);
         for relation in self.select(oids.clone(), names.clone(), user_namespaces, detail) {
             let (kind, persistence) = match relation.kind {
                 RelKind::Table => ('r', 'p'),
@@ -2973,15 +2990,52 @@ impl CatalogSource<'_> {
                 !relation.keys.is_empty(),
                 persistence,
             ));
-            if oids.is_none() {
+            if oids.is_none() && keys {
                 for key in &relation.keys {
-                    if names.as_ref().is_none_or(|n| n.contains(&key.index_name)) {
+                    if names.as_ref().is_none_or(|n| n.contains(&key.index_name))
+                        && indexes.insert(key.index)
+                    {
                         out.push(self.index_row(relation, key));
                     }
                 }
             }
         }
         let _ = Self::relation_class_rows;
+        out
+    }
+
+    /// The keys of the relations of `namespaces` whose indexes are named one of `names`, which
+    /// PostgreSQL names after their table: `<table>_pkey` and `<table>_<columns>_key`.
+    fn indexes_named(&self, namespaces: &[u32], names: &[String]) -> Vec<(&Relation, &Key)> {
+        let mut out: Vec<(&Relation, &Key)> = Vec::new();
+        for name in names {
+            let mut tables: Vec<&str> = Vec::new();
+            if let Some(table) = name.strip_suffix("_pkey") {
+                tables.push(table);
+            }
+            if let Some(rest) = name.strip_suffix("_key") {
+                tables.extend(rest.match_indices('_').map(|(i, _)| &rest[..i]));
+            }
+            for namespace in namespaces {
+                if *namespace == PG_CATALOG_OID || *namespace == INFORMATION_SCHEMA_OID {
+                    continue;
+                }
+                for table in &tables {
+                    let Some(relation) = self
+                        .relation_named(*namespace, table)
+                        .and_then(|oid| self.detailed(oid))
+                    else {
+                        continue;
+                    };
+                    for key in &relation.keys {
+                        if key.index_name == *name && !out.iter().any(|(_, k)| k.index == key.index)
+                        {
+                            out.push((relation, key));
+                        }
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -3509,7 +3563,7 @@ impl CatalogSource<'_> {
                 .collect(),
             ("pg_catalog", "pg_settings") => self.setting_rows(),
             ("pg_catalog", "pg_tables") => self
-                .select_by_names(filter, 0, 1, false)
+                .select_by_names(filter, 0, 1, self.has_name(&["hasindexes"]))
                 .into_iter()
                 .filter(|r| r.kind == RelKind::Table)
                 .map(|r| {
@@ -4393,14 +4447,17 @@ impl Source for CatalogSource<'_> {
                 }
             }
             "pg_my_temp_schema" => Cell::Int(0),
-            // Lakeserve keeps no statistics of scans or blocks.
+            // Lakeserve keeps no statistics of scans or blocks, which PostgreSQL counts as none.
             "pg_stat_get_numscans"
             | "pg_stat_get_tuples_returned"
             | "pg_stat_get_tuples_fetched"
             | "pg_stat_get_blocks_fetched"
             | "pg_stat_get_blocks_hit"
             | "pg_stat_get_live_tuples"
-            | "pg_stat_get_dead_tuples" => Cell::Null,
+            | "pg_stat_get_dead_tuples" => match args.first() {
+                Some(Cell::Null) | None => Cell::Null,
+                Some(_) => Cell::Int(0),
+            },
             "pg_is_wal_replay_paused" => {
                 return Err(PgError::new("55000", "recovery is not in progress"));
             }
@@ -4428,6 +4485,19 @@ impl Source for CatalogSource<'_> {
                         .and_then(|ns| self.relation_named(ns, relation)),
                     _ => None,
                 };
+                // Or an index, which is named after its table.
+                let found = found.or_else(|| {
+                    let (namespace, index) = match parts.as_slice() {
+                        [index] => (self.namespace_named(PUBLIC)?, index),
+                        [schema, index] | [_, schema, index] => {
+                            (self.namespace_named(schema)?, index)
+                        }
+                        _ => return None,
+                    };
+                    self.indexes_named(&[namespace], std::slice::from_ref(index))
+                        .first()
+                        .map(|(_, key)| key.index)
+                });
                 found.map(i64::from).ok_or_else(|| {
                     PgError::new(
                         code::UNDEFINED_TABLE,
@@ -4864,6 +4934,8 @@ const FUNCTIONS: &[&str] = &[
     "to_regclass",
     "to_regtype",
     "quote_ident",
+    "format",
+    "parse_ident",
     "inet_server_addr",
     "inet_server_port",
     "inet_client_addr",
@@ -5027,6 +5099,7 @@ mod tests {
         assert!(!is_catalog_query("SELECT * FROM users"));
         assert!(!is_catalog_query("INSERT INTO t SELECT version()"));
         assert!(!is_catalog_query("SELECT 'pg_class' AS x"));
+        assert!(is_catalog_query("SELECT format('%I', 'a b')"));
     }
 
     #[test]
