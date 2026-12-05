@@ -312,6 +312,127 @@ impl Default for EncodeContext {
     }
 }
 
+/// The name of [`PgText`] in a PostgreSQL session.
+pub(crate) const PG_TEXT: &str = "pg_text";
+
+/// `pg_text(x, CAST(x AS STRING))`, PostgreSQL's text of `x`, which `x::text` gives: written as
+/// the endpoint writes `x` in the text format, for the types whose text Spark's cast writes
+/// otherwise (a `timestamptz` with its offset, an interval, an array, a float and a `bytea`),
+/// and Spark's cast, its second argument, for the others. It is a function of PostgreSQL
+/// sessions only, so Spark Connect and HTTP keep Spark's cast.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PgText {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl PgText {
+    pub fn new() -> Self {
+        Self {
+            signature: datafusion::logical_expr::Signature::any(
+                2,
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+
+    /// Whether PostgreSQL writes a value of `data_type` as text otherwise than Spark's cast.
+    fn written_otherwise(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Dictionary(_, value) => Self::written_otherwise(value),
+            DataType::Timestamp(_, Some(_))
+            | DataType::Interval(_)
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::FixedSizeList(..) => true,
+            _ => false,
+        }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for PgText {
+    fn name(&self) -> &str {
+        PG_TEXT
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(arg_types.get(1).cloned().unwrap_or(DataType::Utf8))
+    }
+
+    fn simplify(
+        &self,
+        mut args: Vec<datafusion::logical_expr::Expr>,
+        info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> datafusion::common::Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
+        if args.len() == 2 && !Self::written_otherwise(&info.get_data_type(&args[0])?) {
+            return Ok(ExprSimplifyResult::Simplified(args.swap_remove(1)));
+        }
+        Ok(ExprSimplifyResult::Original(args))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::logical_expr::ColumnarValue;
+        let (Some(value), Some(field)) = (args.args.first(), args.arg_fields.first()) else {
+            return datafusion::common::exec_err!("{PG_TEXT} takes a value and its cast");
+        };
+        let scalar = matches!(value, ColumnarValue::Scalar(_));
+        let array = value.to_array(args.number_rows)?;
+        let time_zone = args
+            .config_options
+            .execution
+            .time_zone
+            .as_deref()
+            .and_then(|name| name.parse::<Tz>().ok())
+            .unwrap_or(chrono_tz::UTC);
+        let texts = pg_texts(field, &array, &EncodeContext { time_zone })
+            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+        let texts = cast(&(Arc::new(texts) as ArrayRef), args.return_type())
+            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+        Ok(if scalar {
+            ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&texts, 0)?)
+        } else {
+            ColumnarValue::Array(texts)
+        })
+    }
+}
+
+/// The text of each value of `array`, a column of `field`, as the text format writes it.
+fn pg_texts(
+    field: &FieldRef,
+    array: &ArrayRef,
+    context: &EncodeContext,
+) -> Result<StringArray, PgError> {
+    let (oid, _) = pg_type_of(field);
+    let encoder = ColumnEncoder::try_new(field, array, oid, false, context)?;
+    let mut texts = StringBuilder::with_capacity(array.len(), array.len() * 8);
+    let mut bytes = BytesMut::new();
+    for row in 0..array.len() {
+        if encoder.is_null(row) {
+            texts.append_null();
+            continue;
+        }
+        bytes.clear();
+        encoder.write(row, &mut bytes)?;
+        texts.append_value(String::from_utf8_lossy(&bytes));
+    }
+    Ok(texts.finish())
+}
+
 /// Days from 1970-01-01 to PostgreSQL's epoch, 2000-01-01.
 const PG_EPOCH_DAYS: i32 = 10_957;
 /// Microseconds from 1970-01-01 to 2000-01-01.
@@ -2029,22 +2150,29 @@ pub(crate) fn decode_text(oid: u32, text: &str, time_zone: &Tz) -> Result<Value,
 }
 
 fn decode_bytea_text(text: &str) -> Result<Vec<u8>, PgError> {
+    let invalid = || invalid_input("bytea", text);
+    let nibble = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     if let Some(hex) = text.strip_prefix("\\x") {
-        let hex: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        if !hex.len().is_multiple_of(2) {
-            return Err(invalid_input("bytea", text));
+        // Whitespace may come between bytes, never between a byte's two digits.
+        let hex = hex.as_bytes();
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let mut i = 0;
+        while i < hex.len() {
+            if hex[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            let high = nibble(hex[i]).ok_or_else(invalid)?;
+            let low = hex
+                .get(i + 1)
+                .and_then(|&b| nibble(b))
+                .ok_or_else(invalid)?;
+            out.push(high << 4 | low);
+            i += 2;
         }
-        return hex
-            .chunks(2)
-            .map(|pair| {
-                std::str::from_utf8(pair)
-                    .ok()
-                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-                    .ok_or_else(|| invalid_input("bytea", text))
-            })
-            .collect();
+        return Ok(out);
     }
-    // The escape form: `\\` and `\ooo`.
+    // The escape form: `\\` and `\ooo`, from `\000` to `\377`.
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2054,11 +2182,12 @@ fn decode_bytea_text(text: &str) -> Result<Vec<u8>, PgError> {
                 out.push(b'\\');
                 i += 2;
             } else {
-                let octal = bytes
-                    .get(i + 1..i + 4)
-                    .and_then(|o| std::str::from_utf8(o).ok())
-                    .and_then(|o| u8::from_str_radix(o, 8).ok())
-                    .ok_or_else(|| invalid_input("bytea", text))?;
+                let octal = match bytes.get(i + 1..i + 4) {
+                    Some(&[a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7']) => {
+                        (a - b'0') << 6 | (b - b'0') << 3 | (c - b'0')
+                    }
+                    _ => return Err(invalid()),
+                };
                 out.push(octal);
                 i += 4;
             }
@@ -3009,6 +3138,28 @@ pub(crate) fn interval_text_epoch(text: &str) -> Result<String, PgError> {
     ))
 }
 
+/// The Spark literal of the interval of `text` times `factor`, as PostgreSQL multiplies an
+/// interval by an integer: each of its months, days and time.
+pub(crate) fn scaled_interval_literal(text: &str, factor: i64) -> Result<String, PgError> {
+    let interval = parse_interval(text)?;
+    let scale = |field: i64| -> Result<i32, PgError> {
+        field
+            .checked_mul(factor)
+            .and_then(|f| i32::try_from(f).ok())
+            .ok_or_else(interval_out_of_range)
+    };
+    let months = scale(i64::from(interval.months))?;
+    let days = scale(i64::from(interval.days))?;
+    let micros = interval
+        .micros
+        .checked_mul(factor)
+        .ok_or_else(interval_out_of_range)?;
+    Ok(render_literal(
+        &interval_value(months, days, micros)?,
+        oid::INTERVAL,
+    ))
+}
+
 /// The months, days and microseconds of an interval that [`render_literal`] wrote.
 pub(crate) fn rendered_interval(literal: &str) -> Option<(i32, i32, i64)> {
     let inner = literal
@@ -3186,6 +3337,20 @@ mod tests {
             decode_text(oid::BYTEA, "\\x0aff", &chrono_tz::UTC).unwrap(),
             Value::Bytes(vec![10, 255])
         );
+    }
+
+    #[test]
+    fn bytea_text_is_read_as_postgresql_reads_it() {
+        let bytes = |text: &str| decode_bytea_text(text).ok();
+        assert_eq!(bytes("\\xA B"), None);
+        assert_eq!(bytes("\\xa"), None);
+        assert_eq!(bytes("\\x+f"), None);
+        assert_eq!(bytes("\\x0a ff\n10"), Some(vec![10, 255, 16]));
+        assert_eq!(bytes(" \\x00"), None);
+        assert_eq!(bytes("a\\\\b\\377"), Some(vec![b'a', b'\\', b'b', 255]));
+        assert_eq!(bytes("\\400"), None);
+        assert_eq!(bytes("\\+77"), None);
+        assert_eq!(bytes("\\x\u{e9}"), None);
     }
 
     #[test]
