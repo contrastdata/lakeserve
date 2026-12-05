@@ -20,6 +20,7 @@ use datafusion::physical_plan::joins::{CrossJoinExec, PartitionMode};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
+use lakeserve_common_datafusion::scan::StatisticsForBounds;
 use lakeserve_execution::row_fetch::RowFetchExec;
 use lakeserve_mesh::{Coordinator, Secret};
 use tokio::runtime::Handle;

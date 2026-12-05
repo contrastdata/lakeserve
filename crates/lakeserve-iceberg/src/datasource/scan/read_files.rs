@@ -12,20 +12,23 @@ use datafusion::arrow::datatypes::UInt64Type;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     ColumnStatistics, DataFusionError, Result, ScalarValue, Statistics, internal_err,
 };
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource};
 use datafusion::datasource::source::{DataSource, OpenArgs};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
 };
-use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -192,10 +195,12 @@ pub struct IcebergReadFilesExec {
     /// The scan of the files, with as many empty file groups as it has partitions.
     config: FileScanConfig,
     rows: Arc<FileRows>,
-    /// The rows the table holds, by its snapshot's summary.
-    table_rows: Option<usize>,
+    /// What planning knows of the rows the read returns, by the snapshot's metadata.
+    statistics: Arc<Statistics>,
     /// The execution under way, which the first partition to run starts.
     execution: Arc<Mutex<Option<Execution>>>,
+    /// The read's own metrics: the files it was listed and those its filters ruled out.
+    metrics: ExecutionPlanMetricsSet,
     properties: Arc<PlanProperties>,
 }
 
@@ -204,15 +209,16 @@ impl IcebergReadFilesExec {
         input: Arc<dyn ExecutionPlan>,
         config: FileScanConfig,
         rows: FileRows,
-        table_rows: Option<usize>,
+        statistics: Statistics,
     ) -> Self {
         let properties = Self::properties_of(&config);
         Self {
             input,
             config,
             rows: Arc::new(rows),
-            table_rows,
+            statistics: Arc::new(statistics),
             execution: Arc::default(),
+            metrics: ExecutionPlanMetricsSet::new(),
             properties,
         }
     }
@@ -268,24 +274,42 @@ impl IcebergReadFilesExec {
             .file_source
             .downcast_ref::<ParquetSource>()
             .and_then(|parquet| parquet.table_parquet_options().global.metadata_size_hint);
+        // A scan that prunes pages reads each file's page index: planning reads it with the
+        // footer, ahead of the streams, which then find both cached. A predicate prunes pages if
+        // it tests columns' values: a static one, or a dynamic filter with the summaries of a
+        // join's keys, which go with bounds that prune.
+        let page_index = self
+            .config
+            .file_source
+            .downcast_ref::<ParquetSource>()
+            .is_some_and(|parquet| {
+                parquet.table_parquet_options().global.enable_page_index
+                    && parquet.filter().is_some_and(|predicate| {
+                        dynamic_filters(&predicate).is_empty() || parquet.statistics_bounds()
+                    })
+            });
         let planner = Arc::new(ArrivingFilePlanner::new(
             store,
             file_metadata_cache_for(&context.runtime_env().cache_manager, url),
             metadata_size_hint,
             Some(Arc::clone(self.config.file_schema())),
+            page_index,
         ));
         let concurrency = if self.rows.limited {
             LIMITED_FOOTERS_IN_FLIGHT
         } else {
             FOOTERS_IN_FLIGHT
         };
-        let feeding = SpawnedTask::spawn(feed_files(
-            select_all(inputs),
+        let file_source = Arc::clone(&self.config.file_source);
+        let selection = Arc::new(FileSelection {
             rows,
+            source: file_source,
             planner,
             concurrency,
-            feed,
-        ));
+            listed: MetricBuilder::new(&self.metrics).global_counter("files_listed"),
+            ruled_out: MetricBuilder::new(&self.metrics).global_counter("files_ruled_out"),
+        });
+        let feeding = SpawnedTask::spawn(feed_files(select_all(inputs), selection, feed));
         let feeding = Arc::new(feeding);
         *execution = Some(Execution {
             source: source.clone(),
@@ -295,39 +319,90 @@ impl IcebergReadFilesExec {
     }
 }
 
-/// Gives `feed` the files of the rows of `listing`, each planned from its footer as it arrives,
-/// `concurrency` of them at a time.
-async fn feed_files(
-    listing: futures::stream::SelectAll<SendableRecordBatchStream>,
+/// What a read does with the files that its input lists, before its streams take them: it leaves
+/// out those that the scan's predicate, as it stands, rules out by their statistics, and plans the
+/// others from their footers, `concurrency` at a time. Whatever lists the files, here or another
+/// process, the read selects them alike.
+struct FileSelection {
     rows: Arc<FileRows>,
+    /// The scan's Parquet source, whose predicate, with the dynamic filters that joins and top-Ns
+    /// above the scan fill in, rules files out.
+    source: Arc<dyn FileSource>,
     planner: Arc<ArrivingFilePlanner>,
     concurrency: usize,
+    listed: Count,
+    ruled_out: Count,
+}
+
+impl FileSelection {
+    /// `files`, without those that the predicate rules out as it stands.
+    fn keep(&self, mut files: Vec<PartitionedFile>) -> Result<Vec<PartitionedFile>> {
+        self.listed.add(files.len());
+        let Some(parquet) = self.source.downcast_ref::<ParquetSource>() else {
+            return Ok(files);
+        };
+        let ruled_out = parquet.rules_out(&files)?;
+        let mut index = 0;
+        files.retain(|_| {
+            let keep = !ruled_out[index];
+            index += 1;
+            keep
+        });
+        self.ruled_out.add(ruled_out.len() - files.len());
+        Ok(files)
+    }
+
+    /// `file` planned from its footer, `None` if planning rules it out. A file whose footer is
+    /// cached goes to the streams as it is; the others are planned on a task of their own each,
+    /// as decoding footers is CPU work for every worker.
+    async fn plan(&self, file: PartitionedFile) -> Result<Option<PartitionedFile>> {
+        if self.planner.footer_cached(&file) {
+            return Ok(Some(file));
+        }
+        let planner = Arc::clone(&self.planner);
+        SpawnedTask::spawn(async move { planner.plan(file).await })
+            .join_unwind()
+            .await
+            .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?
+    }
+}
+
+/// The dynamic filters of `predicate`.
+fn dynamic_filters(predicate: &Arc<dyn PhysicalExpr>) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut filters = vec![];
+    let _ = predicate.apply(|expr| {
+        if expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some() {
+            filters.push(Arc::clone(expr));
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    filters
+}
+
+/// Gives `feed` the files of the rows of `listing` that `selection` keeps, each planned as it
+/// arrives. The listing is read only as fast as the selection plans its files, so a read that
+/// ends early stops listing too.
+async fn feed_files(
+    listing: futures::stream::SelectAll<SendableRecordBatchStream>,
+    selection: Arc<FileSelection>,
     feed: FileFeed,
 ) {
-    let files = listing
-        .map(|batch| batch.and_then(|batch| rows.files(&batch)))
+    let kept = listing
+        .map(|batch| {
+            batch
+                .and_then(|batch| selection.rows.files(&batch))
+                .and_then(|files| selection.keep(files))
+        })
         .map_ok(|files| stream::iter(files.into_iter().map(Ok::<_, DataFusionError>)))
         .try_flatten();
     let mut planned = std::pin::pin!(
-        files
-            .map(|file| {
-                // A file whose footer is cached goes to the streams as it is; the others are
-                // planned on a task of their own each, as decoding footers is CPU work for
-                // every worker.
-                let planner = Arc::clone(&planner);
-                async move {
-                    let file = file?;
-                    if planner.footer_cached(&file) {
-                        return Ok(Some(file));
-                    }
-                    SpawnedTask::spawn(async move { planner.plan(file).await })
-                        .join_unwind()
-                        .await
-                        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?
-                }
-            })
-            .buffer_unordered(concurrency.max(1))
-            .ready_chunks(64)
+        kept.map(|file| {
+            let selection = Arc::clone(&selection);
+            async move { selection.plan(file?).await }
+        })
+        .buffer_unordered(selection.concurrency.max(1))
+        .ready_chunks(64)
     );
     while let Some(chunk) = planned.next().await {
         let mut files = Vec::with_capacity(chunk.len());
@@ -439,18 +514,19 @@ impl ExecutionPlan for IcebergReadFilesExec {
     }
 
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
-        let schema = self.schema();
-        let mut statistics = Statistics::new_unknown(&schema);
-        if partition.is_none()
-            && let Some(rows) = self.table_rows
-        {
-            statistics.num_rows = Precision::Inexact(rows);
-        }
-        Ok(Arc::new(statistics))
+        // A partition reads whichever files its stream takes.
+        Ok(match partition {
+            Some(_) => Arc::new(Statistics::new_unknown(&self.schema())),
+            None => Arc::clone(&self.statistics),
+        })
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.config.metrics().clone_inner())
+        let mut metrics = self.config.metrics().clone_inner();
+        for metric in self.metrics.clone_inner().iter() {
+            metrics.push(Arc::clone(metric));
+        }
+        Some(metrics)
     }
 
     fn fetch(&self) -> Option<usize> {
