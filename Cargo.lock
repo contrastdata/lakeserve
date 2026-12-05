@@ -4266,11 +4266,13 @@ dependencies = [
 name = "lakeserve-bench"
 version = "0.2.0"
 dependencies = [
+ "bytes",
  "clap",
  "futures",
  "hdrhistogram",
  "lakeserve-spark-connect",
  "reqwest 0.12.28",
+ "serde_json",
  "tokio",
  "tonic",
  "uuid",
