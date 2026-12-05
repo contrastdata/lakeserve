@@ -409,7 +409,9 @@ pub(crate) fn parse(sql: &str) -> Result<Query, PgError> {
     if tokens.iter().filter(|t| chains(t)).count() > MAX_OPERATORS {
         return Err(PgError::new(
             "54001",
-            format!("stack depth limit exceeded: a query of the system catalogs may hold at most {MAX_OPERATORS} operators"),
+            format!(
+                "stack depth limit exceeded: a query of the system catalogs may hold at most {MAX_OPERATORS} operators"
+            ),
         ));
     }
     let mut statements = Parser::new(&PostgreSqlDialect {})
@@ -675,12 +677,20 @@ enum FactorKind {
     Catalog(RelationRef),
     Cte(usize),
     Derived,
-    Function { ordinality: bool },
+    Function {
+        ordinality: bool,
+    },
     /// A function of the catalog that returns rows.
-    Table { ordinality: bool },
+    Table {
+        ordinality: bool,
+    },
     /// A function that returns one value, as a relation of one row.
-    Scalar { ordinality: bool },
-    Unnest { ordinality: bool },
+    Scalar {
+        ordinality: bool,
+    },
+    Unnest {
+        ordinality: bool,
+    },
     Nested,
 }
 
@@ -1116,14 +1126,30 @@ impl Binder<'_> {
                 let (lu, ru) = {
                     let bound = self.bound.borrow();
                     (
-                        bound.unknown.get(&ptr(left.as_ref())).cloned().unwrap_or_default(),
-                        bound.unknown.get(&ptr(right.as_ref())).cloned().unwrap_or_default(),
+                        bound
+                            .unknown
+                            .get(&ptr(left.as_ref()))
+                            .cloned()
+                            .unwrap_or_default(),
+                        bound
+                            .unknown
+                            .get(&ptr(right.as_ref()))
+                            .cloned()
+                            .unwrap_or_default(),
                     )
                 };
                 let mut columns = Vec::new();
                 for (i, ((name, a), (_, b))) in l.iter().zip(r.iter()).enumerate() {
-                    let a = if lu.get(i) == Some(&true) { ty::UNKNOWN } else { *a };
-                    let b = if ru.get(i) == Some(&true) { ty::UNKNOWN } else { *b };
+                    let a = if lu.get(i) == Some(&true) {
+                        ty::UNKNOWN
+                    } else {
+                        *a
+                    };
+                    let b = if ru.get(i) == Some(&true) {
+                        ty::UNKNOWN
+                    } else {
+                        *b
+                    };
                     columns.push((name.clone(), output_of(unify(&[a, b], what)?)));
                 }
                 Arc::new(columns)
@@ -1520,7 +1546,9 @@ impl Binder<'_> {
             match ordinal(e) {
                 Some(i) => Some(i),
                 None => match e {
-                    Expr::Identifier(id) if output.iter().filter(|(n, _)| *n == ident(id)).count() == 1 => {
+                    Expr::Identifier(id)
+                        if output.iter().filter(|(n, _)| *n == ident(id)).count() == 1 =>
+                    {
                         output.iter().position(|(n, _)| *n == ident(id))
                     }
                     e => output_exprs.iter().position(|o| o.is_some_and(|o| o == e)),
@@ -1532,7 +1560,10 @@ impl Binder<'_> {
                 Some(i) if i >= output.len() => {
                     return Err(PgError::new(
                         "42P10",
-                        format!("SELECT DISTINCT ON position {} is not in select list", i + 1),
+                        format!(
+                            "SELECT DISTINCT ON position {} is not in select list",
+                            i + 1
+                        ),
                     ));
                 }
                 Some(i) => OrderTarget::Output(i),
@@ -2039,7 +2070,7 @@ impl Binder<'_> {
                 if is_aggregate_name(other) || WINDOW_FUNCTIONS.contains(&other) {
                     return Err(PgError::new(
                         "42803",
-                        format!("aggregate functions are not allowed in functions in FROM"),
+                        "aggregate functions are not allowed in functions in FROM",
                     ));
                 }
                 let (kind, mut names) = match self.source.table_function(other, &types) {
@@ -4505,7 +4536,12 @@ impl Eval<'_> {
     }
 
     /// The rows of the branch `branch` of the set operation `body`, as values of its columns.
-    fn as_output(&self, branch: &SetExpr, body: &SetExpr, rows: Vec<Row>) -> Result<Vec<Row>, PgError> {
+    fn as_output(
+        &self,
+        branch: &SetExpr,
+        body: &SetExpr,
+        rows: Vec<Row>,
+    ) -> Result<Vec<Row>, PgError> {
         let (Some(from), Some(to)) = (
             self.bound.outputs.get(&ptr(branch)),
             self.bound.outputs.get(&ptr(body)),
@@ -4868,8 +4904,14 @@ impl Eval<'_> {
                         .iter()
                         .map(|i| (rows[*i].0.as_slice(), rows[*i].1.as_deref()))
                         .collect();
-                    let value =
-                        self.aggregate_inputs(f, &name, &inputs, partition[0], parent, ty::UNKNOWN)?;
+                    let value = self.aggregate_inputs(
+                        f,
+                        &name,
+                        &inputs,
+                        partition[0],
+                        parent,
+                        ty::UNKNOWN,
+                    )?;
                     for i in &partition {
                         values[*i] = value.clone();
                     }
@@ -5334,7 +5376,7 @@ impl Eval<'_> {
                     }
                 }
                 if keep_left && !matched {
-                    self.charge_row(&l)?;
+                    self.charge_row(l)?;
                     out.push(l.clone());
                 }
             }
@@ -5362,7 +5404,7 @@ impl Eval<'_> {
                         Some(key) => k.push(key),
                         None => {
                             if keep_left {
-                                self.charge_row(&l)?;
+                                self.charge_row(l)?;
                                 out.push(l.clone());
                             }
                             continue 'left;
@@ -5385,7 +5427,7 @@ impl Eval<'_> {
                     return Err(too_large());
                 }
                 if keep_left && !matched {
-                    self.charge_row(&l)?;
+                    self.charge_row(l)?;
                     out.push(l.clone());
                 }
             }
@@ -5499,8 +5541,12 @@ impl Eval<'_> {
                     }
                 }
             }
-            let merged: Vec<(usize, usize, Option<usize>)> =
-                self.bound.using.get(&ptr(join)).cloned().unwrap_or_default();
+            let merged: Vec<(usize, usize, Option<usize>)> = self
+                .bound
+                .using
+                .get(&ptr(join))
+                .cloned()
+                .unwrap_or_default();
             let using: Vec<(usize, usize, Ty)> = merged
                 .iter()
                 .map(|(l, r, _)| {
@@ -5614,7 +5660,7 @@ impl Eval<'_> {
                 }
             }
             if keep_left && !matched {
-                self.charge_row(&l)?;
+                self.charge_row(l)?;
                 out.push(l.clone());
             }
             if out.len() > MAX_ROWS {
@@ -6305,7 +6351,9 @@ impl Eval<'_> {
                 self.tick()?;
                 match &select.selection {
                     Some(selection) => {
-                        if self.eval(selection, &Scope::new(&row, Some(parent)))?.to_bool()
+                        if self
+                            .eval(selection, &Scope::new(&row, Some(parent)))?
+                            .to_bool()
                             == Some(true)
                         {
                             return Ok(true);
@@ -6619,7 +6667,9 @@ impl Eval<'_> {
                     }
                     Cell::Int(in_range(f.round() as i64, to)?)
                 }
-                Cell::Numeric(d) => Cell::Int(in_range(d.to_i64().ok_or_else(|| out_of_range(to))?, to)?),
+                Cell::Numeric(d) => {
+                    Cell::Int(in_range(d.to_i64().ok_or_else(|| out_of_range(to))?, to)?)
+                }
                 Cell::Bool(b) if to == ty::INT4 => Cell::Int(i64::from(*b)),
                 Cell::Text(t) => {
                     let v = t.trim().parse::<i64>().map_err(|_| invalid(&value))?;
@@ -7454,12 +7504,13 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
                 return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
             }
             (Some(Cell::Int(a)), Some(Cell::Int(b))) => Cell::Int(a.checked_rem(*b).unwrap_or(0)),
-            (Some(a @ (Cell::Int(_) | Cell::Numeric(_))), Some(b @ (Cell::Int(_) | Cell::Numeric(_)))) => {
-                match (a.to_dec(), b.to_dec()) {
-                    (Some(x), Some(y)) => Cell::Numeric(x.rem(y)?),
-                    _ => Cell::Null,
-                }
-            }
+            (
+                Some(a @ (Cell::Int(_) | Cell::Numeric(_))),
+                Some(b @ (Cell::Int(_) | Cell::Numeric(_))),
+            ) => match (a.to_dec(), b.to_dec()) {
+                (Some(x), Some(y)) => Cell::Numeric(x.rem(y)?),
+                _ => Cell::Null,
+            },
             (Some(a), Some(b)) => match (a.to_float(), b.to_float()) {
                 (Some(_), Some(0.0)) => {
                     return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
@@ -7555,8 +7606,16 @@ impl Dec {
             )
         };
         let trimmed = text.trim();
-        if ["nan", "infinity", "+infinity", "-infinity", "inf", "+inf", "-inf"]
-            .contains(&trimmed.to_ascii_lowercase().as_str())
+        if [
+            "nan",
+            "infinity",
+            "+infinity",
+            "-infinity",
+            "inf",
+            "+inf",
+            "-inf",
+        ]
+        .contains(&trimmed.to_ascii_lowercase().as_str())
         {
             return Err(PgError::unsupported(
                 "special numeric values are not supported in queries of the system catalogs",
@@ -7586,7 +7645,10 @@ impl Dec {
         let mut scale = fraction.len() as i64 - exponent;
         let mut digits = digits.to_string();
         if scale < 0 {
-            digits.extend(std::iter::repeat_n('0', usize::try_from(-scale).unwrap_or(0)));
+            digits.extend(std::iter::repeat_n(
+                '0',
+                usize::try_from(-scale).unwrap_or(0),
+            ));
             scale = 0;
         }
         if digits.len() > DEC_DIGITS as usize || scale > i64::from(DEC_DIGITS) {
@@ -7680,7 +7742,9 @@ impl Dec {
         let exponent = digits.len() as i64 - 1 - i64::from(self.scale);
         let weight = exponent.div_euclid(4);
         let lead = usize::try_from(exponent - 4 * weight + 1).unwrap_or(1);
-        let first = digits[..lead.min(digits.len())].parse::<i128>().unwrap_or(0)
+        let first = digits[..lead.min(digits.len())]
+            .parse::<i128>()
+            .unwrap_or(0)
             * 10i128.pow(u32::try_from(lead.saturating_sub(digits.len())).unwrap_or(0));
         (weight, first)
     }
@@ -7706,7 +7770,9 @@ impl Dec {
         let (numerator, denominator) = if shift >= 0 {
             (
                 self.mantissa
-                    .checked_mul(pow10(u32::try_from(shift).map_err(|_| numeric_overflow())?)?)
+                    .checked_mul(pow10(
+                        u32::try_from(shift).map_err(|_| numeric_overflow())?,
+                    )?)
                     .ok_or_else(numeric_overflow)?,
                 other.mantissa,
             )
@@ -7715,7 +7781,9 @@ impl Dec {
                 self.mantissa,
                 other
                     .mantissa
-                    .checked_mul(pow10(u32::try_from(-shift).map_err(|_| numeric_overflow())?)?)
+                    .checked_mul(pow10(
+                        u32::try_from(-shift).map_err(|_| numeric_overflow())?,
+                    )?)
                     .ok_or_else(numeric_overflow)?,
             )
         };
@@ -7777,7 +7845,8 @@ impl Dec {
         let q = adjust(q, r, divisor);
         let restore = u32::try_from((-digits).max(0)).unwrap_or(0);
         Dec::new(
-            q.checked_mul(pow10(restore)?).ok_or_else(numeric_overflow)?,
+            q.checked_mul(pow10(restore)?)
+                .ok_or_else(numeric_overflow)?,
             scale,
         )
     }
@@ -7794,7 +7863,8 @@ impl Dec {
 
     pub(crate) fn cmp(self, other: Dec) -> Ordering {
         let int = |d: Dec| d.mantissa / 10i128.pow(d.scale);
-        let frac = |d: Dec, scale: u32| (d.mantissa % 10i128.pow(d.scale)) * 10i128.pow(scale - d.scale);
+        let frac =
+            |d: Dec, scale: u32| (d.mantissa % 10i128.pow(d.scale)) * 10i128.pow(scale - d.scale);
         match int(self).cmp(&int(other)) {
             Ordering::Equal => {
                 let scale = self.scale.max(other.scale);
@@ -7851,22 +7921,23 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
     let mut chars = template.chars().peekable();
     let mut next = 0usize;
     // A number of the template, as a position or a width.
-    let number = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Result<Option<usize>, PgError> {
-        let mut digits = String::new();
-        while let Some(c) = chars.peek().copied().filter(char::is_ascii_digit) {
-            digits.push(c);
-            chars.next();
-        }
-        if digits.is_empty() {
-            return Ok(None);
-        }
-        digits
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n <= i32::MAX as usize)
-            .map(Some)
-            .ok_or_else(|| invalid("number is out of range"))
-    };
+    let number =
+        |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Result<Option<usize>, PgError> {
+            let mut digits = String::new();
+            while let Some(c) = chars.peek().copied().filter(char::is_ascii_digit) {
+                digits.push(c);
+                chars.next();
+            }
+            if digits.is_empty() {
+                return Ok(None);
+            }
+            digits
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n <= i32::MAX as usize)
+                .map(Some)
+                .ok_or_else(|| invalid("number is out of range"))
+        };
     while let Some(c) = chars.next() {
         if c != '%' {
             out.push(c);
@@ -7886,7 +7957,9 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
             chars.next();
             position = first;
             if position == Some(0) {
-                return Err(invalid("format specifies argument 0, but arguments are numbered from 1"));
+                return Err(invalid(
+                    "format specifies argument 0, but arguments are numbered from 1",
+                ));
             }
         } else if let Some(w) = first {
             width = Some(w as i64);
@@ -7902,7 +7975,9 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
                     Some(n) if chars.peek() == Some(&'$') => {
                         chars.next();
                         n.checked_sub(1).ok_or_else(|| {
-                            invalid("format specifies argument 0, but arguments are numbered from 1")
+                            invalid(
+                                "format specifies argument 0, but arguments are numbered from 1",
+                            )
                         })?
                     }
                     Some(_) => return Err(invalid("unterminated format() type specifier")),
@@ -7914,7 +7989,10 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
                 let value = args.get(index).ok_or_else(too_few)?;
                 width = match value {
                     Cell::Null => None,
-                    v => Some(v.to_int().ok_or_else(|| invalid("width argument is not an integer"))?),
+                    v => Some(
+                        v.to_int()
+                            .ok_or_else(|| invalid("width argument is not an integer"))?,
+                    ),
                 };
             } else if let Some(w) = number(&mut chars)? {
                 width = Some(w as i64);
@@ -8823,7 +8901,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn format_writes_strings_identifiers_and_literals() {
         assert_eq!(
@@ -8844,9 +8921,15 @@ mod tests {
                 text("1 t"),
             ]]
         );
-        assert_eq!(error("SELECT format('%s %s', 'a')"), code::INVALID_PARAMETER_VALUE);
+        assert_eq!(
+            error("SELECT format('%s %s', 'a')"),
+            code::INVALID_PARAMETER_VALUE
+        );
         assert_eq!(error("SELECT format('%I', NULL)"), "22004");
-        assert_eq!(error("SELECT format('%x', 1)"), code::INVALID_PARAMETER_VALUE);
+        assert_eq!(
+            error("SELECT format('%x', 1)"),
+            code::INVALID_PARAMETER_VALUE
+        );
         // Metabase's columns of a table.
         assert_eq!(
             rows(
@@ -8870,8 +8953,14 @@ mod tests {
                 Cell::List(vec![text("a"), text("b")]),
             ]]
         );
-        assert_eq!(error("SELECT parse_ident('a.')"), code::INVALID_PARAMETER_VALUE);
-        assert_eq!(error("SELECT parse_ident('a b')"), code::INVALID_PARAMETER_VALUE);
+        assert_eq!(
+            error("SELECT parse_ident('a.')"),
+            code::INVALID_PARAMETER_VALUE
+        );
+        assert_eq!(
+            error("SELECT parse_ident('a b')"),
+            code::INVALID_PARAMETER_VALUE
+        );
     }
 
     #[test]
@@ -8891,7 +8980,10 @@ mod tests {
             rows("SELECT x, y.y FROM lower('AB') x, lower('C') y", &[]),
             vec![vec![text("ab"), text("c")]]
         );
-        assert_eq!(rows("SELECT * FROM answer()", &[]), vec![vec![Cell::Int(42)]]);
+        assert_eq!(
+            rows("SELECT * FROM answer()", &[]),
+            vec![vec![Cell::Int(42)]]
+        );
         assert_eq!(error("SELECT * FROM nope()"), code::UNDEFINED_FUNCTION);
         assert_eq!(error("SELECT * FROM count(1)"), "42803");
     }
@@ -8906,7 +8998,10 @@ mod tests {
         assert_eq!(error("SELECT lower(1, 2)"), code::UNDEFINED_FUNCTION);
         assert_eq!(error("SELECT lower(1)"), code::UNDEFINED_FUNCTION);
         assert_eq!(error("SELECT left('abc')"), code::UNDEFINED_FUNCTION);
-        assert_eq!(error("SELECT CASE WHEN true THEN 1 ELSE 'x'::text END"), code::DATATYPE_MISMATCH);
+        assert_eq!(
+            error("SELECT CASE WHEN true THEN 1 ELSE 'x'::text END"),
+            code::DATATYPE_MISMATCH
+        );
         assert_eq!(error("SELECT 1 IN ('a'::text)"), code::UNDEFINED_FUNCTION);
         // Untyped literals and nulls take the type of the other branch, and each branch's
         // values are of the result's type.
@@ -8930,7 +9025,10 @@ mod tests {
 
     #[test]
     fn limits_are_integers_or_errors() {
-        assert_eq!(rows("SELECT id FROM t ORDER BY id LIMIT 3 / 2", &[]).len(), 1);
+        assert_eq!(
+            rows("SELECT id FROM t ORDER BY id LIMIT 3 / 2", &[]).len(),
+            1
+        );
         assert_eq!(rows("SELECT id FROM t LIMIT NULL", &[]).len(), 3);
         assert_eq!(
             error("SELECT id FROM t LIMIT 'not an integer'"),
@@ -9005,7 +9103,10 @@ mod tests {
     #[test]
     fn exists_does_not_evaluate_its_select_list() {
         assert_eq!(
-            rows("SELECT EXISTS (SELECT 1 / 0 FROM t), EXISTS (SELECT 1 FROM e)", &[]),
+            rows(
+                "SELECT EXISTS (SELECT 1 / 0 FROM t), EXISTS (SELECT 1 FROM e)",
+                &[]
+            ),
             vec![vec![Cell::Bool(true), Cell::Bool(false)]]
         );
     }
@@ -9036,7 +9137,10 @@ mod tests {
         };
         assert_eq!(rows(&any(600), &[]), vec![vec![Cell::Int(1)]]);
         let unions = |n: usize| vec!["SELECT id FROM t"; n].join(" UNION ALL ");
-        assert_eq!(rows(&format!("SELECT count(*) FROM ({}) u", unions(500)), &[]).len(), 1);
+        assert_eq!(
+            rows(&format!("SELECT count(*) FROM ({}) u", unions(500)), &[]).len(),
+            1
+        );
         assert_eq!(error(&unions(5000)), "54001");
     }
 
@@ -9063,5 +9167,4 @@ mod tests {
         );
         assert_eq!(types("SELECT * FROM t").len(), 3);
     }
-
 }

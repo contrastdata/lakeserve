@@ -2290,7 +2290,12 @@ fn queries_of_bi_tools_and_drivers_are_answered_as_postgresql_answers_them() {
             (
                 "SELECT format('%I.%I', 'public', 'Mixed Case'), format('%L', 'it''s'), \
                  format('%s-%s', 1, NULL), format('%2$s %1$s|%-4s|', 'a', 'b')",
-                vec![texts(&["public.\"Mixed Case\"", "'it''s'", "1-", "b a|b   |"])],
+                vec![texts(&[
+                    "public.\"Mixed Case\"",
+                    "'it''s'",
+                    "1-",
+                    "b a|b   |",
+                ])],
             ),
             (
                 "SELECT parse_ident('public.\"Mixed Case\"')",
@@ -2371,12 +2376,26 @@ fn regprocedure_names_functions_by_their_signatures() {
                  pg_catalog.to_regprocedure('int4in(text)') IS NULL",
             )
             .await,
-            vec![texts(&["int4in(cstring)", "1701", "numeric_in(cstring,oid,integer)", "t"])]
+            vec![texts(&[
+                "int4in(cstring)",
+                "1701",
+                "numeric_in(cstring,oid,integer)",
+                "t"
+            ])]
         );
         for (sql, state) in [
-            ("SELECT 'int4in'::regprocedure", SqlState::INVALID_TEXT_REPRESENTATION),
-            ("SELECT 'int4in(integer)'::regprocedure", SqlState::UNDEFINED_FUNCTION),
-            ("SELECT 'int4in(nosuchtype)'::regprocedure", SqlState::UNDEFINED_OBJECT),
+            (
+                "SELECT 'int4in'::regprocedure",
+                SqlState::INVALID_TEXT_REPRESENTATION,
+            ),
+            (
+                "SELECT 'int4in(integer)'::regprocedure",
+                SqlState::UNDEFINED_FUNCTION,
+            ),
+            (
+                "SELECT 'int4in(nosuchtype)'::regprocedure",
+                SqlState::UNDEFINED_OBJECT,
+            ),
         ] {
             assert_eq!(fails(&client, sql).await, state, "{sql}");
         }

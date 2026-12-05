@@ -1867,11 +1867,7 @@ zone U1";
 /// The settings that PostgreSQL presets and a session cannot change, beside those of the
 /// session: `pg_settings` and `current_setting` tell them, as drivers read them.
 const PRESETS: &[(&str, &str, &str)] = &[
-    (
-        "block_size",
-        "8192",
-        "Shows the size of a disk block.",
-    ),
+    ("block_size", "8192", "Shows the size of a disk block."),
     (
         "default_table_access_method",
         "heap",
@@ -2653,14 +2649,6 @@ impl CatalogSource<'_> {
         }
     }
 
-    fn temp_relations(&self) -> impl Iterator<Item = &Relation> {
-        self.namespaces();
-        self.data
-            .relations
-            .values()
-            .filter(|r| r.kind == RelKind::TempView)
-    }
-
     /// The relation `oid`, if the catalog has it; if it has not been read, the evaluation needs
     /// it.
     fn relation(&self, oid: u32) -> Option<&Relation> {
@@ -2723,10 +2711,11 @@ impl CatalogSource<'_> {
     /// The relation the search path finds by `name`.
     fn find_visible(&self, name: &str) -> Option<u32> {
         self.namespaces();
-        if let Some(temp) = self
-            .namespace_named(PUBLIC)
-            .and_then(|public| self.data.named(public, name).find(|t| t.kind == RelKind::TempView))
-        {
+        if let Some(temp) = self.namespace_named(PUBLIC).and_then(|public| {
+            self.data
+                .named(public, name)
+                .find(|t| t.kind == RelKind::TempView)
+        }) {
             return Some(temp.oid);
         }
         if let Some(system) = system_relation_named("pg_catalog", name) {
@@ -4065,35 +4054,80 @@ fn function_type(name: &str) -> Option<Ty> {
 /// The fewest and most arguments of the catalog's function `name`.
 fn function_arity(name: &str) -> (usize, usize) {
     match name {
-        "version" | "current_database" | "current_catalog" | "current_schema" | "current_user"
-        | "session_user" | "user" | "current_role" | "getpgusername" | "pg_backend_pid"
-        | "txid_current" | "pg_current_xact_id" | "pg_postmaster_start_time"
-        | "pg_conf_load_time" | "pg_is_in_recovery" | "pg_jit_available"
-        | "pg_is_wal_replay_paused" | "pg_my_temp_schema" | "inet_server_addr"
-        | "inet_client_addr" | "inet_server_port" | "inet_client_port" => (0, 0),
-        "current_schemas" | "pg_get_userbyid" | "pg_encoding_to_char" | "pg_char_to_encoding"
-        | "pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible"
-        | "pg_opclass_is_visible" | "pg_collation_is_visible" | "pg_operator_is_visible"
-        | "pg_conversion_is_visible" | "pg_statistics_obj_is_visible"
-        | "pg_ts_config_is_visible" | "pg_is_other_temp_schema" | "pg_relation_is_publishable"
-        | "pg_get_function_arguments" | "pg_get_function_result"
-        | "pg_get_function_identity_arguments" | "pg_get_function_sqlbody"
-        | "pg_get_partkeydef" | "pg_get_statisticsobjdef_columns"
-        | "pg_get_partition_constraintdef" | "pg_tablespace_location" | "pg_size_pretty"
-        | "pg_indexes_size" | "pg_table_size" | "pg_total_relation_size" | "pg_database_size"
-        | "to_regclass" | "to_regtype" | "to_regproc" | "to_regprocedure" | "to_regnamespace"
+        "version"
+        | "current_database"
+        | "current_catalog"
+        | "current_schema"
+        | "current_user"
+        | "session_user"
+        | "user"
+        | "current_role"
+        | "getpgusername"
+        | "pg_backend_pid"
+        | "txid_current"
+        | "pg_current_xact_id"
+        | "pg_postmaster_start_time"
+        | "pg_conf_load_time"
+        | "pg_is_in_recovery"
+        | "pg_jit_available"
+        | "pg_is_wal_replay_paused"
+        | "pg_my_temp_schema"
+        | "inet_server_addr"
+        | "inet_client_addr"
+        | "inet_server_port"
+        | "inet_client_port" => (0, 0),
+        "current_schemas"
+        | "pg_get_userbyid"
+        | "pg_encoding_to_char"
+        | "pg_char_to_encoding"
+        | "pg_table_is_visible"
+        | "pg_type_is_visible"
+        | "pg_function_is_visible"
+        | "pg_opclass_is_visible"
+        | "pg_collation_is_visible"
+        | "pg_operator_is_visible"
+        | "pg_conversion_is_visible"
+        | "pg_statistics_obj_is_visible"
+        | "pg_ts_config_is_visible"
+        | "pg_is_other_temp_schema"
+        | "pg_relation_is_publishable"
+        | "pg_get_function_arguments"
+        | "pg_get_function_result"
+        | "pg_get_function_identity_arguments"
+        | "pg_get_function_sqlbody"
+        | "pg_get_partkeydef"
+        | "pg_get_statisticsobjdef_columns"
+        | "pg_get_partition_constraintdef"
+        | "pg_tablespace_location"
+        | "pg_size_pretty"
+        | "pg_indexes_size"
+        | "pg_table_size"
+        | "pg_total_relation_size"
+        | "pg_database_size"
+        | "to_regclass"
+        | "to_regtype"
+        | "to_regproc"
+        | "to_regprocedure"
+        | "to_regnamespace"
         | "to_regrole"
-        | "pg_stat_get_numscans" | "pg_stat_get_tuples_returned"
-        | "pg_stat_get_tuples_fetched" | "pg_stat_get_blocks_fetched"
-        | "pg_stat_get_blocks_hit" | "pg_stat_get_live_tuples" | "pg_stat_get_dead_tuples" => {
-            (1, 1)
-        }
+        | "pg_stat_get_numscans"
+        | "pg_stat_get_tuples_returned"
+        | "pg_stat_get_tuples_fetched"
+        | "pg_stat_get_blocks_fetched"
+        | "pg_stat_get_blocks_hit"
+        | "pg_stat_get_live_tuples"
+        | "pg_stat_get_dead_tuples" => (1, 1),
         "format_type" | "col_description" | "shobj_description" | "pg_get_serial_sequence" => {
             (2, 2)
         }
         "pg_get_expr" => (2, 3),
-        "pg_get_constraintdef" | "pg_get_viewdef" | "pg_get_triggerdef" | "pg_get_ruledef"
-        | "obj_description" | "current_setting" | "pg_relation_size" => (1, 2),
+        "pg_get_constraintdef"
+        | "pg_get_viewdef"
+        | "pg_get_triggerdef"
+        | "pg_get_ruledef"
+        | "obj_description"
+        | "current_setting"
+        | "pg_relation_size" => (1, 2),
         "pg_get_indexdef" => (1, 3),
         "set_config" => (3, 3),
         "has_table_privilege"
@@ -4222,7 +4256,11 @@ impl Source for CatalogSource<'_> {
                             'T' => "reserved (can be function or type name)",
                             _ => "reserved",
                         },
-                        if bare { "can be bare label" } else { "requires AS" }
+                        if bare {
+                            "can be bare label"
+                        } else {
+                            "requires AS"
+                        }
                     ])
                 })
                 .collect(),
@@ -4711,14 +4749,13 @@ impl Source for CatalogSource<'_> {
             ty::REGPROC | ty::REGPROCEDURE if oid == 0 => return "-".to_string(),
             ty::REGPROC => pg_proc(oid).map(|p| p.1.to_string()),
             ty::REGPROCEDURE => pg_proc(oid).map(|p| {
-                let args: Vec<String> = p
-                    .3
-                    .iter()
-                    .map(|t| match (type_sql_name(*t, -1), pg_type(*t)) {
-                        (name, Some(pg)) if name == "unknown" => pg.name.to_string(),
-                        (name, _) => name,
-                    })
-                    .collect();
+                let args: Vec<String> =
+                    p.3.iter()
+                        .map(|t| match (type_sql_name(*t, -1), pg_type(*t)) {
+                            (name, Some(pg)) if name == "unknown" => pg.name.to_string(),
+                            (name, _) => name,
+                        })
+                        .collect();
                 format!("{}({})", p.1, args.join(","))
             }),
             ty::REGNAMESPACE => self.namespace_name(oid),
@@ -4766,7 +4803,11 @@ impl CatalogSource<'_> {
                     name,
                     value.clone(),
                     Cell::Null,
-                    if preset { "Preset Options" } else { "Lakeserve" },
+                    if preset {
+                        "Preset Options"
+                    } else {
+                        "Lakeserve"
+                    },
                     description,
                     Cell::Null,
                     if preset { "internal" } else { "user" },
@@ -5491,24 +5532,22 @@ mod tests {
             database: vec!["default".to_string()],
             name: "sample".to_string(),
         });
-        data.insert(
-            Relation {
-                oid,
-                namespace: public,
-                name: "sample".to_string(),
-                kind: RelKind::Table,
-                catalog: "local".to_string(),
-                database: vec!["default".to_string()],
-                columns: vec![
-                    column("id", None, None),
-                    column("v", Some("42"), Some("nm")),
-                ],
-                comment: Some("a table".to_string()),
-                definition: None,
-                keys: vec![],
-                detailed: true,
-            },
-        );
+        data.insert(Relation {
+            oid,
+            namespace: public,
+            name: "sample".to_string(),
+            kind: RelKind::Table,
+            catalog: "local".to_string(),
+            database: vec!["default".to_string()],
+            columns: vec![
+                column("id", None, None),
+                column("v", Some("42"), Some("nm")),
+            ],
+            comment: Some("a table".to_string()),
+            definition: None,
+            keys: vec![],
+            detailed: true,
+        });
         data.listed.insert(public);
         // SQLAlchemy's and pgjdbc's columns of a table.
         let rows = rows_of(

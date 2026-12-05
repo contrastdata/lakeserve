@@ -1649,7 +1649,11 @@ async fn an_identifier_of_a_nested_field_is_no_key_of_the_columns() {
         }),
     )
     .await;
-    let result = ctx.catalog.get_table(&namespace, "composite").await.unwrap();
+    let result = ctx
+        .catalog
+        .get_table(&namespace, "composite")
+        .await
+        .unwrap();
     match result.kind {
         // `id` alone does not identify a row: the key is omitted rather than narrowed.
         TableKind::Table { constraints, .. } => assert!(constraints.is_empty()),
