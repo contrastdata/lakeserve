@@ -105,6 +105,7 @@ fn writer_in(
         fanout,
         fanout_max_open_files: 32,
         encoders: 1,
+        max_rows: None,
     };
     IcebergTableWriter::new(
         Arc::new(object_store::memory::InMemory::new()),
@@ -541,6 +542,35 @@ async fn fanout_files_open_without_room_for_parallel_uploads() {
     assert_eq!(stats.files_closed_for_memory, 0);
     assert_eq!(stats.memory_wait, Duration::ZERO);
     assert_eq!(files.len(), 4);
+    assert_eq!(pool.reserved(), 0);
+    let probe = IcebergTableWriter {
+        store,
+        ..self::writer(u64::MAX, true, true)
+    };
+    assert_eq!(read_rows(&probe, &files).await, 8000);
+}
+
+#[tokio::test]
+async fn a_fanout_writer_keeps_open_the_files_its_memory_holds() {
+    // Each file's row group starts with a Bloom filter of 1 MiB for every column.
+    let limit = 24 * 1024 * 1024;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let properties = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_max_ndv(1 << 20)
+        .build();
+    let mut writer = writer_in(Arc::clone(&pool), properties, u64::MAX, true, true);
+    for start in (0..8000).step_by(1000) {
+        writer
+            .write(&batch(start..start + 1000, |id| (id % 16) as i32))
+            .await
+            .unwrap();
+        assert!(pool.reserved() <= limit);
+    }
+    let store = Arc::clone(&writer.store);
+    let (files, stats) = writer.close().await.unwrap();
+    assert!(stats.files_closed_for_memory > 0);
+    assert_eq!(stats.memory_wait, Duration::ZERO);
     assert_eq!(pool.reserved(), 0);
     let probe = IcebergTableWriter {
         store,

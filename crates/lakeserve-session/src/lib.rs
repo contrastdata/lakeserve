@@ -49,6 +49,7 @@ mod tests {
     mod remove_orphan_files;
     mod reuse;
     mod rewrite_data_files;
+    mod rewrite_memory;
     mod statistics_on_write;
     mod storage_credentials;
     mod tables;

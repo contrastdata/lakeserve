@@ -88,6 +88,10 @@ pub struct IcebergWriterExecOptions {
     /// format version 3 table keeps: `rewrite_data_files` moves rows without changing them.
     #[serde(default)]
     pub rewrite_lineage: bool,
+    /// The most rows the write writes, when its planner knows: `rewrite_data_files` writes no
+    /// more than the files it rewrites hold.
+    #[serde(default)]
+    pub max_rows: Option<u64>,
 }
 
 /// How a writer sketches the rows it writes for the statistics of the snapshot its write
@@ -131,6 +135,7 @@ impl Default for IcebergWriterExecOptions {
             target_file_size: 134_217_728,
             statistics: None,
             rewrite_lineage: false,
+            max_rows: None,
         }
     }
 }
@@ -159,6 +164,7 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             target_file_size: 134_217_728,
             statistics: None,
             rewrite_lineage: false,
+            max_rows: None,
         }
     }
 }

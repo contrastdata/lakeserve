@@ -27,11 +27,13 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, SpillMetrics, Time,
 };
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties, SendableRecordBatchStream, SpillManager,
 };
+use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
@@ -487,6 +489,16 @@ impl ExecutionPlan for IcebergWriterExec {
         }
 
         let stream = self.input.execute(partition, Arc::clone(&context))?;
+        let statistics =
+            StatisticsContext::new().compute(self.input.as_ref(), &StatisticsArgs::new())?;
+        let max_rows = match statistics.num_rows {
+            Precision::Exact(rows) => Some(
+                self.options
+                    .max_rows
+                    .map_or(rows as u64, |max| max.min(rows as u64)),
+            ),
+            _ => self.options.max_rows,
+        };
 
         let table_url = self.table_url.clone();
         let sink_mode = self.sink_mode.clone();
@@ -613,6 +625,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 encoders,
                 adaptive_compression,
                 default_bloom_filter_columns: Arc::clone(&default_bloom_filter_columns),
+                max_rows,
             };
 
             let data_object_store = get_object_store_from_context(&context, &data_location)?;

@@ -229,6 +229,11 @@ impl IcebergTableWriter {
                 self.reserve_pages()?;
                 continue;
             }
+            if self.close_least_recently_used().await? {
+                self.stats.files_closed_for_memory += 1;
+                self.reserve_pages()?;
+                continue;
+            }
             // A query the server cancelled is refused everything from then on.
             if waited >= MEMORY_WAIT || self.memory.cancelled() {
                 return Err(error);
@@ -248,6 +253,27 @@ impl IcebergTableWriter {
             .writer_properties
             .max_row_group_bytes()
             .map_or(usize::MAX, |bytes| bytes / 16)
+    }
+
+    /// Closes the file of the partition written to least recently, other than that of the
+    /// current write, if there is one: each open file holds what its row group in progress
+    /// allocated before it held a row, so a writer of many partitions keeps open as many files
+    /// as its memory holds.
+    async fn close_least_recently_used(&mut self) -> Result<bool> {
+        let writes = self.writes;
+        let oldest = self
+            .writers
+            .iter()
+            .filter(|(_, writer)| writer.last_used < writes)
+            .min_by_key(|(_, writer)| writer.last_used)
+            .map(|(key, _)| key.clone());
+        let Some(writer) = oldest.and_then(|key| self.writers.remove(&key)) else {
+            return Ok(false);
+        };
+        Box::pin(self.flush_partition(writer))
+            .await
+            .map_err(DataFusionError::Execution)?;
+        Ok(true)
     }
 
     /// Ends the largest row group in progress, whose flush is reserved ahead, if it can end.
@@ -647,9 +673,6 @@ impl IcebergTableWriter {
         ),
         String,
     > {
-        Box::pin(self.reserve_with_extra(headroom))
-            .await
-            .map_err(|e| e.to_string())?;
         for (i, f) in schema.fields().iter().enumerate() {
             log::trace!(
                 "iceberg.table_writer.writer_schema: field[{}]='{}' type={:?} field_id_meta={:?}",
@@ -675,9 +698,13 @@ impl IcebergTableWriter {
             Some(Arc::new(pages.clone())),
             sample,
             self.config.adaptive_compression,
+            self.config.max_rows,
         )?
         .with_default_bloom_filter_columns(&self.config.default_bloom_filter_columns)
         .with_encoders(self.config.encoders);
+        Box::pin(self.reserve_with_extra(headroom + writer.row_group_fixed_bytes()))
+            .await
+            .map_err(|e| e.to_string())?;
         Ok((writer, file_path, pages))
     }
 

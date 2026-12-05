@@ -58,6 +58,13 @@ pub(crate) async fn plan_rewrite_data_files(
     options.lakehouse_table = write.lakehouse_table.clone();
     options.target_file_size_bytes = Some(write.target_file_size);
     options.rewrite_lineage = metadata.format_version == FormatVersion::V3;
+    options.max_rows = Some(
+        node.groups()
+            .iter()
+            .flatten()
+            .map(|task| task.data_file.record_count)
+            .sum(),
+    );
 
     let scan = node.scan();
     let input = scan.scan_rewrite(session, node.groups().to_vec()).await?;

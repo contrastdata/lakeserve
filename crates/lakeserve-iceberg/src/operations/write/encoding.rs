@@ -38,6 +38,12 @@ use crate::operations::write::compression::written_size;
 
 /// Rows of the first batch the choice reads, bounding its cost per file.
 const SAMPLE_ROWS: usize = 1 << 16;
+/// The bytes of the bit writer that arrow-rs gives each `DELTA_BINARY_PACKED` column of a row
+/// group before it holds a value.
+const DELTA_BUFFER_BYTES: usize = 1 << 20;
+/// The bytes of the hash table that arrow-rs gives the dictionary of each column of a row group
+/// other than a byte array column before it holds a value: 4,096 keys.
+const DICTIONARY_TABLE_BYTES: usize = 72 << 10;
 /// Rows of the first batch a byte array column is written out of, with and without a dictionary,
 /// bounding the choice's cost per file.
 const TRIAL_ROWS: usize = 1 << 14;
@@ -88,6 +94,89 @@ pub(crate) fn integer_encodings(
         };
     }
     builder.build()
+}
+
+/// `props` for a file of at most `max_rows` rows. A row group's Bloom filter starts at the size
+/// for the distinct values it may hold, and is folded to those it holds once it ends: it never
+/// needs more than the file's rows. And an integer column that the bit writer of
+/// `DELTA_BINARY_PACKED` would take more memory for than its plain values is written plain.
+/// So what a file of a small write holds follows its rows, not its columns.
+pub(crate) fn bounded_by_rows(
+    props: WriterProperties,
+    schema: &SchemaDescriptor,
+    max_rows: Option<u64>,
+) -> WriterProperties {
+    let Some(rows) = max_rows.map(|rows| rows.max(1)) else {
+        return props;
+    };
+    let mut bounded = vec![];
+    for column in schema.columns() {
+        let path = column.path();
+        let ndv = props
+            .bloom_filter_properties(path)
+            .map(|filter| filter.ndv())
+            .filter(|ndv| *ndv > rows);
+        let width = match column.physical_type() {
+            PhysicalType::INT32 => 4,
+            PhysicalType::INT64 => 8,
+            _ => 0,
+        };
+        let plain = props.encoding(path) == Some(Encoding::DELTA_BINARY_PACKED)
+            && rows.saturating_mul(width) < DELTA_BUFFER_BYTES as u64;
+        if ndv.is_some() || plain {
+            bounded.push((path.clone(), ndv.map(|_| rows), plain));
+        }
+    }
+    if bounded.is_empty() {
+        return props;
+    }
+    let mut builder = props.into_builder();
+    for (path, ndv, plain) in bounded {
+        if let Some(ndv) = ndv {
+            builder = builder.set_column_bloom_filter_max_ndv(path.clone(), ndv);
+        }
+        if plain {
+            builder = builder.set_column_encoding(path, Encoding::PLAIN);
+        }
+    }
+    builder.build()
+}
+
+/// What arrow-rs allocates for each row group of a file with `props` before the row group holds
+/// a value: the Bloom filter of each column with one, at the size for its distinct count, the
+/// bit writer of each `DELTA_BINARY_PACKED` column, and the hash table of each dictionary of
+/// values other than byte arrays.
+pub(crate) fn row_group_fixed_bytes(props: &WriterProperties, schema: &SchemaDescriptor) -> usize {
+    schema
+        .columns()
+        .iter()
+        .map(|column| {
+            let path = column.path();
+            let filter = props
+                .bloom_filter_properties(path)
+                .map_or(0, |filter| bloom_filter_bytes(filter.ndv(), filter.fpp()));
+            let delta = match props.encoding(path) {
+                Some(Encoding::DELTA_BINARY_PACKED) => DELTA_BUFFER_BYTES,
+                _ => 0,
+            };
+            let dictionary = match props.dictionary_enabled(path)
+                && column.physical_type() != PhysicalType::BYTE_ARRAY
+            {
+                true => DICTIONARY_TABLE_BYTES,
+                false => 0,
+            };
+            filter + delta + dictionary
+        })
+        .sum()
+}
+
+/// The bytes of the split block Bloom filter that arrow-rs starts for `ndv` distinct values at
+/// the false positive probability `fpp`.
+fn bloom_filter_bytes(ndv: u64, fpp: f64) -> usize {
+    let bits = -8.0 * ndv as f64 / (1.0 - fpp.powf(1.0 / 8.0)).ln();
+    ((bits / 8.0) as usize)
+        .clamp(32, 128 << 20)
+        .next_power_of_two()
 }
 
 /// `props` without a dictionary for each top-level byte array column of `schema` whose first
@@ -236,7 +325,7 @@ mod tests {
     use datafusion::arrow::array::{
         ArrayRef, Date32Array, Decimal128Array, Int32Array, StringArray,
     };
-    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::Result;
     use parquet::arrow::ArrowSchemaConverter;
     use parquet::schema::types::ColumnPath;
@@ -390,5 +479,37 @@ mod tests {
     fn nulls_are_not_values() {
         let values = Int64Array::from(vec![Some(1), None, Some(2), None, Some(3)]);
         assert_eq!(integer_values(&values), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn a_small_write_starts_its_row_groups_at_the_size_of_its_rows() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+        let descriptor = ArrowSchemaConverter::new().convert(&schema)?;
+        let props = WriterProperties::builder()
+            .set_bloom_filter_enabled(true)
+            .set_bloom_filter_max_ndv(1 << 20)
+            .build();
+        let props = integer_encodings(props, &descriptor, None);
+        assert!(row_group_fixed_bytes(&props, &descriptor) > 3 << 20);
+
+        let bounded = bounded_by_rows(props.clone(), &descriptor, Some(750));
+        assert!(row_group_fixed_bytes(&bounded, &descriptor) < 128 << 10);
+        let (id, name) = (ColumnPath::from("id"), ColumnPath::from("name"));
+        assert_eq!(bounded.encoding(&id), Some(Encoding::PLAIN));
+        assert_eq!(
+            bounded.bloom_filter_properties(&name).map(|f| f.ndv()),
+            Some(750)
+        );
+
+        let large = bounded_by_rows(props, &descriptor, Some(10_000_000));
+        assert_eq!(large.encoding(&id), Some(Encoding::DELTA_BINARY_PACKED));
+        assert_eq!(
+            large.bloom_filter_properties(&name).map(|f| f.ndv()),
+            Some(1 << 20)
+        );
+        Ok(())
     }
 }
