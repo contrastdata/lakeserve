@@ -30,6 +30,7 @@ pub struct AppConfig {
     pub spark: SparkConfig,
     pub iceberg: IcebergConfig,
     pub telemetry: TelemetryConfig,
+    pub ingest: IngestConfig,
     /// Settings of every session, by their dotted keys.
     #[serde(deserialize_with = "deserialize_settings")]
     pub session: BTreeMap<String, String>,
@@ -114,7 +115,8 @@ impl AppConfig {
                 "spark.max_sessions must be positive, such as 1024",
             ));
         }
-        self.telemetry.validate()
+        self.telemetry.validate()?;
+        self.ingest.validate()
     }
 }
 
@@ -918,6 +920,68 @@ impl TelemetryConfig {
     }
 }
 
+/// Buffered appends over HTTP (`POST /v1/ingest`): where their journals are, when they are
+/// acknowledged and committed, and their limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestConfig {
+    pub enabled: bool,
+    #[serde(
+        serialize_with = "serialize_non_empty_string",
+        deserialize_with = "deserialize_non_empty_string"
+    )]
+    pub directory: Option<String>,
+    pub sync: IngestSync,
+    pub sync_interval_ms: u64,
+    pub publish_rows: u64,
+    pub publish_bytes: u64,
+    pub publish_interval_ms: u64,
+    pub max_commits_per_second: u32,
+    pub max_request_bytes: u64,
+    pub max_journal_bytes: u64,
+    pub max_buffered_bytes: u64,
+    pub max_wait_ms: u64,
+    pub shutdown_timeout_secs: u64,
+}
+
+impl IngestConfig {
+    fn validate(&self) -> CommonResult<()> {
+        if self.enabled && self.directory.is_none() {
+            return Err(CommonError::invalid(
+                "ingest.enabled needs ingest.directory, a local directory for the journals",
+            ));
+        }
+        let positive = [
+            ("sync_interval_ms", self.sync_interval_ms),
+            ("publish_rows", self.publish_rows),
+            ("publish_bytes", self.publish_bytes),
+            ("publish_interval_ms", self.publish_interval_ms),
+            (
+                "max_commits_per_second",
+                u64::from(self.max_commits_per_second),
+            ),
+            ("max_request_bytes", self.max_request_bytes),
+            ("max_journal_bytes", self.max_journal_bytes),
+            ("max_buffered_bytes", self.max_buffered_bytes),
+        ];
+        if let Some((key, _)) = positive.iter().find(|(_, value)| *value == 0) {
+            return Err(CommonError::invalid(format!(
+                "ingest.{key} must be positive"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// When an ingest append is acknowledged relative to the sync of its journal write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IngestSync {
+    Group,
+    Interval,
+    Off,
+}
+
 /// How OTLP exports are sent: `grpc`, or `http-binary` and `http-json` over HTTP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -978,6 +1042,41 @@ mod tests {
         assert!(load_with_file("section", "[runtimes]\nstack_size = 1").is_err());
         let version = r#"parquet.writer_version = "3.0""#;
         assert!(load_with_file("writer", version).is_err());
+    }
+
+    #[test]
+    fn ingest_is_off_and_needs_a_directory_to_be_on() {
+        let config = AppConfig::load(None).unwrap();
+        assert!(!config.ingest.enabled);
+        assert_eq!(config.ingest.directory, None);
+        assert_eq!(config.ingest.sync, IngestSync::Group);
+        assert_eq!(config.ingest.publish_interval_ms, 1000);
+        let error = load_with_file("ingest-on", "ingest.enabled = true").unwrap_err();
+        assert!(error.to_string().contains("ingest.directory"), "{error}");
+        let config = load_with_file(
+            "ingest",
+            r#"
+            [ingest]
+            enabled = true
+            directory = "/data/ingest"
+            sync = "interval"
+            publish_rows = 10
+            "#,
+        )
+        .unwrap();
+        assert!(config.ingest.enabled);
+        assert_eq!(config.ingest.directory.as_deref(), Some("/data/ingest"));
+        assert_eq!(config.ingest.sync, IngestSync::Interval);
+        assert_eq!(config.ingest.publish_rows, 10);
+        let error = load_with_file("ingest-rows", "ingest.publish_rows = 0").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ingest.publish_rows must be positive"),
+            "{error}"
+        );
+        assert!(load_with_file("ingest-sync", r#"ingest.sync = "never""#).is_err());
+        assert!(load_with_file("ingest-key", "ingest.rows = 1").is_err());
     }
 
     #[test]

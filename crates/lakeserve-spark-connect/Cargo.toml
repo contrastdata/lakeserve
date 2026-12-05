@@ -16,6 +16,8 @@ lakeserve-memory = { path = "../lakeserve-memory" }
 lakeserve-common = { path = "../lakeserve-common" }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
 lakeserve-data-source = { path = "../lakeserve-data-source" }
+lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-ingest = { path = "../lakeserve-ingest" }
 lakeserve-plan = { path = "../lakeserve-plan" }
 lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 lakeserve-session = { path = "../lakeserve-session" }
@@ -48,6 +50,7 @@ fastrace = { workspace = true }
 http-body-util = { workspace = true }
 ring = { workspace = true }
 base64 = { workspace = true }
+url = { workspace = true }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["server", "tokio"] }
 
@@ -56,6 +59,7 @@ lakeserve-execution = { path = "../lakeserve-execution" }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 lakeserve-source = { path = "../lakeserve-source" }
 arrow-schema = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]

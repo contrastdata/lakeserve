@@ -201,6 +201,10 @@ ignore them, and the files they shape are ordinary Parquet.
 | `write.parquet.adaptive-compression.enabled` | `true` | Writes uncompressed the columns that the table's codec barely shrinks. | Experimental |
 | `write.parquet.delta-encoding.enabled` | `true` | Lets data files use Parquet's DELTA encodings. `false` writes plain values for columns without a dictionary, for Iceberg readers before 1.10, which cannot vectorize DELTA. | Experimental |
 
+[Buffered ingest](ingest.md) keeps one more property on the tables it writes to,
+`lakeserve.ingest.sequence`: how far the table's ingest journal is committed. Ingest sets it in
+the commit that adds the rows. Do not set or remove it. Experimental.
+
 `compute_table_stats` also writes two Lakeserve Puffin blob types, both Experimental:
 
 - `lakeserve-frequent-items-v1`: the most frequent values of each column.

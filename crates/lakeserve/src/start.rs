@@ -47,6 +47,8 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
         list,
         default,
         ("runtime.read_http_urls", local_only.to_string()),
+        ("ingest.enabled", true.to_string()),
+        ("ingest.directory", path_string(&data.join("ingest"))?),
     ];
     let config = Config::load(file, &defaults)?;
     eprintln!(

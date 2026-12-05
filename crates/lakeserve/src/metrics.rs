@@ -19,6 +19,7 @@ use lakeserve_execution::memory_pool::ServerMemoryPool;
 use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
 use lakeserve_memory::{SERVER, ScanGate};
 use lakeserve_spark_connect::http::http1_builder;
+use lakeserve_spark_connect::ingest::{IngestService, RunningIngest};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use lakeserve_storage::{BlockCache, ObjectStoreCounters};
 use log::{info, warn};
@@ -64,6 +65,8 @@ pub(crate) struct Served {
     pub queries: Arc<QueryCounters>,
     pub admission: Arc<Admission>,
     pub placements: Option<Arc<Placements>>,
+    /// Buffered ingest, once the endpoints have started it.
+    pub ingest: Arc<RunningIngest>,
 }
 
 impl Metrics {
@@ -77,6 +80,9 @@ impl Metrics {
             render_admission(&mut out, &served.admission);
             if let Some(placements) = &served.placements {
                 render_placements(&mut out, placements);
+            }
+            if let Some(ingest) = served.ingest.get() {
+                render_ingest(&mut out, ingest);
             }
         }
         out
@@ -780,6 +786,62 @@ fn render_admission(out: &mut String, admission: &Admission) {
         s.queued,
         u8::from(s.overloaded),
     );
+}
+
+/// What buffered ingest did, all tables together, and what its journals hold now.
+fn render_ingest(out: &mut String, ingest: &IngestService) {
+    for (name, help, value) in ingest.metrics().described() {
+        let name = format!("lakeserve_ingest_{name}_total");
+        write_metric(out, "counter", &name, help, value);
+    }
+    let tables = ingest.status();
+    let sum = |value: fn(&lakeserve_spark_connect::ingest::TableStatus) -> u64| -> u64 {
+        tables.iter().map(value).sum()
+    };
+    for (name, help, value) in [
+        (
+            "lakeserve_ingest_tables",
+            "Tables that have an ingest journal.",
+            tables.len() as u64,
+        ),
+        (
+            "lakeserve_ingest_buffered_rows",
+            "Rows acknowledged and not yet committed to their tables.",
+            sum(|table| table.buffered_rows),
+        ),
+        (
+            "lakeserve_ingest_buffered_bytes",
+            "Bytes of encoded rows acknowledged and not yet committed to their tables.",
+            sum(|table| table.buffered_bytes),
+        ),
+        (
+            "lakeserve_ingest_memory_bytes",
+            "Bytes of encoded rows that ingest holds in memory.",
+            sum(|table| table.memory_bytes),
+        ),
+        (
+            "lakeserve_ingest_journal_bytes",
+            "Bytes of the ingest journals' segments on disk.",
+            sum(|table| table.journal_bytes),
+        ),
+        (
+            "lakeserve_ingest_paused_tables",
+            "Tables whose publication waits for maintenance to catch up.",
+            sum(|table| u64::from(table.paused)),
+        ),
+        (
+            "lakeserve_ingest_stalled_tables",
+            "Tables whose publication is stopped until someone acts: see GET /v1/ingest.",
+            sum(|table| u64::from(table.stalled)),
+        ),
+        (
+            "lakeserve_ingest_failing_tables",
+            "Tables whose last publication or recovery failed and is being retried.",
+            sum(|table| u64::from(table.last_error.is_some())),
+        ),
+    ] {
+        write_metric(out, "gauge", name, help, value);
+    }
 }
 
 /// The queries a coordinator answered, by how they ended, and the time they took.

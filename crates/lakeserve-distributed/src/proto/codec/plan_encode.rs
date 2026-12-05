@@ -602,6 +602,10 @@ impl RemoteExecutionCodec {
                     .staged_table()
                     .map(|staged| self.try_encode_json(staged, "Iceberg staged table"))
                     .transpose()?,
+                property_swap_json: iceberg_commit_exec
+                    .property_swap()
+                    .map(|swap| self.try_encode_json(swap, "Iceberg property swap"))
+                    .transpose()?,
                 output: Some(r#gen::iceberg_commit_exec_node::Output::CommandOutput(
                     Self::encode_command_output(iceberg_commit_exec.output()),
                 )),

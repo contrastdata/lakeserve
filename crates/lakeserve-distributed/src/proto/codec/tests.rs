@@ -736,6 +736,50 @@ fn test_round_trip_iceberg_commit_preserves_staged_table() -> Result<()> {
 }
 
 #[test]
+fn a_commit_keeps_its_property_swap_over_the_codec() -> Result<()> {
+    use datafusion::physical_plan::empty::EmptyExec;
+    use lakeserve_iceberg::physical_plan::PropertySwap;
+
+    let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+    let url =
+        Url::parse("file:///tmp/property-swap-codec/").map_err(|e| plan_datafusion_err!("{e}"))?;
+    let codec = RemoteExecutionCodec;
+    let swaps = [
+        None,
+        Some(PropertySwap {
+            key: "lakeserve.ingest.sequence".to_string(),
+            expected: None,
+            value: "1".to_string(),
+            table_uuid: None,
+        }),
+        Some(PropertySwap {
+            key: "lakeserve.ingest.sequence".to_string(),
+            expected: Some("41".to_string()),
+            value: "42".to_string(),
+            table_uuid: Some(uuid::Uuid::from_u128(7)),
+        }),
+    ];
+    for swap in swaps {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergCommitExec::new(
+                input.clone(),
+                url.clone(),
+                None,
+                SnapshotUpdateKind::FastAppend,
+            )
+            .with_property_swap(swap.clone()),
+        );
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let commit = decoded
+            .downcast_ref::<IcebergCommitExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
+        assert_eq!(commit.property_swap(), swap.as_ref());
+    }
+    Ok(())
+}
+
+#[test]
 fn test_commit_output_round_trip_and_reconstruction() -> Result<()> {
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};

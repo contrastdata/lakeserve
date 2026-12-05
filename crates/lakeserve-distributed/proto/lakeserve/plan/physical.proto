@@ -881,6 +881,8 @@ message IcebergCommitExecNode {
   int64 snapshot_id = 11;
   // The create or replace transaction the commit completes, if any.
   optional string staged_table_json = 12;
+  // The table property the commit moves with its snapshot, if any, as JSON.
+  optional string property_swap_json = 13;
 }
 
 message IcebergMetadataScanExecNode {

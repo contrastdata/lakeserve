@@ -1,6 +1,7 @@
 //! A small HTTP interface beside Spark Connect: `POST /v1/query` runs SQL through the same service
 //! that Spark Connect clients use, with its sessions, admission and query counters, and `GET /`
-//! serves a page that runs queries from a browser.
+//! serves a page that runs queries from a browser. `/v1/ingest` appends rows to tables: see
+//! [`crate::ingest`].
 //!
 //! A request is a JSON object `{"sql": "...", "session": "<uuid>", "max_wait_ms": N}`; the session
 //! is optional, and the response names the session it ran in, so that a client keeps its `USE` and
@@ -52,6 +53,7 @@ use tonic_types::StatusExt;
 use uuid::Uuid;
 
 use crate::auth::{Authenticator, Verdict, presented, too_many_attempts};
+use crate::ingest::IngestService;
 use crate::server::SparkConnectServer;
 use crate::spark::connect::data_type::Kind;
 use crate::spark::connect::execute_plan_response::{ResponseType, SqlCommandResult};
@@ -312,6 +314,7 @@ pub(crate) async fn serve_http(
     endpoint: HttpEndpoint,
     server: Arc<SparkConnectServer>,
     authenticator: Option<Arc<Authenticator>>,
+    ingest: Option<Arc<IngestService>>,
 ) -> std::io::Result<()> {
     let HttpEndpoint {
         listener,
@@ -335,12 +338,19 @@ pub(crate) async fn serve_http(
         let server = Arc::clone(&server);
         let authenticator = authenticator.clone();
         let allowed_hosts = Arc::clone(&allowed_hosts);
+        let ingest = ingest.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request: Request<Incoming>| {
                 let server = Arc::clone(&server);
                 let authenticator = authenticator.clone();
                 let allowed_hosts = Arc::clone(&allowed_hosts);
+                let ingest = ingest.clone();
                 async move {
+                    let endpoints = Endpoints {
+                        server: &server,
+                        ingest: ingest.as_deref(),
+                        contrast_link,
+                    };
                     let response = if let Some(refused) =
                         refusal(&allowed_hosts, request.method(), request.headers())
                     {
@@ -348,12 +358,10 @@ pub(crate) async fn serve_http(
                     } else {
                         let plain = password(&request);
                         match authenticator.as_deref() {
-                            None => respond(&server, request, contrast_link).await,
+                            None => respond(endpoints, request).await,
                             Some(authenticator) => {
                                 match authenticator.check(plain, Some(peer.ip())).await {
-                                    Verdict::Admitted => {
-                                        respond(&server, request, contrast_link).await
-                                    }
+                                    Verdict::Admitted => respond(endpoints, request).await,
                                     Verdict::Refused => unauthorized(),
                                     Verdict::Throttled { seconds } => throttled(seconds),
                                 }
@@ -409,18 +417,25 @@ fn unauthorized() -> Response<Full<Bytes>> {
     response
 }
 
-async fn respond(
-    server: &SparkConnectServer,
-    request: Request<Incoming>,
+/// What the endpoint serves its requests with.
+#[derive(Clone, Copy)]
+struct Endpoints<'a> {
+    server: &'a SparkConnectServer,
+    /// Buffered ingest, if the server has it on.
+    ingest: Option<&'a IngestService>,
     contrast_link: bool,
-) -> Response<Full<Bytes>> {
+}
+
+async fn respond(endpoints: Endpoints<'_>, request: Request<Incoming>) -> Response<Full<Bytes>> {
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/") => response(
             StatusCode::OK,
             "text/html; charset=utf-8",
-            page(contrast_link),
+            page(endpoints.contrast_link),
         ),
-        (&Method::POST, "/v1/query") => query(server, request).await,
+        (&Method::POST, "/v1/query") => query(endpoints.server, request).await,
+        (&Method::POST, "/v1/ingest") => crate::ingest::http::post(endpoints.ingest, request).await,
+        (&Method::GET, "/v1/ingest") => crate::ingest::http::get(endpoints.ingest),
         _ => response(StatusCode::NOT_FOUND, "text/plain", "not found\n"),
     }
 }
@@ -520,7 +535,7 @@ fn is_commit_state_unknown(status: &Status) -> bool {
 
 /// Runs `sql` in `session` in one execution: a query returns its rows, and a command runs to its
 /// end before its result, so that reading only part of a result never stops a command.
-async fn run_sql(
+pub(crate) async fn run_sql(
     server: &SparkConnectServer,
     session: &str,
     sql: String,
@@ -560,9 +575,9 @@ async fn run_sql(
 
 /// A result as JSON: its columns, and up to [`MAX_ROWS`] rows of values as text.
 #[derive(Default)]
-struct Table {
+pub(crate) struct Table {
     columns: Vec<Value>,
-    rows: Vec<Vec<Value>>,
+    pub(crate) rows: Vec<Vec<Value>>,
     truncated: bool,
     /// The types of the TIME columns, by position, which the Arrow batches send in nanoseconds
     /// whatever their precision.
@@ -668,11 +683,15 @@ fn response(
     response
 }
 
-fn json_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
+pub(crate) fn json_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
     response(status, "application/json", value.to_string())
 }
 
-fn error(status: StatusCode, session: Option<&str>, message: &str) -> Response<Full<Bytes>> {
+pub(crate) fn error(
+    status: StatusCode,
+    session: Option<&str>,
+    message: &str,
+) -> Response<Full<Bytes>> {
     // An error can quote the statement, and so the storage credentials a view gives.
     let message = redact_storage_options(message);
     json_response(status, json!({ "session": session, "error": message }))

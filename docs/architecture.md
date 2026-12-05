@@ -25,7 +25,9 @@ from it.
 2. **Request.** In `lakeserve-spark-connect`, `entrypoint::serve` serves gRPC and HTTP.
    `server::SparkConnectServer` implements the Spark Connect service. `POST /v1/query`
    (`http.rs`) calls the same server through `execute_sql`. Each execution is admitted
-   (`lakeserve_execution::admission`) before it is planned.
+   (`lakeserve_execution::admission`) before it is planned. `POST /v1/ingest` (`ingest.rs`)
+   does not run a statement per request: it journals the rows with `lakeserve-ingest`, and
+   `ingest/sink.rs` commits a table's journaled rows through a session as one `INSERT`.
 3. **Session.** In `lakeserve-session`, `session_manager::SessionManager` keeps the sessions and
    `session_factory::ServerSessionFactory` builds each one's DataFusion `SessionState`: catalogs,
    data sources, optimizer rules, query planner and runtime.
@@ -79,7 +81,7 @@ how to add to it. Next in size are `lakeserve-physical-optimizer`, `lakeserve-co
 | Crate | Owns | Start with |
 |---|---|---|
 | `lakeserve` | The binary: roles, configuration, memory budget and governor, metrics endpoint, `lakeserve client` | `main.rs`, `coordinator.rs`, `node.rs` |
-| `lakeserve-spark-connect` | Spark Connect gRPC service, HTTP endpoint and web UI, protobuf to spec conversion | `server.rs`, `service/plan_executor.rs`, `proto/plan.rs` |
+| `lakeserve-spark-connect` | Spark Connect gRPC service, HTTP endpoint and web UI, protobuf to spec conversion, `POST /v1/ingest` and its Iceberg sink | `server.rs`, `service/plan_executor.rs`, `proto/plan.rs`, `ingest.rs` |
 | `lakeserve-session` | Building and keeping sessions, the query planner, the session's rule lists | `session_factory/server.rs`, `planner.rs` |
 | `lakeserve-bench` | Open-loop load generator for Spark Connect and ClickHouse HTTP engines | `main.rs` |
 

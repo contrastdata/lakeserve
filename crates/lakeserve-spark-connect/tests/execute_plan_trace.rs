@@ -95,6 +95,7 @@ async fn execute_plan_preserves_the_callers_trace() {
         admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
         queries: Arc::default(),
         password: None,
+        ingest: Default::default(),
     };
     serve(listener, None, requests, config, services)
         .await

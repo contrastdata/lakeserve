@@ -10,6 +10,7 @@ mod error;
 mod executor;
 mod grpc;
 pub mod http;
+pub mod ingest;
 pub mod local;
 mod proto;
 pub mod query_events;
@@ -18,6 +19,8 @@ pub mod server;
 mod service;
 mod session;
 pub mod session_manager;
+#[cfg(test)]
+mod testing;
 
 pub use error::{SparkError, SparkResult};
 

@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::Int64Array;
@@ -64,6 +64,7 @@ use crate::operations::statistics_file::{WrittenStatistics, snapshot_statistics}
 use crate::operations::{CommitStatement, SnapshotProducer, SnapshotUpdateKind, Transaction};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
 use crate::physical_plan::commit::IcebergCommitInfo;
+use crate::physical_plan::commit::property_swap::PropertySwap;
 use crate::physical_plan::commit::validation::{CommitValidation, PendingCommit};
 use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
@@ -116,6 +117,37 @@ fn empty_rewrite_is_noop(
     snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite
 }
 
+/// What a commit added, for the caller that planned it: the plan's metrics do not reach it once
+/// a runner has rebuilt the plan. Filled before the commit is made, so it is to be read only
+/// after the plan ran without an error.
+#[derive(Debug, Default)]
+pub struct CommitReport {
+    data_files: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl CommitReport {
+    /// How many data files the commit added.
+    pub fn data_files(&self) -> u64 {
+        self.data_files.load(Ordering::Acquire)
+    }
+
+    /// The bytes of the data files the commit added.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
+    }
+
+    fn record(&self, data_files: &[DataFile]) {
+        let bytes: u64 = data_files
+            .iter()
+            .map(|file| file.file_size_in_bytes())
+            .sum();
+        self.data_files
+            .store(data_files.len() as u64, Ordering::Release);
+        self.bytes.store(bytes, Ordering::Release);
+    }
+}
+
 /// Exactly one of the first attempt's commit and its runner's retry can claim this permit.
 /// The runner may cancel a stream while its last batch is being processed on another task.
 #[derive(Debug, Default)]
@@ -163,6 +195,8 @@ pub struct IcebergCommitExec {
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
     staged_table: Option<Box<StagedTable>>,
+    property_swap: Option<PropertySwap>,
+    report: Option<Arc<CommitReport>>,
     output: CommandOutput,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
@@ -198,6 +232,8 @@ impl IcebergCommitExec {
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
             staged_table: None,
+            property_swap: None,
+            report: None,
             output: CommandOutput::Count,
             metrics: ExecutionPlanMetricsSet::new(),
             cache,
@@ -254,6 +290,24 @@ impl IcebergCommitExec {
 
     pub fn staged_table(&self) -> Option<&StagedTable> {
         self.staged_table.as_deref()
+    }
+
+    /// Moves a table property in the commit that adds the snapshot, and only onto a table that
+    /// has the property's expected value: see [`PropertySwap`].
+    pub fn with_property_swap(mut self, property_swap: Option<PropertySwap>) -> Self {
+        self.property_swap = property_swap;
+        self
+    }
+
+    pub fn property_swap(&self) -> Option<&PropertySwap> {
+        self.property_swap.as_ref()
+    }
+
+    /// Where the commit says what it added. The report stays with the process that planned the
+    /// commit: it is not sent with a plan.
+    pub fn with_report(mut self, report: Option<Arc<CommitReport>>) -> Self {
+        self.report = report;
+        self
     }
 
     pub fn removed_data_file_paths(&self) -> &[String] {
@@ -936,6 +990,8 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
         .with_staged_table(self.staged_table.as_deref().cloned())
+        .with_property_swap(self.property_swap.clone())
+        .with_report(self.report.clone())
         .with_output(self.output);
         Ok(Arc::new(commit))
     }
@@ -975,6 +1031,8 @@ impl ExecutionPlan for IcebergCommitExec {
         let planned_removed_data_file_paths = self.removed_data_file_paths.clone();
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
         let staged_table = self.staged_table.clone();
+        let property_swap = self.property_swap.clone();
+        let report = self.report.clone();
         let output = self.output;
         let schema = self.schema();
         let metrics = CommitMetrics::new(&self.metrics);
@@ -1017,10 +1075,16 @@ impl ExecutionPlan for IcebergCommitExec {
             }
             written = written_files(&store_ctx, &table_url, &added_data_files);
             metrics.record(&added_data_files, &added_delete_files);
+            if let Some(report) = &report {
+                report.record(&added_data_files);
+            }
             let _commit_time = metrics.commit_time.timer();
             // No-op path (e.g. IgnoreIfExists on existing table): no rows, no meta.
             if commit_meta.is_none() && added_data_files.is_empty() && added_delete_files.is_empty()
             {
+                if property_swap.is_some() {
+                    return internal_err!("a write that swaps a table property wrote nothing");
+                }
                 return commit_output_batch(schema, &output, 0);
             }
 
@@ -1055,6 +1119,9 @@ impl ExecutionPlan for IcebergCommitExec {
                 partition_spec: commit_meta.partition_spec,
                 statistics: commit_meta.statistics,
             };
+            if property_swap.is_some() && staged_table.is_some() {
+                return internal_err!("a commit that creates a table cannot swap a property of it");
+            }
             if let Some(staged) = staged_table {
                 Self::commit_staged_table(&context, &table_url, &store_ctx, &commit_info, *staged, &mut statement)
                     .await?;
@@ -1149,6 +1216,9 @@ impl ExecutionPlan for IcebergCommitExec {
                 path
             } else {
                 check_requirements(None, &commit_info.requirements)?;
+                if property_swap.is_some() {
+                    return plan_err!("Iceberg table does not exist: {table_url}");
+                }
                 if let Some(catalog_table) = catalog_metadata_update_table {
                     let bootstrap_result = bootstrap_new_table_with_style(
                         &table_url,
@@ -1315,10 +1385,14 @@ impl ExecutionPlan for IcebergCommitExec {
                     && commit_info.data_files.is_empty()
                     && commit_info.delete_files.is_empty()
                     && removed_data_file_paths.is_empty()
+                    && property_swap.is_none()
                 {
                     return commit_output_batch(schema, &output, commit_info.row_count);
                 }
                 let mut metadata_updates = Vec::new();
+                if let Some(swap) = &property_swap {
+                    metadata_updates.push(swap.apply(&mut table_meta)?);
+                }
                 if let Some(new_schema) = commit_info.schema.clone() {
                     let schema_id = new_schema.schema_id();
                     let should_add_schema = !table_meta
