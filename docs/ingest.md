@@ -132,7 +132,9 @@ schema fits them again.
 Dropping a table discards the rows in its journal that were not yet committed, even though they
 were acknowledged. The server notices within a few seconds when rows wait, and within a minute
 otherwise. It deletes the journal and logs a warning with the number of rows. Requests for the
-table get `404`.
+table get `404`. For up to a second after the drop, ingest may still know the name as the dropped
+table: a request in that second can be answered `200` and its rows discarded with the journal,
+also when the table was created again meanwhile.
 
 A table created again under the same name is a new table with a new journal starting at
 sequence 1. It gets none of the old table's rows.
