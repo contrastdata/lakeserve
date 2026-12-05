@@ -404,7 +404,7 @@ async fn refused_write(
     after_refusal: [AfterRefusal; 2],
     lakehouse_table: LakehouseExecutionContext,
     staged: bool,
-) -> (bool, DataFusionError, usize) {
+) -> (bool, Option<DataFusionError>, usize) {
     let catalog = Arc::new(RefusingCatalog {
         metadata_location: fixture.metadata_location,
         after_refusal,
@@ -467,7 +467,7 @@ async fn refused_write(
         .expect("commit stream")
         .try_collect::<Vec<_>>()
         .await;
-    let error = result.expect_err("a refused commit fails");
+    let error = result.err();
     let kept = fixture
         .store
         .head(&Path::from("table/data/a.parquet"))
@@ -503,6 +503,7 @@ async fn a_refused_catalog_commit_deletes_its_files_only_when_the_table_lacks_it
                 false,
             )
             .await;
+            let error = error.expect("a refused commit fails");
             let context = format!("with a snapshot: {with_snapshot}, {after_refusal:?}: {error}");
             assert_eq!(kept, !after_refusal.tells(), "{context}");
             assert_eq!(may_have_committed(&error), kept, "{context}");
@@ -523,6 +524,7 @@ async fn a_retry_that_cannot_read_the_table_says_the_refused_commit_may_have_tak
             false,
         )
         .await;
+        let error = error.expect("a refused commit fails");
         assert!(kept, "with a snapshot: {with_snapshot}: {error}");
         assert!(
             may_have_committed(&error) && error.to_string().contains("the catalog did not answer"),
@@ -551,6 +553,7 @@ async fn a_refused_staged_create_deletes_its_files_only_when_the_table_lacks_its
                 true,
             )
             .await;
+            let error = error.expect("a refused commit fails");
             let context = format!("{commit:?}, {after_refusal:?}: {error}");
             // A create refused by a catalog that then has no such table did not happen.
             assert_eq!(kept, !after_refusal.tells(), "{context}");
@@ -626,12 +629,17 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                     };
                     let unknown = !outcome_answer.tells()
                         && (!retries || retry_answer != AfterRefusal::Answers);
-                    let actual = (attempts, kept, may_have_committed(&error));
-                    let expected = (expected_attempts, unknown, unknown);
+                    let actual = (
+                        attempts,
+                        kept,
+                        error.as_ref().is_some_and(may_have_committed),
+                        error.is_some(),
+                    );
+                    let expected = (expected_attempts, unknown, unknown, true);
                     if actual != expected {
                         failures.push(format!(
                             "{commit:?}, with a snapshot: {with_snapshot}, outcome: {outcome_answer:?}, \
-                             retry: {retry_answer:?}: {actual:?} != {expected:?}: {error}"
+                             retry: {retry_answer:?}: {actual:?} != {expected:?}: {error:?}"
                         ));
                     }
                 }
