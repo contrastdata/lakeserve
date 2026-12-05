@@ -8363,6 +8363,9 @@ pub(crate) fn numeric(text: &str) -> Result<Cell, PgError> {
 
 /// PostgreSQL's `format`: `template` with its `%s`, `%I`, `%L` and `%%` replaced, each of
 /// them with an optional position (`%2$s`), the flag `-` and a width.
+/// The most bytes that `format()` writes.
+const MAX_FORMAT: usize = 1 << 24;
+
 fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
     let invalid = |message: &str| PgError::new(code::INVALID_PARAMETER_VALUE, message.to_string());
     let too_few = || invalid("too few arguments for format()");
@@ -8388,6 +8391,9 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
                 .ok_or_else(|| invalid("number is out of range"))
         };
     while let Some(c) = chars.next() {
+        if out.len() >= MAX_FORMAT {
+            return Err(PgError::new("54000", "requested length too large"));
+        }
         if c != '%' {
             out.push(c);
             continue;
@@ -8421,8 +8427,10 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
             if chars.peek() == Some(&'*') {
                 chars.next();
                 let index = match number(&mut chars)? {
+                    // The value is then the argument after the width's, as PostgreSQL's.
                     Some(n) if chars.peek() == Some(&'$') => {
                         chars.next();
+                        next = n;
                         n.checked_sub(1).ok_or_else(|| {
                             invalid(
                                 "format specifies argument 0, but arguments are numbered from 1",
@@ -8484,7 +8492,7 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
             None => (left, 0),
         };
         let pad = width.saturating_sub(text.chars().count());
-        if pad > 1 << 24 {
+        if out.len().saturating_add(pad).saturating_add(text.len()) > MAX_FORMAT {
             return Err(PgError::new("54000", "requested length too large"));
         }
         if left {
@@ -9842,6 +9850,24 @@ mod tests {
         }
         assert_eq!(Dec::parse("1e37").unwrap(), Dec::parse(&format!("1{}", "0".repeat(37))).unwrap());
         assert_eq!(Dec::parse("0e100").unwrap(), Dec::from_int(0));
+    }
+
+    #[test]
+    fn format_takes_the_argument_after_a_positioned_width() {
+        assert_eq!(
+            rows(
+                "SELECT format('%*2$s|', 'first', 6, 'third'), format('%*1$s|%s', 3, 'a', 'b')",
+                &[]
+            ),
+            vec![vec![text(" third|"), text("  a|b")]]
+        );
+        // The whole result is bounded, not each of its paddings.
+        assert_eq!(
+            error(
+                "SELECT format(repeat('%16000000s', 2), 'a', 'b')"
+            ),
+            "54000"
+        );
     }
 
     #[test]
