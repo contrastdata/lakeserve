@@ -29,7 +29,9 @@ use crate::error::PgError;
 use crate::lexer::{Kind, significant};
 use crate::query::{self, Cell, Source, Table};
 use crate::session::SERVER_VERSION;
-use crate::types::{PG_TYPE_KEY, TYPES, Value, oid, pg_type_of, type_info, type_sql_name};
+use crate::types::{
+    PG_TYPE_KEY, TYPES, Value, numeric_typmod_parts, oid, pg_type_of, type_info, type_sql_name,
+};
 
 /// The OID of the namespace `pg_catalog`.
 const PG_CATALOG_OID: u32 = 11;
@@ -980,10 +982,12 @@ fn rows(schema: &str, name: &str, snapshot: &Snapshot, session: &CatalogSession)
                             oid::INT8 => (Some(64), Some(2), Some(0)),
                             oid::FLOAT4 => (Some(24), Some(2), None),
                             oid::FLOAT8 => (Some(53), Some(2), None),
-                            oid::NUMERIC if modifier >= 4 => {
-                                let m = modifier - 4;
-                                (Some(m >> 16), Some(10), Some(m & 0xffff))
-                            }
+                            oid::NUMERIC => match numeric_typmod_parts(modifier) {
+                                Some((precision, scale)) => {
+                                    (Some(precision), Some(10), Some(scale))
+                                }
+                                None => (None, Some(10), None),
+                            },
                             _ => (None, None, None),
                         };
                     let datetime_precision = matches!(

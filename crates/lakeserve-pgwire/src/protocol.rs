@@ -383,10 +383,6 @@ impl Output {
         self.end(at);
     }
 
-    pub fn put_null(&mut self) {
-        self.buf.put_i32(-1);
-    }
-
     /// Starts a value, which the caller writes into `buf` before [`Output::end_value`].
     pub fn begin_value(&mut self) -> usize {
         let at = self.buf.len();
