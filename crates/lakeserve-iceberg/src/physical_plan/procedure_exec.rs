@@ -12,7 +12,9 @@ use lakeserve_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 use lakeserve_source::lakeprocedure::{LakeProcedureAccess, LakeProcedureCall};
 
 use crate::procedure::table::ProcedureTable;
-use crate::procedure::{ProcedureInput, commit_table_stats, execute_iceberg_procedure};
+use crate::procedure::{
+    ProcedureInput, commit_table_stats, execute_iceberg_procedure, rewrite_data_files_output,
+};
 
 /// Provider-owned leaf implementation of Iceberg procedures.
 ///
@@ -184,9 +186,7 @@ impl IcebergProcedureExec {
                     .invocation
                     .procedure
                     .name
-                    .eq_ignore_ascii_case(match plan {
-                        ProcedureInput::ComputeTableStats(_) => "compute_table_stats",
-                    }) => {}
+                    .eq_ignore_ascii_case(plan.procedure()) => {}
             (LakeProcedureAccess::MetadataCommit, Some(_), _, _) => {
                 return internal_err!(
                     "Iceberg metadata commit must reacquire its table at execution time"
@@ -325,6 +325,21 @@ impl ExecutionPlan for IcebergProcedureExec {
                     &table,
                     plan,
                     sketches,
+                    execution_schema,
+                )
+                .await;
+            }
+            if let Some(ProcedureInput::RewriteDataFiles(output)) = &input_plan {
+                let input = input.ok_or_else(|| {
+                    datafusion_common::DataFusionError::Internal(
+                        "rewrite_data_files is missing its rewrite input".to_string(),
+                    )
+                })?;
+                datafusion::physical_plan::collect(input, Arc::clone(&context)).await?;
+                return rewrite_data_files_output(
+                    context.as_ref(),
+                    &table,
+                    output,
                     execution_schema,
                 )
                 .await;

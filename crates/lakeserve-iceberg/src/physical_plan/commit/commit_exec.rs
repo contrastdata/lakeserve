@@ -54,6 +54,7 @@ use crate::operations::bootstrap::{
     bootstrap_new_table_with_style, prepare_bootstrap_snapshot, publish_staged_snapshot,
 };
 use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy};
+use crate::operations::dangling_deletes::dangling_delete_files;
 use crate::operations::helpers::{SchemaFor, check_schema_format_version};
 use crate::operations::metadata_commit::{
     MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
@@ -113,7 +114,34 @@ fn empty_rewrite_is_noop(
     snapshot_update_kind: SnapshotUpdateKind,
     dynamic_partition_overwrite: bool,
 ) -> bool {
-    snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite
+    (snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite)
+        || snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles
+}
+
+/// The data sequence number of the files a rewrite of data files adds: that of the snapshot it
+/// read, which the table must still have.
+fn rewrite_sequence_number(
+    metadata: &TableMetadata,
+    validation: Option<&CommitValidation>,
+) -> Result<i64> {
+    let starting = validation
+        .and_then(|validation| validation.starting_snapshot_id)
+        .ok_or_else(|| {
+            DataFusionError::Internal(
+                "a rewrite of Iceberg data files requires the snapshot it read".to_string(),
+            )
+        })?;
+    metadata
+        .snapshots
+        .iter()
+        .find(|snapshot| snapshot.snapshot_id() == starting)
+        .map(|snapshot| snapshot.sequence_number())
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Cannot commit the rewrite: snapshot {starting}, which it read, is no longer in \
+                 the table"
+            ))
+        })
 }
 
 /// Exactly one of the first attempt's commit and its runner's retry can claim this permit.
@@ -162,6 +190,9 @@ pub struct IcebergCommitExec {
     snapshot_id: i64,
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
+    /// Whether a rewrite of data files also removes the delete files that apply to no data
+    /// file once it commits.
+    remove_dangling_deletes: bool,
     staged_table: Option<Box<StagedTable>>,
     output: CommandOutput,
     metrics: ExecutionPlanMetricsSet,
@@ -197,6 +228,7 @@ impl IcebergCommitExec {
             snapshot_id: crate::utils::snapshot_id::generate_snapshot_id(),
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
+            remove_dangling_deletes: false,
             staged_table: None,
             output: CommandOutput::Count,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -262,6 +294,17 @@ impl IcebergCommitExec {
 
     pub fn dynamic_partition_overwrite(&self) -> bool {
         self.dynamic_partition_overwrite
+    }
+
+    /// Has a rewrite of data files remove the delete files that apply to no data file once it
+    /// commits, as the `remove-dangling-deletes` option of `rewrite_data_files` asks.
+    pub fn with_remove_dangling_deletes(mut self, enabled: bool) -> Self {
+        self.remove_dangling_deletes = enabled;
+        self
+    }
+
+    pub fn remove_dangling_deletes(&self) -> bool {
+        self.remove_dangling_deletes
     }
 
     pub fn table_url(&self) -> &Url {
@@ -935,6 +978,7 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_snapshot_id(self.snapshot_id)
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
+        .with_remove_dangling_deletes(self.remove_dangling_deletes)
         .with_staged_table(self.staged_table.as_deref().cloned())
         .with_output(self.output);
         Ok(Arc::new(commit))
@@ -974,6 +1018,7 @@ impl ExecutionPlan for IcebergCommitExec {
         let validation = self.validation.clone();
         let planned_removed_data_file_paths = self.removed_data_file_paths.clone();
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
+        let remove_dangling_deletes = self.remove_dangling_deletes;
         let staged_table = self.staged_table.clone();
         let output = self.output;
         let schema = self.schema();
@@ -1310,11 +1355,32 @@ impl ExecutionPlan for IcebergCommitExec {
                         .validate(&store_ctx, &table_meta, &pending)
                         .await?;
                 }
+                // The files a rewrite adds keep the data sequence number of the snapshot it
+                // read, whatever was committed since.
+                let added_data_sequence_number =
+                    if snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles {
+                        Some(rewrite_sequence_number(&table_meta, validation.as_ref())?)
+                    } else {
+                        None
+                    };
+                if let Some(sequence_number) = added_data_sequence_number
+                    && remove_dangling_deletes
+                {
+                    removed_delete_files = dangling_delete_files(
+                        &store_ctx,
+                        &table_meta,
+                        &removed_data_file_paths,
+                        &commit_info.data_files,
+                        sequence_number,
+                    )
+                    .await?;
+                }
                 if (skip_empty_commit
                     || empty_rewrite_is_noop(snapshot_update_kind, dynamic_partition_overwrite))
                     && commit_info.data_files.is_empty()
                     && commit_info.delete_files.is_empty()
                     && removed_data_file_paths.is_empty()
+                    && removed_delete_files.is_empty()
                 {
                     return commit_output_batch(schema, &output, commit_info.row_count);
                 }
@@ -1654,6 +1720,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 .with_replaced_delete_file_paths(replaced_delete_file_paths.clone())
                 .with_partition_specs(table_meta.partition_specs.clone())
                 .with_row_lineage_start_row_id(row_lineage_start_row_id)
+                .with_added_data_sequence_number(added_data_sequence_number)
                 .mark_dynamic_partition_overwrite(dynamic_partition_overwrite)
                 .with_base_main_reference(table_meta.refs.get(MAIN_BRANCH))
                 .with_table_properties(&table_meta.properties)

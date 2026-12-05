@@ -45,6 +45,7 @@ mod tests {
     mod local_drop;
     mod merge_on_read;
     mod reuse;
+    mod rewrite_data_files;
     mod statistics_on_write;
     mod storage_credentials;
     mod tables;

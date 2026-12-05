@@ -20,6 +20,9 @@ The code derived from three more of Sail's crates is now part of other crates:
 - sail-cache: crates/lakeserve-storage/src/file_listing_cache.rs, file_metadata_cache.rs,
   file_statistics_cache.rs and remote_checkpoint.rs
 
+crates/lakeserve-iceberg/src/procedure/rewrite_data_files.rs and its tests also include code from
+a later Sail, at commit 7fa0aa0 (crates/sail-iceberg/src/procedure/rewrite_data_files.rs).
+
 Lakeserve also includes source from these projects of The Apache Software Foundation, licensed
 under the Apache License, Version 2.0, and modified for Lakeserve where it is not a specification:
 

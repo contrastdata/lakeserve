@@ -233,7 +233,9 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
+        // With row lineage the node declares no ordering, as it changes the lineage columns:
+        // a sort that the plan above requires must then stay above it.
+        vec![self.row_lineage.is_none() && self.file_lineage.is_empty()]
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {

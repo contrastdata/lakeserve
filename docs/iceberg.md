@@ -322,22 +322,81 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `fast_forward` | `table`, `branch`, `to` | Moves `branch` to the head of `to`, which must descend from it. Returns `branch_updated`, `previous_ref`, `updated_ref`. | Stable |
 | `ancestors_of` | `table`, `snapshot_id` (optional) | Lists the snapshot (default current) and its ancestors. Returns `snapshot_id`, `timestamp` (milliseconds). | Stable |
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
+| `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
+| `rewrite_manifests` | `table`, `use_caching`, `spec_id` (both optional) | Replaces the manifests of a partition spec (default the table's current one) with manifests of `commit.manifest.target-size-bytes` whose entries are ordered by partition, in one `replace` snapshot. A single manifest of that size or less is left alone. `use_caching` is accepted and changes nothing. Returns `rewritten_manifests_count`, `added_manifests_count`. | Experimental |
 
 These procedures are Not implemented:
 
-- `rewrite_data_files`, `rewrite_manifests`, `rewrite_position_delete_files`,
-  `remove_orphan_files` and `expire_snapshots` fail with an error pointing to Spark or the
-  catalog's table optimizers.
+- `rewrite_position_delete_files`, `remove_orphan_files` and `expire_snapshots` fail with an
+  error pointing to Spark or the catalog's table optimizers.
 - `cherrypick_snapshot`, `publish_changes`, `add_files`, `migrate`, `snapshot`, `register_table`,
   `create_changelog_view`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
 
+### `rewrite_data_files`
+
+```sql
+CALL spark_catalog.system.rewrite_data_files(
+  table => 'events',
+  options => map('target-file-size-bytes', '268435456', 'min-input-files', '2'),
+  where => 'day = 20261201');
+```
+
+The call selects and groups data files as Iceberg's Spark procedure does, reads them with the
+snapshot's position deletes, deletion vectors and equality deletes applied, and writes their rows
+with the table's write properties. It reads Parquet data files only, and the current snapshot of
+`main`.
+
+- `strategy` is `binpack` (default) or `sort`. `binpack` writes rows as an insert does, in the
+  table's sort order if it has one. `sort` sorts the rows of each writer by the table's sort
+  order, or by `sort_order`: columns with an optional direction and null order, such as
+  `'day DESC NULLS LAST, id'`. An order the table does not have sorts the rows, and the files
+  then name no sort order. `zorder` and sort orders with transforms are Not implemented.
+- `where` keeps the files that may hold a matching row, judged by partition values and column
+  bounds. A file is rewritten whole.
+- The new files keep the data sequence number of the snapshot the call read, so deletes
+  committed while it runs still apply to their rows. In format version 3 the rows keep their
+  row IDs and last-updated sequence numbers.
+- A concurrent append is no conflict: the commit is retried on the new snapshot. If another
+  commit removed one of the rewritten files, or added a position delete or deletion vector for
+  one, the call fails, deletes the files it wrote and leaves the table as it was. New equality
+  deletes are no conflict.
+- Position deletes and deletion vectors that name a rewritten file are removed with it. Other
+  delete files stay unless `remove-dangling-deletes` is set.
+- The replaced files are not deleted: earlier snapshots still read them.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `target-file-size-bytes` | `write.target-file-size-bytes` | Size at which a writer closes a file. |
+| `min-file-size-bytes` | 75% of the target | Smaller files are candidates. |
+| `max-file-size-bytes` | 180% of the target | Larger files are candidates. |
+| `min-input-files` | `5` | A group of this many candidates is rewritten. A group is also rewritten if it has two or more files that together exceed the target, if it exceeds `max-file-size-bytes`, or if a file in it passes a delete threshold. |
+| `rewrite-all` | `false` | Makes every file a candidate and rewrites every group. |
+| `max-file-group-size-bytes` | `100 GiB` | Largest group of one partition's candidates. |
+| `max-concurrent-file-group-rewrites` | `5` | Number of writers. Each rewrites whole groups, and two groups of one partition given to the same writer may share an output file. |
+| `delete-file-threshold` | unlimited | A file with this many delete files is a candidate. |
+| `delete-ratio-threshold` | `0.3` | A file is a candidate if position deletes or a deletion vector that name it remove this share of its rows. |
+| `remove-dangling-deletes` | `false` | Also removes the delete files that can apply to no data file after the rewrite: those older than every data file of their partition. It runs even when no data file is rewritten. |
+| `lakeserve.input-min-file-size-bytes`, `lakeserve.input-max-file-size-bytes` | `0`, unlimited | Lakeserve's own. Only files whose size is in [min, max) can be candidates. |
+
+The two `lakeserve.` options narrow the selection and never widen it. A file is rewritten only
+if it matches `where`, its size is in the range, and the rules above pick it. For example, with
+`min-file-size-bytes` 0, the largest `max-file-size-bytes`, `min-input-files` 1 and a delete
+threshold, only files past the delete threshold are rewritten, and of those only the ones in
+the size range.
+
+Any other option is an error. That includes Iceberg's `partial-progress.enabled`,
+`partial-progress.max-commits`, `use-starting-sequence-number`, `rewrite-job-order`,
+`output-spec-id`, `max-files-to-rewrite`, `compression-factor` and
+`shuffle-partitions-per-file`.
+
 ## Maintenance and file deletion
 
-Lakeserve does not compact, expire snapshots or remove orphan files. Use Spark
-(`rewrite_data_files`, `expire_snapshots`, `remove_orphan_files`) or the catalog's table
-optimizers.
+Lakeserve compacts data files and manifests when [`rewrite_data_files`](#rewrite_data_files) or
+`rewrite_manifests` is called. Neither deletes the files it replaces. Lakeserve does not expire
+snapshots or remove orphan files. Use Spark (`expire_snapshots`, `remove_orphan_files`) or the
+catalog's table optimizers.
 
 Lakeserve deletes files only in these cases, and when it drops a table in an
 [`iceberg_local` catalog](#iceberg_local-catalogs):
