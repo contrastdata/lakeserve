@@ -871,8 +871,9 @@ enum Shape {
     /// A command that lists something and changes nothing, such as `SHOW TABLES`, whose rows
     /// are told only by running it.
     Listing,
-    /// `EXPLAIN`, whose one column of text is told without running it.
-    Explain,
+    /// `EXPLAIN`, whose one column of text is told without running it; `writes` if it is
+    /// `EXPLAIN ANALYZE` of a write, which runs the write it explains.
+    Explain { writes: bool },
     /// A command that commits a write.
     Write(WriteKind),
     /// A command that changes only the session, such as `USE`.
@@ -903,7 +904,13 @@ impl Shape {
         use spec::CommandNode as C;
         match node {
             C::WithRelations { root, .. } => Shape::of_command(root.node),
-            C::Explain { .. } => Shape::Explain,
+            C::Explain { mode, input } => Shape::Explain {
+                writes: mode == spec::ExplainMode::Analyze
+                    && match *input {
+                        spec::Plan::Command(command) => Shape::of_command(command.node).is_write(),
+                        spec::Plan::Query(_) => false,
+                    },
+            },
             C::ShowString { .. }
             | C::HtmlString { .. }
             | C::CurrentDatabase
@@ -962,7 +969,7 @@ impl Shape {
         if is_query(sql) {
             Shape::Query
         } else if first_keyword(sql) == "explain" {
-            Shape::Explain
+            Shape::Explain { writes: false }
         } else if returns_rows(sql) {
             Shape::Listing
         } else {
@@ -971,11 +978,11 @@ impl Shape {
     }
 
     fn returns_rows(self) -> bool {
-        matches!(self, Shape::Query | Shape::Listing | Shape::Explain)
+        matches!(self, Shape::Query | Shape::Listing | Shape::Explain { .. })
     }
 
     fn is_write(self) -> bool {
-        matches!(self, Shape::Write(_))
+        matches!(self, Shape::Write(_) | Shape::Explain { writes: true })
     }
 
     /// The tag of a `CommandComplete` for `sql` of this shape, which affected or returned
@@ -2175,7 +2182,7 @@ impl Connection {
                         .map_err(|status| from_status(&status)),
                     // `EXPLAIN` answers its plan as one column of text, and `EXPLAIN ANALYZE`
                     // runs what it explains: neither is run to be described.
-                    Shape::Explain => Ok(Some(text_schema(&["plan"]))),
+                    Shape::Explain { .. } => Ok(Some(text_schema(&["plan"]))),
                     // A command that lists something tells its rows only by running; it changes
                     // nothing.
                     Shape::Listing => {
@@ -2829,7 +2836,10 @@ mod tests {
         );
         assert_eq!(shape("(SELECT 1) UNION (SELECT 2)"), Shape::Query);
         assert_eq!(shape("WITH x AS (SELECT 1) SELECT * FROM x"), Shape::Query);
-        assert_eq!(shape("EXPLAIN SELECT 1"), Shape::Explain);
+        assert_eq!(shape("EXPLAIN SELECT 1"), Shape::Explain { writes: false });
+        assert!(shape("EXPLAIN ANALYZE INSERT INTO t VALUES (1)").is_write());
+        assert!(!shape("EXPLAIN ANALYZE SELECT 1").is_write());
+        assert!(!shape("EXPLAIN INSERT INTO t VALUES (1)").is_write());
         assert_eq!(shape("SHOW TABLES"), Shape::Listing);
         assert_eq!(
             shape("CREATE TABLE t (a INT)"),

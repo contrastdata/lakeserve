@@ -146,8 +146,8 @@ them).
 Lakeserve commits each write as it runs, with Iceberg's optimistic concurrency. `BEGIN`, `COMMIT`
 and `ROLLBACK` are accepted so that drivers and ORMs work, and a transaction block may hold any
 number of reads and **one** write; a second write fails with `0A000` instead of committing apart
-from the first. A write is told by what Lakeserve parses, so `WITH ... INSERT` counts as one,
-for this limit and for read-only transactions alike.
+from the first. A write is told by what Lakeserve parses, so `WITH ... INSERT` and
+`EXPLAIN ANALYZE` of a write count as one, for this limit and for read-only transactions alike.
 `ROLLBACK` after a write warns that it was already committed. Several writes in one simple query
 fail the same way. After an error, a block refuses statements with `25P02` until `ROLLBACK` or
 `ROLLBACK TO SAVEPOINT`, as in PostgreSQL. The end of a transaction closes its portals, as
