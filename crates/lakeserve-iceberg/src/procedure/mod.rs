@@ -16,7 +16,10 @@ use lakeserve_source::lakeprocedure::{
 mod arguments;
 pub(crate) mod compute_table_stats;
 mod descriptor;
+mod expire_snapshots;
 mod logical;
+mod reachable;
+mod remove_orphan_files;
 pub(crate) mod snapshot;
 pub(crate) mod table;
 
@@ -184,6 +187,19 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::ExpireSnapshots => {
+            expire_snapshots::expire_snapshots(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                &invocation,
+            )
+            .await
+        }
+        IcebergProcedureType::RemoveOrphanFiles => {
+            remove_orphan_files::remove_orphan_files(ctx, &table, &table_url, &invocation).await
+        }
         unsupported => not_impl_err!(
             "Iceberg system procedure '{}' is not implemented",
             unsupported.name()
@@ -207,8 +223,6 @@ mod tests {
             "rewrite_data_files",
             "rewrite_manifests",
             "rewrite_position_delete_files",
-            "remove_orphan_files",
-            "expire_snapshots",
         ] {
             let resolution = source.resolve_procedure(&namespace, maintenance);
             assert!(
@@ -286,6 +300,8 @@ mod tests {
                 "rollback_to_snapshot",
                 "rollback_to_timestamp",
                 "set_current_snapshot",
+                "remove_orphan_files",
+                "expire_snapshots",
                 "ancestors_of",
                 "fast_forward",
                 "compute_table_stats",

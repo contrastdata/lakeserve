@@ -902,7 +902,7 @@ add(
              xfail=MAINTENANCE),
     Scenario("procedure/expire-snapshots", setup=MANY_FILES,
              steps=[Step("CALL bench.system.expire_snapshots(table => '{t}', older_than => TIMESTAMP '2999-01-01', "
-                         "retain_last => 1)", result=counts(0, 3))], xfail=MAINTENANCE),
+                         "retain_last => 1)", result=counts(0, 3))]),
     Scenario("procedure/rewrite-manifests", setup=MANY_FILES,
              steps=[Step("CALL bench.system.rewrite_manifests('{t}')", result=counts(0, 1))], xfail=MAINTENANCE),
     Scenario("procedure/rewrite-position-delete-files", setup=base("cat", 2, MOR) + [

@@ -39,6 +39,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 | Time travel | Stable | By snapshot ID, branch or tag, in SQL (`VERSION AS OF`) or with read options. See [Time travel](#time-travel). |
 | Time travel by timestamp | Experimental | SQL `TIMESTAMP AS OF`, the `timestampAsOf` read option and Iceberg's `as-of-timestamp` read option. |
 | Branches and tags | Stable | `ALTER TABLE ... CREATE`, `REPLACE` and `DROP BRANCH` or `TAG`, with Iceberg's retention clauses. Reads of a branch or tag. The `fast_forward` procedure. |
+| Snapshot expiry and orphan file removal | Experimental | The `expire_snapshots` and `remove_orphan_files` procedures, run when called. See [Maintenance and file deletion](#maintenance-and-file-deletion). |
 | Writes to a branch | Not implemented | The `branch` write option is rejected, and so is writing to `table.branch_<name>`. |
 | Write-audit-publish | Not implemented | The `wap-id` write option is rejected. A table with `write.wap.enabled=true` rejects every write. `publish_changes` and `cherrypick_snapshot` are not implemented. |
 | Name mapping | Stable | `schema.name-mapping.default` resolves columns of data files without field IDs. Schema changes update the mapping. |
@@ -142,7 +143,10 @@ commits a write, and an invalid value is an error.
 | `commit.manifest.target-size-bytes` | `8 MiB` (8388608) | Target size of merged manifests. | Stable |
 | `commit.manifest.min-count-to-merge` | `100` | Manifests a partition spec needs before they are merged. | Stable |
 | `schema.name-mapping.default` | unset | JSON name mapping for data files without field IDs. | Stable |
-| `gc.enabled` | `true` | `false` makes `DROP TABLE ... PURGE` fail. In an `iceberg_local` catalog, `DROP TABLE` without `PURGE` deletes the directory anyway. | Experimental |
+| `history.expire.max-snapshot-age-ms` | `432000000` (5 days) | Age past which `expire_snapshots` expires a snapshot, when `older_than` is not given. A branch's own snapshot age limit replaces it. | Experimental |
+| `history.expire.min-snapshots-to-keep` | `1` | Newest snapshots of each branch that `expire_snapshots` keeps whatever their age, when `retain_last` is not given. A branch's own count replaces it. | Experimental |
+| `history.expire.max-ref-age-ms` | unlimited | Age of a branch's or tag's snapshot past which `expire_snapshots` drops the branch or tag. A limit the branch or tag sets itself (`RETAIN`) replaces it. `main` is never dropped. | Experimental |
+| `gc.enabled` | `true` | `false` makes `expire_snapshots`, `remove_orphan_files` and `DROP TABLE ... PURGE` fail. Set it on a table that shares files with another table. In an `iceberg_local` catalog, `DROP TABLE` without `PURGE` deletes the directory anyway. | Experimental |
 | `write.wap.enabled` | `false` | `true` makes every write fail with an error naming the property. | Not implemented |
 
 `commit.retry.*` applies to writes and to `ALTER TABLE` on tables in a catalog. The snapshot
@@ -180,7 +184,6 @@ Lakeserve stores and ignores these. Other engines apply them as Iceberg defines.
 | `write.upsert.enabled` | `false` | Upsert writes. | Not implemented |
 | `write.spark.accept-any-schema`, `write.spark.auto-schema-evolution.enabled`, `write.spark.advisory-partition-size-bytes` | Iceberg's | Spark write behaviour. Use the `mergeSchema` write option for schema evolution. | Not implemented |
 | `commit.status-check.num-retries`, `commit.status-check.min-wait-ms`, `commit.status-check.max-wait-ms`, `commit.status-check.total-timeout-ms` | Iceberg's | Checks of an unknown commit outcome. | Not implemented |
-| `history.expire.max-snapshot-age-ms`, `history.expire.min-snapshots-to-keep`, `history.expire.max-ref-age-ms` | Iceberg's | Snapshot retention for `expire_snapshots`, which Lakeserve does not run. | Not implemented |
 | `read.split.target-size`, `read.split.metadata-target-size`, `read.split.planning-lookback`, `read.split.open-file-cost`, `read.split.adaptive-size.enabled` | Iceberg's | Scan split planning. Lakeserve plans splits its own way. | Not implemented |
 | `read.parquet.vectorization.enabled`, `read.parquet.vectorization.batch-size`, `read.orc.vectorization.enabled`, `read.orc.vectorization.batch-size` | Iceberg's | Vectorized reads. | Not implemented |
 | `read.data-planning-mode`, `read.delete-planning-mode` | Iceberg's | Local or distributed planning. | Not implemented |
@@ -322,12 +325,13 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `fast_forward` | `table`, `branch`, `to` | Moves `branch` to the head of `to`, which must descend from it. Returns `branch_updated`, `previous_ref`, `updated_ref`. | Stable |
 | `ancestors_of` | `table`, `snapshot_id` (optional) | Lists the snapshot (default current) and its ancestors. Returns `snapshot_id`, `timestamp` (milliseconds). | Stable |
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
+| `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
+| `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `max_concurrent_deletes` (all but `table` optional) | Deletes the files in the table's location that its metadata does not name and that are older than `older_than`. See [Orphan file removal](#orphan-file-removal). Returns `orphan_file_location`, one row per file. | Experimental |
 
 These procedures are Not implemented:
 
-- `rewrite_data_files`, `rewrite_manifests`, `rewrite_position_delete_files`,
-  `remove_orphan_files` and `expire_snapshots` fail with an error pointing to Spark or the
-  catalog's table optimizers.
+- `rewrite_data_files`, `rewrite_manifests` and `rewrite_position_delete_files` fail with an
+  error pointing to Spark or the catalog's table optimizers.
 - `cherrypick_snapshot`, `publish_changes`, `add_files`, `migrate`, `snapshot`, `register_table`,
   `create_changelog_view`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
@@ -335,13 +339,17 @@ Any other name in the `system` namespace is an unknown procedure.
 
 ## Maintenance and file deletion
 
-Lakeserve does not compact, expire snapshots or remove orphan files. Use Spark
-(`rewrite_data_files`, `expire_snapshots`, `remove_orphan_files`) or the catalog's table
-optimizers.
+Lakeserve does not compact. Use Spark (`rewrite_data_files`) or the catalog's table optimizers.
+It expires snapshots and removes orphan files when the procedures are called. Nothing calls them
+on a schedule.
 
 Lakeserve deletes files only in these cases, and when it drops a table in an
 [`iceberg_local` catalog](#iceberg_local-catalogs):
 
+- `expire_snapshots` deletes the files that only the snapshots it expired reached. See
+  [Snapshot expiry](#snapshot-expiry).
+- `remove_orphan_files` deletes old files that the table's metadata does not name. See
+  [Orphan file removal](#orphan-file-removal).
 - A failed or stopped write deletes the files it wrote, unless it may have committed.
 - With `write.metadata.delete-after-commit.enabled`, a commit deletes the metadata files it drops
   from the metadata log.
@@ -354,6 +362,100 @@ Lakeserve deletes files only in these cases, and when it drops a table in an
 During `PURGE`, a file that cannot be deleted stays, with a warning in the server log, and the
 statement succeeds. Everything the current snapshots reach must be readable. Missing manifests and
 manifest lists that only earlier metadata names (as after `expire_snapshots`) are skipped.
+
+### Snapshot expiry
+
+```sql
+CALL spark_catalog.system.expire_snapshots(
+  table => 'events', older_than => TIMESTAMP '2026-12-01 00:00:00', retain_last => 10);
+```
+
+What expires follows Iceberg's rules:
+
+- A branch keeps its newest snapshots: `retain_last` of them (default
+  `history.expire.min-snapshots-to-keep`), then every older one that is not older than
+  `older_than` (default `history.expire.max-snapshot-age-ms` ago), up to the first that is.
+  A count or an age that the branch sets itself (`WITH SNAPSHOT RETENTION`) replaces the
+  argument and the property.
+- A tag keeps its snapshot, and not that snapshot's ancestors.
+- A branch or tag other than `main` is dropped when its snapshot is older than its own
+  `RETAIN` age, or else than `history.expire.max-ref-age-ms`. Its snapshots then expire like
+  any that nothing names.
+- A snapshot that no branch or tag reaches, such as one that a rollback left behind, expires when
+  it is older than `older_than`.
+- `snapshot_ids` expires the snapshots it lists as well, whatever their age. Listing the
+  snapshot of a branch or tag, or the current snapshot, is an error.
+- The current snapshot never expires.
+
+The other arguments:
+
+- `clean_expired_metadata => true` also removes the schemas and partition specs that no
+  remaining snapshot uses.
+- `max_concurrent_deletes` is how many files are deleted at once: 16 unless set, at most 256.
+- `stream_results` is accepted and has no effect.
+
+The procedure commits the new metadata first, and deletes files only after that:
+
+- It deletes data files, position and equality delete files, deletion vector files, manifests,
+  manifest lists and statistics files that no remaining snapshot reaches. A file that an expired
+  snapshot shares with a remaining snapshot, branch or tag stays.
+- It decides what to delete from the table's metadata as it is after the commit, so a snapshot
+  that another writer committed in between keeps its files.
+- It reads the manifest list of every remaining snapshot, and the manifests that only expired
+  snapshots named. If those manifests name files, it reads every remaining manifest too.
+- If it cannot read what the remaining snapshots reach, or the server stops between the commit
+  and the deletes, the snapshots are expired and their files stay. The server log has a warning,
+  and `remove_orphan_files` deletes the files later. A file that cannot be deleted stays the
+  same way, and is not counted.
+- It never deletes a file whose location is in another bucket or store than the table's.
+
+A query that is still reading an expired snapshot fails when the snapshot's files are deleted.
+Time travel to an expired snapshot fails. A commit conflict is retried five times, selecting
+again what expires. A table with `gc.enabled=false` or with encryption keys is refused, and
+nothing changes.
+
+### Orphan file removal
+
+```sql
+CALL spark_catalog.system.remove_orphan_files(table => 'events', dry_run => true);
+```
+
+An orphan is a file in the table's location that the table's metadata does not name: what a
+failed write or a stopped `expire_snapshots` left behind. The procedure lists the location and
+deletes the files that:
+
+- no snapshot of the current metadata reaches, as a manifest list, a manifest, a data or delete
+  file of a manifest's live entries, or a statistics file;
+- are not the current metadata file, a file of the metadata log or `version-hint.text`;
+- were last modified before `older_than`;
+- are not hidden: no file or directory on their path below the location has a name that starts
+  with `.` or `_`, other than the directory of a partition field with such a name.
+
+The arguments:
+
+- `older_than` is 3 days ago unless set. A time less than 24 hours ago is an error. A file
+  that a running write has written and not yet committed is in no metadata, and only its age
+  protects it. Do not run the procedure on a table whose writes can take longer than the age
+  allows.
+- `dry_run => true` returns the files and deletes nothing.
+- `location` lists only that directory. It must be in the table's location or in its data
+  location (`write.data.path`). Without it, the table's location is listed; a data location
+  outside it is listed only when named here. Do not name a directory that another table also
+  writes to: that table's files are in no metadata of this one.
+- `max_concurrent_deletes` is how many files are deleted at once: 16 unless set, at most 256.
+
+Before it deletes, the procedure reads the metadata again and keeps what a commit made since
+then names. A file that was written again after it was listed stays. A file is matched to the
+metadata with the percent escapes of both names resolved, so a name that one writer escaped and
+another did not is one file. On a local file system, a file listed through a symbolic link is
+never deleted. Iceberg's `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode`,
+`file_list_view`, `prefix_listing` and `stream_results` arguments are not accepted: a
+location in the metadata names a file in the table's own store whatever its scheme and bucket,
+as it does when Lakeserve reads it.
+
+Metadata files that left the metadata log (`write.metadata.previous-versions-max`) are
+orphans. A table with `gc.enabled=false` or with encryption keys is refused. The procedure
+holds the path of every file older than the cutoff in memory while it runs.
 
 In a REST or Glue catalog:
 
