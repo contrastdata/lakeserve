@@ -1852,13 +1852,7 @@ impl Connection {
                 name => settings.push((name.to_string(), value.clone())),
             }
         }
-        // PostgreSQL's text of a value, which `x::text` translates to, is a function of this
-        // session only.
-        self.context()
-            .await?
-            .extension::<CatalogManager>()?
-            .register_function(ScalarUDF::from(PgText::new()))
-            .map_err(PgError::internal)?;
+        self.register_functions().await?;
         // The database comes first, so that a `search_path` among the settings is the last word
         // on the session's database, as it is on what `SHOW search_path` reports. It is set
         // without an execution, so that a server busy with queries still lets clients in.
@@ -3492,6 +3486,17 @@ impl Connection {
         self.apply_changes(changes).await
     }
 
+    /// Registers the functions that translated statements call on the session in Lakeserve:
+    /// PostgreSQL's text of a value, which `x::text` translates to, is a function of PostgreSQL
+    /// sessions only.
+    async fn register_functions(&self) -> Result<(), PgError> {
+        self.context()
+            .await?
+            .extension::<CatalogManager>()?
+            .register_function(ScalarUDF::from(PgText::new()))
+            .map_err(PgError::internal)
+    }
+
     /// Replaces the session in Lakeserve with a new one, which has none of the old one's
     /// temporary views, Spark settings or current database, and resets every setting.
     async fn discard_session(&mut self) -> Result<(), PgError> {
@@ -3509,6 +3514,7 @@ impl Connection {
             .await
             .map_err(|error| session_unavailable(&error))?;
         self.lease = lease;
+        self.register_functions().await?;
         let changes = self.settings.discard_all();
         self.apply_changes(changes).await?;
         // What the engine was set to as the client connected is set again, as `RESET ALL`

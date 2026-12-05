@@ -3776,6 +3776,28 @@ fn a_pooled_connection_resets_as_npgsql_resets_it() {
 }
 
 #[test]
+fn casts_to_text_write_postgresql_s_text_after_discard_all() {
+    with_client(|client| async move {
+        let text = "SELECT 1.5::float8::text, '{1,2}'::int[]::text";
+        assert_eq!(
+            simple_rows(&client, text).await,
+            vec![texts(&["1.5", "{1,2}"])]
+        );
+        // DISCARD ALL replaces the session in Lakeserve: the new one translates casts as well.
+        client.batch_execute("DISCARD ALL").await.unwrap();
+        assert_eq!(
+            simple_rows(&client, text).await,
+            vec![texts(&["1.5", "{1,2}"])]
+        );
+        let row = client
+            .query_one("SELECT $1::float8::text", &[&0.25f64])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "0.25");
+    });
+}
+
+#[test]
 fn close_all_closes_the_portals_of_the_extended_protocol() {
     with_server_raw(|mut raw| async move {
         raw.query("BEGIN").await;
