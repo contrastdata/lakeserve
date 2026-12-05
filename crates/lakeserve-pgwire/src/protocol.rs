@@ -335,6 +335,20 @@ pub(crate) fn parse_frontend(tag: u8, mut body: Bytes) -> Result<Frontend, PgErr
     Ok(message)
 }
 
+/// The count of `columns` as a `RowDescription` and a `DataRow` write it, or an error if it is
+/// more than their 16-bit field holds.
+pub(crate) fn check_columns(columns: usize) -> Result<i16, PgError> {
+    i16::try_from(columns).map_err(|_| {
+        PgError::new(
+            crate::error::code::PROGRAM_LIMIT_EXCEEDED,
+            format!(
+                "a result has {columns} columns, more than the {} that PostgreSQL's protocol can describe",
+                i16::MAX
+            ),
+        )
+    })
+}
+
 /// A field of a `RowDescription`.
 #[derive(Clone, Debug)]
 pub(crate) struct FieldDescription {
@@ -427,9 +441,10 @@ impl Output {
         self.end(at);
     }
 
-    pub fn row_description(&mut self, fields: &[FieldDescription]) {
+    pub fn row_description(&mut self, fields: &[FieldDescription]) -> Result<(), PgError> {
+        let count = check_columns(fields.len())?;
         let at = self.begin(b'T');
-        self.buf.put_i16(fields.len() as i16);
+        self.buf.put_i16(count);
         for field in fields {
             self.put_cstr(&field.name);
             self.buf.put_u32(field.table_oid);
@@ -440,18 +455,36 @@ impl Output {
             self.buf.put_i16(field.format);
         }
         self.end(at);
+        Ok(())
     }
 
     /// Starts a `DataRow` of `columns` values, which the caller appends with
     /// [`Output::put_value`] or [`Output::put_null`] before [`Output::end_data_row`].
+    /// The count of `columns`, which [`check_columns`] must have accepted.
     pub fn begin_data_row(&mut self, columns: usize) -> usize {
         let at = self.begin(b'D');
-        self.buf.put_i16(columns as i16);
+        self.buf.put_i16(i16::try_from(columns).unwrap_or(i16::MAX));
         at
     }
 
-    pub fn end_data_row(&mut self, at: usize) {
+    /// Ends the `DataRow` started at `at`, or takes it back if it is longer than a message may
+    /// be, which fails: its length would not fit its field, and the client would read the rest
+    /// of the row as messages.
+    pub fn end_data_row(&mut self, at: usize) -> Result<(), PgError> {
+        self.end_data_row_within(at, MAX_MESSAGE_BYTES)
+    }
+
+    fn end_data_row_within(&mut self, at: usize, max: usize) -> Result<(), PgError> {
+        let len = self.buf.len() - at;
+        if len > max {
+            self.abandon_data_row(at);
+            return Err(PgError::new(
+                crate::error::code::PROGRAM_LIMIT_EXCEEDED,
+                format!("a row of the result takes {len} bytes, more than the {max} a message may"),
+            ));
+        }
         self.end(at);
+        Ok(())
     }
 
     /// Takes back a `DataRow` that [`Output::begin_data_row`] started at `at`, which could not
@@ -600,8 +633,37 @@ mod tests {
         let value = out.begin_value();
         out.buf.put_slice(b"42");
         out.end_value(value);
-        out.end_data_row(row);
+        out.end_data_row(row).unwrap();
         assert_eq!(&out.buf[..], b"D\0\0\0\x0c\0\x01\0\0\0\x0242");
+    }
+
+    #[test]
+    fn a_result_too_wide_or_a_row_too_long_for_a_message_is_refused() {
+        assert_eq!(check_columns(32_767).unwrap(), i16::MAX);
+        let error = check_columns(32_768).unwrap_err();
+        assert_eq!(error.code, crate::error::code::PROGRAM_LIMIT_EXCEEDED);
+        let mut out = Output::default();
+        let fields = vec![
+            FieldDescription {
+                name: "c".to_string(),
+                table_oid: 0,
+                column: 0,
+                type_oid: 25,
+                type_len: -1,
+                type_modifier: -1,
+                format: 0,
+            };
+            40_000
+        ];
+        assert!(out.row_description(&fields).is_err());
+        assert!(out.buf.is_empty());
+        out.command_complete("SELECT 1");
+        let before = out.buf.clone();
+        let row = out.begin_data_row(1);
+        out.buf.put_slice(&[0; 100]);
+        let error = out.end_data_row_within(row, 100).unwrap_err();
+        assert_eq!(error.code, crate::error::code::PROGRAM_LIMIT_EXCEEDED);
+        assert_eq!(out.buf, before);
     }
 
     fn bind_body(params: &[i32], result_formats: &[i16]) -> BytesMut {

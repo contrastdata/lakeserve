@@ -28,6 +28,7 @@ pub(crate) mod code {
     pub const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
     pub const IDLE_IN_TRANSACTION_SESSION_TIMEOUT: &str = "25P03";
     pub const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
+    pub const ACTIVE_SQL_TRANSACTION: &str = "25001";
     pub const INVALID_AUTHORIZATION_SPECIFICATION: &str = "28000";
     pub const INVALID_PASSWORD: &str = "28P01";
     pub const INVALID_CATALOG_NAME: &str = "3D000";
