@@ -2595,6 +2595,11 @@ fn text_values(values: Option<&[Cell]>) -> Option<Vec<String>> {
 
 impl CatalogSource<'_> {
     fn need(&self, need: Need) {
+        // An evaluation that needs more than a query may read fails as it is loaded; what it
+        // needs beyond is not kept.
+        if self.needs.borrow().len() > MAX_DETAILS {
+            return;
+        }
         if self.needed.borrow_mut().insert(need.clone()) {
             self.needs.borrow_mut().push(need);
         }
@@ -2769,7 +2774,20 @@ impl CatalogSource<'_> {
                 }
             }
         } else if let Some(names) = names {
+            // Names that would be looked up in more places than a query may read tables are
+            // read by listing their schemas instead.
+            let list = names.len().saturating_mul(candidates.len()) > MAX_DETAILS;
+            if list {
+                for namespace in &candidates {
+                    if !self.data.listed.contains(namespace) {
+                        self.need(Need::List(*namespace));
+                    }
+                }
+            }
             for namespace in &candidates {
+                if list && !self.data.listed.contains(namespace) {
+                    continue;
+                }
                 for name in &names {
                     if let Some(oid) = self.relation_named(*namespace, name)
                         && let Some(relation) = self.data.relations.get(&oid)
@@ -3025,16 +3043,30 @@ impl CatalogSource<'_> {
     /// PostgreSQL names after their table: `<table>_pkey` and `<table>_<columns>_key`.
     fn indexes_named(&self, namespaces: &[u32], names: &[String]) -> Vec<(&Relation, &Key)> {
         let mut out: Vec<(&Relation, &Key)> = Vec::new();
+        let namespaces: Vec<u32> = namespaces
+            .iter()
+            .copied()
+            .filter(|n| *n != PG_CATALOG_OID && *n != INFORMATION_SCHEMA_OID)
+            .collect();
+        // Tables that would be looked up in more places than a query may read tables are
+        // found by listing their schemas instead.
+        let candidates = names
+            .iter()
+            .map(|n| tables_of(n).len())
+            .fold(0usize, usize::saturating_add)
+            .saturating_mul(namespaces.len());
+        let list = candidates > MAX_DETAILS;
+        if list {
+            for namespace in &namespaces {
+                if !self.data.listed.contains(namespace) {
+                    self.need(Need::List(*namespace));
+                }
+            }
+        }
         for name in names {
-            let mut tables: Vec<&str> = Vec::new();
-            if let Some(table) = name.strip_suffix("_pkey") {
-                tables.push(table);
-            }
-            if let Some(rest) = name.strip_suffix("_key") {
-                tables.extend(rest.match_indices('_').map(|(i, _)| &rest[..i]));
-            }
-            for namespace in namespaces {
-                if *namespace == PG_CATALOG_OID || *namespace == INFORMATION_SCHEMA_OID {
+            let tables = tables_of(name);
+            for namespace in &namespaces {
+                if list && !self.data.listed.contains(namespace) {
                     continue;
                 }
                 for table in &tables {
@@ -4042,6 +4074,117 @@ fn function_type(name: &str) -> Option<Ty> {
     })
 }
 
+/// The types of the parameters of the catalog's function `name` that takes arguments of
+/// `args`, as PostgreSQL resolves its overloads; untyped arguments take them. A function of no
+/// signatures here takes text of as many arguments as its arity allows.
+fn function_params(name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+    match function_signatures(name) {
+        Some(overloads) => query::resolve_overload(overloads, args),
+        None => {
+            let (min, max) = function_arity(name);
+            (min..=max)
+                .contains(&args.len())
+                .then(|| vec![ty::TEXT; args.len()])
+        }
+    }
+}
+
+/// The signatures of the catalog's functions of arguments, as `pg_proc` has them.
+fn function_signatures(name: &str) -> Option<&'static [&'static [Ty]]> {
+    use ty::{BOOL, INT4, INT8, NAME, NUMERIC, OID, PG_NODE_TREE, REGCLASS, TEXT};
+    Some(match name {
+        "current_schemas" => &[&[BOOL]],
+        "pg_get_userbyid"
+        | "pg_table_is_visible"
+        | "pg_type_is_visible"
+        | "pg_function_is_visible"
+        | "pg_opclass_is_visible"
+        | "pg_collation_is_visible"
+        | "pg_operator_is_visible"
+        | "pg_conversion_is_visible"
+        | "pg_statistics_obj_is_visible"
+        | "pg_ts_config_is_visible"
+        | "pg_is_other_temp_schema"
+        | "pg_relation_is_publishable"
+        | "pg_get_function_arguments"
+        | "pg_get_function_result"
+        | "pg_get_function_identity_arguments"
+        | "pg_get_function_sqlbody"
+        | "pg_get_partkeydef"
+        | "pg_get_statisticsobjdef_columns"
+        | "pg_get_partition_constraintdef"
+        | "pg_tablespace_location"
+        | "pg_stat_get_numscans"
+        | "pg_stat_get_tuples_returned"
+        | "pg_stat_get_tuples_fetched"
+        | "pg_stat_get_blocks_fetched"
+        | "pg_stat_get_blocks_hit"
+        | "pg_stat_get_live_tuples"
+        | "pg_stat_get_dead_tuples" => &[&[OID]],
+        "pg_encoding_to_char" => &[&[INT4]],
+        "pg_char_to_encoding" => &[&[NAME]],
+        "pg_size_pretty" => &[&[INT8], &[NUMERIC]],
+        "pg_indexes_size" | "pg_table_size" | "pg_total_relation_size" => &[&[REGCLASS]],
+        "pg_relation_size" => &[&[REGCLASS], &[REGCLASS, TEXT]],
+        "pg_database_size" => &[&[NAME], &[OID]],
+        "to_regclass" | "to_regtype" | "to_regproc" | "to_regprocedure" | "to_regnamespace"
+        | "to_regrole" => &[&[TEXT]],
+        "format_type" => &[&[OID, INT4]],
+        "col_description" => &[&[OID, INT4]],
+        "shobj_description" | "obj_description" => &[&[OID], &[OID, NAME]],
+        "pg_get_serial_sequence" => &[&[TEXT, TEXT]],
+        "pg_get_expr" => &[&[PG_NODE_TREE, OID], &[PG_NODE_TREE, OID, BOOL]],
+        "pg_get_constraintdef" | "pg_get_triggerdef" | "pg_get_ruledef" => &[&[OID], &[OID, BOOL]],
+        "pg_get_viewdef" => &[&[TEXT], &[TEXT, BOOL], &[OID], &[OID, BOOL], &[OID, INT4]],
+        "pg_get_indexdef" => &[&[OID], &[OID, INT4, BOOL]],
+        "current_setting" => &[&[TEXT], &[TEXT, BOOL]],
+        "set_config" => &[&[TEXT, TEXT, BOOL]],
+        "has_table_privilege"
+        | "has_sequence_privilege"
+        | "has_any_column_privilege"
+        | "has_schema_privilege"
+        | "has_database_privilege"
+        | "has_function_privilege"
+        | "has_type_privilege"
+        | "has_tablespace_privilege"
+        | "pg_has_role" => &[
+            &[TEXT, TEXT],
+            &[OID, TEXT],
+            &[NAME, TEXT, TEXT],
+            &[NAME, OID, TEXT],
+            &[OID, TEXT, TEXT],
+            &[OID, OID, TEXT],
+        ],
+        "has_column_privilege" => &[
+            &[TEXT, TEXT, TEXT],
+            &[TEXT, INT4, TEXT],
+            &[OID, TEXT, TEXT],
+            &[OID, INT4, TEXT],
+            &[NAME, TEXT, TEXT, TEXT],
+            &[NAME, TEXT, INT4, TEXT],
+            &[NAME, OID, TEXT, TEXT],
+            &[NAME, OID, INT4, TEXT],
+            &[OID, TEXT, TEXT, TEXT],
+            &[OID, TEXT, INT4, TEXT],
+            &[OID, OID, TEXT, TEXT],
+            &[OID, OID, INT4, TEXT],
+        ],
+        _ => return None,
+    })
+}
+
+/// The tables an index of `name` may be of, as PostgreSQL names indexes after their table.
+fn tables_of(name: &str) -> Vec<&str> {
+    let mut tables: Vec<&str> = Vec::new();
+    if let Some(table) = name.strip_suffix("_pkey") {
+        tables.push(table);
+    }
+    if let Some(rest) = name.strip_suffix("_key") {
+        tables.extend(rest.match_indices('_').map(|(i, _)| &rest[..i]));
+    }
+    tables
+}
+
 /// The fewest and most arguments of the catalog's function `name`.
 fn function_arity(name: &str) -> (usize, usize) {
     match name {
@@ -4209,11 +4352,37 @@ impl Source for CatalogSource<'_> {
     }
 
     fn function_type(&self, name: &str, args: &[Ty]) -> Option<Ty> {
-        let (min, max) = function_arity(name);
-        (min..=max)
-            .contains(&args.len())
-            .then(|| function_type(name))
-            .flatten()
+        function_params(name, args)?;
+        function_type(name)
+    }
+
+    fn function_params(&self, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        function_params(name, args)
+    }
+
+    fn selective(&self, relation: &RelationRef, filter: &Filter) -> bool {
+        // The columns by which a relation of Lakeserve's tables is read without listing the
+        // catalog; relations of fixed rows are small.
+        let keys: &[usize] = match (relation.schema, relation.name) {
+            (
+                "pg_catalog",
+                "pg_namespace" | "pg_type" | "pg_proc" | "pg_am" | "pg_database" | "pg_settings"
+                | "pg_roles" | "pg_authid" | "pg_user" | "pg_tablespace" | "pg_collation"
+                | "pg_language",
+            )
+            | ("information_schema", "schemata") => return true,
+            ("pg_catalog", "pg_class") => &[0, 1, 2],
+            ("pg_catalog", "pg_attribute" | "pg_description") => &[0],
+            ("pg_catalog", "pg_attrdef" | "pg_index") => &[0, 1],
+            ("pg_catalog", "pg_constraint") => &[0, 7],
+            ("pg_catalog", "pg_tables" | "pg_views" | "pg_indexes") => &[0, 1],
+            ("information_schema", "tables" | "columns" | "views" | "constraint_column_usage") => {
+                &[1, 2]
+            }
+            ("information_schema", "table_constraints" | "key_column_usage") => &[4, 5],
+            _ => return false,
+        };
+        keys.iter().any(|k| filter.values(*k).is_some())
     }
 
     fn table_function(&self, name: &str, args: &[Ty]) -> Option<query::Output> {
@@ -5607,6 +5776,137 @@ mod tests {
         assert_eq!(pg_type_of(schema.field(1)).0, 1028);
         assert_eq!(pg_type_of(schema.field(2)).0, 1005);
         assert_eq!(pg_type_of(schema.field(3)).0, oid::TEXT);
+    }
+
+    #[test]
+    fn tables_named_in_every_schema_are_read_by_their_schema() {
+        let oids = Mutex::new(Oids::default());
+        let interrupt = Interrupt {
+            token: CancellationToken::new(),
+            deadline: None,
+        };
+        let mut data = catalog(&oids);
+        let public = data.namespaces.as_ref().unwrap()[0].oid;
+        let other = {
+            let mut oids = oids.lock().unwrap();
+            let database = vec!["other".to_string()];
+            Namespace {
+                oid: oids.of(ObjectKey::Namespace {
+                    catalog: "local".to_string(),
+                    database: database.clone(),
+                }),
+                name: "other".to_string(),
+                catalog: "local".to_string(),
+                database: database.clone(),
+                database_oid: oids.of(ObjectKey::Database {
+                    catalog: "local".to_string(),
+                    database,
+                }),
+                database_name: "other".to_string(),
+                comment: None,
+            }
+        };
+        let other_oid = other.oid;
+        data.namespaces.as_mut().unwrap().push(other);
+        // SQLAlchemy's tables of one schema: the schema selects where the names are looked up.
+        assert_eq!(
+            needs(
+                "SELECT pg_catalog.pg_class.oid, pg_catalog.pg_class.relname \
+                 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace \
+                 ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace \
+                 WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f']) \
+                 AND pg_catalog.pg_namespace.nspname = 'other' \
+                 AND pg_catalog.pg_class.relname IN ('a', 'b')",
+                &data,
+                &oids,
+                &interrupt
+            )
+            .unwrap(),
+            vec![
+                Need::Lookup(other_oid, "a".to_string()),
+                Need::Lookup(other_oid, "b".to_string())
+            ]
+        );
+        // Names that would be looked up in more places than a query may read tables are read
+        // by listing the schemas, and an index name of many parts names no table per part.
+        let names: Vec<String> = (0..MAX_DETAILS / 2 + 1)
+            .map(|i| format!("'t{i}'"))
+            .collect();
+        let sql = format!(
+            "SELECT relname FROM pg_class WHERE relname IN ({})",
+            names.join(", ")
+        );
+        assert_eq!(
+            needs(&sql, &data, &oids, &interrupt).unwrap(),
+            vec![Need::List(public), Need::List(other_oid)]
+        );
+        // Each name of an index, `<table>_<columns>_key`, names a table per part.
+        let names: Vec<String> = (0..200)
+            .map(|i| format!("'{i}{}_key'", "_a".repeat(28)))
+            .collect();
+        let sql = format!(
+            "SELECT relname FROM pg_class WHERE relname IN ({})",
+            names.join(", ")
+        );
+        let needed = needs(&sql, &data, &oids, &interrupt).unwrap();
+        assert_eq!(needed[..2], [Need::List(public), Need::List(other_oid)]);
+        assert!(needed.len() <= 2 + 2 * names.len(), "{}", needed.len());
+    }
+
+    #[test]
+    fn functions_of_the_catalog_check_the_types_of_their_arguments() {
+        let oids = Mutex::new(Oids::default());
+        let interrupt = Interrupt {
+            token: CancellationToken::new(),
+            deadline: None,
+        };
+        let data = catalog(&oids);
+        let session = session();
+        let names = HashSet::new();
+        let source = CatalogSource {
+            data: &data,
+            session: &session,
+            oids: &oids,
+            interrupt: &interrupt,
+            names: &names,
+            needs: RefCell::new(Vec::new()),
+            needed: RefCell::new(HashSet::new()),
+        };
+        let bind = |sql: &str| query::bind(&query::parse(sql).unwrap(), &source, &[]);
+        for sql in [
+            "SELECT pg_get_userbyid('test'::text)",
+            "SELECT format_type(23, true)",
+            "SELECT col_description('x'::text, 1)",
+            "SELECT pg_table_is_visible(now())",
+        ] {
+            assert_eq!(
+                bind(sql).err().map(|e| e.code),
+                Some(code::UNDEFINED_FUNCTION),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT pg_get_userbyid(10)",
+            "SELECT pg_get_userbyid('10')",
+            "SELECT format_type(23::oid, -1::int2)",
+            "SELECT has_table_privilege('public.t', 'SELECT')",
+            "SELECT has_table_privilege(1259::oid, 'SELECT')",
+            "SELECT pg_size_pretty(10::bigint), pg_size_pretty(10::numeric)",
+        ] {
+            assert!(bind(sql).is_ok(), "{sql}");
+        }
+        // An untyped parameter takes the type of the overload it calls.
+        let params = |sql: &str| bind(sql).unwrap().unwrap().params;
+        assert_eq!(params("SELECT pg_get_userbyid($1)"), vec![ty::OID]);
+        assert_eq!(
+            params("SELECT format_type($1, $2)"),
+            vec![ty::OID, ty::INT4]
+        );
+        assert_eq!(params("SELECT pg_get_viewdef($1)"), vec![ty::TEXT]);
+        assert_eq!(
+            params("SELECT current_setting($1, $2)"),
+            vec![ty::TEXT, ty::BOOL]
+        );
     }
 
     #[test]

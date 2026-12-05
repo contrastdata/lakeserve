@@ -378,7 +378,10 @@ result of more fails with `22003`. Types are checked as PostgreSQL checks them: 
 of no matching signature with `42883`. What it does not implement fails with `0A000` rather than
 answering otherwise, for example `SELECT ... INTO`, locking clauses, `FETCH ... WITH TIES` and
 explicit window frames. A catalog query may hold at most 2,000 operators (more fail with `54001`)
-and make at most 256 MiB of rows (more fail with `54000`). `set_config(name, value, is_local)`
+and hold at most 256 MiB of rows at once (more fail with `54000`): the rows it has read and joined,
+counting only the columns it names, and its hash tables, until it drops them. Functions of the
+catalog, such as `pg_get_expr` or `format_type`, check the types of their arguments as operators do.
+`set_config(name, value, is_local)`
 that would change a setting fails with `0A000`, with a hint to use `SET` or `SET LOCAL`; setting
 a parameter to the value it already has succeeds and returns that value. Parameters of OID alias types, as
 `$1::regclass`, are sent as text: names, which the endpoint resolves.

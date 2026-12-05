@@ -376,6 +376,12 @@ pub(crate) trait Source {
     /// The type of the result of the function `name` with arguments of `args`, if there is
     /// such a function.
     fn function_type(&self, name: &str, args: &[Ty]) -> Option<Ty>;
+    /// The types of the parameters of the function `name` with arguments of `args`, which its
+    /// untyped arguments take.
+    fn function_params(&self, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let _ = name;
+        Some(vec![ty::TEXT; args.len()])
+    }
     /// The value of the function `name`, of arguments of the types `types`.
     fn call(&self, name: &str, args: &[Cell], types: &[Ty]) -> Result<Cell, PgError>;
     /// The columns of the set-returning function `name` of the catalog, with arguments of
@@ -388,6 +394,12 @@ pub(crate) trait Source {
     fn call_table(&self, name: &str, args: &[Cell]) -> Result<Vec<Row>, PgError> {
         let _ = args;
         Err(undefined_function(name))
+    }
+    /// Whether a scan of `relation` with `filter` reads only about the rows the filter wants,
+    /// not the whole relation.
+    fn selective(&self, relation: &RelationRef, filter: &Filter) -> bool {
+        let _ = (relation, filter);
+        true
     }
     /// The OID of the object of `name`, as a cast of it to the type `t` (`regclass`, ...).
     fn reg_in(&self, t: Ty, name: &str) -> Result<i64, PgError>;
@@ -481,10 +493,13 @@ fn chains(token: &Token) -> bool {
 
 /// The most rows that a query may hold at once.
 const MAX_ROWS: usize = 5_000_000;
-/// The most bytes of rows that a query may make, over all of its evaluation.
+/// The most bytes of rows, and of the keys they are sorted, grouped and joined by, that a query
+/// may hold at once.
 const MAX_BYTES: usize = 256 << 20;
 
-/// About how many bytes `cell` holds.
+const _: () = assert!(std::mem::size_of::<Cell>() == 32);
+
+/// The bytes `cell` holds: itself, in a row, and its text or elements.
 fn cell_bytes(cell: &Cell) -> usize {
     std::mem::size_of::<Cell>()
         + match cell {
@@ -492,6 +507,29 @@ fn cell_bytes(cell: &Cell) -> usize {
             Cell::List(items) | Cell::Record(items) => items.iter().map(cell_bytes).sum(),
             _ => 0,
         }
+}
+
+/// The bytes `row` holds: each of its cells, null or not, and the row itself.
+fn row_bytes(row: &[Cell]) -> usize {
+    std::mem::size_of::<Row>() + row.iter().map(cell_bytes).sum::<usize>()
+}
+
+fn rows_bytes(rows: &[Row]) -> usize {
+    rows.iter().map(|r| row_bytes(r)).sum()
+}
+
+/// The bytes of a key of a hash table of the evaluator.
+fn key_bytes(key: &Key) -> usize {
+    std::mem::size_of::<Key>()
+        + match key {
+            Key::Text(t) => t.len(),
+            Key::List(items) => items.iter().map(key_bytes).sum(),
+            _ => 0,
+        }
+}
+
+fn keys_bytes(keys: &[Key]) -> usize {
+    std::mem::size_of::<Vec<Key>>() + keys.iter().map(key_bytes).sum::<usize>()
 }
 
 /// The most iterations of a recursive query.
@@ -682,7 +720,12 @@ type FactorBinding = (FactorKind, Output, bool);
 /// What a factor of a `FROM` clause reads.
 #[derive(Clone, Debug)]
 enum FactorKind {
-    Catalog(RelationRef),
+    /// A relation of the catalog, of which a query reads `columns`, the positions of the
+    /// relation's columns that its rows hold: those the query can name.
+    Catalog {
+        relation: RelationRef,
+        columns: Arc<Vec<usize>>,
+    },
     Cte(usize),
     Derived,
     Function {
@@ -756,6 +799,9 @@ pub(crate) struct Bound {
     /// The columns each `JOIN ... USING` joins on, of its left and right sides, and the
     /// column that merges them for a right or full join.
     using: HashMap<usize, Vec<(usize, usize, Option<usize>)>>,
+    /// The columns that `*` selects, in order, of each table with joins and `SELECT` whose
+    /// `JOIN ... USING` puts its merged columns first.
+    stars: HashMap<usize, Vec<usize>>,
     /// The columns of each `SELECT` that are untyped literals, which a set operation reads
     /// as values of its columns' types.
     unknown: HashMap<usize, Vec<bool>>,
@@ -798,6 +844,8 @@ pub(crate) fn bind(
         user_table: Counter::new(false),
         srf_allowed: RefCell::new(HashSet::new()),
         windows_allowed: Counter::new(false),
+        words: words(query),
+        star: Counter::new(false),
     };
     let result = binder.query(query, None);
     if binder.user_table.get() {
@@ -844,6 +892,11 @@ struct Binder<'a> {
     srf_allowed: RefCell<HashSet<usize>>,
     /// Whether window functions may be where the binder is.
     windows_allowed: Counter<bool>,
+    /// The words of the query, by which it may name a column, and how many times each is not
+    /// followed by a period, as a relation is named for its whole row.
+    words: HashMap<String, usize>,
+    /// Whether the select list of the `SELECT` whose `FROM` is bound selects `*`.
+    star: Counter<bool>,
 }
 
 /// The common type of values of `types`, as `CASE` and `UNION` resolve it.
@@ -1272,11 +1325,31 @@ impl Binder<'_> {
         {
             return Err(unsupported("this clause of SELECT"));
         }
-        let columns = Arc::new(self.from(&select.from, parent)?);
+        let selects_star = select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            )
+        });
+        let outer_star = self.star.replace(selects_star);
+        let from = self.from(&select.from, parent);
+        self.star.set(outer_star);
+        let (columns, star) = from?;
+        let columns = Arc::new(columns);
         self.bound
             .borrow_mut()
             .layouts
             .insert(ptr(select), Arc::clone(&columns));
+        if star
+            .iter()
+            .copied()
+            .ne((0..columns.len()).filter(|i| !columns[*i].hidden && !columns[*i].system))
+        {
+            self.bound
+                .borrow_mut()
+                .stars
+                .insert(ptr(select), star.clone());
+        }
         let scope = TScope {
             columns: &columns,
             parent,
@@ -1383,10 +1456,8 @@ impl Binder<'_> {
                             "SELECT * with no tables specified is not valid",
                         ));
                     }
-                    for (i, c) in columns.iter().enumerate() {
-                        if c.hidden || c.system {
-                            continue;
-                        }
+                    for &i in &star {
+                        let c = &columns[i];
                         self.bound.borrow_mut().names.insert(c.name.clone());
                         if let Some(g) = pscope.group
                             && !g.columns.contains(&i)
@@ -1627,16 +1698,66 @@ impl Binder<'_> {
         result
     }
 
+    /// The positions of the columns of `relation` that the query can read: those it names by
+    /// a word, unless it selects `*`, renames them or may name the relation for its whole row.
+    fn read_columns(
+        &self,
+        relation: &RelationRef,
+        alias: Option<&TableAlias>,
+        table_name: &str,
+    ) -> Vec<usize> {
+        // A word that declares an alias is not counted, but a table named without one is
+        // counted where the `FROM` clause names it.
+        let (qualifier, declared) = match alias {
+            Some(a) => (ident(&a.name), 0),
+            None => (table_name.to_string(), 1),
+        };
+        let all = self.star.get()
+            || alias.is_some_and(|a| !a.columns.is_empty())
+            || self.words.get(&qualifier).copied().unwrap_or(0) > declared;
+        (0..relation.columns.len())
+            .filter(|i| all || self.words.contains_key(&relation.columns[*i].0))
+            .collect()
+    }
+
+    /// The columns of a `FROM` clause, and those that `*` selects of them, in order.
     fn from(
         &self,
         from: &[TableWithJoins],
         parent: Option<&TScope<'_>>,
-    ) -> Result<Columns, PgError> {
+    ) -> Result<(Columns, Vec<usize>), PgError> {
         let mut columns = Columns::new();
+        let mut star = Vec::new();
         for item in from {
+            let start = columns.len();
             self.table_with_joins(item, &mut columns, parent)?;
+            match self.bound.borrow().stars.get(&ptr(item)) {
+                Some(order) => star.extend(order),
+                None => star.extend(
+                    (start..columns.len()).filter(|i| !columns[*i].hidden && !columns[*i].system),
+                ),
+            }
         }
-        Ok(columns)
+        Ok((columns, star))
+    }
+
+    /// The columns that `*` selects of the columns from `start` to `end` of a factor, or of
+    /// the table with joins that the factor is.
+    fn star_of(&self, factor: &TableFactor, columns: &Columns, start: usize) -> Vec<usize> {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+            && let Some(order) = self
+                .bound
+                .borrow()
+                .stars
+                .get(&ptr(table_with_joins.as_ref()))
+        {
+            return order.clone();
+        }
+        (start..columns.len())
+            .filter(|i| !columns[*i].hidden && !columns[*i].system)
+            .collect()
     }
 
     fn table_with_joins(
@@ -1645,10 +1766,16 @@ impl Binder<'_> {
         columns: &mut Columns,
         parent: Option<&TScope<'_>>,
     ) -> Result<(), PgError> {
+        let first = columns.len();
         self.factor(&item.relation, columns, parent)?;
+        // The columns that `*` selects: those of `USING` first, then the others of each side.
+        let mut star = self.star_of(&item.relation, columns, first);
+        let mut reordered = self.bound.borrow().stars.contains_key(&ptr(item));
         for join in &item.joins {
             let start = columns.len();
             self.factor(&join.relation, columns, parent)?;
+            let right_star = self.star_of(&join.relation, columns, start);
+            let mut keys: Vec<usize> = Vec::new();
             let constraint = match &join.join_operator {
                 JoinOperator::Join(c)
                 | JoinOperator::Inner(c)
@@ -1721,6 +1848,7 @@ impl Binder<'_> {
                                     comparable(columns[l].ty, columns[r].ty, "=")?;
                                     None
                                 };
+                                keys.push(m.unwrap_or(l));
                                 self.bound
                                     .borrow_mut()
                                     .using
@@ -1749,6 +1877,21 @@ impl Binder<'_> {
                 JoinConstraint::Natural => return Err(unsupported("NATURAL JOIN")),
                 JoinConstraint::None => {}
             }
+            if keys.is_empty() {
+                star.extend(right_star);
+            } else {
+                reordered = true;
+                let mut next = keys.clone();
+                next.extend(
+                    star.iter()
+                        .chain(&right_star)
+                        .filter(|i| !keys.contains(i) && !columns[**i].hidden),
+                );
+                star = next;
+            }
+        }
+        if reordered {
+            self.bound.borrow_mut().stars.insert(ptr(item), star);
         }
         Ok(())
     }
@@ -1849,9 +1992,15 @@ impl Binder<'_> {
                                         .borrow_mut()
                                         .names
                                         .insert(relation.name.to_string());
-                                    let names = relation.columns.clone();
+                                    let kept =
+                                        self.read_columns(&relation, alias.as_ref(), &table_name);
+                                    let names =
+                                        kept.iter().map(|i| relation.columns[*i].clone()).collect();
                                     (
-                                        FactorKind::Catalog(relation),
+                                        FactorKind::Catalog {
+                                            relation,
+                                            columns: Arc::new(kept),
+                                        },
                                         names,
                                         alias.as_ref(),
                                         Some(table_name),
@@ -1990,7 +2139,7 @@ impl Binder<'_> {
             });
         }
         // A table of the catalog has the system column `tableoid`.
-        if matches!(kind, FactorKind::Catalog(_)) {
+        if matches!(kind, FactorKind::Catalog { .. }) {
             columns.push(Col {
                 qualifier: qualifier.clone(),
                 name: "tableoid".to_string(),
@@ -3013,9 +3162,11 @@ impl Binder<'_> {
                 None => match self.source.function_type(&name, types) {
                     Some(t) => {
                         self.bound.borrow_mut().names.insert(name.clone());
-                        for (arg, at) in args.iter().zip(types) {
+                        let params = self.source.function_params(&name, types);
+                        for (i, (arg, at)) in args.iter().zip(types).enumerate() {
                             if *at == ty::UNKNOWN {
-                                self.coerce(arg, ty::TEXT);
+                                let param = params.as_ref().and_then(|p| p.get(i).copied());
+                                self.coerce(arg, param.unwrap_or(ty::TEXT));
                             }
                         }
                         t
@@ -3721,6 +3872,50 @@ fn general_signature(name: &str, types: &[Ty]) -> Result<Vec<Ty>, PgError> {
         .collect())
 }
 
+/// Whether an argument of `arg` is passed to a parameter of `param` without an explicit cast.
+fn implicitly(arg: Ty, param: Ty) -> bool {
+    let int = |t: Ty| matches!(t, ty::INT2 | ty::INT4 | ty::INT8);
+    arg == param
+        || arg == ty::UNKNOWN
+        || (is_text(param) && is_text(arg))
+        || (param == ty::INT4 && arg == ty::INT2)
+        || (param == ty::INT8 && matches!(arg, ty::INT2 | ty::INT4))
+        || (param == ty::NUMERIC && int(arg))
+        // As PostgreSQL's implicit cast of `text` to `regclass`, by the relation's name.
+        || (param == ty::REGCLASS && is_text(arg))
+        // `oid` and its alias types are the same values, and integers become them.
+        || (is_integer(param) && !int(param) && param != ty::XID)
+            && (int(arg) || (is_integer(arg) && arg != ty::XID))
+}
+
+/// The parameters of the overload of `overloads` that arguments of `args` call, as PostgreSQL
+/// resolves them: the one of the most arguments of exactly their types, preferring text for
+/// untyped arguments; `None` if none takes them.
+pub(crate) fn resolve_overload(overloads: &[&[Ty]], args: &[Ty]) -> Option<Vec<Ty>> {
+    overloads
+        .iter()
+        .filter(|params| {
+            params.len() == args.len() && params.iter().zip(args).all(|(p, a)| implicitly(*a, *p))
+        })
+        .map(|params| {
+            let exact = params.iter().zip(args).filter(|(p, a)| p == a).count();
+            let text = params
+                .iter()
+                .zip(args)
+                .filter(|(p, a)| **a == ty::UNKNOWN && is_text(**p))
+                .count();
+            (exact, text, *params)
+        })
+        .fold(
+            None::<(usize, usize, &[Ty])>,
+            |best, candidate| match best {
+                Some(b) if (b.0, b.1) >= (candidate.0, candidate.1) => Some(b),
+                _ => Some(candidate),
+            },
+        )
+        .map(|(_, _, params)| params.to_vec())
+}
+
 /// The type of the result of PostgreSQL's function `name` that does not read the catalog.
 fn general_type(name: &str, args: &[Ty]) -> Option<Ty> {
     let first = args.first().copied().unwrap_or(ty::UNKNOWN);
@@ -3925,6 +4120,90 @@ fn compare(a: &Cell, b: &Cell) -> Option<Ordering> {
             (Some(x), Some(y)) => x.partial_cmp(&y),
             _ => Some(a.to_text()?.cmp(&b.to_text()?)),
         },
+    }
+}
+
+/// The words of `query` as PostgreSQL reads identifiers, each with how many times it is not
+/// followed by a period, nor declares an alias: follows `AS`, a closing parenthesis or a
+/// word that is not a keyword.
+fn words(query: &Query) -> HashMap<String, usize> {
+    let text = query.to_string();
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, &text)
+        .tokenize()
+        .unwrap_or_default();
+    let mut out: HashMap<String, usize> = HashMap::new();
+    let significant: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    for (i, token) in significant.iter().enumerate() {
+        if let Token::Word(word) = token {
+            let name = if word.quote_style.is_some() {
+                word.value.clone()
+            } else {
+                word.value.to_lowercase()
+            };
+            let bare = !matches!(significant.get(i + 1), Some(Token::Period));
+            let declared = match i.checked_sub(1).and_then(|j| significant.get(j)) {
+                Some(Token::RParen) => true,
+                Some(Token::Word(before)) => {
+                    before.keyword == Keyword::AS
+                        || before.keyword == Keyword::NoKeyword
+                        || before.quote_style.is_some()
+                }
+                _ => false,
+            };
+            *out.entry(name).or_default() += usize::from(bare && !declared);
+        }
+    }
+    out
+}
+
+/// The `SELECT` of `query`, if a filter of the values of its columns may select from the
+/// relations of its `FROM` clause: a select of no grouping, window, set-returning function,
+/// `DISTINCT ON` or limit, which keeps a row only for itself. For each of its columns, the
+/// column of its `FROM` clause that it is, if it is one.
+fn pushable<'q>(query: &'q Query, bound: &Bound) -> Option<(&'q Select, Vec<Option<usize>>)> {
+    if query.limit_clause.is_some() || query.fetch.is_some() {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if bound.grouped.contains(&ptr(select.as_ref()))
+        || select.having.is_some()
+        || matches!(select.distinct, Some(Distinct::On(_)))
+    {
+        return None;
+    }
+    let mut sources = Vec::new();
+    for item in &select.projection {
+        let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else {
+            return None;
+        };
+        let mut windows = Vec::new();
+        window_functions(e, &mut windows);
+        if !windows.is_empty() || srf_call(e).is_some() || contains_aggregate(e) {
+            return None;
+        }
+        sources.push(match bound.refs.get(&ptr(e)) {
+            Some((0, j)) if is_column(e) => Some(*j),
+            _ => None,
+        });
+    }
+    Some((select, sources))
+}
+
+/// Narrows `filter` to the values that `other` also allows.
+fn narrow(filter: &mut Filter, other: Filter) {
+    for (i, values) in other.columns {
+        match filter.columns.iter_mut().find(|(c, _)| *c == i) {
+            Some((_, existing)) => {
+                let keep: HashSet<Key> = values.iter().map(key).collect();
+                existing.retain(|v| keep.contains(&key(v)));
+            }
+            None => filter.columns.push((i, values)),
+        }
     }
 }
 
@@ -4220,11 +4499,20 @@ pub(crate) fn run(
         ctes: RefCell::new(HashMap::new()),
         windows: RefCell::new(HashMap::new()),
         srf: RefCell::new(HashMap::new()),
+        pushed: RefCell::new(HashMap::new()),
+        patterns: RefCell::new(HashMap::new()),
         ticks: Counter::new(0),
         bytes: Counter::new(0),
     };
     eval.query(query, None)
 }
+
+/// A column of the `FROM` clause of a subquery, and the values the query reading it joins it on.
+type Pushed = (usize, Vec<Cell>);
+
+/// A pattern, whether it ignores case, its escape, and whether it is of `LIKE` rather than a
+/// regular expression.
+type PatternKey = (String, bool, Option<char>, bool);
 
 struct Eval<'a> {
     source: &'a dyn Source,
@@ -4233,8 +4521,13 @@ struct Eval<'a> {
     ctes: RefCell<HashMap<usize, Arc<Vec<Row>>>>,
     windows: RefCell<HashMap<usize, Arc<Vec<Cell>>>>,
     srf: RefCell<HashMap<usize, Cell>>,
+    /// The values that columns of the `FROM` clause of a `SELECT` may have, as a query that
+    /// reads it as a subquery joins it on them.
+    pushed: RefCell<HashMap<usize, Vec<Pushed>>>,
+    /// The regular expressions of the patterns read, as a pattern is matched row by row.
+    patterns: RefCell<HashMap<PatternKey, Regex>>,
     ticks: Counter<u64>,
-    /// The bytes of the rows the query has made, which [`MAX_BYTES`] bounds.
+    /// The bytes of the rows and keys the query holds, which [`MAX_BYTES`] bounds.
     bytes: Counter<usize>,
 }
 
@@ -4256,14 +4549,16 @@ struct FromContext<'s, 'p> {
 impl Eval<'_> {
     /// Counts the bytes of `rows` against the query's budget, before they are kept.
     fn charge(&self, rows: &[Row]) -> Result<(), PgError> {
-        for row in rows {
-            self.charge_row(row)?;
-        }
-        Ok(())
+        self.charge_bytes(rows_bytes(rows))
     }
 
     fn charge_row(&self, row: &[Cell]) -> Result<(), PgError> {
-        let bytes = self.bytes.get() + row.iter().map(cell_bytes).sum::<usize>() + 24;
+        self.charge_bytes(row_bytes(row))
+    }
+
+    /// Counts that the query holds `bytes` more.
+    fn charge_bytes(&self, bytes: usize) -> Result<(), PgError> {
+        let bytes = self.bytes.get().saturating_add(bytes);
         self.bytes.set(bytes);
         if bytes > MAX_BYTES {
             return Err(PgError::new(
@@ -4277,22 +4572,128 @@ impl Eval<'_> {
         Ok(())
     }
 
-    /// Sorts `items` by `compare`, until the query is canceled or out of time.
+    /// The first of each of `rows` that are equal, with the keys it tells them by.
+    fn distinct(&self, rows: Vec<Row>) -> Result<Vec<Row>, PgError> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            self.tick()?;
+            let k: Vec<Key> = row.iter().map(key).collect();
+            let bytes = keys_bytes(&k);
+            if seen.insert(k) {
+                self.charge_bytes(bytes)?;
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The regular expression of the `LIKE` pattern `pattern`, compiled once per query.
+    fn like(
+        &self,
+        pattern: &str,
+        insensitive: bool,
+        escape: Option<char>,
+    ) -> Result<Regex, PgError> {
+        self.pattern(pattern, insensitive, escape, true)
+    }
+
+    /// The regular expression `pattern`, compiled once per query.
+    fn regex(&self, pattern: &str, insensitive: bool) -> Result<Regex, PgError> {
+        self.pattern(pattern, insensitive, None, false)
+    }
+
+    fn pattern(
+        &self,
+        pattern: &str,
+        insensitive: bool,
+        escape: Option<char>,
+        like: bool,
+    ) -> Result<Regex, PgError> {
+        let key = (pattern.to_string(), insensitive, escape, like);
+        if let Some(re) = self.patterns.borrow().get(&key) {
+            return Ok(re.clone());
+        }
+        let re = if like {
+            like_regex(pattern, insensitive, escape)?
+        } else {
+            regex(pattern, insensitive)?
+        };
+        let mut patterns = self.patterns.borrow_mut();
+        // Patterns that differ row by row are compiled each time, not kept.
+        if patterns.len() >= 256 {
+            patterns.clear();
+        }
+        patterns.insert(key, re.clone());
+        Ok(re)
+    }
+
+    /// Counts that the query holds `bytes` less, as what held them is dropped.
+    fn release(&self, bytes: usize) {
+        self.bytes.set(self.bytes.get().saturating_sub(bytes));
+    }
+
+    /// Counts that the query holds what it held at `base` and `rows`, and `extra` bytes more:
+    /// what it made since is dropped.
+    fn settle(&self, base: usize, rows: &[Row], extra: usize) -> Result<(), PgError> {
+        self.bytes.set(base);
+        self.charge_bytes(rows_bytes(rows).saturating_add(extra))
+    }
+
+    /// The rows of a subquery that an expression reads and drops.
+    fn subquery(&self, query: &Query, scope: &Scope<'_>) -> Result<Vec<Row>, PgError> {
+        let base = self.bytes.get();
+        let rows = self.query(query, Some(scope))?;
+        self.bytes.set(base);
+        Ok(rows)
+    }
+
+    /// Sorts `items` by `compare`, stably, stopping as soon as the query is canceled or out of
+    /// time.
     fn sort<T>(
         &self,
-        items: &mut [T],
+        items: &mut Vec<T>,
         compare: impl Fn(&T, &T) -> Ordering,
     ) -> Result<(), PgError> {
-        let mut failed = None;
-        items.sort_by(|a, b| {
-            if failed.is_none()
-                && let Err(error) = self.tick()
-            {
-                failed = Some(error);
+        let n = items.len();
+        let held = 2 * n * std::mem::size_of::<usize>();
+        self.charge_bytes(held)?;
+        // A merge sort of the positions of the items, which can stop between comparisons.
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut merged = vec![0usize; n];
+        let mut width = 1;
+        while width < n {
+            let mut start = 0;
+            while start < n {
+                let middle = (start + width).min(n);
+                let end = (start + 2 * width).min(n);
+                let (mut a, mut b) = (start, middle);
+                for slot in &mut merged[start..end] {
+                    let take_b = if a == middle {
+                        true
+                    } else if b == end {
+                        false
+                    } else {
+                        self.tick()?;
+                        compare(&items[order[b]], &items[order[a]]) == Ordering::Less
+                    };
+                    if take_b {
+                        *slot = order[b];
+                        b += 1;
+                    } else {
+                        *slot = order[a];
+                        a += 1;
+                    }
+                }
+                start = end;
             }
-            compare(a, b)
-        });
-        failed.map_or(Ok(()), Err)
+            std::mem::swap(&mut order, &mut merged);
+            width *= 2;
+        }
+        let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
+        items.extend(order.into_iter().filter_map(|i| slots[i].take()));
+        self.release(held);
+        Ok(())
     }
 
     fn tick(&self) -> Result<(), PgError> {
@@ -4306,6 +4707,21 @@ impl Eval<'_> {
 
     #[recursive::recursive]
     fn query(&self, query: &Query, parent: Option<&Scope<'_>>) -> Result<Vec<Row>, PgError> {
+        let base = self.bytes.get();
+        let result = self.query_rows(query, parent);
+        // The query's CTEs are read only within it.
+        if let Some(with) = &query.with {
+            let mut ctes = self.ctes.borrow_mut();
+            for cte in &with.cte_tables {
+                ctes.remove(&ptr(cte));
+            }
+        }
+        let rows = result?;
+        self.settle(base, &rows, 0)?;
+        Ok(rows)
+    }
+
+    fn query_rows(&self, query: &Query, parent: Option<&Scope<'_>>) -> Result<Vec<Row>, PgError> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 let rows = if self.bound.recursive.contains(&ptr(cte)) {
@@ -4415,17 +4831,27 @@ impl Eval<'_> {
             return Err(PgError::internal("a recursive query is a union"));
         };
         let all = matches!(set_quantifier, SetQuantifier::All);
+        let base = self.bytes.get();
         let (anchor, _) = self.set_expr(left, parent, &[])?;
         let mut seen: HashSet<Vec<Key>> = HashSet::new();
+        // The bytes of the result, and of the keys of its rows that are seen.
+        let mut held = 0usize;
         let mut result = Vec::new();
         let mut working = Vec::new();
         for row in anchor {
-            if all || seen.insert(row.iter().map(key).collect()) {
-                self.charge_row(&row)?;
+            let k: Vec<Key> = if all {
+                vec![]
+            } else {
+                row.iter().map(key).collect()
+            };
+            let size = if all { 0 } else { keys_bytes(&k) };
+            if all || seen.insert(k) {
+                held += size + row_bytes(&row);
                 result.push(row.clone());
                 working.push(row);
             }
         }
+        self.settle(base, &working, held)?;
         let mut iterations = 0;
         while !working.is_empty() {
             iterations += 1;
@@ -4441,12 +4867,21 @@ impl Eval<'_> {
             let (next, _) = self.set_expr(right, parent, &[])?;
             for row in next {
                 self.tick()?;
-                if all || seen.insert(row.iter().map(key).collect()) {
-                    self.charge_row(&row)?;
+                let k: Vec<Key> = if all {
+                    vec![]
+                } else {
+                    row.iter().map(key).collect()
+                };
+                let size = if all { 0 } else { keys_bytes(&k) };
+                if all || seen.insert(k) {
+                    let bytes = size + row_bytes(&row);
+                    held += bytes;
+                    self.charge_bytes(bytes)?;
                     result.push(row.clone());
                     working.push(row);
                 }
             }
+            self.settle(base, &working, held)?;
             if result.len() > MAX_ROWS {
                 return Err(too_large());
             }
@@ -4479,15 +4914,16 @@ impl Eval<'_> {
                 let all = matches!(set_quantifier, SetQuantifier::All);
                 match op {
                     SetOperator::Union => {
-                        self.charge(&right)?;
                         let mut rows = left;
                         rows.extend(right);
-                        if all { rows } else { distinct(rows) }
+                        if all { rows } else { self.distinct(rows)? }
                     }
                     SetOperator::Intersect | SetOperator::Except | SetOperator::Minus => {
                         let mut counts: HashMap<Vec<Key>, usize> = HashMap::new();
                         for row in &right {
-                            *counts.entry(row.iter().map(key).collect()).or_default() += 1;
+                            let k: Vec<Key> = row.iter().map(key).collect();
+                            self.charge_bytes(keys_bytes(&k))?;
+                            *counts.entry(k).or_default() += 1;
                         }
                         let intersect = matches!(op, SetOperator::Intersect);
                         let mut out = Vec::new();
@@ -4510,7 +4946,7 @@ impl Eval<'_> {
                                 out.push(row);
                             }
                         }
-                        if all { out } else { distinct(out) }
+                        if all { out } else { self.distinct(out)? }
                     }
                 }
             }
@@ -4543,8 +4979,9 @@ impl Eval<'_> {
                         })
                         .collect()
                 })
-                .collect::<Result<_, PgError>>()?
+                .collect::<Result<Vec<Row>, PgError>>()?
         };
+        self.charge(&keys)?;
         Ok((rows, keys))
     }
 
@@ -4609,16 +5046,11 @@ impl Eval<'_> {
             columns: &columns,
             parent,
         };
+        let base = self.bytes.get();
         let mut rows = self.from(select, &context)?;
         if let Some(selection) = &select.selection {
-            let mut kept = Vec::new();
-            for row in rows {
-                self.tick()?;
-                if self.eval(selection, &Scope::new(&row, parent))?.to_bool() == Some(true) {
-                    kept.push(row);
-                }
-            }
-            rows = kept;
+            rows = self.keep_where(rows, selection, parent)?;
+            self.settle(base, &rows, 0)?;
         }
         let groups: Vec<(Row, Option<Vec<Row>>)> = if self.bound.grouped.contains(&ptr(select)) {
             let group_by = group_by_exprs(select, &columns)?;
@@ -4634,8 +5066,8 @@ impl Eval<'_> {
                 match index.get(&k) {
                     Some(i) => groups[*i].1.push(row),
                     None => {
+                        self.charge_bytes(keys_bytes(&k) + row_bytes(&row))?;
                         index.insert(k, groups.len());
-                        self.charge_row(&row)?;
                         groups.push((row.clone(), vec![row]));
                     }
                 }
@@ -4725,8 +5157,9 @@ impl Eval<'_> {
                             .insert(*f, set.get(k).cloned().unwrap_or(Cell::Null));
                     }
                     let out = self.project(select, &columns, &scope)?;
-                    keys.push(self.row_keys(order, distinct_on, &out, &scope)?);
-                    self.charge_row(&out)?;
+                    let k = self.row_keys(order, distinct_on, &out, &scope)?;
+                    self.charge_bytes(row_bytes(&out) + row_bytes(&k))?;
+                    keys.push(k);
                     out_rows.push(out);
                 }
                 for (f, _) in &sets {
@@ -4741,8 +5174,9 @@ impl Eval<'_> {
             };
             for _ in 0..count {
                 let out = self.project(select, &columns, &scope)?;
-                keys.push(self.row_keys(order, distinct_on, &out, &scope)?);
-                self.charge_row(&out)?;
+                let k = self.row_keys(order, distinct_on, &out, &scope)?;
+                self.charge_bytes(row_bytes(&out) + row_bytes(&k))?;
+                keys.push(k);
                 out_rows.push(out);
             }
         }
@@ -4751,7 +5185,10 @@ impl Eval<'_> {
             let mut kept_rows = Vec::new();
             let mut kept_keys = Vec::new();
             for (row, k) in out_rows.into_iter().zip(keys) {
-                if seen.insert(row.iter().map(key).collect::<Vec<_>>()) {
+                let distinct: Vec<Key> = row.iter().map(key).collect();
+                let bytes = keys_bytes(&distinct);
+                if seen.insert(distinct) {
+                    self.charge_bytes(bytes)?;
                     kept_rows.push(row);
                     kept_keys.push(k);
                 }
@@ -4766,6 +5203,9 @@ impl Eval<'_> {
             out_rows = rows;
             keys = kept;
         }
+        // What the select made but its rows and their keys is dropped.
+        drop(groups);
+        self.settle(base, &out_rows, rows_bytes(&keys))?;
         Ok((out_rows, keys))
     }
 
@@ -4796,13 +5236,16 @@ impl Eval<'_> {
         let mut out = Vec::new();
         for item in &select.projection {
             match item {
-                SelectItem::Wildcard(_) => out.extend(
-                    columns
-                        .iter()
-                        .zip(scope.row)
-                        .filter(|(c, _)| !c.hidden && !c.system)
-                        .map(|(_, v)| v.clone()),
-                ),
+                SelectItem::Wildcard(_) => match self.bound.stars.get(&ptr(select)) {
+                    Some(star) => out.extend(star.iter().map(|i| scope.row[*i].clone())),
+                    None => out.extend(
+                        columns
+                            .iter()
+                            .zip(scope.row)
+                            .filter(|(c, _)| !c.hidden && !c.system)
+                            .map(|(_, v)| v.clone()),
+                    ),
+                },
                 SelectItem::QualifiedWildcard(kind, _) => {
                     let qualifier = match kind {
                         SelectItemQualifiedWildcardKind::ObjectName(name) => {
@@ -4856,6 +5299,7 @@ impl Eval<'_> {
         let mut partitions: Vec<Vec<usize>> = Vec::new();
         let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
         let mut order_keys_of = Vec::with_capacity(rows.len());
+        let mut held = 0usize;
         for (i, (row, group)) in rows.iter().enumerate() {
             self.tick()?;
             let scope = Scope {
@@ -4869,19 +5313,23 @@ impl Eval<'_> {
                 .iter()
                 .map(|e| self.eval(e, &scope).map(|c| key(&c)))
                 .collect::<Result<Vec<_>, _>>()?;
-            order_keys_of.push(
-                spec.order_by
-                    .iter()
-                    .map(|o| self.eval(&o.expr, &scope))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            let order: Vec<Cell> = spec
+                .order_by
+                .iter()
+                .map(|o| self.eval(&o.expr, &scope))
+                .collect::<Result<_, _>>()?;
+            let mut bytes = row_bytes(&order) + std::mem::size_of::<usize>();
+            order_keys_of.push(order);
             match index.get(&k) {
                 Some(p) => partitions[*p].push(i),
                 None => {
+                    bytes += keys_bytes(&k);
                     index.insert(k, partitions.len());
                     partitions.push(vec![i]);
                 }
             }
+            held += bytes;
+            self.charge_bytes(bytes)?;
         }
         let mut values = vec![Cell::Null; rows.len()];
         for mut partition in partitions {
@@ -4931,10 +5379,12 @@ impl Eval<'_> {
                 }
             }
         }
+        self.release(held);
         Ok(values)
     }
 
     fn from(&self, select: &Select, context: &FromContext<'_, '_>) -> Result<Vec<Row>, PgError> {
+        let pushed = self.pushed.borrow_mut().remove(&ptr(select));
         if select.from.is_empty() {
             return Ok(vec![vec![]]);
         }
@@ -5022,6 +5472,61 @@ impl Eval<'_> {
             }
             order
         };
+        let base = self.bytes.get();
+        // The units that constants select and an equality joins to the first, read before it
+        // so that the keys of their rows select from it too, as SQLAlchemy names tables of
+        // every schema and the schema apart.
+        let mut read_first: HashMap<usize, Vec<Row>> = HashMap::new();
+        let mut first_keys = Filter::default();
+        let mut pending = 0usize;
+        if !lateral && units.len() > 1 {
+            let u0 = order[0];
+            let nothing = vec![false; context.width];
+            for &v in &order[1..] {
+                let Unit::Factor(factor) = units[v] else {
+                    continue;
+                };
+                let linked = pool.iter().zip(&local).any(|(c, l)| {
+                    let Some(l) = l else { return false };
+                    matches!(
+                        c,
+                        Expr::BinaryOp {
+                            op: BinaryOperator::Eq,
+                            ..
+                        }
+                    ) && l.iter().any(|c| within(&[*c], ranges[v]))
+                        && l.iter().any(|c| within(&[*c], ranges[u0]))
+                        && l.iter()
+                            .all(|c| within(&[*c], ranges[v]) || within(&[*c], ranges[u0]))
+                });
+                if !linked {
+                    continue;
+                }
+                let selection = self.factor_filter(factor, &pool, &nothing, &[], context, false)?;
+                if selection.columns.is_empty() || !self.selective(factor, &selection) {
+                    continue;
+                }
+                let mut own = vec![false; context.width];
+                for flag in &mut own[ranges[v].0..ranges[v].0 + ranges[v].1] {
+                    *flag = true;
+                }
+                let mut read = self.factor_rows(factor, None, &selection, context)?;
+                for (c, l) in pool.iter().zip(&local) {
+                    if l.as_ref()
+                        .is_some_and(|l| !l.is_empty() && l.iter().all(|c| own[*c]))
+                    {
+                        read = self.keep_where(read, c, context.parent)?;
+                    }
+                }
+                narrow(
+                    &mut first_keys,
+                    self.unit_filter(units[u0], &pool, &own, &read, context)?,
+                );
+                pending += rows_bytes(&read);
+                read_first.insert(v, read);
+                self.settle(base, &[], pending)?;
+            }
+        }
         let mut rows: Vec<Row> = vec![vec![Cell::Null; context.width]];
         let mut joined = vec![false; context.width];
         let mut applied = vec![false; pool.len()];
@@ -5048,8 +5553,40 @@ impl Eval<'_> {
                 }
                 rows = next;
             } else {
-                let filter = self.unit_filter(unit, &pool, &joined, &rows, context)?;
-                let right = self.unit_rows(unit, None, &filter, &pool, context)?;
+                let mut narrow_right = false;
+                let right = match read_first.remove(&u) {
+                    Some(right) => {
+                        // Still held, now as the right side of the join.
+                        pending -= rows_bytes(&right);
+                        right
+                    }
+                    None => {
+                        let mut filter = self.unit_filter(unit, &pool, &joined, &rows, context)?;
+                        narrow(&mut filter, std::mem::take(&mut first_keys));
+                        if let Some(pushed) = &pushed {
+                            let factor = match unit {
+                                Unit::Factor(f) => f,
+                                Unit::Item(item) => &item.relation,
+                            };
+                            narrow(&mut filter, self.pushed_filter(factor, pushed));
+                        }
+                        // A relation of the catalog joined onto rows is read as its own columns,
+                        // which the join places in its rows.
+                        let layout = match unit {
+                            Unit::Factor(f) if joined.iter().any(|j| *j) => {
+                                self.bound.factors.get(&ptr(f))
+                            }
+                            _ => None,
+                        };
+                        match layout.map(|l| self.catalog_rows(l, &filter)).transpose()? {
+                            Some(Some(own)) => {
+                                narrow_right = true;
+                                own
+                            }
+                            _ => self.unit_rows(unit, None, &filter, &pool, context)?,
+                        }
+                    }
+                };
                 // The equalities of a column of the unit and of those joined before it.
                 let mut pairs = Vec::new();
                 for c in &pool {
@@ -5083,16 +5620,21 @@ impl Eval<'_> {
                         }
                     }
                 }
-                rows = self.hash_join(
-                    rows,
-                    right,
-                    &pairs,
-                    None,
-                    (range.0, range.1),
-                    false,
-                    false,
-                    context.parent,
-                )?;
+                // The first unit's rows, of nothing else, are the rows so far.
+                rows = if joined.iter().any(|j| *j) {
+                    self.hash_join(
+                        rows,
+                        right,
+                        &pairs,
+                        None,
+                        (range.0, range.1, narrow_right.then_some(context.width)),
+                        false,
+                        false,
+                        context.parent,
+                    )?
+                } else {
+                    right
+                };
             }
             for flag in &mut joined[range.0..range.0 + range.1] {
                 *flag = true;
@@ -5106,31 +5648,66 @@ impl Eval<'_> {
                 let mut cols = Vec::new();
                 if local_columns(c, self.bound, &mut cols) && cols.iter().all(|c| joined[*c]) {
                     applied[i] = true;
-                    let mut kept = Vec::new();
-                    for row in rows {
-                        self.tick()?;
-                        if self.eval(c, &Scope::new(&row, context.parent))?.to_bool() == Some(true)
-                        {
-                            kept.push(row);
-                        }
-                    }
-                    rows = kept;
+                    rows = self.keep_where(rows, c, context.parent)?;
                 }
             }
+            self.settle(base, &rows, pending)?;
         }
         for (i, c) in on_pool.iter().enumerate() {
             if !applied[where_count + i] {
-                let mut kept = Vec::new();
-                for row in rows {
-                    self.tick()?;
-                    if self.eval(c, &Scope::new(&row, context.parent))?.to_bool() == Some(true) {
-                        kept.push(row);
-                    }
-                }
-                rows = kept;
+                rows = self.keep_where(rows, c, context.parent)?;
             }
         }
+        self.settle(base, &rows, 0)?;
         Ok(rows)
+    }
+
+    /// Whether reading `factor` with `filter` reads only what the filter selects, so that it
+    /// may be read before what joins it: a subquery, or a relation its source reads so.
+    fn selective(&self, factor: &TableFactor, filter: &Filter) -> bool {
+        match self.bound.factors.get(&ptr(factor)).map(|l| &l.kind) {
+            Some(FactorKind::Catalog { relation, .. }) => self.source.selective(relation, filter),
+            Some(FactorKind::Derived) => true,
+            _ => false,
+        }
+    }
+
+    /// The filter of the values `pushed` that columns of `factor`, a catalog relation, may have.
+    fn pushed_filter(&self, factor: &TableFactor, pushed: &[(usize, Vec<Cell>)]) -> Filter {
+        let Some(layout) = self.bound.factors.get(&ptr(factor)) else {
+            return Filter::default();
+        };
+        let FactorKind::Catalog { relation, columns } = &layout.kind else {
+            return Filter::default();
+        };
+        let mut filter = Filter::default();
+        for (j, values) in pushed {
+            if *j < layout.start || *j >= layout.start + layout.width {
+                continue;
+            }
+            let Some(i) = columns.get(*j - layout.start).copied() else {
+                continue;
+            };
+            let Some((_, t)) = relation.columns.get(i) else {
+                continue;
+            };
+            let values = values
+                .iter()
+                .filter_map(|v| match v {
+                    Cell::Null => None,
+                    v if is_integer(*t) => v.to_int().map(Cell::Int),
+                    v if is_text(*t) => v.to_text().map(Cell::Text),
+                    v => Some(v.clone()),
+                })
+                .collect();
+            narrow(
+                &mut filter,
+                Filter {
+                    columns: vec![(i, values)],
+                },
+            );
+        }
+        filter
     }
 
     /// Where a unit's columns are, and whether it reads the units before it.
@@ -5180,9 +5757,13 @@ impl Eval<'_> {
             Unit::Factor(f) => f,
             Unit::Item(item) => &item.relation,
         };
-        self.factor_filter(factor, pool, joined, rows, context)
+        self.factor_filter(factor, pool, joined, rows, context, false)
     }
 
+    /// The filter that reads `factor` with the values that `conditions` select from it: those
+    /// of constants, and of the expressions of `rows` of the columns `joined`. If `strict`, as
+    /// for a factor whose rows a join keeps unmatched, the expressions of `rows` are only their
+    /// columns, which are null in a row of the factor that matches none.
     fn factor_filter(
         &self,
         factor: &TableFactor,
@@ -5190,12 +5771,26 @@ impl Eval<'_> {
         joined: &[bool],
         rows: &[Row],
         context: &FromContext<'_, '_>,
+        strict: bool,
     ) -> Result<Filter, PgError> {
         let Some(layout) = self.bound.factors.get(&ptr(factor)) else {
             return Ok(Filter::default());
         };
-        let FactorKind::Catalog(relation) = &layout.kind else {
-            return Ok(Filter::default());
+        // A catalog relation is read with the filter; a subquery passes it to the select it
+        // is, if it may.
+        let column_type = match (&layout.kind, factor) {
+            (FactorKind::Catalog { relation, columns }, _) => columns
+                .iter()
+                .map(|i| relation.columns[*i].1)
+                .collect::<Vec<Ty>>(),
+            (FactorKind::Derived, TableFactor::Derived { subquery, .. })
+                if !layout.lateral && pushable(subquery, self.bound).is_some() =>
+            {
+                (0..layout.width)
+                    .map(|i| context.columns[layout.start + i].ty)
+                    .collect()
+            }
+            _ => return Ok(Filter::default()),
         };
         let (start, width) = (layout.start, layout.width);
         let column_of = |e: &Expr| -> Option<usize> {
@@ -5221,6 +5816,9 @@ impl Eval<'_> {
                 return Ok(Some(vec![self.eval(e, &Scope::new(&[], context.parent))?]));
             }
             if !cols.iter().all(|c| joined[*c]) || rows.len() > 100_000 {
+                return Ok(None);
+            }
+            if strict && !is_column(e) {
                 return Ok(None);
             }
             let mut seen = HashSet::new();
@@ -5320,7 +5918,7 @@ impl Eval<'_> {
                 _ => None,
             };
             if let Some((i, values)) = found {
-                let t = relation.columns.get(i).map_or(ty::TEXT, |c| c.1);
+                let t = column_type.get(i).copied().unwrap_or(ty::TEXT);
                 // A value is asked for once, however many times the condition names it.
                 let mut seen = HashSet::new();
                 let values: Vec<Cell> = values
@@ -5342,11 +5940,19 @@ impl Eval<'_> {
                 }
             }
         }
+        // The source reads a relation's columns by their positions in it.
+        if let FactorKind::Catalog { relation, columns } = &layout.kind {
+            for (i, _) in &mut filter {
+                *i = columns.get(*i).copied().unwrap_or(relation.columns.len());
+            }
+        }
         Ok(Filter { columns: filter })
     }
 
     /// Joins `left` and `right` rows, of the full width of their `FROM` clause, on `pairs` of
-    /// equal expressions of each and the condition `on`.
+    /// equal expressions of each and the condition `on`. With `full`, the rows of `right` are
+    /// only their columns from `start`, of rows `full` wide. The rows of `left` and `right`
+    /// are counted as held until the join drops them.
     #[expect(clippy::too_many_arguments)]
     fn hash_join(
         &self,
@@ -5354,16 +5960,19 @@ impl Eval<'_> {
         right: Vec<Row>,
         pairs: &[(&Expr, &Expr)],
         on: Option<&Expr>,
-        (start, width): (usize, usize),
+        (start, width, full): (usize, usize, Option<usize>),
         keep_left: bool,
         keep_right: bool,
         parent: Option<&Scope<'_>>,
     ) -> Result<Vec<Row>, PgError> {
+        // Where the columns of a row of `right` are in it.
+        let from = if full.is_some() { 0 } else { start };
         let merge = |l: &Row, r: &Row| {
             let mut row = l.clone();
-            row[start..start + width].clone_from_slice(&r[start..start + width]);
+            row[start..start + width].clone_from_slice(&r[from..from + width]);
             row
         };
+        let mut wide = full.map(|n| vec![Cell::Null; n]);
         let mut out = Vec::new();
         let mut right_matched = vec![false; right.len()];
         let keep = |row: &Row| -> Result<bool, PgError> {
@@ -5372,9 +5981,47 @@ impl Eval<'_> {
                 None => true,
             })
         };
-        if pairs.is_empty() {
-            for l in &left {
-                let mut matched = false;
+        let mut table: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
+        let mut table_bytes = 0usize;
+        if !pairs.is_empty() {
+            'rows: for (j, r) in right.iter().enumerate() {
+                self.tick()?;
+                let r: &[Cell] = match &mut wide {
+                    Some(wide) => {
+                        wide[start..start + width].clone_from_slice(r);
+                        wide
+                    }
+                    None => r,
+                };
+                let scope = Scope::new(r, parent);
+                let mut k = Vec::with_capacity(pairs.len());
+                for (_, re) in pairs {
+                    match join_key(&self.eval(re, &scope)?, self.bound.ty(re)) {
+                        Some(key) => k.push(key),
+                        None => continue 'rows,
+                    }
+                }
+                let mut bytes = std::mem::size_of::<usize>();
+                match table.get_mut(&k) {
+                    Some(candidates) => candidates.push(j),
+                    None => {
+                        bytes += keys_bytes(&k) + std::mem::size_of::<Vec<usize>>();
+                        table.insert(k, vec![j]);
+                    }
+                }
+                table_bytes += bytes;
+                self.charge_bytes(bytes)?;
+            }
+        }
+        for l in left {
+            self.tick()?;
+            let held = row_bytes(&l);
+            let mut matched = false;
+            let mut left_row = Some(l);
+            if pairs.is_empty() {
+                let Some(l) = left_row.as_ref() else {
+                    continue;
+                };
                 for (j, r) in right.iter().enumerate() {
                     self.tick()?;
                     let row = merge(l, r);
@@ -5388,72 +6035,95 @@ impl Eval<'_> {
                         }
                     }
                 }
-                if keep_left && !matched {
-                    self.charge_row(l)?;
-                    out.push(l.clone());
-                }
-            }
-        } else {
-            let mut table: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
-            'rows: for (j, r) in right.iter().enumerate() {
-                self.tick()?;
-                let scope = Scope::new(r, parent);
-                let mut k = Vec::with_capacity(pairs.len());
-                for (_, re) in pairs {
-                    match join_key(&self.eval(re, &scope)?, self.bound.ty(re)) {
-                        Some(key) => k.push(key),
-                        None => continue 'rows,
-                    }
-                }
-                table.entry(k).or_default().push(j);
-            }
-            'left: for l in &left {
-                self.tick()?;
+            } else {
+                let Some(l) = left_row.as_ref() else {
+                    continue;
+                };
                 let scope = Scope::new(l, parent);
-                let mut k = Vec::with_capacity(pairs.len());
-                let mut matched = false;
+                let mut k = Some(Vec::with_capacity(pairs.len()));
                 for (le, _) in pairs {
                     match join_key(&self.eval(le, &scope)?, self.bound.ty(le)) {
-                        Some(key) => k.push(key),
-                        None => {
-                            if keep_left {
-                                self.charge_row(l)?;
-                                out.push(l.clone());
+                        Some(key) => {
+                            if let Some(k) = &mut k {
+                                k.push(key);
                             }
-                            continue 'left;
+                        }
+                        None => {
+                            k = None;
+                            break;
                         }
                     }
                 }
-                if let Some(candidates) = table.get(&k) {
-                    for j in candidates {
+                if let Some(candidates) = k.and_then(|k| table.get(&k)) {
+                    for (n, j) in candidates.iter().enumerate() {
                         self.tick()?;
-                        let row = merge(l, &right[*j]);
+                        let Some(current) = left_row.as_ref() else {
+                            break;
+                        };
+                        if n + 1 < candidates.len() {
+                            let row = merge(current, &right[*j]);
+                            if keep(&row)? {
+                                matched = true;
+                                right_matched[*j] = true;
+                                self.charge_row(&row)?;
+                                out.push(row);
+                            }
+                            continue;
+                        }
+                        // The last match takes the left row itself rather than a copy, which
+                        // is restored if the condition rejects it.
+                        let saved = current[start..start + width].to_vec();
+                        let Some(mut row) = left_row.take() else {
+                            break;
+                        };
+                        row[start..start + width].clone_from_slice(&right[*j][from..from + width]);
                         if keep(&row)? {
                             matched = true;
                             right_matched[*j] = true;
                             self.charge_row(&row)?;
                             out.push(row);
+                        } else {
+                            row[start..start + width].clone_from_slice(&saved);
+                            left_row = Some(row);
                         }
                     }
                 }
                 if out.len() > MAX_ROWS {
                     return Err(too_large());
                 }
-                if keep_left && !matched {
-                    self.charge_row(l)?;
-                    out.push(l.clone());
-                }
+            }
+            match left_row {
+                Some(l) if keep_left && !matched => out.push(l),
+                _ => self.release(held),
             }
         }
-        if keep_right {
+        drop(table);
+        self.release(table_bytes);
+        if let (Some(n), true) = (full, keep_right) {
             for (j, r) in right.into_iter().enumerate() {
+                self.release(row_bytes(&r));
                 if !right_matched[j] {
-                    self.charge_row(&r)?;
-                    out.push(r);
+                    let mut row = vec![Cell::Null; n];
+                    row[start..start + width].clone_from_slice(&r);
+                    self.charge_row(&row)?;
+                    out.push(row);
                 }
             }
+            return Ok(out);
         }
+        self.drop_right(right, &right_matched, keep_right, &mut out);
         Ok(out)
+    }
+
+    /// Keeps the rows of `right` that match none if `keep_right`, and drops the others.
+    fn drop_right(&self, right: Vec<Row>, matched: &[bool], keep_right: bool, out: &mut Vec<Row>) {
+        for (j, r) in right.into_iter().enumerate() {
+            if keep_right && !matched[j] {
+                out.push(r);
+            } else {
+                self.release(row_bytes(&r));
+            }
+        }
     }
 
     /// The rows of a unit, of the full width of its `FROM` clause, extending `base` if it reads
@@ -5475,7 +6145,11 @@ impl Eval<'_> {
     /// The rows of a table with joins, its factors read with what selects from them: the
     /// conditions of their joins, and `pool`, the conditions of the `WHERE` clause and inner
     /// joins around it. A condition of the pool may select from any factor, as the rows it
-    /// does not select are removed when it is applied after the join.
+    /// does not select are removed when it is applied after the join. A factor that an inner
+    /// join selects by constants is read first, so that the keys of its rows select from the
+    /// factors before it, and a condition of the pool is applied as soon as what it reads is
+    /// joined: both only where no later join keeps the rows of its side that match none, whose
+    /// other columns are null.
     fn item_rows(
         &self,
         item: &TableWithJoins,
@@ -5484,25 +6158,9 @@ impl Eval<'_> {
         pool: &[&Expr],
         context: &FromContext<'_, '_>,
     ) -> Result<Vec<Row>, PgError> {
-        let mut rows = self.factor_rows(&item.relation, base, filter, context)?;
-        let mut joined = vec![false; context.width];
-        let mark = |joined: &mut Vec<bool>, f: &TableFactor| {
-            if let Some(l) = self.bound.factors.get(&ptr(f)) {
-                for flag in &mut joined[l.start..l.start + l.width] {
-                    *flag = true;
-                }
-            }
-        };
-        if let Some(base) = base {
-            for (i, c) in base.iter().enumerate() {
-                if !c.is_null() {
-                    joined[i] = true;
-                }
-            }
-        }
-        mark(&mut joined, &item.relation);
+        let mut sides = Vec::with_capacity(item.joins.len());
         for join in &item.joins {
-            let (constraint, keep_left, keep_right) = match &join.join_operator {
+            sides.push(match &join.join_operator {
                 JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
                     (c, false, false)
                 }
@@ -5510,13 +6168,101 @@ impl Eval<'_> {
                 JoinOperator::Right(c) | JoinOperator::RightOuter(c) => (c, false, true),
                 JoinOperator::FullOuter(c) => (c, true, true),
                 _ => return Err(unsupported("this kind of join")),
-            };
-            let layout = self
-                .bound
-                .factors
-                .get(&ptr(&join.relation))
-                .cloned()
-                .ok_or_else(|| PgError::internal("an unbound FROM item"))?;
+            });
+        }
+        let factors: Vec<&TableFactor> = std::iter::once(&item.relation)
+            .chain(item.joins.iter().map(|j| &j.relation))
+            .collect();
+        let layouts: Vec<FactorLayout> = factors
+            .iter()
+            .map(|f| {
+                self.bound
+                    .factors
+                    .get(&ptr(*f))
+                    .cloned()
+                    .ok_or_else(|| PgError::internal("an unbound FROM item"))
+            })
+            .collect::<Result<_, _>>()?;
+        // Whether the columns of the factors up to `k` are those of the item's rows: no join
+        // after `k` keeps the rows of its side that match none.
+        let settled = |k: usize| sides[k..].iter().all(|(_, _, keep_right)| !keep_right);
+        let mark = |joined: &mut Vec<bool>, layout: &FactorLayout| {
+            for flag in &mut joined[layout.start..layout.start + layout.width] {
+                *flag = true;
+            }
+        };
+        // The factors that inner joins select by constants, read first; the keys of their rows
+        // select from the factors before them, whose rows that match none the join removes.
+        let held = self.bytes.get();
+        let mut reductions: Vec<Filter> = vec![Filter::default(); factors.len()];
+        let mut read_first: HashMap<usize, Vec<Row>> = HashMap::new();
+        // The bytes of the rows read first, which are held until they are joined.
+        let mut pending = 0usize;
+        if base.is_none() {
+            let nothing = vec![false; context.width];
+            for k in 1..factors.len() {
+                let (constraint, keep_left, keep_right) = sides[k - 1];
+                if keep_left
+                    || keep_right
+                    || layouts[k].lateral
+                    || !settled(k)
+                    || !matches!(constraint, JoinConstraint::On(_) | JoinConstraint::None)
+                {
+                    continue;
+                }
+                let mut conditions: Vec<&Expr> = match constraint {
+                    JoinConstraint::On(on) => conjuncts(on),
+                    _ => Vec::new(),
+                };
+                conditions.extend(pool.iter().copied());
+                let selection =
+                    self.factor_filter(factors[k], &conditions, &nothing, &[], context, false)?;
+                if selection.columns.is_empty() || !self.selective(factors[k], &selection) {
+                    continue;
+                }
+                let mut rows = self.factor_rows(factors[k], None, &selection, context)?;
+                let mut own = vec![false; context.width];
+                mark(&mut own, &layouts[k]);
+                for c in &conditions {
+                    let mut cols = Vec::new();
+                    if local_columns(c, self.bound, &mut cols)
+                        && !cols.is_empty()
+                        && cols.iter().all(|c| own[*c])
+                    {
+                        rows = self.keep_where(rows, c, context.parent)?;
+                    }
+                }
+                for (i, reduction) in reductions.iter_mut().enumerate().take(k) {
+                    let keys =
+                        self.factor_filter(factors[i], &conditions, &own, &rows, context, false)?;
+                    narrow(reduction, keys);
+                }
+                pending += rows_bytes(&rows);
+                read_first.insert(k, rows);
+                self.settle(held, &[], pending)?;
+            }
+        }
+        let mut first = filter.clone();
+        narrow(&mut first, std::mem::take(&mut reductions[0]));
+        let mut rows = self.factor_rows(&item.relation, base, &first, context)?;
+        let mut joined = vec![false; context.width];
+        if let Some(base) = base {
+            for (i, c) in base.iter().enumerate() {
+                if !c.is_null() {
+                    joined[i] = true;
+                }
+            }
+        }
+        mark(&mut joined, &layouts[0]);
+        let mut applied = vec![false; pool.len()];
+        if settled(0) {
+            rows = self.apply_joined(rows, pool, &mut applied, &joined, context)?;
+        }
+        self.settle(held, &rows, pending)?;
+        for (j, join) in item.joins.iter().enumerate() {
+            let k = j + 1;
+            let (constraint, keep_left, keep_right) = sides[j];
+            let layout = &layouts[k];
             let range = (layout.start, layout.width);
             let on = match constraint {
                 JoinConstraint::On(on) => Some(on),
@@ -5576,12 +6322,13 @@ impl Eval<'_> {
                     self.tick()?;
                     let right =
                         self.factor_rows(&join.relation, Some(row), &Filter::default(), context)?;
+                    self.charge_row(row)?;
                     let joined_rows = self.hash_join(
                         vec![row.clone()],
                         right,
                         &[],
                         on,
-                        range,
+                        (range.0, range.1, None),
                         keep_left,
                         false,
                         context.parent,
@@ -5590,24 +6337,55 @@ impl Eval<'_> {
                 }
                 rows = next;
             } else {
-                // The right side of an inner or left join is read with what selects from it;
-                // the conditions of the pool select from any side.
-                let mut conditions: Vec<&Expr> = if keep_right {
-                    Vec::new()
-                } else {
-                    on_conjuncts.clone()
+                let mut narrow_right = false;
+                let right = match read_first.remove(&k) {
+                    Some(right) => {
+                        // Still held, now as the right side of the join.
+                        pending -= rows_bytes(&right);
+                        right
+                    }
+                    None => {
+                        // The right side of an inner or left join is read with what selects
+                        // from it; the conditions of the pool select from any side, but from
+                        // a side whose rows that match none the join keeps, only by values
+                        // that are null in those rows.
+                        let mut conditions: Vec<&Expr> = if keep_right {
+                            Vec::new()
+                        } else {
+                            on_conjuncts.clone()
+                        };
+                        conditions.extend(pool.iter().copied());
+                        let mut filter = self.factor_filter(
+                            &join.relation,
+                            &conditions,
+                            &joined,
+                            &rows,
+                            context,
+                            keep_right,
+                        )?;
+                        narrow(&mut filter, std::mem::take(&mut reductions[k]));
+                        let own = match self.bound.factors.get(&ptr(&join.relation)) {
+                            Some(layout) if using.is_empty() => {
+                                self.catalog_rows(layout, &filter)?
+                            }
+                            _ => None,
+                        };
+                        match own {
+                            Some(own) => {
+                                narrow_right = true;
+                                own
+                            }
+                            None => self.factor_rows(&join.relation, None, &filter, context)?,
+                        }
+                    }
                 };
-                conditions.extend(pool.iter().copied());
-                let filter =
-                    self.factor_filter(&join.relation, &conditions, &joined, &rows, context)?;
-                let right = self.factor_rows(&join.relation, None, &filter, context)?;
                 if using.is_empty() {
                     rows = self.hash_join(
                         rows,
                         right,
                         &pairs,
                         on,
-                        range,
+                        (range.0, range.1, narrow_right.then_some(context.width)),
                         keep_left,
                         keep_right,
                         context.parent,
@@ -5628,9 +6406,55 @@ impl Eval<'_> {
                     }
                 }
             }
-            mark(&mut joined, &join.relation);
+            mark(&mut joined, layout);
+            if settled(k) {
+                rows = self.apply_joined(rows, pool, &mut applied, &joined, context)?;
+            }
+            self.settle(held, &rows, pending)?;
         }
         Ok(rows)
+    }
+
+    /// Applies the conditions of `pool` not yet `applied` that read only columns `joined`.
+    fn apply_joined(
+        &self,
+        mut rows: Vec<Row>,
+        pool: &[&Expr],
+        applied: &mut [bool],
+        joined: &[bool],
+        context: &FromContext<'_, '_>,
+    ) -> Result<Vec<Row>, PgError> {
+        for (i, c) in pool.iter().enumerate() {
+            if applied[i] {
+                continue;
+            }
+            let mut cols = Vec::new();
+            if local_columns(c, self.bound, &mut cols)
+                && !cols.is_empty()
+                && cols.iter().all(|c| joined[*c])
+            {
+                applied[i] = true;
+                rows = self.keep_where(rows, c, context.parent)?;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The rows for which `condition` is true.
+    fn keep_where(
+        &self,
+        rows: Vec<Row>,
+        condition: &Expr,
+        parent: Option<&Scope<'_>>,
+    ) -> Result<Vec<Row>, PgError> {
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows {
+            self.tick()?;
+            if self.eval(condition, &Scope::new(&row, parent))?.to_bool() == Some(true) {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
     }
 
     fn using_join(
@@ -5643,7 +6467,9 @@ impl Eval<'_> {
         keep_right: bool,
     ) -> Result<Vec<Row>, PgError> {
         let mut table: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
+        let mut table_bytes = 0usize;
         'rows: for (j, r) in right.iter().enumerate() {
+            self.tick()?;
             let mut k = Vec::new();
             for (_, ri, t) in cols {
                 match join_key(&r[*ri], *t) {
@@ -5651,12 +6477,22 @@ impl Eval<'_> {
                     None => continue 'rows,
                 }
             }
-            table.entry(k).or_default().push(j);
+            let mut bytes = std::mem::size_of::<usize>();
+            match table.get_mut(&k) {
+                Some(candidates) => candidates.push(j),
+                None => {
+                    bytes += keys_bytes(&k) + std::mem::size_of::<Vec<usize>>();
+                    table.insert(k, vec![j]);
+                }
+            }
+            table_bytes += bytes;
+            self.charge_bytes(bytes)?;
         }
         let mut out = Vec::new();
         let mut right_matched = vec![false; right.len()];
-        for l in &left {
+        for l in left {
             self.tick()?;
+            let held = row_bytes(&l);
             let k: Option<Vec<Key>> = cols
                 .iter()
                 .map(|(li, _, t)| join_key(&l[*li], *t))
@@ -5673,22 +6509,54 @@ impl Eval<'_> {
                 }
             }
             if keep_left && !matched {
-                self.charge_row(l)?;
-                out.push(l.clone());
+                out.push(l);
+            } else {
+                self.release(held);
             }
             if out.len() > MAX_ROWS {
                 return Err(too_large());
             }
         }
-        if keep_right {
-            for (j, r) in right.into_iter().enumerate() {
-                if !right_matched[j] {
-                    self.charge_row(&r)?;
-                    out.push(r);
-                }
-            }
-        }
+        drop(table);
+        self.release(table_bytes);
+        self.drop_right(right, &right_matched, keep_right, &mut out);
         Ok(out)
+    }
+
+    /// The rows of a relation of the catalog that a factor reads, if it is one: only its own
+    /// columns that the query reads, then `tableoid`, rather than rows of the full width of
+    /// the `FROM` clause.
+    fn catalog_rows(
+        &self,
+        layout: &FactorLayout,
+        filter: &Filter,
+    ) -> Result<Option<Vec<Row>>, PgError> {
+        let FactorKind::Catalog { relation, columns } = &layout.kind else {
+            return Ok(None);
+        };
+        let rows = self.source.scan(relation, filter)?;
+        if rows.len() > MAX_ROWS {
+            return Err(too_large());
+        }
+        self.charge(&rows)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let scanned = row_bytes(&row);
+            let mut values: Row = Vec::with_capacity(columns.len() + 1);
+            for i in columns.iter() {
+                values.push(
+                    row.get_mut(*i)
+                        .map_or(Cell::Null, |c| std::mem::replace(c, Cell::Null)),
+                );
+            }
+            values.push(Cell::Int(i64::from(relation.oid)));
+            values.truncate(layout.width);
+            drop(row);
+            self.charge_row(&values)?;
+            self.release(scanned);
+            out.push(values);
+        }
+        Ok(Some(out))
     }
 
     /// The rows of a factor, of the full width of its `FROM` clause.
@@ -5707,29 +6575,33 @@ impl Eval<'_> {
             .ok_or_else(|| PgError::internal("an unbound FROM item"))?;
         let empty = vec![Cell::Null; context.width];
         let base_row = base.unwrap_or(&empty);
-        let place = |values: Row| -> Row {
+        let place = |mut values: Row| -> Row {
+            values.truncate(layout.width);
+            // A factor at the start of rows of nothing else is its own row, widened.
+            if base.is_none() && layout.start == 0 {
+                values.resize(context.width, Cell::Null);
+                return values;
+            }
             let mut row = base_row.clone();
-            for (i, v) in values.into_iter().enumerate().take(layout.width) {
+            for (i, v) in values.into_iter().enumerate() {
                 row[layout.start + i] = v;
             }
             row
         };
         let scope_row = Scope::new(base_row, context.parent);
-        Ok(match (&layout.kind, factor) {
-            (FactorKind::Catalog(relation), _) => {
-                let rows = self.source.scan(relation, filter)?;
-                if rows.len() > MAX_ROWS {
-                    return Err(too_large());
+        let held = self.bytes.get();
+        let rows: Vec<Row> = match (&layout.kind, factor) {
+            (FactorKind::Catalog { .. }, _) => {
+                let rows = self.catalog_rows(&layout, filter)?.unwrap_or_default();
+                let mut out = Vec::with_capacity(rows.len());
+                for values in rows {
+                    let own = row_bytes(&values);
+                    let row = place(values);
+                    self.charge_row(&row)?;
+                    self.release(own);
+                    out.push(row);
                 }
-                self.charge(&rows)?;
-                rows.into_iter()
-                    .map(|mut row| {
-                        row.truncate(relation.columns.len());
-                        row.resize(relation.columns.len(), Cell::Null);
-                        row.push(Cell::Int(i64::from(relation.oid)));
-                        place(row)
-                    })
-                    .collect()
+                out
             }
             (FactorKind::Cte(cte), _) => {
                 let rows = self
@@ -5738,13 +6610,36 @@ impl Eval<'_> {
                     .get(cte)
                     .cloned()
                     .ok_or_else(|| PgError::internal("a CTE that is not evaluated"))?;
-                self.charge(&rows)?;
-                rows.iter().cloned().map(place).collect()
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows.iter() {
+                    let row = place(row.clone());
+                    self.charge_row(&row)?;
+                    out.push(row);
+                }
+                out
             }
             (FactorKind::Derived, TableFactor::Derived { subquery, .. }) => {
                 let rows = if layout.lateral {
                     self.query(subquery, Some(&scope_row))?
                 } else {
+                    // The values the subquery's columns may have select from the relations of
+                    // its `FROM` clause whose columns they are.
+                    if !filter.columns.is_empty()
+                        && let Some((select, sources)) = pushable(subquery, self.bound)
+                    {
+                        let pushed: Vec<(usize, Vec<Cell>)> = filter
+                            .columns
+                            .iter()
+                            .filter_map(|(i, values)| {
+                                sources
+                                    .get(*i)
+                                    .copied()
+                                    .flatten()
+                                    .map(|j| (j, values.clone()))
+                            })
+                            .collect();
+                        self.pushed.borrow_mut().insert(ptr(select), pushed);
+                    }
                     self.query(subquery, context.parent)?
                 };
                 rows.into_iter().map(place).collect()
@@ -5822,7 +6717,10 @@ impl Eval<'_> {
                 rows.into_iter().map(place).collect()
             }
             _ => return Err(PgError::internal("a FROM item of another kind")),
-        })
+        };
+        // What the factor read to make its rows is dropped.
+        self.settle(held, &rows, 0)?;
+        Ok(rows)
     }
 
     /// The values of a set-returning function at the top of a select list.
@@ -6086,7 +6984,7 @@ impl Eval<'_> {
                 negated,
             } => {
                 let value = self.eval(inner, scope)?;
-                let rows = self.query(subquery, Some(scope))?;
+                let rows = self.subquery(subquery, scope)?;
                 let tuple = matches!(inner.as_ref(), Expr::Tuple(_));
                 let mut found = false;
                 let mut null = value.is_null() && !rows.is_empty();
@@ -6154,7 +7052,7 @@ impl Eval<'_> {
                 match (value.to_text(), pattern.to_text()) {
                     (Some(v), Some(p)) => {
                         let insensitive = matches!(e, Expr::ILike { .. });
-                        Cell::Bool(like_regex(&p, insensitive, escape)?.is_match(&v) != *negated)
+                        Cell::Bool(self.like(&p, insensitive, escape)?.is_match(&v) != *negated)
                     }
                     _ => Cell::Null,
                 }
@@ -6241,7 +7139,7 @@ impl Eval<'_> {
                 Cell::Bool(self.exists(subquery, scope)? != *negated)
             }
             Expr::Subquery(q) => {
-                let rows = self.query(q, Some(scope))?;
+                let rows = self.subquery(q, scope)?;
                 if rows.len() > 1 {
                     return Err(PgError::new(
                         "21000",
@@ -6377,7 +7275,7 @@ impl Eval<'_> {
             }
             return Ok(false);
         }
-        Ok(!self.query(query, Some(parent))?.is_empty())
+        Ok(!self.subquery(query, parent)?.is_empty())
     }
 
     /// A string literal, as a value of the type it takes from where it is.
@@ -6420,7 +7318,7 @@ impl Eval<'_> {
                         op,
                         BinaryOperator::PGRegexNotMatch | BinaryOperator::PGRegexNotIMatch
                     );
-                    Some(regex(&pattern, insensitive)?.is_match(&text) != negated)
+                    Some(self.regex(&pattern, insensitive)?.is_match(&text) != negated)
                 }
                 _ => None,
             },
@@ -6437,7 +7335,11 @@ impl Eval<'_> {
                         op,
                         BinaryOperator::PGNotLikeMatch | BinaryOperator::PGNotILikeMatch
                     );
-                    Some(like_regex(&pattern, insensitive, Some('\\'))?.is_match(&text) != negated)
+                    Some(
+                        self.like(&pattern, insensitive, Some('\\'))?
+                            .is_match(&text)
+                            != negated,
+                    )
                 }
                 _ => None,
             },
@@ -6768,7 +7670,7 @@ impl Eval<'_> {
         }
         let name = function_name(f)?;
         if let FunctionArguments::Subquery(q) = &f.args {
-            let rows = self.query(q, Some(scope))?;
+            let rows = self.subquery(q, scope)?;
             return Ok(Cell::List(
                 rows.into_iter()
                     .map(|r| r.into_iter().next().unwrap_or(Cell::Null))
@@ -7005,13 +7907,6 @@ fn distinct_on_rows(
         .zip(keys)
         .filter(|(_, k)| seen.insert(k[skip.min(k.len())..].iter().map(key).collect::<Vec<_>>()))
         .unzip()
-}
-
-fn distinct(rows: Vec<Row>) -> Vec<Row> {
-    let mut seen = HashSet::new();
-    rows.into_iter()
-        .filter(|row| seen.insert(row.iter().map(key).collect::<Vec<_>>()))
-        .collect()
 }
 
 fn parse_timestamp(text: &str) -> Option<i64> {
@@ -7572,8 +8467,10 @@ fn general_function(name: &str, args: &[Cell], types: &[Ty]) -> Result<Option<Ce
 
 /// An exact decimal, as PostgreSQL's `numeric`: `mantissa / 10^scale`, whose scale is the
 /// number of digits it is written with after its point. The evaluator holds at most 38 digits
-/// of one, and fails rather than round a value that needs more.
+/// of one, and fails rather than round a value that needs more. Aligned as eight bytes, not as
+/// its `i128`'s sixteen, so that a cell of a row holding one is 32 bytes, not 48.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, packed(8))]
 pub(crate) struct Dec {
     mantissa: i128,
     scale: u32,
@@ -7655,13 +8552,20 @@ impl Dec {
         }
         let digits = format!("{whole}{fraction}");
         let digits = digits.trim_start_matches('0');
-        let mut scale = fraction.len() as i64 - exponent;
+        // The precision is checked before the digits are widened by the exponent.
+        let mut scale = i64::try_from(fraction.len())
+            .ok()
+            .and_then(|f| f.checked_sub(exponent))
+            .ok_or_else(numeric_overflow)?;
         let mut digits = digits.to_string();
         if scale < 0 {
-            digits.extend(std::iter::repeat_n(
-                '0',
-                usize::try_from(-scale).unwrap_or(0),
-            ));
+            let zeros = usize::try_from(scale.unsigned_abs()).map_err(|_| numeric_overflow())?;
+            if !digits.is_empty() {
+                if digits.len().saturating_add(zeros) > DEC_DIGITS as usize {
+                    return Err(numeric_overflow());
+                }
+                digits.extend(std::iter::repeat_n('0', zeros));
+            }
             scale = 0;
         }
         if digits.len() > DEC_DIGITS as usize || scale > i64::from(DEC_DIGITS) {
@@ -7778,29 +8682,19 @@ impl Dec {
             .max(i64::from(other.scale))
             .clamp(0, 1000);
         let scale = u32::try_from(scale).map_err(|_| numeric_overflow())?;
-        // self / other = (m1 * 10^(scale + s2 - s1)) / m2 / 10^scale.
-        let shift = i64::from(scale) + i64::from(other.scale) - i64::from(self.scale);
-        let (numerator, denominator) = if shift >= 0 {
-            (
-                self.mantissa
-                    .checked_mul(pow10(
-                        u32::try_from(shift).map_err(|_| numeric_overflow())?,
-                    )?)
-                    .ok_or_else(numeric_overflow)?,
-                other.mantissa,
-            )
-        } else {
-            (
-                self.mantissa,
-                other
-                    .mantissa
-                    .checked_mul(pow10(
-                        u32::try_from(-shift).map_err(|_| numeric_overflow())?,
-                    )?)
-                    .ok_or_else(numeric_overflow)?,
-            )
-        };
-        Dec::new(divide_rounded(numerator, denominator), scale)
+        // self / other = (m1 * 10^(scale + s2 - s1)) / m2 / 10^scale, where the scale is at
+        // least s1. The numerator may be wider than the quotient, so the division is long.
+        let shift =
+            u32::try_from(i64::from(scale) + i64::from(other.scale) - i64::from(self.scale))
+                .map_err(|_| numeric_overflow())?;
+        let quotient = long_divide(
+            self.mantissa.unsigned_abs(),
+            shift,
+            other.mantissa.unsigned_abs(),
+        )?;
+        let quotient = i128::try_from(quotient).map_err(|_| numeric_overflow())?;
+        let negative = (self.mantissa < 0) != (other.mantissa < 0);
+        Dec::new(if negative { -quotient } else { quotient }, scale)
     }
 
     /// The remainder of `self / other` truncated, as PostgreSQL's `numeric_mod`.
@@ -7888,15 +8782,50 @@ impl Dec {
     }
 }
 
-/// `n / d` rounded half away from zero.
-fn divide_rounded(n: i128, d: i128) -> i128 {
-    let q = n / d;
-    let r = n % d;
-    if 2 * r.unsigned_abs() >= d.unsigned_abs() {
-        if (n < 0) == (d < 0) { q + 1 } else { q - 1 }
-    } else {
-        q
+/// `n * 10^shift / d`, rounded half away from zero, digit by digit, so that the numerator
+/// needs not fit 128 bits; fails if the quotient has more than [`DEC_DIGITS`] digits.
+fn long_divide(n: u128, shift: u32, d: u128) -> Result<u128, PgError> {
+    let limit = 10u128.pow(DEC_DIGITS);
+    let digits = n.to_string();
+    let mut quotient: u128 = 0;
+    let mut remainder: u128 = 0;
+    let lead = digits.bytes().map(|b| u128::from(b - b'0'));
+    for digit in lead.chain(std::iter::repeat_n(0, shift as usize)) {
+        // remainder * 10 + digit, which may pass 128 bits as the remainder is below d, is
+        // at most ten times d: the digit of the quotient is how many times d fits it.
+        let (high, low) = widen_ten(remainder, digit);
+        let (mut high, mut low) = (high, low);
+        let mut q = 0u128;
+        while high > 0 || low >= d {
+            let (l, borrow) = low.overflowing_sub(d);
+            low = l;
+            high -= u128::from(borrow);
+            q += 1;
+        }
+        remainder = low;
+        quotient = quotient
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(q))
+            .filter(|v| *v < limit)
+            .ok_or_else(numeric_overflow)?;
     }
+    // `remainder` is below d, which is below 2^127, so that it doubles without overflow.
+    if 2 * remainder >= d {
+        quotient += 1;
+    }
+    if quotient >= limit {
+        return Err(numeric_overflow());
+    }
+    Ok(quotient)
+}
+
+/// `value * 10 + digit` as its high and low 128 bits.
+fn widen_ten(value: u128, digit: u128) -> (u128, u128) {
+    let mask = u128::from(u64::MAX);
+    let low = (value & mask) * 10 + digit;
+    let high = (value >> 64) * 10;
+    let (sum, carry) = (high << 64).overflowing_add(low);
+    ((high >> 64) + u128::from(carry), sum)
 }
 
 impl std::fmt::Display for Dec {
@@ -7927,6 +8856,9 @@ pub(crate) fn numeric(text: &str) -> Result<Cell, PgError> {
 
 /// PostgreSQL's `format`: `template` with its `%s`, `%I`, `%L` and `%%` replaced, each of
 /// them with an optional position (`%2$s`), the flag `-` and a width.
+/// The most bytes that `format()` writes.
+const MAX_FORMAT: usize = 1 << 24;
+
 fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
     let invalid = |message: &str| PgError::new(code::INVALID_PARAMETER_VALUE, message.to_string());
     let too_few = || invalid("too few arguments for format()");
@@ -7952,6 +8884,9 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
                 .ok_or_else(|| invalid("number is out of range"))
         };
     while let Some(c) = chars.next() {
+        if out.len() >= MAX_FORMAT {
+            return Err(PgError::new("54000", "requested length too large"));
+        }
         if c != '%' {
             out.push(c);
             continue;
@@ -7985,8 +8920,10 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
             if chars.peek() == Some(&'*') {
                 chars.next();
                 let index = match number(&mut chars)? {
+                    // The value is then the argument after the width's, as PostgreSQL's.
                     Some(n) if chars.peek() == Some(&'$') => {
                         chars.next();
+                        next = n;
                         n.checked_sub(1).ok_or_else(|| {
                             invalid(
                                 "format specifies argument 0, but arguments are numbered from 1",
@@ -8048,7 +8985,7 @@ fn format(template: &str, args: &[Cell]) -> Result<String, PgError> {
             None => (left, 0),
         };
         let pad = width.saturating_sub(text.chars().count());
-        if pad > 1 << 24 {
+        if out.len().saturating_add(pad).saturating_add(text.len()) > MAX_FORMAT {
             return Err(PgError::new("54000", "requested length too large"));
         }
         if left {
@@ -8462,9 +9399,22 @@ mod tests {
             self.scans
                 .borrow_mut()
                 .push((relation.name.to_string(), filter.clone()));
-            Ok(table(relation.name)
-                .map(|(_, rows)| rows)
-                .unwrap_or_default())
+            // A scan returns only the rows its filter wants, so that a filter that wants too
+            // little loses rows.
+            let Some((columns, rows)) = table(relation.name) else {
+                return Ok(vec![]);
+            };
+            Ok(rows
+                .into_iter()
+                .filter(|row| {
+                    filter.columns.iter().all(|(i, values)| {
+                        let t = columns[*i].1;
+                        join_key(&row[*i], t).is_some_and(|k| {
+                            values.iter().any(|v| join_key(v, t).as_ref() == Some(&k))
+                        })
+                    })
+                })
+                .collect())
         }
 
         fn function_type(&self, name: &str, _args: &[Ty]) -> Option<Ty> {
@@ -9194,6 +10144,404 @@ mod tests {
                 &[]
             ),
             vec![vec![Cell::Int(3)]]
+        );
+    }
+
+    #[test]
+    fn a_side_that_a_join_keeps_is_not_read_by_the_keys_of_the_other() {
+        // No row of `l` matches, so every row of `t` is kept, with `l.name` null: the
+        // condition is true of the row of `t` named `a`, which a scan of `t` by the names of
+        // `l` would have lost.
+        assert_eq!(
+            rows(
+                "SELECT r.id FROM (VALUES ('zz')) l(name) RIGHT JOIN t r ON r.name = l.name \
+                 WHERE r.name = coalesce(l.name, 'a')",
+                &[]
+            ),
+            vec![vec![Cell::Int(1)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT r.id FROM (VALUES ('zz')) l(name) FULL JOIN t r ON r.name = l.name \
+                 WHERE r.name = coalesce(l.name, 'b')",
+                &[]
+            ),
+            vec![vec![Cell::Int(2)]]
+        );
+        // A column of the other side is null in the rows the join keeps, so it still selects.
+        let source = fixture();
+        let query = parse(
+            "SELECT r.id FROM (VALUES ('a')) l(name) RIGHT JOIN t r ON true WHERE r.name = l.name",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(1)]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans[0].1.values(1), Some(&[text("a")][..]));
+    }
+
+    #[test]
+    fn outer_joins_read_their_factors_with_what_selects_them() {
+        // The condition of the `WHERE` clause on the first factor is applied before the next is
+        // read, so that it is read with the keys of the rows kept.
+        let source = fixture();
+        let query = parse(
+            "SELECT u.note, t.name FROM (VALUES (1, 'a'), (2, 'b')) v(id, name) \
+             JOIN u ON u.t_id = v.id LEFT JOIN t ON t.id = u.t_id WHERE v.name = 'a' ORDER BY 1",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![text("x"), text("a")], vec![text("y"), text("a")]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans[0].0, "u");
+        assert_eq!(scans[0].1.values(0), Some(&[Cell::Int(1)][..]));
+        drop(scans);
+        // A factor that an inner join selects by a constant is read first, and selects the
+        // factors before it, as SQLAlchemy's columns of a schema join `pg_namespace` last.
+        let source = fixture();
+        let query = parse(
+            "SELECT t.id, u.note FROM t LEFT JOIN u ON u.t_id = t.id \
+             JOIN t AS t2 ON t2.id = t.id WHERE t2.name = 'b'",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(2), Cell::Null]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans[0].0, "t");
+        assert_eq!(scans[0].1.values(1), Some(&[text("b")][..]));
+        assert_eq!(scans[1].0, "t");
+        assert_eq!(scans[1].1.values(0), Some(&[Cell::Int(2)][..]));
+        drop(scans);
+        // Not past a later join that keeps the rows of its side that match none.
+        assert_eq!(
+            rows(
+                "SELECT t.id, t2.id FROM t JOIN t AS t2 ON t2.id = t.id \
+                 RIGHT JOIN (VALUES (9)) w(id) ON true WHERE t2.name IS NULL",
+                &[]
+            ),
+            vec![vec![Cell::Int(3), Cell::Int(3)]]
+        );
+    }
+
+    #[test]
+    fn a_factor_that_constants_select_selects_the_one_read_first() {
+        let source = fixture();
+        let query = parse(
+            "SELECT t.id FROM t JOIN t AS t2 ON t2.id = t.id \
+             WHERE t.name IN ('a', 'b') AND t2.kind = 'v'",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(2)]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans.len(), 2, "{scans:?}");
+        assert_eq!(scans[0].1.values(2), Some(&[text("v")][..]));
+        assert_eq!(scans[1].1.values(0), Some(&[Cell::Int(2)][..]));
+        assert_eq!(scans[1].1.values(1), Some(&[text("a"), text("b")][..]));
+    }
+
+    #[test]
+    fn a_subquery_is_read_with_the_keys_it_is_joined_on() {
+        // Metabase's primary keys, a subquery of no schema joined to the columns of one.
+        let source = fixture();
+        let query = parse(
+            "SELECT t.id, d.note FROM t LEFT JOIN (SELECT u.t_id, u.note FROM u) d \
+             ON d.t_id = t.id WHERE t.name = 'a' ORDER BY 2",
+        )
+        .unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(1), text("x")], vec![Cell::Int(1), text("y")]]
+        );
+        let scans = source.scans.borrow();
+        assert_eq!(scans[1].0, "u");
+        assert_eq!(scans[1].1.values(0), Some(&[Cell::Int(1)][..]));
+        drop(scans);
+        // Not a subquery whose rows depend on the others it reads: a limit, `DISTINCT ON`, a
+        // grouping.
+        for sql in [
+            "SELECT t.id, d.note FROM t JOIN (SELECT u.t_id, u.note FROM u ORDER BY 2 DESC \
+             LIMIT 1) d ON d.t_id = t.id",
+            "SELECT t.id, d.note FROM t JOIN (SELECT DISTINCT ON (u.note > '') u.t_id, u.note \
+             FROM u ORDER BY u.note > '', u.note DESC) d ON d.t_id = t.id",
+            "SELECT t.id, d.note FROM t JOIN (SELECT u.t_id, max(u.note) AS note FROM u \
+             GROUP BY 1) d ON d.t_id = t.id",
+        ] {
+            let source = fixture();
+            let query = parse(sql).unwrap();
+            let bound = bind(&query, &source, &[]).unwrap().unwrap();
+            assert_eq!(
+                run(&query, &bound, &source, &[]).unwrap(),
+                vec![vec![Cell::Int(1), text("y")]],
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_hold_only_the_columns_a_query_can_name() {
+        let width = |sql: &str| {
+            let query = parse(sql).unwrap();
+            let bound = bind(&query, &fixture(), &[]).unwrap().unwrap();
+            bound.layouts.values().map(|l| l.len()).max().unwrap()
+        };
+        // `id` and `kind`, and `tableoid`.
+        assert_eq!(width("SELECT id FROM t WHERE kind = 'r'"), 3);
+        assert_eq!(width("SELECT * FROM t"), 4);
+        assert_eq!(width("SELECT x.* FROM t x"), 4);
+        assert_eq!(width("SELECT a FROM t AS x(a, b)"), 4);
+        // Declaring an alias, even one declared twice, is not a use of the whole row.
+        assert_eq!(
+            width("SELECT * FROM (SELECT c.id FROM t c WHERE c.kind = 'r') c"),
+            3
+        );
+        assert_eq!(width("SELECT t.id FROM t WHERE t.kind = 'r'"), 3);
+        assert_eq!(
+            rows("SELECT id FROM t WHERE kind = 'r' ORDER BY 1", &[]),
+            vec![vec![Cell::Int(1)], vec![Cell::Int(3)]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT x.name, (SELECT count(*) FROM u WHERE u.t_id = x.id) FROM t x \
+                 WHERE x.kind = 'r' ORDER BY 1",
+                &[]
+            ),
+            vec![
+                vec![text("a"), Cell::Int(2)],
+                vec![Cell::Null, Cell::Int(0)]
+            ]
+        );
+        // A filter is of the relation's columns, whatever the query holds of them.
+        let source = fixture();
+        let query = parse("SELECT id FROM t WHERE kind = 'v'").unwrap();
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        assert_eq!(
+            run(&query, &bound, &source, &[]).unwrap(),
+            vec![vec![Cell::Int(2)]]
+        );
+        assert_eq!(source.scans.borrow()[0].1.values(2), Some(&[text("v")][..]));
+    }
+
+    #[test]
+    fn relations_joined_onto_rows_are_read_as_their_own_columns() {
+        assert_eq!(
+            rows(
+                "SELECT x.id, u.note, y.name FROM t x JOIN u ON u.t_id = x.id \
+                 JOIN t y ON y.id = u.t_id ORDER BY 2",
+                &[]
+            ),
+            vec![
+                vec![Cell::Int(1), text("x"), text("a")],
+                vec![Cell::Int(1), text("y"), text("a")],
+            ]
+        );
+        assert_eq!(
+            rows(
+                "SELECT t.id, u.note FROM u RIGHT JOIN t ON u.t_id = t.id ORDER BY 1, 2",
+                &[]
+            ),
+            vec![
+                vec![Cell::Int(1), text("x")],
+                vec![Cell::Int(1), text("y")],
+                vec![Cell::Int(2), Cell::Null],
+                vec![Cell::Int(3), Cell::Null],
+            ]
+        );
+        assert_eq!(
+            rows(
+                "SELECT u.note, t.id, t.kind FROM u FULL JOIN t ON u.t_id = t.id \
+                 AND t.kind = 'v' ORDER BY 1, 2",
+                &[]
+            ),
+            vec![
+                vec![text("x"), Cell::Null, Cell::Null],
+                vec![text("y"), Cell::Null, Cell::Null],
+                vec![Cell::Null, Cell::Int(1), text("r")],
+                vec![Cell::Null, Cell::Int(2), text("v")],
+                vec![Cell::Null, Cell::Int(3), text("r")],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_budget_counts_what_a_query_holds_not_what_it_made() {
+        // Each level of the query holds its rows only until the next has made its own.
+        assert_eq!(
+            rows(
+                "SELECT count(*) FROM (SELECT a FROM (SELECT a FROM (SELECT a FROM \
+                 (SELECT a FROM (SELECT a FROM (SELECT a FROM (SELECT a FROM \
+                 generate_series(1, 600000) a) x1) x2) x3) x4) x5) x6) x7",
+                &[]
+            ),
+            vec![vec![Cell::Int(600_000)]]
+        );
+        // What it holds at once is still bounded.
+        assert_eq!(
+            error("SELECT count(*) FROM generate_series(1, 2000) a, generate_series(1, 2000) b"),
+            "54000"
+        );
+    }
+
+    #[test]
+    fn a_sort_stops_when_the_query_is_canceled() {
+        struct Canceled;
+        impl Source for Canceled {
+            fn relation(&self, _: Option<&str>, _: &str) -> Option<RelationRef> {
+                None
+            }
+            fn scan(&self, _: &RelationRef, _: &Filter) -> Result<Vec<Row>, PgError> {
+                Ok(vec![])
+            }
+            fn function_type(&self, _: &str, _: &[Ty]) -> Option<Ty> {
+                None
+            }
+            fn call(&self, name: &str, _: &[Cell], _: &[Ty]) -> Result<Cell, PgError> {
+                Err(undefined_function(name))
+            }
+            fn reg_in(&self, _: Ty, _: &str) -> Result<i64, PgError> {
+                Err(PgError::new(code::UNDEFINED_TABLE, "no"))
+            }
+            fn reg_out(&self, _: Ty, oid: i64) -> String {
+                oid.to_string()
+            }
+            fn check(&self) -> Result<(), PgError> {
+                Err(PgError::canceled())
+            }
+        }
+        let query = parse("SELECT 1").unwrap();
+        let source = Canceled;
+        let bound = bind(&query, &source, &[]).unwrap().unwrap();
+        let eval = Eval {
+            source: &source,
+            bound: &bound,
+            params: &[],
+            ctes: RefCell::new(HashMap::new()),
+            windows: RefCell::new(HashMap::new()),
+            srf: RefCell::new(HashMap::new()),
+            pushed: RefCell::new(HashMap::new()),
+            patterns: RefCell::new(HashMap::new()),
+            ticks: Counter::new(0),
+            bytes: Counter::new(0),
+        };
+        let comparisons = Counter::new(0usize);
+        let mut items: Vec<u64> = (0..200_000u64).rev().collect();
+        let error = eval
+            .sort(&mut items, |a, b| {
+                comparisons.set(comparisons.get() + 1);
+                a.cmp(b)
+            })
+            .unwrap_err();
+        assert_eq!(error.code, code::QUERY_CANCELED);
+        assert!(comparisons.get() < 1024, "{}", comparisons.get());
+        // A sort that is not stopped is stable.
+        let mut pairs = vec![(2, 'a'), (1, 'b'), (2, 'c'), (1, 'd'), (0, 'e')];
+        let fixture = fixture();
+        let eval = Eval {
+            source: &fixture,
+            ..eval
+        };
+        eval.sort(&mut pairs, |a, b| a.0.cmp(&b.0)).unwrap();
+        assert_eq!(
+            pairs,
+            vec![(0, 'e'), (1, 'b'), (1, 'd'), (2, 'a'), (2, 'c')]
+        );
+    }
+
+    #[test]
+    fn numeric_precision_and_division_are_checked_before_they_overflow() {
+        let num = |v: &str| Cell::Numeric(Dec::parse(v).unwrap());
+        assert_eq!(
+            rows(
+                "SELECT 12345678901234567890::numeric / 12345678901234567890::numeric, \
+                 99999999999999999999::numeric / 3, -7::numeric / 0.000003",
+                &[]
+            ),
+            vec![vec![
+                num("1.00000000000000000000"),
+                num("33333333333333333333"),
+                num("-2333333.333333333333"),
+            ]]
+        );
+        // An exponent that would take more digits than a value holds fails before they are
+        // written, whatever its size.
+        for text in [
+            "1e1000000000000000",
+            "1e9223372036854775807",
+            "1e-9223372036854775808",
+            "12e37",
+        ] {
+            assert_eq!(
+                Dec::parse(text).unwrap_err().code,
+                code::NUMERIC_VALUE_OUT_OF_RANGE,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            Dec::parse("1e37").unwrap(),
+            Dec::parse(&format!("1{}", "0".repeat(37))).unwrap()
+        );
+        assert_eq!(Dec::parse("0e100").unwrap(), Dec::from_int(0));
+    }
+
+    #[test]
+    fn format_takes_the_argument_after_a_positioned_width() {
+        assert_eq!(
+            rows(
+                "SELECT format('%*2$s|', 'first', 6, 'third'), format('%*1$s|%s', 3, 'a', 'b')",
+                &[]
+            ),
+            vec![vec![text(" third|"), text("  a|b")]]
+        );
+        // The whole result is bounded, not each of its paddings.
+        assert_eq!(
+            error("SELECT format(repeat('%16000000s', 2), 'a', 'b')"),
+            "54000"
+        );
+    }
+
+    #[test]
+    fn star_selects_the_columns_of_using_first() {
+        assert_eq!(
+            rows(
+                "SELECT * FROM (VALUES (1, 'L')) a(k, lv) FULL JOIN (VALUES (1, 'R')) b(k, rv) \
+                 USING (k)",
+                &[]
+            ),
+            vec![vec![Cell::Int(1), text("L"), text("R")]]
+        );
+        assert_eq!(
+            rows(
+                "SELECT * FROM (VALUES ('L', 1, 'x')) a(lv, k, j) JOIN (VALUES (1, 'R')) b(k, rv) \
+                 USING (k) JOIN (VALUES ('x', 'C')) c(j, cv) USING (j)",
+                &[]
+            ),
+            vec![vec![
+                text("x"),
+                Cell::Int(1),
+                text("L"),
+                text("R"),
+                text("C")
+            ]]
+        );
+        assert_eq!(
+            types(
+                "SELECT * FROM (VALUES ('L', 1)) a(lv, k) RIGHT JOIN (VALUES (1, 'R')) b(k, rv) \
+                 USING (k)"
+            ),
+            vec![ty::INT4, ty::TEXT, ty::TEXT]
         );
     }
 
