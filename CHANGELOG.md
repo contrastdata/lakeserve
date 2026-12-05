@@ -19,6 +19,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `CREATE TABLE` with a `VARIANT` column in an Iceberg REST or local catalog stores Iceberg's
   `variant` type, as `ALTER TABLE ... ADD COLUMN` does. It stored a
   `struct<value: binary, metadata: binary>`, which other engines read as a struct.
+- `compute_table_stats` skips `VARIANT` columns, as Iceberg's action skips every non-primitive
+  column, instead of failing with `iceberg_theta_sketch does not support input type`.
 - `UPDATE` and `MERGE` can write a `VARIANT` value computed from the row, and any struct whose
   table type has required fields. They failed with `Unsupported CAST from Struct(...)`.
 - `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
