@@ -313,6 +313,55 @@ async fn files_roll_after_whole_batches() {
 }
 
 #[tokio::test]
+async fn small_files_of_values_that_compress_well_reach_their_target_size() {
+    const TARGET: u64 = 256 << 10;
+    let properties = WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+        .build();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let mut writer = writer_in(pool, properties, TARGET, false, true);
+    // Hex digits of a hash and text repeated: values that compress to about a half.
+    let padding = "ab c\\d e\tf/z ".repeat(6);
+    let digits = |id: i64| {
+        (0..6u64)
+            .map(|i| {
+                format!(
+                    "{:016x}",
+                    (id as u64 ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                )
+            })
+            .collect::<String>()
+    };
+    for start in (0..60_000).step_by(100) {
+        let ids = start..start + 100;
+        let batch = batch(ids.clone(), |_| 0);
+        let names = StringViewArray::from_iter_values(
+            ids.map(|id| format!("{id}:{}{padding}", digits(id))),
+        );
+        let mut columns = batch.columns().to_vec();
+        columns[1] = Arc::new(names);
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        writer.write(&batch).await.unwrap();
+    }
+    let (written, _) = writer.close().await.unwrap();
+    let mut sizes = written
+        .iter()
+        .map(DataFile::file_size_in_bytes)
+        .collect::<Vec<_>>();
+    sizes.sort_unstable();
+    assert!(sizes.len() > 2, "{sizes:?}");
+    // All but the last file, which holds what is left.
+    assert!(
+        sizes[1..].iter().all(|size| *size >= TARGET * 3 / 4),
+        "{sizes:?}"
+    );
+    assert!(
+        sizes.iter().all(|size| *size <= TARGET * 3 / 2),
+        "{sizes:?}"
+    );
+}
+
+#[tokio::test]
 async fn clustered_writer_closes_a_partition_when_the_next_starts() {
     let mut writer = writer(u64::MAX, true, false);
     writer

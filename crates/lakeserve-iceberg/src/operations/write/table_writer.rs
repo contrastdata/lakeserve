@@ -44,6 +44,11 @@ use crate::spec::schema::Schema as IcebergSchema;
 use crate::spec::types::values::Literal;
 use crate::utils::conversions::array_value_to_literal;
 
+/// The estimate of a row group in progress past which a file that has not reached its target
+/// writes it before taking more rows: the estimate counts the values of the pages that have not
+/// filled yet as they are, not compressed, so a larger one says little about the file.
+const MIN_CALIBRATED_ROW_GROUP: u64 = 1 << 20;
+
 /// How long a writer waits for room for what its files hold before it fails: a full server frees
 /// memory as uploads finish and other operators spill. Scans read ahead while their writers
 /// wait, so a longer wait would let a stalled write grow past the server's hard limit.
@@ -490,8 +495,25 @@ impl IcebergTableWriter {
             .write_partition_state(state, batch, &partition_dir)
             .await
             .map_err(DataFusionError::Execution)?;
-        let full = matches!(&state, PartitionWriterState::Open { writer, .. }
-            if writer.estimated_size() >= self.config.target_file_size_bytes);
+        let mut state = state;
+        let target = self.config.target_file_size_bytes;
+        let full = match &mut state {
+            PartitionWriterState::Open { writer, .. }
+                if writer.expected_size() >= target
+                    || writer.in_progress_size() as u64 >= target.max(MIN_CALIBRATED_ROW_GROUP) =>
+            {
+                // The row group in progress is written once it seems to fill the file, or once
+                // its estimate is too large to say how it compresses, its pages being compressed
+                // as they fill: the file ends once what it wrote reaches three quarters of its
+                // target, and otherwise takes another row group, sized by how the last one took.
+                !writer
+                    .end_row_group()
+                    .await
+                    .map_err(DataFusionError::Execution)?
+                    || writer.written_size() >= target - target / 4
+            }
+            _ => false,
+        };
         if full {
             if let Some(mut writer) = self.writers.remove(key) {
                 writer.state = state;
