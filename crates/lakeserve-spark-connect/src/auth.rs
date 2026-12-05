@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::{hmac, pbkdf2};
+use ring::{digest, hmac, pbkdf2};
 use tokio::sync::Semaphore;
 
 const SALT_BYTES: usize = 16;
@@ -206,13 +206,13 @@ pub(crate) fn presented(authorization: Option<&str>, password: Option<&str>) -> 
 }
 
 /// The message that refuses a request while too many passwords have been tried.
-pub(crate) fn too_many_attempts(seconds: u64) -> String {
+pub fn too_many_attempts(seconds: u64) -> String {
     format!("too many password attempts: try again in {seconds} seconds")
 }
 
 /// What [`Authenticator::check`] makes of a request.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub enum Verdict {
     /// The request presents the password.
     Admitted,
     /// The request presents no password, or a wrong one.
@@ -222,8 +222,37 @@ pub(crate) enum Verdict {
     Throttled { seconds: u64 },
 }
 
-/// Checks the passwords that requests present against the server's, for both endpoints.
-pub(crate) struct Authenticator {
+/// What a server keeps to check a client's proof of the password in SCRAM-SHA-256 (RFC 5802,
+/// RFC 7677), as PostgreSQL clients present it. SCRAM's salted password is the PBKDF2-HMAC-SHA256
+/// of the password with the stored salt and iterations, which is the stored hash itself, so the
+/// verifier comes from the stored password without the password.
+pub struct ScramVerifier {
+    pub salt: Vec<u8>,
+    pub iterations: u32,
+    /// `H(HMAC(salted password, "Client Key"))`, which a client's proof must reproduce.
+    pub stored_key: Vec<u8>,
+    /// `HMAC(salted password, "Server Key")`, which proves the server to the client.
+    pub server_key: Vec<u8>,
+}
+
+impl Password {
+    /// The SCRAM-SHA-256 verifier of the password.
+    pub fn scram_verifier(&self) -> ScramVerifier {
+        let salted = hmac::Key::new(hmac::HMAC_SHA256, &self.hash);
+        let client_key = hmac::sign(&salted, b"Client Key");
+        ScramVerifier {
+            salt: self.salt.clone(),
+            iterations: self.iterations.get(),
+            stored_key: digest::digest(&digest::SHA256, client_key.as_ref())
+                .as_ref()
+                .to_vec(),
+            server_key: hmac::sign(&salted, b"Server Key").as_ref().to_vec(),
+        }
+    }
+}
+
+/// Checks the passwords that requests present against the server's, for every endpoint.
+pub struct Authenticator {
     password: Arc<Password>,
     /// The key of the HMAC by which the password is recognised once accepted, which never
     /// leaves the process.
@@ -235,7 +264,7 @@ pub(crate) struct Authenticator {
 }
 
 impl Authenticator {
-    pub(crate) fn new(password: Password) -> Result<Self, String> {
+    pub fn new(password: Password) -> Result<Self, String> {
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
             .map_err(|_| "cannot generate a key to recognise the password by".to_string())?;
         Ok(Self {
@@ -250,7 +279,7 @@ impl Authenticator {
     /// Whether `presented`, the password of a request from `source` if its address is known,
     /// is the server's: recognised at once if accepted before, and otherwise checked slowly on a
     /// blocking thread, when the attempts of `source` and of all addresses allow it.
-    pub(crate) async fn check(&self, presented: Option<String>, source: Option<IpAddr>) -> Verdict {
+    pub async fn check(&self, presented: Option<String>, source: Option<IpAddr>) -> Verdict {
         let Some(plain) = presented else {
             return Verdict::Refused;
         };
@@ -288,6 +317,25 @@ impl Authenticator {
         } else {
             Verdict::Refused
         }
+    }
+
+    /// The SCRAM-SHA-256 verifier of the password, by which an endpoint checks a client's proof
+    /// itself; it reports the outcome with [`Authenticator::refuse_proof`] or lets the attempt
+    /// go, after asking [`Authenticator::throttled`] before it starts.
+    pub fn scram_verifier(&self) -> ScramVerifier {
+        self.password.scram_verifier()
+    }
+
+    /// The verdict on a client at `source` that has yet to prove the password, if too many
+    /// passwords have been tried for it to try one now.
+    pub fn throttled(&self, source: Option<IpAddr>) -> Option<Verdict> {
+        self.attempts().wait(source, Instant::now()).map(throttled)
+    }
+
+    /// Counts a failed proof of the password from `source`, which an endpoint checked itself,
+    /// against the attempts of `source` and of all addresses.
+    pub fn refuse_proof(&self, source: Option<IpAddr>) {
+        let _ = self.attempts().attempt(source, Instant::now());
     }
 
     /// Whether `plain` is the password accepted before, compared in constant time.

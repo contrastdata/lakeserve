@@ -38,8 +38,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
     let password_file = ensure_password(&data, &args)?;
     let [list, default] = local_catalog(&warehouse)?;
     // Only clients on this host may make the server fetch URLs, as they could themselves.
-    let local_only =
-        coordinator::is_loopback(args.address) && coordinator::is_loopback(args.http_address);
+    let local_only = listens_locally(&args);
     let defaults = [
         ("block_cache.disk.path", path_string(&cache)?),
         ("block_cache.disk.size", LOCAL_BLOCK_CACHE_BYTES.to_string()),
@@ -50,7 +49,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
     ];
     let config = Config::load(file, &defaults)?;
     eprintln!(
-        "Lakeserve: data in {}{}\n  web UI         http://{}\n  Spark Connect  sc://{}",
+        "Lakeserve: data in {}{}\n  web UI         http://{}\n  Spark Connect  sc://{}\n  Postgres       postgres://{}/{DEFAULT_DATABASE}",
         data.display(),
         if password_file.is_some() {
             ", with a password"
@@ -58,7 +57,8 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
             ""
         },
         args.http_address,
-        args.address
+        args.address,
+        args.pg_address
     );
     coordinator::run(
         config,
@@ -72,6 +72,8 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
             http_allowed_host: args.http_allowed_host,
             password_file,
             no_password: false,
+            pg_address: Some(args.pg_address),
+            pg_tls: args.pg_tls,
         },
     )
 }
@@ -128,6 +130,13 @@ pub(crate) fn data_dir(dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn Error>> 
     Ok(PathBuf::from(home).join(".lakeserve"))
 }
 
+/// Whether every endpoint of the server listens on a loopback address.
+fn listens_locally(args: &StartArgs) -> bool {
+    [args.address, args.http_address, args.pg_address]
+        .into_iter()
+        .all(coordinator::is_loopback)
+}
+
 /// The file of the server's password, if it has one: the data directory's `password`, which
 /// is created when the server listens beyond this host and has none, from `LAKESERVE_PASSWORD` or
 /// by asking on the terminal.
@@ -139,7 +148,7 @@ pub(crate) fn ensure_password(
     if file.exists() {
         return Ok(Some(file));
     }
-    if coordinator::is_loopback(args.address) && coordinator::is_loopback(args.http_address) {
+    if listens_locally(args) {
         return Ok(None);
     }
     std::fs::create_dir_all(data)?;

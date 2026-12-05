@@ -26,9 +26,22 @@ pub(crate) fn install(file: Option<&Path>, args: StartArgs) -> Result<(), Box<dy
         args.address.to_string(),
         "--http-address".to_string(),
         args.http_address.to_string(),
+        "--pg-address".to_string(),
+        args.pg_address.to_string(),
     ];
     for host in &args.http_allowed_host {
         command.extend(["--http-allowed-host".to_string(), host.clone()]);
+    }
+    for (flag, file) in [
+        ("--pg-tls-cert", &args.pg_tls.pg_tls_cert),
+        ("--pg-tls-key", &args.pg_tls.pg_tls_key),
+    ] {
+        if let Some(file) = file {
+            command.extend([
+                flag.to_string(),
+                path_string(&std::fs::canonicalize(file)?)?,
+            ]);
+        }
     }
     if let Some(file) = file {
         command.extend([
@@ -39,10 +52,11 @@ pub(crate) fn install(file: Option<&Path>, args: StartArgs) -> Result<(), Box<dy
     let log = path_string(&data.join("lakeserve.log"))?;
     let installed = platform::install(&command, &log)?;
     eprintln!(
-        "Lakeserve runs as a service ({}), logging to {log}\n  web UI         http://{}\n  Spark Connect  sc://{}",
+        "Lakeserve runs as a service ({}), logging to {log}\n  web UI         http://{}\n  Spark Connect  sc://{}\n  Postgres       postgres://{}/default",
         installed.display(),
         args.http_address,
-        args.address
+        args.address,
+        args.pg_address
     );
     Ok(())
 }

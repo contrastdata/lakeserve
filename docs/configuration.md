@@ -349,6 +349,15 @@ The mesh carries data between the nodes of a cluster (see [deploying](deploying.
 |---|---|---|---|
 | `mesh.compression` | `none` | Compression of the batches a worker sends to other nodes: `none`, `lz4` or `zstd`. | Experimental |
 
+## PostgreSQL
+
+Settings of the [PostgreSQL endpoint](postgres.md), whose address and TLS files are flags.
+
+| Property | Default | Meaning | [Status](README.md#status) |
+|---|---|---|---|
+| `pg.password_auth` | `scram` | How PostgreSQL clients present the password, when the server has one: `scram` (SCRAM-SHA-256) or `password`, in clear, for clients without SCRAM. Use `password` only with TLS. | Experimental |
+| `pg.max_connections` | `256` | The most PostgreSQL connections open at once; more are refused with `53300`. | Experimental |
+
 ## Banner
 
 | Property | Default | Meaning | [Status](README.md#status) |

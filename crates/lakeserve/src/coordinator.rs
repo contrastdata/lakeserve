@@ -16,8 +16,9 @@ use lakeserve_execution::admission::{
 };
 use lakeserve_mesh::{Coordinator, Secret};
 use lakeserve_object_store::cleanup;
+use lakeserve_pgwire::{PgEndpoint, endpoint as pg_endpoint};
 use lakeserve_spark_connect::auth::Password;
-use lakeserve_spark_connect::entrypoint::{AdmissionControl, ServerServices, serve};
+use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use log::{info, warn};
@@ -40,7 +41,7 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn Error>> {
     let access = clients(
         args.address,
-        args.http_address,
+        args.http_address.into_iter().chain(args.pg_address),
         args.password_file.is_some(),
         args.no_password,
     )?;
@@ -55,6 +56,11 @@ pub(crate) fn run(
         .map(read_password)
         .transpose()?;
     let banner = std::mem::take(&mut config.banner);
+    let pg = std::mem::take(&mut config.pg);
+    let pg_tls = match (&args.pg_tls.pg_tls_cert, &args.pg_tls.pg_tls_key) {
+        (Some(cert), Some(key)) => Some(lakeserve_pgwire::tls::server_config(cert, key)?),
+        _ => None,
+    };
     let options = EngineOptions {
         metrics_address: args.metrics_address,
         mesh: secret.map(|secret| (secret, args.mesh_address)),
@@ -81,11 +87,40 @@ pub(crate) fn run(
             }),
             None => None,
         };
+        let mut endpoints: Vec<Endpoint> = Vec::new();
+        if let Some(address) = args.pg_address {
+            let listener = TcpListener::bind(address)
+                .await
+                .map_err(|e| format!("cannot listen for PostgreSQL clients on {address}: {e}"))?;
+            info!(
+                "PostgreSQL endpoint listening on {}{}",
+                listener.local_addr()?,
+                if pg_tls.is_some() { ", with TLS" } else { "" }
+            );
+            if pg_tls.is_none()
+                && !is_loopback(address)
+                && pg.password_auth == lakeserve_pgwire::PasswordAuth::Password
+            {
+                warn!(
+                    "pg.password_auth = \"password\" sends the password in clear: give \
+                     --pg-tls-cert and --pg-tls-key for clients beyond this host"
+                );
+            }
+            endpoints.push(pg_endpoint(
+                listener,
+                PgEndpoint {
+                    tls: pg_tls,
+                    password_auth: pg.password_auth,
+                    max_connections: pg.max_connections,
+                },
+            ));
+        }
         print_contrast_link(&banner);
         let admission = Arc::clone(&engine.admission);
-        serve(
+        serve_with(
             listener,
             http,
+            endpoints,
             async {
                 shutdown_signal().await;
                 admission.close();
@@ -251,13 +286,13 @@ enum Clients {
     Unauthenticated,
 }
 
-/// Who may connect to a coordinator on `address` and `http_address`: a coordinator without a
+/// Who may connect to a coordinator on `address` and its other endpoints' `http_address`: a coordinator without a
 /// password listens on loopback addresses only, unless `no_password` says that something in
 /// front of it authenticates clients, as Redis's protected mode does. The metrics endpoint, which
 /// is read-only, and the mesh, which has its own secret, are not counted.
 fn clients(
     address: SocketAddr,
-    http_address: Option<SocketAddr>,
+    http_address: impl IntoIterator<Item = SocketAddr>,
     password_file: bool,
     no_password: bool,
 ) -> Result<Clients, String> {

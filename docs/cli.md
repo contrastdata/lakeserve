@@ -39,6 +39,7 @@ The binary runs on Linux and macOS only.
 |---|---|---|
 | `15002` | Spark Connect (gRPC) | `--address` |
 | `15080` | Web UI and `POST /v1/query` ([HTTP API](http-api.md)) | `--http-address`; `client --host` |
+| `15432` | PostgreSQL clients ([PostgreSQL endpoint](postgres.md)) | `--pg-address`; on by default for `start` only |
 | `15010` | Coordinator mesh, which workers connect to | `coordinator --mesh-address` |
 | `15011` | Worker mesh, which other workers connect to | `worker --mesh-address` |
 | none | Prometheus metrics ([monitoring](monitoring.md)) | `--metrics-address`, off unless given |
@@ -54,6 +55,8 @@ in a local Iceberg catalog, and the web UI on.
 | `--address ADDR` | `127.0.0.1:15002` | Where the Spark Connect endpoint listens. | Stable |
 | `--http-address ADDR` | `127.0.0.1:15080` | Where the web UI and the HTTP query endpoint listen. | Stable |
 | `--http-allowed-host NAME` | none | A host name HTTP requests may send in `Host`, besides IP addresses and `localhost`. Repeat for several; `*` allows any. A URL or other non-host value fails startup. See [HTTP API security](http-api.md#security). | Stable |
+| `--pg-address ADDR` | `127.0.0.1:15432` | Where the [PostgreSQL endpoint](postgres.md) listens. | Experimental |
+| `--pg-tls-cert FILE`, `--pg-tls-key FILE` | none | PEM files of the certificate chain and private key the PostgreSQL endpoint offers for TLS. Give both or neither. | Experimental |
 
 `start` serves no metrics and runs no workers. It sets these defaults, which `--config` and the
 environment override:
@@ -114,7 +117,9 @@ the workers that connect to it. Without one, it runs every query itself.
 | `--address ADDR` | `127.0.0.1:15002` | Where the Spark Connect endpoint listens. | Stable |
 | `--http-address ADDR` | none | Serve the web UI and `POST /v1/query` on this address. Off unless given. | Stable |
 | `--http-allowed-host NAME` | none | As for `start`. | Stable |
-| `--password-file FILE` | none | A password hash file as `lakeserve password` and `start` write it (`$pbkdf2-sha256$i=<iterations>$<salt>$<hash>`, base64 without padding); other forms are refused. Clients of both endpoints must then send the password. Required when `--address` or `--http-address` is not loopback, unless `--no-password` is given. | Stable |
+| `--pg-address ADDR` | none | Serve the [PostgreSQL endpoint](postgres.md) on this address. Off unless given. | Experimental |
+| `--pg-tls-cert FILE`, `--pg-tls-key FILE` | none | As for `start`. | Experimental |
+| `--password-file FILE` | none | A password hash file as `lakeserve password` and `start` write it (`$pbkdf2-sha256$i=<iterations>$<salt>$<hash>`, base64 without padding); other forms are refused. Clients of every endpoint must then send the password. Required when `--address`, `--http-address` or `--pg-address` is not loopback, unless `--no-password` is given. | Stable |
 | `--no-password` | off | Accept clients without a password on non-loopback addresses. Use only behind an authenticating proxy or on a trusted network. Logs a warning at startup. Cannot be combined with `--password-file`. | Stable |
 | `--metrics-address ADDR` | none | Serve Prometheus metrics at `/metrics` on this address. | Stable |
 | `--mesh-secret-file FILE` | none | The secret shared with workers: random, at least 32 bytes after trimming whitespace, readable only by the service's user. With it, the coordinator listens for workers and uses the clustered session defaults. The mesh is authenticated but not encrypted, so it needs a private network ([deploying](deploying.md#hosts)). | Stable |
@@ -246,13 +251,13 @@ A server that listens beyond its host needs a password, or `--no-password` when 
 front of it authenticates clients. Loopback addresses are `127.0.0.0/8` and `::1` (including
 `::ffff:127.0.0.1`); `0.0.0.0` and `::` are not.
 
-- `start` and `install` use `DIR/password` if it exists. If not, and both `--address` and
-  `--http-address` are loopback, they run without a password. Otherwise they create the file from
+- `start` and `install` use `DIR/password` if it exists. If not, and `--address`,
+  `--http-address` and `--pg-address` are loopback, they run without a password. Otherwise they create the file from
   `LAKESERVE_PASSWORD` or a terminal prompt (asked twice), and fail without either.
-- `coordinator --password-file` requires the password on both endpoints, whatever the addresses.
+- `coordinator --password-file` requires the password on every endpoint, whatever the addresses.
   It does not check the file's permissions.
-- `coordinator` without `--password-file` refuses to start when `--address` or `--http-address`
-  is not loopback, unless given `--no-password`. `--metrics-address` and `--mesh-address` do not
+- `coordinator` without `--password-file` refuses to start when `--address`, `--http-address`
+  or `--pg-address` is not loopback, unless given `--no-password`. `--metrics-address` and `--mesh-address` do not
   count.
 - The server refuses at startup a password file in another form than `lakeserve password` writes,
   such as a single SHA-256 (`sha256:<salt>:<digest>`), or with fewer than 600,000 or more than

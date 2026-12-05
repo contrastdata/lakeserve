@@ -1,0 +1,53 @@
+[package]
+name = "lakeserve-pgwire"
+version = { workspace = true }
+description = "PostgreSQL wire protocol endpoint"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-session = { path = "../lakeserve-session" }
+lakeserve-spark-connect = { path = "../lakeserve-spark-connect" }
+
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+datafusion = { workspace = true }
+futures = { workspace = true }
+log = { workspace = true }
+parquet-variant-compute = { workspace = true }
+parquet-variant-json = { workspace = true }
+regex = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlparser = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+tonic-types = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+lakeserve-distributed = { path = "../lakeserve-distributed" }
+lakeserve-execution = { path = "../lakeserve-execution" }
+lakeserve-mesh = { path = "../lakeserve-mesh" }
+lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
+lakeserve-telemetry = { path = "../lakeserve-telemetry" }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-postgres-rustls = { workspace = true }

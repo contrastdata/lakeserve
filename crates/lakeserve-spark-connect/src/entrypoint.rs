@@ -53,10 +53,34 @@ pub struct ServerServices {
     pub password: Option<Password>,
 }
 
+/// An endpoint served beside Spark Connect, such as the PostgreSQL endpoint: given the server
+/// that runs its statements and the password's authenticator if there is one, it serves until it
+/// fails, or until the server stops and drops it.
+pub type Endpoint = Box<
+    dyn FnOnce(Arc<SparkConnectServer>, Option<Arc<Authenticator>>) -> BoxFuture<'static, ()>
+        + Send,
+>;
+
 /// Serves Spark Connect on `listener`, and HTTP on `http` if given, until `signal` completes.
 pub async fn serve<F>(
     listener: TcpListener,
     http: Option<HttpEndpoint>,
+    signal: F,
+    config: Arc<AppConfig>,
+    services: ServerServices,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: Future<Output = ()>,
+{
+    serve_with(listener, http, vec![], signal, config, services).await
+}
+
+/// Serves Spark Connect on `listener`, HTTP on `http` if given, and each of `endpoints`, with the
+/// same sessions, admission and password, until `signal` completes.
+pub async fn serve_with<F>(
+    listener: TcpListener,
+    http: Option<HttpEndpoint>,
+    endpoints: Vec<Endpoint>,
     signal: F,
     config: Arc<AppConfig>,
     services: ServerServices,
@@ -93,6 +117,10 @@ where
             }
         })
     });
+    let endpoints = endpoints
+        .into_iter()
+        .map(|endpoint| tokio::spawn(endpoint(Arc::clone(&server), authenticator.clone())))
+        .collect::<Vec<_>>();
     let result = {
         let service = SparkConnectServiceServer::from_arc(server)
             // The original Spark Connect server seems to have configuration for inbound (decoding) message size only.
@@ -155,6 +183,9 @@ where
     };
     if let Some(http) = http {
         http.abort();
+    }
+    for endpoint in endpoints {
+        endpoint.abort();
     }
     session_manager.shutdown().await?;
     system.join().await;

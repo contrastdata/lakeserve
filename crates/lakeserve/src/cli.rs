@@ -77,6 +77,23 @@ pub(crate) struct CoordinatorArgs {
     /// authenticating proxy or on a trusted network.
     #[arg(long, conflicts_with = "password_file")]
     pub no_password: bool,
+    /// Serve the PostgreSQL endpoint on this address, for `psql`, PostgreSQL drivers and BI
+    /// tools.
+    #[arg(long)]
+    pub pg_address: Option<SocketAddr>,
+    #[command(flatten)]
+    pub pg_tls: PgTlsArgs,
+}
+
+/// TLS for the PostgreSQL endpoint, which clients ask for with `sslmode`.
+#[derive(clap::Args, Clone, Default)]
+pub(crate) struct PgTlsArgs {
+    /// A PEM file of the certificate chain that the PostgreSQL endpoint offers for TLS.
+    #[arg(long, requires = "pg_tls_key", value_name = "FILE")]
+    pub pg_tls_cert: Option<PathBuf>,
+    /// A PEM file of the private key of `--pg-tls-cert`.
+    #[arg(long, requires = "pg_tls_cert", value_name = "FILE")]
+    pub pg_tls_key: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -174,6 +191,11 @@ pub(crate) struct StartArgs {
     /// Where the web UI and the HTTP query endpoint listen.
     #[arg(long, default_value = "127.0.0.1:15080")]
     pub http_address: SocketAddr,
+    /// Where the PostgreSQL endpoint listens.
+    #[arg(long, default_value = "127.0.0.1:15432")]
+    pub pg_address: SocketAddr,
+    #[command(flatten)]
+    pub pg_tls: PgTlsArgs,
     /// A host name that HTTP requests may give in `Host` besides IP addresses and `localhost`,
     /// such as the DNS name that reaches the server; repeat it for several, or give `*` for any.
     #[arg(long, value_name = "NAME", value_parser = allowed_host)]

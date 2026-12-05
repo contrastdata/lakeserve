@@ -18,6 +18,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `Title` came out up to 49% larger in some writes. Text that the codec barely shrinks even
   plain, such as random tokens, is still written uncompressed.
 
+### Added
+
+- A PostgreSQL endpoint (wire protocol v3, experimental): `psql`, PostgreSQL drivers, ORMs and
+  BI tools connect with a `postgres://` URL. `lakeserve start` serves it on `127.0.0.1:15432`
+  (`--pg-address`); `lakeserve coordinator` serves it when given `--pg-address`. It runs simple
+  and extended queries, cancellation, TLS (`--pg-tls-cert`, `--pg-tls-key`) and SCRAM-SHA-256
+  with the server's password, answers `pg_catalog` and `information_schema` from Lakeserve's
+  catalog, and rewrites PostgreSQL syntax into Lakeserve's SQL. `UPDATE`, `DELETE`, `MERGE` and
+  `INSERT ... SELECT` report 0 affected rows. With a password, anyone who can read the password
+  file can authenticate over PostgreSQL; see [PostgreSQL endpoint](docs/postgres.md).
+
 ### Faster
 
 - An aggregation of facts joined to a filtered dimension grouped by fixed-width columns and to a

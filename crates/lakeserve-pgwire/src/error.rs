@@ -1,0 +1,313 @@
+//! Errors as PostgreSQL reports them: a severity, a SQLSTATE code and a message, and how the
+//! errors of Lakeserve's statements map to them.
+
+use std::fmt;
+
+use lakeserve_common::storage_credentials::redact_storage_options as redact;
+use tonic::{Code, Status};
+use tonic_types::StatusExt;
+
+/// SQLSTATE codes the endpoint reports.
+pub(crate) mod code {
+    pub const SUCCESSFUL_COMPLETION: &str = "00000";
+    pub const WARNING: &str = "01000";
+    pub const PROTOCOL_VIOLATION: &str = "08P01";
+    pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
+    pub const INVALID_TEXT_REPRESENTATION: &str = "22P02";
+    pub const INVALID_PARAMETER_VALUE: &str = "22023";
+    pub const NUMERIC_VALUE_OUT_OF_RANGE: &str = "22003";
+    pub const DATETIME_FIELD_OVERFLOW: &str = "22008";
+    pub const INVALID_DATETIME_FORMAT: &str = "22007";
+    pub const DIVISION_BY_ZERO: &str = "22012";
+    pub const NOT_NULL_VIOLATION: &str = "23502";
+    pub const INVALID_CURSOR_NAME: &str = "34000";
+    pub const INVALID_SQL_STATEMENT_NAME: &str = "26000";
+    pub const DUPLICATE_PREPARED_STATEMENT: &str = "42P05";
+    pub const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
+    pub const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
+    pub const INVALID_AUTHORIZATION_SPECIFICATION: &str = "28000";
+    pub const INVALID_PASSWORD: &str = "28P01";
+    pub const INVALID_CATALOG_NAME: &str = "3D000";
+    pub const INVALID_SCHEMA_NAME: &str = "3F000";
+    pub const STATEMENT_COMPLETION_UNKNOWN: &str = "40003";
+    pub const SYNTAX_ERROR: &str = "42601";
+    pub const UNDEFINED_COLUMN: &str = "42703";
+    pub const UNDEFINED_TABLE: &str = "42P01";
+    pub const UNDEFINED_FUNCTION: &str = "42883";
+    pub const UNDEFINED_OBJECT: &str = "42704";
+    pub const UNDEFINED_PARAMETER: &str = "42P02";
+    pub const DUPLICATE_TABLE: &str = "42P07";
+    pub const DUPLICATE_SCHEMA: &str = "42P06";
+    pub const DATATYPE_MISMATCH: &str = "42804";
+    pub const SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION: &str = "42000";
+    pub const INSUFFICIENT_RESOURCES: &str = "53000";
+    pub const OUT_OF_MEMORY: &str = "53200";
+    pub const TOO_MANY_CONNECTIONS: &str = "53300";
+    pub const QUERY_CANCELED: &str = "57014";
+    pub const INTERNAL_ERROR: &str = "XX000";
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Severity {
+    Error,
+    Fatal,
+    Warning,
+    Notice,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Error => "ERROR",
+            Severity::Fatal => "FATAL",
+            Severity::Warning => "WARNING",
+            Severity::Notice => "NOTICE",
+        }
+    }
+}
+
+/// An error or notice as an `ErrorResponse` or `NoticeResponse` sends it.
+#[derive(Clone, Debug)]
+pub(crate) struct PgError {
+    pub severity: Severity,
+    pub code: &'static str,
+    pub message: String,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+}
+
+impl PgError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Error,
+            code,
+            message: message.into(),
+            detail: None,
+            hint: None,
+        }
+    }
+
+    pub fn fatal(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Fatal,
+            ..Self::new(code, message)
+        }
+    }
+
+    pub fn notice(message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Notice,
+            ..Self::new(code::SUCCESSFUL_COMPLETION, message)
+        }
+    }
+
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            ..Self::new(code::WARNING, message)
+        }
+    }
+
+    pub fn syntax(message: impl Into<String>) -> Self {
+        Self::new(code::SYNTAX_ERROR, message)
+    }
+
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(code::FEATURE_NOT_SUPPORTED, message)
+    }
+
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self::fatal(code::PROTOCOL_VIOLATION, message)
+    }
+
+    pub fn internal(message: impl fmt::Display) -> Self {
+        Self::new(code::INTERNAL_ERROR, message.to_string())
+    }
+
+    pub fn canceled() -> Self {
+        Self::new(
+            code::QUERY_CANCELED,
+            "canceling statement due to user request",
+        )
+    }
+
+    pub fn timed_out() -> Self {
+        Self::new(
+            code::QUERY_CANCELED,
+            "canceling statement due to statement timeout",
+        )
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
+impl fmt::Display for PgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for PgError {}
+
+impl From<std::io::Error> for PgError {
+    fn from(error: std::io::Error) -> Self {
+        Self::fatal(code::PROTOCOL_VIOLATION, error.to_string())
+    }
+}
+
+impl From<datafusion::error::DataFusionError> for PgError {
+    fn from(error: datafusion::error::DataFusionError) -> Self {
+        let message = error.to_string();
+        Self::new(sqlstate_of_message(&message, None), message)
+    }
+}
+
+impl From<datafusion::arrow::error::ArrowError> for PgError {
+    fn from(error: datafusion::arrow::error::ArrowError) -> Self {
+        Self::from(datafusion::error::DataFusionError::from(error))
+    }
+}
+
+/// The error of a statement that Lakeserve failed with `status`, with the SQLSTATE that its
+/// Spark error condition, its class or its message names.
+pub(crate) fn from_status(status: &Status) -> PgError {
+    let message = redact(status.message()).into_owned();
+    let info = status.get_details_error_info();
+    let condition = info
+        .as_ref()
+        .and_then(|info| info.metadata.get("errorClass").cloned());
+    let class = info.as_ref().map(|info| info.reason.clone());
+    let code = match status.code() {
+        Code::Cancelled => code::QUERY_CANCELED,
+        Code::Unavailable | Code::ResourceExhausted => {
+            if message.contains("emory") {
+                code::OUT_OF_MEMORY
+            } else {
+                code::INSUFFICIENT_RESOURCES
+            }
+        }
+        _ => match class.as_deref() {
+            Some("org.apache.iceberg.exceptions.CommitStateUnknownException") => {
+                code::STATEMENT_COMPLETION_UNKNOWN
+            }
+            _ => sqlstate_of_condition(condition.as_deref())
+                .unwrap_or_else(|| sqlstate_of_message(&message, class.as_deref())),
+        },
+    };
+    PgError::new(code, message)
+}
+
+/// The SQLSTATE of a Spark error condition, which Spark mostly takes from PostgreSQL.
+fn sqlstate_of_condition(condition: Option<&str>) -> Option<&'static str> {
+    let condition = condition?;
+    let main = condition.split('.').next().unwrap_or(condition);
+    Some(match main {
+        "TABLE_OR_VIEW_NOT_FOUND" => code::UNDEFINED_TABLE,
+        "UNRESOLVED_COLUMN" | "UNRESOLVED_FIELD" | "UNRESOLVED_MAP_KEY" => code::UNDEFINED_COLUMN,
+        "UNRESOLVED_ROUTINE" | "ROUTINE_NOT_FOUND" => code::UNDEFINED_FUNCTION,
+        "SCHEMA_NOT_FOUND" => code::INVALID_SCHEMA_NAME,
+        "CATALOG_NOT_FOUND" => code::INVALID_CATALOG_NAME,
+        "TABLE_OR_VIEW_ALREADY_EXISTS" => code::DUPLICATE_TABLE,
+        "SCHEMA_ALREADY_EXISTS" => code::DUPLICATE_SCHEMA,
+        "PARSE_SYNTAX_ERROR" | "PARSE_EMPTY_STATEMENT" => code::SYNTAX_ERROR,
+        "DIVIDE_BY_ZERO" | "INTERVAL_DIVIDED_BY_ZERO" => code::DIVISION_BY_ZERO,
+        "CAST_INVALID_INPUT" => code::INVALID_TEXT_REPRESENTATION,
+        "CAST_OVERFLOW"
+        | "ARITHMETIC_OVERFLOW"
+        | "NUMERIC_VALUE_OUT_OF_RANGE"
+        | "CAST_OVERFLOW_IN_TABLE_INSERT" => code::NUMERIC_VALUE_OUT_OF_RANGE,
+        "DATATYPE_MISMATCH" | "INCOMPATIBLE_DATA_FOR_TABLE" => code::DATATYPE_MISMATCH,
+        "NOT_NULL_ASSERT_VIOLATION" | "NOT_NULL_CONSTRAINT_VIOLATION" => code::NOT_NULL_VIOLATION,
+        "UNSUPPORTED_FEATURE" => code::FEATURE_NOT_SUPPORTED,
+        _ => return None,
+    })
+}
+
+/// The SQLSTATE that a message names, for errors without a Spark condition.
+pub(crate) fn sqlstate_of_message(message: &str, class: Option<&str>) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("divide by zero") || lower.contains("division by zero") {
+        code::DIVISION_BY_ZERO
+    } else if lower.contains("table or view not found")
+        || lower.contains("table not found")
+        || lower.contains("no table named")
+    {
+        code::UNDEFINED_TABLE
+    } else if lower.contains("cannot resolve attribute")
+        || lower.contains("no field named")
+        || lower.contains("column not found")
+    {
+        code::UNDEFINED_COLUMN
+    } else if lower.contains("resources exhausted")
+        || lower.contains("out of memory")
+        || lower.contains("memory limit")
+    {
+        code::OUT_OF_MEMORY
+    } else if lower.contains("operation canceled") || lower.contains("interrupted") {
+        code::QUERY_CANCELED
+    } else if lower.contains("expected something else")
+        || lower.contains("syntax error")
+        || class == Some("org.apache.spark.sql.catalyst.parser.ParseException")
+        || (lower.contains("found ") && lower.contains(" expected "))
+    {
+        code::SYNTAX_ERROR
+    } else if lower.contains("overflow") {
+        code::NUMERIC_VALUE_OUT_OF_RANGE
+    } else if lower.starts_with("invalid timestamp") || lower.starts_with("invalid date") {
+        code::INVALID_DATETIME_FORMAT
+    } else if lower.contains("not implemented") || lower.contains("not supported") {
+        code::FEATURE_NOT_SUPPORTED
+    } else {
+        match class {
+            Some("java.lang.ArithmeticException") => code::NUMERIC_VALUE_OUT_OF_RANGE,
+            Some("java.lang.NumberFormatException") => code::INVALID_TEXT_REPRESENTATION,
+            Some("java.time.DateTimeException") => code::INVALID_DATETIME_FORMAT,
+            Some("java.lang.UnsupportedOperationException") => code::FEATURE_NOT_SUPPORTED,
+            Some("org.apache.spark.sql.AnalysisException") => {
+                code::SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
+            }
+            _ => code::INTERNAL_ERROR,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_name_their_sqlstate() {
+        for (message, expected) in [
+            (
+                "Table not found: [TABLE_OR_VIEW_NOT_FOUND] Table or view not found: default.x",
+                code::UNDEFINED_TABLE,
+            ),
+            (
+                "attribute ObjectName([Identifier(\"nocol\")]) is missing from the schema: cannot resolve attribute",
+                code::UNDEFINED_COLUMN,
+            ),
+            (
+                "invalid argument: found SELEC at 0:5 expected something else, ';', statement, or end of input",
+                code::SYNTAX_ERROR,
+            ),
+            ("divide by zero", code::DIVISION_BY_ZERO),
+            (
+                "invalid timestamp: not a time",
+                code::INVALID_DATETIME_FORMAT,
+            ),
+            (
+                "Resources exhausted: query used too much",
+                code::OUT_OF_MEMORY,
+            ),
+        ] {
+            assert_eq!(sqlstate_of_message(message, None), expected, "{message}");
+        }
+        assert_eq!(
+            sqlstate_of_condition(Some("UNRESOLVED_COLUMN.WITH_SUGGESTION")),
+            Some(code::UNDEFINED_COLUMN)
+        );
+    }
+}

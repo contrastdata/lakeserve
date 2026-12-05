@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_stream;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
+use futures::stream::BoxStream;
 use lakeserve_common::storage_credentials::redact_storage_options;
 use lakeserve_common::unsupported::{self, UserCodeKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -29,10 +31,10 @@ use crate::spark::connect::spark_connect_service_server::SparkConnectService;
 use crate::spark::connect::{
     AddArtifactsRequest, AddArtifactsResponse, AnalyzePlanRequest, AnalyzePlanResponse,
     ArtifactStatusesRequest, ArtifactStatusesResponse, CloneSessionRequest, CloneSessionResponse,
-    Command, ConfigRequest, ConfigResponse, ExecutePlanRequest, FetchErrorDetailsRequest,
-    FetchErrorDetailsResponse, GetStatusRequest, GetStatusResponse, InterruptRequest,
-    InterruptResponse, Plan, ReattachExecuteRequest, ReleaseExecuteRequest, ReleaseExecuteResponse,
-    ReleaseSessionRequest, ReleaseSessionResponse, config_request, plan,
+    Command, ConfigRequest, ConfigResponse, ExecutePlanRequest, ExecutePlanResponse,
+    FetchErrorDetailsRequest, FetchErrorDetailsResponse, GetStatusRequest, GetStatusResponse,
+    InterruptRequest, InterruptResponse, Plan, ReattachExecuteRequest, ReleaseExecuteRequest,
+    ReleaseExecuteResponse, ReleaseSessionRequest, ReleaseSessionResponse, config_request, plan,
 };
 
 pub struct SparkConnectServer {
@@ -69,6 +71,42 @@ impl SparkConnectServer {
             .await?;
         let stream = service::handle_execute_sql(&ctx, sql, metadata).await?;
         Ok(stream.with_execution(Some(execution)))
+    }
+
+    /// Runs the SQL statement `sql` in a session as one execution, as [`Self::execute_sql`] does,
+    /// for an endpoint in this process: a query streams its rows, and a command runs to its end
+    /// before its result arrives as a local relation. Dropping the stream interrupts the
+    /// execution.
+    pub async fn execute_sql_responses(
+        &self,
+        session_id: String,
+        user_id: String,
+        sql: String,
+        deadline: Option<Instant>,
+    ) -> Result<BoxStream<'static, Result<ExecutePlanResponse, Status>>, Status> {
+        let stream = self.execute_sql(session_id, user_id, sql, deadline).await?;
+        Ok(Box::pin(stream))
+    }
+
+    /// The Arrow schema of the rows that the SQL statement `sql` returns in a session if it is a
+    /// query, which is resolved and analyzed but not run; `None` if it is a command.
+    pub async fn describe_sql(
+        &self,
+        session_id: String,
+        user_id: String,
+        sql: String,
+    ) -> Result<Option<SchemaRef>, Status> {
+        let ctx = self
+            .session_manager
+            .get_or_create_session_context(session_id, user_id)
+            .await
+            .map_err(SparkError::from)?;
+        Ok(service::analyze_sql_schema(&ctx, sql).await?)
+    }
+
+    /// The sessions of the server, which endpoints in this process share.
+    pub fn session_manager(&self) -> &SessionManager {
+        &self.session_manager
     }
 
     /// Admits an execution in a session, and gets the session's context. Admission comes first, so
