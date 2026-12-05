@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `rewrite_data_files` on an Iceberg table partitioned by a transform (`years`, `truncate`,
+  `bucket`, ...) writes each file group with one writer. Every writer took rows of every group,
+  so a binpack could leave as many files as it read, and a rewrite of many small files could fail
+  with `Failed to allocate additional ... for IcebergWriter`.
 - `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
   data files each hold one value in every column, such as a table partitioned by the columns
   that vary, or one of single-row inserts. They failed with `Physical input schema should be

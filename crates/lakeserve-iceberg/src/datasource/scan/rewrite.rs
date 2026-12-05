@@ -207,6 +207,13 @@ impl IcebergScan {
         }
 
         if !file_groups.is_empty() {
+            // At least as many partitions as the session's target, the rest empty: the optimizer
+            // then adds no round-robin exchange under the projection of the partition values
+            // above, which would give every writer rows of every group and every partition.
+            let target_partitions = session.config().target_partitions();
+            if file_groups.len() < target_partitions {
+                file_groups.resize(target_partitions, FileGroup::default());
+            }
             branches.insert(0, scan_groups(file_groups, file_lineage).await?);
         }
         match branches.len() {
