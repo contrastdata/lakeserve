@@ -100,27 +100,107 @@ enum ObjectKey {
     },
 }
 
-/// The OIDs a connection gives the objects of its catalog, which stay the same for as long as
-/// it is open, so that a client can look up an object by the OID an earlier query gave it. An
-/// object is known by its catalog, schema, name and kind, so that a temporary view has an OID
-/// of its own beside a table of its name.
+/// The OIDs the server gives the objects of its catalogs, which every connection shares, so that
+/// a client can look up an object by the OID an earlier query gave it, on any connection, for as
+/// long as the server runs. An object is known by its catalog, schema, name and kind, so that a
+/// temporary view has an OID of its own beside a table of its name.
+///
+/// An object's OID is a hash of what it is known by into the OIDs of user objects, so that it
+/// stays the same after the server restarts; an object whose hash another object already has
+/// takes the next OID free, which only the order the server meets them in decides.
 #[derive(Default)]
 pub(crate) struct Oids {
     by_key: HashMap<ObjectKey, u32>,
     by_oid: HashMap<u32, ObjectKey>,
-    next: u32,
+}
+
+/// The OIDs of user objects that [`Oids`] hashes into: those from [`FIRST_OID`] that clients
+/// reading an OID as a signed 32-bit integer read as positive.
+const OID_RANGE: u32 = i32::MAX as u32 - FIRST_OID + 1;
+
+impl ObjectKey {
+    /// A hash of the key that is the same in every build, FNV-1a of its parts.
+    fn stable_hash(&self) -> u64 {
+        struct Fnv(u64);
+        impl Fnv {
+            fn bytes(&mut self, bytes: &[u8]) {
+                for b in bytes {
+                    self.0 ^= u64::from(*b);
+                    self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            fn text(&mut self, text: &str) {
+                self.bytes(&(text.len() as u64).to_le_bytes());
+                self.bytes(text.as_bytes());
+            }
+            fn path(&mut self, path: &[String]) {
+                self.bytes(&(path.len() as u64).to_le_bytes());
+                for part in path {
+                    self.text(part);
+                }
+            }
+        }
+        let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+        match self {
+            ObjectKey::Database { catalog, database } => {
+                h.bytes(b"d");
+                h.text(catalog);
+                h.path(database);
+            }
+            ObjectKey::Namespace { catalog, database } => {
+                h.bytes(b"n");
+                h.text(catalog);
+                h.path(database);
+            }
+            ObjectKey::Relation {
+                catalog,
+                database,
+                name,
+            } => {
+                h.bytes(b"r");
+                h.text(catalog);
+                h.path(database);
+                h.text(name);
+            }
+            ObjectKey::TempRelation { name } => {
+                h.bytes(b"t");
+                h.text(name);
+            }
+            ObjectKey::Constraint { relation, name } => {
+                h.bytes(b"c");
+                h.bytes(&relation.to_le_bytes());
+                h.text(name);
+            }
+            ObjectKey::Index { relation, name } => {
+                h.bytes(b"i");
+                h.bytes(&relation.to_le_bytes());
+                h.text(name);
+            }
+            ObjectKey::Default { relation, column } => {
+                h.bytes(b"a");
+                h.bytes(&relation.to_le_bytes());
+                h.bytes(&column.to_le_bytes());
+            }
+        }
+        h.0
+    }
 }
 
 impl Oids {
+    /// The OIDs that every connection of a server shares.
+    pub(crate) fn shared() -> Arc<Mutex<Oids>> {
+        Arc::new(Mutex::new(Oids::default()))
+    }
+
     fn of(&mut self, key: ObjectKey) -> u32 {
-        if self.next == 0 {
-            self.next = FIRST_OID;
-        }
         if let Some(oid) = self.by_key.get(&key) {
             return *oid;
         }
-        let oid = self.next;
-        self.next += 1;
+        let mut offset = (key.stable_hash() % u64::from(OID_RANGE)) as u32;
+        while self.by_oid.contains_key(&(FIRST_OID + offset)) {
+            offset = (offset + 1) % OID_RANGE;
+        }
+        let oid = FIRST_OID + offset;
         self.by_oid.insert(oid, key.clone());
         self.by_key.insert(key, oid);
         oid

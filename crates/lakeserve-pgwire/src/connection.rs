@@ -155,6 +155,8 @@ struct Shared {
     tls: Option<TlsAcceptor>,
     /// The connections that a cancel request may name, by process ID.
     backends: Mutex<HashMap<i32, Arc<Backend>>>,
+    /// The OIDs of the catalog's objects, the same on every connection.
+    oids: Arc<Mutex<Oids>>,
     /// When the endpoint started, in microseconds since the epoch.
     started: i64,
     /// Cancelled when the server is told to stop: connections start no more statements.
@@ -278,6 +280,7 @@ pub async fn serve(
         authenticator,
         tls,
         backends: Mutex::new(HashMap::new()),
+        oids: Oids::shared(),
         started: chrono::Utc::now().timestamp_micros(),
         stopping: shutdown.stopping.clone(),
         closing: shutdown.closing.clone(),
@@ -423,7 +426,6 @@ async fn handle(
         pid,
         backend: Arc::clone(&backend),
         settings,
-        oids: Mutex::new(Oids::default()),
         transaction: Transaction::Idle,
         wrote: false,
         savepoints: Vec::new(),
@@ -1592,7 +1594,6 @@ struct Connection {
     pid: i32,
     backend: Arc<Backend>,
     settings: Settings,
-    oids: Mutex<Oids>,
     transaction: Transaction,
     /// Whether the transaction block has run a write that committed, or may have.
     wrote: bool,
@@ -2521,7 +2522,7 @@ impl Connection {
         let ctx = self.context().await?;
         let database = self.database().await?;
         let session = self.catalog_session(database);
-        catalog::plan(sql, &ctx, session, &self.oids, given)
+        catalog::plan(sql, &ctx, session, &self.shared.oids, given)
     }
 
     /// The types of the parameters of `sql`: those the client gave, and for the others what
