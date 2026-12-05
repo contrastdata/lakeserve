@@ -21,6 +21,7 @@ use datafusion::execution::memory_pool::{
 use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
 
 use super::*;
 use crate::datasource::type_converter::iceberg_schema_to_arrow;
@@ -436,6 +437,38 @@ async fn fanout_cap_applies_within_one_batch_and_preserves_rows() {
     }
     ids.sort_unstable();
     assert_eq!(ids, (0..100).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fanout_writer_closes_files_whose_filters_the_pool_cannot_hold() {
+    // Each open file holds Bloom filters of about a mebibyte for each of two columns: sixteen
+    // partitions' files are more than the pool holds.
+    let properties = WriterProperties::builder()
+        .set_column_bloom_filter_enabled(ColumnPath::from("id"), true)
+        .set_column_bloom_filter_enabled(ColumnPath::from("name"), true)
+        .set_bloom_filter_max_ndv(1_000_000)
+        .set_bloom_filter_fpp(0.01)
+        .build();
+    let limit = 12 * 1024 * 1024;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let mut writer = writer_in(Arc::clone(&pool), properties, u64::MAX, true, true);
+    for start in (0..3200).step_by(1600) {
+        writer
+            .write(&batch(start..start + 1600, |id| (id % 16) as i32))
+            .await
+            .unwrap();
+        assert!(pool.reserved() <= limit);
+    }
+    assert_eq!(writer.stats.memory_wait, Duration::ZERO);
+    let store = Arc::clone(&writer.store);
+    let (files, stats) = writer.close().await.unwrap();
+    assert!(stats.files_closed_for_memory > 0, "{stats:?}");
+    assert_eq!(pool.reserved(), 0);
+    let probe = IcebergTableWriter {
+        store,
+        ..self::writer(u64::MAX, true, true)
+    };
+    assert_eq!(read_rows(&probe, &files).await, 3200);
 }
 
 #[tokio::test]

@@ -52,6 +52,47 @@ def test_a_wrong_value_in_any_column_is_found(column):
         model.Comparison(stamps, COLUMNS, "test").feed(bad)
 
 
+def test_a_variant_matches_whichever_way_its_dictionary_is_flagged():
+    column = model.Column("c", "variant")
+    good = batch(range(5), [3] * 5, (column,))
+    variants = good.column(2)
+    metadata = [bytes([m[0] & ~0x10]) + m[1:] for m in variants.field("metadata").to_pylist()]
+    unflagged = pa.StructArray.from_arrays([variants.field("value"), pa.array(metadata, pa.binary())],
+                                           fields=list(variants.type))
+    comparison = model.Comparison(np.full(5, 3, dtype=np.int16), (column,), "test")
+    comparison.feed(good.set_column(2, "c", unflagged))
+    assert comparison.finish() == 5
+
+
+def test_a_null_variant_may_hold_empty_children():
+    column = model.Column("c", "variant", since=5)
+    rows = batch(range(3), [3] * 3, (column,))
+    empty = pa.array([b""] * 3, pa.binary())
+    nulls = pa.StructArray.from_arrays([empty, empty], fields=list(rows.column(2).type), mask=pa.array([True] * 3))
+    comparison = model.Comparison(np.full(3, 3, dtype=np.int16), (column,), "test")
+    comparison.feed(rows.set_column(2, "c", nulls))
+    assert comparison.finish() == 3
+
+
+def test_a_deletion_vector_replaces_the_position_deletes_of_its_file(tmp_path):
+    import pyarrow.parquet as pq
+
+    def entry(content, path, records, sequence, referenced=None):
+        return md.Entry(content, path, 0, (), records, 0, sequence, None, referenced, None, "m.avro")
+
+    a, b = str(tmp_path / "a.parquet"), str(tmp_path / "b.parquet")
+    deletes = str(tmp_path / "delete.parquet")
+    pq.write_table(pa.table({"file_path": [a, a, b], "pos": [0, 1, 0]}), deletes)
+    snapshot = types.SimpleNamespace(
+        data=[entry(md.DATA, a, 10, 1), entry(md.DATA, b, 10, 1)],
+        deletes=[entry(md.POSITION_DELETES, deletes, 3, 2),
+                 entry(md.POSITION_DELETES, str(tmp_path / "dv.puffin"), 3, 3, referenced=a)])
+    metadata = md.Metadata.__new__(md.Metadata)
+    metadata.load = lambda _: snapshot
+    # The vector of `a` holds its two earlier positions and one more; `b` keeps its one.
+    assert metadata.deleted_positions(None) == 4
+
+
 def test_a_column_is_null_in_rows_written_before_it():
     column = model.Column("c", "big", since=5)
     values = column.expected(np.array([1, 2]), np.array([4, 5]))
@@ -61,9 +102,8 @@ def test_a_column_is_null_in_rows_written_before_it():
 
 
 def test_sql_replaces_the_key_and_nothing_else():
-    assert model.Column("c", "variant").sql("s.k", row="s.id") == (
-        """parse_json(concat('{"a":', CAST((s.id * 31 + 0) AS STRING), '}'))""")
-    assert model.Column("c", "big").sql("s.k", row="s.id") == "s.k * 7 + 3"
+    assert model.Column("c", "variant").sql("s.k") == """parse_json(concat('{"a":', CAST(s.k AS STRING), '}'))"""
+    assert model.Column("c", "big").sql("s.k") == "s.k * 7 + 3"
     assert model.Column("c", "ts").sql("s.k").startswith("timestamp_micros(1600000000000000 + (s.k % 500000)")
     assert model.Column("c", "struct", 0, 2).sql("k").endswith("'z', k) END")
 
@@ -111,10 +151,10 @@ def test_the_ancestors_of_a_tag_are_kept_only_while_young():
     assert md.retained(table(snapshots, refs), 1000, older_than_ms=250, retain_last=1)[0] == {4, 3, 10, 9}
 
 
-def test_a_variant_keeps_the_value_of_its_insert():
+def test_a_variant_takes_the_value_of_the_last_write():
     column = model.Column("c", "variant")
     one, other = (column.expected(np.array([5]), np.array([stamp])).to_pylist() for stamp in (1, 9))
-    assert one == other
+    assert one != other
 
 
 def test_listed_snapshots_expire_unless_a_ref_names_them():
