@@ -2067,6 +2067,14 @@ impl Connection {
             .delete_session(old)
             .await
             .map_err(|e| from_status(&Status::internal(e.to_string())))?;
+        // The old session's lease now tells that it was closed: the new one holds the new session.
+        let (_, lease) = self
+            .server()
+            .session_manager()
+            .lease_session(self.session_id.clone(), self.user.clone())
+            .await
+            .map_err(|error| session_unavailable(&error))?;
+        self.lease = lease;
         let changes = self.settings.discard_all();
         self.apply_changes(changes).await
     }
