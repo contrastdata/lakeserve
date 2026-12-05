@@ -83,6 +83,7 @@ Keys of predicate transfer.
 | `lakeserve.optimizer.predicate_transfer_max_held_bytes` | `1 GiB` (1073741824) | One process | Most bytes of rows one input holds while building its filter; past it, it passes no filter. | Internal |
 | `lakeserve.optimizer.predicate_transfer_max_bloom_bytes` | `64 MiB` (67108864) | One process | Largest Bloom filter one input passes on; past it, the filter holds only key bounds. | Internal |
 | `lakeserve.optimizer.predicate_transfer_max_eager_share` | `0.3` | One process | Largest size, as a share of the input it joins with, at which an input may run ahead to pass a filter. | Internal |
+| `lakeserve.optimizer.listed_join_scan_min_files` | `0` | One process | Fewest data files at which a scan in a read-only query of several tables reads its files as they are listed, as a single-table query does, instead of from a list chosen at planning. Such a scan starts sooner, but planning-time join pruning and reuse by files do not see it. `0` turns this off. | Internal |
 
 ### Diagnostics and failure handling
 

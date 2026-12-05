@@ -25,7 +25,9 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::runtime::JoinSet;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, ParquetSource};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource,
+};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::object_store::ObjectStore;
@@ -35,7 +37,8 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::config::ConfigNonZeroUsize;
-use datafusion_common::{DataFusionError, Result, Statistics};
+use datafusion_common::stats::Precision;
+use datafusion_common::{DataFusionError, Result, ScalarValue, Statistics};
 pub use frequencies::{ColumnFrequencies, FileRows, ValueFrequencies};
 use futures::StreamExt;
 pub(crate) use groups_memo::GroupsMemo;
@@ -105,6 +108,90 @@ pub fn parquet_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, &
 #[derive(Debug, Clone)]
 pub struct FileBounds(pub Arc<Statistics>);
 
+/// Bounds of every value of `column` in `unit`: Iceberg's file bounds, or exact statistics.
+pub fn unit_bounds(unit: &PartitionedFile, column: usize) -> Option<(&ScalarValue, &ScalarValue)> {
+    if let Some(FileBounds(statistics)) = unit.extensions.get::<FileBounds>() {
+        let column = statistics.column_statistics.get(column)?;
+        return Some((column.min_value.get_value()?, column.max_value.get_value()?));
+    }
+    let column = unit.statistics.as_deref()?.column_statistics.get(column)?;
+    match (&column.min_value, &column.max_value) {
+        (Precision::Exact(min), Precision::Exact(max)) => Some((min, max)),
+        _ => None,
+    }
+}
+
+/// Whether the bounds of `column` of `units` can tell some units from others: some unit's range
+/// is narrower than nine tenths of the range of all of them (or, for values without a distance,
+/// narrower at all). Units that each span the whole range hold any key a build within the range
+/// may have: a key set rules none out, and evaluating the build first would be work for nothing.
+pub fn bounds_tell_units_apart(units: &[&PartitionedFile], column: usize) -> bool {
+    let bounds: Vec<(&ScalarValue, &ScalarValue)> = units
+        .iter()
+        .filter_map(|unit| unit_bounds(unit, column))
+        .filter(|(lo, hi)| !lo.is_null() && !hi.is_null())
+        .collect();
+    let mut lowest: Option<&ScalarValue> = None;
+    let mut highest: Option<&ScalarValue> = None;
+    for (lo, hi) in &bounds {
+        if lowest.is_none_or(|l| (*lo).partial_cmp(l).is_some_and(|o| o.is_lt())) {
+            lowest = Some(lo);
+        }
+        if highest.is_none_or(|h| (*hi).partial_cmp(h).is_some_and(|o| o.is_gt())) {
+            highest = Some(hi);
+        }
+    }
+    let (Some(lowest), Some(highest)) = (lowest, highest) else {
+        return false;
+    };
+    let whole = highest.distance(lowest);
+    bounds
+        .iter()
+        .any(|(lo, hi)| match (whole, hi.distance(lo)) {
+            (Some(whole), Some(width)) => (width as u128) * 10 < (whole as u128) * 9,
+            _ => {
+                lo.partial_cmp(&lowest).is_some_and(|o| o.is_gt())
+                    || hi.partial_cmp(&highest).is_some_and(|o| o.is_lt())
+            }
+        })
+}
+
+/// The rows of a Parquet data page as writers cut pages by default: the page row count limit of
+/// parquet-java (and so Iceberg's and Spark's writers) and of arrow-rs.
+const PAGE_ROWS: u128 = 20_000;
+
+/// The rows of `unit`, from Iceberg's file statistics or its own.
+fn unit_rows(unit: &PartitionedFile) -> Option<usize> {
+    if let Some(FileBounds(statistics)) = unit.extensions.get::<FileBounds>() {
+        return statistics.num_rows.get_value().copied();
+    }
+    unit.statistics.as_deref()?.num_rows.get_value().copied()
+}
+
+/// The fewest values of `column` that the bounds of a page of some unit of `units` likely span,
+/// as [`KeySummary`](datafusion_common::key_summary::KeySummary) counts gaps: each unit's range
+/// shared evenly by its pages of [`PAGE_ROWS`] rows, at least one value. A page
+/// fits only in a gap between the keys of a join at least as wide as its range, so a summary of
+/// the keys that keeps narrower gaps prunes no more. Units without bounds, which nothing prunes,
+/// do not count; `None` if a unit with bounds has no rows known or its values have no distance
+/// (strings), or no unit has bounds.
+pub fn narrowest_page_span(units: &[&PartitionedFile], column: usize) -> Option<u64> {
+    let mut narrowest: Option<u128> = None;
+    for unit in units {
+        let Some((lo, hi)) = unit_bounds(unit, column) else {
+            continue;
+        };
+        if lo.is_null() || hi.is_null() {
+            continue;
+        }
+        let values = datafusion_common::key_summary::ordinal_distance(lo, hi)?.saturating_add(1);
+        let rows = u128::try_from(unit_rows(unit)?).ok()?.max(1);
+        let span = (values.saturating_mul(PAGE_ROWS.min(rows)) / rows).max(1);
+        narrowest = Some(narrowest.map_or(span, |narrowest| narrowest.min(span)));
+    }
+    narrowest.map(|span| u64::try_from(span).unwrap_or(u64::MAX))
+}
+
 /// The statistics of a row group that a scan reads as a file range of its own, for estimates:
 /// its rows, and the bounds of the file it is part of. The range has no file statistics, with
 /// which the Parquet reader would prune it again by the bounds planning pruned the file by.
@@ -149,6 +236,37 @@ impl FileFieldIds {
 /// gives such a unit no statistics.
 #[derive(Debug, Clone, Copy)]
 pub struct StatisticsForBounds;
+
+/// `plan`, a Parquet scan that prunes by bounds as files open, as one that does not: its source
+/// without [`ParquetSource::with_statistics_bounds`], and its units cut from files without the
+/// statistics they carry only for it ([`StatisticsForBounds`]). `None` for any other plan.
+pub fn without_statistics_bounds(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    let (config, source) = parquet_scan(plan)?;
+    if !source.statistics_bounds() {
+        return None;
+    }
+    let groups = config
+        .file_groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|unit| {
+                    let mut unit = unit.clone();
+                    if unit.extensions.get::<StatisticsForBounds>().is_some() {
+                        unit.statistics = None;
+                    }
+                    unit
+                })
+                .collect()
+        })
+        .collect();
+    let config = FileScanConfigBuilder::from(config.clone())
+        .with_source(Arc::new(source.clone().with_statistics_bounds(false)))
+        .with_file_groups(groups)
+        .build();
+    Some(DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>)
+}
 
 /// The row groups of a file, attached by planning so that splits follow row-group boundaries.
 #[derive(Debug)]
@@ -270,6 +388,7 @@ pub async fn plan_parquet_files(
         ),
         field_id_schema,
         index_hints,
+        page_index: false,
     });
     let mut plans = match limited {
         true => planner.plan_limited(&files, concurrency).await?,
@@ -298,13 +417,14 @@ pub struct ArrivingFilePlanner {
 
 impl ArrivingFilePlanner {
     /// A planner of files of `store` that keeps their footers in `metadata_cache`, where the
-    /// scan's readers find them; with `field_id_schema`, the scan's file schema, it attaches the
-    /// row groups of each file.
+    /// scan's readers find them, with their page indexes if `page_index`; with
+    /// `field_id_schema`, the scan's file schema, it attaches the row groups of each file.
     pub fn new(
         store: Arc<dyn ObjectStore>,
         metadata_cache: Arc<FileMetadataCache>,
         metadata_size_hint: Option<usize>,
         field_id_schema: Option<SchemaRef>,
+        page_index: bool,
     ) -> Self {
         Self {
             planner: FilePlanner {
@@ -322,6 +442,7 @@ impl ArrivingFilePlanner {
                 ),
                 field_id_schema,
                 index_hints: IndexHints::Absent,
+                page_index,
             },
         }
     }
@@ -511,6 +632,10 @@ struct FilePlanner {
     /// The top-level column names of `field_id_schema`, which the files' row groups share.
     schema_columns: Arc<[String]>,
     index_hints: IndexHints,
+    /// Whether planning reads each file's page index with its footer, for a scan that prunes
+    /// pages by it: the scan then finds both cached, rather than read the index as it opens
+    /// the file.
+    page_index: bool,
 }
 
 impl FilePlanner {
@@ -609,7 +734,8 @@ impl FilePlanner {
 
     async fn plan_file(&self, file: &PartitionedFile) -> Result<FilePlan> {
         // Failure to read an optional index still permits planning.
-        let indexed = self.index_hints == IndexHints::Read && file.metadata_size_hint.is_some();
+        let indexed = self.page_index
+            || (self.index_hints == IndexHints::Read && file.metadata_size_hint.is_some());
         let metadata = if indexed {
             match self.metadata(file, PageIndexPolicy::Optional).await {
                 Ok(metadata) => metadata,
