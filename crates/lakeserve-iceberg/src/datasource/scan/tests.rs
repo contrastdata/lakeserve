@@ -733,7 +733,7 @@ async fn required_input_file_metadata_preserves_scans_and_source_refinements() -
             required.schema().as_ref(),
             &source.scan().schema().project(&projection)?
         );
-        // Synthetic constants have non-nullable literal fields rather than file field IDs.
+        // Synthetic constants have non-nullable literal fields, with the scan's field IDs.
         let constant_schema = ArrowSchema::new(
             projection
                 .iter()
@@ -745,6 +745,7 @@ async fn required_input_file_metadata_preserves_scans_and_source_refinements() -
                         field.data_type().clone(),
                         false,
                     )
+                    .with_metadata(field.metadata().clone())
                 })
                 .collect::<Vec<_>>(),
         );
