@@ -672,6 +672,60 @@ async fn sizes_and_groups_follow_the_options() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn small_target_files_of_an_unpartitioned_table_reach_their_size() -> Result<()> {
+    const TARGET: i64 = 256 << 10;
+    let shape = Shape {
+        version: 2,
+        partitioned: false,
+        deletes: Deletes::None,
+    };
+    let tables = shape.table().await?;
+    // More cores than writers, which could otherwise share the encoding of each file.
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .options_mut()
+        .execution
+        .target_partitions = 8;
+    // Hex digits and repeated text: values that compress to about a half.
+    tables
+        .sql(
+            "INSERT INTO t SELECT id, 0, concat(cast(id AS STRING), ':', \
+             sha2(cast(id AS STRING), 256), repeat('ab c d e f/z ', 6)) FROM range(0, 60000)",
+        )
+        .await?;
+    let before = content(&tables).await?;
+    rewrite(
+        &tables,
+        &format!(
+            ", options => map('target-file-size-bytes', '{TARGET}', 'rewrite-all', 'true', \
+             'max-concurrent-file-group-rewrites', '1')"
+        ),
+    )
+    .await?;
+    let mut sizes = data_files(&tables)
+        .await?
+        .iter()
+        .map(|file| file.size)
+        .collect::<Vec<_>>();
+    sizes.sort_unstable();
+    assert!(sizes.len() > 2, "{sizes:?}");
+    // All but the last file, which holds what is left.
+    assert!(
+        sizes[1..].iter().all(|size| *size >= TARGET * 3 / 4),
+        "{sizes:?}"
+    );
+    assert!(
+        sizes.iter().all(|size| *size <= TARGET * 3 / 2),
+        "{sizes:?}"
+    );
+    assert_eq!(content(&tables).await?, before);
+    Ok(())
+}
+
 /// The partitions of the data files of the current snapshot of `t`, one for each file.
 async fn file_partitions(tables: &Tables) -> Result<Vec<String>> {
     sorted(
