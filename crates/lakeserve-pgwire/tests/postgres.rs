@@ -3798,6 +3798,35 @@ fn casts_to_text_write_postgresql_s_text_after_discard_all() {
 }
 
 #[test]
+fn expressions_of_the_catalog_are_pg_node_trees_that_pg_get_expr_reads() {
+    with_client(|client| async move {
+        client
+            .batch_execute("CREATE TABLE described (id BIGINT NOT NULL, note STRING)")
+            .await
+            .unwrap();
+        // psql 16's `\d+` reads the publications of a table so.
+        let publications = "SELECT pubname, NULL, NULL FROM pg_catalog.pg_publication p \
+             JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid \
+             JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid \
+             WHERE pc.oid = 'described'::regclass \
+             AND pg_catalog.pg_relation_is_publishable('described'::regclass) \
+             UNION SELECT pubname, pg_get_expr(pr.prqual, c.oid), NULL \
+             FROM pg_catalog.pg_publication p \
+             JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid \
+             JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid \
+             WHERE pr.prrelid = 'described'::regclass ORDER BY 1";
+        assert_eq!(simple_rows(&client, publications).await.len(), 0);
+        for sql in [
+            "SELECT pg_get_expr(proargdefaults, 0), pg_get_expr(prosqlbody, 0) FROM pg_proc",
+            "SELECT pg_get_expr(tgqual, tgrelid) FROM pg_trigger",
+            "SELECT pg_get_expr(stxexprs, stxrelid) FROM pg_statistic_ext",
+        ] {
+            simple_rows(&client, sql).await;
+        }
+    });
+}
+
+#[test]
 fn close_all_closes_the_portals_of_the_extended_protocol() {
     with_server_raw(|mut raw| async move {
         raw.query("BEGIN").await;

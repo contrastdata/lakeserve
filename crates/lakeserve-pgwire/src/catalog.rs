@@ -2037,7 +2037,7 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
             "name text, setting text, unit text, category text, short_desc text, extra_desc text, context text, vartype text, source text, min_val text, max_val text, enumvals text[], boot_val text, reset_val text, sourcefile text, sourceline int4, pending_restart bool"
         }
         ("pg_catalog", "pg_proc") => {
-            "oid oid, proname name, pronamespace oid, proowner oid, prolang oid, procost float4, prorows float4, provariadic oid, prosupport regproc, prokind char, prosecdef bool, proleakproof bool, proisstrict bool, proretset bool, provolatile char, proparallel char, pronargs int2, pronargdefaults int2, prorettype oid, proargtypes oidvector, proallargtypes oid[], proargmodes char[], proargnames text[], proargdefaults text, protrftypes oid[], prosrc text, probin text, prosqlbody text, proconfig text[], proacl text[]"
+            "oid oid, proname name, pronamespace oid, proowner oid, prolang oid, procost float4, prorows float4, provariadic oid, prosupport regproc, prokind char, prosecdef bool, proleakproof bool, proisstrict bool, proretset bool, provolatile char, proparallel char, pronargs int2, pronargdefaults int2, prorettype oid, proargtypes oidvector, proallargtypes oid[], proargmodes char[], proargnames text[], proargdefaults pg_node_tree, protrftypes oid[], prosrc text, probin text, prosqlbody pg_node_tree, proconfig text[], proacl text[]"
         }
         ("pg_catalog", "pg_tables") => {
             "schemaname name, tablename name, tableowner name, tablespace name, hasindexes bool, hasrules bool, hastriggers bool, rowsecurity bool"
@@ -2061,7 +2061,7 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
             "inhrelid oid, inhparent oid, inhseqno int4, inhdetachpending bool"
         }
         ("pg_catalog", "pg_trigger") => {
-            "oid oid, tgrelid oid, tgparentid oid, tgname name, tgfoid oid, tgtype int2, tgenabled char, tgisinternal bool, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, tgdeferrable bool, tginitdeferred bool, tgnargs int2, tgattr int2vector, tgargs text, tgqual text, tgoldtable name, tgnewtable name"
+            "oid oid, tgrelid oid, tgparentid oid, tgname name, tgfoid oid, tgtype int2, tgenabled char, tgisinternal bool, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, tgdeferrable bool, tginitdeferred bool, tgnargs int2, tgattr int2vector, tgargs text, tgqual pg_node_tree, tgoldtable name, tgnewtable name"
         }
         ("pg_catalog", "pg_policy") => {
             "oid oid, polname name, polrelid oid, polcmd char, polpermissive bool, polroles oid[], polqual pg_node_tree, polwithcheck pg_node_tree"
@@ -2070,13 +2070,13 @@ fn table_spec(schema: &str, name: &str) -> Option<&'static str> {
             "schemaname name, tablename name, policyname name, permissive text, roles name[], cmd text, qual text, with_check text"
         }
         ("pg_catalog", "pg_statistic_ext") => {
-            "oid oid, stxrelid oid, stxname name, stxnamespace oid, stxowner oid, stxstattarget int4, stxkeys int2vector, stxkind char[], stxexprs text"
+            "oid oid, stxrelid oid, stxname name, stxnamespace oid, stxowner oid, stxstattarget int4, stxkeys int2vector, stxkind char[], stxexprs pg_node_tree"
         }
         ("pg_catalog", "pg_publication") => {
             "oid oid, pubname name, pubowner oid, puballtables bool, pubinsert bool, pubupdate bool, pubdelete bool, pubtruncate bool, pubviaroot bool"
         }
         ("pg_catalog", "pg_publication_rel") => {
-            "oid oid, prpubid oid, prrelid oid, prqual text, prattrs int2[]"
+            "oid oid, prpubid oid, prrelid oid, prqual pg_node_tree, prattrs int2[]"
         }
         ("pg_catalog", "pg_publication_namespace") => "oid oid, pnpubid oid, pnnspid oid",
         ("pg_catalog", "pg_publication_tables") => {
