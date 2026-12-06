@@ -291,6 +291,10 @@ message RuntimeFilterBuild {
   // The producers apply the filter in their scans (`RuntimeFilterUse.scan_filter`), which test
   // the summaries of its keys against their row groups: the build summarizes its keys.
   bool summarize = 10;
+  // The narrowest gap between keys that the summaries of each key column leave out, as the
+  // join's `key_summary_min_gaps`: the values the narrowest page of the probe side's scans
+  // spans. None (or 0) for none.
+  repeated uint64 summary_min_gaps = 11;
 }
 
 // A runtime filter the producers of `exchange` apply once the parts of all its `owners` have
@@ -323,6 +327,10 @@ message RuntimeFilterPart {
   uint32 filter = 8;
   uint32 chunk = 9;
   uint32 chunks = 10;
+  // The summaries of the owner's keys, one per key column (empty bytes for a column it did not
+  // summarize), as `KeySummary::to_bytes` writes them: in chunk 0 of a filter whose build
+  // summarizes its keys (`RuntimeFilterBuild.summarize`), none otherwise.
+  repeated bytes summaries = 11;
 }
 
 message ShuffleStage {
