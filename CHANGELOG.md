@@ -63,6 +63,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A hash join whose build side holds more distinct keys than an IN list does
+  (`optimizer.hash_join_inlist_pushdown_max_distinct_values`, 150) again skips the files, row
+  groups and pages of its probe side whose range of the join key holds none of those keys. The
+  Bloom filter it passes to the scan carries its own check of the build side, which the scan took
+  for a second join key, so it skipped nothing and read every row group. A table sorted by date,
+  joined to the dates of one month in each year, now reads the row groups of those dates: 443 of
+  3,000 at TPC-DS SF=1000, 2.0 GB instead of 13.6 GB. With
+  `optimizer.hash_join_key_summary_pushdown`, a join's key summaries also skip the row groups whose
+  join key is all NULL.
 - An aggregate over joins whose argument divides by a constant of at least 1, as TPC-DS q04's
   `sum((ss_ext_list_price - ss_ext_wholesale_cost - ss_ext_discount_amt + ss_ext_sales_price) / 2)`
   does, is computed in part below the joins, as one of sums, differences and products of decimals
