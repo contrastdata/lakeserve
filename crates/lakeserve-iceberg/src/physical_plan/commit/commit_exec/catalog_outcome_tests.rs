@@ -89,9 +89,12 @@ struct RefusingCatalog {
     metadata_location: String,
     /// When set, apply the pointer update before refusing its replay.
     published: Option<Arc<Mutex<Option<String>>>>,
+    update_outcome_unknown: bool,
+    initializes: bool,
     after_refusal: [AfterRefusal; 2],
     reads_after_refusal: AtomicUsize,
     attempts: AtomicUsize,
+    parents: Option<Arc<Mutex<Vec<i64>>>>,
 }
 
 impl RefusingCatalog {
@@ -99,6 +102,8 @@ impl RefusingCatalog {
         let answer = if self.attempts.load(Ordering::SeqCst) > 0 {
             let read = self.reads_after_refusal.fetch_add(1, Ordering::SeqCst);
             self.after_refusal[read.min(1)]
+        } else if self.initializes {
+            AfterRefusal::AnswersWithoutLocation
         } else {
             AfterRefusal::Answers
         };
@@ -227,14 +232,28 @@ impl CatalogProvider for RefusingCatalog {
         _table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
+        let AlterTableOptions::SetTableProperties { properties } = options else {
+            unreachable!()
+        };
+        let location = crate::lake_source::metadata_location_from_properties(&properties)
+            .expect("metadata pointer update");
+        if let Some(parents) = &self.parents {
+            let path = crate::table::metadata_loader::metadata_location_to_object_path(&location)
+                .expect("updated metadata path");
+            let bytes =
+                crate::table::metadata_loader::load_metadata_file_bytes(&self.store, path.as_ref())
+                    .await
+                    .expect("updated metadata");
+            let metadata = TableMetadata::from_json(&bytes).expect("updated metadata JSON");
+            if let Some(parent) = metadata
+                .current_snapshot()
+                .and_then(|snapshot| snapshot.parent_snapshot_id())
+            {
+                parents.lock().expect("attempted parents").push(parent);
+            }
+        }
         if let Some(published) = &self.published {
-            let AlterTableOptions::SetTableProperties { properties } = options else {
-                unreachable!()
-            };
-            *published.lock().expect("published pointer") = Some(
-                crate::lake_source::metadata_location_from_properties(&properties)
-                    .expect("metadata pointer update"),
-            );
+            *published.lock().expect("published pointer") = Some(location);
         }
         self.attempts.fetch_add(1, Ordering::SeqCst);
         if self.after_refusal[0] == AfterRefusal::RemovedMetadata {
@@ -247,17 +266,31 @@ impl CatalogProvider for RefusingCatalog {
                 .await
                 .expect("remove current metadata");
         }
-        Err(CatalogError::Conflict(
-            "the metadata location moved".to_string(),
-        ))
+        Err(if self.update_outcome_unknown {
+            CatalogError::CommitStateUnknown(
+                "the metadata update did not answer".to_string().into(),
+            )
+        } else {
+            CatalogError::Conflict("the metadata location moved".to_string())
+        })
     }
 
     async fn commit_lakehouse_table(
         &self,
         _database: &Namespace,
         _table: &str,
-        _request: LakehouseCommitRequest,
+        request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
+        if let Some(parents) = &self.parents {
+            for update in request.updates {
+                if let crate::spec::catalog::TableUpdate::AddSnapshot { snapshot } =
+                    serde_json::from_value(update).expect("catalog update")
+                    && let Some(parent) = snapshot.parent_snapshot_id()
+                {
+                    parents.lock().expect("attempted parents").push(parent);
+                }
+            }
+        }
         self.attempts.fetch_add(1, Ordering::SeqCst);
         Ok(LakehouseCommitOutcome::RetryableConflict {
             message: "the table changed".to_string(),
@@ -299,6 +332,9 @@ struct Fixture {
     metadata: TableMetadata,
     properties: Vec<(String, String)>,
     published: Option<Arc<Mutex<Option<String>>>>,
+    update_outcome_unknown: bool,
+    initializes: bool,
+    parents: Option<Arc<Mutex<Vec<i64>>>>,
 }
 
 /// The table, which has a current snapshot if `with_snapshot`, and retries a commit `retries`
@@ -391,6 +427,9 @@ async fn table_with_properties(with_snapshot: bool, properties: Vec<(String, Str
         metadata,
         properties,
         published: None,
+        update_outcome_unknown: false,
+        initializes: false,
+        parents: None,
     }
 }
 
@@ -461,13 +500,21 @@ async fn refused_write(
     lakehouse_table: LakehouseExecutionContext,
     staged: bool,
 ) -> (bool, Option<DataFusionError>, usize) {
+    let schema = if fixture.initializes {
+        fixture.metadata.current_schema().cloned()
+    } else {
+        None
+    };
     let catalog = Arc::new(RefusingCatalog {
         store: Arc::clone(&fixture.store),
         metadata_location: fixture.metadata_location,
         published: fixture.published,
+        update_outcome_unknown: fixture.update_outcome_unknown,
+        initializes: fixture.initializes,
         after_refusal,
         reads_after_refusal: AtomicUsize::new(0),
         attempts: AtomicUsize::new(0),
+        parents: fixture.parents,
     });
     let manager = CatalogManager::try_new(CatalogManagerOptions {
         catalogs: HashMap::from([(
@@ -496,6 +543,7 @@ async fn refused_write(
                 table_uri: TABLE.to_string(),
                 row_count: 1,
                 table_properties: fixture.properties,
+                schema,
                 writer_partitions: 1,
                 writer_id: "test".into(),
                 writer_partition: 0,
@@ -677,8 +725,7 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                             } else {
                                 1
                             };
-                            let unknown = answer != AfterRefusal::Answers
-                                && (retries > 0 || answer != AfterRefusal::NotFound);
+                            let unknown = !answer.tells();
                             let actual = (
                                 attempts,
                                 kept,
@@ -713,8 +760,7 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                     } else {
                         1
                     };
-                    let unknown = !outcome_answer.tells()
-                        && (!retries || retry_answer != AfterRefusal::Answers);
+                    let unknown = !outcome_answer.tells() && (!retries || !retry_answer.tells());
                     let actual = (
                         attempts,
                         kept,
@@ -750,7 +796,16 @@ async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() 
             CommitAuthority::Filesystem,
         ),
     ] {
-        for gzip in [false, true] {
+        for (gzip, initializes, update_outcome_unknown) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
             for retries in [0, 1] {
                 for answer in [
                     AfterRefusal::Answers,
@@ -770,7 +825,11 @@ async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() 
                         ));
                     }
                     let mut fixture = table_with_properties(false, properties).await;
+                    if initializes {
+                        fixture.initializes = true;
+                    }
                     fixture.published = Some(Arc::clone(&published));
+                    fixture.update_outcome_unknown = update_outcome_unknown;
                     let store = Arc::clone(&fixture.store);
                     let (kept, error, attempts) = refused_write(
                         fixture,
@@ -821,7 +880,7 @@ async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() 
                                 error.as_ref().is_some_and(may_have_committed)
                             },
                         "committed first-snapshot CAS must succeed or report unknown: {commit:?}, \
-                 gzip: {gzip}, retries: {retries}, {answer:?}, attempts: {attempts}, kept: {kept}, error: {error:?}"
+                 initializes: {initializes}, update outcome unknown: {update_outcome_unknown}, gzip: {gzip}, retries: {retries}, {answer:?}, attempts: {attempts}, kept: {kept}, error: {error:?}"
                     );
                 }
             }
@@ -829,55 +888,136 @@ async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() 
     }
 }
 
-/// Local commit overhead when a first-snapshot pointer swap exhausts its retries.
-/// Run with `cargo test --profile fast-release -p lakeserve-iceberg
-/// first_snapshot_cas_conflict_benchmark -- --ignored --nocapture --test-threads=1`.
-/// `COMMIT_BENCH_DEFAULTS=1` uses default retries and backoff (one commit); otherwise it
-/// measures 100 commits with retries disabled. `COMMIT_BENCH_GZIP=1` selects gzip
-/// metadata, and `COMMIT_BENCH_LEGACY=1` selects legacy managed-table CAS.
 #[tokio::test]
-#[ignore = "local commit benchmark"]
-#[expect(clippy::print_stdout)]
-async fn first_snapshot_cas_conflict_benchmark() {
-    let defaults = std::env::var("COMMIT_BENCH_DEFAULTS").is_ok_and(|value| value == "1");
-    let iterations = if defaults { 1 } else { 100 };
-    let mut elapsed = std::time::Duration::ZERO;
-    for _ in 0..iterations {
-        let mut properties = if defaults {
-            vec![("format-version".to_string(), "2".to_string())]
-        } else {
-            table_properties(0)
-        };
-        if std::env::var("COMMIT_BENCH_GZIP").is_ok_and(|value| value == "1") {
-            properties.push((
-                "write.metadata.compression-codec".to_string(),
-                "gzip".to_string(),
-            ));
-        }
-        let fixture = table_with_properties(false, properties).await;
-        let legacy = std::env::var("COMMIT_BENCH_LEGACY").is_ok_and(|value| value == "1");
-        let start = std::time::Instant::now();
-        let context = if legacy {
-            lakehouse_table(
-                MetadataPointerAuthority::StorageDiscovery,
-                CommitAuthority::Filesystem,
+async fn a_catalog_retry_never_uses_an_unreferenced_storage_snapshot() {
+    for (pointer, commit) in [
+        (
+            MetadataPointerAuthority::IcebergRest,
+            CommitAuthority::IcebergRestCommit,
+        ),
+        (
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+        (
+            MetadataPointerAuthority::VersionedCatalog,
+            CommitAuthority::VersionedCatalogCommit,
+        ),
+        (
+            MetadataPointerAuthority::StorageDiscovery,
+            CommitAuthority::Filesystem,
+        ),
+    ] {
+        // m1 is the catalog's snapshot 17. m2 is a later, unreferenced object in storage,
+        // holding snapshot 42, which must never become the parent of this write.
+        let mut fixture = table(true, 1).await;
+        let parents = Arc::new(Mutex::new(Vec::new()));
+        fixture.parents = Some(Arc::clone(&parents));
+        let mut unreferenced = fixture.metadata.clone();
+        unreferenced.snapshots[0].snapshot_id = 42;
+        unreferenced.current_snapshot_id = Some(42);
+        unreferenced
+            .refs
+            .get_mut(MAIN_BRANCH)
+            .expect("main")
+            .snapshot_id = 42;
+        unreferenced.snapshot_log[0].snapshot_id = 42;
+        fixture
+            .store
+            .put(
+                &Path::from("table/metadata/v2.metadata.json"),
+                PutPayload::from(unreferenced.to_json().expect("m2 metadata")),
             )
-        } else {
+            .await
+            .expect("unreferenced storage metadata");
+        let (kept, error, attempts) = refused_write(
+            fixture,
+            [AfterRefusal::Answers, AfterRefusal::AnswersWithoutLocation],
+            lakehouse_table(pointer, commit),
+            false,
+        )
+        .await;
+        assert!(
+            attempts == 1
+                && !kept
+                && error.as_ref().is_some_and(|e| !may_have_committed(e))
+                && *parents.lock().expect("attempted parents") == vec![17],
+            "catalog retry must not submit storage snapshot 42: {commit:?}, attempts: {attempts}, \
+             kept: {kept}, error: {error:?}, parents: {:?}",
+            *parents.lock().expect("attempted parents"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_pointer_initialization_distinguishes_absence_from_unreadability() {
+    for (pointer, commit) in [
+        (
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+        (
+            MetadataPointerAuthority::StorageDiscovery,
+            CommitAuthority::Filesystem,
+        ),
+    ] {
+        for (retries, gzip) in [(0, false), (1, false), (0, true), (1, true)] {
+            for answer in AFTER_REFUSAL {
+                let mut properties = table_properties(retries);
+                if gzip {
+                    properties.push((
+                        "write.metadata.compression-codec".to_string(),
+                        "gzip".to_string(),
+                    ));
+                }
+                let mut fixture = table_with_properties(false, properties).await;
+                fixture.initializes = true;
+                let (kept, error, attempts) = refused_write(
+                    fixture,
+                    [answer; 2],
+                    lakehouse_table(pointer, commit),
+                    false,
+                )
+                .await;
+                let unknown = !answer.tells();
+                assert!(
+                    attempts == 1
+                        && kept
+                        && error
+                            .as_ref()
+                            .is_some_and(|error| may_have_committed(error) == unknown),
+                    "refused pointer initialization must distinguish absent and unreadable tables: \
+                     {commit:?}, gzip: {gzip}, retries: {retries}, {answer:?}, attempts: {attempts}, kept: {kept}, error: {error:?}",
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_first_snapshot_cas_keeps_its_error_when_the_snapshot_is_absent() {
+    for initializes in [false, true] {
+        let mut fixture = table(false, 0).await;
+        fixture.initializes = initializes;
+        fixture.update_outcome_unknown = true;
+        let (kept, error, attempts) = refused_write(
+            fixture,
+            [AfterRefusal::Answers; 2],
             lakehouse_table(
                 MetadataPointerAuthority::CatalogPropertyCas,
                 CommitAuthority::IcebergMetadataLocationCas,
-            )
-        };
-        let result = refused_write(fixture, [AfterRefusal::Answers; 2], context, false).await;
-        elapsed += start.elapsed();
-        let (kept, error, attempts) = std::hint::black_box(result);
-        assert!(kept && error.is_some() && attempts == if defaults { 5 } else { 1 });
+            ),
+            false,
+        )
+        .await;
+        assert!(
+            kept && attempts == 1
+                && error.as_ref().is_some_and(|error| may_have_committed(error)
+                    && error
+                        .to_string()
+                        .contains("the metadata update did not answer")),
+            "an unresolved update must preserve the catalog's unknown error: \
+             initializes: {initializes}, attempts: {attempts}, kept: {kept}, error: {error:?}",
+        );
     }
-    println!(
-        "{}",
-        serde_json::json!({
-            "iterations": iterations,
-            "ns_per_commit": elapsed.as_nanos() as f64 / f64::from(iterations),
-        })
-    );
 }

@@ -418,8 +418,11 @@ impl IcebergCommitExec {
         context: &Arc<TaskContext>,
         catalog_table: &[String],
     ) -> Result<Option<String>> {
-        IcebergCatalogCommitCoordinator::load_metadata_location(context.as_ref(), catalog_table)
-            .await
+        IcebergCatalogCommitCoordinator::load_current_metadata_location(
+            context.as_ref(),
+            catalog_table,
+        )
+        .await
     }
 
     async fn try_commit_to_catalog(
@@ -1165,14 +1168,31 @@ impl ExecutionPlan for IcebergCommitExec {
                         &new_metadata_location,
                         &bootstrap_result.metadata_json,
                     );
-                    Self::update_catalog_metadata_location(
+                    match Self::update_catalog_metadata_location(
                         &context,
                         catalog_table,
                         &commit_info.table_properties,
                         None,
                         &new_metadata_location,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(error) if is_catalog_conflict(&error) || is_commit_state_unknown(&error) => {
+                            return match Self::commit_outcome(&context, catalog_table, &object_store, snapshot_id).await {
+                                Some(true) => {
+                                    statement.keep_all();
+                                    commit_output_batch(schema, &output, commit_info.row_count)
+                                }
+                                Some(false) => Err(error),
+                                None => Err(commit_state_unknown_error(
+                                    "the catalog refused the metadata location initialization",
+                                    Some(&error),
+                                )),
+                            };
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else if catalog_commit_mode.uses_catalog_commit() {
                     return Err(DataFusionError::Plan(
                         "missing Iceberg metadata for catalog-authoritative table".to_string(),
@@ -1222,9 +1242,14 @@ impl ExecutionPlan for IcebergCommitExec {
                     let catalog_metadata_location = if first_attempt {
                         catalog_metadata_location.clone()
                     } else if let Some(catalog_table) = catalog_metadata_table {
+                        let location = Self::load_catalog_metadata_location(&context, catalog_table).await?;
+                        if location.is_none() {
+                            // Only NotFound means the table is gone, rather than unreadable.
+                            return Ok(None);
+                        }
                         resolve_iceberg_metadata_location(
                             commit_info.lakehouse_table.as_ref(),
-                            Self::load_catalog_metadata_location(&context, catalog_table).await?,
+                            location,
                             true,
                         )?
                     } else {
@@ -1240,11 +1265,15 @@ impl ExecutionPlan for IcebergCommitExec {
                     let bytes = load_metadata_file_bytes(&object_store, &latest_meta).await?;
                     let table_meta = TableMetadata::from_json(&bytes)
                         .map_err(external_error)?;
-                    Ok::<_, DataFusionError>((catalog_metadata_location, latest_meta, table_meta))
+                    Ok::<_, DataFusionError>(Some((catalog_metadata_location, latest_meta, table_meta)))
                 }
                 .await;
                 let (catalog_metadata_location, latest_meta, mut table_meta) = match read {
-                    Ok(read) => read,
+                    Ok(Some(read)) => read,
+                    Ok(None) => {
+                        statement.publication_did_not_happen();
+                        return plan_err!("catalog-authoritative Iceberg table no longer exists");
+                    }
                     // The write may have been committed: the error must say so.
                     Err(error) if previous_outcome_unknown => {
                         return Err(commit_state_unknown_error(
@@ -1545,32 +1574,32 @@ impl ExecutionPlan for IcebergCommitExec {
                         .await
                         {
                             Ok(()) => {}
-                            Err(error) if is_catalog_conflict(&error) => {
-                                log::warn!("Iceberg metadata location update conflict: {error}");
-                                if !attempts.retry().await {
-                                    return match Self::commit_outcome(
-                                        &context,
-                                        catalog_table,
-                                        &object_store,
-                                        snapshot_id,
-                                    )
-                                    .await
-                                    {
-                                        Some(true) => {
-                                            statement.keep_all();
-                                            commit_output_batch(schema, &output, commit_info.row_count)
-                                        }
-                                        Some(false) => Err(commit_conflict_error(attempts)),
-                                        None => Err(commit_state_unknown_error(
-                                            "the catalog refused the metadata location update",
-                                            Some(&error),
-                                        )),
-                                    };
+                            Err(error) if is_catalog_conflict(&error) || is_commit_state_unknown(&error) => {
+                                if is_catalog_conflict(&error) && attempts.retry().await {
+                                    // The swap may have taken effect. Resolve it on the next
+                                    // authoritative read, without an extra outcome lookup.
+                                    last_outcome_unknown = true;
+                                    continue;
                                 }
-                                // The pointer swap may have taken effect. Let the next read
-                                // resolve it, or report an unknown outcome if that read fails.
-                                last_outcome_unknown = true;
-                                continue;
+                                return match Self::commit_outcome(
+                                    &context,
+                                    catalog_table,
+                                    &object_store,
+                                    snapshot_id,
+                                )
+                                .await
+                                {
+                                    Some(true) => {
+                                        statement.keep_all();
+                                        commit_output_batch(schema, &output, commit_info.row_count)
+                                    }
+                                    Some(false) if is_catalog_conflict(&error) => Err(commit_conflict_error(attempts)),
+                                    Some(false) => Err(error),
+                                    None => Err(commit_state_unknown_error(
+                                        "the catalog refused the metadata location update",
+                                        Some(&error),
+                                    )),
+                                };
                             }
                             Err(error) => return Err(error),
                         }
