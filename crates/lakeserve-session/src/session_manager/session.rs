@@ -100,7 +100,7 @@ impl ServerSessions {
     }
 
     /// The running session that has been idle the longest, if it has been idle for
-    /// [`EVICTABLE_AFTER_IDLE`] and has no operation running.
+    /// [`EVICTABLE_AFTER_IDLE`], has no operation running and is not leased.
     fn evictable(&self) -> Option<&str> {
         self.running
             .iter()
@@ -108,7 +108,7 @@ impl ServerSessions {
                 let tracker = context.extension::<ActivityTracker>().ok()?;
                 // The count before the time: an operation that ends marks its session active
                 // before it stops counting.
-                if tracker.running_operations() > 0 {
+                if tracker.running_operations() > 0 || tracker.leased() {
                     return None;
                 }
                 let active_at = tracker.active_at().ok()?;
@@ -130,6 +130,9 @@ impl ServerSessions {
     /// ID of the one forgotten, or `None` if the session is not running.
     pub(crate) fn close(&mut self, session_id: &str) -> Option<(SessionContext, Option<String>)> {
         let context = SessionContext::clone(&*self.running.remove(session_id)?);
+        if let Ok(tracker) = context.extension::<ActivityTracker>() {
+            tracker.mark_closed();
+        }
         self.closed.insert(session_id.to_string());
         let forgotten = if self.closed.len() > CLOSED_SESSIONS_KEPT {
             self.closed.shift_remove_index(0)
@@ -145,7 +148,8 @@ impl ServerSessions {
 fn full(max_sessions: usize) -> SessionError {
     SessionError::Unavailable(format!(
         "every one of the {max_sessions} sessions that the server may run (spark.max_sessions) is \
-         running an operation or was used in the last minute: retry later, or close a session"
+         running an operation, was used in the last minute, or is held by an open PostgreSQL \
+         connection: retry later, or close a session"
     ))
 }
 
@@ -154,4 +158,16 @@ fn closed(session_id: &str) -> SessionError {
     SessionError::invalid(format!(
         "[INVALID_HANDLE.SESSION_CLOSED] The handle {session_id} is invalid. Session was closed."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_server_names_postgresql_connections_among_what_holds_its_sessions() {
+        let message = full(2).to_string();
+        assert!(message.contains("PostgreSQL connection"), "{message}");
+        assert!(message.contains("spark.max_sessions"), "{message}");
+    }
 }

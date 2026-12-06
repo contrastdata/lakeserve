@@ -11,7 +11,7 @@ use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::object_store::memory::InMemory;
 use datafusion::object_store::path::Path;
 use datafusion::object_store::{ObjectStore, ObjectStoreExt};
-use datafusion::parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
+use datafusion::parquet::arrow::{ArrowSchemaConverter, ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use datafusion::parquet::file::metadata::ColumnChunkMetaData;
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use datafusion::physical_expr::PhysicalExpr;
@@ -19,6 +19,10 @@ use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_plan::collect_partitioned;
 use datafusion::physical_plan::joins::PartitionMode;
 use lakeserve_common_datafusion::fingerprint::plan_fingerprints;
+use lakeserve_common_datafusion::schema_evolution::{
+    FIELD_ALIASES_METADATA_KEY, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
+    StructFieldMatching,
+};
 
 use super::*;
 use crate::test::{files, hash_join, parquet_scan_of};
@@ -843,9 +847,11 @@ async fn a_scan_under_a_limit_is_read_as_planned() {
 }
 
 #[tokio::test]
-async fn files_prune_as_planned_where_the_predicate_reads_the_same_columns() {
+async fn files_prune_as_planned_where_the_predicate_adapts_to_them() {
+    // `b` runs down as `a` runs up: a filter on `b` read from `a`'s page index would keep the
+    // wrong end of the file.
     let a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..100_000));
-    let b: ArrayRef = Arc::new(Int32Array::from_iter_values(0..100_000));
+    let b: ArrayRef = Arc::new(Int32Array::from_iter_values((0..100_000).rev()));
     let batch = RecordBatch::try_from_iter([("a", a), ("b", b)]).unwrap();
     let store = Arc::new(InMemory::new());
     write_parquet(&store, "f.parquet", &batch, true).await;
@@ -855,8 +861,11 @@ async fn files_prune_as_planned_where_the_predicate_reads_the_same_columns() {
         .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
     let size = store.head(&Path::from("f.parquet")).await.unwrap().size;
     let file = PartitionedFile::new("f.parquet", size);
-    // Whether a scan by `schema` with `predicate` on its column `name` prunes as its file.
-    let prunes = async |schema: Schema, predicate: Option<Arc<dyn PhysicalExpr>>| {
+    // Whether a scan by `schema` with `predicate`, its files read by `adapter`, prunes as its
+    // file, and the first row and number of rows it keeps of the file.
+    let prunes = async |schema: Schema,
+                        predicate: Option<Arc<dyn PhysicalExpr>>,
+                        adapter: Option<Arc<dyn PhysicalExprAdapterFactory>>| {
         let schema = Arc::new(schema);
         let mut source = ParquetSource::new(Arc::clone(&schema));
         if let Some(predicate) = predicate {
@@ -864,51 +873,108 @@ async fn files_prune_as_planned_where_the_predicate_reads_the_same_columns() {
         }
         let config = FileScanConfigBuilder::new(url.clone(), Arc::new(source.clone()))
             .with_file_groups(vec![FileGroup::new(vec![file.clone()])])
+            .with_expr_adapter(adapter)
             .build();
         let (footers, of_file) = footers(&ctx.runtime_env(), &config, &[&file, &file])
             .await
             .unwrap();
         assert_eq!((footers.len(), of_file), (1, vec![0, 0]));
-        files_prune_as_planned(&config, &source, &footers)
+        let layouts = page_layouts(FilePages::of_scan(&config, &source), None, &footers, 1)
+            .await
+            .unwrap();
+        let kept = layouts[0].kept[0].as_ref().map(|selection| {
+            let skipped = selection
+                .iter()
+                .take_while(|selector| selector.skip)
+                .map(|selector| selector.row_count)
+                .sum::<usize>();
+            (skipped, selection.row_count())
+        });
+        (files_prune_as_planned(&source, &layouts), kept)
     };
-    let gt = |name: &str, index: usize| -> Arc<dyn PhysicalExpr> {
+    let gt = |name: &str, index: usize, value: i32| -> Arc<dyn PhysicalExpr> {
         Arc::new(BinaryExpr::new(
             Arc::new(Column::new(name, index)),
             Operator::Gt,
-            Arc::new(Literal::new(ScalarValue::Int32(Some(5)))),
+            Arc::new(Literal::new(ScalarValue::Int32(Some(value)))),
         ))
     };
-    let field = |name: &str, data_type: DataType| Field::new(name, data_type, false);
+    let field = |name: &str, data_type: DataType, id: &str| {
+        Field::new(name, data_type, false)
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
+    };
+    let by_id: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(
+        SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(StructFieldMatching::FieldId),
+    );
     let same = Schema::new(vec![
-        field("a", DataType::Int32),
-        field("b", DataType::Int32),
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
     ]);
-    assert!(prunes(same.clone(), Some(gt("b", 1))).await);
-    assert!(!prunes(same.clone(), None).await);
-    // The scan's schema places `b` first: its page index would be looked up in `a`'s.
+    // `b > 99_000` holds for the first 999 rows: the first page is kept, of 20,480 rows (the
+    // writer checks its limit of 20,000 every 1,024 rows).
+    let first_page = Some((0, 20_480));
+    assert_eq!(
+        prunes(same.clone(), Some(gt("b", 1, 99_000)), None).await,
+        (true, first_page)
+    );
+    assert_eq!(prunes(same.clone(), None, None).await, (false, None));
+    // The scan's schema places `b` first; the adapter finds it in the file by name.
     let swapped = Schema::new(vec![
-        field("b", DataType::Int32),
-        field("a", DataType::Int32),
+        Field::new("b", DataType::Int32, false),
+        Field::new("a", DataType::Int32, false),
     ]);
-    assert!(!prunes(swapped, Some(gt("b", 0))).await);
+    assert_eq!(
+        prunes(swapped, Some(gt("b", 0, 99_000)), None).await,
+        (true, first_page)
+    );
+    // The table's `b` is wider than the file's; the comparison runs on the file's.
     let wider = Schema::new(vec![
-        field("a", DataType::Int32),
-        field("b", DataType::Int64),
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int64, false),
     ]);
-    assert!(!prunes(wider, Some(gt("b", 1))).await);
-    // A field ID the file's field lacks.
-    let with_id = Schema::new(vec![
-        field("a", DataType::Int32),
-        field("b", DataType::Int32)
-            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "7".to_string())].into()),
+    let gt64: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("b", 1)),
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(99_000)))),
+    ));
+    assert_eq!(prunes(wider, Some(gt64), None).await, (true, first_page));
+    // Renamed and placed first, found by a name-mapping alias, as Lakeserve's adapter finds the
+    // field of a file without field IDs, as this one.
+    let aliased = |name: &str, id: &str, alias: &str| {
+        field(name, DataType::Int32, id).with_metadata([
+            (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()),
+            (
+                FIELD_ALIASES_METADATA_KEY.to_string(),
+                format!("[\"{alias}\"]"),
+            ),
+        ])
+    };
+    let renamed = Schema::new(vec![aliased("renamed", "2", "b"), aliased("a", "1", "a")]);
+    assert_eq!(
+        prunes(
+            renamed,
+            Some(gt("renamed", 0, 99_000)),
+            Some(Arc::clone(&by_id))
+        )
+        .await,
+        (true, first_page)
+    );
+    // A table field that the file does not hold reads as null: it keeps no row of the file, as
+    // the file's reader finds when it opens the file, and prunes no page.
+    let missing = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        field("c", DataType::Int32, "7").with_nullable(true),
     ]);
-    assert!(!prunes(with_id, Some(gt("b", 1))).await);
+    assert_eq!(
+        prunes(missing, Some(gt("c", 1, 5)), Some(by_id)).await,
+        (true, None)
+    );
     // A dynamic filter prunes only in the opener.
     let dynamic: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
         vec![Arc::new(Column::new("b", 1))],
-        gt("b", 1),
+        gt("b", 1, 5),
     ));
-    assert!(!prunes(same, Some(dynamic)).await);
+    assert!(!prunes(same, Some(dynamic), None).await.0);
 }
 
 #[tokio::test]
@@ -1166,12 +1232,117 @@ async fn the_kept_rows_of_a_file_come_from_its_own_columns_page_indexes() {
     let (footers, _) = footers(&ctx.runtime_env(), &config, &[&file])
         .await
         .unwrap();
-    assert!(!files_prune_as_planned(&config, &source, &footers));
-    let kept = kept_rows(page_filter(&config, &source).as_ref(), &footers[0]);
+    let layouts = page_layouts(FilePages::of_scan(&config, &source), None, &footers, 1)
+        .await
+        .unwrap();
+    // The predicate reads `key` where and as the file stores it, so the planned parts prune its
+    // pages as the file's reader would: `key < 100` keeps the first page, of 20,480 rows.
+    assert!(files_prune_as_planned(&source, &layouts));
+    let kept = &layouts[0].kept;
     assert_eq!(kept.len(), 1);
-    let rows = kept[0].as_ref().map(RowSelection::row_count);
-    assert!(
-        rows.is_some_and(|rows| (100..100_000).contains(&rows)),
+    assert_eq!(
+        kept[0].as_ref().map(RowSelection::row_count),
+        Some(20_480),
         "{kept:?}"
     );
+}
+
+#[tokio::test]
+async fn parts_of_a_file_written_as_snowflake_writes_read_only_its_kept_pages() {
+    // As Snowflake writes an Iceberg table: a `NUMBER` key of `decimal(38, 0)` in the fewest
+    // digits its values take, after a column that the table places later, under other names,
+    // matched by field ID.
+    let with_id = |field: Field, id: &str| {
+        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
+    };
+    let comment: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..1_000_000).map(|i| format!("c{i}")),
+    ));
+    let key: ArrayRef = Arc::new(
+        Decimal128Array::from_iter_values(0..1_000_000)
+            .with_precision_and_scale(8, 0)
+            .unwrap(),
+    );
+    let written = Arc::new(Schema::new(vec![
+        with_id(Field::new("O_COMMENT", DataType::Utf8, false), "9"),
+        with_id(
+            Field::new("O_ORDERKEY", key.data_type().clone(), false),
+            "1",
+        ),
+    ]));
+    let batch = RecordBatch::try_new(written, vec![comment, key]).unwrap();
+    let store = Arc::new(InMemory::new());
+    write_parquet(&store, "snowflake.parquet", &batch, true).await;
+    let ctx = Arc::new(TaskContext::default());
+    let url = ObjectStoreUrl::parse("memory://").unwrap();
+    ctx.runtime_env()
+        .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+    let size = store
+        .head(&Path::from("snowflake.parquet"))
+        .await
+        .unwrap()
+        .size;
+    let table = Arc::new(Schema::new(vec![
+        with_id(
+            Field::new("o_orderkey", DataType::Decimal128(38, 0), false),
+            "1",
+        ),
+        with_id(Field::new("o_comment", DataType::Utf8, false), "9"),
+    ]));
+    let source = ParquetSource::new(table).with_predicate(Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("o_orderkey", 0)),
+        Operator::GtEq,
+        Arc::new(Literal::new(ScalarValue::Decimal128(Some(800_000), 38, 0))),
+    )));
+    let config = FileScanConfigBuilder::new(url, Arc::new(source))
+        .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+            "snowflake.parquet",
+            size,
+        )])])
+        .with_expr_adapter(Some(Arc::new(
+            SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(
+                StructFieldMatching::FieldId,
+            ),
+        )))
+        .build();
+    let whole: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+    let scan = scans_in_parts(&ctx.runtime_env(), Arc::clone(&whole), 2, 16, None)
+        .await
+        .unwrap();
+    let (config, source) = parquet_scan(&scan).unwrap();
+    assert!(!source.table_parquet_options().global.enable_page_index);
+    let selected: usize = config
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .map(|file| {
+            let plan = file.extensions.get::<ParquetAccessPlan>().unwrap();
+            plan.inner()
+                .iter()
+                .map(|access| match access {
+                    RowGroupAccess::Skip => 0,
+                    RowGroupAccess::Scan => 1_000_000,
+                    RowGroupAccess::Selection(selection) => selection.row_count(),
+                })
+                .sum::<usize>()
+        })
+        .sum();
+    // The pages from the one that holds key 800,000, which starts at row 798,720 (pages of
+    // 20,480 rows).
+    assert_eq!(selected, 201_280);
+    let rows = |plan: Arc<dyn ExecutionPlan>| {
+        let ctx = Arc::clone(&ctx);
+        async move {
+            collect_partitioned(plan, ctx)
+                .await
+                .unwrap()
+                .iter()
+                .flatten()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>()
+        }
+    };
+    assert_eq!(rows(scan).await, selected);
+    // The file read whole keeps the same pages when it opens.
+    assert_eq!(rows(whole).await, selected);
 }

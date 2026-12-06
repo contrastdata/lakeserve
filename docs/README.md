@@ -28,6 +28,7 @@ SQL over HTTP. To try it, follow the quickstart in the [README](../README.md), o
 | [Spark Connect](spark-connect.md) | Which parts of the Spark Connect protocol work. |
 | [HTTP API](http-api.md) | `POST /v1/query`, `POST /v1/ingest` and the web UI. |
 | [Buffered ingest](ingest.md) | Appending rows over HTTP: what an acknowledgement guarantees, when queries see the rows, and what else may write to the table. |
+| [PostgreSQL endpoint](postgres.md) | `psql`, PostgreSQL drivers, ORMs and BI tools over PostgreSQL's wire protocol. |
 | [SQL statements](sql-reference.md) | Supported Spark SQL statements and data types. |
 | [SQL functions](sql-functions.md) | Built-in functions. |
 | [Session settings](sql-settings.md) | Settings you change per session with `SET`. |

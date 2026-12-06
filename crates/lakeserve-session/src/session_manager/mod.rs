@@ -12,7 +12,7 @@ use lakeserve_common::config::AppConfig;
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common::telemetry::{SpanAttribute, span_with_parent_or_root};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use lakeserve_common_datafusion::session::activity::ActivityTracker;
+use lakeserve_common_datafusion::session::activity::{ActivityTracker, SessionLease};
 use lakeserve_memory::measured;
 use lakeserve_telemetry::telemetry::global_system_event_reporter;
 use tokio::sync::oneshot;
@@ -75,10 +75,46 @@ impl SessionManager {
         session_id: String,
         user_id: String,
     ) -> SessionResult<SessionContext> {
+        let (context, _) = self.session_context(session_id, user_id, false).await?;
+        Ok(context)
+    }
+
+    /// The context of the session, created as [`Self::get_or_create_session_context`] creates
+    /// it, and a lease that holds it open until dropped, for a connection that lives as long as
+    /// its session: the session is neither closed by its idle timeout nor to make room for a new
+    /// one meanwhile. Closing it on purpose, as [`Self::delete_session`] does, still closes it,
+    /// which the lease tells.
+    pub async fn lease_session(
+        &self,
+        session_id: String,
+        user_id: String,
+    ) -> SessionResult<(SessionContext, SessionLease)> {
+        let (context, lease) = self.session_context(session_id, user_id, true).await?;
+        let lease = lease.ok_or_else(|| {
+            SessionError::internal("the session has no activity tracker to lease it by")
+        })?;
+        Ok((context, lease))
+    }
+
+    /// The context of the session, created if there is none, and a lease on it if `lease`, taken
+    /// while no other request can close it.
+    async fn session_context(
+        &self,
+        session_id: String,
+        user_id: String,
+        lease: bool,
+    ) -> SessionResult<(SessionContext, Option<SessionLease>)> {
+        let leased = |context: SessionContext| {
+            let lease = lease
+                .then(|| context.extension::<ActivityTracker>().ok())
+                .flatten()
+                .map(|tracker| tracker.lease());
+            (context, lease)
+        };
         {
             let sessions = self.sessions.lock()?;
             if let Some(context) = sessions.use_context(&session_id) {
-                return context;
+                return context.map(leased);
             }
             sessions.check_room(self.max_sessions)?;
         }
@@ -100,10 +136,10 @@ impl SessionManager {
         });
         let context = context?;
         let created_at = Utc::now();
-        let (active_at, evicted) = {
+        let (active_at, evicted, lease) = {
             let mut sessions = self.sessions.lock()?;
             if let Some(context) = sessions.use_context(&session_id) {
-                return context;
+                return context.map(leased);
             }
             let evicted = sessions.make_room(self.max_sessions)?;
             sessions.insert(session_id.clone(), context.clone(), bytes);
@@ -111,7 +147,8 @@ impl SessionManager {
                 .extension::<ActivityTracker>()
                 .and_then(|tracker| tracker.track_activity())
                 .ok();
-            (active_at, evicted)
+            let (_, lease) = leased(context.clone());
+            (active_at, evicted, lease)
         };
         // Sent from a task of its own, so that a request cancelled meanwhile, as when its client
         // goes away, still has the evicted session closed and the new one recorded and probed.
@@ -143,7 +180,7 @@ impl SessionManager {
         })
         .await
         .map_err(|e| SessionError::internal(format!("failed to record session: {e}")))??;
-        Ok(context)
+        Ok((context, lease))
     }
 
     /// Closes the session, whose ID the server then remembers, so that a later request that names
@@ -355,6 +392,42 @@ mod tests {
         let error = session(&manager).await.err().unwrap().to_string();
         assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
         assert!(manager.running_contexts().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leased_session_is_neither_timed_out_nor_closed_for_a_new_one() {
+        let mut system = ActorSystem::new();
+        let manager = manager_with(&mut system, Box::new(Sessions), 1);
+        let (context, lease) = manager
+            .lease_session("pg".to_string(), "user".to_string())
+            .await
+            .unwrap();
+        // Idle far beyond the timeout and the eviction delay, it stays.
+        tokio::time::sleep(TIMEOUT * 3).await;
+        let error = named(&manager, "other").await.err().unwrap();
+        assert!(is_full(&error), "{error}");
+        let used = named(&manager, "pg").await.unwrap();
+        assert!(Arc::ptr_eq(&context.state_ref(), &used.state_ref()));
+        assert!(!lease.is_closed());
+        // Released, it times out as any other session.
+        drop(lease);
+        tokio::time::sleep(TIMEOUT + Duration::from_secs(1)).await;
+        let error = named(&manager, "pg").await.err().unwrap().to_string();
+        assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
+
+        // A leased session closed on purpose tells its lease.
+        let (_, lease) = manager
+            .lease_session("closed".to_string(), "user".to_string())
+            .await
+            .unwrap();
+        manager.delete_session("closed".to_string()).await.unwrap();
+        assert!(lease.is_closed());
+        assert!(
+            manager
+                .lease_session("closed".to_string(), "user".to_string())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]

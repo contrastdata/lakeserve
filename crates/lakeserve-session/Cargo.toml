@@ -45,6 +45,7 @@ datafusion-spark = { workspace = true }
 datafusion-physical-expr = { workspace = true }
 secrecy = { workspace = true }
 tokio = { workspace = true }
+futures = { workspace = true }
 chrono = { workspace = true }
 indexmap = { workspace = true }
 
@@ -57,5 +58,4 @@ tokio = { workspace = true, features = ["test-util"] }
 lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 object_store = { workspace = true }
 url = { workspace = true }
-futures = { workspace = true }
 wiremock = { workspace = true }

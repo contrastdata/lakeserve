@@ -44,7 +44,7 @@ use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
-use datafusion_datasource::file_scan_config::output_partitioning_from_partition_fields;
+use datafusion_datasource::file_scan_config::output_range_partitioning_from_split_points;
 use lakeserve_common_datafusion::scan::{
     ColumnGroupStatistics, FileBounds, FileBucket, FileBuckets, ScanTable, parquet_reader_factory,
     sampled_columns, uncached_parquet_reader_factory,
@@ -96,8 +96,8 @@ mod statistics;
 mod value_index;
 
 use column_groups::snapshot_column_groups;
-use frequencies::FrequencyStatistics;
 pub(crate) use frequencies::FrequentItems;
+use frequencies::{FrequencyStatistics, FrequentColumns};
 use lakeserve_common_datafusion::statistics::decoded_size_estimate;
 pub use planned_files::PlannedFiles;
 use planned_files::{FileDeletes, FilesReuse, ScannedFiles};
@@ -166,6 +166,10 @@ pub struct IcebergScan {
     column_groups: Arc<Vec<(Vec<i32>, u64)>>,
     /// Where the snapshot's Puffin statistics count the frequent values of its columns.
     frequency_statistics: Option<Arc<FrequencyStatistics>>,
+    /// The frequent items sketches of the snapshot's columns, once
+    /// [`IcebergScan::load_frequent_values`] read them, with the snapshot's rows for each row the
+    /// statistics were taken of.
+    frequent_items: Option<Arc<FrequentColumns>>,
     /// The table's UUID, once its metadata is set, which names the table in what the optimizer
     /// learns of its scans; its location until then.
     table_id: Arc<str>,
@@ -351,6 +355,7 @@ impl IcebergScan {
             column_ndv: Arc::default(),
             column_groups: Arc::default(),
             frequency_statistics: None,
+            frequent_items: None,
             table_id,
             bloom_workload_table: None,
             file_sample: None,
@@ -408,6 +413,7 @@ impl IcebergScan {
             column_ndv: Arc::default(),
             column_groups: Arc::default(),
             frequency_statistics: None,
+            frequent_items: None,
             table_id,
             bloom_workload_table: None,
             file_sample: None,
@@ -460,6 +466,7 @@ impl IcebergScan {
             self.column_groups = Arc::new(snapshot_column_groups(metadata, snapshot.snapshot_id));
             self.frequency_statistics =
                 FrequencyStatistics::of(metadata, snapshot.snapshot_id).map(Arc::new);
+            self.frequent_items = None;
         }
         Ok(())
     }
@@ -1191,7 +1198,15 @@ impl IcebergScan {
                     && let Some(source) = self.schema.field_by_id(field_id)
                 {
                     let scalar = match value {
-                        Some(value) => to_scalar(value, &source.field_type).ok(),
+                        Some(value) => to_scalar(value, &source.field_type)
+                            .and_then(|scalar| {
+                                if scalar.data_type() == *field.data_type() {
+                                    Ok(scalar)
+                                } else {
+                                    scalar.cast_to(field.data_type())
+                                }
+                            })
+                            .ok(),
                         None => ScalarValue::try_new_null(field.data_type()).ok(),
                     };
                     if let Some(scalar) = scalar {
@@ -2264,10 +2279,11 @@ impl IcebergScan {
 
         if !clean_files.is_empty() {
             let partitioned_files = self.create_merge_partitioned_files(&store_ctx, clean_files)?;
-            let file_groups = partitioned_files
-                .into_iter()
-                .map(|file| FileGroup::from(vec![file]))
-                .collect::<Vec<_>>();
+            // A group for each file (its path is the first partition value), in the order of the
+            // partition values, so that the groups are ranges of them.
+            let file_count = partitioned_files.len();
+            let (file_groups, split_points) = FileGroup::new(partitioned_files)
+                .group_by_partition_values_with_split_points(file_count);
             let mut delete_scan = self.clone();
             if self.has_row_lineage() {
                 delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
@@ -2279,11 +2295,11 @@ impl IcebergScan {
                 file_column_name.as_str(),
                 Arc::clone(&reader_factory),
             );
-            let output_partitioning = output_partitioning_from_partition_fields(
+            let output_partitioning = output_range_partitioning_from_split_points(
                 parquet_source.table_schema().table_schema(),
                 parquet_source.table_schema().table_partition_cols(),
-                file_groups.len(),
-            )
+                split_points,
+            )?
             .unwrap_or_else(|| Partitioning::UnknownPartitioning(file_groups.len()));
             let file_scan_config =
                 FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)

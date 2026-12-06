@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use arrow::array::builder::Decimal128Builder;
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, new_null_array};
-use arrow::compute::{CastOptions, cast_with_options, parse_string_to_decimal_native};
+use arrow::compute::kernels::cast_utils::parse_decimal;
+use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     ArrowPrimitiveType, DataType, Date32Type, Decimal64Type, Decimal128Type, DecimalType,
     Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit,
@@ -447,26 +448,33 @@ fn decimal_values<'a>(
                 {
                     value
                 } else {
-                    value.trim()
+                    // Arrow's decimal parser trims ASCII whitespace only.
+                    value.trim_ascii()
                 })
                 .parse::<i128>()
                 .ok()
             })
             .flatten()
             .and_then(|v| v.checked_mul(factor));
+        // The kernel's error for the first row it cannot cast.
+        let error = |reason: &str| {
+            ArrowError::CastError(format!(
+                "Cannot cast string '{value}' to value of Decimal128({precision}, {scale}) type: \
+                 {reason}"
+            ))
+        };
         let parsed = match integer {
             Some(value) => value,
-            None => parse_string_to_decimal_native::<Decimal128Type>(value, scale as usize)
-                .map_err(|_| {
-                    ArrowError::CastError(format!(
-                        "Cannot cast string '{value}' to value of {} type",
-                        Decimal128Type::DATA_TYPE
-                    ))
-                })?,
+            None => parse_decimal::<Decimal128Type>(value, precision, scale).map_err(|e| {
+                if matches!(&e, ArrowError::ParseError(m) if m.starts_with("Invalid decimal format")) {
+                    error("invalid decimal format")
+                } else {
+                    error("value does not fit")
+                }
+            })?,
         };
         if parsed < minimum || parsed > maximum {
-            // Retain native first-row error text and priority.
-            Decimal128Type::validate_decimal_precision(parsed, precision, scale)?;
+            return Err(error("value does not fit"));
         }
         builder.append_value(parsed);
     }

@@ -59,10 +59,51 @@ pub struct ServerServices {
     pub ingest: IngestHooks,
 }
 
+/// An endpoint served beside Spark Connect, such as the PostgreSQL endpoint: given the server
+/// that runs its statements, the password's authenticator if there is one, and what tells it that
+/// the server stops, it serves until it fails, or until it has closed its connections as
+/// [`EndpointShutdown`] tells it to.
+pub type Endpoint = Box<
+    dyn FnOnce(
+            Arc<SparkConnectServer>,
+            Option<Arc<Authenticator>>,
+            EndpointShutdown,
+        ) -> BoxFuture<'static, ()>
+        + Send,
+>;
+
+/// How a stopping server tells its endpoints to stop, in two steps.
+#[derive(Clone, Debug, Default)]
+pub struct EndpointShutdown {
+    /// Cancelled when the server is told to stop: an endpoint takes no more connections, and
+    /// lets those it has run their statements for the server's grace period
+    /// (`spark.shutdown_grace_secs`).
+    pub stopping: CancellationToken,
+    /// Cancelled once the executions have ended or the grace period is over and they were
+    /// interrupted: an endpoint closes its connections, and returns.
+    pub closing: CancellationToken,
+}
+
 /// Serves Spark Connect on `listener`, and HTTP on `http` if given, until `signal` completes.
 pub async fn serve<F>(
     listener: TcpListener,
     http: Option<HttpEndpoint>,
+    signal: F,
+    config: Arc<AppConfig>,
+    services: ServerServices,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: Future<Output = ()>,
+{
+    serve_with(listener, http, vec![], signal, config, services).await
+}
+
+/// Serves Spark Connect on `listener`, HTTP on `http` if given, and each of `endpoints`, with the
+/// same sessions, admission and password, until `signal` completes.
+pub async fn serve_with<F>(
+    listener: TcpListener,
+    http: Option<HttpEndpoint>,
+    endpoints: Vec<Endpoint>,
     signal: F,
     config: Arc<AppConfig>,
     services: ServerServices,
@@ -88,6 +129,7 @@ where
     let settings = Arc::clone(&config);
     let commit_observers = Arc::clone(&resources.commit_observers);
     let grace = Duration::from_secs(config.spark.shutdown_grace_secs);
+    let shutdown = EndpointShutdown::default();
     let mut system = ActorSystem::new();
     let session_manager = create_spark_session_manager(
         Arc::clone(&config),
@@ -108,16 +150,34 @@ where
     } else {
         None
     };
+    // The executions that run while the server stops, whatever endpoint started them.
+    let executions = server.executions().clone();
+    // Told to stop, the HTTP endpoint closes its listener; the requests it is serving go on, and
+    // its connections close as the other endpoints' do.
     let http = http.map(|endpoint| {
         let server = Arc::clone(&server);
         let authenticator = authenticator.clone();
         let ingest = ingest.clone();
-        tokio::spawn(async move {
-            if let Err(e) = serve_http(endpoint, server, authenticator, ingest).await {
-                log::error!("the HTTP endpoint stopped: {e}");
-            }
-        })
+        let shutdown = shutdown.clone();
+        tokio::spawn(serve_http(
+            endpoint,
+            server,
+            authenticator,
+            ingest,
+            shutdown,
+        ))
     });
+    let mut endpoints = endpoints
+        .into_iter()
+        .map(|endpoint| {
+            tokio::spawn(endpoint(
+                Arc::clone(&server),
+                authenticator.clone(),
+                shutdown.clone(),
+            ))
+        })
+        .chain(http)
+        .collect::<Vec<_>>();
     // Table maintenance works through the sessions, and the HTTP endpoint finds it in the
     // server.
     let maintenance = if settings.maintenance.enabled {
@@ -133,7 +193,7 @@ where
     } else {
         None
     };
-    let stopping = CancellationToken::new();
+    let stopping = shutdown.stopping.clone();
     // A running maintenance action gets its grace from the moment the server is told to stop,
     // beside the sessions' grace, so that the two waits do not add up.
     let maintenance_stopped = {
@@ -181,15 +241,30 @@ where
         };
         let serving = builder.serve(listener, signal);
         tokio::pin!(serving);
-        // Told to stop, the server takes no more connections and lets running executions go on
-        // for its grace period.
-        let served = tokio::select! {
-            result = &mut serving => Some(result),
-            () = async {
-                stopping.cancelled().await;
-                tokio::time::sleep(grace).await;
-            } => None,
+        // Told to stop, the server takes no more connections on any endpoint and lets running
+        // executions go on for its grace period: those of Spark Connect calls, which the gRPC
+        // server waits for, and those of the other endpoints, which `executions` counts.
+        let deadline = async {
+            stopping.cancelled().await;
+            tokio::time::sleep(grace).await;
         };
+        tokio::pin!(deadline);
+        let mut served = None;
+        loop {
+            tokio::select! {
+                result = &mut serving, if served.is_none() => {
+                    let failed = result.is_err();
+                    served = Some(result);
+                    stopping.cancel();
+                    executions.close();
+                    if failed {
+                        break;
+                    }
+                }
+                () = executions.wait(), if served.is_some() => break,
+                () = &mut deadline => break,
+            }
+        }
         // What still runs then, and what runs on without its client, is interrupted, so that
         // failed writes clean up before the process exits.
         let interrupted = interrupt_executions(&session_manager).await;
@@ -207,8 +282,18 @@ where
         result.map_err(|e| std::io::Error::other(e.to_string()))
     });
     let (result, ()) = tokio::join!(serving, maintenance_stopped);
-    if let Some(http) = http {
-        http.abort();
+    // The other endpoints close their connections, and are waited for.
+    shutdown.closing.cancel();
+    let joined = tokio::time::timeout(
+        CONNECTIONS_CLOSE_WAIT,
+        futures::future::join_all(endpoints.iter_mut()),
+    )
+    .await;
+    if joined.is_err() {
+        for endpoint in &endpoints {
+            endpoint.abort();
+        }
+        futures::future::join_all(endpoints).await;
     }
     // What the journals hold is published while the sessions still run.
     if let Some(ingest) = ingest {

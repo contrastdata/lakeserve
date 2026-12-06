@@ -249,7 +249,7 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
 | `spark.session_timeout_secs` | `900` | Seconds a session may be idle before it is removed. A session with a running operation is not idle. | Stable |
-| `spark.max_sessions` | `1024` | Most sessions at once, Spark Connect and HTTP together; must be positive. At the limit, a new session replaces the longest-idle one if idle for 60 s or more, else the request fails with retryable gRPC `UNAVAILABLE` (HTTP `503`). See [HTTP sessions](http-api.md#sessions). | Stable |
+| `spark.max_sessions` | `1024` | Most sessions at once, Spark Connect, HTTP and open PostgreSQL connections together; must be positive. Each open PostgreSQL connection holds its session until it closes, so it counts against the limit and is never the idle session replaced; a connection that finds no session is refused with `53300`. At the limit, a new session replaces the longest-idle one if idle for 60 s or more, else the request fails with retryable gRPC `UNAVAILABLE` (HTTP `503`). See [HTTP sessions](http-api.md#sessions). | Stable |
 | `spark.execution_heartbeat_interval_secs` | `15` | Seconds between the empty responses that keep long operations alive. | Stable |
 | `spark.reattach_timeout_secs` | `300` | Seconds a reattachable execution waits for a client that went away, like Spark's `spark.connect.execute.manager.detachedTimeout`. A command keeps running meanwhile; a query stops once it has a response to send. Both hold memory and an admission place until interrupted. | Stable |
 | `spark.shutdown_grace_secs` | `5` | Seconds a stopping server (SIGINT or SIGTERM) lets running executions continue before interrupting them. See [stopping](cli.md#stopping). | Experimental |
@@ -368,7 +368,7 @@ least 1 GiB, and at most `size` if set). See [Block cache and spill files](block
 | `admission.max_wait_ms` | `300000` | Most time in milliseconds a query may wait for a place, however long queries are. | Stable |
 | `admission.background_scan_bytes` | `1073741824` (1 GiB) | Queries whose scans read more bytes than this run in the background, at a lower OS priority. | Stable |
 | `admission.queue_timeout_ms` | unset | A fixed wait in milliseconds, in arrival order without shedding, instead of a wait based on how long queries hold their places. | Experimental |
-| `admission.background_max_running` | `0` | Background queries that run at once; `0` adds no limit beyond `max_running`. | Experimental |
+| `admission.background_max_running` | `0` | Background queries that run at once; `0` adds no limit beyond `max_running` and the memory each needs (see [capacity](capacity.md#background-queries)). | Experimental |
 | `admission.cpu_slots.mode` | `enforce` | How running queries share the cores: `enforce` (work beyond a query's share waits), `observe` (shares computed, nothing waits) or `off`. | Experimental |
 
 ## Ingest
@@ -401,6 +401,16 @@ The mesh carries data between the nodes of a cluster (see [deploying](deploying.
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
 | `mesh.compression` | `none` | Compression of the batches a worker sends to other nodes: `none`, `lz4` or `zstd`. | Experimental |
+
+## PostgreSQL
+
+Settings of the [PostgreSQL endpoint](postgres.md), whose address and TLS files are flags.
+
+| Property | Default | Meaning | [Status](README.md#status) |
+|---|---|---|---|
+| `pg.password_auth` | `scram` | How PostgreSQL clients present the password, when the server has one: `scram` (SCRAM-SHA-256, checked against `<password file>.scram`) or `password`, in clear and checked against the password file, for clients without SCRAM. The password in clear is taken only over TLS or from a loopback address. | Experimental |
+| `pg.max_connections` | `256` | The most PostgreSQL connections open at once; more are refused with `53300`. Each also holds a session, counted against `spark.max_sessions`. | Experimental |
+| `pg.require_tls` | `false` | Refuse PostgreSQL clients that do not connect over TLS, with `28000`. Needs `--pg-tls-cert` and `--pg-tls-key`; the server does not start without them. | Experimental |
 
 ## Banner
 

@@ -917,6 +917,190 @@ fn statistics_are_built_only_for_the_columns_asked_for() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn identity_partition_views_keep_their_types_and_values() -> Result<()> {
+    use datafusion::functions_aggregate::expr_fn::{count, max, min};
+    use datafusion::logical_expr::LogicalPlanBuilder;
+    use datafusion::physical_plan::collect;
+    use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
+    use datafusion::prelude::{SessionConfig, SessionContext, col};
+    use lakeserve_common_datafusion::logical_rewriter::LogicalRewriter;
+
+    use crate::logical::{IcebergMetadataAggregateRewriter, IcebergTableSource};
+    use crate::physical::IcebergPhysicalPlanner;
+
+    for views in [false, true] {
+        for null_partition in [false, true] {
+            let schema = Schema::builder()
+                .with_fields([
+                    Arc::new(NestedField::optional(
+                        1,
+                        "s",
+                        Type::Primitive(PrimitiveType::String),
+                    )),
+                    Arc::new(NestedField::optional(
+                        2,
+                        "b",
+                        Type::Primitive(PrimitiveType::Binary),
+                    )),
+                ])
+                .build()
+                .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+            let spec = PartitionSpec::builder()
+                .with_spec_id(0)
+                .add_field_with_id(1, 1000, "s", Transform::Identity)
+                .add_field_with_id(2, 1001, "b", Transform::Identity)
+                .build();
+            let mut scan = IcebergScan::new_empty(
+                format!("file:///tmp/identity-partition-views-{views}-{null_partition}/"),
+                schema,
+                vec![spec.clone()],
+                0,
+            )?
+            .with_string_views(views);
+            let text = "a partition value longer than twelve bytes";
+            let bytes = [0, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            let mut partitions = vec![
+                vec![
+                    Some(PrimitiveLiteral::String(String::new())),
+                    Some(PrimitiveLiteral::Binary(vec![])),
+                ],
+                vec![
+                    Some(PrimitiveLiteral::String(text.into())),
+                    Some(PrimitiveLiteral::Binary(bytes.to_vec())),
+                ],
+            ];
+            if null_partition {
+                partitions.push(vec![None, None]);
+            }
+            let files = partitions.into_iter().enumerate().map(|(index, partition)| {
+                let mut file: DataFile = serde_json::from_value(serde_json::json!({
+                    "content": "DATA", "file_path": format!("{index}.parquet"), "file_format": "PARQUET",
+                    "partition": [], "record_count": 2, "file_size_in_bytes": 100, "partition_spec_id": 0
+                })).map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+                file.partition = partition.into_iter().map(|value| value.map(Literal::Primitive)).collect();
+                Ok(file)
+            }).collect::<Result<Vec<_>>>()?;
+            let context =
+                SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
+            commit_data_files(&mut scan, &context, spec, files).await?;
+            let state = context.state();
+            let files = scan.plan_files(&state, &[], None).await?;
+            for column in 0..scan.schema().fields().len() {
+                let statistics = scan.exact_column_statistics(&files, column);
+                for bound in statistics
+                    .iter()
+                    .flat_map(|stats| [&stats.min_value, &stats.max_value])
+                {
+                    assert!(matches!(bound, Precision::Exact(_)));
+                    assert_eq!(
+                        bound.get_value().map(ScalarValue::data_type),
+                        Some(scan.schema().field(column).data_type().clone()),
+                        "identity partition bounds have the column's type"
+                    );
+                }
+                assert!(statistics.is_some());
+            }
+            let source = Arc::new(IcebergTableSource::new(Arc::new(scan)));
+            let input = LogicalPlanBuilder::scan("t", source.clone(), None)?.build()?;
+            let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(
+                IcebergPhysicalPlanner,
+            )]);
+            let planned = planner.create_physical_plan(&input, &state).await;
+            assert!(
+                planned.is_ok(),
+                "identity partition scan failed: {planned:?}"
+            );
+            let plan = planned?;
+            assert!(plan.is::<IcebergMetadataScanExec>());
+            assert_eq!(
+                plan.schema().field(0).data_type(),
+                source.scan().schema().field(0).data_type(),
+                "identity partition output type differs"
+            );
+            assert_eq!(
+                plan.schema().field(1).data_type(),
+                source.scan().schema().field(1).data_type(),
+                "identity partition output type differs"
+            );
+            let batches = collect(plan, context.task_ctx()).await?;
+            let mut actual = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        Ok(vec![
+                            ScalarValue::try_from_array(batch.column(0), row)?,
+                            ScalarValue::try_from_array(batch.column(1), row)?,
+                        ])
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let string = |value: Option<&str>| {
+                if views {
+                    ScalarValue::Utf8View(value.map(str::to_string))
+                } else {
+                    ScalarValue::Utf8(value.map(str::to_string))
+                }
+            };
+            let binary = |value: Option<&[u8]>| {
+                if views {
+                    ScalarValue::BinaryView(value.map(<[u8]>::to_vec))
+                } else {
+                    ScalarValue::LargeBinary(value.map(<[u8]>::to_vec))
+                }
+            };
+            let mut expected = vec![vec![string(Some("")), binary(Some(&[]))]; 2];
+            expected.extend(vec![vec![string(Some(text)), binary(Some(&bytes))]; 2]);
+            if null_partition {
+                expected.extend(vec![vec![string(None), binary(None)]; 2]);
+            }
+            actual.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            expected.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            assert_eq!(actual, expected);
+
+            let aggregate = LogicalPlanBuilder::from(input)
+                .aggregate(
+                    Vec::<Expr>::new(),
+                    vec![
+                        min(col("s")),
+                        max(col("s")),
+                        min(col("b")),
+                        max(col("b")),
+                        count(col("s")),
+                        count(col("b")),
+                    ],
+                )?
+                .build()?;
+            let rewritten = IcebergMetadataAggregateRewriter
+                .rewrite(aggregate, &state)
+                .await?;
+            assert!(rewritten.transformed);
+            let plan = planner
+                .create_physical_plan(&rewritten.data, &state)
+                .await?;
+            let batches = collect(plan, context.task_ctx()).await?;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            let actual = batches[0]
+                .columns()
+                .iter()
+                .map(|column| ScalarValue::try_from_array(column, 0))
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(
+                actual,
+                vec![
+                    string(Some("")),
+                    string(Some(text)),
+                    binary(Some(&[])),
+                    binary(Some(&bytes)),
+                    ScalarValue::Int64(Some(4)),
+                    ScalarValue::Int64(Some(4))
+                ]
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_column_read_as_views_has_bounds_of_its_type() -> Result<()> {
     let schema = Schema::builder()

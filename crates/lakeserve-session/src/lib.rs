@@ -36,6 +36,7 @@ mod tests {
     use lakeserve_system_store::catalog::SystemCatalog;
 
     mod column_groups;
+    mod date_arithmetic;
     mod empty_inputs;
     mod expire_snapshots;
     mod files_relation;
@@ -738,6 +739,89 @@ mod tests {
                 Ok(TreeNodeRecursion::Continue)
             })?;
             assert_eq!(scans, [adaptive_row_filters]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_parquet_scan_filters_nan_out_of_a_range_its_bounds_hold()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Float64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        // Parquet's bounds of `x` leave out NaN: 1 to 2, every one of them below 5. NaN orders
+        // above every value, as in Spark, so `x < 5` keeps the other two rows only.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Float64Array::from(vec![1.0, f64::NAN, 2.0]))],
+        )?;
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        for adaptive_row_filters in [false, true] {
+            let session = create_session()?;
+            {
+                let state = session.state_ref();
+                let mut state = state.write();
+                let config = state.config_mut();
+                config.set_extension(crate::formats::create_data_source_registry()?);
+                config.options_mut().execution.parquet.adaptive_row_filters = adaptive_row_filters;
+            }
+            let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
+            let plan = from_ast_statement(parse_one_statement(&format!(
+                "SELECT x FROM parquet.`{}` WHERE x < 5",
+                path.display()
+            ))?)?;
+            let plan = resolver.resolve_named_plan(plan).await?.plan;
+            let batches = session.execute_logical_plan(plan).await?.collect().await?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 2, "adaptive_row_filters = {adaptive_row_filters}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_parquet_scan_keeps_nan_that_a_filter_above_its_bounds_takes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Float64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        // Parquet's bounds of `x` leave out NaN: 1 to 1. NaN orders above every value and equals
+        // none, as in Spark, so each of these filters keeps the NaN row though the bounds hold no
+        // value that passes it.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Float64Array::from(vec![1.0, f64::NAN, 1.0]))],
+        )?;
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let session = create_session()?;
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(crate::formats::create_data_source_registry()?);
+        let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
+        for filter in ["x > 5", "x >= 5", "x <> 1"] {
+            let plan = from_ast_statement(parse_one_statement(&format!(
+                "SELECT x FROM parquet.`{}` WHERE {filter}",
+                path.display()
+            ))?)?;
+            let plan = resolver.resolve_named_plan(plan).await?.plan;
+            let batches = session.execute_logical_plan(plan).await?.collect().await?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 1, "{filter}");
         }
         Ok(())
     }

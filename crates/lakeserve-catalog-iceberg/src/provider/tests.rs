@@ -1644,6 +1644,59 @@ async fn test_drop_view() {
     test_drop_view_impl(Some("test")).await;
 }
 
+#[tokio::test]
+async fn an_identifier_of_a_nested_field_is_no_key_of_the_columns() {
+    let ctx = TestContext::new(None).await;
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    ctx.mock_get_json(
+        &ctx.path("/namespaces/db1/tables/composite"),
+        serde_json::json!({
+            "metadata-location": "s3://bucket/table/metadata/v1.metadata.json",
+            "metadata": {
+                "format-version": 2,
+                "table-uuid": "12345678-1234-1234-1234-123456789013",
+                "location": "s3://bucket/table",
+                "current-schema-id": 0,
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [
+                        { "id": 1, "name": "id", "required": true, "type": "long" },
+                        {
+                            "id": 2,
+                            "name": "s",
+                            "required": true,
+                            "type": {
+                                "type": "struct",
+                                "fields": [
+                                    { "id": 3, "name": "k", "required": true, "type": "long" }
+                                ]
+                            }
+                        }
+                    ],
+                    "identifier-field-ids": [1, 3]
+                }],
+                "default-spec-id": 0,
+                "partition-specs": [{ "spec-id": 0, "fields": [] }],
+                "default-sort-order-id": 0,
+                "sort-orders": [{ "order-id": 0, "fields": [] }],
+                "properties": {}
+            }
+        }),
+    )
+    .await;
+    let result = ctx
+        .catalog
+        .get_table(&namespace, "composite")
+        .await
+        .unwrap();
+    match result.kind {
+        // `id` alone does not identify a row: the key is omitted rather than narrowed.
+        TableKind::Table { constraints, .. } => assert!(constraints.is_empty()),
+        _ => panic!("Expected Table kind"),
+    }
+}
+
 async fn test_get_table_impl(name: Option<&str>) {
     let ctx = TestContext::new(name).await;
     let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();

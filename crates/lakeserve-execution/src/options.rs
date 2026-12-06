@@ -330,6 +330,13 @@ config_namespace! {
     pub struct OptimizerOptions {
         /// Whether aggregations are partly computed below joins that multiply their input.
         pub enable_eager_aggregation: bool, default = true
+        /// Whether, where the rows above an input do not count its duplicates (the input of
+        /// `SELECT DISTINCT` or of a `GROUP BY` with only `MIN`, `MAX` or `DISTINCT` aggregates,
+        /// and the side of an `INTERSECT`, `EXCEPT`, `IN` or `EXISTS` that filters the other),
+        /// an inner join there that returns the columns of one side only returns each row of
+        /// that side once, as a semi join, and the filtering side of a semi or anti join loses
+        /// its duplicate keys in each partition before it is shuffled or broadcast.
+        pub duplicate_insensitive_joins: bool, default = true
         /// The most rows of a top-N for which its scan reads only the columns the top-N orders
         /// by or the scan filters on, and the other columns of the rows the top-N keeps after it;
         /// 0 reads every column in the scan.
@@ -478,9 +485,16 @@ impl LakeserveOptions {
 /// DataFusion's options and Lakeserve's at their defaults: what every session starts from.
 pub fn default_session_options() -> ConfigOptions {
     let mut options = ConfigOptions::default();
+    options.optimizer.hash_join_single_partition_threshold = COLLECT_THRESHOLD_BYTES;
     options.extensions.insert(LakeserveOptions::default());
     options
 }
+
+/// The estimated build bytes below which a hash join collects its build, off a cluster (a
+/// coordinator with workers sets its own). DataFusion 56 raised its default from 1 MiB to 4 MiB
+/// (apache/datafusion#24558); in between, a build estimated small but large, such as TPC-DS q14b's
+/// INTERSECT of 8.6 M rows, is built on one thread instead of in every partition.
+pub const COLLECT_THRESHOLD_BYTES: usize = 1 << 20;
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
@@ -490,6 +504,15 @@ mod tests {
     use lakeserve_common_datafusion::options::{MAX_STALENESS_OPTION, max_staleness};
 
     use super::*;
+
+    #[test]
+    fn joins_collect_builds_below_one_mib() {
+        let options = default_session_options();
+        assert_eq!(
+            options.optimizer.hash_join_single_partition_threshold,
+            1 << 20
+        );
+    }
 
     #[test]
     fn options_are_set_by_their_dotted_keys() {

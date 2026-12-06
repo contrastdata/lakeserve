@@ -45,9 +45,33 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   uncompressed, and when later rows filled its dictionary, its plain values were too: ClickBench's
   `Title` came out up to 49% larger in some writes. Text that the codec barely shrinks even
   plain, such as random tokens, is still written uncompressed.
+- A filter on a floating-point column no longer returns NaN rows that it rejects when every other
+  value of the file passes it, such as `x < 5` over a file of 1.0, NaN and 2.0. With
+  `parquet.adaptive_row_filters` (on by default), the scan skipped such a filter, which the file's
+  bounds seemed to prove for every row, but Parquet's bounds leave out NaN.
+- A `>`, `>=` or `<>` filter on a floating-point column no longer loses NaN rows of a file, row
+  group or page whose other values fail it, such as `x > 5` over a row group of 1.0 and NaN.
+  Parquet's bounds leave out NaN, which orders above every value, so the scan skipped the rows by
+  their bounds. These filters now skip nothing by the bounds of a floating-point column; `<`, `<=`
+  and `=` still do.
 
 ### Added
 
+- A PostgreSQL endpoint (wire protocol v3, experimental): `psql`, PostgreSQL drivers, ORMs and
+  BI tools connect with a `postgres://` URL. `lakeserve start` serves it on `127.0.0.1:15432`
+  (`--pg-address`); `lakeserve coordinator` serves it when given `--pg-address`. It runs simple
+  and extended queries, cancellation, TLS (`--pg-tls-cert`, `--pg-tls-key`) and SCRAM-SHA-256
+  with the server's password, answers `pg_catalog` and `information_schema` from Lakeserve's
+  catalog, and rewrites PostgreSQL syntax into Lakeserve's SQL. `UPDATE`, `DELETE`, `MERGE` and
+  `INSERT ... SELECT` report 0 affected rows. SCRAM checks clients against a verifier file of its
+  own, `<password-file>.scram`, which Lakeserve writes beside the password file whenever it
+  creates a password; a password file written by an earlier version has none, so rerun
+  `lakeserve password` for it (deleting the old file first) to enable PostgreSQL SCRAM logins.
+  `pg.require_tls` refuses clients that do not connect over TLS. Each open PostgreSQL connection
+  holds a Lakeserve session, so connections count against `spark.max_sessions`. See
+  [PostgreSQL endpoint](docs/postgres.md). At shutdown the PostgreSQL and HTTP endpoints now
+  stop accepting connections and give running statements `spark.shutdown_grace_secs` to finish,
+  as Spark Connect does.
 - Buffered ingest (Experimental): `POST /v1/ingest?table=NAME` appends rows, as newline-delimited
   JSON or an Arrow IPC stream, to an Iceberg table. A request is answered once its rows are
   durable in a journal on the coordinator's disk, and the rows of many requests are committed to
@@ -79,6 +103,61 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
+  SF=10 runs 8-10% faster, TPC-H 4-6% and ClickBench 1-2%, on one node and on a cluster.
+- On a node that runs its queries itself, queries that run in the background (their scans read
+  more than `admission.background_scan_bytes`) start once the memory budget has room for what
+  their plan held when it last ran, instead of all at once, spilling together. ClickBench's 43
+  queries over 10 connections on 16 cores and 32 GiB (`lakeserve start`, half the memory) ran
+  1.88 queries/s instead of 0.36, as fast as one at a time (1.81): they wrote 0.7 GB of spill
+  files instead of 80 GB, and the slowest tenth of the queries took 15 s instead of 134 s. A
+  query whose plan holds little starts at once. See [capacity](docs/capacity.md#background-queries).
+- `date_add`, `date_sub`, `add_days`, `add_months` and `add_years` with a count from an integer
+  column add it as a number instead of making an interval from text for each row:
+  `date_add(DATE '1970-01-01', x)` over 10 million rows took as long as `date_from_unix_date(x)`,
+  0.01 s more than reading `x`, where it took 3.3 s more. A count of days whose sum overflows an
+  `INT` wraps, as in Spark, where it failed with "Date arithmetic overflow".
+- Iceberg files whose columns are stored narrower than the table's type, in another order or under
+  other names, such as Snowflake's (a `NUMBER` key of `decimal(38, 0)` stored in the fewest digits
+  its values take), keep the optimizations that read their Parquet statistics: a join's keys rule
+  out their row groups, a top-N bounds the pages its parts read, and a scan in parts reads only
+  the pages its filter keeps. These were skipped unless a file's column had the table's exact type
+  and place. Bounds are read as the scan reads the column, by field ID, and widened to the
+  table's type where the widening keeps values and order.
+- Joins under `SELECT DISTINCT`, under a `GROUP BY` with only `MIN`, `MAX` or `DISTINCT`
+  aggregates, and on the side of an `INTERSECT`, `EXCEPT`, `IN` or `EXISTS` that only filters
+  stop making a row for every match. An inner join there that returns the columns of one side only
+  returns each matching row of that side once, as a semi join; a broadcast join that must stay an
+  inner join first drops the duplicate keys of its probe side in each partition; and the filtering
+  side of a semi or anti join is made distinct on its keys before it is shuffled or broadcast,
+  where statistics count at least two rows for each key. TPC-DS q14a and q14b, `INTERSECT`s of
+  three joins of sales to items, ran 24% faster at SF100 on one node and 16-18% faster on a
+  cluster. Turn it off with `lakeserve.optimizer.duplicate_insensitive_joins`.
+- An aggregate over joins on a key that a few values dominate, such as a count of the rows joined
+  per user where a few users hold thousands of rows in each table, is computed in part below the
+  joins. Planning now reads the most frequent values that a table's statistics count (the
+  frequent-items sketches written with its Iceberg statistics) and estimates a join from the rows
+  of each such value on both sides, where it took every key to hold as many rows: a join that a
+  few keys multiply into billions of rows was estimated at under a million and left as it was.
+  Equality and `IN` filters are estimated from the same counts. An aggregate pushed below a join
+  is pre-aggregated again where that side is itself such a join, and the work of pre-aggregating
+  it is counted from the rows of its inputs. A `COUNT(*)` over a star of four such joins on one
+  key, 18 billion joined rows, took 54 ms where it ran past a minute, and one of 11 billion rows
+  38 ms instead of 42 s.
+- Aggregates over `LEFT`, `RIGHT` and `FULL` outer joins that multiply rows are computed in part
+  below both inputs, as those over inner joins are: a row the join pads with nulls counts once,
+  as one row of its padded side.
+- A collected hash join whose probe side reads a scan of fewer row groups than the query has
+  partitions spreads that scan over all of them with a round-robin exchange, where the join is
+  estimated to make many times the rows it probes with or its build side holds more than 131,072
+  rows. Such a join, and every join above it on the same rows, ran on as many threads as the scan
+  had row groups.
+- An aggregate over an inner join whose inputs both have many rows per join key, as in
+  `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
+  aggregates each input by its join key first and multiplies each side's sums and counts by the
+  other side's count, where statistics show the join would make many more rows than its inputs
+  hold. That query on 6 million and 3.6 million rows of 1,000 keys ran in 30 ms instead of 62 s.
+  Sums of `BIGINT` columns are aggregated below joins as other sums are.
 - An aggregation of facts joined to a filtered dimension grouped by fixed-width columns and to a
   dimension of strings, such as sales per customer name in one year, sums the facts per customer
   and year before it joins the customers, as it did when no dimension was filtered: the strings
@@ -128,9 +207,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   soon after the first start of this version. To keep a table's history, set that property on
   it, or `'lakeserve.maintenance.enabled' = 'false'`, before upgrading, or start with
   `LAKESERVE_MAINTENANCE__ENABLED=false`.
+- Planning a query reads the frequent-items sketches of the Iceberg tables it resolves from their
+  statistics files, once per statistics file while the metadata cache keeps them.
 - The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no
   effect: whether a scan reads its files as they are listed is chosen for each query (see
   `iceberg.stream_files`). It is still accepted.
+- Parquet files that Lakeserve writes order `float` and `double` statistics by the IEEE 754 total
+  order and record their NaN counts, as arrow-rs 60.1.0 does. A page or row group that holds only
+  NaN has NaN bounds instead of none. Readers that predate this order ignore the statistics of
+  these columns: they lose row-group pruning on them, not rows.
 
 ## 0.2.0 (2026-12-03)
 

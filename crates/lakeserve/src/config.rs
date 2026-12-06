@@ -8,14 +8,16 @@ use figment::Figment;
 use lakeserve_common::config::{AppConfig, ENV_VAR_PREFIX};
 use lakeserve_execution::admission::AdmissionConfig;
 use lakeserve_mesh::MeshConfig;
+use lakeserve_pgwire::PasswordAuth;
 use lakeserve_storage::BlockCacheConfig;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::banner::BannerConfig;
 use crate::budget::MemoryConfig;
 
 /// The sections that the server reads besides those of `application.yaml`.
-const SECTIONS: [&str; 5] = ["memory", "block_cache", "admission", "mesh", "banner"];
+const SECTIONS: [&str; 6] = ["memory", "block_cache", "admission", "mesh", "banner", "pg"];
 
 #[derive(Debug)]
 pub(crate) struct Config {
@@ -26,6 +28,30 @@ pub(crate) struct Config {
     pub admission: AdmissionConfig,
     pub mesh: MeshConfig,
     pub banner: BannerConfig,
+    pub pg: PgConfig,
+}
+
+/// The PostgreSQL endpoint's settings, besides its address and TLS files on the command line.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PgConfig {
+    /// How clients present the password, when the server has one: `scram` (SCRAM-SHA-256) or
+    /// `password`, in clear, for clients without SCRAM.
+    pub password_auth: PasswordAuth,
+    /// The most PostgreSQL connections open at once.
+    pub max_connections: usize,
+    /// Whether PostgreSQL clients must connect over TLS, which needs the TLS files.
+    pub require_tls: bool,
+}
+
+impl Default for PgConfig {
+    fn default() -> Self {
+        Self {
+            password_auth: PasswordAuth::Scram,
+            max_connections: 256,
+            require_tls: false,
+        }
+    }
 }
 
 impl Config {
@@ -43,6 +69,7 @@ impl Config {
             admission: section(&figment, "admission")?,
             mesh: section(&figment, "mesh")?,
             banner: section(&figment, "banner")?,
+            pg: section(&figment, "pg")?,
         })
     }
 }

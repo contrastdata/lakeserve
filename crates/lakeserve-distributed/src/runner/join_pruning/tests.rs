@@ -329,6 +329,7 @@ fn a_build_scan_keeps_the_constants_and_ordering_of_its_build() {
 }
 
 #[test]
+#[expect(deprecated)]
 fn builds_know_the_filters_they_read_from_outside_and_copies_keep_their_own() {
     use crate::test::{files, hash_join, parquet_scan_of};
     let key: PhysicalExprRef = Arc::new(Column::new("a", 0));
@@ -571,6 +572,7 @@ fn context(settings: &[(&str, &str)]) -> SessionContext {
 
 /// `keys` joined, as a build of `join_type`, to a probe table of four files of keys 0..400
 /// whose scan the join's dynamic filter reaches.
+#[expect(deprecated)]
 async fn plan_of(
     ctx: &SessionContext,
     build_keys: Vec<Option<i64>>,
@@ -719,6 +721,7 @@ async fn a_pruned_plan_answers_as_the_plan_does() {
 /// A versioned build may prune different probe files on each hit. Replacing the
 /// build at the same path, changing the join key, and an unversioned scan all miss.
 #[tokio::test]
+#[expect(deprecated)]
 async fn cached_builds_prune_the_current_probe() {
     use lakeserve_execution::reuse::ArtifactCache;
     let ctx = context(&[
@@ -912,6 +915,7 @@ async fn a_limit_cannot_reuse_keys_from_an_earlier_execution() {
 /// `fact ⋈ parent ⋈ grandparent`: the fact table (four files of keys 0..400) joined to a
 /// parent table (four files of keys 0..400 and grandparent keys `v` = 10 × key), whose scan
 /// the filter of the grandparent's join reaches; the grandparent is `keys` of `v`.
+#[expect(deprecated)]
 async fn chain_plan(ctx: &SessionContext, keys: Vec<i64>) -> Arc<dyn ExecutionPlan> {
     let store = Arc::new(InMemory::new());
     let ranges = [0..100, 100..200, 200..300, 300..400];
@@ -1136,6 +1140,7 @@ async fn substitutes_stand_in_for_the_filters_they_replace() {
 /// `join_pruning_partitioned`: its probe stays partitioned and is pruned, and it answers as the
 /// plan does.
 #[tokio::test]
+#[expect(deprecated)]
 async fn a_partitioned_join_of_a_small_build_collects_it() {
     let keys = vec![Some(150), Some(160), None, Some(350)];
     // The join of `plan_of`, partitioned by its keys into two partitions on both sides.
@@ -1255,8 +1260,14 @@ async fn a_build_past_its_byte_cap_prunes_by_its_summary() {
 }
 
 /// A collected join whose build aggregates a scan, over a probe of four files that each hold
-/// every key 0..400, whose bounds rule none out; with `aggregate` off, the build only scans.
-async fn build_once_plan(ctx: &SessionContext, aggregate: bool) -> Arc<dyn ExecutionPlan> {
+/// every key 0..400, whose bounds rule none out; with `aggregate` off, the build only scans. The
+/// build's scan reads `outside`, the filter of an operator above, if given.
+#[expect(deprecated)]
+async fn build_once_plan(
+    ctx: &SessionContext,
+    aggregate: bool,
+    outside: Option<PhysicalExprRef>,
+) -> Arc<dyn ExecutionPlan> {
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 
     let store = Arc::new(InMemory::new());
@@ -1286,8 +1297,12 @@ async fn build_once_plan(ctx: &SessionContext, aggregate: bool) -> Arc<dyn Execu
             ])
             .build(),
     );
+    let mut build_source = ParquetSource::new(Arc::clone(&schema));
+    if let Some(outside) = outside {
+        build_source = build_source.with_predicate(outside);
+    }
     let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
-        FileScanConfigBuilder::new(url, Arc::new(ParquetSource::new(Arc::clone(&schema))))
+        FileScanConfigBuilder::new(url, Arc::new(build_source))
             .with_file_groups(vec![FileGroup::new(vec![build_file])])
             .build(),
     );
@@ -1331,8 +1346,8 @@ async fn build_once_plan(ctx: &SessionContext, aggregate: bool) -> Arc<dyn Execu
 #[tokio::test]
 async fn joins_that_save_work_are_selected_to_be_built_once() {
     let ctx = context(&[]);
-    let computed = build_once_plan(&ctx, true).await;
-    let scanned = build_once_plan(&ctx, false).await;
+    let computed = build_once_plan(&ctx, true, None).await;
+    let scanned = build_once_plan(&ctx, false, None).await;
     let build = |plan: &Arc<dyn ExecutionPlan>| {
         Arc::clone(plan.downcast_ref::<HashJoinExec>().unwrap().left())
     };
@@ -1421,6 +1436,68 @@ async fn joins_that_save_work_are_selected_to_be_built_once() {
     assert!(!replicated_scans(&computed, 0).is_empty());
 }
 
+/// A build that reads the filter of a join above its own, as DataFusion 56 pushes a join's filter
+/// into the builds of the joins of its probe side, is still built once: evaluated first, it reads
+/// the filter unfilled. Selected to prune, it waits for that join, and a filter that no join
+/// produces, such as a TopK's, keeps it from being built once, as before.
+#[tokio::test]
+#[expect(deprecated)]
+async fn builds_reading_filters_of_joins_above_are_still_built_once() {
+    let ctx = context(&[]);
+    let key: PhysicalExprRef = Arc::new(Column::new("k", 0));
+    let above = Arc::new(DynamicFilterPhysicalExpr::new(vec![key], lit(true)));
+    let inner = build_once_plan(&ctx, true, Some(Arc::clone(&above) as _)).await;
+    let build = Arc::clone(inner.downcast_ref::<HashJoinExec>().unwrap().left());
+    assert_eq!(
+        outside_filters(&build).unwrap().map(|ids| ids.len()),
+        Some(1)
+    );
+    let bytes = replicated_build_bytes(&build, 0).unwrap();
+    let once = |prune| Selection {
+        prune,
+        build_once: Some(BuildOnce {
+            workers: 4,
+            min_bytes: 3 * bytes,
+            max_replicated_bytes: u64::MAX,
+            rows_inline_max: 1 << 20,
+        }),
+        ..selection(prune)
+    };
+    assert!(select(&inner, once(false)).unwrap().is_empty());
+    let keys = RecordBatch::try_new(
+        build.schema(),
+        vec![Arc::new(Int64Array::from(vec![150, 155]))],
+    )
+    .unwrap();
+    let outer_build =
+        MemorySourceConfig::try_new_exec(&[vec![keys]], build.schema(), None).unwrap();
+    let outer: Arc<dyn ExecutionPlan> = Arc::new(
+        HashJoinExec::try_new(
+            outer_build,
+            inner,
+            vec![(
+                Arc::new(Column::new("k", 0)) as _,
+                Arc::new(Column::new("k", 0)) as _,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap()
+        .with_dynamic_filter_expr(above)
+        .unwrap(),
+    );
+    let selected = select(&outer, once(false)).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].build_once && selected[0].needs.is_empty());
+    // With chains, it waits for the build of the join above.
+    let chained = select(&outer, once(true)).unwrap();
+    assert!(chained.iter().any(|c| c.build_once && c.needs.len() == 1));
+}
+
 /// A build whose keys so far rule out no probe unit stops at the first test, as more keys
 /// cannot rule out more; the join runs as planned, and answers alike. Off, it runs to the end.
 #[tokio::test]
@@ -1466,7 +1543,7 @@ async fn builds_whose_keys_rule_out_nothing_stop_early() {
 #[tokio::test]
 async fn builds_past_their_caps_or_shared_bytes_are_kept_only_where_their_keys_prune() {
     let ctx = context(&[]);
-    let plan = build_once_plan(&ctx, true).await;
+    let plan = build_once_plan(&ctx, true, None).await;
     let join = plan.downcast_ref::<HashJoinExec>().unwrap();
     let keys: Vec<PhysicalExprRef> = join.on().iter().map(|(l, _)| Arc::clone(l)).collect();
     let options = DistributedOptions::default();
@@ -1703,16 +1780,28 @@ async fn the_pass_is_off_by_default_and_skips_joins_that_keep_probe_rows() {
 /// A file of four row groups of 100 keys each, 0..400, its footer in `ctx`'s metadata cache
 /// if `cached`, as units of one row group each.
 async fn row_group_units(ctx: &SessionContext, cached: bool) -> Vec<PartitionedFile> {
-    use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
-    use datafusion::parquet::file::properties::WriterProperties;
     let k: ArrayRef = Arc::new(Int64Array::from_iter_values(0..400));
     let batch = RecordBatch::try_from_iter([("k", k)]).unwrap();
+    let bounds = (ScalarValue::Int64(Some(0)), ScalarValue::Int64(Some(399)));
+    row_group_units_of(ctx, cached, &batch, bounds).await
+}
+
+/// A file of `batch` in four row groups of 100 rows each, its footer in `ctx`'s metadata cache
+/// if `cached`, as units of one row group each, which the file's `bounds` of the key bound.
+async fn row_group_units_of(
+    ctx: &SessionContext,
+    cached: bool,
+    batch: &RecordBatch,
+    bounds: (ScalarValue, ScalarValue),
+) -> Vec<PartitionedFile> {
+    use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
+    use datafusion::parquet::file::properties::WriterProperties;
     let mut bytes = vec![];
     let properties = WriterProperties::builder()
         .set_max_row_group_row_count(Some(100))
         .build();
     let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
-    writer.write(&batch).unwrap();
+    writer.write(batch).unwrap();
     writer.close().unwrap();
     let store = Arc::new(InMemory::new());
     let size = bytes.len() as u64;
@@ -1746,7 +1835,13 @@ async fn row_group_units(ctx: &SessionContext, cached: bool) -> Vec<PartitionedF
     let offsets: Vec<i64> = groups.iter().map(|g| g.offset).collect();
     let metadata = Arc::new(ParquetScanMetadata {
         row_groups: groups,
-        columns: vec!["k".to_string()].into(),
+        columns: batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>()
+            .into(),
     });
     (0..4)
         .map(|index| {
@@ -1757,8 +1852,8 @@ async fn row_group_units(ctx: &SessionContext, cached: bool) -> Vec<PartitionedF
                 num_rows: Precision::Exact(400),
                 total_byte_size: Precision::Absent,
                 column_statistics: vec![ColumnStatistics {
-                    min_value: Precision::Inexact(ScalarValue::Int64(Some(0))),
-                    max_value: Precision::Inexact(ScalarValue::Int64(Some(399))),
+                    min_value: Precision::Inexact(bounds.0.clone()),
+                    max_value: Precision::Inexact(bounds.1.clone()),
                     ..ColumnStatistics::new_unknown()
                 }],
             })));
@@ -1769,6 +1864,77 @@ async fn row_group_units(ctx: &SessionContext, cached: bool) -> Vec<PartitionedF
             unit
         })
         .collect()
+}
+
+#[tokio::test]
+async fn row_groups_of_keys_stored_narrower_are_dropped_by_their_bounds() {
+    use datafusion::arrow::array::Decimal128Array;
+    use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+    // As Snowflake writes an Iceberg table: a `NUMBER` key of `decimal(38, 0)` in the fewest
+    // digits its values take, after a column the table places later, under another name,
+    // matched by field ID.
+    let with_id = |field: Field, id: &str| {
+        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
+    };
+    let comment: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..400).map(|i| format!("a comment longer than sixteen bytes {i}")),
+    ));
+    let key: ArrayRef = Arc::new(
+        Decimal128Array::from_iter_values(0..400)
+            .with_precision_and_scale(8, 0)
+            .unwrap(),
+    );
+    let written = Arc::new(Schema::new(vec![
+        with_id(Field::new("O_COMMENT", DataType::Utf8, false), "9"),
+        with_id(
+            Field::new("O_ORDERKEY", key.data_type().clone(), false),
+            "1",
+        ),
+    ]));
+    let batch = RecordBatch::try_new(written, vec![comment, key]).unwrap();
+    let ctx = context(&[]);
+    let decimal = |value: i128| ScalarValue::Decimal128(Some(value), 38, 0);
+    let units = row_group_units_of(&ctx, true, &batch, (decimal(0), decimal(399))).await;
+    let table = Arc::new(Schema::new(vec![with_id(
+        Field::new("o_orderkey", DataType::Decimal128(38, 0), true),
+        "1",
+    )]));
+    let config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::local_filesystem(),
+        Arc::new(ParquetSource::new(Arc::clone(&table))),
+    )
+    .with_file_groups(vec![FileGroup::new(units)])
+    .build();
+    let keys: ArrayRef = Arc::new(
+        Decimal128Array::from(vec![Some(150), Some(160), Some(399)])
+            .with_precision_and_scale(38, 0)
+            .unwrap(),
+    );
+    let set = KeySet::try_new(&DataType::Decimal128(38, 0), &[keys])
+        .unwrap()
+        .unwrap();
+    let tests = vec![KeyTest {
+        column: 0,
+        name: "o_orderkey".to_string(),
+        set: Arc::new(set),
+    }];
+    let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+    let mut levels = RowGroupBounds::new(cache.as_ref());
+    let (pruned, counts) = prune_scan(&config, &tests, false, Some(&mut levels));
+    let mut ranges: Vec<i64> = pruned
+        .unwrap()
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .map(|u| u.range.as_ref().unwrap().start)
+        .collect();
+    ranges.sort();
+    let units: Vec<i64> = config.file_groups[0]
+        .iter()
+        .map(|u| u.range.as_ref().unwrap().start)
+        .collect();
+    assert_eq!(ranges, vec![units[1], units[3]]);
+    assert_eq!((counts.by_bounds, counts.by_row_groups), (0, 2));
 }
 
 #[tokio::test]

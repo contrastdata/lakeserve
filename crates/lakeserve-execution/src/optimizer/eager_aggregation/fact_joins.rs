@@ -454,7 +454,7 @@ fn pairs_between(graph: &JoinGraph, left: &LogicalPlan, right: &LogicalPlan) -> 
 
 /// Whether evaluating `expr` cannot fail on any row: columns, literals, casts that widen a number
 /// and sums, differences and products of decimals whose exact results fit 38 digits, or of floats.
-fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
+pub(super) fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(..) => true,
         // A literal's cast too: the facts the dimensions drop may be all the rows it would see.
@@ -600,7 +600,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -653,40 +653,49 @@ mod tests {
             &[73_049, 200],
         );
         let condition = col("dates.year").eq(year);
-        let dates =
-            LogicalPlanBuilder::scan_with_filters("dates", dates, None, vec![condition.clone()])
-                .unwrap()
-                .filter(condition)
+        let dates = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new("dates", dates)
+                .with_filters(vec![condition.clone()])
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .filter(condition)
+        .unwrap()
+        .build()
+        .unwrap();
+        // A condition that simplified to `true` filters no customer.
+        LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new("customers", customers)
+                .with_filters(vec![lit(true)])
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .join(
+            LogicalPlanBuilder::scan("sales", sales, None)
                 .unwrap()
                 .build()
-                .unwrap();
-        // A condition that simplified to `true` filters no customer.
-        LogicalPlanBuilder::scan_with_filters("customers", customers, None, vec![lit(true)])
-            .unwrap()
-            .join(
-                LogicalPlanBuilder::scan("sales", sales, None)
-                    .unwrap()
-                    .build()
-                    .unwrap(),
-                JoinType::Inner,
-                (vec!["customers.c_key"], vec!["sales.customer"]),
-                None,
-            )
-            .unwrap()
-            .join(
-                dates,
-                JoinType::Inner,
-                (vec!["sales.day"], vec!["dates.d_key"]),
-                None,
-            )
-            .unwrap()
-            .aggregate(
-                vec![col("customers.name"), col("dates.year")],
-                vec![sum(col("sales.amount")).alias("total")],
-            )
-            .unwrap()
-            .build()
-            .unwrap()
+                .unwrap(),
+            JoinType::Inner,
+            (vec!["customers.c_key"], vec!["sales.customer"]),
+            None,
+        )
+        .unwrap()
+        .join(
+            dates,
+            JoinType::Inner,
+            (vec!["sales.day"], vec!["dates.d_key"]),
+            None,
+        )
+        .unwrap()
+        .aggregate(
+            vec![col("customers.name"), col("dates.year")],
+            vec![sum(col("sales.amount")).alias("total")],
+        )
+        .unwrap()
+        .build()
+        .unwrap()
     }
 
     async fn sorted_rows(plan: LogicalPlan) -> String {
