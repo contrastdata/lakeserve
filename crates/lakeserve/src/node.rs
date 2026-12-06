@@ -219,7 +219,7 @@ impl Node {
         info!(
             "memory: {} MiB for queries ({} MiB per query) and {} MiB of room for decoded \
              metadata, which holds up to {} MiB of Iceberg manifests, {} MiB of Iceberg position \
-             deletes and {} MiB of Parquet footers; up to {} MiB of decompressed Parquet pages; \
+             deletes, {} MiB of Iceberg table metadata and {} MiB of Parquet footers; up to {} MiB of decompressed Parquet pages; \
              {} MiB of reusable artifacts; {} MiB for what reads hold at once; block cache {:?} (path, open files); \
              {}",
             budget.execution >> 20,
@@ -227,6 +227,7 @@ impl Node {
             budget.metadata_room >> 20,
             budget.iceberg_manifests >> 20,
             budget.iceberg_position_deletes >> 20,
+            budget.iceberg_table_metadata >> 20,
             budget.parquet_footers >> 20,
             budget.parquet_pages >> 20,
             budget.reuse >> 20,
@@ -372,6 +373,7 @@ impl Node {
                     }
                 }),
                 iceberg_cache: metadata.iceberg,
+                commit_observers: Arc::default(),
                 file_metadata_cache: metadata.footers,
                 plan_artifacts: artifacts,
                 cardinality_history: metadata.history,

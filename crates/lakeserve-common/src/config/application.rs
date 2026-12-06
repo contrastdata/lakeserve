@@ -29,7 +29,9 @@ pub struct AppConfig {
     pub optimizer: OptimizerConfig,
     pub spark: SparkConfig,
     pub iceberg: IcebergConfig,
+    pub maintenance: MaintenanceConfig,
     pub telemetry: TelemetryConfig,
+    pub ingest: IngestConfig,
     /// Settings of every session, by their dotted keys.
     #[serde(deserialize_with = "deserialize_settings")]
     pub session: BTreeMap<String, String>,
@@ -109,12 +111,14 @@ impl AppConfig {
         for catalog in &self.catalog.list {
             catalog.validate()?;
         }
+        self.maintenance.validate(&self.catalog)?;
         if self.spark.max_sessions == 0 {
             return Err(CommonError::invalid(
                 "spark.max_sessions must be positive, such as 1024",
             ));
         }
-        self.telemetry.validate()
+        self.telemetry.validate()?;
+        self.ingest.validate()
     }
 }
 
@@ -800,7 +804,7 @@ pub struct IcebergConfig {
     pub manifest_prefetch_on_refresh: bool,
     pub statistics_on_write: bool,
     pub statistics_max_column_groups: usize,
-    pub metadata_cache: IcebergEntryCacheConfig,
+    pub metadata_cache: IcebergMetadataCacheConfig,
     pub snapshot_cache: IcebergEntryCacheConfig,
     pub manifest_cache: IcebergSizedCacheConfig,
     pub position_delete_cache: IcebergSizedCacheConfig,
@@ -829,6 +833,19 @@ impl IcebergStorageCredentialsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct IcebergMetadataCacheConfig {
+    pub max_entries: u64,
+    pub max_idle_secs: u64,
+    /// The most bytes of decoded table metadata files: unset for a share of the server's memory.
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub size_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IcebergEntryCacheConfig {
     pub max_entries: u64,
     pub max_idle_secs: u64,
@@ -843,6 +860,92 @@ pub struct IcebergSizedCacheConfig {
         deserialize_with = "deserialize_non_zero"
     )]
     pub size_limit: Option<u64>,
+}
+
+/// Automatic maintenance of Iceberg tables: which tables the coordinator compacts and expires
+/// the snapshots of in the background, and the thresholds and pace of that work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    pub enabled: bool,
+    pub catalogs: Vec<String>,
+    pub max_concurrent_jobs: usize,
+    pub side_passes: bool,
+    pub sweep_interval_ms: u64,
+    pub idle_recheck_interval_secs: u64,
+    pub min_check_interval_ms: u64,
+    pub backoff_base_ms: u64,
+    pub backoff_max_secs: u64,
+    pub shutdown_grace_secs: u64,
+    pub l0_soft_files: u32,
+    pub hard_small_files: u32,
+    pub max_rewrite_files: u32,
+    pub max_rewrite_bytes: u64,
+    pub delete_ratio_percent: u8,
+    pub delete_file_threshold: u32,
+    pub settle_after_secs: u64,
+    pub snapshot_max_age_secs: u64,
+    pub max_snapshots: u32,
+    pub snapshot_grace_secs: u64,
+    pub soft_expirable_snapshots: u32,
+}
+
+impl MaintenanceConfig {
+    /// The catalogs of `catalog` whose tables are maintained, each with whether its tables
+    /// are maintained unless they opt out (an `iceberg_local` catalog) or only if they opt in.
+    pub fn scope(&self, catalog: &CatalogConfig) -> Vec<(String, bool)> {
+        let local = |name: &str| {
+            catalog.list.iter().any(|configured| {
+                matches!(configured, CatalogType::IcebergLocal { name: known, .. } if known == name)
+            })
+        };
+        if self.catalogs.is_empty() {
+            return catalog
+                .list
+                .iter()
+                .filter_map(|configured| match configured {
+                    CatalogType::IcebergLocal { name, .. } => Some((name.clone(), true)),
+                    _ => None,
+                })
+                .collect();
+        }
+        self.catalogs
+            .iter()
+            .map(|name| (name.clone(), local(name)))
+            .collect()
+    }
+
+    fn validate(&self, catalog: &CatalogConfig) -> CommonResult<()> {
+        for name in &self.catalogs {
+            if !catalog.list.iter().any(|known| known.name() == name) {
+                return Err(CommonError::invalid(format!(
+                    "maintenance.catalogs names {name}, which is not a catalog of catalog.list"
+                )));
+            }
+        }
+        let positive = [
+            ("max_concurrent_jobs", self.max_concurrent_jobs as u64),
+            ("sweep_interval_ms", self.sweep_interval_ms),
+            (
+                "idle_recheck_interval_secs",
+                self.idle_recheck_interval_secs,
+            ),
+            ("backoff_base_ms", self.backoff_base_ms),
+            ("backoff_max_secs", self.backoff_max_secs),
+            ("max_rewrite_bytes", self.max_rewrite_bytes),
+            ("max_snapshots", u64::from(self.max_snapshots)),
+            (
+                "soft_expirable_snapshots",
+                u64::from(self.soft_expirable_snapshots),
+            ),
+        ];
+        if let Some((key, _)) = positive.iter().find(|(_, value)| *value == 0) {
+            return Err(CommonError::invalid(format!(
+                "maintenance.{key} must be positive"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -918,6 +1021,75 @@ impl TelemetryConfig {
     }
 }
 
+/// Buffered appends over HTTP (`POST /v1/ingest`): where their journals are, when they are
+/// acknowledged and committed, and their limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestConfig {
+    pub enabled: bool,
+    #[serde(
+        serialize_with = "serialize_non_empty_string",
+        deserialize_with = "deserialize_non_empty_string"
+    )]
+    pub directory: Option<String>,
+    pub sync: IngestSync,
+    pub sync_interval_ms: u64,
+    pub publish_rows: u64,
+    pub publish_bytes: u64,
+    pub publish_interval_ms: u64,
+    pub throttled_publish_interval_ms: u64,
+    pub max_commits_per_second: u32,
+    pub max_request_bytes: u64,
+    pub max_journal_bytes: u64,
+    pub max_buffered_bytes: u64,
+    pub max_publish_lag_ms: u64,
+    pub max_wait_ms: u64,
+    pub shutdown_timeout_secs: u64,
+}
+
+impl IngestConfig {
+    fn validate(&self) -> CommonResult<()> {
+        if self.enabled && self.directory.is_none() {
+            return Err(CommonError::invalid(
+                "ingest.enabled needs ingest.directory, a local directory for the journals",
+            ));
+        }
+        let positive = [
+            ("sync_interval_ms", self.sync_interval_ms),
+            ("publish_rows", self.publish_rows),
+            ("publish_bytes", self.publish_bytes),
+            ("publish_interval_ms", self.publish_interval_ms),
+            (
+                "throttled_publish_interval_ms",
+                self.throttled_publish_interval_ms,
+            ),
+            (
+                "max_commits_per_second",
+                u64::from(self.max_commits_per_second),
+            ),
+            ("max_request_bytes", self.max_request_bytes),
+            ("max_journal_bytes", self.max_journal_bytes),
+            ("max_buffered_bytes", self.max_buffered_bytes),
+            ("max_publish_lag_ms", self.max_publish_lag_ms),
+        ];
+        if let Some((key, _)) = positive.iter().find(|(_, value)| *value == 0) {
+            return Err(CommonError::invalid(format!(
+                "ingest.{key} must be positive"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// When an ingest append is acknowledged relative to the sync of its journal write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IngestSync {
+    Group,
+    Interval,
+    Off,
+}
+
 /// How OTLP exports are sent: `grpc`, or `http-binary` and `http-json` over HTTP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -978,6 +1150,41 @@ mod tests {
         assert!(load_with_file("section", "[runtimes]\nstack_size = 1").is_err());
         let version = r#"parquet.writer_version = "3.0""#;
         assert!(load_with_file("writer", version).is_err());
+    }
+
+    #[test]
+    fn ingest_is_off_and_needs_a_directory_to_be_on() {
+        let config = AppConfig::load(None).unwrap();
+        assert!(!config.ingest.enabled);
+        assert_eq!(config.ingest.directory, None);
+        assert_eq!(config.ingest.sync, IngestSync::Group);
+        assert_eq!(config.ingest.publish_interval_ms, 1000);
+        let error = load_with_file("ingest-on", "ingest.enabled = true").unwrap_err();
+        assert!(error.to_string().contains("ingest.directory"), "{error}");
+        let config = load_with_file(
+            "ingest",
+            r#"
+            [ingest]
+            enabled = true
+            directory = "/data/ingest"
+            sync = "interval"
+            publish_rows = 10
+            "#,
+        )
+        .unwrap();
+        assert!(config.ingest.enabled);
+        assert_eq!(config.ingest.directory.as_deref(), Some("/data/ingest"));
+        assert_eq!(config.ingest.sync, IngestSync::Interval);
+        assert_eq!(config.ingest.publish_rows, 10);
+        let error = load_with_file("ingest-rows", "ingest.publish_rows = 0").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ingest.publish_rows must be positive"),
+            "{error}"
+        );
+        assert!(load_with_file("ingest-sync", r#"ingest.sync = "never""#).is_err());
+        assert!(load_with_file("ingest-key", "ingest.rows = 1").is_err());
     }
 
     #[test]
@@ -1122,5 +1329,38 @@ mod tests {
         assert!(load_with_file("empty", &catalog(r#"warehouse = " ""#)).is_err());
         let stale = catalog(r#"warehouse = "/tmp/warehouse", table_revalidate_secs = 900"#);
         assert!(load_with_file("stale_local", &stale).is_err());
+    }
+
+    #[test]
+    fn maintenance_is_off_and_covers_the_local_catalogs_unless_it_names_others() {
+        let config = AppConfig::load(None).unwrap();
+        assert!(!config.maintenance.enabled);
+        assert_eq!(config.maintenance.snapshot_max_age_secs, 5 * 24 * 60 * 60);
+        assert_eq!(config.maintenance.max_snapshots, 500);
+        assert!(config.maintenance.scope(&config.catalog).is_empty());
+
+        let catalogs = r#"catalog.list = [
+            { type = "iceberg_local", name = "local", warehouse = "/tmp/warehouse" },
+            { type = "memory", name = "scratch", initial_database = ["default"] },
+        ]"#;
+        let config = load_with_file("maintenance", catalogs).unwrap();
+        assert_eq!(
+            config.maintenance.scope(&config.catalog),
+            [("local".to_string(), true)]
+        );
+        let listed = format!("{catalogs}\nmaintenance.catalogs = [\"scratch\", \"local\"]");
+        let config = load_with_file("maintenance_listed", &listed).unwrap();
+        assert_eq!(
+            config.maintenance.scope(&config.catalog),
+            [("scratch".to_string(), false), ("local".to_string(), true)]
+        );
+        let unknown = format!("{catalogs}\nmaintenance.catalogs = [\"lake\"]");
+        let error = load_with_file("maintenance_unknown", &unknown).unwrap_err();
+        assert!(
+            error.to_string().contains("maintenance.catalogs"),
+            "{error}"
+        );
+        let zero = format!("{catalogs}\nmaintenance.max_snapshots = 0");
+        assert!(load_with_file("maintenance_zero", &zero).is_err());
     }
 }

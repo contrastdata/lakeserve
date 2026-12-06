@@ -25,3 +25,5 @@ reqwest = { workspace = true }
 uuid = { workspace = true }
 hdrhistogram = { workspace = true }
 futures = { workspace = true }
+serde_json = { workspace = true }
+bytes = { workspace = true }

@@ -8,6 +8,34 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `MERGE` into an Iceberg table builds its hash join on the smaller side. The scan of the target
+  reported no row count, so a source too large to broadcast always put the whole target, with
+  the file path and metadata of every row, on the build side.
+- Row-level writes to an Iceberg table with many data files that have deletes no longer spread
+  every file over its own set of partitions: a `MERGE` into a table with 230 such files ran 3,735
+  streams and failed with `the server ran out of memory` under a 20 GiB limit.
+- A row-level write reads each Parquet position-delete file a batch at a time, instead of holding
+  all of its rows, whose data-file paths the server's memory limit did not count, while it
+  collects the positions of one data file.
+- `rewrite_data_files` on an Iceberg table partitioned by a transform (`years`, `truncate`,
+  `bucket`, ...) writes each file group with one writer. Every writer took rows of every group,
+  so a binpack could leave as many files as it read, and a rewrite of many small files could fail
+  with `Failed to allocate additional ... for IcebergWriter`.
+- A write into many partitions of an Iceberg table closes its least recently written files when
+  the memory pool refuses what its open files hold, instead of failing with `Failed to allocate
+  additional ... for IcebergWriter`. Each open file holds the Bloom filters of its integer and
+  string columns, so a few hundred open files could fill a server's pool.
+- `CREATE TABLE` with a `VARIANT` column in an Iceberg REST or local catalog stores Iceberg's
+  `variant` type, as `ALTER TABLE ... ADD COLUMN` does. It stored a
+  `struct<value: binary, metadata: binary>`, which other engines read as a struct.
+- `compute_table_stats` skips `VARIANT` columns, as Iceberg's action skips every non-primitive
+  column, instead of failing with `iceberg_theta_sketch does not support input type`.
+- `UPDATE` and `MERGE` can write a `VARIANT` value computed from the row, and any struct whose
+  table type has required fields. They failed with `Unsupported CAST from Struct(...)`.
+- `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
+  data files each hold one value in every column, such as a table partitioned by the columns
+  that vary, or one of single-row inserts. They failed with `Physical input schema should be
+  the same as the one converted from logical input schema`.
 - A write to an Iceberg table whose `main` is a tag fails, as in Iceberg, instead of moving the
   tag to the new snapshot.
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
@@ -44,6 +72,34 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   [PostgreSQL endpoint](docs/postgres.md). At shutdown the PostgreSQL and HTTP endpoints now
   stop accepting connections and give running statements `spark.shutdown_grace_secs` to finish,
   as Spark Connect does.
+- Buffered ingest (Experimental): `POST /v1/ingest?table=NAME` appends rows, as newline-delimited
+  JSON or an Arrow IPC stream, to an Iceberg table. A request is answered once its rows are
+  durable in a journal on the coordinator's disk, and the rows of many requests are committed to
+  the table together, about once a second, each exactly once across restarts and crashes.
+  `wait=published` answers once queries see the rows, and `GET /v1/ingest` shows the state per
+  table. `lakeserve start` has it on with its journals in `ingest` under the data directory; a
+  coordinator needs `ingest.enabled` and `ingest.directory`. Tables that ingest writes to get
+  the property `lakeserve.ingest.sequence`. See [buffered ingest](docs/ingest.md).
+- The Iceberg procedures `expire_snapshots` and `remove_orphan_files`, which failed with an
+  error pointing to Spark. `expire_snapshots` removes snapshots by Iceberg's retention rules
+  (`older_than`, `retain_last`, `snapshot_ids`, the `history.expire.*` properties and the
+  retention of each branch and tag), commits, and then deletes the data, delete, manifest,
+  manifest list and statistics files that no remaining snapshot reaches.
+  `remove_orphan_files` deletes the files in a table's location that its metadata does not name
+  and that are at least a day old, 3 days unless `older_than` is set; `dry_run` only lists
+  them. Both refuse a table with `gc.enabled=false`. See
+  [maintenance](docs/iceberg.md#maintenance-and-file-deletion).
+- Automatic table maintenance (Experimental): a coordinator with `maintenance.enabled` merges
+  the small data files of its Iceberg tables, expires their old snapshots and rewrites their
+  manifests in the background, by calling `rewrite_data_files`, `expire_snapshots` and
+  `rewrite_manifests` when a table passes its thresholds. `lakeserve start` has it on for the
+  tables of its `local` catalog; elsewhere it is off, and `maintenance.catalogs` and the table
+  property `lakeserve.maintenance.enabled` say which tables it covers. A table that does not
+  set `history.expire.max-snapshot-age-ms` keeps 5 days of snapshots and at most its newest
+  500, so time travel on a `lakeserve start` database now reaches that far and no further.
+  `GET /v1/maintenance` and the `lakeserve_maintenance_*` metrics show what it does. It merges
+  the files that buffered ingest commits, and ingest stops committing to a table while its
+  maintenance is far behind. See [automatic table maintenance](docs/maintenance.md).
 
 ### Faster
 
@@ -145,6 +201,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `lakeserve start` maintains the tables of its `local` catalog in the background (see Added).
+  A table there that does not set `history.expire.max-snapshot-age-ms` loses its snapshots
+  older than 5 days and those beyond its newest 500, with the files that only they reached,
+  soon after the first start of this version. To keep a table's history, set that property on
+  it, or `'lakeserve.maintenance.enabled' = 'false'`, before upgrading, or start with
+  `LAKESERVE_MAINTENANCE__ENABLED=false`.
 - Planning a query reads the frequent-items sketches of the Iceberg tables it resolves from their
   statistics files, once per statistics file while the metadata cache keeps them.
 - The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no

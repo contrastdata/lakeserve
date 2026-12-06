@@ -17,8 +17,9 @@ use lakeserve_distributed::{JOIN_PRUNING, Placements};
 use lakeserve_execution::admission::Admission;
 use lakeserve_execution::memory_pool::ServerMemoryPool;
 use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
-use lakeserve_memory::{SERVER, ScanGate};
+use lakeserve_memory::{Area, SERVER, ScanGate};
 use lakeserve_spark_connect::http::http1_builder;
+use lakeserve_spark_connect::ingest::{IngestService, RunningIngest};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use lakeserve_storage::{BlockCache, ObjectStoreCounters};
 use log::{info, warn};
@@ -61,9 +62,13 @@ pub(crate) struct Metrics {
 /// What a coordinator serves: the queries it answered, the admission they passed and, with
 /// workers, where they ran.
 pub(crate) struct Served {
+    /// Table maintenance, once the endpoints have started it.
+    pub maintenance: Arc<lakeserve_spark_connect::maintenance::RunningMaintenance>,
     pub queries: Arc<QueryCounters>,
     pub admission: Arc<Admission>,
     pub placements: Option<Arc<Placements>>,
+    /// Buffered ingest, once the endpoints have started it.
+    pub ingest: Arc<RunningIngest>,
 }
 
 impl Metrics {
@@ -73,10 +78,16 @@ impl Metrics {
         self.render_counters(&mut out);
         self.render_gauges(&mut out);
         if let Some(served) = &self.served {
+            if let Some(maintenance) = served.maintenance.get() {
+                render_maintenance(&mut out, maintenance);
+            }
             render_queries(&mut out, &served.queries);
             render_admission(&mut out, &served.admission);
             if let Some(placements) = &served.placements {
                 render_placements(&mut out, placements);
+            }
+            if let Some(ingest) = served.ingest.get() {
+                render_ingest(&mut out, ingest);
             }
         }
         out
@@ -540,6 +551,16 @@ impl Metrics {
                 Some(iceberg.manifests_memory_limit() as usize),
             ),
             (
+                "lakeserve_iceberg_table_metadata_cache_bytes",
+                "Bytes of decoded Iceberg table metadata files held, as measured when each was decoded.",
+                Some(iceberg.table_metadata_memory_used() as usize),
+            ),
+            (
+                "lakeserve_iceberg_table_metadata_cache_limit_bytes",
+                "Bytes of decoded Iceberg table metadata files the server may hold.",
+                Some(iceberg.table_metadata_memory_limit() as usize),
+            ),
+            (
                 "lakeserve_iceberg_position_delete_cache_bytes",
                 "Bytes of decoded Iceberg position deletes held, as estimated.",
                 Some(iceberg.position_deletes_memory_used() as usize),
@@ -607,6 +628,31 @@ impl Metrics {
             if let Some(value) = value {
                 write_metric(out, "gauge", name, help, value);
             }
+        }
+        render_areas(out);
+        let attributed = Area::ALL
+            .into_iter()
+            .map(Area::held)
+            .chain(queries.iter().map(|query| query.held()))
+            .fold(0usize, usize::saturating_add);
+        for (name, help, value) in [
+            (
+                "lakeserve_memory_unattributed_bytes",
+                "Bytes the allocator counts that neither a running query nor an area holds: the caches of decoded metadata and pages, and everything else.",
+                SERVER.used().saturating_sub(attributed) as u64,
+            ),
+            (
+                "lakeserve_iceberg_table_metadata_entries",
+                "Iceberg metadata files held decoded.",
+                iceberg.table_metadata_entries(),
+            ),
+            (
+                "lakeserve_iceberg_snapshot_entries",
+                "Iceberg snapshots whose manifest lists and files are held.",
+                iceberg.snapshot_entries(),
+            ),
+        ] {
+            write_metric(out, "gauge", name, help, value);
         }
     }
 
@@ -730,6 +776,82 @@ fn reuse_gauges(
     ]
 }
 
+/// What table maintenance did, all tables together, and what its tables owe now.
+fn render_maintenance(
+    out: &mut String,
+    maintenance: &lakeserve_spark_connect::maintenance::MaintenanceService,
+) {
+    for (name, help, value) in maintenance.counters() {
+        let name = format!("lakeserve_maintenance_{name}_total");
+        write_metric(out, "counter", &name, help, value);
+    }
+    let status = maintenance.status();
+    let sum = |value: fn(&lakeserve_spark_connect::maintenance::TableStatus) -> u64| -> u64 {
+        status.tables.iter().map(value).sum()
+    };
+    for (name, help, value) in [
+        (
+            "lakeserve_maintenance_tables",
+            "Tables under automatic maintenance.",
+            status.tables.len() as u64,
+        ),
+        (
+            "lakeserve_maintenance_running",
+            "Tables whose state is being read or whose maintenance action is running.",
+            status.running as u64,
+        ),
+        (
+            "lakeserve_maintenance_hard_pressure_tables",
+            "Tables whose debt is past a hard threshold, which slows ingest's commits.",
+            sum(|table| u64::from(matches!(table.pressure.as_str(), "hard" | "stop"))),
+        ),
+        (
+            "lakeserve_maintenance_stop_pressure_tables",
+            "Tables whose debt is past a hard threshold many times over, which stops ingest.",
+            sum(|table| u64::from(table.pressure.as_str() == "stop")),
+        ),
+        (
+            "lakeserve_maintenance_failing_tables",
+            "Tables whose last state read or action failed and is being retried.",
+            sum(|table| u64::from(table.consecutive_failures > 0)),
+        ),
+        (
+            "lakeserve_maintenance_small_files",
+            "Data files below full size at the last read of each table.",
+            sum(|table| table.debt.map_or(0, |debt| debt.small_files())),
+        ),
+        (
+            "lakeserve_maintenance_snapshots",
+            "Snapshots at the last read of each table.",
+            sum(|table| table.debt.map_or(0, |debt| debt.snapshots)),
+        ),
+    ] {
+        write_metric(out, "gauge", name, help, value);
+    }
+}
+
+/// What each part of the server that is not a query holds, by its area: what its work allocated
+/// outside any query and has not freed, and what the values it holds count.
+fn render_areas(out: &mut String) {
+    for (name, help, value) in [
+        (
+            "lakeserve_memory_area_bytes",
+            "Bytes a part of the server that is not a query holds: what its work allocated outside any query and has not freed, and what the values it holds count.",
+            Area::held as fn(Area) -> usize,
+        ),
+        (
+            "lakeserve_memory_area_adopted_bytes",
+            "Bytes the values a part of the server holds count, such as the entries of its caches, as measured when they were made.",
+            Area::adopted,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+        for area in Area::ALL {
+            let _ = writeln!(out, "{name}{{area=\"{}\"}} {}", area.name(), value(area));
+        }
+    }
+}
+
 /// Writes one metric of `kind` (counter or gauge) with its help text.
 fn write_metric(out: &mut String, kind: &str, name: &str, help: &str, value: impl Display) {
     // Writing to a String cannot fail.
@@ -780,6 +902,67 @@ fn render_admission(out: &mut String, admission: &Admission) {
         s.queued,
         u8::from(s.overloaded),
     );
+}
+
+/// What buffered ingest did, all tables together, and what its journals hold now.
+fn render_ingest(out: &mut String, ingest: &IngestService) {
+    for (name, help, value) in ingest.metrics().described() {
+        let name = format!("lakeserve_ingest_{name}_total");
+        write_metric(out, "counter", &name, help, value);
+    }
+    let tables = ingest.status();
+    let sum = |value: fn(&lakeserve_spark_connect::ingest::TableStatus) -> u64| -> u64 {
+        tables.iter().map(value).sum()
+    };
+    for (name, help, value) in [
+        (
+            "lakeserve_ingest_tables",
+            "Tables that have an ingest journal.",
+            tables.len() as u64,
+        ),
+        (
+            "lakeserve_ingest_buffered_rows",
+            "Rows acknowledged and not yet committed to their tables.",
+            sum(|table| table.buffered_rows),
+        ),
+        (
+            "lakeserve_ingest_buffered_bytes",
+            "Bytes of encoded rows acknowledged and not yet committed to their tables.",
+            sum(|table| table.buffered_bytes),
+        ),
+        (
+            "lakeserve_ingest_memory_bytes",
+            "Bytes of encoded rows that ingest holds in memory.",
+            sum(|table| table.memory_bytes),
+        ),
+        (
+            "lakeserve_ingest_journal_bytes",
+            "Bytes of the ingest journals' segments on disk.",
+            sum(|table| table.journal_bytes),
+        ),
+        (
+            "lakeserve_ingest_paused_tables",
+            "Tables whose publication waits for maintenance to catch up.",
+            sum(|table| u64::from(table.paused)),
+        ),
+        (
+            "lakeserve_ingest_throttled_tables",
+            "Tables committed less often, in larger commits, while maintenance is far behind.",
+            sum(|table| u64::from(table.throttled)),
+        ),
+        (
+            "lakeserve_ingest_stalled_tables",
+            "Tables whose publication is stopped until someone acts: see GET /v1/ingest.",
+            sum(|table| u64::from(table.stalled)),
+        ),
+        (
+            "lakeserve_ingest_failing_tables",
+            "Tables whose last publication or recovery failed and is being retried.",
+            sum(|table| u64::from(table.last_error.is_some())),
+        ),
+    ] {
+        write_metric(out, "gauge", name, help, value);
+    }
 }
 
 /// The queries a coordinator answered, by how they ended, and the time they took.

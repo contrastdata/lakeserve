@@ -55,3 +55,41 @@ pub(super) fn optional_string(
         value => plan_err!("Procedure argument '{name}' is not a string: {value:?}"),
     }
 }
+
+pub(super) fn optional_string_map(
+    invocation: &LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    match invocation.argument(name) {
+        Some(LakeProcedureValue::StringMap(value)) => Ok(Some(value.clone())),
+        Some(LakeProcedureValue::Null) | None => Ok(None),
+        value => plan_err!("Procedure argument '{name}' is not a map of strings: {value:?}"),
+    }
+}
+
+pub(super) fn optional_bool(
+    invocation: &LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<bool>> {
+    match invocation.argument(name) {
+        Some(LakeProcedureValue::Boolean(value)) => Ok(Some(*value)),
+        Some(LakeProcedureValue::Null) | None => Ok(None),
+        value => plan_err!("Procedure argument '{name}' is not a boolean: {value:?}"),
+    }
+}
+
+pub(super) fn optional_i32(
+    invocation: &LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<i32>> {
+    match invocation.argument(name) {
+        Some(LakeProcedureValue::Int32(value)) => Ok(Some(*value)),
+        Some(LakeProcedureValue::Int64(value)) => i32::try_from(*value).map(Some).map_err(|_| {
+            datafusion::common::plan_datafusion_err!(
+                "Procedure argument '{name}' is out of range: {value}"
+            )
+        }),
+        Some(LakeProcedureValue::Null) | None => Ok(None),
+        value => plan_err!("Procedure argument '{name}' is not an integer: {value:?}"),
+    }
+}

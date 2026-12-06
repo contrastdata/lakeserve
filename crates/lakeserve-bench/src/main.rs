@@ -6,6 +6,7 @@
 //! generator down (no coordinated omission).
 
 mod engines;
+mod ingest;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -31,6 +32,8 @@ struct Cli {
 enum Command {
     /// Ramp an open-loop load through a list of target rates.
     Ramp(RampArgs),
+    /// Send seeded agent-trace rows to an ingest endpoint and measure it.
+    Ingest(ingest::IngestArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -314,6 +317,7 @@ fn parse_request_timeout(value: &str) -> Result<Duration, String> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
         Command::Ramp(args) => ramp(args).await,
+        Command::Ingest(args) => ingest::run(args).await,
     }
 }
 
@@ -357,7 +361,9 @@ mod tests {
             "--queries",
             "queries.sql",
         ])?;
-        let Command::Ramp(args) = cli.command;
+        let Command::Ramp(args) = cli.command else {
+            return Err("expected the ramp command".into());
+        };
         assert_eq!(args.request_timeout_seconds, Duration::from_secs(30));
         assert_eq!(parse_request_timeout("0.05")?, Duration::from_millis(50));
         for value in ["0", "-1", "NaN", "inf", "1e100", "invalid"] {

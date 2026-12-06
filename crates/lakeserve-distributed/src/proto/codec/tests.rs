@@ -692,6 +692,83 @@ fn test_round_trip_iceberg_commit_preserves_rewrite_intent() -> Result<()> {
 }
 
 #[test]
+fn test_round_trip_iceberg_rewrite_of_data_files() -> Result<()> {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use lakeserve_iceberg::physical_plan::commit::validation::{CommitValidation, ConflictFilter};
+
+    let input_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+    let table_url = Url::parse("file:///tmp/iceberg-rewrite-codec/")
+        .map_err(|error| plan_datafusion_err!("{error}"))?;
+    let options = IcebergWriterExecOptions {
+        rewrite_lineage: true,
+        target_file_size_bytes: Some(4096),
+        ..Default::default()
+    };
+    let write_context = lakeserve_iceberg::physical_plan::prepare_iceberg_write_context(
+        &table_url,
+        None,
+        &options,
+        &[],
+        &PhysicalSinkMode::Append,
+        input_schema.as_ref(),
+    )?;
+    for dangling in [false, true] {
+        let writer = IcebergWriterExec::new(
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema))),
+            table_url.clone(),
+            vec![],
+            PhysicalSinkMode::Append,
+            false,
+            options.clone(),
+            write_context.clone(),
+        )?;
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergCommitExec::new(
+                Arc::new(writer),
+                table_url.clone(),
+                None,
+                SnapshotUpdateKind::RewriteDataFiles,
+            )
+            .with_expected_snapshot_id(Some(Some(42)))
+            .with_validation(Some(CommitValidation {
+                starting_snapshot_id: Some(42),
+                isolation_level: None,
+                filter: ConflictFilter::always_true(),
+                removes_matching_files: false,
+            }))
+            .with_removed_data_file_paths(vec!["data/old.parquet".to_string()])
+            .with_remove_dangling_deletes(dangling),
+        );
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let commit = decoded
+            .downcast_ref::<IcebergCommitExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
+        assert_eq!(
+            commit.snapshot_update_kind(),
+            SnapshotUpdateKind::RewriteDataFiles
+        );
+        assert_eq!(commit.remove_dangling_deletes(), dangling);
+        assert_eq!(commit.removed_data_file_paths(), &["data/old.parquet"]);
+        assert_eq!(
+            commit
+                .validation()
+                .and_then(|validation| validation.starting_snapshot_id),
+            Some(42)
+        );
+        let writer = commit
+            .input()
+            .downcast_ref::<IcebergWriterExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded input is not an IcebergWriterExec"))?;
+        assert!(writer.options().rewrite_lineage);
+        assert_eq!(writer.options().target_file_size_bytes, Some(4096));
+    }
+    Ok(())
+}
+
+#[test]
 fn test_round_trip_iceberg_commit_preserves_staged_table() -> Result<()> {
     use datafusion::physical_plan::empty::EmptyExec;
     use lakeserve_iceberg::operations::staged::{StagedTable, TableDefinition};
@@ -732,6 +809,50 @@ fn test_round_trip_iceberg_commit_preserves_staged_table() -> Result<()> {
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
     let encoded = |table: Option<&StagedTable>| serde_json::to_value(table).ok();
     assert_eq!(encoded(commit.staged_table()), encoded(Some(&staged)));
+    Ok(())
+}
+
+#[test]
+fn a_commit_keeps_its_property_swap_over_the_codec() -> Result<()> {
+    use datafusion::physical_plan::empty::EmptyExec;
+    use lakeserve_iceberg::physical_plan::PropertySwap;
+
+    let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+    let url =
+        Url::parse("file:///tmp/property-swap-codec/").map_err(|e| plan_datafusion_err!("{e}"))?;
+    let codec = RemoteExecutionCodec;
+    let swaps = [
+        None,
+        Some(PropertySwap {
+            key: "lakeserve.ingest.sequence".to_string(),
+            expected: None,
+            value: "1".to_string(),
+            table_uuid: None,
+        }),
+        Some(PropertySwap {
+            key: "lakeserve.ingest.sequence".to_string(),
+            expected: Some("41".to_string()),
+            value: "42".to_string(),
+            table_uuid: Some(uuid::Uuid::from_u128(7)),
+        }),
+    ];
+    for swap in swaps {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergCommitExec::new(
+                input.clone(),
+                url.clone(),
+                None,
+                SnapshotUpdateKind::FastAppend,
+            )
+            .with_property_swap(swap.clone()),
+        );
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let commit = decoded
+            .downcast_ref::<IcebergCommitExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergCommitExec"))?;
+        assert_eq!(commit.property_swap(), swap.as_ref());
+    }
     Ok(())
 }
 

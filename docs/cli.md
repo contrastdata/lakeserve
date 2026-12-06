@@ -68,6 +68,8 @@ environment override:
 | `memory.fraction` | `0.5`: half of the machine's memory, where a server takes `0.8` |
 | `catalog.list` | one catalog `local` of type `iceberg_local` with its warehouse in `DIR/warehouse` |
 | `catalog.default_catalog` | `local` |
+| `ingest.enabled` | `true`: [buffered ingest](ingest.md) is on |
+| `ingest.directory` | `DIR/ingest` |
 
 ### What `start` creates
 
@@ -76,6 +78,7 @@ environment override:
 | `DIR/cache/` | The block cache's files. |
 | `DIR/spill/` | Query spill files, unless `runtime.temporary_files.paths` names other directories. |
 | `DIR/warehouse/` | The Iceberg tables of catalog `local`. Sessions start in the database `DIR/warehouse/default/`. |
+| `DIR/ingest/` | The journals of [buffered ingest](ingest.md): rows that `POST /v1/ingest` acknowledged and that are not yet committed to their tables. |
 | `DIR/password` | A salted PBKDF2-HMAC-SHA256 hash of the password, mode `0600`. Created only as [Passwords](#passwords) describes. |
 | `DIR/password.scram` | The SCRAM-SHA-256 verifier of the same password, for PostgreSQL clients, mode `0600`. Created with `DIR/password`; see [PostgreSQL authentication](postgres.md#authentication-and-tls). |
 
@@ -299,7 +302,7 @@ with the default `mimalloc` feature. mimalloc reads its other `MIMALLOC_` option
 | Variable | Read by | Meaning | Status |
 |---|---|---|---|
 | `MIMALLOC_PURGE_DELAY` | every role | Milliseconds before freed memory returns to the OS; the binary uses `500` unless set. | Internal |
-| `MIMALLOC_GENERIC_COLLECT` | every role | Allocations that miss mimalloc's free lists between its collections; the binary uses `1000000` unless set. | Internal |
+| `MIMALLOC_GENERIC_COLLECT` | every role | Allocations that miss mimalloc's free lists between its collections; the binary uses `1000` unless set. | Internal |
 | `MIMALLOC_ALLOW_THP` | every role | Transparent huge pages for mimalloc: `0` none, any other value all. Used when `memory.huge_pages` is not set. Until a server applies that setting, the binary asks for none unless this is set. | Internal |
 
 ## Stopping

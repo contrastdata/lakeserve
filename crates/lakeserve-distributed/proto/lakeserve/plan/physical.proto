@@ -860,6 +860,7 @@ enum IcebergSnapshotUpdateKind {
   ICEBERG_SNAPSHOT_UPDATE_KIND_COPY_ON_WRITE = 4;
   ICEBERG_SNAPSHOT_UPDATE_KIND_ROW_LEVEL_REWRITE = 5;
   ICEBERG_SNAPSHOT_UPDATE_KIND_TRUNCATE = 6;
+  ICEBERG_SNAPSHOT_UPDATE_KIND_REWRITE_DATA_FILES = 7;
 }
 
 message IcebergCommitExecNode {
@@ -882,6 +883,10 @@ message IcebergCommitExecNode {
   int64 snapshot_id = 11;
   // The create or replace transaction the commit completes, if any.
   optional string staged_table_json = 12;
+  // Whether a rewrite of data files also removes the delete files left without a data file.
+  bool remove_dangling_deletes = 13;
+  // The table property the commit moves with its snapshot, if any, as JSON.
+  optional string property_swap_json = 14;
 }
 
 message IcebergMetadataScanExecNode {

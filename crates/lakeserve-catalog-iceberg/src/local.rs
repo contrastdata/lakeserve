@@ -50,11 +50,11 @@ use lakeserve_iceberg::operations::metadata_commit::{
 use lakeserve_iceberg::operations::purge::reachable_files;
 use lakeserve_iceberg::operations::staged::StagedTable;
 use lakeserve_iceberg::spec::{TableMetadata, TableRequirement, TableUpdate};
-use lakeserve_iceberg::table::load_table_metadata;
 use lakeserve_iceberg::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
     metadata_location_to_object_path_string, table_metadata_location,
 };
+use lakeserve_iceberg::table::{load_present_table_metadata, metadata_file_gone};
 use lakeserve_iceberg::utils::{
     file_url_from_absolute_path, parse_absolute_url, url_to_object_path,
 };
@@ -71,12 +71,19 @@ use crate::table_state::{
 };
 
 const VERSION_HINT: &str = "version-hint.text";
+/// How many times a table directory is deleted again when a writer that has not seen the drop
+/// yet adds a file to it meanwhile, which fails the deletion of the file's directory.
+const REMOVE_ATTEMPTS: u32 = 5;
+const REMOVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 /// The object that keeps a namespace without tables in an object store, which has no
 /// directories.
 const NAMESPACE_MARKER: &str = ".namespace";
 /// How many files a dropped table deletes at once: its earlier metadata versions, and with
 /// `PURGE` its files outside its directory.
 const PURGE_DELETE_CONCURRENCY: usize = 64;
+/// How many times a table's current metadata is looked up when the file of the version found is
+/// gone before it is read.
+const CURRENT_METADATA_ATTEMPTS: u32 = 3;
 
 /// Where an `iceberg_local` catalog keeps its tables, and how long it holds their state.
 #[derive(Debug, Clone)]
@@ -200,21 +207,30 @@ impl IcebergLocalCatalogProvider {
         database: &Namespace,
         table: &str,
     ) -> CatalogResult<Option<(String, Arc<TableMetadata>)>> {
-        let result = match self.load_table_result(database, table, true).await {
-            Ok(result) => result,
-            Err(CatalogError::NotFound(..)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let location = result.metadata_location.clone().ok_or_else(|| {
-            CatalogError::Internal(format!(
-                "{} has no metadata location",
-                display_table(database, table)
-            ))
-        })?;
-        let file = metadata_location_to_object_path_string(&location)?;
-        let metadata =
-            load_table_metadata(&self.store()?, &self.files.cache, &location, &file).await?;
-        Ok(Some((location, metadata)))
+        // The file of the version found may be gone by the time it is read, when later commits
+        // replaced it and their clean-up deleted it: the table is then looked up again.
+        let mut attempt = 1;
+        loop {
+            let result = match self.load_table_result(database, table, true).await {
+                Ok(result) => result,
+                Err(CatalogError::NotFound(..)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let location = result.metadata_location.clone().ok_or_else(|| {
+                CatalogError::Internal(format!(
+                    "{} has no metadata location",
+                    display_table(database, table)
+                ))
+            })?;
+            let file = metadata_location_to_object_path_string(&location)?;
+            match load_present_table_metadata(&self.store()?, &self.files.cache, &location, &file)
+                .await?
+            {
+                Some(metadata) => return Ok(Some((location, metadata))),
+                None if attempt < CURRENT_METADATA_ATTEMPTS => attempt += 1,
+                None => return Err(metadata_file_gone(&location).into()),
+            }
+        }
     }
 
     /// Commits `updates` to the table if `base`, its metadata and the location of its file, or
@@ -293,6 +309,15 @@ impl IcebergLocalCatalogProvider {
                 ));
             }
         }
+        if let Some((location, _)) = &base
+            && dropped_under(store.as_ref(), &table_url, location, version).await
+        {
+            let written = Path::from(metadata_location_to_object_path_string(file.location())?);
+            if let Err(e) = store.delete(&written).await {
+                log::warn!("cannot delete {written}, written after {display} was dropped: {e}");
+            }
+            return Err(CatalogError::NotFound(CatalogObject::Table, display));
+        }
         file.write_hint(&store_context).await;
         delete_removed_metadata_files(&store, &metadata, &removed_metadata_log).await;
         let location = file.location().to_string();
@@ -311,7 +336,7 @@ impl IcebergLocalCatalogProvider {
         let result = load_table_result(&location, &metadata)?;
         self.files
             .cache
-            .insert_table_metadata(location.clone(), Arc::new(metadata));
+            .insert_table_metadata(location.clone(), &metadata);
         self.table_states.committed(
             &Self::table_key(database, table),
             &location,
@@ -411,11 +436,24 @@ impl IcebergLocalCatalogProvider {
     /// Deletes a directory of the warehouse and everything in it.
     async fn remove_directory(&self, url: &Url) -> CatalogResult<()> {
         if let Some(path) = local_path(url)? {
-            return match tokio::fs::remove_dir_all(&path).await {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CatalogError::External(
-                    format!("cannot delete {}: {e}", path.display()),
-                )),
-                _ => Ok(()),
+            let mut attempts = 0;
+            return loop {
+                match tokio::fs::remove_dir_all(&path).await {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                            && attempts < REMOVE_ATTEMPTS =>
+                    {
+                        attempts += 1;
+                        tokio::time::sleep(REMOVE_RETRY_DELAY).await;
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        break Err(CatalogError::External(format!(
+                            "cannot delete {}: {e}",
+                            path.display()
+                        )));
+                    }
+                    _ => break Ok(()),
+                }
             };
         }
         let store = self.store()?;
@@ -1132,6 +1170,32 @@ async fn metadata_file(
     Ok(None)
 }
 
+/// Whether the table in `table_url` was dropped while a commit onto its metadata file at
+/// `location`, of `version`, wrote the next version: a drop deletes the version hint first and
+/// the metadata files after it, whereas the clean-up of old metadata files after a later commit
+/// keeps the hint and leaves a version after the next. A version written into a dropped table's
+/// directory would make the table appear again, with files that the drop deleted.
+async fn dropped_under(
+    store: &dyn ObjectStore,
+    table_url: &Url,
+    location: &str,
+    version: i32,
+) -> bool {
+    let gone = |result: object_store::Result<ObjectMeta>| {
+        matches!(result, Err(object_store::Error::NotFound { .. }))
+    };
+    let Ok(table) = url_to_object_path(table_url) else {
+        return false;
+    };
+    let metadata = table.join("metadata");
+    let Ok(base) = metadata_location_to_object_path_string(location) else {
+        return false;
+    };
+    gone(store.head(&Path::from(base)).await)
+        && gone(store.head(&metadata.clone().join(VERSION_HINT)).await)
+        && matches!(metadata_file(store, &metadata, version + 2).await, Ok(None))
+}
+
 /// The listed metadata file of the highest version in `metadata`, the metadata directory of a
 /// table.
 async fn newest_listed_metadata_file(
@@ -1242,17 +1306,13 @@ async fn fetch_table(
     let read = async {
         let location = table_metadata_location(table_url, file.location.as_ref())?;
         let bytes = load_metadata_file_bytes(&store, file.location.as_ref()).await?;
-        let metadata = TableMetadata::from_json(&bytes)
-            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+        let metadata = files.cache.decode_table_metadata(&location, &bytes)?;
         Ok::<_, datafusion::common::DataFusionError>((location, metadata))
     };
     let (location, metadata) = read
         .await
         .map_err(|e| FetchError::Unavailable(failed(e.to_string())))?;
     let result = load_table_result(&location, &metadata).map_err(FetchError::Failed)?;
-    files
-        .cache
-        .insert_table_metadata(location, Arc::new(metadata));
     Ok(Fetched::Loaded {
         result,
         etag: Some(tag),

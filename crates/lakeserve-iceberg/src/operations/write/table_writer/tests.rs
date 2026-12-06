@@ -21,6 +21,7 @@ use datafusion::execution::memory_pool::{
 use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
 
 use super::*;
 use crate::datasource::type_converter::iceberg_schema_to_arrow;
@@ -105,6 +106,7 @@ fn writer_in(
         fanout,
         fanout_max_open_files: 32,
         encoders: 1,
+        max_rows: None,
     };
     IcebergTableWriter::new(
         Arc::new(object_store::memory::InMemory::new()),
@@ -311,6 +313,55 @@ async fn files_roll_after_whole_batches() {
 }
 
 #[tokio::test]
+async fn small_files_of_values_that_compress_well_reach_their_target_size() {
+    const TARGET: u64 = 256 << 10;
+    let properties = WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+        .build();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let mut writer = writer_in(pool, properties, TARGET, false, true);
+    // Hex digits of a hash and text repeated: values that compress to about a half.
+    let padding = "ab c\\d e\tf/z ".repeat(6);
+    let digits = |id: i64| {
+        (0..6u64)
+            .map(|i| {
+                format!(
+                    "{:016x}",
+                    (id as u64 ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                )
+            })
+            .collect::<String>()
+    };
+    for start in (0..60_000).step_by(100) {
+        let ids = start..start + 100;
+        let batch = batch(ids.clone(), |_| 0);
+        let names = StringViewArray::from_iter_values(
+            ids.map(|id| format!("{id}:{}{padding}", digits(id))),
+        );
+        let mut columns = batch.columns().to_vec();
+        columns[1] = Arc::new(names);
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        writer.write(&batch).await.unwrap();
+    }
+    let (written, _) = writer.close().await.unwrap();
+    let mut sizes = written
+        .iter()
+        .map(DataFile::file_size_in_bytes)
+        .collect::<Vec<_>>();
+    sizes.sort_unstable();
+    assert!(sizes.len() > 2, "{sizes:?}");
+    // All but the last file, which holds what is left.
+    assert!(
+        sizes[1..].iter().all(|size| *size >= TARGET * 3 / 4),
+        "{sizes:?}"
+    );
+    assert!(
+        sizes.iter().all(|size| *size <= TARGET * 3 / 2),
+        "{sizes:?}"
+    );
+}
+
+#[tokio::test]
 async fn clustered_writer_closes_a_partition_when_the_next_starts() {
     let mut writer = writer(u64::MAX, true, false);
     writer
@@ -436,6 +487,38 @@ async fn fanout_cap_applies_within_one_batch_and_preserves_rows() {
     }
     ids.sort_unstable();
     assert_eq!(ids, (0..100).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fanout_writer_closes_files_whose_filters_the_pool_cannot_hold() {
+    // Each open file holds Bloom filters of about a mebibyte for each of two columns: sixteen
+    // partitions' files are more than the pool holds.
+    let properties = WriterProperties::builder()
+        .set_column_bloom_filter_enabled(ColumnPath::from("id"), true)
+        .set_column_bloom_filter_enabled(ColumnPath::from("name"), true)
+        .set_bloom_filter_max_ndv(1_000_000)
+        .set_bloom_filter_fpp(0.01)
+        .build();
+    let limit = 12 * 1024 * 1024;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let mut writer = writer_in(Arc::clone(&pool), properties, u64::MAX, true, true);
+    for start in (0..3200).step_by(1600) {
+        writer
+            .write(&batch(start..start + 1600, |id| (id % 16) as i32))
+            .await
+            .unwrap();
+        assert!(pool.reserved() <= limit);
+    }
+    assert_eq!(writer.stats.memory_wait, Duration::ZERO);
+    let store = Arc::clone(&writer.store);
+    let (files, stats) = writer.close().await.unwrap();
+    assert!(stats.files_closed_for_memory > 0, "{stats:?}");
+    assert_eq!(pool.reserved(), 0);
+    let probe = IcebergTableWriter {
+        store,
+        ..self::writer(u64::MAX, true, true)
+    };
+    assert_eq!(read_rows(&probe, &files).await, 3200);
 }
 
 #[tokio::test]

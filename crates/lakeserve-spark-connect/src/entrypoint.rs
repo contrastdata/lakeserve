@@ -26,6 +26,7 @@ use tonic::transport::server::TcpConnectInfo;
 use crate::auth::{Authenticator, Password, Verdict, presented, too_many_attempts};
 use crate::grpc::{ServerBuilder, ServerBuilderOptions};
 use crate::http::{HttpEndpoint, serve_http};
+use crate::ingest::{IngestHooks, IngestService};
 use crate::query_events::QueryCounters;
 use crate::server::SparkConnectServer;
 use crate::session::SparkSession;
@@ -47,10 +48,15 @@ pub struct ServerServices {
     pub resources: ServerResources,
     /// Creates the job runner of each session.
     pub job_runners: Box<dyn SessionJobRunnerFactory>,
+    /// Where table maintenance is found once the server has started it, which it does when
+    /// `maintenance.enabled` is set.
+    pub maintenance: crate::maintenance::MaintenanceHooks,
     pub admission: AdmissionControl,
     pub queries: Arc<QueryCounters>,
     /// The password clients must present, if any.
     pub password: Option<Password>,
+    /// What buffered ingest takes from the rest of the server, when `ingest.enabled` is set.
+    pub ingest: IngestHooks,
 }
 
 /// An endpoint served beside Spark Connect, such as the PostgreSQL endpoint: given the server
@@ -109,23 +115,41 @@ where
         runtime,
         resources,
         job_runners,
+        maintenance,
         admission,
         queries,
         password,
+        ingest,
     } = services;
     // Both endpoints share one authenticator, so that they share its accepted password and its
     // count of attempts.
     let authenticator = password.map(Authenticator::new).transpose()?.map(Arc::new);
+    // What table maintenance takes from the configuration and the resources, which the
+    // sessions are given whole.
+    let settings = Arc::clone(&config);
+    let commit_observers = Arc::clone(&resources.commit_observers);
     let grace = Duration::from_secs(config.spark.shutdown_grace_secs);
     let shutdown = EndpointShutdown::default();
     let mut system = ActorSystem::new();
-    let session_manager =
-        create_spark_session_manager(config, runtime, resources, job_runners, &mut system)?;
+    let session_manager = create_spark_session_manager(
+        Arc::clone(&config),
+        runtime,
+        resources,
+        job_runners,
+        &mut system,
+    )?;
     let server = Arc::new(SparkConnectServer::new(
         session_manager.clone(),
         admission,
         queries,
     ));
+    // Ingest starts before the endpoints: the rows that the journals hold from an earlier run
+    // are published whether or not a client comes.
+    let ingest = if config.ingest.enabled {
+        Some(IngestService::start(&config.ingest, session_manager.clone(), ingest).await?)
+    } else {
+        None
+    };
     // The executions that run while the server stops, whatever endpoint started them.
     let executions = server.executions().clone();
     // Told to stop, the HTTP endpoint closes its listener; the requests it is serving go on, and
@@ -133,8 +157,15 @@ where
     let http = http.map(|endpoint| {
         let server = Arc::clone(&server);
         let authenticator = authenticator.clone();
+        let ingest = ingest.clone();
         let shutdown = shutdown.clone();
-        tokio::spawn(serve_http(endpoint, server, authenticator, shutdown))
+        tokio::spawn(serve_http(
+            endpoint,
+            server,
+            authenticator,
+            ingest,
+            shutdown,
+        ))
     });
     let mut endpoints = endpoints
         .into_iter()
@@ -147,7 +178,35 @@ where
         })
         .chain(http)
         .collect::<Vec<_>>();
-    let result = {
+    // Table maintenance works through the sessions, and the HTTP endpoint finds it in the
+    // server.
+    let maintenance = if settings.maintenance.enabled {
+        let service = crate::maintenance::MaintenanceService::start(
+            &settings.maintenance,
+            &settings.catalog,
+            session_manager.clone(),
+            &commit_observers,
+            &maintenance,
+        )?;
+        server.set_maintenance(Arc::clone(&service));
+        Some(service)
+    } else {
+        None
+    };
+    let stopping = shutdown.stopping.clone();
+    // A running maintenance action gets its grace from the moment the server is told to stop,
+    // beside the sessions' grace, so that the two waits do not add up.
+    let maintenance_stopped = {
+        let stopping = stopping.clone();
+        let maintenance = maintenance.clone();
+        async move {
+            stopping.cancelled().await;
+            if let Some(maintenance) = maintenance {
+                maintenance.shutdown().await;
+            }
+        }
+    };
+    let serving = Box::pin(async {
         let service = SparkConnectServiceServer::from_arc(server)
             // The original Spark Connect server seems to have configuration for inbound (decoding) message size only.
             // .max_encoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
@@ -173,7 +232,6 @@ where
             }
             None => builder.add_service(service, descriptors).await,
         };
-        let stopping = shutdown.stopping.clone();
         let signal = {
             let stopping = stopping.clone();
             async move {
@@ -220,8 +278,10 @@ where
                 .await
                 .unwrap_or(Ok(())),
         };
+        stopping.cancel();
         result.map_err(|e| std::io::Error::other(e.to_string()))
-    };
+    });
+    let (result, ()) = tokio::join!(serving, maintenance_stopped);
     // The other endpoints close their connections, and are waited for.
     shutdown.closing.cancel();
     let joined = tokio::time::timeout(
@@ -234,6 +294,10 @@ where
             endpoint.abort();
         }
         futures::future::join_all(endpoints).await;
+    }
+    // What the journals hold is published while the sessions still run.
+    if let Some(ingest) = ingest {
+        ingest.shutdown().await;
     }
     session_manager.shutdown().await?;
     system.join().await;

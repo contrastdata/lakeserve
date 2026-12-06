@@ -149,13 +149,19 @@ fn set_minimal_purge_kib(kib: core::ffi::c_long) {
     unsafe { mi_option_set(mi_option_t::mi_option_minimal_purge_size, kib) };
 }
 
-/// Leaves returning freed memory to the OS to `collect`: a thread collects its own heap, which
-/// returns the memory of the whole process that has been free for the purge delay, every million
-/// allocations that miss its free lists rather than every 10 000. After a query frees gigabytes,
-/// that return takes long enough to stall the thread of a later query that happened to trigger it.
-pub fn leave_purging_to_collect() {
+/// Has each thread collect its own heap every `allocations` allocations that miss its free
+/// lists: it frees the pages of its that other threads emptied, which no other thread can, then
+/// returns what of the whole process has been free for the purge delay.
+///
+/// A thread keeps a page it allocated from until it collects, even once other threads freed every
+/// block in it, and [`collect`] reaches only the calling thread's pages. Under ingest, where one
+/// thread decodes or reads rows that another commits and frees, threads that seldom collect hold
+/// gigabytes of such pages: a million allocations between collections left 1.8 GiB of slack on
+/// average in a steady 32-client ingest run, against 1.3 GiB at mimalloc's 10 000 and 1.0 GiB at
+/// 1 000.
+pub fn collect_thread_heaps_every(allocations: core::ffi::c_long) {
     // SAFETY: setting an option takes no pointers; mimalloc reads it on each slow allocation.
-    unsafe { mi_option_set(mi_option_t::mi_option_generic_collect, 1_000_000) };
+    unsafe { mi_option_set(mi_option_t::mi_option_generic_collect, allocations) };
 }
 
 /// Has mimalloc ask the kernel to back the arenas it maps from now on with transparent huge pages

@@ -5,6 +5,7 @@ use datafusion_expr::{LogicalPlan, ScalarUDF};
 use lakeserve_common_datafusion::extension::SessionExtension;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
+use crate::manager::drops::DropListeners;
 use crate::manager::pins::{TableChanges, TablePins};
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId, CatalogObjectTracker};
 use crate::provider::{CatalogProvider, Namespace};
@@ -12,6 +13,7 @@ use crate::temp_view::TemporaryViewManager;
 
 pub mod catalog;
 pub mod database;
+pub mod drops;
 pub mod function;
 pub mod pins;
 pub mod table;
@@ -34,6 +36,8 @@ pub struct CatalogManager {
     pub(super) table_pins: Arc<TablePins>,
     /// When the session last changed each table that it changed: it reads what it wrote.
     pub(super) changed_tables: Mutex<TableChanges>,
+    /// What learns of the tables that the sessions of the server drop.
+    pub(super) drop_listeners: Arc<DropListeners>,
 }
 
 pub(super) struct CatalogManagerState {
@@ -82,6 +86,7 @@ impl CatalogManager {
             tracker: Default::default(),
             table_pins: Arc::default(),
             changed_tables: Mutex::default(),
+            drop_listeners: Arc::default(),
         })
     }
 
@@ -90,6 +95,17 @@ impl CatalogManager {
     pub fn with_table_pins(mut self, table_pins: Arc<TablePins>) -> Self {
         self.table_pins = table_pins;
         self
+    }
+
+    /// The manager with the listeners of drops that the sessions of a server share.
+    pub fn with_drop_listeners(mut self, drop_listeners: Arc<DropListeners>) -> Self {
+        self.drop_listeners = drop_listeners;
+        self
+    }
+
+    /// The listeners of the drops of this manager's server.
+    pub fn drop_listeners(&self) -> &Arc<DropListeners> {
+        &self.drop_listeners
     }
 
     pub(super) fn state(&self) -> CatalogResult<MutexGuard<'_, CatalogManagerState>> {

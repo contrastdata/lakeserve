@@ -4466,11 +4466,13 @@ dependencies = [
 name = "lakeserve-bench"
 version = "0.2.0"
 dependencies = [
+ "bytes",
  "clap",
  "futures",
  "hdrhistogram",
  "lakeserve-spark-connect",
  "reqwest",
+ "serde_json",
  "tokio",
  "tonic",
  "uuid",
@@ -4877,6 +4879,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakeserve-ingest"
+version = "0.2.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "crc32fast",
+ "lakeserve-memory",
+ "libc",
+ "log",
+ "rand 0.10.3",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "lakeserve-logical-optimizer"
 version = "0.2.0"
 dependencies = [
@@ -4909,6 +4927,18 @@ dependencies = [
  "lakeserve-function",
  "lakeserve-source",
  "log",
+]
+
+[[package]]
+name = "lakeserve-maintenance"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "lakeserve-memory",
+ "log",
+ "rand 0.10.3",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -5128,6 +5158,7 @@ dependencies = [
  "lakeserve-iceberg",
  "lakeserve-logical-optimizer",
  "lakeserve-logical-plan",
+ "lakeserve-memory",
  "lakeserve-object-store",
  "lakeserve-physical-optimizer",
  "lakeserve-physical-plan",
@@ -5184,10 +5215,14 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lakeserve-catalog",
  "lakeserve-common",
  "lakeserve-common-datafusion",
  "lakeserve-data-source",
  "lakeserve-execution",
+ "lakeserve-iceberg",
+ "lakeserve-ingest",
+ "lakeserve-maintenance",
  "lakeserve-memory",
  "lakeserve-plan",
  "lakeserve-session",
@@ -5222,6 +5257,7 @@ dependencies = [
  "tonic-reflection",
  "tonic-types",
  "tower",
+ "url",
  "uuid",
 ]
 

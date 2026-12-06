@@ -45,6 +45,40 @@ Present on coordinators only.
 | `lakeserve_admission_queued` | gauge | | Queries waiting for a place. | Stable |
 | `lakeserve_admission_overloaded` | gauge | | `1` while the queue is overloaded (newest waiters go first, old ones are shed), else `0`. | Stable |
 
+### Ingest
+
+Present on a coordinator with [buffered ingest](ingest.md) on. All tables together;
+`GET /v1/ingest` has the same per table.
+
+| Metric | Type | Labels | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve_ingest_appends_total` | counter | | Requests acknowledged. | Experimental |
+| `lakeserve_ingest_rows_appended_total`, `lakeserve_ingest_bytes_appended_total` | counter | | Rows, and bytes of their Arrow encoding, in acknowledged requests. | Experimental |
+| `lakeserve_ingest_appends_busy_total` | counter | | Requests refused with `429`. | Experimental |
+| `lakeserve_ingest_appends_rejected_total` | counter | | Requests refused because their rows did not fit the table, or their JSON could not be read. | Experimental |
+| `lakeserve_ingest_appends_failed_total` | counter | | Requests that failed on the journal. | Experimental |
+| `lakeserve_ingest_commit_groups_total`, `lakeserve_ingest_journal_syncs_total` | counter | | Journal writes, each holding the requests that arrived together, and journal syncs. | Experimental |
+| `lakeserve_ingest_journal_bytes_written_total` | counter | | Bytes written to journals. | Experimental |
+| `lakeserve_ingest_journal_errors_total` | counter | | Journal writes or syncs that failed. | Experimental |
+| `lakeserve_ingest_segments_created_total`, `lakeserve_ingest_segments_deleted_total` | counter | | Journal files created, and deleted after their rows were committed. | Experimental |
+| `lakeserve_ingest_frames_replayed_total` | counter | | Acknowledged requests found uncommitted in a journal at a start, and committed after it. | Experimental |
+| `lakeserve_ingest_torn_bytes_truncated_total` | counter | | Bytes of unfinished writes cut from journals at a start. | Experimental |
+| `lakeserve_ingest_frames_read_back_total` | counter | | Requests read back from a journal for their commit, having been dropped from memory. | Experimental |
+| `lakeserve_ingest_publications_total` | counter | | Commits to tables. | Experimental |
+| `lakeserve_ingest_frames_published_total`, `lakeserve_ingest_rows_published_total`, `lakeserve_ingest_bytes_published_total` | counter | | Requests, rows and encoded bytes in those commits. | Experimental |
+| `lakeserve_ingest_publish_failures_total` | counter | | Commit attempts that failed. They are retried. | Experimental |
+| `lakeserve_ingest_publish_recovered_total` | counter | | Failed commit attempts that the table turned out to hold. | Experimental |
+| `lakeserve_ingest_columns_dropped_total` | counter | | Columns left out of a commit because the table no longer has them. | Experimental |
+| `lakeserve_ingest_publish_pauses_total` | counter | | Times a commit waited for table maintenance to catch up. | Experimental |
+| `lakeserve_ingest_tables` | gauge | | Tables that have a journal. | Experimental |
+| `lakeserve_ingest_buffered_rows`, `lakeserve_ingest_buffered_bytes` | gauge | | Rows, and bytes of their encoding, acknowledged and not yet committed. | Experimental |
+| `lakeserve_ingest_memory_bytes` | gauge | | Bytes of encoded rows held in memory. | Experimental |
+| `lakeserve_ingest_journal_bytes` | gauge | | Bytes of journal files on disk. | Experimental |
+| `lakeserve_ingest_paused_tables` | gauge | | Tables whose commits wait for maintenance. | Experimental |
+| `lakeserve_ingest_throttled_tables` | gauge | | Tables committed less often, in larger commits, while maintenance is far behind. | Experimental |
+| `lakeserve_ingest_stalled_tables` | gauge | | Tables whose commits are stopped until someone acts. Alert on a value above 0. | Experimental |
+| `lakeserve_ingest_failing_tables` | gauge | | Tables whose last commit or journal read failed. | Experimental |
+
 ### Memory
 
 | Metric | Type | Labels | Meaning | Status |
@@ -151,6 +185,33 @@ Present on coordinators while `optimizer.history_statistics.enabled` is true (de
 | `lakeserve_history_statistics_bytes` | gauge | | Bytes the observations hold. | Stable |
 | `lakeserve_history_statistics_limit_bytes` | gauge | | Bytes the observations may hold. | Stable |
 | `lakeserve_history_statistics_entries` | gauge | | Scans and joins the history holds. | Stable |
+
+### Table maintenance
+
+Present on a coordinator with [automatic table maintenance](maintenance.md) on. All tables
+together; `GET /v1/maintenance` has the same per table.
+
+| Metric | Type | Labels | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve_maintenance_state_reads_total`, `lakeserve_maintenance_state_read_failures_total` | counter | | Reads of a table's current snapshot, and those that failed. | Experimental |
+| `lakeserve_maintenance_table_list_failures_total` | counter | | Listings of the tables in scope that failed. | Experimental |
+| `lakeserve_maintenance_actions_started_total`, `lakeserve_maintenance_actions_succeeded_total`, `lakeserve_maintenance_actions_failed_total` | counter | | Procedure calls started, committed, and failed for another reason than a conflict. Failed ones are retried with backoff. | Experimental |
+| `lakeserve_maintenance_conflicts_total` | counter | | Calls that lost to a concurrent write and were planned again. | Experimental |
+| `lakeserve_maintenance_stalls_total` | counter | | Calls that committed without leaving the table better off. Their work is set aside for a while. | Experimental |
+| `lakeserve_maintenance_rewritten_data_files_total`, `lakeserve_maintenance_added_data_files_total`, `lakeserve_maintenance_rewritten_bytes_total` | counter | | Data files that rewrites replaced, files they wrote, and bytes of the replaced files. | Experimental |
+| `lakeserve_maintenance_removed_delete_files_total` | counter | | Delete files that rewrites removed. | Experimental |
+| `lakeserve_maintenance_expired_snapshots_total` | counter | | Snapshots expired. | Experimental |
+| `lakeserve_maintenance_rewritten_manifests_total` | counter | | Manifests replaced by manifest rewrites. | Experimental |
+| `lakeserve_maintenance_notified_commits_total`, `lakeserve_maintenance_notified_files_total`, `lakeserve_maintenance_notified_bytes_total` | counter | | Commits of this server's sessions to maintained tables, and the data files and bytes they added. `rewritten_bytes` over `notified_bytes` is what maintenance writes per byte appended. | Experimental |
+| `lakeserve_maintenance_hard_pressure_raised_total` | counter | | Times a table's debt passed a hard threshold. | Experimental |
+| `lakeserve_maintenance_stop_pressure_raised_total` | counter | | Times a table's debt passed four times a hard threshold, which stops buffered ingest. | Experimental |
+| `lakeserve_maintenance_side_actions_started_total` | counter | | Merges of small files started beside a running action of the same table. | Experimental |
+| `lakeserve_maintenance_tables` | gauge | | Tables under maintenance. | Experimental |
+| `lakeserve_maintenance_running` | gauge | | Tables whose state is being read or whose action runs. | Experimental |
+| `lakeserve_maintenance_hard_pressure_tables` | gauge | | Tables under hard or stop pressure, which slows buffered ingest's commits. | Experimental |
+| `lakeserve_maintenance_stop_pressure_tables` | gauge | | Tables under stop pressure, which holds buffered ingest back. | Experimental |
+| `lakeserve_maintenance_failing_tables` | gauge | | Tables whose last read or action failed. Alert on a value that stays above 0. | Experimental |
+| `lakeserve_maintenance_small_files`, `lakeserve_maintenance_snapshots` | gauge | | Data files below full size, and snapshots, at the last read of each table. | Experimental |
 
 ### Distributed placement
 

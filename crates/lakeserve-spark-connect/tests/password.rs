@@ -176,10 +176,12 @@ async fn both_endpoints_ask_for_the_password() {
         runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
         resources: Default::default(),
         job_runners: Box::new(LocalJobs),
+        maintenance: Default::default(),
         admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
         queries: Arc::default(),
         // Few iterations keep the test quick; the stored form is the same.
         password: Some(Password::with_iterations(PASSWORD, 1_000).unwrap()),
+        ingest: Default::default(),
     };
     let http = HttpEndpoint {
         listener: http_listener,

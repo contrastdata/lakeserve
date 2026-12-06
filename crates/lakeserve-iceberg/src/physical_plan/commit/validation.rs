@@ -136,6 +136,9 @@ struct Checks {
     /// The data files the added delete files reference are still live, and none got a
     /// deletion vector from another commit.
     referenced_files: bool,
+    /// New equality deletes do not fail `removed_files`: they apply to the files the commit
+    /// adds, which keep the data sequence number of the snapshot the write read.
+    ignores_equality_deletes: bool,
 }
 
 impl Checks {
@@ -149,6 +152,13 @@ impl Checks {
             SnapshotUpdateKind::FastAppend => Self::default(),
             // `DeleteFiles` by a row filter: the filter selects files in the table it commits to.
             SnapshotUpdateKind::Truncate => Self::default(),
+            // `RewriteFiles`: whatever the isolation level, the replaced files are still live
+            // and no commit deleted rows of theirs by position.
+            SnapshotUpdateKind::RewriteDataFiles => Self {
+                removed_files: true,
+                ignores_equality_deletes: true,
+                ..Self::default()
+            },
             SnapshotUpdateKind::RowDelta => Self {
                 added_data: serializable,
                 added_deletes: validates_deletes,
@@ -173,6 +183,11 @@ impl Checks {
 
     fn any(&self) -> bool {
         self != &Self::default()
+    }
+
+    /// Whether a delete file that another commit added is no conflict for `removed_files`.
+    fn ignores(&self, delete: &DataFile) -> bool {
+        self.ignores_equality_deletes && delete.content == DataContentType::EqualityDeletes
     }
 }
 
@@ -310,6 +325,7 @@ impl CommitValidation {
             && history
                 .added_delete_files
                 .iter()
+                .filter(|file| !checks.ignores(file))
                 .any(|file| referenced_path(file).is_none())
         {
             let paths = pending
@@ -405,15 +421,16 @@ impl CommitValidation {
                     missing.join(",")
                 )));
             }
-            let replaced =
-                history.added_delete_files.iter().find_map(|delete| {
-                    match referenced_path(delete) {
-                        Some(path) => removed.contains(path.as_str()).then_some(path),
-                        None => removed_data_files
-                            .iter()
-                            .find(|file| is_global(delete, specs) || applies(delete, file))
-                            .map(|file| file.file_path.clone()),
-                    }
+            let replaced = history
+                .added_delete_files
+                .iter()
+                .filter(|delete| !checks.ignores(delete))
+                .find_map(|delete| match referenced_path(delete) {
+                    Some(path) => removed.contains(path.as_str()).then_some(path),
+                    None => removed_data_files
+                        .iter()
+                        .find(|file| is_global(delete, specs) || applies(delete, file))
+                        .map(|file| file.file_path.clone()),
                 });
             if let Some(replaced) = replaced {
                 return Err(validation_error(format!(

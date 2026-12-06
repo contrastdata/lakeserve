@@ -50,6 +50,10 @@ static GLOBAL: lakeserve_memory::TrackingAllocator<std::alloc::System> =
 /// than the threads that run queries. A shorter delay returns memory the next query allocates
 /// again, which it then faults back in.
 ///
+/// Each thread collects its own heap every 1 000 allocations that miss its free lists rather than
+/// mimalloc's 10 000: only the thread that allocated from a page can free it once other threads
+/// emptied it (see `lakeserve_memory::mimalloc::collect_thread_heaps_every`).
+///
 /// mimalloc asks for no transparent huge pages until a server applies `memory.huge_pages` (see
 /// `huge_pages`), so that what it maps before that keeps to the setting.
 ///
@@ -64,7 +68,7 @@ fn configure_allocator() {
         lakeserve_memory::mimalloc::set_purge_delay(500);
     }
     if std::env::var_os("MIMALLOC_GENERIC_COLLECT").is_none() {
-        lakeserve_memory::mimalloc::leave_purging_to_collect();
+        lakeserve_memory::mimalloc::collect_thread_heaps_every(1000);
     }
 }
 

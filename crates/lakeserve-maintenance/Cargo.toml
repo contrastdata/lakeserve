@@ -1,0 +1,23 @@
+[package]
+name = "lakeserve-maintenance"
+version = { workspace = true }
+description = "Compaction policy and the background scheduler that keeps appended Iceberg tables fast to read"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+lakeserve-memory = { path = "../lakeserve-memory" }
+log = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

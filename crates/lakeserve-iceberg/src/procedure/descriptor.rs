@@ -111,6 +111,7 @@ impl IcebergProcedureType {
 
     pub(super) fn descriptor(self) -> Option<LakeProcedure> {
         let string = LakeProcedureDataType::Utf8;
+        let int = LakeProcedureDataType::Int32;
         let long = LakeProcedureDataType::Int64;
         let timestamp = LakeProcedureDataType::TimestampMicros;
         let (parameters, output, access) = match self {
@@ -176,6 +177,88 @@ impl IcebergProcedureType {
                 vec![LakeProcedureField::new("statistics_file", string, false)],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RewriteDataFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("strategy", string),
+                    LakeProcedureParameter::optional("sort_order", string),
+                    LakeProcedureParameter::optional("options", LakeProcedureDataType::StringMap),
+                    LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
+                ],
+                vec![
+                    LakeProcedureField::new("rewritten_data_files_count", int, false),
+                    LakeProcedureField::new("added_data_files_count", int, false),
+                    LakeProcedureField::new("rewritten_bytes_count", long, false),
+                    LakeProcedureField::new("failed_data_files_count", int, false),
+                    LakeProcedureField::new("removed_delete_files_count", int, false),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RewriteManifests => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("use_caching", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional("spec_id", int),
+                ],
+                vec![
+                    LakeProcedureField::new("rewritten_manifests_count", int, false),
+                    LakeProcedureField::new("added_manifests_count", int, false),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RemoveOrphanFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("older_than", timestamp),
+                    LakeProcedureParameter::optional("location", string),
+                    LakeProcedureParameter::optional("dry_run", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional(
+                        "max_concurrent_deletes",
+                        LakeProcedureDataType::Int32,
+                    ),
+                ],
+                vec![LakeProcedureField::new(
+                    "orphan_file_location",
+                    string,
+                    false,
+                )],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::ExpireSnapshots => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("older_than", timestamp),
+                    LakeProcedureParameter::optional("retain_last", LakeProcedureDataType::Int32),
+                    LakeProcedureParameter::optional(
+                        "max_concurrent_deletes",
+                        LakeProcedureDataType::Int32,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "stream_results",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "snapshot_ids",
+                        LakeProcedureDataType::Int64List,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "clean_expired_metadata",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                ],
+                [
+                    "deleted_data_files_count",
+                    "deleted_position_delete_files_count",
+                    "deleted_equality_delete_files_count",
+                    "deleted_manifest_files_count",
+                    "deleted_manifest_lists_count",
+                    "deleted_statistics_files_count",
+                ]
+                .into_iter()
+                .map(|name| LakeProcedureField::new(name, long, true))
+                .collect(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
             _ => return None,
         };
         Some(LakeProcedure {
@@ -187,17 +270,10 @@ impl IcebergProcedureType {
         })
     }
 
-    /// Whether the procedure maintains a table: compaction, snapshot expiry or orphan-file
-    /// removal, which Lakeserve leaves to Spark or the catalog's table optimizers.
+    /// Whether the procedure is table maintenance that Lakeserve leaves to Spark or the catalog's
+    /// table optimizers.
     const fn maintains_tables(self) -> bool {
-        matches!(
-            self,
-            Self::RewriteDataFiles
-                | Self::RewriteManifests
-                | Self::RewritePositionDeleteFiles
-                | Self::RemoveOrphanFiles
-                | Self::ExpireSnapshots
-        )
+        matches!(self, Self::RewritePositionDeleteFiles)
     }
 
     pub(super) fn unsupported_reason(self) -> String {

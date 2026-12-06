@@ -242,6 +242,12 @@ impl CommitStatement {
         objects
     }
 
+    /// Whether the statement ended with its snapshot in the table, or with a commit that may
+    /// have been applied.
+    pub(crate) fn published(&self) -> bool {
+        self.finished
+    }
+
     /// Keeps the files the statement's writers wrote, as when it succeeded.
     pub(crate) fn keep_written(&mut self) {
         self.written.clear();

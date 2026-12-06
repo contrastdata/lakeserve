@@ -850,6 +850,8 @@ impl RemoteExecutionCodec {
                 validation_json,
                 snapshot_id,
                 staged_table_json,
+                remove_dangling_deletes,
+                property_swap_json,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -862,6 +864,9 @@ impl RemoteExecutionCodec {
                     .map_err(|e| plan_datafusion_err!("failed to parse table URL: {e}"))?;
                 let staged_table = staged_table_json
                     .map(|json| self.try_decode_json(&json, "Iceberg staged table"))
+                    .transpose()?;
+                let property_swap = property_swap_json
+                    .map(|json| self.try_decode_json(&json, "Iceberg property swap"))
                     .transpose()?;
                 let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
                 let snapshot_update_kind =
@@ -876,7 +881,9 @@ impl RemoteExecutionCodec {
                         .with_snapshot_id(snapshot_id)
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
                         .with_removed_data_file_paths(removed_data_file_paths)
-                        .with_staged_table(staged_table);
+                        .with_remove_dangling_deletes(remove_dangling_deletes)
+                        .with_staged_table(staged_table)
+                        .with_property_swap(property_swap);
                 use r#gen::iceberg_commit_exec_node::Output;
                 let commit = match output {
                     Some(Output::CommandOutput(output)) => {
