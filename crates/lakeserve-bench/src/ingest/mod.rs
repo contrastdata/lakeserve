@@ -145,7 +145,10 @@ fn build_batch(
     let mut row = Vec::with_capacity(4096);
     let mut scratch = Vec::with_capacity(4096);
     let insert = kind == TargetKind::LsInsert;
-    let head = format!("{{\"sql\":\"INSERT INTO {table} ({}) VALUES ", data::COLUMNS);
+    let head = format!(
+        "{{\"sql\":\"INSERT INTO {table} ({}) VALUES ",
+        data::COLUMNS
+    );
     let tail = b"\"}";
     for index in first..first + rows {
         let row_width = match width {
@@ -170,12 +173,19 @@ fn build_batch(
             ndjson_row(&mut row, &span);
             row.len()
         };
-        let extra = if insert { head.len() + tail.len() + 1 } else { 0 };
+        let extra = if insert {
+            head.len() + tail.len() + 1
+        } else {
+            0
+        };
         if sums.rows > 0 && body.len() + row.len() + extra > max_body {
             if insert {
                 body.extend_from_slice(tail);
             }
-            chunks.push(Chunk { body: bytes::Bytes::from(std::mem::take(&mut body)), sums: std::mem::take(&mut sums) });
+            chunks.push(Chunk {
+                body: bytes::Bytes::from(std::mem::take(&mut body)),
+                sums: std::mem::take(&mut sums),
+            });
         }
         if insert {
             if body.is_empty() {
@@ -191,26 +201,45 @@ fn build_batch(
         if insert {
             body.extend_from_slice(tail);
         }
-        chunks.push(Chunk { body: bytes::Bytes::from(body), sums });
+        chunks.push(Chunk {
+            body: bytes::Bytes::from(body),
+            sums,
+        });
     }
     chunks
 }
 
-fn probe_chunk(generator: &SpanGen, kind: TargetKind, table: &str, run: u64, k: u64) -> (Chunk, String) {
+fn probe_chunk(
+    generator: &SpanGen,
+    kind: TargetKind,
+    table: &str,
+    run: u64,
+    k: u64,
+) -> (Chunk, String) {
     let span = generator.probe(run, k);
     let mut ndjson = Vec::new();
     ndjson_row(&mut ndjson, &span);
     let mut sums = Sums::default();
     sums.count(&span, ndjson.len());
     let body = if kind == TargetKind::LsInsert {
-        let mut body = format!("{{\"sql\":\"INSERT INTO {table} ({}) VALUES ", data::COLUMNS).into_bytes();
+        let mut body = format!(
+            "{{\"sql\":\"INSERT INTO {table} ({}) VALUES ",
+            data::COLUMNS
+        )
+        .into_bytes();
         sql_row(&mut body, &span);
         body.extend_from_slice(b"\"}");
         body
     } else {
         ndjson
     };
-    (Chunk { body: bytes::Bytes::from(body), sums }, span.span_id)
+    (
+        Chunk {
+            body: bytes::Bytes::from(body),
+            sums,
+        },
+        span.span_id,
+    )
 }
 
 /// CPU seconds this process has used (user and system), from /proc/self/stat.
@@ -218,8 +247,18 @@ fn own_cpu_seconds() -> f64 {
     let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
         return 0.0;
     };
-    let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or_default().split_whitespace().collect();
-    let ticks = |i: usize| fields.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let ticks = |i: usize| {
+        fields
+            .get(i)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
     (ticks(11) + ticks(12)) / 100.0
 }
 
@@ -287,9 +326,19 @@ impl Stats {
     fn line(&self, label: &str, kind: &str, extra: &str) -> String {
         let seconds = self.started.elapsed().as_secs_f64();
         let ms = |h: &Histogram<u64>, q: f64| {
-            if h.is_empty() { -1.0 } else { h.value_at_quantile(q) as f64 / 1000.0 }
+            if h.is_empty() {
+                -1.0
+            } else {
+                h.value_at_quantile(q) as f64 / 1000.0
+            }
         };
-        let max = |h: &Histogram<u64>| if h.is_empty() { -1.0 } else { h.max() as f64 / 1000.0 };
+        let max = |h: &Histogram<u64>| {
+            if h.is_empty() {
+                -1.0
+            } else {
+                h.max() as f64 / 1000.0
+            }
+        };
         let errors = serde_json::to_string(&self.errors).unwrap_or_default();
         let first = serde_json::to_string(&self.first_errors).unwrap_or_default();
         format!(
@@ -363,7 +412,11 @@ impl Shared {
                     if let Ok(mut a) = self.acked.lock() {
                         a.add(&chunk.sums);
                     }
-                    let (rows, nd, body) = (chunk.sums.rows, chunk.sums.ndjson_bytes, chunk.body.len() as u64);
+                    let (rows, nd, body) = (
+                        chunk.sums.rows,
+                        chunk.sums.ndjson_bytes,
+                        chunk.body.len() as u64,
+                    );
                     self.record(|s| {
                         s.requests += 1;
                         s.rows += rows;
@@ -376,7 +429,11 @@ impl Shared {
                     });
                     return true;
                 }
-                SendOutcome::Retry { status, after, message } if attempts < u64::from(self.args.max_retries) => {
+                SendOutcome::Retry {
+                    status,
+                    after,
+                    message,
+                } if attempts < u64::from(self.args.max_retries) => {
                     attempts += 1;
                     let key = format!("retry:{status}");
                     self.record(|s| {
@@ -387,7 +444,10 @@ impl Shared {
                     });
                     tokio::time::sleep(after).await;
                 }
-                SendOutcome::Retry { status, message, .. } | SendOutcome::Rejected { status, message } => {
+                SendOutcome::Retry {
+                    status, message, ..
+                }
+                | SendOutcome::Rejected { status, message } => {
                     let rows = chunk.sums.rows;
                     let key = format!("failed:{status}");
                     self.record(|s| {
@@ -449,7 +509,10 @@ async fn closed_client(shared: Arc<Shared>) -> Result<(), reqwest::Error> {
             break;
         };
         let started = Instant::now();
-        if shared.send_batch(&client, first, rows, shared.args.width).await {
+        if shared
+            .send_batch(&client, first, rows, shared.args.width)
+            .await
+        {
             let us = started.elapsed().as_micros().max(1) as u64;
             shared.record(|s| {
                 let _ = s.latency.record(us);
@@ -477,7 +540,10 @@ async fn open_client(
         let Some((first, rows)) = shared.take_rows(shared.args.batch as u64) else {
             continue;
         };
-        if shared.send_batch(&client, first, rows, shared.args.width).await {
+        if shared
+            .send_batch(&client, first, rows, shared.args.width)
+            .await
+        {
             let us = due.elapsed().as_micros().max(1) as u64;
             shared.record(|s| {
                 let _ = s.latency.record(us);
@@ -487,10 +553,18 @@ async fn open_client(
     Ok(())
 }
 
-async fn fuzz_client(shared: Arc<Shared>, id: usize, generation: u64) -> Result<(), reqwest::Error> {
+async fn fuzz_client(
+    shared: Arc<Shared>,
+    id: usize,
+    generation: u64,
+) -> Result<(), reqwest::Error> {
     let client = Conn::new()?;
-    let mut rng = Rng::new(mix(shared.args.seed ^ mix(id as u64) ^ mix(generation << 20)));
-    while !shared.stop.load(Ordering::Relaxed) && id < shared.fuzz_target_clients.load(Ordering::Relaxed) {
+    let mut rng = Rng::new(mix(shared.args.seed
+        ^ mix(id as u64)
+        ^ mix(generation << 20)));
+    while !shared.stop.load(Ordering::Relaxed)
+        && id < shared.fuzz_target_clients.load(Ordering::Relaxed)
+    {
         let batch = rng.log_uniform(1, shared.args.fuzz_max_batch);
         let width = match rng.below(5) {
             0 | 1 => WidthArg::Narrow,
@@ -525,7 +599,11 @@ async fn fuzz_client(shared: Arc<Shared>, id: usize, generation: u64) -> Result<
 
 async fn prober(shared: Arc<Shared>) -> Result<(), reqwest::Error> {
     let client = Conn::new()?;
-    let run = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64) & 0xffff_ffff;
+    let run = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64)
+        & 0xffff_ffff;
     let interval = Duration::from_millis(shared.args.probe_interval_ms);
     let poll = Duration::from_millis(shared.args.probe_poll_ms);
     let mut k = 0u64;
@@ -535,7 +613,13 @@ async fn prober(shared: Arc<Shared>) -> Result<(), reqwest::Error> {
             break;
         }
         k += 1;
-        let (chunk, span_id) = probe_chunk(&shared.generator, shared.target.kind, &shared.args.table, run, k);
+        let (chunk, span_id) = probe_chunk(
+            &shared.generator,
+            shared.target.kind,
+            &shared.args.table,
+            run,
+            k,
+        );
         if !shared.send_chunk(&client, &chunk).await {
             continue;
         }
@@ -573,7 +657,10 @@ async fn prober(shared: Arc<Shared>) -> Result<(), reqwest::Error> {
 }
 
 fn now_epoch() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
 }
 
 struct Output {
@@ -625,7 +712,9 @@ async fn report_loop(shared: Arc<Shared>, out: Arc<Mutex<Output>>, every: f64) {
 }
 
 pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let t0 = args.t0.unwrap_or_else(|| now_epoch() - args.row_offset as f64 / args.density);
+    let t0 = args
+        .t0
+        .unwrap_or_else(|| now_epoch() - args.row_offset as f64 / args.density);
     let generator = SpanGen {
         seed: args.seed,
         corpus: Corpus::new(args.seed, args.corpus_bytes),
@@ -642,11 +731,26 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
     let label = serde_json::to_string(&args.label)?;
     let config = format!(
         "\"config\":{{\"target\":\"{:?}\",\"wait\":{},\"width\":\"{:?}\",\"mode\":\"{:?}\",\"clients\":{},\"batch\":{},\"seed\":{},\"row_offset\":{},\"t0\":{t0:.3},\"density\":{},\"max_body_bytes\":{},\"probe_interval_ms\":{}}},",
-        args.target, args.wait, args.width, args.mode, args.clients, args.batch, args.seed,
-        args.row_offset, args.density, args.max_body_bytes, args.probe_interval_ms
+        args.target,
+        args.wait,
+        args.width,
+        args.mode,
+        args.clients,
+        args.batch,
+        args.seed,
+        args.row_offset,
+        args.density,
+        args.max_body_bytes,
+        args.probe_interval_ms
     );
-    let file = OpenOptions::new().create(true).append(true).open(&args.out)?;
-    let out = Arc::new(Mutex::new(Output { file, label: label.clone() }));
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&args.out)?;
+    let out = Arc::new(Mutex::new(Output {
+        file,
+        label: label.clone(),
+    }));
     let end_index = args.total_rows.map_or(u64::MAX, |n| args.row_offset + n);
     let mode = args.mode;
     let shared = Arc::new(Shared {
@@ -669,17 +773,24 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
     {
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            if let Ok(mut term) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
                 term.recv().await;
                 eprintln!("SIGTERM: finishing");
                 shared.stop.store(true, Ordering::Relaxed);
             }
         });
     }
-    let probe = (shared.args.probe_interval_ms > 0).then(|| tokio::spawn(prober(Arc::clone(&shared))));
+    let probe =
+        (shared.args.probe_interval_ms > 0).then(|| tokio::spawn(prober(Arc::clone(&shared))));
     match mode {
         Mode::Closed => {
-            let reporter = tokio::spawn(report_loop(Arc::clone(&shared), Arc::clone(&out), shared.args.report_every));
+            let reporter = tokio::spawn(report_loop(
+                Arc::clone(&shared),
+                Arc::clone(&out),
+                shared.args.report_every,
+            ));
             let workers: Vec<_> = (0..shared.args.clients)
                 .map(|_| tokio::spawn(closed_client(Arc::clone(&shared))))
                 .collect();
@@ -711,7 +822,13 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
             let queue = Arc::new(tokio::sync::Mutex::new(rx));
             let taken = Arc::new(AtomicU64::new(0));
             let workers: Vec<_> = (0..shared.args.clients)
-                .map(|_| tokio::spawn(open_client(Arc::clone(&shared), Arc::clone(&queue), Arc::clone(&taken))))
+                .map(|_| {
+                    tokio::spawn(open_client(
+                        Arc::clone(&shared),
+                        Arc::clone(&queue),
+                        Arc::clone(&taken),
+                    ))
+                })
                 .collect();
             let mut queued = 0u64;
             let batch = shared.args.batch as f64;
@@ -741,7 +858,9 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
                     && !shared.stop.load(Ordering::Relaxed)
                 {
                     ticker.tick().await;
-                    let due_now = ((start.elapsed().as_secs_f64() / per_request).floor() as u64 + 1).min(total);
+                    let due_now = ((start.elapsed().as_secs_f64() / per_request).floor() as u64
+                        + 1)
+                    .min(total);
                     while sent < due_now {
                         let _ = tx.send(start + Duration::from_secs_f64(sent as f64 * per_request));
                         sent += 1;
@@ -764,14 +883,26 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let line = stats.line(&label, "step", &extra);
                 let failed_share = (stats.failed_requests + stats.unknown_requests) as f64
-                    / (stats.requests + stats.failed_requests + stats.unknown_requests).max(1) as f64;
-                let p99 = if stats.latency.is_empty() { f64::INFINITY } else { stats.latency.value_at_quantile(0.99) as f64 / 1000.0 };
+                    / (stats.requests + stats.failed_requests + stats.unknown_requests).max(1)
+                        as f64;
+                let p99 = if stats.latency.is_empty() {
+                    f64::INFINITY
+                } else {
+                    stats.latency.value_at_quantile(0.99) as f64 / 1000.0
+                };
                 if let Ok(mut o) = out.lock() {
                     o.write(&line)?;
                 }
                 let short = stats.rows_per_s() < 0.9 * rate_v;
-                if shared.stop.load(Ordering::Relaxed) || overloaded || short || p99 > shared.args.stop_p99_ms || failed_share > shared.args.stop_error_share {
-                    eprintln!("stopping the ramp after {rate_v} rows/s: overloaded={overloaded} short={short} p99={p99:.1} ms failed={failed_share:.4}");
+                if shared.stop.load(Ordering::Relaxed)
+                    || overloaded
+                    || short
+                    || p99 > shared.args.stop_p99_ms
+                    || failed_share > shared.args.stop_error_share
+                {
+                    eprintln!(
+                        "stopping the ramp after {rate_v} rows/s: overloaded={overloaded} short={short} p99={p99:.1} ms failed={failed_share:.4}"
+                    );
                     break;
                 }
             }
@@ -789,10 +920,15 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
             shared.stop.store(true, Ordering::Relaxed);
         }
         Mode::Fuzz => {
-            let reporter = tokio::spawn(report_loop(Arc::clone(&shared), Arc::clone(&out), shared.args.report_every));
+            let reporter = tokio::spawn(report_loop(
+                Arc::clone(&shared),
+                Arc::clone(&out),
+                shared.args.report_every,
+            ));
             let mut rng = Rng::new(mix(shared.args.seed ^ 0xF022));
             let max = shared.args.fuzz_max_clients.max(1);
-            let mut handles: Vec<Option<tokio::task::JoinHandle<Result<(), reqwest::Error>>>> = (0..max).map(|_| None).collect();
+            let mut handles: Vec<Option<tokio::task::JoinHandle<Result<(), reqwest::Error>>>> =
+                (0..max).map(|_| None).collect();
             let mut generation = 0u64;
             let mut target_clients = 1 + rng.below(max as u64 / 4 + 1) as usize;
             let mut phase_left = 0u32;
@@ -810,8 +946,10 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         phase = 0;
                         phase_left = 5 + rng.below(20) as u32;
-                        let step = rng.below(2 * (max as u64 / 8 + 1) + 1) as i64 - (max as i64 / 8 + 1);
-                        target_clients = (target_clients as i64 + step).clamp(1, max as i64) as usize;
+                        let step =
+                            rng.below(2 * (max as u64 / 8 + 1) + 1) as i64 - (max as i64 / 8 + 1);
+                        target_clients =
+                            (target_clients as i64 + step).clamp(1, max as i64) as usize;
                         if rng.below(10) == 0 {
                             target_clients = 1 + rng.below(max as u64) as usize;
                         }
@@ -829,7 +967,11 @@ pub async fn run(args: IngestArgs) -> Result<(), Box<dyn std::error::Error>> {
                     let running = handle.as_ref().is_some_and(|h| !h.is_finished());
                     if id < clients && !running {
                         generation += 1;
-                        *handle = Some(tokio::spawn(fuzz_client(Arc::clone(&shared), id, generation)));
+                        *handle = Some(tokio::spawn(fuzz_client(
+                            Arc::clone(&shared),
+                            id,
+                            generation,
+                        )));
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -874,11 +1016,32 @@ mod tests {
 
     #[test]
     fn batches_split_at_the_body_limit_and_keep_every_row() {
-        let generator = SpanGen { seed: 3, corpus: Corpus::new(3, 1 << 20), t0_us: 0, density: 2000.0 };
+        let generator = SpanGen {
+            seed: 3,
+            corpus: Corpus::new(3, 1 << 20),
+            t0_us: 0,
+            density: 2000.0,
+        };
         for kind in [TargetKind::LsIngest, TargetKind::LsInsert] {
-            let whole = build_batch(&generator, kind, "spans", 10, 200, WidthArg::Wide, usize::MAX);
+            let whole = build_batch(
+                &generator,
+                kind,
+                "spans",
+                10,
+                200,
+                WidthArg::Wide,
+                usize::MAX,
+            );
             assert_eq!(whole.len(), 1);
-            let split = build_batch(&generator, kind, "spans", 10, 200, WidthArg::Wide, 64 * 1024);
+            let split = build_batch(
+                &generator,
+                kind,
+                "spans",
+                10,
+                200,
+                WidthArg::Wide,
+                64 * 1024,
+            );
             assert!(split.len() > 1);
             assert_eq!(split.iter().map(|c| c.sums.rows).sum::<u64>(), 200);
             let d: i128 = split.iter().map(|c| c.sums.duration_ns).sum();
@@ -886,7 +1049,11 @@ mod tests {
             if kind == TargetKind::LsInsert {
                 for c in &split {
                     let v: serde_json::Value = serde_json::from_slice(&c.body).unwrap_or_default();
-                    assert!(v.get("sql").and_then(|s| s.as_str()).is_some_and(|s| s.starts_with("INSERT INTO spans")));
+                    assert!(
+                        v.get("sql")
+                            .and_then(|s| s.as_str())
+                            .is_some_and(|s| s.starts_with("INSERT INTO spans"))
+                    );
                 }
             } else {
                 for c in &split {

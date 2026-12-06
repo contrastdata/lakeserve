@@ -39,7 +39,10 @@ pub struct Conn {
 
 impl Conn {
     pub fn new() -> reqwest::Result<Self> {
-        Ok(Self { http: Target::client()?, session: uuid::Uuid::new_v4().to_string() })
+        Ok(Self {
+            http: Target::client()?,
+            session: uuid::Uuid::new_v4().to_string(),
+        })
     }
 }
 
@@ -47,7 +50,11 @@ pub enum SendOutcome {
     /// Acknowledged: `published` is false for a `202`.
     Ack { published: bool },
     /// Refused, with nothing taken; retry after the delay.
-    Retry { status: u16, after: Duration, message: String },
+    Retry {
+        status: u16,
+        after: Duration,
+        message: String,
+    },
     /// Refused, with nothing taken.
     Rejected { status: u16, message: String },
     /// No answer: the rows may or may not have been taken.
@@ -97,13 +104,17 @@ impl Target {
         let client = &conn.http;
         let body = if self.kind == TargetKind::LsInsert && body.first() == Some(&b'{') {
             let mut with_session = Vec::with_capacity(body.len() + 64);
-            with_session.extend_from_slice(format!("{{\"session\":\"{}\",", conn.session).as_bytes());
+            with_session
+                .extend_from_slice(format!("{{\"session\":\"{}\",", conn.session).as_bytes());
             with_session.extend_from_slice(&body[1..]);
             bytes::Bytes::from(with_session)
         } else {
             body
         };
-        let request = client.post(self.insert_url()).timeout(self.timeout).body(body);
+        let request = client
+            .post(self.insert_url())
+            .timeout(self.timeout)
+            .body(body);
         let request = match self.kind {
             TargetKind::LsInsert => request.header("content-type", "application/json"),
             _ => request,
@@ -112,9 +123,14 @@ impl Target {
             Ok(r) => r,
             Err(e) => {
                 return if e.is_connect() {
-                    SendOutcome::Rejected { status: 0, message: format!("connect: {e}") }
+                    SendOutcome::Rejected {
+                        status: 0,
+                        message: format!("connect: {e}"),
+                    }
                 } else {
-                    SendOutcome::Unknown { message: e.to_string() }
+                    SendOutcome::Unknown {
+                        message: e.to_string(),
+                    }
                 };
             }
         };
@@ -126,7 +142,11 @@ impl Target {
             .and_then(|v| v.parse::<f64>().ok());
         let body = match response.bytes().await {
             Ok(b) => b,
-            Err(e) => return SendOutcome::Unknown { message: format!("reading answer: {e}") },
+            Err(e) => {
+                return SendOutcome::Unknown {
+                    message: format!("reading answer: {e}"),
+                };
+            }
         };
         let text = String::from_utf8_lossy(&body);
         match status {
@@ -143,15 +163,23 @@ impl Target {
                         after: Duration::from_millis(ms.max(10)),
                         message: truncate(&text),
                     },
-                    None => SendOutcome::Rejected { status, message: truncate(&text) },
+                    None => SendOutcome::Rejected {
+                        status,
+                        message: truncate(&text),
+                    },
                 }
             }
             _ if self.kind == TargetKind::LsInsert
                 && text.contains("\"commit_state_unknown\":true") =>
             {
-                SendOutcome::Unknown { message: truncate(&text) }
+                SendOutcome::Unknown {
+                    message: truncate(&text),
+                }
             }
-            _ => SendOutcome::Rejected { status, message: truncate(&text) },
+            _ => SendOutcome::Rejected {
+                status,
+                message: truncate(&text),
+            },
         }
     }
 

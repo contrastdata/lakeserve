@@ -244,7 +244,10 @@ const SPANS_PER_TRACE: u64 = 8;
 
 impl SpanGen {
     pub fn span_id(&self, index: u64) -> String {
-        format!("{:016x}", mix(index.wrapping_add(self.seed.wrapping_mul(0x1000_0000_0000))))
+        format!(
+            "{:016x}",
+            mix(index.wrapping_add(self.seed.wrapping_mul(0x1000_0000_0000)))
+        )
     }
 
     pub fn span(&self, index: u64, width: Width) -> Span<'_> {
@@ -264,7 +267,11 @@ impl SpanGen {
             + (index as f64 * 1_000_000.0 / self.density) as i64
             + rng.below(1000) as i64;
         let duration_ns = rng.log_normal(50_000_000.0, 1.5).clamp(1_000.0, 120e9) as i64;
-        let error_rate = if service == "web-search" || service == "code-exec" { 0.06 } else { 0.015 };
+        let error_rate = if service == "web-search" || service == "code-exec" {
+            0.06
+        } else {
+            0.015
+        };
         let status = if rng.f64() < error_rate {
             "ERROR"
         } else if rng.below(10) == 0 {
@@ -277,7 +284,8 @@ impl SpanGen {
         let (model, input_tokens, output_tokens, cost) = if is_llm {
             let input_tokens = rng.log_normal(800.0, 1.2).clamp(1.0, 200_000.0) as i32;
             let output_tokens = rng.log_normal(200.0, 1.0).clamp(1.0, 32_000.0) as i32;
-            let cost = f64::from(input_tokens + 4 * output_tokens) * MODEL_PRICE_PER_MTOK[model_no] / 1e6;
+            let cost =
+                f64::from(input_tokens + 4 * output_tokens) * MODEL_PRICE_PER_MTOK[model_no] / 1e6;
             (Some(MODELS[model_no]), input_tokens, output_tokens, cost)
         } else {
             (None, 0, 0, 0.0)
@@ -470,7 +478,10 @@ pub fn sql_row(out: &mut Vec<u8>, span: &Span<'_>) {
     sql_opt(out, span.parent_span_id.as_deref());
     let _ = std::io::Write::write_fmt(
         out,
-        format_args!(",'{}','{}','{}',TIMESTAMP '", span.name, span.service, span.kind),
+        format_args!(
+            ",'{}','{}','{}',TIMESTAMP '",
+            span.name, span.service, span.kind
+        ),
     );
     format_timestamp(out, span.start_time_us);
     let _ = std::io::Write::write_fmt(
@@ -482,10 +493,7 @@ pub fn sql_row(out: &mut Vec<u8>, span: &Span<'_>) {
         out,
         format_args!(
             ",{},{},{:.8},'{}',",
-            span.input_tokens,
-            span.output_tokens,
-            span.cost,
-            span.attributes
+            span.input_tokens, span.output_tokens, span.cost, span.attributes
         ),
     );
     match span.input {
@@ -532,8 +540,18 @@ mod tests {
 
     #[test]
     fn rows_are_a_function_of_their_index() {
-        let gen_a = SpanGen { seed: 7, corpus: Corpus::new(7, 1 << 20), t0_us: 0, density: 2000.0 };
-        let gen_b = SpanGen { seed: 7, corpus: Corpus::new(7, 1 << 20), t0_us: 0, density: 2000.0 };
+        let gen_a = SpanGen {
+            seed: 7,
+            corpus: Corpus::new(7, 1 << 20),
+            t0_us: 0,
+            density: 2000.0,
+        };
+        let gen_b = SpanGen {
+            seed: 7,
+            corpus: Corpus::new(7, 1 << 20),
+            t0_us: 0,
+            density: 2000.0,
+        };
         for index in [0u64, 1, 99, 123_456] {
             let (mut a, mut b) = (Vec::new(), Vec::new());
             ndjson_row(&mut a, &gen_a.span(index, Width::Wide));
@@ -556,7 +574,12 @@ mod tests {
 
     #[test]
     fn wide_text_sizes_follow_the_distribution() {
-        let gen_a = SpanGen { seed: 1, corpus: Corpus::new(1, 8 << 20), t0_us: 0, density: 2000.0 };
+        let gen_a = SpanGen {
+            seed: 1,
+            corpus: Corpus::new(1, 8 << 20),
+            t0_us: 0,
+            density: 2000.0,
+        };
         let mut sizes: Vec<usize> = (0..20_000)
             .map(|i| {
                 let span = gen_a.span(i, Width::Wide);
