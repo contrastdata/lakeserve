@@ -312,7 +312,7 @@ impl SpanGen {
                 let share = 0.3 + 0.6 * rng.f64();
                 let input_len = ((total * share) as usize).max(8);
                 let output_len = ((total as usize).saturating_sub(input_len)).max(8);
-                let marker = mix(index ^ 0x3a3a_3a3a) % 1000 == 0;
+                let marker = mix(index ^ 0x3a3a_3a3a).is_multiple_of(1000);
                 let input = self.corpus.slice(&mut rng, input_len);
                 let output = self.corpus.slice(&mut rng, output_len);
                 (Some((input, marker)), Some(output))

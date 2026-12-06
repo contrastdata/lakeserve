@@ -155,7 +155,7 @@ fn build_batch(
             WidthArg::Wide => Width::Wide,
             WidthArg::Narrow => Width::Narrow,
             WidthArg::Mixed => {
-                if mix(index ^ 0x77) % 2 == 0 {
+                if mix(index ^ 0x77).is_multiple_of(2) {
                     Width::Wide
                 } else {
                     Width::Narrow
@@ -264,7 +264,7 @@ fn own_cpu_seconds() -> f64 {
 
 fn histogram() -> Histogram<u64> {
     // Microseconds, up to one hour.
-    #[allow(clippy::unwrap_used)]
+    #[expect(clippy::unwrap_used)]
     Histogram::<u64>::new_with_bounds(1, 3_600_000_000, 3).unwrap()
 }
 
