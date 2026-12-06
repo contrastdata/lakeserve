@@ -415,8 +415,9 @@ impl Policy {
 
             let partition_hard = small_files >= hard_small_files || small_bytes >= hard_small_bytes;
             hard |= partition_hard;
-            stopped |= small_files >= hard_small_files.saturating_mul(stop)
-                || small_bytes >= hard_small_bytes.saturating_mul(stop);
+            // Reads open every file, whatever its size: the files, not their bytes, have a
+            // ceiling. Bytes of files below full size are merge work that is late.
+            stopped |= small_files >= hard_small_files.saturating_mul(stop);
             let data_class = if partition_hard {
                 CLASS_HARD_DATA
             } else {

@@ -327,10 +327,9 @@ fn stop_pressure_takes_the_hard_bounds_many_times_over() {
     assert_eq!(stop.pressure, Pressure::Stop);
     assert_eq!(pass(stop.next(|_| false).unwrap()), Pass::L0);
 
-    let by_bytes = policy().assess(&state(files(1, [1199; 43])), NOW);
-    assert_eq!(by_bytes.pressure, Pressure::Stop);
-    let under = policy().assess(&state(files(1, [1199; 42])), NOW);
-    assert_eq!(under.pressure, Pressure::Hard);
+    // Bytes below full size put the table under hard pressure, never more.
+    let by_bytes = policy().assess(&state(files(1, [1199; 120])), NOW);
+    assert_eq!(by_bytes.pressure, Pressure::Hard);
 
     let blocked = stop.pressure_unless(|key| matches!(key, PlanKey::Rewrite { .. }));
     assert_eq!(blocked, Pressure::Soft);

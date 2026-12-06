@@ -105,7 +105,8 @@ files (`maintenance.hard_small_files`) or 8 target sizes of them, or 5,000 snaps
 expire. [Buffered ingest](ingest.md) then commits to that table less often, in larger commits
 (`ingest.throttled_publish_interval_ms`, 4 seconds): each commit leaves one file per partition,
 so fewer commits leave fewer files to merge, and rows still become visible within seconds. At
-four times a hard threshold the pressure is stop: ingest commits nothing to the table until
+four times as many small files, snapshots or manifests the pressure is stop (bytes below full
+size alone never stop ingest): ingest commits nothing to the table until
 maintenance has caught up below it, while it keeps accepting rows into its journal. While the
 work that would relieve the pressure is set aside, because it made no progress, the pressure
 counts as soft and ingest commits again: maintenance that cannot catch up never holds ingest

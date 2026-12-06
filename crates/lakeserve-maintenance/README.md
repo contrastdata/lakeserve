@@ -68,8 +68,9 @@ commits of one `snapshot_grace` if those are more.
 
 Debt past a soft threshold schedules a pass and makes the table's pressure `Soft`. A partition
 with `hard_small_files` files or `hard_small_bytes_targets` targets below full size, or expiry or
-manifests far behind, makes it `Hard`; `stop_multiple` (4) times any hard threshold makes it
-`Stop`. `PolicyConfig::validate` keeps the hard thresholds far
+manifests far behind, makes it `Hard`; `stop_multiple` (4) times the hard threshold of files,
+expirable snapshots or excess manifests makes it `Stop`. Bytes below full size raise no `Stop`:
+reads open files whatever their size, and late merge work alone is no reason to hold ingest. `PolicyConfig::validate` keeps the hard thresholds far
 enough above the soft ones that hard pressure always comes with a pass to run. Only debt the
 policy can pay counts: snapshots a table's own retention keeps raise nothing.
 

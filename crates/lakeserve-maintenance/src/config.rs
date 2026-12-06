@@ -33,8 +33,9 @@ pub struct PolicyConfig {
     /// Bytes below full size in one partition that raise hard pressure, in target file
     /// sizes. Default: 8.
     pub hard_small_bytes_targets: u32,
-    /// Every hard threshold times this is a ceiling: past it pressure is `Stop`, at which
-    /// ingest stops publishing. Between the hard threshold and the ceiling ingest only
+    /// The hard thresholds of files below full size, expirable snapshots and excess manifests
+    /// times this are ceilings: past one pressure is `Stop`, at which ingest stops publishing.
+    /// Bytes below full size have no ceiling: reads open files, whatever their size. Between the hard threshold and the ceiling ingest only
     /// publishes less often, in larger commits. Default: 4.
     pub stop_multiple: u32,
     /// The most files one pass reads. Default: 512.
