@@ -33,7 +33,9 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
             config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
         }
         let plan = FilterPushdown::new_post_optimization().optimize(plan, &config)?;
-        crate::mixed_numeric::specialize(plan, &config)
+        let plan = crate::mixed_numeric::specialize(plan, &config)?;
+        // Once the dynamic filters reach their scans: which joins' key summaries prune them.
+        crate::key_summaries::keep_pruning_summaries(plan, &config)
     }
 
     fn name(&self) -> &str {

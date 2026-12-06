@@ -55,7 +55,7 @@ explain how to set a key.
 | `lakeserve.distributed.join_pruning_chains` | `true` | Both | Whether a join reading another selected join's filter runs after it, using key summaries. In one process with `predicate_transfer` on, that rule passes such filters instead. | Internal |
 | `lakeserve.distributed.join_pruning_placement` | `true` | Cluster | Whether a pruned query is placed by its pre-pruning work, with pruned scan ranges split at row groups to fill the workers' cores. Also makes every query's worker estimate ignore the few-ranges rule of `single_worker_threshold`. | Internal |
 | `lakeserve.distributed.join_pruning_replicate_by_bytes_before` | `true` | Cluster | Whether a pruned scan is weighed against `replicated_scan_max_size` by its bytes before pruning. | Internal |
-| `lakeserve.distributed.key_summary_follows_pruning` | `true` | Cluster | With `datafusion.optimizer.hash_join_key_summary_pushdown` on, whether key summaries are kept only in queries join pruning acted on. | Internal |
+| `lakeserve.distributed.key_summary_follows_pruning` | `true` | Cluster | With `datafusion.optimizer.hash_join_key_summary_pushdown` on, whether joins' own key summaries are kept only in queries join pruning acted on. Runtime filters summarize keys for the scans of other stages either way. | Internal |
 
 ### Reuse of results
 
@@ -83,6 +83,7 @@ Keys of predicate transfer.
 | `lakeserve.optimizer.predicate_transfer_max_held_bytes` | `1 GiB` (1073741824) | One process | Most bytes of rows one input holds while building its filter; past it, it passes no filter. | Internal |
 | `lakeserve.optimizer.predicate_transfer_max_bloom_bytes` | `64 MiB` (67108864) | One process | Largest Bloom filter one input passes on; past it, the filter holds only key bounds. | Internal |
 | `lakeserve.optimizer.predicate_transfer_max_eager_share` | `0.3` | One process | Largest size, as a share of the input it joins with, at which an input may run ahead to pass a filter. | Internal |
+| `lakeserve.optimizer.listed_join_scan_min_files` | `0` | One process | Fewest data files at which a scan in a read-only query of several tables reads its files as they are listed, as a single-table query does, instead of from a list chosen at planning. Such a scan starts sooner, but planning-time join pruning and reuse by files do not see it. `0` turns this off. | Internal |
 
 ### Diagnostics and failure handling
 

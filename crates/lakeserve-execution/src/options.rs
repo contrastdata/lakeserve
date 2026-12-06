@@ -290,7 +290,8 @@ config_namespace! {
         /// On a coordinator with workers, whether the summaries of join keys
         /// (`datafusion.optimizer.hash_join_key_summary_pushdown`) and the bounds their scans
         /// prune by are kept only in the queries that join pruning acted on: elsewhere the joins
-        /// whose summaries would prune a scan run in a stage apart from it.
+        /// whose summaries would prune a scan run in a stage apart from it, and their runtime
+        /// filters carry summaries of their own to its scans.
         pub key_summary_follows_pruning: bool, default = true
         /// Whether join pruning also takes partitioned inner and right-semi hash joins, which
         /// then collect their evaluated build in place of partitioning it.
@@ -393,6 +394,13 @@ config_namespace! {
         /// table that it estimates a join or an aggregation on without a count of exactly them:
         /// `wanted column group: table=<location> columns=<a,b> use=<join|aggregate>`.
         pub log_wanted_column_groups: bool, default = false
+        /// The fewest data files of a scan's snapshot for which a read-only query of several
+        /// tables reads the scan's files as its plan lists them, as it reads the only scan of a
+        /// query, rather than from a list chosen at planning: the scan starts reading sooner, but
+        /// planning does not see its files, so joins do not prune them before the query runs and
+        /// what the query computes is not kept for later queries by them. 0 chooses the files of
+        /// every scan of such a query at planning.
+        pub listed_join_scan_min_files: u64, default = 0
     }
 }
 

@@ -56,6 +56,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   1.88 queries/s instead of 0.36, as fast as one at a time (1.81): they wrote 0.7 GB of spill
   files instead of 80 GB, and the slowest tenth of the queries took 15 s instead of 134 s. A
   query whose plan holds little starts at once. See [capacity](docs/capacity.md#background-queries).
+- Hash joins prune their probe side's files, row groups and pages at run time by summaries of
+  their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
+  `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
+  where a scan its filter reaches can prune by them, and only as fine as that scan's pages, so
+  layouts whose files each span the key's whole range pay nothing. On a cluster, runtime filters
+  carry them to the scans of other stages, a partitioned join's too. On TPC-H SF100 `lineitem`
+  clustered by order key, joined with the orders of 100 customers, a warm query took 37 ms
+  instead of 250 ms in one process and 56 ms instead of 348 ms on a cluster. The only scan of a
+  read-only query also leaves out the files its filters rule out by their Iceberg bounds before
+  reading their footers.
 - `date_add`, `date_sub`, `add_days`, `add_months` and `add_years` with a count from an integer
   column add it as a number instead of making an interval from text for each row:
   `date_add(DATE '1970-01-01', x)` over 10 million rows took as long as `date_from_unix_date(x)`,

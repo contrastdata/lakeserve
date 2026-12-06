@@ -427,7 +427,7 @@ impl IcebergScan {
 
 /// The live rows of a data manifest by the manifest list's counts; zero when they are missing,
 /// which keeps loading manifests until their files hold enough rows.
-fn manifest_rows(manifest: &ManifestFile) -> u64 {
+pub(super) fn manifest_rows(manifest: &ManifestFile) -> u64 {
     let rows = |count: Option<i64>| count.and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
     rows(manifest.added_rows_count).saturating_add(rows(manifest.existing_rows_count))
 }
