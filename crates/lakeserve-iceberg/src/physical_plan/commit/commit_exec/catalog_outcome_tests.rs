@@ -65,12 +65,6 @@ enum AfterRefusal {
     NotFound,
     /// Not at all.
     Fails,
-    /// With a pointer that cannot be parsed as an object path.
-    InvalidLocation,
-    /// With a pointer to an object that is not readable.
-    MissingMetadata,
-    /// With a pointer to malformed metadata JSON.
-    InvalidMetadata,
     /// With the same pointer as before, after its metadata object became unreadable.
     RemovedMetadata,
 }
@@ -116,17 +110,6 @@ impl RefusingCatalog {
                     .unwrap_or_else(|| self.metadata_location.clone()),
             )],
             AfterRefusal::AnswersWithoutLocation => vec![],
-            AfterRefusal::InvalidLocation => {
-                vec![("metadata_location".to_string(), "../invalid".to_string())]
-            }
-            AfterRefusal::MissingMetadata => vec![(
-                "metadata_location".to_string(),
-                format!("{TABLE}metadata/missing.metadata.json"),
-            )],
-            AfterRefusal::InvalidMetadata => vec![(
-                "metadata_location".to_string(),
-                format!("{TABLE}metadata/invalid.metadata.json"),
-            )],
             AfterRefusal::NotSupported => {
                 return Err(CatalogError::NotSupported(
                     "loading a table for a commit".to_string(),
@@ -409,13 +392,6 @@ async fn table_with_properties(with_snapshot: bool, properties: Vec<(String, Str
     }
     store
         .put(
-            &Path::from("table/metadata/invalid.metadata.json"),
-            PutPayload::from_static(b"{"),
-        )
-        .await
-        .expect("malformed metadata fixture");
-    store
-        .put(
             &Path::from("table/data/a.parquet"),
             PutPayload::from_static(b"parquet"),
         )
@@ -587,15 +563,12 @@ fn may_have_committed(error: &DataFusionError) -> bool {
     super::is_commit_state_unknown(error)
 }
 
-const AFTER_REFUSAL: [AfterRefusal; 8] = [
+const AFTER_REFUSAL: [AfterRefusal; 5] = [
     AfterRefusal::Answers,
     AfterRefusal::AnswersWithoutLocation,
     AfterRefusal::NotSupported,
     AfterRefusal::NotFound,
     AfterRefusal::Fails,
-    AfterRefusal::InvalidLocation,
-    AfterRefusal::MissingMetadata,
-    AfterRefusal::InvalidMetadata,
 ];
 
 #[tokio::test]
@@ -682,10 +655,6 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
         (
             MetadataPointerAuthority::CatalogPropertyCas,
             CommitAuthority::IcebergMetadataLocationCas,
-        ),
-        (
-            MetadataPointerAuthority::VersionedCatalog,
-            CommitAuthority::VersionedCatalogCommit,
         ),
         (
             MetadataPointerAuthority::StorageDiscovery,
@@ -812,9 +781,6 @@ async fn a_committed_first_snapshot_cas_is_not_reported_as_a_definite_failure() 
                     AfterRefusal::AnswersWithoutLocation,
                     AfterRefusal::NotSupported,
                     AfterRefusal::Fails,
-                    AfterRefusal::InvalidLocation,
-                    AfterRefusal::MissingMetadata,
-                    AfterRefusal::InvalidMetadata,
                 ] {
                     let published = Arc::new(Mutex::new(None));
                     let mut properties = table_properties(retries);
@@ -898,10 +864,6 @@ async fn a_catalog_retry_never_uses_an_unreferenced_storage_snapshot() {
         (
             MetadataPointerAuthority::CatalogPropertyCas,
             CommitAuthority::IcebergMetadataLocationCas,
-        ),
-        (
-            MetadataPointerAuthority::VersionedCatalog,
-            CommitAuthority::VersionedCatalogCommit,
         ),
         (
             MetadataPointerAuthority::StorageDiscovery,

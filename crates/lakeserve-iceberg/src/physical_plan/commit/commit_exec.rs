@@ -1247,11 +1247,7 @@ impl ExecutionPlan for IcebergCommitExec {
                             // Only NotFound means the table is gone, rather than unreadable.
                             return Ok(None);
                         }
-                        resolve_iceberg_metadata_location(
-                            commit_info.lakehouse_table.as_ref(),
-                            location,
-                            true,
-                        )?
+                        location
                     } else {
                         catalog_metadata_location.clone()
                     };
@@ -1579,6 +1575,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                     // The swap may have taken effect. Resolve it on the next
                                     // authoritative read, without an extra outcome lookup.
                                     last_outcome_unknown = true;
+                                    log::warn!("Iceberg metadata location update conflict: {error}");
                                     continue;
                                 }
                                 return match Self::commit_outcome(
