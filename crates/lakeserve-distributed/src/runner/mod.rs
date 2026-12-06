@@ -71,6 +71,7 @@ use crate::analyze::{placed_queries, placed_stages};
 use crate::cluster::Cluster;
 use crate::gather::GatherExec;
 use crate::history::observed;
+use crate::options::reduce_before_shuffles;
 use crate::planner::{
     Distributed, Effects, Reason, distribute, effects, touched_by_join_pruning,
     without_key_summary_scans,
@@ -850,6 +851,8 @@ async fn place(
     policy.install(&mut session);
     let options = session.options_mut();
     options.execution.target_partitions = planned;
+    // For the stages on workers only: one that runs here instead takes `ctx`'s options.
+    reduce_before_shuffles(options);
     let (follows, rows_inline_max) = {
         let distributed = &LakeserveOptions::of(options)?.distributed;
         (
