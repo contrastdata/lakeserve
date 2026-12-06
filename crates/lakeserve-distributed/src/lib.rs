@@ -46,5 +46,6 @@ pub use placements::{PlacementCounts, Placements, Unplaced};
 pub use planner::join_distribution::CostedJoinDistribution;
 pub use runner::{
     BackgroundOptions, DistributedJobRunnerFactory, JOIN_PRUNING, JoinPruningCounters,
+    REPEATED_PARTS, RepeatedPartsCounters,
 };
 pub use worker::{WorkerOptions, run_worker, run_worker_until};

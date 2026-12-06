@@ -103,6 +103,32 @@ pub fn share_subplans(
     Ok(plan)
 }
 
+/// The parts of `plan` that it computes more than once and that [`share_subplans`] would share,
+/// if a session with `options` shares such parts: each copy's node, by [`node_id`], with the key
+/// that its copies have in common. A part that reads what another process computed, as `remote`
+/// tells, has no key.
+///
+/// A cluster computes such a part once before the rest of its query, where the copies run in
+/// stages of their own that no one process runs all of.
+pub fn repeated_parts(
+    plan: &Arc<dyn ExecutionPlan>,
+    options: &ConfigOptions,
+    remote: &Remote<'_>,
+) -> Result<HashMap<usize, Fingerprint>> {
+    let reuse = &LakeserveOptions::of(options)?.reuse;
+    if !reuse.shared_subplans || !may_hold_copies(plan)? {
+        return Ok(HashMap::new());
+    }
+    let fingerprints = plan_in_query_fingerprints(plan.as_ref(), options);
+    let mut keys = HashMap::new();
+    let mut counts = HashMap::<Fingerprint, usize>::new();
+    collect_keys(plan, &fingerprints, remote, &mut keys, &mut counts)?;
+    if !counts.values().any(|count| *count >= 2) {
+        return Ok(HashMap::new());
+    }
+    Ok(choose_shared(plan, &keys, &counts))
+}
+
 /// The nodes of `plan` to share, each with its part's key: the copies of the parts of which at
 /// least two copies run.
 ///

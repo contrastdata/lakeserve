@@ -170,6 +170,10 @@ default) evaluates a join's build side first to prune the probe side.
 |---|---|---|---|---|
 | `lakeserve_join_pruning_queries_total` | counter | | Queries that evaluated a join's build side first. | Experimental |
 | `lakeserve_join_pruning_joins_selected_total` | counter | | Joins whose build sides were evaluated first. | Experimental |
+| `lakeserve_repeated_parts_evaluated_total` | counter | | Parts that a query computes more than once, evaluated once first on a cluster (`lakeserve.distributed.repeated_parts`). | Experimental |
+| `lakeserve_repeated_parts_copies_replaced_total` | counter | | Copies of those parts that read the evaluated rows in place of running. | Experimental |
+| `lakeserve_repeated_parts_bytes_total` | counter | | Bytes of the rows of repeated parts evaluated first. | Experimental |
+| `lakeserve_repeated_parts_let_go_total` | counter | | Repeated parts evaluated first whose rows passed a cap or that failed; their copies ran as planned. | Experimental |
 | `lakeserve_join_pruning_joins_evaluated_total` | counter | | Build sides evaluated first that replaced their subplans. | Experimental |
 | `lakeserve_join_pruning_joins_abandoned_total` | counter | | Build sides that passed a cap or failed, so their joins ran as planned. | Experimental |
 | `lakeserve_join_pruning_joins_summary_only_total` | counter | | Builds whose key summaries pruned while their joins built as planned. | Experimental |
