@@ -855,7 +855,9 @@ async fn first_snapshot_cas_conflict_benchmark() {
             ));
         }
         let fixture = table_with_properties(false, properties).await;
-        let context = if std::env::var("COMMIT_BENCH_LEGACY").is_ok_and(|value| value == "1") {
+        let legacy = std::env::var("COMMIT_BENCH_LEGACY").is_ok_and(|value| value == "1");
+        let start = std::time::Instant::now();
+        let context = if legacy {
             lakehouse_table(
                 MetadataPointerAuthority::StorageDiscovery,
                 CommitAuthority::Filesystem,
@@ -866,7 +868,6 @@ async fn first_snapshot_cas_conflict_benchmark() {
                 CommitAuthority::IcebergMetadataLocationCas,
             )
         };
-        let start = std::time::Instant::now();
         let result = refused_write(fixture, [AfterRefusal::Answers; 2], context, false).await;
         elapsed += start.elapsed();
         let (kept, error, attempts) = std::hint::black_box(result);
