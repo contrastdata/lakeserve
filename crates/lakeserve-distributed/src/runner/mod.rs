@@ -860,7 +860,8 @@ async fn place(
     };
     // On workers the summaries of join keys prune only where join pruning put a join beside the
     // scan its filter reaches, or prunes a scan itself: elsewhere the join and the scan are in
-    // different stages, and the summaries and the bounds they need cost without pruning.
+    // different stages, and the summaries and the bounds they need cost without pruning. Runtime
+    // filters summarize the keys for the scans of other stages themselves.
     let worker_plan = if follows
         && options.optimizer.hash_join_key_summary_pushdown
         && !touched_by_join_pruning(&plan, rows_inline_max)?
