@@ -213,6 +213,29 @@ fn regexp_extract_all_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<
             let is_idx_null = idx_len == 1 && idx.is_null(0);
 
             let mut builder = ListBuilder::new(StringBuilder::new());
+            // Fast path: a scalar pattern that needs none of fancy-regex's features and cannot
+            // match the empty string, extracting group 0, runs on the plain `regex` engine and
+            // appends each match straight into the builder (no per-match `String`). The plain
+            // regex is compiled once per batch, as the scalar fancy-regex pattern above is.
+            if let (Some(_), Some(0), false) = (
+                pattern_scalar_opt.as_ref(),
+                idx_scalar_opt,
+                is_pattern_null || is_idx_null,
+            ) && let Some(re) = plain_regex(pattern.value_(0))
+            {
+                for i in 0..values.len() {
+                    if values.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        for m in re.find_iter(values.value(i)) {
+                            builder.values().append_value(m.as_str());
+                        }
+                        builder.append(true);
+                    }
+                }
+                let array: ListArray = builder.finish();
+                return Ok(Arc::new(array));
+            }
             // Compile each distinct column pattern once per batch, not per row.
             let mut regex_memo = StrMemo::new();
             for i in 0..args[0].len() {
@@ -339,6 +362,28 @@ impl<T: StringArrayLike + ?Sized> StringArrayLike for &T {
     fn value_(&self, i: usize) -> &str {
         (**self).value_(i)
     }
+}
+
+/// The plain `regex` twin of a Java pattern, when its translation compiles without fancy-regex
+/// (no lookaround, backreferences, possessives or `\G`) and cannot match the empty string, so
+/// `find_iter` steps exactly as `java_regex::captures_iter` does. fancy-regex delegates such
+/// patterns to the same engine, so the matches are the same.
+fn plain_regex(pattern: &str) -> Option<regex::Regex> {
+    let translated = java_regex::translate(pattern).ok()?;
+    // `\G` and Java possessive quantifiers (`x++`, `x*+`, `x?+`, `x{n}+`) need fancy-regex;
+    // plain `regex` would read the latter as nested greedy repetition. Over-rejecting is safe.
+    if translated.contains(r"\G")
+        || ["++", "*+", "?+", "}+"]
+            .iter()
+            .any(|p| translated.contains(p))
+    {
+        return None;
+    }
+    let hir = regex_syntax::parse(&translated).ok()?;
+    if hir.properties().minimum_len().is_none_or(|len| len == 0) {
+        return None;
+    }
+    regex::Regex::new(&translated).ok()
 }
 
 fn parse_regex(function_name: &str, pattern: &str) -> Result<Regex> {
@@ -480,6 +525,67 @@ mod tests {
             (reused.len(), reused.value(0), reused.value(1)),
             (2, "5", "6")
         );
+        Ok(())
+    }
+
+    /// The plain-regex fast path extracts exactly what the fancy-regex path does, and patterns
+    /// it cannot take (lookaround, empty matches) still go the fancy-regex way.
+    #[test]
+    fn extract_all_fast_path_matches_fancy() -> Result<()> {
+        let texts = vec![
+            Some("Auto-vacuum on table 15: status DONE, x2 \u{e9}t\u{e9} a_b"),
+            None,
+            Some(""),
+            Some("line1\nline2\r\nline3 \u{2028} 42abc"),
+        ];
+        let patterns = [
+            "[a-z0-9]+",
+            "[0-9]",
+            "\\w+",
+            "(?i)ab",
+            "[a-z]+(?=1)",
+            "a*",
+            "(?m)^l\\w+$",
+        ];
+        for pattern in patterns {
+            let output = regexp_extract_all_inner(&[
+                strings(texts.clone()),
+                strings(vec![Some(pattern)]),
+                Arc::new(Int64Array::from(vec![0i64])),
+            ])?;
+            let output = output
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .expect("list output");
+            let regex = parse_regex(SparkRegexpExtractAll::NAME, pattern)?;
+            for (i, text) in texts.iter().enumerate() {
+                match text {
+                    None => assert!(output.is_null(i), "{pattern} row {i}"),
+                    Some(text) => {
+                        let got = output.value(i);
+                        let got = got
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .expect("string matches");
+                        let got: Vec<Option<String>> =
+                            got.iter().map(|m| m.map(str::to_string)).collect();
+                        let want =
+                            extract_all_matches(SparkRegexpExtractAll::NAME, text, &regex, 0)?;
+                        assert_eq!(got, want, "{pattern} row {i}");
+                    }
+                }
+            }
+        }
+        // The simple patterns above must take the fast path, not only match its output.
+        for fast in ["[a-z0-9]+", "[0-9]", "\\w+", "(?i)ab"] {
+            assert!(plain_regex(fast).is_some(), "{fast}");
+        }
+        assert!(plain_regex("[a-z]+(?=1)").is_none());
+        assert!(plain_regex("a*").is_none());
+        // Java possessive quantifiers must stay on fancy-regex.
+        for possessive in ["\\w++\\d", "a*+b", "a?+b", "a{1,2}+b"] {
+            assert!(plain_regex(possessive).is_none(), "{possessive}");
+        }
         Ok(())
     }
 
