@@ -47,6 +47,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A point lookup on an Iceberg column whose files store it narrower than the table's type, such as
+  Snowflake's `NUMBER` keys (`decimal(38, 0)` stored as `INT32 decimal(8, 0)`), or an `int` column
+  widened to `long`, rules files and row groups out by their Bloom filters. The key was looked up in
+  the table's type, which the filter does not hash, so these files were always read.
 - On a node that runs its queries itself, queries that run in the background (their scans read
   more than `admission.background_scan_bytes`) start once the memory budget has room for what
   their plan held when it last ran, instead of all at once, spilling together. ClickBench's 43

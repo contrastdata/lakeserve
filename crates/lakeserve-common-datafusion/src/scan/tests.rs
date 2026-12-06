@@ -782,3 +782,75 @@ async fn a_filtered_limit_stops_reading_footers_where_files_have_no_bloom_filter
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn planning_rules_out_files_by_keys_stored_narrower_than_the_table_s() -> Result<()> {
+    use datafusion::arrow::array::Decimal128Array;
+    use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+    // As Snowflake writes an Iceberg table: a `NUMBER` key of `decimal(38, 0)` in the fewest
+    // digits its values take, under another name, matched by field ID.
+    let with_id = |field: Field| {
+        field.with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            "1".to_string(),
+        )]))
+    };
+    let keys = Decimal128Array::from_iter_values(0..200_000).with_precision_and_scale(8, 0)?;
+    let written = Arc::new(Schema::new(vec![with_id(Field::new(
+        "O_ORDERKEY",
+        DataType::Decimal128(8, 0),
+        false,
+    ))]));
+    let batch = RecordBatch::try_new(Arc::clone(&written), vec![Arc::new(keys)])?;
+    let properties = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_max_ndv(200_000)
+        .set_bloom_filter_fpp(0.01)
+        .build();
+    let mut data = vec![];
+    let mut writer = ArrowWriter::try_new(&mut data, written, Some(properties))?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let data = Bytes::from(data);
+    let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
+    // The file stores the keys as ints, which its Bloom filter hashes.
+    let filter = Sbbf::read_from_column_chunk(metadata.row_group(0).column(0), &data)?
+        .expect("a Bloom filter");
+    let absent = (1_000_000i32..)
+        .find(|v| !filter.check(v))
+        .expect("a ruled-out value");
+
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("snowflake.parquet");
+    store.put(&path, PutPayload::from(data)).await?;
+    let file = PartitionedFile::from(store.head(&path).await?);
+    let store = store as Arc<dyn ObjectStore>;
+    let table = Arc::new(Schema::new(vec![with_id(Field::new(
+        "o_orderkey",
+        DataType::Decimal128(38, 0),
+        false,
+    ))]));
+    let key_equals = |value: i128| -> Result<BloomPruning> {
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("o_orderkey", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Decimal128(Some(value), 38, 0))),
+        ));
+        Ok(BloomPruning {
+            predicate: Arc::new(
+                PruningPredicateBuilder::new()
+                    .with_file_schema(Arc::clone(&table))
+                    .try_build(predicate)?,
+            ),
+            file_schema: Arc::clone(&table),
+        })
+    };
+    // A key of the table's type is looked up as the int the file stores: an absent one rules
+    // the file out, a present one keeps it.
+    let ruled_out = key_equals(i128::from(absent))?;
+    assert!(ruled_out.has_filters(&metadata));
+    assert!(ruled_out.probe(&store, &file, &metadata).await.is_none());
+    let kept = key_equals(77_777)?;
+    assert!(kept.probe(&store, &file, &metadata).await.is_some());
+    Ok(())
+}
