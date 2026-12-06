@@ -11,6 +11,12 @@
 //! headroom its last assessment left, at the periodic sweep when it has reported commits or
 //! has not been looked at for a while, and after a failure's backoff. Nothing is persisted:
 //! every table is read once at start.
+//!
+//! While a table's action runs, a second job of the table, its side lane, may run L0 passes
+//! that select none of that action's files ([`Assessment::next_beside`]), so that appends do
+//! not pile up behind a long rewrite. It starts when the running job's assessment already
+//! shows such a pass, or when reported commits use up the headroom. No new action of the
+//! table starts while a side pass runs, and side passes take slots like any job.
 
 mod pressure;
 mod status;
@@ -59,11 +65,25 @@ struct Block {
     released: bool,
 }
 
+/// The two jobs a table may run at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// Reads the table and runs its most urgent action.
+    Main,
+    /// Runs an L0 pass beside the main lane's action.
+    Side,
+}
+
 struct Cell {
     pressure: watch::Sender<Pressure>,
     /// Whether the backend lists the table. Other cells only carry a pressure watch.
     listed: bool,
     running: bool,
+    /// The action the main lane runs, once it has started it.
+    running_action: Option<Planned>,
+    side_running: bool,
+    /// When a side pass is due, while the main lane runs an action.
+    side_due_at: Option<Instant>,
     due_at: Option<Instant>,
     backoff_until: Option<Instant>,
     pending: Pending,
@@ -85,6 +105,9 @@ impl Default for Cell {
             pressure: watch::Sender::new(Pressure::None),
             listed: false,
             running: false,
+            running_action: None,
+            side_running: false,
+            side_due_at: None,
             due_at: None,
             backoff_until: None,
             pending: Pending::default(),
@@ -114,7 +137,7 @@ impl Cell {
     }
 
     fn phase(&self, now: Instant) -> Phase {
-        if self.running {
+        if self.running || self.side_running {
             Phase::Running
         } else if self.backoff_until.is_some_and(|until| until > now) {
             Phase::Backoff
@@ -158,12 +181,33 @@ impl Shared {
         cell.headroom = assessment.headroom;
         cell.checked_at_ms = Some(now_ms);
         let now = assessment.pressure_unless(|key| blocked.contains(key));
-        let raised = cell
-            .pressure
-            .send_if_modified(|pressure| std::mem::replace(pressure, now) != now)
-            && now == Pressure::Hard;
-        if raised {
-            Metrics::add(&self.metrics.hard_pressure_raised, 1);
+        let mut before = now;
+        cell.pressure.send_if_modified(|pressure| {
+            before = std::mem::replace(pressure, now);
+            before != now
+        });
+        if now > before {
+            if now >= Pressure::Hard && before < Pressure::Hard {
+                Metrics::add(&self.metrics.hard_pressure_raised, 1);
+            }
+            if now == Pressure::Stop {
+                Metrics::add(&self.metrics.stop_pressure_raised, 1);
+            }
+        }
+    }
+
+    /// Records the action the main lane of `table` starts. A side pass is due at once when
+    /// the assessment that chose the action already has one to run beside it.
+    fn started(&self, table: &TableId, planned: &Planned, side_ready: bool) {
+        let mut tables = self.lock();
+        let Some(cell) = tables.get_mut(table).filter(|cell| cell.running) else {
+            return;
+        };
+        cell.running_action = Some(planned.clone());
+        if side_ready {
+            cell.side_due_at = Some(Instant::now());
+            drop(tables);
+            self.wake.notify_one();
         }
     }
 }
@@ -248,12 +292,19 @@ impl Scheduler {
         cell.counters.notified_commits += 1;
         cell.counters.notified_files = cell.counters.notified_files.saturating_add(files);
         cell.counters.notified_bytes = cell.counters.notified_bytes.saturating_add(bytes);
-        if !cell.running && cell.due_at.is_none() && cell.over_headroom() {
+        let side_waits = cell.running_action.is_some() && !cell.side_running;
+        let idle = !cell.running && !cell.side_running && cell.due_at.is_none();
+        if (idle || side_waits && cell.side_due_at.is_none()) && cell.over_headroom() {
             let now = Instant::now();
             let earliest = cell
                 .last_started
-                .map_or(now, |started| started + self.shared.min_check_interval);
-            cell.request(earliest.max(now));
+                .map_or(now, |started| started + self.shared.min_check_interval)
+                .max(now);
+            if idle {
+                cell.request(earliest);
+            } else {
+                cell.side_due_at = Some(earliest);
+            }
             drop(tables);
             self.shared.wake.notify_one();
         }
@@ -291,7 +342,7 @@ impl Scheduler {
             tables: Vec::new(),
         };
         for (table, cell) in tables.iter().filter(|(_, cell)| cell.listed) {
-            status.running += usize::from(cell.running);
+            status.running += usize::from(cell.running) + usize::from(cell.side_running);
             status.tables.push(TableStatus {
                 table: table.clone(),
                 pressure: *cell.pressure.borrow(),
@@ -342,6 +393,24 @@ struct Run {
     result: Result<Outcome>,
 }
 
+async fn run_action(
+    backend: &dyn MaintenanceBackend,
+    shared: &Shared,
+    table: &TableId,
+    planned: Planned,
+    started_at_ms: i64,
+) -> JobOutput {
+    Metrics::add(&shared.metrics.actions_started, 1);
+    let started = Instant::now();
+    let result = backend.run(table, &planned.action).await;
+    JobOutput::Table(TableResult::Ran(Box::new(Run {
+        planned,
+        started_at_ms,
+        duration: started.elapsed(),
+        result,
+    })))
+}
+
 enum TableResult {
     ReadFailed(MaintenanceError),
     /// The policy had nothing to run that is not set aside.
@@ -361,6 +430,7 @@ async fn table_job(
     shared: Arc<Shared>,
     table: TableId,
     blocked: Vec<PlanKey>,
+    side_passes: bool,
 ) -> JobOutput {
     Metrics::add(&shared.metrics.state_reads, 1);
     let state = match backend.table_state(&table).await {
@@ -374,15 +444,42 @@ async fn table_job(
     let Some(planned) = assessment.next(|key| blocked.contains(key)).cloned() else {
         return JobOutput::Table(TableResult::Idle);
     };
-    Metrics::add(&shared.metrics.actions_started, 1);
-    let started = Instant::now();
-    let result = backend.run(&table, &planned.action).await;
-    JobOutput::Table(TableResult::Ran(Box::new(Run {
-        planned,
-        started_at_ms,
-        duration: started.elapsed(),
-        result,
-    })))
+    let side_ready = side_passes
+        && assessment
+            .next_beside(&planned, |key| blocked.contains(key))
+            .is_some();
+    shared.started(&table, &planned, side_ready);
+    run_action(backend.as_ref(), &shared, &table, planned, started_at_ms).await
+}
+
+/// A side pass of `table`: an L0 pass that selects none of the files of `running`, the action
+/// of the table's main lane.
+async fn side_job(
+    backend: Arc<dyn MaintenanceBackend>,
+    policy: Arc<Policy>,
+    clock: Arc<dyn Clock>,
+    shared: Arc<Shared>,
+    table: TableId,
+    running: Planned,
+    blocked: Vec<PlanKey>,
+) -> JobOutput {
+    Metrics::add(&shared.metrics.state_reads, 1);
+    let state = match backend.table_state(&table).await {
+        Ok(state) => state,
+        Err(error) => return JobOutput::Table(TableResult::ReadFailed(error)),
+    };
+    let started_at_ms = clock.now_ms();
+    let assessment = policy.assess(&state, started_at_ms);
+    drop(state);
+    shared.assessed(&table, &assessment, &blocked, started_at_ms);
+    let Some(planned) = assessment
+        .next_beside(&running, |key| blocked.contains(key) || *key == running.key)
+        .cloned()
+    else {
+        return JobOutput::Table(TableResult::Idle);
+    };
+    Metrics::add(&shared.metrics.side_actions_started, 1);
+    run_action(backend.as_ref(), &shared, &table, planned, started_at_ms).await
 }
 
 struct Driver {
@@ -392,8 +489,8 @@ struct Driver {
     clock: Arc<dyn Clock>,
     config: SchedulerConfig,
     jobs: JoinSet<JobOutput>,
-    /// The table each running table job works on. The listing job has no entry.
-    job_tables: HashMap<Id, TableId>,
+    /// The table and the lane each running table job works on. The listing job has no entry.
+    job_tables: HashMap<Id, (TableId, Lane)>,
     running: usize,
     listing: bool,
     next_sweep: Instant,
@@ -437,7 +534,11 @@ impl Driver {
             let stale = cell
                 .last_started
                 .is_none_or(|started| now >= started + idle);
-            if cell.listed && !cell.running && (cell.pending.commits > 0 || stale) {
+            if cell.listed
+                && !cell.running
+                && !cell.side_running
+                && (cell.pending.commits > 0 || stale)
+            {
                 cell.request(now);
             }
         }
@@ -449,7 +550,23 @@ impl Driver {
         let mut tables = self.shared.lock();
         let mut due = Vec::new();
         for (table, cell) in tables.iter_mut() {
-            if !cell.listed || cell.running {
+            if !cell.listed {
+                continue;
+            }
+            let pressure = std::cmp::Reverse(*cell.pressure.borrow());
+            if cell.running {
+                let backing_off = cell.backoff_until.is_some_and(|until| until > now);
+                if let Some(at) = cell.side_due_at.filter(|at| *at <= now)
+                    && self.config.side_passes
+                    && !cell.side_running
+                    && cell.running_action.is_some()
+                    && !backing_off
+                {
+                    due.push((true, pressure, at, table.clone(), Lane::Side));
+                }
+                continue;
+            }
+            if cell.side_running {
                 continue;
             }
             for block in &mut cell.blocked {
@@ -459,38 +576,68 @@ impl Driver {
                 }
             }
             if let Some(at) = cell.due_at.filter(|at| *at <= now) {
-                let pressure = std::cmp::Reverse(*cell.pressure.borrow());
-                due.push((cell.checked_at_ms.is_some(), pressure, at, table.clone()));
+                due.push((
+                    cell.checked_at_ms.is_some(),
+                    pressure,
+                    at,
+                    table.clone(),
+                    Lane::Main,
+                ));
             }
         }
-        due.sort();
+        due.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));
         let free = self.config.max_concurrent_jobs.saturating_sub(self.running);
-        for (_, _, _, table) in due.into_iter().take(free) {
+        for (_, _, _, table, lane) in due.into_iter().take(free) {
             let Some(cell) = tables.get_mut(&table) else {
                 continue;
             };
-            cell.running = true;
-            cell.due_at = None;
-            cell.backoff_until = None;
             cell.pending = Pending::default();
             cell.last_started = Some(now);
             cell.counters.state_reads += 1;
-            let blocked = cell
+            let blocked: Vec<PlanKey> = cell
                 .blocked
                 .iter()
                 .filter(|block| block.until > now)
                 .map(|block| block.key.clone())
                 .collect();
-            let job = table_job(
+            let (backend, policy, clock, shared) = (
                 self.backend.clone(),
                 self.policy.clone(),
                 self.clock.clone(),
                 self.shared.clone(),
-                table.clone(),
-                blocked,
             );
-            let id = self.jobs.spawn(InArea::new(job, Area::Maintenance)).id();
-            self.job_tables.insert(id, table);
+            let id = match (lane, cell.running_action.clone()) {
+                (Lane::Side, Some(running)) => {
+                    cell.side_running = true;
+                    cell.side_due_at = None;
+                    let job = side_job(
+                        backend,
+                        policy,
+                        clock,
+                        shared,
+                        table.clone(),
+                        running,
+                        blocked,
+                    );
+                    self.jobs.spawn(InArea::new(job, Area::Maintenance)).id()
+                }
+                _ => {
+                    cell.running = true;
+                    cell.due_at = None;
+                    cell.backoff_until = None;
+                    let job = table_job(
+                        backend,
+                        policy,
+                        clock,
+                        shared,
+                        table.clone(),
+                        blocked,
+                        self.config.side_passes,
+                    );
+                    self.jobs.spawn(InArea::new(job, Area::Maintenance)).id()
+                }
+            };
+            self.job_tables.insert(id, (table, lane));
             self.running += 1;
         }
     }
@@ -500,7 +647,16 @@ impl Driver {
     fn next_deadline(&self, now: Instant) -> Instant {
         let mut deadline = self.next_sweep;
         for cell in self.shared.lock().values() {
-            if !cell.listed || cell.running {
+            if !cell.listed {
+                continue;
+            }
+            if cell.running {
+                if let Some(at) = cell
+                    .side_due_at
+                    .filter(|at| *at > now && !cell.side_running)
+                {
+                    deadline = deadline.min(at);
+                }
                 continue;
             }
             let releases = cell
@@ -542,7 +698,7 @@ impl Driver {
                 self.listed(listed, now);
             }
             (None, _) => self.listing = false,
-            (Some(table), output) => {
+            (Some((table, lane)), output) => {
                 self.running = self.running.saturating_sub(1);
                 let result = match output {
                     Some(JobOutput::Table(result)) => result,
@@ -550,7 +706,7 @@ impl Driver {
                         "the maintenance job ended without a result",
                     )),
                 };
-                self.table_finished(&table, result, now);
+                self.table_finished(&table, lane, result, now);
             }
         }
     }
@@ -586,20 +742,28 @@ impl Driver {
             *cell = Cell {
                 pressure,
                 running: cell.running,
+                side_running: cell.side_running,
                 ..Cell::default()
             };
-            cell.running || cell.pressure.receiver_count() > 0
+            cell.running || cell.side_running || cell.pressure.receiver_count() > 0
         });
     }
 
-    fn table_finished(&mut self, table: &TableId, result: TableResult, now: Instant) {
+    fn table_finished(&mut self, table: &TableId, lane: Lane, result: TableResult, now: Instant) {
         let shared = self.shared.clone();
         let metrics = &shared.metrics;
         let mut tables = shared.lock();
         let Some(cell) = tables.get_mut(table) else {
             return;
         };
-        cell.running = false;
+        match lane {
+            Lane::Main => {
+                cell.running = false;
+                cell.running_action = None;
+                cell.side_due_at = None;
+            }
+            Lane::Side => cell.side_running = false,
+        }
         if !cell.listed {
             return;
         }
@@ -609,6 +773,7 @@ impl Driver {
                 log::warn!("maintenance could not read {table}: {error}");
                 self.failed(cell, error.to_string(), now);
             }
+            TableResult::Idle if lane == Lane::Side => {}
             TableResult::Idle => {
                 cell.failures = 0;
                 cell.conflicts = 0;
@@ -626,6 +791,9 @@ impl Driver {
                     result,
                 } = *run;
                 cell.counters.actions += 1;
+                if lane == Lane::Side {
+                    cell.counters.side_actions += 1;
+                }
                 let result = match result {
                     Ok(outcome) => {
                         Metrics::add(&metrics.actions_succeeded, 1);
@@ -640,6 +808,9 @@ impl Driver {
                             .map_or(0, |block| block.strikes);
                         cell.blocked.retain(|block| block.key != planned.key);
                         cell.request(now);
+                        if lane == Lane::Side && cell.running {
+                            cell.side_due_at = Some(now);
+                        }
                         if outcome.made_progress(&planned.action) {
                             RunResult::Done(outcome)
                         } else {
@@ -666,6 +837,9 @@ impl Driver {
                             self.failed(cell, error.to_string(), now);
                         } else {
                             cell.request(now);
+                            if lane == Lane::Side && cell.running {
+                                cell.side_due_at = Some(now);
+                            }
                         }
                         RunResult::Conflict(error.to_string())
                     }
@@ -687,6 +861,7 @@ impl Driver {
                     started_at_ms,
                     duration,
                     result,
+                    side: lane == Lane::Side,
                 });
                 cell.runs.truncate(self.config.recent_runs);
             }
@@ -751,6 +926,9 @@ impl Driver {
         }
         for cell in self.shared.lock().values_mut() {
             cell.running = false;
+            cell.running_action = None;
+            cell.side_running = false;
+            cell.side_due_at = None;
             cell.due_at = None;
             cell.pressure.send_if_modified(|pressure| {
                 std::mem::replace(pressure, Pressure::None) != Pressure::None

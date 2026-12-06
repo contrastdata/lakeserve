@@ -287,7 +287,7 @@ impl PublishGate for Held {
     fn pressure(&self, table: &TableId) -> Pressure {
         self.asked.lock().unwrap().push(table.to_string());
         match self.hard.load(Ordering::Acquire) {
-            true => Pressure::Hard,
+            true => Pressure::Stop,
             false => Pressure::None,
         }
     }

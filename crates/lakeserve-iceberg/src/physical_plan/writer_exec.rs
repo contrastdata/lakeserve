@@ -209,6 +209,7 @@ impl IcebergWriterExec {
         let ordering = sort_exprs(&requirements.ordering, &input_schema, &write_context)?;
         let (distribution, range_ordering) = match &requirements.distribution {
             WriteDistribution::Unspecified => (Distribution::UnspecifiedDistribution, None),
+            WriteDistribution::Single => (Distribution::SinglePartition, None),
             WriteDistribution::Clustered(keys) if keys.is_empty() => {
                 (Distribution::UnspecifiedDistribution, None)
             }
@@ -332,6 +333,11 @@ impl IcebergWriterExec {
     }
 
     /// The ordering whose ranges the writers receive, for an ordered distribution.
+    /// The order the writer requires of its input.
+    pub(crate) fn ordering(&self) -> Option<&LexOrdering> {
+        self.ordering.as_ref()
+    }
+
     pub fn range_ordering(&self) -> Option<&LexOrdering> {
         self.range_ordering.as_ref()
     }

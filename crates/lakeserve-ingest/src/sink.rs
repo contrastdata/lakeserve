@@ -154,8 +154,11 @@ pub enum Pressure {
     #[default]
     None,
     Soft,
-    /// Publication to the table pauses until maintenance catches up.
+    /// Publication to the table slows down: larger commits, at most
+    /// `IngestConfig::throttled_publish_age` apart.
     Hard,
+    /// Publication to the table pauses until maintenance catches up.
+    Stop,
 }
 
 /// Lets maintenance hold back publication to a table.

@@ -83,8 +83,10 @@ counters! {
     publish_recovered,
     /// Columns that a publication left out because the table no longer has them.
     columns_dropped,
-    /// Times a publication found hard pressure and waited.
+    /// Times a publication found stop pressure and waited.
     publish_pauses,
+    /// Publications made under hard pressure, at the throttled pace.
+    publications_throttled,
 }
 
 impl Metrics {

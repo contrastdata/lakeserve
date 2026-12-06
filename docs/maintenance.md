@@ -34,8 +34,11 @@ fail.
 
 Each action is one procedure call in a session of the coordinator. It runs at the priority of
 [background queries](capacity.md#background-queries), and on a cluster it is planned like any statement, so workers
-read and write the files. A table runs one action at a time, and
-`maintenance.max_concurrent_jobs` (1) actions run over all tables.
+read and write the files. A table runs one action at a time. While it runs, the table may run
+one side pass beside it: a merge of small fresh files that the action does not read, in another
+partition or of other sizes, so that a long rewrite does not let small files pile up behind it
+(`maintenance.side_passes`). `maintenance.max_concurrent_jobs` (2) actions and side passes run
+over all tables.
 
 | Action | When | What it does |
 |---|---|---|
@@ -47,7 +50,11 @@ read and write the files. A table runs one action at a time, and
 | `rewrite_manifests` | The table has 200 manifests and at least twice as many as their bytes need. | Rewrites them at `commit.manifest.target-size-bytes`. Commits merge manifests themselves, so this is rare. |
 
 The target file size is the table's `write.target-file-size-bytes` (512 MiB). One rewrite reads
-at most `maintenance.max_rewrite_files` (512) files and `maintenance.max_rewrite_bytes` (2 GiB).
+at most `maintenance.max_rewrite_files` (512) files and `maintenance.max_rewrite_bytes` (2 GiB). A
+merge of small files reads at most 64 files and 256 MiB, so that it takes seconds however many
+wait; the next merge starts as soon as it commits. A merge of a sorted table's files sorts them
+on every core and writes sorted files of disjoint ranges of the sort order, as few as keep each
+at twice the size below which files are merged.
 A rewrite names its partition with a filter on the partition's source columns. For a partition
 by `bucket`, by `truncate` of a string, or by a column of a type other than boolean, integer,
 string, date or timestamp, it cannot, and one rewrite then covers the partitions that the rest of
@@ -95,10 +102,14 @@ as it does behind any concurrent writer, and can be run again. See
 
 A table whose maintenance is far behind is under hard pressure: a partition with 128 small
 files (`maintenance.hard_small_files`) or 8 target sizes of them, or 5,000 snapshots that can
-expire. [Buffered ingest](ingest.md) then stops committing to that table until maintenance has
-caught up, while it keeps accepting rows into its journal. While the work that would relieve
-the pressure is set aside, because it made no progress, the pressure counts as soft and ingest
-commits again: maintenance that cannot catch up never holds ingest back for good.
+expire. [Buffered ingest](ingest.md) then commits to that table less often, in larger commits
+(`ingest.throttled_publish_interval_ms`, 4 seconds): each commit leaves one file per partition,
+so fewer commits leave fewer files to merge, and rows still become visible within seconds. At
+four times a hard threshold the pressure is stop: ingest commits nothing to the table until
+maintenance has caught up below it, while it keeps accepting rows into its journal. While the
+work that would relieve the pressure is set aside, because it made no progress, the pressure
+counts as soft and ingest commits again: maintenance that cannot catch up never holds ingest
+back for good.
 
 ## Seeing what it does
 
@@ -115,11 +126,11 @@ curl -s http://127.0.0.1:15080/v1/maintenance
 | `running` | Tables whose state is being read or whose action runs. | Experimental |
 | `counters` | The counters of the [metrics](monitoring.md#table-maintenance), all tables together. | Experimental |
 | `tables[].table` | The table's name. | Experimental |
-| `tables[].pressure` | `none`, `soft` (work is scheduled) or `hard`. | Experimental |
+| `tables[].pressure` | `none`, `soft` (work is scheduled), `hard` (ingest commits less often) or `stop` (ingest commits nothing). | Experimental |
 | `tables[].phase` | `idle`, `queued`, `running` or `backoff` (waiting after a failure). | Experimental |
 | `tables[].debt` | The table at its last read: files and bytes per size tier (`l0`, `l1`, `l2`), delete files, snapshots, snapshots that can expire, manifests. | Experimental |
 | `tables[].last_error`, `consecutive_failures` | The last failure, if the table is failing. | Experimental |
-| `tables[].recent_runs` | The last 8 actions, newest first: the `statement` that ran, its `reason`, when it started, how long it took, its `result` (`done`, `no_progress`, `conflict`, `failed`) and what the procedure returned. | Experimental |
+| `tables[].recent_runs` | The last 8 actions, newest first: the `statement` that ran, its `reason`, whether it was a `side` pass, when it started, how long it took, its `result` (`done`, `no_progress`, `conflict`, `failed`) and what the procedure returned. | Experimental |
 | `tables[].counters` | Counters of the table since the server started. `write_amplification` is bytes written per byte appended. | Experimental |
 
 Nothing is kept between runs of a server: at a start, the scheduler reads every table in scope
@@ -135,7 +146,8 @@ The procedures keep working when called by hand.
 ## Stopping
 
 A stopping server starts no new action and gives a running one
-`maintenance.shutdown_grace_secs` (30) to commit. An action that takes longer is stopped like a
+`maintenance.shutdown_grace_secs` (5) from the signal to commit, while the sessions have their
+own grace. An action that takes longer is stopped like a
 cancelled statement: it deletes the files it wrote and leaves the table as it was. Allow for
 this time before the service manager kills the server.
 

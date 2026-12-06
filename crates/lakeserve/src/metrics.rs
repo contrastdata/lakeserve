@@ -802,8 +802,13 @@ fn render_maintenance(
         ),
         (
             "lakeserve_maintenance_hard_pressure_tables",
-            "Tables whose debt is past a hard threshold, which holds ingest back.",
-            sum(|table| u64::from(table.pressure.as_str() == "hard")),
+            "Tables whose debt is past a hard threshold, which slows ingest's commits.",
+            sum(|table| u64::from(matches!(table.pressure.as_str(), "hard" | "stop"))),
+        ),
+        (
+            "lakeserve_maintenance_stop_pressure_tables",
+            "Tables whose debt is past a hard threshold many times over, which stops ingest.",
+            sum(|table| u64::from(table.pressure.as_str() == "stop")),
         ),
         (
             "lakeserve_maintenance_failing_tables",
@@ -939,6 +944,11 @@ fn render_ingest(out: &mut String, ingest: &IngestService) {
             "lakeserve_ingest_paused_tables",
             "Tables whose publication waits for maintenance to catch up.",
             sum(|table| u64::from(table.paused)),
+        ),
+        (
+            "lakeserve_ingest_throttled_tables",
+            "Tables committed less often, in larger commits, while maintenance is far behind.",
+            sum(|table| u64::from(table.throttled)),
         ),
         (
             "lakeserve_ingest_stalled_tables",

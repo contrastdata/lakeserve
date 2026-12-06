@@ -1,16 +1,19 @@
 //! Long seeded append streams through the policy and the model table of `testing`.
 //!
 //! Each stream appends once a second, as the ingest publisher does, and lets maintenance run a
-//! bounded number of passes between two appends. At hard pressure publication waits, so
-//! maintenance runs until the pressure is gone. Every pass must make progress, which is what
-//! ends all work: a data pass leaves fewer files than it found and appends add a known number.
+//! bounded number of passes between two appends. At hard pressure publication is throttled:
+//! the appends of [`THROTTLE`] seconds are held and committed as one, a file per partition. At
+//! stop pressure publication waits, so maintenance runs until the pressure is below it. Every
+//! pass must make progress, which is what ends all work: a data pass leaves fewer files than it
+//! found and appends add a known number.
 //!
 //! What the streams establish, with the default configuration (512 MiB target, so L1 starts at
 //! 32 MiB and 32 L0 files make a crowd):
 //!
-//! - a partition never holds more files below full size than `hard_small_files` plus what
-//!   one commit adds, and no more than about `l0_soft_files + l1_fanout` when one pass per
-//!   append is enough to keep up;
+//! - a partition never holds more files below full size than `hard_small_files` times
+//!   `stop_multiple` plus what one commit adds, no more than about `hard_small_files` while
+//!   throttled appends let maintenance catch up, and no more than about
+//!   `l0_soft_files + l1_fanout` when one pass per append is enough to keep up;
 //! - with appended files of 1 MiB or more (`target / (l1_fanout * l0_soft_files)`), no byte
 //!   is written more than three times, so write amplification is at most 3.0. A writer that
 //!   misses its target size by up to 10% costs a few percent more;
@@ -40,6 +43,9 @@ use crate::testing::{MIB, ModelTable, TestClock, day};
 
 const KIB: u64 = 1 << 10;
 const SECOND: i64 = 1000;
+/// Appends that hard pressure merges into one: `IngestConfig::throttled_publish_age` over
+/// `publish_age`.
+const THROTTLE: usize = 4;
 
 #[derive(Clone, Copy)]
 enum Sizes {
@@ -86,6 +92,9 @@ struct Stream {
     partitions: Partitions,
     /// Maintenance passes that fit between two appends.
     passes_per_commit: u64,
+    /// Maintenance runs between every this many appends only, as when each pass takes that
+    /// many seconds. Stop pressure still makes it run.
+    pass_every: usize,
     /// Appends per burst and the quiet seconds after it.
     bursts: Option<(usize, i64)>,
     writer_noise: bool,
@@ -103,6 +112,7 @@ impl Stream {
             sizes,
             partitions: Partitions::One,
             passes_per_commit: 1,
+            pass_every: 1,
             bursts: None,
             writer_noise: false,
             merge_manifests_on_commit: true,
@@ -115,8 +125,10 @@ struct Report {
     table: ModelTable,
     policy: Policy,
     passes: BTreeMap<&'static str, u64>,
-    /// Passes that ran while publication waited at hard pressure.
+    /// Passes that ran while publication waited at stop pressure.
     forced_passes: u64,
+    /// Appends that hard pressure held back to commit with later ones.
+    throttled_appends: u64,
     max_small_files: u64,
     max_files_per_commit_partition: u64,
     max_snapshots: usize,
@@ -135,7 +147,7 @@ impl Report {
         format!(
             "{name}: appended {} MiB, {} files at the end; write amplification {:.3}, most writes of one \
              byte {}; most small files in a partition {}; snapshots at most {}, manifests at \
-             most {}; passes {:?}, {} forced, {} to drain, {} to settle",
+             most {}; passes {:?}, {} forced, {} to drain, {} to settle; {} appends throttled",
             self.table.appended_bytes / MIB,
             self.table.writes.len(),
             self.table.write_amplification(),
@@ -147,25 +159,29 @@ impl Report {
             self.forced_passes,
             self.drain_passes,
             self.settle_passes,
+            self.throttled_appends,
         )
     }
 }
 
-/// Runs maintenance at the report's time: up to `budget` passes, and for as long as pressure is hard.
-/// Returns the passes run and how many of them were forced.
-fn maintain(report: &mut Report, budget: u64) -> (u64, u64) {
+/// Runs maintenance at the report's time: up to `budget` passes, and for as long as pressure is
+/// stop. Returns the passes run, how many of them were forced, and the pressure left.
+fn maintain(report: &mut Report, budget: u64) -> (u64, u64, Pressure) {
     let now = report.now;
     let (mut passes, mut forced) = (0u64, 0u64);
     loop {
         let assessment = report.policy.assess(&report.table.state, now);
-        let hard = assessment.pressure == Pressure::Hard;
+        let stopped = assessment.pressure == Pressure::Stop;
         let next = assessment.next(|_| false);
-        assert!(!hard || next.is_some(), "hard pressure with nothing to run");
-        if !hard && passes >= budget {
-            break;
+        assert!(
+            assessment.pressure < Pressure::Hard || next.is_some(),
+            "hard pressure with nothing to run"
+        );
+        if !stopped && passes >= budget {
+            break (passes, forced, assessment.pressure);
         }
         let Some(planned) = next else {
-            break;
+            break (passes, forced, assessment.pressure);
         };
         let outcome = report.table.run(&planned.action, now).unwrap();
         assert!(
@@ -192,10 +208,9 @@ fn maintain(report: &mut Report, budget: u64) -> (u64, u64) {
         }
         *report.passes.entry(planned.reason.as_str()).or_default() += 1;
         passes += 1;
-        forced += u64::from(hard);
+        forced += u64::from(stopped);
         assert!(passes < 100_000, "maintenance does not come to rest");
     }
-    (passes, forced)
 }
 
 fn simulate(stream: &Stream, config: PolicyConfig) -> Report {
@@ -225,6 +240,7 @@ fn simulate(stream: &Stream, config: PolicyConfig) -> Report {
         policy,
         passes: BTreeMap::new(),
         forced_passes: 0,
+        throttled_appends: 0,
         max_small_files: 0,
         max_files_per_commit_partition: 0,
         max_snapshots: 0,
@@ -233,6 +249,8 @@ fn simulate(stream: &Stream, config: PolicyConfig) -> Report {
         settle_passes: 0,
         now: TestClock::BASE_MS,
     };
+    let mut held: Vec<(PartitionKey, u64)> = Vec::new();
+    let mut held_appends = 0;
     for commit in 0..stream.commits {
         report.now += SECOND;
         if let Some((burst, quiet)) = stream.bursts
@@ -244,7 +262,12 @@ fn simulate(stream: &Stream, config: PolicyConfig) -> Report {
                 maintain(&mut report, u64::MAX);
             }
         }
-        let (_, forced) = maintain(&mut report, stream.passes_per_commit);
+        let budget = if commit % stream.pass_every == 0 {
+            stream.passes_per_commit
+        } else {
+            0
+        };
+        let (_, forced, pressure) = maintain(&mut report, budget);
         report.forced_passes += forced;
 
         let mut files: Vec<(PartitionKey, u64)> = Vec::new();
@@ -274,13 +297,30 @@ fn simulate(stream: &Stream, config: PolicyConfig) -> Report {
                 files.push((partition, stream.sizes.draw(&mut random)));
             }
         }
-        let mut per_partition: BTreeMap<&PartitionKey, u64> = BTreeMap::new();
-        for (partition, _) in &files {
-            *per_partition.entry(partition).or_default() += 1;
+        held.extend(files);
+        held_appends += 1;
+        if pressure == Pressure::Hard && held_appends < THROTTLE {
+            report.throttled_appends += 1;
+        } else {
+            // A held append is published with the next ones, a file per partition.
+            let files = if held_appends > 1 {
+                let mut merged: BTreeMap<PartitionKey, u64> = BTreeMap::new();
+                for (partition, size) in held.drain(..) {
+                    *merged.entry(partition).or_default() += size;
+                }
+                merged.into_iter().collect()
+            } else {
+                std::mem::take(&mut held)
+            };
+            held_appends = 0;
+            let mut per_partition: BTreeMap<&PartitionKey, u64> = BTreeMap::new();
+            for (partition, _) in &files {
+                *per_partition.entry(partition).or_default() += 1;
+            }
+            let most = per_partition.values().copied().max().unwrap_or(0);
+            report.max_files_per_commit_partition = report.max_files_per_commit_partition.max(most);
+            report.table.append(report.now, &files);
         }
-        let most = per_partition.values().copied().max().unwrap_or(0);
-        report.max_files_per_commit_partition = report.max_files_per_commit_partition.max(most);
-        report.table.append(report.now, &files);
 
         if let Some(every) = stream.delete_every
             && commit % every == every - 1
@@ -304,6 +344,9 @@ fn simulate(stream: &Stream, config: PolicyConfig) -> Report {
         report.max_manifests = report.max_manifests.max(report.table.state.manifests.count);
     }
 
+    if !held.is_empty() {
+        report.table.append(report.now, &held);
+    }
     report.now += SECOND;
     let passes = maintain(&mut report, u64::MAX).0;
     report.drain_passes = passes;
@@ -321,10 +364,11 @@ fn check_invariants(name: &str, stream: &Stream, report: &Report) {
     let config = report.policy.config();
     let table = &report.table;
 
-    let hard_bound = u64::from(config.hard_small_files) - 1 + report.max_files_per_commit_partition;
+    let stop_bound = u64::from(config.hard_small_files) * u64::from(config.stop_multiple) - 1
+        + report.max_files_per_commit_partition;
     assert!(
-        report.max_small_files <= hard_bound,
-        "{name}: {} small files in a partition, more than {hard_bound}",
+        report.max_small_files <= stop_bound,
+        "{name}: {} small files in a partition, more than {stop_bound}",
         report.max_small_files
     );
     assert_eq!(
@@ -470,7 +514,7 @@ fn partitions_that_cannot_be_named_are_compacted_by_wider_passes() {
 }
 
 #[test]
-fn many_partitions_are_held_at_the_hard_bound() {
+fn many_partitions_are_throttled_near_the_hard_bound() {
     let mut stream = Stream::new(7, 1500, Sizes::Uniform(200 * KIB, 400 * KIB));
     stream.partitions = Partitions::Skewed {
         partitions: 48,
@@ -479,10 +523,45 @@ fn many_partitions_are_held_at_the_hard_bound() {
     let report = simulate(&stream, PolicyConfig::default());
     check_invariants("many partitions", &stream, &report);
     assert!(
-        report.forced_passes > 0,
+        report.throttled_appends > 0,
         "the stream was meant to outrun one pass per append"
     );
     assert!(report.max_small_files >= 128);
+    assert!(
+        report.max_small_files <= 128 + 16,
+        "{}",
+        report.max_small_files
+    );
+    assert_eq!(report.forced_passes, 0);
+}
+
+#[test]
+fn slow_passes_are_kept_up_with_by_throttled_appends() {
+    let mut stream = Stream::new(16, 6000, Sizes::Uniform(MIB, 8 * MIB));
+    stream.partitions = Partitions::Skewed {
+        partitions: 4,
+        files: 12,
+    };
+    stream.pass_every = 6;
+    let report = simulate(&stream, PolicyConfig::default());
+    check_invariants("slow passes", &stream, &report);
+    assert!(report.throttled_appends > 0);
+    assert_eq!(report.forced_passes, 0);
+    assert!(report.table.write_amplification() <= 3.0);
+}
+
+#[test]
+fn appends_wait_at_the_ceiling_when_throttling_is_not_enough() {
+    let mut stream = Stream::new(17, 3000, Sizes::Uniform(200 * KIB, 400 * KIB));
+    stream.pass_every = 2500;
+    let config = PolicyConfig {
+        max_snapshots: 1000,
+        ..PolicyConfig::default()
+    };
+    let report = simulate(&stream, config);
+    check_invariants("passes far too slow", &stream, &report);
+    assert!(report.forced_passes > 0);
+    assert!(report.max_small_files >= 4 * 128);
 }
 
 #[test]

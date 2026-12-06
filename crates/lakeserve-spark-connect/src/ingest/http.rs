@@ -291,6 +291,7 @@ fn table_json(status: &TableStatus) -> Value {
         "journal_bytes": status.journal_bytes,
         "journal_segments": status.journal_segments,
         "paused": status.paused,
+        "throttled": status.throttled,
         "stalled": status.stalled,
         "last_error": status
             .last_error

@@ -33,11 +33,22 @@ pub struct PolicyConfig {
     /// Bytes below full size in one partition that raise hard pressure, in target file
     /// sizes. Default: 8.
     pub hard_small_bytes_targets: u32,
+    /// Every hard threshold times this is a ceiling: past it pressure is `Stop`, at which
+    /// ingest stops publishing. Between the hard threshold and the ceiling ingest only
+    /// publishes less often, in larger commits. Default: 4.
+    pub stop_multiple: u32,
     /// The most files one pass reads. Default: 512.
     pub max_rewrite_files: u32,
     /// The most bytes one pass reads. Raised to twice the target for a table whose target is
     /// larger than half of it. Default: 2 GiB.
     pub max_rewrite_bytes: u64,
+    /// The most files an L0 pass reads, so that the pass takes seconds however many L0 files
+    /// wait: a long pass lets more of them pile up behind it. Default: 64.
+    pub max_l0_rewrite_files: u32,
+    /// The most bytes an L0 pass reads, for the same reason. Raised to twice the smallest L1
+    /// file, so that a pass can always make one, and never above `max_rewrite_bytes`.
+    /// Default: 256 MiB.
+    pub max_l0_rewrite_bytes: u64,
     /// A file is rewritten for its deletes when this share of its rows is deleted.
     /// Default: 30.
     pub delete_ratio_percent: u8,
@@ -93,8 +104,11 @@ impl Default for PolicyConfig {
             similar_size_ratio: 4,
             hard_small_files: 128,
             hard_small_bytes_targets: 8,
+            stop_multiple: 4,
             max_rewrite_files: 512,
             max_rewrite_bytes: 2048 * MIB,
+            max_l0_rewrite_files: 64,
+            max_l0_rewrite_bytes: 256 * MIB,
             delete_ratio_percent: 30,
             delete_file_threshold: 8,
             settle_after: Duration::from_secs(10 * 60),
@@ -149,8 +163,14 @@ impl PolicyConfig {
         if self.max_rewrite_files < self.l0_soft_files.max(self.l1_fanout) {
             return invalid("max_rewrite_files must cover l0_soft_files and l1_fanout");
         }
-        if self.max_rewrite_bytes == 0 {
-            return invalid("max_rewrite_bytes must be positive");
+        if self.max_rewrite_bytes == 0 || self.max_l0_rewrite_bytes == 0 {
+            return invalid("max_rewrite_bytes and max_l0_rewrite_bytes must be positive");
+        }
+        if self.max_l0_rewrite_files < self.l0_soft_files {
+            return invalid("max_l0_rewrite_files must cover l0_soft_files");
+        }
+        if self.stop_multiple < 2 {
+            return invalid("stop_multiple must be at least 2");
         }
         if self.max_snapshots == 0 {
             return invalid("max_snapshots must be positive");
@@ -170,8 +190,12 @@ impl PolicyConfig {
 /// How the scheduler paces its work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchedulerConfig {
-    /// Actions that run at once, over all tables. A table never runs two. Default: 1.
+    /// Actions that run at once, over all tables, side passes included. Default: 2.
     pub max_concurrent_jobs: usize,
+    /// Whether a table whose action runs may run an L0 pass beside it, over files that
+    /// action does not read: a long rewrite then does not hold back the merges that keep
+    /// the table's file count down. Default: true.
+    pub side_passes: bool,
     /// How often the table list is refreshed and tables with new commits are looked at.
     /// Default: 60 seconds.
     pub sweep_interval: Duration,
@@ -188,7 +212,7 @@ pub struct SchedulerConfig {
     /// Conflicts in a row that are retried at once on fresh state. The next one backs off
     /// like a failure. Default: 3.
     pub max_conflict_retries: u32,
-    /// How long shutdown waits for running actions before it cancels them. Default: 30
+    /// How long shutdown waits for running actions before it cancels them. Default: 5
     /// seconds.
     pub shutdown_grace: Duration,
     /// Runs kept per table in the status. Default: 8.
@@ -200,14 +224,15 @@ pub struct SchedulerConfig {
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
-            max_concurrent_jobs: 1,
+            max_concurrent_jobs: 2,
+            side_passes: true,
             sweep_interval: Duration::from_secs(60),
             idle_recheck_interval: Duration::from_secs(10 * 60),
             min_check_interval: Duration::from_secs(1),
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(5 * 60),
             max_conflict_retries: 3,
-            shutdown_grace: Duration::from_secs(30),
+            shutdown_grace: Duration::from_secs(5),
             recent_runs: 8,
             jitter_seed: None,
         }
@@ -268,6 +293,16 @@ mod tests {
         assert!(config.validate().is_err());
         let config = PolicyConfig {
             max_rewrite_files: 8,
+            ..PolicyConfig::default()
+        };
+        assert!(config.validate().is_err());
+        let config = PolicyConfig {
+            max_l0_rewrite_files: 8,
+            ..PolicyConfig::default()
+        };
+        assert!(config.validate().is_err());
+        let config = PolicyConfig {
+            stop_multiple: 1,
             ..PolicyConfig::default()
         };
         assert!(config.validate().is_err());

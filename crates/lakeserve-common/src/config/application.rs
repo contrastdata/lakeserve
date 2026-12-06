@@ -870,6 +870,7 @@ pub struct MaintenanceConfig {
     pub enabled: bool,
     pub catalogs: Vec<String>,
     pub max_concurrent_jobs: usize,
+    pub side_passes: bool,
     pub sweep_interval_ms: u64,
     pub idle_recheck_interval_secs: u64,
     pub min_check_interval_ms: u64,
@@ -1036,6 +1037,7 @@ pub struct IngestConfig {
     pub publish_rows: u64,
     pub publish_bytes: u64,
     pub publish_interval_ms: u64,
+    pub throttled_publish_interval_ms: u64,
     pub max_commits_per_second: u32,
     pub max_request_bytes: u64,
     pub max_journal_bytes: u64,
@@ -1056,6 +1058,10 @@ impl IngestConfig {
             ("publish_rows", self.publish_rows),
             ("publish_bytes", self.publish_bytes),
             ("publish_interval_ms", self.publish_interval_ms),
+            (
+                "throttled_publish_interval_ms",
+                self.throttled_publish_interval_ms,
+            ),
             (
                 "max_commits_per_second",
                 u64::from(self.max_commits_per_second),

@@ -68,9 +68,14 @@ commits of one `snapshot_grace` if those are more.
 
 Debt past a soft threshold schedules a pass and makes the table's pressure `Soft`. A partition
 with `hard_small_files` files or `hard_small_bytes_targets` targets below full size, or expiry or
-manifests far behind, makes it `Hard`. `PolicyConfig::validate` keeps the hard thresholds far
+manifests far behind, makes it `Hard`; `stop_multiple` (4) times any hard threshold makes it
+`Stop`. `PolicyConfig::validate` keeps the hard thresholds far
 enough above the soft ones that hard pressure always comes with a pass to run. Only debt the
 policy can pay counts: snapshots a table's own retention keeps raise nothing.
+
+An L0 pass reads at most `max_l0_rewrite_files` (64) files and `max_l0_rewrite_bytes` (256
+MiB), so that it takes seconds however many files wait; a backlog is worked off by many short
+passes rather than one that grows with it.
 
 A pass names its input by partition and size range, never by file. Its inputs are the smallest
 files of the tier, and the range ends below the first file left out, so files of one size cannot
@@ -89,7 +94,13 @@ headroom of its last assessment, its failures, and when it is next due. A table 
 - at once after an action or a conflict, and after the backoff that follows a failure.
 
 A job reads the table's state, publishes the assessment (debt, pressure), and runs the first
-candidate. `max_concurrent_jobs` jobs run at a time, never two for one table. Among due tables,
+candidate. `max_concurrent_jobs` jobs run at a time, side passes included. While a table's action
+runs, its side lane may run one L0 pass that selects none of that action's files
+(`Assessment::next_beside`, `Planned::disjoint`: another partition both name, or sizes that do not
+overlap), so that a long rewrite does not let small files pile up behind it. It is due at once
+when the assessment that chose the action already shows such a pass, when reported commits use
+up the headroom, and again after each side pass that made progress. No new action of the table
+starts while a side pass runs. Among due tables,
 ones never assessed go first, then the highest pressure, then the longest wait.
 
 After a job:

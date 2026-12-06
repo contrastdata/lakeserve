@@ -75,6 +75,8 @@ pub(crate) struct RewriteWrite {
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     pub metadata_location: String,
     pub target_file_size: u64,
+    /// Files below this size are rewritten: the rewrite's own files should not be.
+    pub min_file_size: u64,
     /// The order the `sort` strategy sorts rows by: its ID is that of the table's sort order
     /// with the same fields, or 0 if the table has none.
     pub sort_order: Option<SortOrder>,
@@ -297,6 +299,7 @@ pub(super) async fn plan_rewrite_data_files(
             lakehouse_table,
             metadata_location: table.metadata_location().to_string(),
             target_file_size: options.target_file_size,
+            min_file_size: options.min_file_size,
             sort_order,
             snapshot_id,
             starting_snapshot_id: snapshot.snapshot_id(),

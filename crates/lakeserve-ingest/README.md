@@ -127,7 +127,10 @@ state, and an append is a compare-and-set from `after` to `through`.
 
 ### Backpressure and memory
 
-- `PublishGate::pressure` returning `Hard` pauses publication. Appends are still journaled.
+- `PublishGate::pressure` returning `Hard` throttles publication: a table publishes once its
+  oldest buffered append is `throttled_publish_age` (4 s) old or it buffers `max_publish_bytes`,
+  so that fewer, larger commits leave fewer files. `Stop` pauses publication. Appends are still
+  journaled either way.
 - Past `max_journal_bytes` of unpublished frames, appends fail with `IngestError::Busy`
   (`JournalFull`) and a delay to retry after: 5 s while paused, otherwise the publisher's
   current wait.

@@ -121,6 +121,8 @@ fn journal_config(settings: &IngestSettings, directory: &str) -> IngestConfig {
     config.publish_bytes = settings.publish_bytes;
     config.publish_age = Duration::from_millis(settings.publish_interval_ms);
     config.max_publish_bytes = config.max_publish_bytes.max(settings.publish_bytes);
+    config.throttled_publish_age =
+        Duration::from_millis(settings.throttled_publish_interval_ms).max(config.publish_age);
     config.min_commit_interval = config.min_commit_interval.min(config.publish_age);
     config.max_commits_per_second = settings.max_commits_per_second;
     config.max_journal_bytes = settings.max_journal_bytes;

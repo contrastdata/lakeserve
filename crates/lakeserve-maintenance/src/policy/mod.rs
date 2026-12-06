@@ -36,7 +36,8 @@ use crate::config::PolicyConfig;
 use crate::error::Result;
 use crate::table::{DataFile, PartitionKey, TableProperties, TableState};
 
-/// How far behind maintenance is on a table. Ingest holds back publication at `Hard`.
+/// How far behind maintenance is on a table. Ingest publishes less often at `Hard` and stops at
+/// `Stop`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Pressure {
     /// Nothing to do.
@@ -45,8 +46,10 @@ pub enum Pressure {
     /// Work is scheduled.
     Soft,
     /// A hard threshold is passed: more appends make the table slower to read than
-    /// maintenance can repair in time.
+    /// maintenance can repair in time. Fewer, larger appends make fewer files.
     Hard,
+    /// A hard threshold is passed many times over: appends wait for maintenance.
+    Stop,
 }
 
 impl Pressure {
@@ -55,6 +58,7 @@ impl Pressure {
             Self::None => "none",
             Self::Soft => "soft",
             Self::Hard => "hard",
+            Self::Stop => "stop",
         }
     }
 }
@@ -166,6 +170,33 @@ pub struct Planned {
     /// Data files the pass selects. Zero for metadata actions.
     pub input_files: u64,
     pub input_bytes: u64,
+    /// Whether the pass's `where` selects the files of its partition only.
+    pub names_partition: bool,
+}
+
+impl Planned {
+    /// Whether this action and `other` can never select the same file, so that one may run
+    /// while the other does: data passes of different partitions that each name their own,
+    /// or passes of one partition over sizes that do not overlap and that no delete
+    /// threshold widens.
+    pub fn disjoint(&self, other: &Planned) -> bool {
+        let (Action::RewriteDataFiles(this), Action::RewriteDataFiles(that)) =
+            (&self.action, &other.action)
+        else {
+            return false;
+        };
+        if this.partition.key != that.partition.key {
+            return self.names_partition && other.names_partition;
+        }
+        this.deletes.is_none()
+            && that.deletes.is_none()
+            && (this.input_size.max <= that.input_size.min
+                || that.input_size.max <= this.input_size.min)
+    }
+
+    fn is_l0(&self) -> bool {
+        matches!(self.key, PlanKey::Rewrite { pass: Pass::L0, .. })
+    }
 }
 
 /// How many more appended files and bytes a table can take before a threshold may be passed.
@@ -196,11 +227,23 @@ impl Assessment {
             .find(|candidate| !blocked(&candidate.key))
     }
 
-    /// The pressure that holds publication back: hard only while an action that relieves it
-    /// is not set aside. Publication held back for work that makes no progress would wait for
-    /// ever while the journal grows.
+    /// The most urgent L0 pass whose key is not blocked and that selects no file `running`
+    /// may select: the pass a side lane runs beside a long action.
+    pub fn next_beside(
+        &self,
+        running: &Planned,
+        blocked: impl Fn(&PlanKey) -> bool,
+    ) -> Option<&Planned> {
+        self.candidates.iter().find(|candidate| {
+            candidate.is_l0() && !blocked(&candidate.key) && candidate.disjoint(running)
+        })
+    }
+
+    /// The pressure that holds publication back: hard or stop only while an action that
+    /// relieves it is not set aside. Publication held back for work that makes no progress
+    /// would wait for ever while the journal grows.
     pub fn pressure_unless(&self, blocked: impl Fn(&PlanKey) -> bool) -> Pressure {
-        if self.pressure == Pressure::Hard && self.relieving.iter().all(blocked) {
+        if self.pressure >= Pressure::Hard && self.relieving.iter().all(blocked) {
             Pressure::Soft
         } else {
             self.pressure
@@ -279,10 +322,18 @@ impl Policy {
                 .max_rewrite_bytes
                 .max(bounds.target.saturating_mul(2)),
         };
+        let l0_budget = Budget {
+            files: (config.max_l0_rewrite_files as usize).min(budget.files),
+            bytes: config
+                .max_l0_rewrite_bytes
+                .max(bounds.l1_min.saturating_mul(2))
+                .min(budget.bytes),
+        };
         let hard_small_files = u64::from(config.hard_small_files);
         let hard_small_bytes = bounds
             .target
             .saturating_mul(u64::from(config.hard_small_bytes_targets));
+        let stop = u64::from(config.stop_multiple);
 
         let mut partitions: BTreeMap<&PartitionKey, PartitionFiles> = BTreeMap::new();
         for file in &state.data_files {
@@ -320,6 +371,7 @@ impl Policy {
             ..Debt::default()
         };
         let mut hard = false;
+        let mut stopped = false;
         let mut headroom = Headroom {
             files: u64::from(config.l0_soft_files),
             bytes: bounds.l1_min,
@@ -363,6 +415,8 @@ impl Policy {
 
             let partition_hard = small_files >= hard_small_files || small_bytes >= hard_small_bytes;
             hard |= partition_hard;
+            stopped |= small_files >= hard_small_files.saturating_mul(stop)
+                || small_bytes >= hard_small_bytes.saturating_mul(stop);
             let data_class = if partition_hard {
                 CLASS_HARD_DATA
             } else {
@@ -410,11 +464,12 @@ impl Policy {
                         }),
                         input_files: input.len as u64,
                         input_bytes: input.bytes,
+                        names_partition: exact,
                     },
                 });
             };
 
-            let l0 = prefixes(&files.l0, u64::from(config.similar_size_ratio), budget);
+            let l0 = prefixes(&files.l0, u64::from(config.similar_size_ratio), l0_budget);
             let promotion = l0
                 .largest
                 .filter(|prefix| prefix.len >= 2 && prefix.bytes >= bounds.l1_min);
@@ -493,6 +548,7 @@ impl Policy {
             debt.expirable_snapshots = expirable;
             let over_hard = expirable >= u64::from(config.hard_expirable_snapshots);
             hard |= over_hard;
+            stopped |= expirable >= u64::from(config.hard_expirable_snapshots).saturating_mul(stop);
             if expirable >= u64::from(config.soft_expirable_snapshots) {
                 candidates.push(Candidate {
                     class: if over_hard {
@@ -510,6 +566,7 @@ impl Policy {
                         }),
                         input_files: 0,
                         input_bytes: 0,
+                        names_partition: false,
                     },
                 });
             }
@@ -526,6 +583,8 @@ impl Policy {
         let manifests_soft = state.manifests.count >= u64::from(config.soft_manifests)
             && state.manifests.count >= needed_manifests.saturating_mul(2);
         hard |= manifests_hard;
+        stopped |=
+            debt.excess_manifests >= u64::from(config.hard_excess_manifests).saturating_mul(stop);
         if manifests_hard || manifests_soft {
             candidates.push(Candidate {
                 class: if manifests_hard {
@@ -540,6 +599,7 @@ impl Policy {
                     action: Action::RewriteManifests,
                     input_files: 0,
                     input_bytes: 0,
+                    names_partition: false,
                 },
             });
         }
@@ -560,7 +620,9 @@ impl Policy {
         let scheduled = candidates
             .iter()
             .any(|candidate| candidate.class != CLASS_SETTLE);
-        let pressure = if hard {
+        let pressure = if stopped {
+            Pressure::Stop
+        } else if hard {
             Pressure::Hard
         } else if scheduled {
             Pressure::Soft

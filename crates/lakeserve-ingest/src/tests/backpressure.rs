@@ -6,12 +6,12 @@ use crate::testing::{FakeSink, GatedFs, World, payloads_match, rows, table_id, t
 use crate::{BusyReason, Ingest, IngestError, IngestSink, OpenGate, Pressure};
 
 #[tokio::test(start_paused = true)]
-async fn hard_pressure_pauses_publication_until_the_journal_is_full() {
+async fn stop_pressure_pauses_publication_until_the_journal_is_full() {
     let mut env = Env::new(51);
     env.config.max_append_bytes = 4 << 10;
     env.config.max_journal_bytes = 8 << 10;
     let table = env.table("t");
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
 
     let mut accepted = 0;
@@ -145,7 +145,7 @@ async fn frames_past_the_memory_limit_are_read_back_from_the_journal() {
     env.config.max_publish_bytes = 16 << 10;
     env.config.publish_bytes = 16 << 10;
     let table = env.table("t");
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     for i in 0..40 {
         ingest
@@ -175,6 +175,95 @@ async fn frames_past_the_memory_limit_are_read_back_from_the_journal() {
     assert!((1..=3).contains(&kept), "{kept}");
     assert_eq!(ingest.metrics().frames_read_back, 40 - kept);
     assert_eq!(status_of(&ingest, &table).memory_bytes, 0);
+}
+
+/// Appends one row every 100 ms for `seconds` and returns the published sequence after each
+/// second.
+async fn trickle(ingest: &Ingest, table: &crate::TableId, from: i64, seconds: i64) -> Vec<u64> {
+    let mut published = vec![];
+    for second in 0..seconds {
+        for tenth in 0..10 {
+            let id = from + second * 10 + tenth;
+            ingest
+                .append(table, vec![rows(id..id + 1, 100)])
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        published.push(status_of(ingest, table).published_sequence);
+    }
+    published
+}
+
+#[tokio::test(start_paused = true)]
+async fn hard_pressure_publishes_less_often_in_larger_commits() {
+    let env = Env::new(54);
+    let table = env.table("t");
+    let ingest = env.start().await;
+    let (age, throttled) = (env.config.publish_age, env.config.throttled_publish_age);
+    assert_eq!(
+        (age, throttled),
+        (Duration::from_secs(1), Duration::from_secs(4))
+    );
+
+    trickle(&ingest, &table, 0, 20).await;
+    let free = env.sink.commits(&table).len();
+    assert!(
+        (18..=21).contains(&free),
+        "{free} commits in 20 s without pressure"
+    );
+
+    env.gate.set(&table, Pressure::Hard);
+    let published = trickle(&ingest, &table, 200, 40).await;
+    let status = status_of(&ingest, &table);
+    assert!(status.throttled && !status.paused);
+    let throttled_commits = env.sink.commits(&table).len() - free;
+    assert!(
+        (9..=11).contains(&throttled_commits),
+        "{throttled_commits} commits in 40 s under hard pressure"
+    );
+    // Every row is still published, at most the throttled age and a commit after it came.
+    let lag = published
+        .iter()
+        .enumerate()
+        .map(|(second, &sequence)| 200 + (second as u64 + 1) * 10 - sequence)
+        .max()
+        .unwrap();
+    assert!(lag <= 50, "{lag} appends waited");
+    let commits = env.sink.commits(&table);
+    let rows_per_commit = |commits: &[crate::testing::Commit]| {
+        commits
+            .iter()
+            .map(|c| c.batches.iter().map(|b| b.num_rows()).sum::<usize>())
+            .sum::<usize>()
+            / commits.len()
+    };
+    assert!(rows_per_commit(&commits[free + 1..]) >= 4 * rows_per_commit(&commits[1..free]));
+    assert!(ingest.metrics().publications_throttled >= 9);
+    assert_eq!(ingest.metrics().publish_pauses, 0);
+
+    // A throttled table that buffers `max_publish_bytes` publishes at once.
+    let before = env.sink.commits(&table).len();
+    for i in 0..20 {
+        ingest
+            .append(&table, vec![rows(1000 + i * 10..1000 + i * 10 + 10, 1000)])
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(env.sink.commits(&table).len() > before);
+
+    env.gate.set(&table, Pressure::None);
+    ingest
+        .wait_published(&table, status_of(&ingest, &table).accepted_sequence)
+        .await
+        .unwrap();
+    assert!(!status_of(&ingest, &table).throttled);
+    assert_eq!(
+        env.sink.ids(&table).len(),
+        200 + 400 + 200,
+        "every row once"
+    );
 }
 
 async fn until(what: &str, condition: impl Fn() -> bool) {

@@ -48,7 +48,7 @@ async fn a_crash_after_the_sync_and_before_publication_replays_the_rows() {
     for seed in 0..20 {
         let env = Env::new(seed);
         let table = env.table("t");
-        env.gate.set(&table, Pressure::Hard);
+        env.gate.set(&table, Pressure::Stop);
         let ingest = env.start().await;
         for i in 0..4 {
             ingest
@@ -251,7 +251,7 @@ async fn without_a_sync_per_group_a_killed_process_loses_nothing() {
     let mut env = Env::new(42);
     env.config.sync = SyncMode::Off;
     let table = env.table("t");
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     for i in 0..5 {
         ingest

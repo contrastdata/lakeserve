@@ -132,7 +132,7 @@ async fn columns_reach_the_table_by_name_and_widened() {
 async fn rows_journaled_before_a_column_was_added_are_published_with_nulls() {
     let env = Env::new(63);
     let table = env.table("t");
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     ingest.append(&table, vec![rows(0..2, 8)]).await.unwrap();
     env.sink.set_schema(&table, with_extra(true));
@@ -162,7 +162,7 @@ async fn json_lines_with_a_column_the_table_gained_are_read_with_the_new_schema(
     let env = Env::new(69);
     let table = env.table("t");
     // Nothing is published, so only the append reads the schema again.
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     ingest.append(&table, vec![rows(0..1, 8)]).await.unwrap();
     env.sink.set_schema(&table, with_extra(true));
@@ -209,7 +209,7 @@ async fn rows_journaled_before_a_type_was_widened_are_published_widened() {
     let narrow = schema(&[("id", DataType::Int64, false), ("n", DataType::Int32, true)]);
     let wide = schema(&[("id", DataType::Int64, false), ("n", DataType::Int64, true)]);
     env.sink.create_table(&table, Arc::clone(&narrow));
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     let rows = batch(
         &narrow,
@@ -233,7 +233,7 @@ async fn rows_journaled_before_a_column_was_dropped_are_published_without_it() {
     let env = Env::new(66);
     let table = table_id("wide");
     env.sink.create_table(&table, with_extra(true));
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     ingest
         .append(&table, vec![extra_rows(&[1, 2], true)])

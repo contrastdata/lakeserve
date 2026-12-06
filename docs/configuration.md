@@ -281,15 +281,16 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 |---|---|---|---|
 | `maintenance.enabled` | `false` | Whether the coordinator compacts the tables in scope and expires their snapshots in the background. Workers never do. | Experimental |
 | `maintenance.catalogs` | `[]` | Names of the catalogs whose tables are maintained. Empty means every `iceberg_local` catalog. A table of a listed `iceberg_local` catalog is maintained unless its property `lakeserve.maintenance.enabled` is `false`; a table of another listed catalog only if the property is `true`. A name that `catalog.list` does not have fails the start. | Experimental |
-| `maintenance.max_concurrent_jobs` | `1` | Maintenance actions that run at once, over all tables. A table never runs two. | Experimental |
+| `maintenance.max_concurrent_jobs` | `2` | Maintenance actions that run at once, over all tables, side passes included. A table runs one action at a time, and beside it at most one side pass. | Experimental |
+| `maintenance.side_passes` | `true` | Whether a table whose maintenance action runs may merge small fresh files beside it, in a side pass that reads none of that action's files, so that a long rewrite does not hold back the merges that keep the table's file count down. | Experimental |
 | `maintenance.sweep_interval_ms` | `60000` | How often the tables in scope are listed again and the tables with new commits are looked at. | Experimental |
 | `maintenance.idle_recheck_interval_secs` | `600` | How often a table with no commit from this server is looked at anyway, for commits of other writers and for what only time changes. | Experimental |
 | `maintenance.min_check_interval_ms` | `1000` | Least time between two looks at a table that commits ask for. | Experimental |
 | `maintenance.backoff_base_ms` | `1000` | Wait after a table's first failure. Each further failure doubles it. | Experimental |
 | `maintenance.backoff_max_secs` | `300` | Longest wait after a failure. | Experimental |
-| `maintenance.shutdown_grace_secs` | `30` | Seconds a stopping server lets a running action continue before it stops it. | Experimental |
+| `maintenance.shutdown_grace_secs` | `5` | Seconds a stopping server lets a running action continue before it stops it, counted from the signal, beside `spark.shutdown_grace_secs`. | Experimental |
 | `maintenance.l0_soft_files` | `32` | Files below 1/16 of the target file size in one partition that are merged. | Experimental |
-| `maintenance.hard_small_files` | `128` | Files below full size in one partition that put the table under hard pressure, which holds buffered ingest back. At least `l0_soft_files` + 16. | Experimental |
+| `maintenance.hard_small_files` | `128` | Files below full size in one partition that put the table under hard pressure: buffered ingest then commits to it less often, in larger commits, and stops committing at four times as many. At least `l0_soft_files` + 16. | Experimental |
 | `maintenance.max_rewrite_files` | `512` | Most files one rewrite reads. | Experimental |
 | `maintenance.max_rewrite_bytes` | `2147483648` | Most bytes one rewrite reads. Twice the target file size if that is more. | Experimental |
 | `maintenance.delete_ratio_percent` | `30` | Share of a file's rows that must be deleted for the file to be rewritten without them. | Experimental |
@@ -382,6 +383,7 @@ least 1 GiB, and at most `size` if set). See [Block cache and spill files](block
 | `ingest.sync` | `group` | When a request is answered. `group`: after its rows are synced to disk, with concurrent requests sharing a sync. `interval`: after the write, with a sync every `ingest.sync_interval_ms`. `off`: after the write, with a sync when a journal segment fills and at shutdown. With `interval` and `off` a power loss or kernel crash can lose the rows answered since the last sync; a killed process loses nothing. | Experimental |
 | `ingest.sync_interval_ms` | `100` | Time between journal syncs with `ingest.sync = "interval"`, in milliseconds. | Experimental |
 | `ingest.publish_interval_ms` | `1000` | A table's journaled rows are committed once the oldest has waited this long, in milliseconds. It is how long a row takes to become visible when requests are few, and sets how many commits and data files a steady stream of small requests makes. | Experimental |
+| `ingest.throttled_publish_interval_ms` | `4000` | While automatic maintenance of a table is far behind (hard pressure), its journaled rows are committed once the oldest has waited this long, in milliseconds, or once 128 MiB of them wait (`ingest.publish_bytes` if that is more): fewer, larger commits make fewer files to merge, and rows still become visible within this time. | Experimental |
 | `ingest.publish_rows` | `100000` | A table's journaled rows are committed sooner once this many wait. | Experimental |
 | `ingest.publish_bytes` | `33554432` (32 MiB) | A table's journaled rows are committed sooner once their Arrow encoding takes this many bytes. | Experimental |
 | `ingest.max_commits_per_second` | `100` | Most commits per second that ingest makes, all tables together. | Experimental |
@@ -389,7 +391,7 @@ least 1 GiB, and at most `size` if set). See [Block cache and spill files](block
 | `ingest.max_journal_bytes` | `4294967296` (4 GiB) | Most bytes of journaled rows per table that wait to be committed. Past it, requests for the table get `429` until commits catch up. One request can take at most half of it. | Experimental |
 | `ingest.max_buffered_bytes` | `268435456` (256 MiB) | Most bytes of encoded rows per table held in memory: half for requests that wait for the disk, past which requests get `429`, and half for journaled rows kept for their commit, past which rows are read back from the journal when committed. One request can take at most half of it. | Experimental |
 | `ingest.max_wait_ms` | `30000` | Longest a `wait=published` request waits for its commit, in milliseconds, before it answers `202`. | Experimental |
-| `ingest.shutdown_timeout_secs` | `30` | How long a stopping server takes to commit what its journals hold, in seconds. The rest stays in the journal and is committed after the next start. | Experimental |
+| `ingest.shutdown_timeout_secs` | `5` | How long a stopping server takes to commit what its journals hold, in seconds. The rest stays in the journal and is committed after the next start. | Experimental |
 
 ## Mesh
 

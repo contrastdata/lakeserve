@@ -20,6 +20,8 @@ fn config() -> MaintenanceConfig {
         policy: PolicyConfig::default(),
         scheduler: SchedulerConfig {
             jitter_seed: Some(7),
+            max_concurrent_jobs: 1,
+            side_passes: false,
             ..SchedulerConfig::default()
         },
     }
@@ -139,6 +141,64 @@ async fn a_table_runs_one_action_at_a_time_under_the_global_limit() {
         assert!(!backend.table_ran_twice_at_once.load(Ordering::SeqCst));
         scheduler.shutdown().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_side_pass_runs_l0_of_another_partition_beside_a_long_action() {
+    for side_passes in [true, false] {
+        let backend = FakeBackend::new();
+        let a = table("a");
+        backend.add(&a, model_with(2, 40, 10));
+        *lock(&backend.run_time) = Duration::from_secs(5);
+        let mut config = config();
+        config.scheduler.max_concurrent_jobs = 2;
+        config.scheduler.side_passes = side_passes;
+        let scheduler = start(&backend, config);
+        idle(&scheduler).await;
+
+        assert_eq!(backend.runs().len(), 2);
+        let status = scheduler.status();
+        let worked = status.table(&a).unwrap();
+        assert_eq!(worked.debt.unwrap().l0.files, 0);
+        let sides = worked.recent_runs.iter().filter(|run| run.side).count();
+        if side_passes {
+            assert!(backend.table_ran_twice_at_once.load(Ordering::SeqCst));
+            assert_eq!(worked.counters.side_actions, 1);
+            assert_eq!(sides, 1);
+            assert_eq!(scheduler.metrics().side_actions_started, 1);
+            assert!(backend.clock.elapsed() < Duration::from_secs(6));
+        } else {
+            assert!(!backend.table_ran_twice_at_once.load(Ordering::SeqCst));
+            assert_eq!(worked.counters.side_actions, 0);
+            assert_eq!(sides, 0);
+            assert!(backend.clock.elapsed() >= Duration::from_secs(10));
+        }
+        scheduler.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_side_pass_runs_beside_an_action_over_the_same_files() {
+    let backend = FakeBackend::new();
+    let a = table("a");
+    backend.add(&a, model_with(1, 40, 10));
+    *lock(&backend.run_time) = Duration::from_secs(5);
+    let mut config = config();
+    config.scheduler.max_concurrent_jobs = 2;
+    config.scheduler.side_passes = true;
+    let scheduler = start(&backend, config);
+    tokio::time::sleep(secs(1.0)).await;
+    let now = backend.clock.now_ms();
+    let batch: Vec<_> = (0..40).map(|_| (day(0), 10)).collect();
+    backend.with(&a, |model| model.append(now, &batch));
+    scheduler.notify_commit(&a, 40, 400);
+    idle(&scheduler).await;
+
+    assert!(!backend.table_ran_twice_at_once.load(Ordering::SeqCst));
+    assert_eq!(scheduler.metrics().side_actions_started, 0);
+    let status = scheduler.status();
+    assert_eq!(status.table(&a).unwrap().debt.unwrap().l0.files, 0);
+    scheduler.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -677,7 +737,9 @@ async fn shutdown_cancels_an_action_that_outlasts_the_grace() {
     let a = table("a");
     backend.add(&a, model_with(1, 40, 10));
     *lock(&backend.run_time) = Duration::from_secs(600);
-    let scheduler = start(&backend, config());
+    let mut config = config();
+    config.scheduler.shutdown_grace = Duration::from_secs(30);
+    let scheduler = start(&backend, config);
     tokio::time::sleep(secs(1.0)).await;
     assert_eq!(scheduler.status().running, 1);
     scheduler.shutdown().await;

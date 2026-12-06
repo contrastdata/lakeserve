@@ -41,6 +41,11 @@ pub struct IngestConfig {
     /// The most bytes of encoded batches in one publication. One append is always published
     /// whole, also when it is larger.
     pub max_publish_bytes: u64,
+    /// Under hard pressure a table is published once its oldest buffered append is this old,
+    /// or once it buffers `max_publish_bytes`: fewer, larger commits leave maintenance fewer
+    /// files to merge, while what queries see stays at most this far behind. Never shorter
+    /// than `publish_age`.
+    pub throttled_publish_age: Duration,
     /// The least time between the starts of two commits to one table.
     pub min_commit_interval: Duration,
     /// The commit-rate budget shared by all tables.
@@ -57,7 +62,7 @@ pub struct IngestConfig {
     /// past which appends are refused as busy, and half for journaled frames kept for
     /// publication, past which frames are read back from the journal when they are published.
     pub max_buffered_bytes: u64,
-    /// How often a table paused by hard pressure asks its gate again.
+    /// How often a table paused by stop pressure asks its gate again.
     pub gate_poll_interval: Duration,
     /// A cached table schema older than this is read again before a publication.
     pub schema_max_age: Duration,
@@ -77,6 +82,7 @@ impl IngestConfig {
             publish_bytes: 32 << 20,
             publish_age: Duration::from_secs(1),
             max_publish_bytes: 128 << 20,
+            throttled_publish_age: Duration::from_secs(4),
             min_commit_interval: Duration::from_millis(250),
             max_commits_per_second: 100,
             retry_backoff_min: Duration::from_millis(100),
@@ -85,7 +91,7 @@ impl IngestConfig {
             max_buffered_bytes: 256 << 20,
             gate_poll_interval: Duration::from_millis(250),
             schema_max_age: Duration::from_secs(5),
-            shutdown_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(5),
         }
     }
 

@@ -132,8 +132,10 @@ pub struct TableStatus {
     /// The last failure of recovery, the journal or publication that has not been followed by
     /// a success.
     pub last_error: Option<String>,
-    /// Whether hard pressure holds publication back.
+    /// Whether stop pressure holds publication back.
     pub paused: bool,
+    /// Whether hard pressure slows publication down to fewer, larger commits.
+    pub throttled: bool,
     /// Whether publication is stopped at a frame that cannot be read or no longer fits the
     /// table, or because another writer moved the table's committed sequence.
     pub stalled: bool,
@@ -524,7 +526,7 @@ impl Table {
     fn admit(&self, bytes: u64) -> Result<()> {
         let config = self.config();
         let stored = bytes + HEADER_LEN as u64;
-        let paused = self.ctx.gate.pressure(&self.id) == Pressure::Hard;
+        let paused = self.ctx.gate.pressure(&self.id) == Pressure::Stop;
         let mut shared = self.shared();
         let reason = if shared.unpublished_stored + shared.queued_stored + stored
             > config.max_journal_bytes
@@ -584,7 +586,7 @@ impl Table {
     }
 
     pub(crate) fn status(&self) -> TableStatus {
-        let paused = self.ctx.gate.pressure(&self.id) == Pressure::Hard;
+        let pressure = self.ctx.gate.pressure(&self.id);
         let state = match &*lock(&self.phase) {
             Phase::Recovering => TableState::Recovering,
             Phase::Ready => TableState::Active,
@@ -608,7 +610,8 @@ impl Table {
                 .clone()
                 .or_else(|| shared.journal_error.clone())
                 .or_else(|| shared.publish_error.clone()),
-            paused,
+            paused: pressure == Pressure::Stop,
+            throttled: pressure == Pressure::Hard,
             stalled: shared.stalled,
         }
     }
@@ -1028,7 +1031,8 @@ impl Publisher<'_> {
                 }
                 drained = true;
             }
-            match self.next_step(flushing) {
+            let pressure = table.ctx.gate.pressure(&table.id);
+            match self.next_step(flushing, pressure == Pressure::Hard) {
                 Step::Idle if flushing => return,
                 Step::Idle => {
                     tokio::select! {
@@ -1049,11 +1053,11 @@ impl Publisher<'_> {
                 }
                 Step::Ready => {}
             }
-            if table.ctx.gate.pressure(&table.id) == Pressure::Hard {
+            if pressure == Pressure::Stop {
                 if !self.paused {
                     self.paused = true;
                     Metrics::add(&table.ctx.metrics.publish_pauses, 1);
-                    log::info!("publication to {} is paused by hard pressure", table.id);
+                    log::info!("publication to {} is paused by stop pressure", table.id);
                 }
                 if flushing {
                     return;
@@ -1065,7 +1069,13 @@ impl Publisher<'_> {
                 }
                 continue;
             }
-            self.paused = false;
+            if self.paused {
+                self.paused = false;
+                log::info!("publication to {} resumes", table.id);
+            }
+            if pressure == Pressure::Hard {
+                Metrics::add(&table.ctx.metrics.publications_throttled, 1);
+            }
             if let Some(last) = self.last_commit {
                 tokio::time::sleep_until(last + config.min_commit_interval).await;
             }
@@ -1103,19 +1113,31 @@ impl Publisher<'_> {
         }
     }
 
-    fn next_step(&self, flushing: bool) -> Step {
+    /// Whether the table is ready to publish. Throttled by hard pressure, it waits for
+    /// `max_publish_bytes` or `throttled_publish_age` instead of the usual limits.
+    fn next_step(&self, flushing: bool, throttled: bool) -> Step {
         let config = self.table.config();
         let shared = self.table.shared();
         let Some(oldest) = shared.queue.front() else {
             return Step::Idle;
         };
-        if flushing
-            || shared.buffered_rows >= config.publish_rows
-            || shared.buffered_bytes >= config.publish_bytes
-        {
+        let (rows, bytes, age) = if throttled {
+            (
+                u64::MAX,
+                config.max_publish_bytes,
+                config.throttled_publish_age.max(config.publish_age),
+            )
+        } else {
+            (
+                config.publish_rows,
+                config.publish_bytes,
+                config.publish_age,
+            )
+        };
+        if flushing || shared.buffered_rows >= rows || shared.buffered_bytes >= bytes {
             return Step::Ready;
         }
-        let deadline = oldest.since + config.publish_age;
+        let deadline = oldest.since + age;
         if deadline <= Instant::now() {
             Step::Ready
         } else {

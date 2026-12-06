@@ -133,7 +133,20 @@ where
     } else {
         None
     };
-    let result = {
+    let stopping = CancellationToken::new();
+    // A running maintenance action gets its grace from the moment the server is told to stop,
+    // beside the sessions' grace, so that the two waits do not add up.
+    let maintenance_stopped = {
+        let stopping = stopping.clone();
+        let maintenance = maintenance.clone();
+        async move {
+            stopping.cancelled().await;
+            if let Some(maintenance) = maintenance {
+                maintenance.shutdown().await;
+            }
+        }
+    };
+    let serving = Box::pin(async {
         let service = SparkConnectServiceServer::from_arc(server)
             // The original Spark Connect server seems to have configuration for inbound (decoding) message size only.
             // .max_encoding_message_size(GRPC_MAX_MESSAGE_LENGTH_DEFAULT)
@@ -159,7 +172,6 @@ where
             }
             None => builder.add_service(service, descriptors).await,
         };
-        let stopping = CancellationToken::new();
         let signal = {
             let stopping = stopping.clone();
             async move {
@@ -191,12 +203,10 @@ where
                 .await
                 .unwrap_or(Ok(())),
         };
+        stopping.cancel();
         result.map_err(|e| std::io::Error::other(e.to_string()))
-    };
-    // A maintenance action that runs is given its time to commit while the sessions still run.
-    if let Some(maintenance) = maintenance {
-        maintenance.shutdown().await;
-    }
+    });
+    let (result, ()) = tokio::join!(serving, maintenance_stopped);
     if let Some(http) = http {
         http.abort();
     }

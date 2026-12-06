@@ -75,6 +75,7 @@ Present on a coordinator with [buffered ingest](ingest.md) on. All tables togeth
 | `lakeserve_ingest_memory_bytes` | gauge | | Bytes of encoded rows held in memory. | Experimental |
 | `lakeserve_ingest_journal_bytes` | gauge | | Bytes of journal files on disk. | Experimental |
 | `lakeserve_ingest_paused_tables` | gauge | | Tables whose commits wait for maintenance. | Experimental |
+| `lakeserve_ingest_throttled_tables` | gauge | | Tables committed less often, in larger commits, while maintenance is far behind. | Experimental |
 | `lakeserve_ingest_stalled_tables` | gauge | | Tables whose commits are stopped until someone acts. Alert on a value above 0. | Experimental |
 | `lakeserve_ingest_failing_tables` | gauge | | Tables whose last commit or journal read failed. | Experimental |
 
@@ -203,9 +204,12 @@ together; `GET /v1/maintenance` has the same per table.
 | `lakeserve_maintenance_rewritten_manifests_total` | counter | | Manifests replaced by manifest rewrites. | Experimental |
 | `lakeserve_maintenance_notified_commits_total`, `lakeserve_maintenance_notified_files_total`, `lakeserve_maintenance_notified_bytes_total` | counter | | Commits of this server's sessions to maintained tables, and the data files and bytes they added. `rewritten_bytes` over `notified_bytes` is what maintenance writes per byte appended. | Experimental |
 | `lakeserve_maintenance_hard_pressure_raised_total` | counter | | Times a table's debt passed a hard threshold. | Experimental |
+| `lakeserve_maintenance_stop_pressure_raised_total` | counter | | Times a table's debt passed four times a hard threshold, which stops buffered ingest. | Experimental |
+| `lakeserve_maintenance_side_actions_started_total` | counter | | Merges of small files started beside a running action of the same table. | Experimental |
 | `lakeserve_maintenance_tables` | gauge | | Tables under maintenance. | Experimental |
 | `lakeserve_maintenance_running` | gauge | | Tables whose state is being read or whose action runs. | Experimental |
-| `lakeserve_maintenance_hard_pressure_tables` | gauge | | Tables under hard pressure, which holds buffered ingest back. | Experimental |
+| `lakeserve_maintenance_hard_pressure_tables` | gauge | | Tables under hard or stop pressure, which slows buffered ingest's commits. | Experimental |
+| `lakeserve_maintenance_stop_pressure_tables` | gauge | | Tables under stop pressure, which holds buffered ingest back. | Experimental |
 | `lakeserve_maintenance_failing_tables` | gauge | | Tables whose last read or action failed. Alert on a value that stays above 0. | Experimental |
 | `lakeserve_maintenance_small_files`, `lakeserve_maintenance_snapshots` | gauge | | Data files below full size, and snapshots, at the last read of each table. | Experimental |
 

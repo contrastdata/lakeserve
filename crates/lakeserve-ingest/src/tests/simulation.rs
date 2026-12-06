@@ -187,8 +187,12 @@ impl Run {
             }
             84..=87 => {
                 let table = self.rng.random_range(0..self.tables.len());
-                let pressure =
-                    [Pressure::None, Pressure::Soft, Pressure::Hard][self.rng.random_range(0..3)];
+                let pressure = [
+                    Pressure::None,
+                    Pressure::Soft,
+                    Pressure::Hard,
+                    Pressure::Stop,
+                ][self.rng.random_range(0..4)];
                 self.env.gate.set(&self.tables[table], pressure);
             }
             88..=89 => self.env.sink.fail_reads(self.rng.random_range(1..4)),

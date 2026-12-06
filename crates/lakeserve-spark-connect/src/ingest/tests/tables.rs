@@ -70,7 +70,7 @@ struct Closed(AtomicBool);
 impl PublishGate for Closed {
     fn pressure(&self, _table: &TableId) -> Pressure {
         match self.0.load(Ordering::Acquire) {
-            true => Pressure::Hard,
+            true => Pressure::Stop,
             false => Pressure::None,
         }
     }

@@ -319,6 +319,74 @@ fn hard_pressure_always_comes_with_a_pass() {
 }
 
 #[test]
+fn stop_pressure_takes_the_hard_bounds_many_times_over() {
+    let sizes = |count: u64| (0..count).map(|index| 1 + index % 3);
+    let hard = policy().assess(&state(files(1, sizes(511))), NOW);
+    assert_eq!(hard.pressure, Pressure::Hard);
+    let stop = policy().assess(&state(files(1, sizes(512))), NOW);
+    assert_eq!(stop.pressure, Pressure::Stop);
+    assert_eq!(pass(stop.next(|_| false).unwrap()), Pass::L0);
+
+    let by_bytes = policy().assess(&state(files(1, [1199; 43])), NOW);
+    assert_eq!(by_bytes.pressure, Pressure::Stop);
+    let under = policy().assess(&state(files(1, [1199; 42])), NOW);
+    assert_eq!(under.pressure, Pressure::Hard);
+
+    let blocked = stop.pressure_unless(|key| matches!(key, PlanKey::Rewrite { .. }));
+    assert_eq!(blocked, Pressure::Soft);
+}
+
+#[test]
+fn l0_passes_have_their_own_smaller_budget() {
+    let sizes = || (0..300).map(|index| 1 + index % 99);
+    let assessment = policy().assess(&state(files(1, sizes())), NOW);
+    let planned = assessment.next(|_| false).unwrap();
+    assert_eq!(pass(planned), Pass::L0);
+    assert!((48..=64).contains(&planned.input_files), "{planned:?}");
+
+    let config = PolicyConfig {
+        max_l0_rewrite_bytes: 1,
+        ..PolicyConfig::default()
+    };
+    let assessment = Policy::new(config)
+        .unwrap()
+        .assess(&state(files(1, sizes())), NOW);
+    let planned = assessment.next(|_| false).unwrap();
+    assert_eq!(pass(planned), Pass::L0);
+    assert!(
+        (L1_MIN..=2 * L1_MIN).contains(&planned.input_bytes),
+        "{planned:?}"
+    );
+}
+
+#[test]
+fn a_side_pass_selects_none_of_the_running_actions_files() {
+    let mut all = files(1, [10; 130]);
+    all.extend(files(2, [10; 60]));
+    all.extend(files(3, [700; 3]));
+    let assessment = policy().assess(&state(all), NOW);
+    let running = assessment.next(|_| false).unwrap();
+    assert_eq!(rewrite(running).partition.key, day(1));
+    let beside = assessment.next_beside(running, |_| false).unwrap();
+    assert_eq!(rewrite(beside).partition.key, day(2));
+    assert_eq!(pass(beside), Pass::L0);
+    assert!(beside.disjoint(running) && running.disjoint(beside));
+    assert!(!running.disjoint(running));
+    assert!(
+        assessment
+            .next_beside(running, |key| matches!(
+                key,
+                PlanKey::Rewrite { partition, .. } if *partition == day(2)
+            ))
+            .is_none()
+    );
+
+    let one = policy().assess(&state(files(1, [10; 130])), NOW);
+    let running = one.next(|_| false).unwrap();
+    assert!(one.next_beside(running, |_| false).is_none());
+}
+
+#[test]
 fn the_partition_under_hard_pressure_goes_first() {
     let mut all = files(1, [10; 40]);
     all.extend(files(2, [10; 130]));

@@ -88,9 +88,11 @@ Limits are per table.
 - A body over `ingest.max_request_bytes` gets `413`. Send the rows in several requests.
 - All tables together make at most `ingest.max_commits_per_second` commits.
 - While [automatic table maintenance](maintenance.md#ingest) is far behind on a table (hard
-  pressure), ingest commits nothing to it and keeps taking its rows into the journal, up to the
-  limits above. `GET /v1/ingest` shows the table as `paused`. Maintenance merges the small files
-  that ingest's commits leave, as it does those of any write.
+  pressure), ingest commits to it every `ingest.throttled_publish_interval_ms` (4 seconds) or
+  per 128 MiB, and `GET /v1/ingest` shows the table as `throttled`. At four times as far behind
+  (stop pressure), ingest commits nothing to it and keeps taking its rows into the journal, up
+  to the limits above. `GET /v1/ingest` then shows the table as `paused`. Maintenance merges
+  the small files that ingest's commits leave, as it does those of any write.
 
 ## Other writers of the table
 
@@ -148,8 +150,8 @@ sequence 1. It gets none of the old table's rows.
 ## Stopping and starting
 
 A server that stops commits what its journals hold first, for up to
-`ingest.shutdown_timeout_secs`. What is left is committed after the next start, whether or not a
-request arrives.
+`ingest.shutdown_timeout_secs` (5 seconds). What is left stays in the journal and is committed
+after the next start, whether or not a request arrives.
 
 ## The journal directory
 

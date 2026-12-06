@@ -1024,9 +1024,19 @@
 
 - key: maintenance.max_concurrent_jobs
   type: number
-  default: "1"
+  default: "2"
   description: |
-    Maintenance actions that run at once, over all tables. A table never runs two.
+    Maintenance actions that run at once, over all tables, side passes included. A table runs
+    one action at a time, and beside it at most one side pass.
+  experimental: true
+
+- key: maintenance.side_passes
+  type: boolean
+  default: "true"
+  description: |
+    Whether a table whose maintenance action runs may merge small fresh files beside it, in a
+    side pass that reads none of that action's files, so that a long rewrite does not hold
+    back the merges that keep the table's file count down.
   experimental: true
 
 - key: maintenance.sweep_interval_ms
@@ -1069,10 +1079,11 @@
 
 - key: maintenance.shutdown_grace_secs
   type: number
-  default: "30"
+  default: "5"
   description: |
-    How long a stopping server waits for a running maintenance action, in seconds. An action
-    that takes longer is cancelled: it commits nothing and deletes the files it wrote.
+    How long a stopping server waits for a running maintenance action, in seconds, counted from
+    the signal, beside `spark.shutdown_grace_secs`. An action that takes longer is cancelled: it
+    commits nothing and deletes the files it wrote.
   experimental: true
 
 - key: maintenance.l0_soft_files
@@ -1089,7 +1100,9 @@
   default: "128"
   description: |
     The files below full size in one partition at which the table's maintenance is far behind:
-    buffered ingest then holds back its commits to the table until a merge has run.
+    buffered ingest then commits to the table less often, in larger commits
+    (`ingest.throttled_publish_interval_ms`), and stops committing at four times as many until
+    a merge has run.
   experimental: true
 
 - key: maintenance.max_rewrite_files
@@ -1309,6 +1322,16 @@
     appends makes.
   experimental: true
 
+- key: ingest.throttled_publish_interval_ms
+  type: number
+  default: "4000"
+  description: |
+    While automatic maintenance of a table is far behind (hard pressure), its journaled rows
+    are committed once the oldest has waited this long, in milliseconds, or once 128 MiB of
+    them wait (`ingest.publish_bytes` if that is more): fewer, larger commits make fewer files
+    to merge, and rows still become visible within this time.
+  experimental: true
+
 - key: ingest.max_commits_per_second
   type: number
   default: "100"
@@ -1349,7 +1372,7 @@
 
 - key: ingest.shutdown_timeout_secs
   type: number
-  default: "30"
+  default: "5"
   description: |
     How long a stopping server takes to commit the rows its journals hold, in seconds. Rows
     that are not committed by then stay in the journal and are committed after the next start.

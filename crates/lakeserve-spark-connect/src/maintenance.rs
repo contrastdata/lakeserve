@@ -82,6 +82,7 @@ impl PublishGate for Gate {
             Pressure::None => lakeserve_ingest::Pressure::None,
             Pressure::Soft => lakeserve_ingest::Pressure::Soft,
             Pressure::Hard => lakeserve_ingest::Pressure::Hard,
+            Pressure::Stop => lakeserve_ingest::Pressure::Stop,
         }
     }
 }
@@ -164,6 +165,7 @@ pub(crate) fn maintenance_config(settings: &MaintenanceSettings) -> MaintenanceC
         },
         scheduler: SchedulerConfig {
             max_concurrent_jobs: settings.max_concurrent_jobs,
+            side_passes: settings.side_passes,
             sweep_interval: Duration::from_millis(settings.sweep_interval_ms),
             idle_recheck_interval: Duration::from_secs(settings.idle_recheck_interval_secs),
             min_check_interval: Duration::from_millis(settings.min_check_interval_ms),
@@ -351,6 +353,16 @@ impl MaintenanceService {
                 "hard_pressure_raised",
                 "Times a table's debt passed a hard threshold.",
                 metrics.hard_pressure_raised,
+            ),
+            (
+                "stop_pressure_raised",
+                "Times a table's debt passed a hard threshold many times over, which stops ingest.",
+                metrics.stop_pressure_raised,
+            ),
+            (
+                "side_actions_started",
+                "Merges of small files started beside a running action of the same table.",
+                metrics.side_actions_started,
             ),
         ]
     }

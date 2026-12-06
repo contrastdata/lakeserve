@@ -142,7 +142,7 @@ async fn a_publication_takes_whole_appends_up_to_its_byte_limit() {
     env.config.max_publish_bytes = 4500;
     env.config.publish_bytes = 4500;
     let table = env.table("t");
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     for i in 0..6 {
         ingest
@@ -473,7 +473,7 @@ async fn shutdown_leaves_what_it_cannot_publish_to_the_next_start() {
     env.config.shutdown_timeout = Duration::from_secs(5);
     let paused = env.table("paused");
     let failing = env.table("failing");
-    env.gate.set(&paused, Pressure::Hard);
+    env.gate.set(&paused, Pressure::Stop);
     let ingest = env.start().await;
     ingest.append(&paused, vec![rows(0..3, 8)]).await.unwrap();
     ingest
@@ -556,7 +556,7 @@ async fn waiting_for_a_sequence_that_was_never_given_is_an_error() {
 async fn a_waiter_is_released_when_the_service_stops() {
     let env = Env::new(15);
     let table = env.table("t");
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = Arc::new(env.start().await);
     ingest.append(&table, vec![rows(0..1, 8)]).await.unwrap();
     let waiter = {
@@ -621,7 +621,7 @@ async fn a_table_whose_recovery_fails_says_so_and_keeps_trying() {
 async fn a_dropped_table_is_reported_until_its_journal_is_discarded() {
     let env = Env::new(18);
     let table = env.table("t");
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     ingest.append(&table, vec![rows(0..2, 8)]).await.unwrap();
     ingest.shutdown().await;
@@ -650,7 +650,7 @@ async fn a_dropped_table_is_reported_until_its_journal_is_discarded() {
 async fn discarding_a_live_journal_counts_the_rows_it_drops() {
     let env = Env::new(19);
     let table = env.table("t");
-    env.gate.set(&table, Pressure::Hard);
+    env.gate.set(&table, Pressure::Stop);
     let ingest = env.start().await;
     ingest.append(&table, vec![rows(0..2, 8)]).await.unwrap();
     ingest.append(&table, vec![rows(2..5, 8)]).await.unwrap();

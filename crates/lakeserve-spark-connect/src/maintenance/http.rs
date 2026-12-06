@@ -123,6 +123,7 @@ fn run_json(service: &MaintenanceService, table: &TableStatus, run: &RunRecord) 
         "started_at_ms": run.started_at_ms,
         "duration_ms": u64::try_from(run.duration.as_millis()).unwrap_or(u64::MAX),
         "result": result,
+        "side": run.side,
         "outcome": outcome.map(outcome_json),
         "error": error,
     })
@@ -163,6 +164,7 @@ fn table_json(service: &MaintenanceService, table: &TableStatus) -> Value {
         "counters": {
             "state_reads": counters.state_reads,
             "actions": counters.actions,
+            "side_actions": counters.side_actions,
             "conflicts": counters.conflicts,
             "failures": counters.failures,
             "stalls": counters.stalls,

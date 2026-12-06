@@ -38,6 +38,8 @@ metrics! {
     table_list_failures,
     /// Actions started.
     actions_started,
+    /// Of those, L0 passes started beside a table's running action.
+    side_actions_started,
     /// Actions that committed.
     actions_succeeded,
     /// Actions that failed, conflicts aside.
@@ -66,6 +68,8 @@ metrics! {
     notified_bytes,
     /// Times a table's pressure rose to hard.
     hard_pressure_raised,
+    /// Times a table's pressure rose to stop.
+    stop_pressure_raised,
 }
 
 impl Metrics {
@@ -110,6 +114,8 @@ pub struct RunRecord {
     pub started_at_ms: i64,
     pub duration: Duration,
     pub result: RunResult,
+    /// Whether it ran beside another action of the table.
+    pub side: bool,
 }
 
 /// Counters of one table since the scheduler started.
@@ -117,6 +123,8 @@ pub struct RunRecord {
 pub struct TableCounters {
     pub state_reads: u64,
     pub actions: u64,
+    /// Of those, L0 passes beside another action.
+    pub side_actions: u64,
     pub conflicts: u64,
     pub failures: u64,
     pub stalls: u64,

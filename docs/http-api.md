@@ -153,6 +153,7 @@ is off. A table gets its journal with the first request that names it.
 | `buffered_rows`, `buffered_bytes` | integer | Rows, and bytes of their Arrow encoding, taken and not yet committed. | Experimental |
 | `memory_bytes` | integer | Bytes of those held in memory. | Experimental |
 | `journal_bytes`, `journal_segments` | integer | The journal's files on disk. | Experimental |
+| `throttled` | boolean | Table maintenance is far behind: publication commits less often, in larger commits. | Experimental |
 | `paused` | boolean | Publication waits for table maintenance to catch up. | Experimental |
 | `stalled` | boolean | Publication is stopped until someone acts; `last_error` says why. | Experimental |
 | `last_error` | string or `null` | The last failure of a publication or of reading the journal. | Experimental |
