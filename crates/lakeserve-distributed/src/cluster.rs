@@ -19,6 +19,7 @@ use crate::load::{Running, WorkerLoad};
 use crate::options::{OptionChanges, changed_options, default_entries};
 use crate::placements::Placements;
 use crate::reports::Reports;
+use crate::shedding::{Shares, Shedding};
 
 /// The coordinator's handle on the cluster; cheap to clone.
 #[derive(Clone)]
@@ -35,6 +36,8 @@ struct State {
     instance: String,
     next_query: AtomicU64,
     load: Arc<WorkerLoad>,
+    /// Which workers shed, across this coordinator's queries.
+    shedding: Shedding,
     /// What the workers' stages observe, for the coordinator's history, if it keeps one.
     reports: Option<Arc<Reports>>,
     /// What the stages of queries that run for EXPLAIN ANALYZE measured.
@@ -98,6 +101,7 @@ impl Cluster {
             instance: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
             next_query: AtomicU64::new(1),
             load: Arc::default(),
+            shedding: Shedding::default(),
             reports,
             metrics,
             placements,
@@ -136,18 +140,41 @@ impl Cluster {
         &self.0.load
     }
 
+    /// The share each worker takes of work placed on the workers now, from how busy their CPUs
+    /// last reported being, among the workers that run this coordinator's build.
+    pub(crate) fn shares(&self) -> Shares {
+        let fingerprint = crate::fingerprint::build_fingerprint();
+        let members: Vec<WorkerInfo> = self
+            .membership()
+            .workers
+            .iter()
+            .filter(|w| w.build_fingerprint == fingerprint)
+            .cloned()
+            .collect();
+        self.0
+            .shedding
+            .shares(&members, &self.0.coordinator.routing(), Instant::now())
+    }
+
+    /// Starts a single-worker query on the first worker of `ranking` with room for it (see
+    /// [`WorkerLoad::start_single`]), those that keep builds it needs first; with `load_aware`,
+    /// a worker whose host stays much busier than the others' has room for fewer.
     pub(crate) fn start_single(
         &self,
         ranking: &[(String, u64)],
         builds: &[Vec<u8>],
         live: &[WorkerInfo],
+        load_aware: bool,
     ) -> Option<(String, Running)> {
-        let reports =
-            if live.len() > 1 && (!builds.is_empty() || live.iter().any(|w| w.coordinators > 1)) {
-                self.0.coordinator.routing()
-            } else {
-                HashMap::new()
-            };
+        let reports = if live.len() > 1
+            && (load_aware || !builds.is_empty() || live.iter().any(|w| w.coordinators > 1))
+        {
+            self.0.coordinator.routing()
+        } else {
+            HashMap::new()
+        };
+        let now = Instant::now();
+        let shares = load_aware.then(|| self.shares().of(live)).flatten();
         if builds.is_empty()
             || reports
                 .values()
@@ -157,7 +184,8 @@ impl Cluster {
                 ranking.iter().map(|(id, _)| id),
                 live,
                 &reports,
-                Instant::now(),
+                shares.as_deref(),
+                now,
             );
         }
         let needed: std::collections::HashSet<_> = builds
@@ -175,7 +203,8 @@ impl Cluster {
             ranked.into_iter().map(|(id, _)| id),
             live,
             &reports,
-            Instant::now(),
+            shares.as_deref(),
+            now,
         )
     }
 

@@ -53,6 +53,38 @@ pub(crate) fn ranked_workers(workers: &[WorkerInfo], path: &str, range: u64) -> 
     ranked.into_iter().map(|(_, i)| i).collect()
 }
 
+/// The workers in order of preference for a range, each worker's rendezvous score scaled by its
+/// weight in `weights`: weighted rendezvous hashing, where a worker of weight `w` owns a range
+/// that its score `-ln(u) / w` is the least of, `u` its hash as a fraction. A worker whose weight
+/// falls owns a subset of the ranges it owned before, whatever the query, and each range it no
+/// longer owns goes to the worker that came next for that range, as if it were unweighted. With
+/// every weight equal, the order is [`ranked_workers`]'.
+pub(crate) fn weighted_ranked_workers(
+    workers: &[WorkerInfo],
+    path: &str,
+    range: u64,
+    weights: &[f64],
+) -> Vec<usize> {
+    let mut ranked: Vec<(f64, u64, usize)> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let hash = score(&w.id, path, range);
+            // The hash as a fraction in (0, 1].
+            let fraction = (hash as f64 + 1.0) / (u64::MAX as f64 + 1.0);
+            let weight = weights
+                .get(i)
+                .copied()
+                .unwrap_or(1.0)
+                .max(f64::MIN_POSITIVE);
+            (-fraction.ln() / weight, hash, i)
+        })
+        .collect();
+    // The least scaled score first; equal ones, as among equal weights, by the larger hash.
+    ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+    ranked.into_iter().map(|(_, _, i)| i).collect()
+}
+
 /// Rank a whole task by the bytes whose preferred range owner is each worker. The largest
 /// range breaks ties, retaining the original ranking for single-file lookups and retries.
 pub(super) fn by_owned_bytes<'a>(

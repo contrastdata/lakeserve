@@ -136,6 +136,22 @@ config_namespace! {
         pub costed_join_exchange_bytes: u64, default = 0
         /// The partitions a worker scans its share of a stage's files in, per core.
         pub scan_partitions_per_core: usize, default = 4
+        /// Whether a stage whose scans are split between the workers gives a smaller share of
+        /// their bytes to a worker whose CPU has stayed much busier than the workers' median, as
+        /// the workers report it: three quarters, half or a quarter of its cores' share, giving
+        /// up the same ranges whatever the query. Stages that write, that fit one worker, or that
+        /// split into few ranges are placed by cores alone.
+        pub fanout_load_aware: bool, default = true
+        /// How far over its share of a stage's split bytes a worker may be given the ranges that
+        /// it caches before ranges go to the next worker of their ranking, at least 1. Higher
+        /// keeps more ranges with the worker that caches them; lower balances the workers more
+        /// evenly.
+        pub fanout_load_bound: f64, default = 1.25
+        /// Whether a query that runs whole on one worker gives a worker whose host stays much
+        /// busier than the others' fewer of such queries before they go to the next worker of
+        /// their ranking: as many fewer as the share of fan-out stages it takes
+        /// (`fanout_load_aware`).
+        pub single_load_aware: bool, default = true
         /// The bytes that the streams of a Parquet scan reading through the block cache keep in
         /// flight between them, in the files, or file ranges, that each plans ahead of the one
         /// it reads: as many as hold its share, at least the block cache's

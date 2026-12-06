@@ -51,6 +51,10 @@ pub struct Placements {
     workers_partial: AtomicU64,
     stripped_filters: AtomicU64,
     unplaced: [AtomicU64; 5],
+    fanout_owner_bytes: AtomicU64,
+    fanout_other_bytes: AtomicU64,
+    fanout_stages: AtomicU64,
+    fanout_shed_stages: AtomicU64,
 }
 
 /// What [`Placements`] counted.
@@ -65,9 +69,31 @@ pub struct PlacementCounts {
     pub stripped_filters: u64,
     /// Queries that ran whole on the coordinator, by why.
     pub unplaced: [(Unplaced, u64); 5],
+    /// The split bytes of stages whose scans the workers split that went to the worker their
+    /// range prefers when no worker is loaded, which caches it.
+    pub fanout_owner_bytes: u64,
+    /// The split bytes of such stages that went to another worker: within their bound, or away
+    /// from a loaded worker.
+    pub fanout_other_bytes: u64,
+    /// The stages whose scans the workers split.
+    pub fanout_stages: u64,
+    /// Those of them that a shedding worker took less of.
+    pub fanout_shed_stages: u64,
 }
 
 impl Placements {
+    /// Counts the stages whose scans' splits a query that runs placed on the workers.
+    pub(crate) fn fanout(&self, stats: crate::planner::FanoutStats) {
+        self.fanout_owner_bytes
+            .fetch_add(stats.placed.owner, Ordering::Relaxed);
+        self.fanout_other_bytes
+            .fetch_add(stats.placed.other, Ordering::Relaxed);
+        self.fanout_stages
+            .fetch_add(stats.stages, Ordering::Relaxed);
+        self.fanout_shed_stages
+            .fetch_add(stats.shed, Ordering::Relaxed);
+    }
+
     /// Counts a query placed on the workers.
     pub(crate) fn placed(&self, summary: &PlacementSummary) {
         let counter = match summary.full() {
@@ -91,6 +117,10 @@ impl Placements {
             stripped_filters: self.stripped_filters.load(Ordering::Relaxed),
             unplaced: Unplaced::ALL
                 .map(|why| (why, self.unplaced[why as usize].load(Ordering::Relaxed))),
+            fanout_owner_bytes: self.fanout_owner_bytes.load(Ordering::Relaxed),
+            fanout_other_bytes: self.fanout_other_bytes.load(Ordering::Relaxed),
+            fanout_stages: self.fanout_stages.load(Ordering::Relaxed),
+            fanout_shed_stages: self.fanout_shed_stages.load(Ordering::Relaxed),
         }
     }
 }

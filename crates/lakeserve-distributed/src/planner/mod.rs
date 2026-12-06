@@ -62,6 +62,7 @@ use lakeserve_mesh::proto::FileTable;
 use self::exchange_unions::ExchangeUnionBranches;
 use self::join_distribution::exchange_bytes;
 use self::partition_collected_joins::PartitionCollectedJoins;
+pub(crate) use self::placement::FanoutStats;
 use self::placement::planned_files;
 pub(crate) use self::qualify::{
     Effects, JoinPruned, Reason, WhyNot, effects, mark_evaluated_build, replicated_build_bytes,
@@ -391,6 +392,7 @@ pub(crate) fn distribute(
         plan
     };
     // Partitioned joins are an improvement the plan can do without, should they not be placed.
+    // Each cut tried places its split stages; only the one that runs counts them.
     let mut placed = None;
     if planner.shuffle_partitions.is_some() {
         let rewritten = PartitionCollectedJoins::new(
@@ -399,28 +401,36 @@ pub(crate) fn distribute(
         )
         .optimize(Arc::clone(&root), config)?;
         if !Arc::ptr_eq(&rewritten, &root)
-            && let Some(cut) = planner.cut_checked(Arc::clone(&rewritten), config)?
+            && let (Some(cut), stats) =
+                planner.counting(|p| p.cut_checked(Arc::clone(&rewritten), config))?
         {
-            placed = Some((rewritten, cut));
+            placed = Some((rewritten, cut, stats));
         }
     }
     let placed = match placed {
         Some(placed) => Some(placed),
-        None => planner
-            .cut_checked(Arc::clone(&root), config)?
-            .map(|cut| (Arc::clone(&root), cut)),
+        None => match planner.counting(|p| p.cut_checked(Arc::clone(&root), config))? {
+            (Some(cut), stats) => Some((Arc::clone(&root), cut, stats)),
+            (None, _) => None,
+        },
     };
     if planner.shuffle_partitions.is_some() {
         let (planned, cut) = match &placed {
-            Some((planned, cut)) => (planned, Some(cut)),
+            Some((planned, cut, _)) => (planned, Some(cut)),
             None => (&root, None),
         };
-        if let Some((rewritten, cut)) = planner.exchanged_unions(planned, cut, config)? {
+        if let (Some((rewritten, cut)), stats) =
+            planner.counting(|p| p.exchanged_unions(planned, cut, config))?
+        {
+            cluster.placements().fanout(stats);
             return Distributed::placed(&rewritten, cut, fan_out);
         }
     }
     match placed {
-        Some((planned, cut)) => Distributed::placed(&planned, cut, fan_out),
+        Some((planned, cut, stats)) => {
+            cluster.placements().fanout(stats);
+            Distributed::placed(&planned, cut, fan_out)
+        }
         None => Ok(Distributed::Unplaced(
             Unplaced::NotStaged,
             planner.refusal.into_inner(),
@@ -725,6 +735,13 @@ struct StagePlanner<'a> {
     build_session: Option<&'a SessionConfig>,
     /// Why the last part of the plan tried as a stage did not qualify.
     refusal: RefCell<Option<WhyNot>>,
+    /// The workers' shares of split stages ([`Shares`]), taken once for the query so that its
+    /// stages agree; `None` if they are placed by cores alone.
+    ///
+    /// [`Shares`]: crate::shedding::Shares
+    shares: Option<Vec<f64>>,
+    /// What placing split stages did since it was last taken: one cut's worth.
+    fanout_stats: RefCell<FanoutStats>,
 }
 
 /// A plan with its unions' branches exchanged, and that plan as cut.
@@ -746,6 +763,9 @@ impl<'a> StagePlanner<'a> {
         let shuffle_partitions = (workers.len() > 1
             && workers.iter().all(|w| !w.address.is_empty()))
         .then(|| workers.iter().map(|w| w.cores as usize).sum());
+        let shares = (options.fanout_load_aware && workers.len() > 1)
+            .then(|| query.cluster.shares().of(workers))
+            .flatten();
         Self {
             query,
             workers,
@@ -755,7 +775,19 @@ impl<'a> StagePlanner<'a> {
             reuse: None,
             build_session: None,
             refusal: RefCell::new(None),
+            shares,
+            fanout_stats: RefCell::default(),
         }
+    }
+
+    /// What `cut` returns, with what placing the split stages of that cut did.
+    fn counting<T>(
+        &mut self,
+        cut: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, FanoutStats)> {
+        self.fanout_stats.take();
+        let cut = cut(self)?;
+        Ok((cut, self.fanout_stats.take()))
     }
 
     /// The plan with its stages cut out, or `None` if nothing qualifies or the cut plan no
@@ -1088,7 +1120,10 @@ impl<'a> StagePlanner<'a> {
         let Some(encoded) = encode_stage(Arc::clone(&root), self.build_session)? else {
             return Ok(None);
         };
-        let placement = Placement::Balanced { ranking };
+        let placement = Placement::Balanced {
+            ranking,
+            load_aware: self.options.single_load_aware,
+        };
         let task = StageTask {
             splits: ranges,
             bytes: scans.bytes,

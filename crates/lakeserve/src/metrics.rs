@@ -811,6 +811,27 @@ fn render_placements(out: &mut String, placements: &Placements) {
          lakeserve_stripped_dynamic_filters_total {}",
         counts.stripped_filters
     );
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_fanout_placed_bytes_total Split bytes of the stages whose scans the \
+         workers split, by whether each went to the worker its range prefers when no worker is \
+         loaded, which caches it (owner), or to another (other).\n\
+         # TYPE lakeserve_fanout_placed_bytes_total counter\n\
+         lakeserve_fanout_placed_bytes_total{{worker=\"owner\"}} {}\n\
+         lakeserve_fanout_placed_bytes_total{{worker=\"other\"}} {}\n\
+         # HELP lakeserve_fanout_stages_total Stages whose scans the workers split, by whether \
+         a worker whose CPU stayed much busier than the others' took less of them (shed) or \
+         cores alone placed them (cores).\n\
+         # TYPE lakeserve_fanout_stages_total counter\n\
+         lakeserve_fanout_stages_total{{placement=\"shed\"}} {}\n\
+         lakeserve_fanout_stages_total{{placement=\"cores\"}} {}",
+        counts.fanout_owner_bytes,
+        counts.fanout_other_bytes,
+        counts.fanout_shed_stages,
+        counts
+            .fanout_stages
+            .saturating_sub(counts.fanout_shed_stages),
+    );
 }
 
 fn render_queries(out: &mut String, queries: &QueryCounters) {
@@ -928,6 +949,10 @@ mod placement_tests {
                 "lakeserve_query_placements_total{placement=\"coordinator\",reason=\"no_files\"} 0",
                 "lakeserve_query_placements_total{placement=\"coordinator\",reason=\"not_staged\"} 0",
                 "lakeserve_stripped_dynamic_filters_total 0",
+                "lakeserve_fanout_placed_bytes_total{worker=\"owner\"} 0",
+                "lakeserve_fanout_placed_bytes_total{worker=\"other\"} 0",
+                "lakeserve_fanout_stages_total{placement=\"shed\"} 0",
+                "lakeserve_fanout_stages_total{placement=\"cores\"} 0",
             ]
         );
     }

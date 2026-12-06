@@ -35,7 +35,9 @@ Visit in this order.
 - Passes before placement: `runner/join_pruning.rs` with `shared_build.rs`,
   `runner/group_limits.rs` with `key_outcomes.rs`, `runner/ranked_distinct/`.
 - Running a query: `runner/rerun.rs`, `runner/background.rs`, `priority.rs`, `query.rs`
-  (`QueryEnd`), `load.rs` (single-worker placement with bounded loads), `cluster.rs`, `peers.rs`.
+  (`QueryEnd`), `load.rs` (single-worker placement with bounded loads), `shedding.rs` (workers
+  whose CPU stays much busier take a smaller share; the CPU comes from `worker/cpu.rs` in each
+  worker's routing report), `cluster.rs`, `peers.rs`.
 - Preparation steps: `parts/`, `large_scans.rs`, `spilling.rs`, `orderings.rs`,
   `repeated_reads.rs`; and `resize.rs` for plans that fall back to the coordinator.
 - Observation: `history.rs`, `reports.rs`, `analyze.rs` (EXPLAIN ANALYZE), `placements.rs`.

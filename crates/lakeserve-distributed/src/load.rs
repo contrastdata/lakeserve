@@ -103,20 +103,34 @@ impl WorkerLoad {
     /// is this coordinator's reserved share of its cores. With one, the floor is all of its cores
     /// while this coordinator runs fewer queries there than its reserved share, or than it ran
     /// when it read the report plus its share of the cores the report left idle. `now` opens the
-    /// claims on reports read for the first time.
+    /// claims on reports read for the first time. A worker with a share below 1 in `shares`, in
+    /// the order of `live` ([`Shares`]), counts as that share of its cores.
+    ///
+    /// [`Shares`]: crate::shedding::Shares
     pub(crate) fn start_single<'a>(
         self: &Arc<Self>,
         ranking: impl IntoIterator<Item = &'a String>,
         live: &[WorkerInfo],
         reports: &HashMap<String, RoutingReport>,
+        shares: Option<&[f64]>,
         now: Instant,
     ) -> Option<(String, Running)> {
+        let share = |worker: &WorkerInfo| {
+            shares
+                .and_then(|shares| {
+                    let i = live.iter().position(|w| w.id == worker.id)?;
+                    shares.get(i).copied()
+                })
+                .unwrap_or(1.0)
+        };
         let candidates: Vec<&WorkerInfo> = ranking
             .into_iter()
             .filter_map(|id| live.iter().find(|w| &w.id == id))
             .collect();
         let mut counts = self.counts();
-        let Counts { running, claims } = &mut *counts;
+        let Counts {
+            running, claims, ..
+        } = &mut *counts;
         claims.retain(|id, claim| {
             reports.get(id).is_some_and(|report| {
                 report.received == claim.report || report.received < claim.opened + REPORT_GAP
@@ -129,12 +143,16 @@ impl WorkerLoad {
                     .get(&worker.id)
                     .map_or(0, |report| report.routing.other_running as usize)
         };
+        // A loaded worker's cores, as many as it has room for.
+        let cores_of = |worker: &WorkerInfo| {
+            ((f64::from(worker.cores) * share(worker)).ceil() as usize).max(1)
+        };
         let total = candidates.iter().copied().map(load).sum::<usize>() + 1;
-        let total_cores: usize = candidates.iter().map(|w| w.cores as usize).sum();
+        let total_cores: usize = candidates.iter().copied().map(cores_of).sum();
         let mut chosen = None;
         for worker in candidates {
-            let cores = worker.cores as usize;
-            let reserved = (worker.cores / worker.coordinators).max(1) as usize;
+            let cores = cores_of(worker);
+            let reserved = (cores / worker.coordinators as usize).max(1);
             let floor = match reports.get(&worker.id) {
                 Some(report) if worker.coordinators > 1 => {
                     let claim = claims.entry(worker.id.clone()).or_insert_with(|| Claim {
@@ -252,8 +270,9 @@ mod tests {
             for _ in 0..coordinators {
                 let load = Arc::new(WorkerLoad::default());
                 for _ in 0..cores {
-                    let (worker, running) =
-                        load.start_single(&ranking, &live, &reports, now).unwrap();
+                    let (worker, running) = load
+                        .start_single(&ranking, &live, &reports, None, now)
+                        .unwrap();
                     on_a += usize::from(worker == "a");
                     held.push(running);
                 }
@@ -278,7 +297,9 @@ mod tests {
         let start = Instant::now();
         // Places queries until one goes elsewhere.
         let fill = |reports: &HashMap<String, RoutingReport>, now, held: &mut Vec<Running>| loop {
-            let (worker, running) = load.start_single(&ranking, &live, reports, now).unwrap();
+            let (worker, running) = load
+                .start_single(&ranking, &live, reports, None, now)
+                .unwrap();
             if worker != "a" {
                 return;
             }
@@ -306,7 +327,7 @@ mod tests {
         assert_eq!(on_a, [4, 6, 7, 8, 8]);
         // A claim ends with the reports: without one the reservation applies.
         let (worker, _running) = load
-            .start_single(&ranking, &live, &HashMap::new(), Instant::now())
+            .start_single(&ranking, &live, &HashMap::new(), None, Instant::now())
             .unwrap();
         assert_eq!(worker, "b");
         assert!(load.counts().claims.is_empty());
@@ -325,7 +346,8 @@ mod tests {
             ])
         };
         let place = |reports: &HashMap<String, RoutingReport>, now| {
-            load.start_single(&ranking, &live, reports, now).unwrap()
+            load.start_single(&ranking, &live, reports, None, now)
+                .unwrap()
         };
         let mut held: Vec<_> = (0..4).map(|_| place(&reports(start), start)).collect();
         assert!(held.iter().all(|(worker, _)| worker == "a"));
@@ -352,14 +374,14 @@ mod tests {
         let mut queries = vec![];
         for _ in 0..4 {
             let (worker, running) = load
-                .start_single(&ranking, &live, &HashMap::new(), Instant::now())
+                .start_single(&ranking, &live, &HashMap::new(), None, Instant::now())
                 .unwrap();
             assert_eq!(worker, "c");
             queries.push(running);
         }
         // The fifth exceeds c's cores and, with 5 running over 16 cores, its share x 1.25 = 2.
         let (worker, running) = load
-            .start_single(&ranking, &live, &HashMap::new(), Instant::now())
+            .start_single(&ranking, &live, &HashMap::new(), None, Instant::now())
             .unwrap();
         assert_eq!(worker, "a");
         queries.push(running);
@@ -367,7 +389,7 @@ mod tests {
         let fanout: Vec<_> = ["a", "b", "d"].iter().map(|w| load.start(w, 4)).collect();
         // 17 running and 1 more over 16 cores: c's share x 1.25 = ceil(5.6) = 6 > 4.
         assert_eq!(
-            load.start_single(&ranking, &live, &HashMap::new(), Instant::now())
+            load.start_single(&ranking, &live, &HashMap::new(), None, Instant::now())
                 .unwrap()
                 .0,
             "c"
@@ -388,13 +410,13 @@ mod tests {
         // Four coordinators share c's eight cores: this one sends it two queries.
         let held: Vec<_> = (0..2)
             .map(|_| {
-                load.start_single(&ranking, &live, &HashMap::new(), Instant::now())
+                load.start_single(&ranking, &live, &HashMap::new(), None, Instant::now())
                     .unwrap()
             })
             .collect();
         assert!(held.iter().all(|(worker, _)| worker == "c"));
         assert_eq!(
-            load.start_single(&ranking, &live, &HashMap::new(), Instant::now())
+            load.start_single(&ranking, &live, &HashMap::new(), None, Instant::now())
                 .unwrap()
                 .0,
             "a"
@@ -408,13 +430,13 @@ mod tests {
         let reports = HashMap::from([("a".into(), report(4, Instant::now()))]);
         let load = Arc::new(WorkerLoad::default());
         assert_eq!(
-            load.start_single(&ranking, &live, &reports, Instant::now())
+            load.start_single(&ranking, &live, &reports, None, Instant::now())
                 .unwrap()
                 .0,
             "b"
         );
         assert_eq!(
-            load.start_single(&ranking, &live, &HashMap::new(), Instant::now())
+            load.start_single(&ranking, &live, &HashMap::new(), None, Instant::now())
                 .unwrap()
                 .0,
             "a"
@@ -434,15 +456,34 @@ mod tests {
         let ranking = ids(&["gone", "b"]);
         let live = [worker("b", 8)];
         assert_eq!(
-            load.start_single(&ranking, &live, &HashMap::new(), Instant::now())
+            load.start_single(&ranking, &live, &HashMap::new(), None, Instant::now())
                 .unwrap()
                 .0,
             "b"
         );
         assert!(
-            load.start_single(&ranking, &[], &HashMap::new(), Instant::now())
+            load.start_single(&ranking, &[], &HashMap::new(), None, Instant::now())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_shedding_worker_has_room_for_fewer_single_worker_queries() {
+        let live = [worker("a", 16), worker("b", 16)];
+        let ranking = ids(&["a", "b"]);
+        let placed_on_a = |shares: Option<&[f64]>| {
+            let load = Arc::new(WorkerLoad::default());
+            let held: Vec<_> = (0..16)
+                .map(|_| {
+                    load.start_single(&ranking, &live, &HashMap::new(), shares, Instant::now())
+                        .unwrap()
+                })
+                .collect();
+            held.iter().filter(|(w, _)| w == "a").count()
+        };
+        assert_eq!(placed_on_a(None), 16);
+        assert_eq!(placed_on_a(Some(&[0.5, 1.0])), 8);
+        assert_eq!(placed_on_a(Some(&[0.75, 1.0])), 12);
     }
 
     #[tokio::test(start_paused = true)]
