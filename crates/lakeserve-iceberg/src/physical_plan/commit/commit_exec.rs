@@ -54,7 +54,7 @@ use crate::operations::bootstrap::{
     NewTableMetadataStyle, PersistStrategy, bootstrap_first_snapshot,
     bootstrap_new_table_with_style, prepare_bootstrap_snapshot, publish_staged_snapshot,
 };
-use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy};
+use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy, commit_turn};
 use crate::operations::dangling_deletes::dangling_delete_files;
 use crate::operations::helpers::{SchemaFor, check_schema_format_version};
 use crate::operations::metadata_commit::{
@@ -1344,6 +1344,7 @@ impl ExecutionPlan for IcebergCommitExec {
             // tell whether an earlier request of it took effect.
             let mut last_outcome_unknown = false;
             loop {
+                let _turn = commit_turn(table_url.as_str()).await;
                 let first_attempt = attempts.is_none();
                 let previous_outcome_unknown = std::mem::take(&mut last_outcome_unknown);
                 let read = async {

@@ -532,6 +532,14 @@ impl Table {
             > config.max_journal_bytes
         {
             BusyReason::JournalFull
+        } else if !paused
+            && shared.publish_error.is_none()
+            && shared
+                .queue
+                .front()
+                .is_some_and(|oldest| oldest.since.elapsed() > config.publish_lag_bound())
+        {
+            BusyReason::Behind
         } else if shared.queued_bytes + bytes > config.max_buffered_bytes / 2 {
             BusyReason::MemoryFull
         } else {
@@ -542,7 +550,7 @@ impl Table {
         let retry_after = match reason {
             BusyReason::MemoryFull => MEMORY_RETRY,
             BusyReason::JournalFull if paused => PAUSED_RETRY,
-            BusyReason::JournalFull => shared
+            BusyReason::JournalFull | BusyReason::Behind => shared
                 .backoff
                 .unwrap_or(config.publish_age.max(config.min_commit_interval))
                 .max(MEMORY_RETRY),

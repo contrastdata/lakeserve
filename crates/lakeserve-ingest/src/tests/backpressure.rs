@@ -138,6 +138,69 @@ async fn a_full_journal_behind_a_failing_engine_suggests_the_publishers_delay() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn appends_are_refused_once_the_oldest_waited_the_longest_publication_lag() {
+    // A table that publishes, but slower than appends come.
+    let env = Env::new(53);
+    let table = env.table("t");
+    let stopped = env.table("s");
+    env.gate.set(&stopped, Pressure::Stop);
+    let lag = env.config.max_publish_lag;
+    let ingest = env.start().await;
+    env.sink.set_delay(Duration::from_secs(10));
+    let mut accepted = 0;
+    let refused = loop {
+        match ingest
+            .append(&table, vec![rows(accepted..accepted + 1, 100)])
+            .await
+        {
+            Ok(_) => accepted += 1,
+            Err(error) => break error,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert!(
+        matches!(
+            &refused,
+            IngestError::Busy {
+                reason: BusyReason::Behind,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert_eq!(refused.retry_after(), Some(Duration::from_secs(1)));
+    // The first append waited a little longer than the bound when one more was refused.
+    let waited = Duration::from_millis(500) * u32::try_from(accepted).unwrap();
+    assert!(
+        waited > lag && waited <= lag + Duration::from_millis(500),
+        "{waited:?}"
+    );
+    assert_eq!(
+        status_of(&ingest, &table).accepted_sequence,
+        accepted as u64
+    );
+
+    // A table whose publication stop pressure pauses takes appends as long as its journal can.
+    for id in 0..(2 * accepted) {
+        ingest
+            .append(&stopped, vec![rows(id..id + 1, 100)])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    env.sink.set_delay(Duration::ZERO);
+    ingest
+        .wait_published(&table, accepted as u64)
+        .await
+        .unwrap();
+    ingest
+        .append(&table, vec![rows(accepted..accepted + 1, 100)])
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn frames_past_the_memory_limit_are_read_back_from_the_journal() {
     let mut env = Env::new(53);
     env.config.max_append_bytes = 4 << 10;

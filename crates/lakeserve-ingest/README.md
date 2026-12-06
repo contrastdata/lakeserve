@@ -134,6 +134,11 @@ state, and an append is a compare-and-set from `after` to `through`.
 - Past `max_journal_bytes` of unpublished frames, appends fail with `IngestError::Busy`
   (`JournalFull`) and a delay to retry after: 5 s while paused, otherwise the publisher's
   current wait.
+- While the table publishes (not paused, and publication does not fail), an append fails with
+  `Busy` (`Behind`) once the oldest unpublished frame has waited longer than `max_publish_lag`
+  (6 s), with the same delay to retry after as `JournalFull`. A saturated table would
+  otherwise fill its journal, and what queries see would fall as far behind as
+  `max_journal_bytes` takes to publish.
 - `max_buffered_bytes` bounds the encoded batches in memory, in two halves. Appends that wait
   for the disk take one: past it, appends fail with `Busy` (`MemoryFull`). Journaled frames
   kept for publication take the other: past it, a frame's payload is dropped from memory and

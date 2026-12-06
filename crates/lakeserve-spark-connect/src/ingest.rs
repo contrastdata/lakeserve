@@ -132,6 +132,7 @@ fn journal_config(settings: &IngestSettings, directory: &str) -> IngestConfig {
         .min(settings.max_buffered_bytes / 2)
         .max(1);
     config.max_buffered_bytes = settings.max_buffered_bytes;
+    config.max_publish_lag = Duration::from_millis(settings.max_publish_lag_ms);
     config.shutdown_timeout = Duration::from_secs(settings.shutdown_timeout_secs);
     config
 }

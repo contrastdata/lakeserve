@@ -17,6 +17,8 @@ pub enum BusyReason {
     JournalFull,
     /// Appends that wait for the disk hold their share of `max_buffered_bytes`.
     MemoryFull,
+    /// The oldest frame that is not published yet waited longer than `max_publish_lag`.
+    Behind,
 }
 
 impl fmt::Display for BusyReason {
@@ -26,6 +28,7 @@ impl fmt::Display for BusyReason {
                 f.write_str("its journal is full of rows that wait for publication")
             }
             Self::MemoryFull => f.write_str("too many appends wait for the disk"),
+            Self::Behind => f.write_str("its rows wait longer than they may for publication"),
         }
     }
 }

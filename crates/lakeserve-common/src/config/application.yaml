@@ -1362,6 +1362,17 @@
     commit, past which rows are read back from the journal when they are committed.
   experimental: true
 
+- key: ingest.max_publish_lag_ms
+  type: number
+  default: "6000"
+  description: |
+    The longest a table's oldest uncommitted rows wait for their commit, in milliseconds,
+    before appends to the table get `429` until commits catch up, unless stop pressure pauses
+    its commits or they fail. It bounds how far behind queries are when appends come faster than they are
+    committed. At least `ingest.throttled_publish_interval_ms` plus
+    `ingest.publish_interval_ms`.
+  experimental: true
+
 - key: ingest.max_wait_ms
   type: number
   default: "30000"

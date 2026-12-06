@@ -1042,6 +1042,7 @@ pub struct IngestConfig {
     pub max_request_bytes: u64,
     pub max_journal_bytes: u64,
     pub max_buffered_bytes: u64,
+    pub max_publish_lag_ms: u64,
     pub max_wait_ms: u64,
     pub shutdown_timeout_secs: u64,
 }
@@ -1069,6 +1070,7 @@ impl IngestConfig {
             ("max_request_bytes", self.max_request_bytes),
             ("max_journal_bytes", self.max_journal_bytes),
             ("max_buffered_bytes", self.max_buffered_bytes),
+            ("max_publish_lag_ms", self.max_publish_lag_ms),
         ];
         if let Some((key, _)) = positive.iter().find(|(_, value)| *value == 0) {
             return Err(CommonError::invalid(format!(

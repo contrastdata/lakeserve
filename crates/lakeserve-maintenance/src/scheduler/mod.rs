@@ -830,6 +830,10 @@ impl Driver {
                         }
                     }
                     Err(error) if error.is_conflict() => {
+                        log::info!(
+                            "maintenance of {table} conflicted in {}: {error}",
+                            planned.action.procedure()
+                        );
                         Metrics::add(&metrics.conflicts, 1);
                         cell.counters.conflicts += 1;
                         cell.conflicts += 1;

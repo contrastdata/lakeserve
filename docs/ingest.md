@@ -82,9 +82,13 @@ takes longer than `max_wait_ms` (at most `ingest.max_wait_ms`), the answer is `2
 
 Limits are per table.
 
-- While a table's journal holds more than `ingest.max_journal_bytes` of uncommitted rows, or
+- While a table's journal holds more than `ingest.max_journal_bytes` of uncommitted rows, its
+  oldest uncommitted rows have waited longer than `ingest.max_publish_lag_ms` (6 seconds), or
   `ingest.max_buffered_bytes` cannot hold the requests that wait for the disk, requests for it
-  get `429` with `Retry-After`. Nothing of a refused request is taken.
+  get `429` with `Retry-After`. Nothing of a refused request is taken. The wait bound keeps
+  queries within seconds of what was acknowledged when requests come faster than commits;
+  while stop pressure pauses a table's commits, or its commits fail, only the journal's size
+  bounds it.
 - A body over `ingest.max_request_bytes` gets `413`. Send the rows in several requests.
 - All tables together make at most `ingest.max_commits_per_second` commits.
 - While [automatic table maintenance](maintenance.md#ingest) is far behind on a table (hard

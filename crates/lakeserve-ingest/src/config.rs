@@ -58,6 +58,12 @@ pub struct IngestConfig {
     /// as busy. The directory can hold one segment more: a segment is deleted when all of its
     /// frames are published and a later segment exists.
     pub max_journal_bytes: u64,
+    /// The longest an append waits for publication before more are refused as busy, while the
+    /// table publishes: not while stop pressure pauses publication or publication fails. A
+    /// saturated table otherwise fills its journal, and what queries see falls as far behind as
+    /// `max_journal_bytes` takes to publish. At least `throttled_publish_age` (or `publish_age`
+    /// if longer) plus `publish_age`.
+    pub max_publish_lag: Duration,
     /// The most bytes of encoded batches in memory: half for appends that wait for the disk,
     /// past which appends are refused as busy, and half for journaled frames kept for
     /// publication, past which frames are read back from the journal when they are published.
@@ -89,10 +95,17 @@ impl IngestConfig {
             retry_backoff_max: Duration::from_secs(30),
             max_journal_bytes: 4 << 30,
             max_buffered_bytes: 256 << 20,
+            max_publish_lag: Duration::from_secs(6),
             gate_poll_interval: Duration::from_millis(250),
             schema_max_age: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(5),
         }
+    }
+
+    /// `max_publish_lag`, or the longest a publication may wait to start, plus `publish_age`.
+    pub(crate) fn publish_lag_bound(&self) -> Duration {
+        self.max_publish_lag
+            .max(self.throttled_publish_age.max(self.publish_age) + self.publish_age)
     }
 
     pub fn validate(&self) -> Result<()> {

@@ -72,7 +72,8 @@ pub(crate) async fn plan_rewrite_data_files(
     options.lakehouse_table = write.lakehouse_table.clone();
     options.target_file_size_bytes = Some(write.target_file_size);
     options.rewrite_lineage = metadata.format_version == FormatVersion::V3;
-    options.batch_rows = batch_rows(session, &table_url, node.groups()).await;
+    let width = row_width(session, &table_url, node.groups()).await;
+    options.batch_rows = width.and_then(|width| batch_rows(session, width));
     options.share_memory_with_input = true;
     options.max_rows = Some(
         node.groups()
@@ -118,8 +119,8 @@ pub(crate) async fn plan_rewrite_data_files(
     // file at twice the size below which files are rewritten and at an eighth of the target, since
     // one writer encodes some 50 MB/s of wide rows; otherwise the sorts are merged in order for
     // one writer.
-    let sorted =
-        sorters(session, node.groups()).filter(|_| !options.requirements.ordering.is_empty());
+    let sorted = sorters(session, node.groups(), width)
+        .filter(|_| !options.requirements.ordering.is_empty());
     let writers = sorted.map(|sorters| {
         let bytes = node
             .groups()
@@ -197,8 +198,9 @@ pub(crate) async fn plan_rewrite_data_files(
 
 /// How many sorts the rows of the rewrite are split between, when the rewrite reads the files of
 /// one table partition: as many as the session runs partitions at once, but no more than the
-/// files, nor than the writer's input has [`SORT_BYTES`] for each in a memory pool of known size.
-/// `None` when its files are of several partitions or one sort is enough.
+/// files. `None` when its files are of several partitions, when one sort is enough, or when the
+/// rows take more than a quarter of a memory pool of known size decoded: `width` bytes each, as
+/// the footers record them, or else [`DECODED_BYTES_PER_STORED_BYTE`] for each byte stored.
 ///
 /// The files of one table partition went to one writer, so that they are merged rather than
 /// written again as files as small as before. A sort under that one writer held every row of the
@@ -206,7 +208,11 @@ pub(crate) async fn plan_rewrite_data_files(
 /// took four minutes that way. Split between sorts that each read a share of the files, the rows
 /// are sorted on every core, each sort holding a share of them, and reach either one writer
 /// through a merge in order or a few writers by ranges of the sort order.
-fn sorters(session: &dyn Session, groups: &[Vec<IcebergFileScanTask>]) -> Option<usize> {
+fn sorters(
+    session: &dyn Session,
+    groups: &[Vec<IcebergFileScanTask>],
+    width: Option<u64>,
+) -> Option<usize> {
     let mut tasks = groups.iter().flatten();
     let first = tasks.next()?;
     let one_partition = tasks.all(|task| {
@@ -214,32 +220,58 @@ fn sorters(session: &dyn Session, groups: &[Vec<IcebergFileScanTask>]) -> Option
             && task.data_file.partition == first.data_file.partition
     });
     let files = groups.iter().map(Vec::len).sum::<usize>();
+    let decoded = match width {
+        Some(width) => groups
+            .iter()
+            .flatten()
+            .map(|task| task.data_file.record_count)
+            .sum::<u64>()
+            .saturating_mul(width),
+        None => groups
+            .iter()
+            .flatten()
+            .map(|task| task.data_file.file_size_in_bytes)
+            .sum::<u64>()
+            .saturating_mul(DECODED_BYTES_PER_STORED_BYTE),
+    };
+    let decoded = usize::try_from(decoded).unwrap_or(usize::MAX);
     #[expect(
         clippy::disallowed_methods,
-        reason = "the sorts share half of the query's pool with the writer"
+        reason = "sorts that must spill to fit the pool are not split"
     )]
-    let memory = match session.runtime_env().memory_pool.memory_limit() {
-        MemoryLimit::Finite(bytes) => bytes / 2 / SORT_BYTES,
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+    let fits = match session.runtime_env().memory_pool.memory_limit() {
+        MemoryLimit::Finite(bytes) => decoded <= bytes / 4,
+        MemoryLimit::Infinite | MemoryLimit::Unknown => true,
     };
-    let sorters = session.config().target_partitions().min(files).min(memory);
-    (one_partition && sorters > 1).then_some(sorters)
+    let sorters = session.config().target_partitions().min(files);
+    (one_partition && fits && sorters > 1).then_some(sorters)
 }
 
-/// The memory each of several sorts of a rewrite is given at least. Sorts that each spill in less
-/// leave the merge above them nothing to merge with; one sort merges its own spills.
-const SORT_BYTES: usize = 64 * 1024 * 1024;
+/// What the rows of a stored byte take decoded, when no footer tells, as the sorts of a rewrite
+/// hold them.
+/// Several sorts that spill do not hand memory to each other: once the query holds more than its
+/// share, a sort that has spilled all it held is refused the next batch, and the query fails. One
+/// sort that spills is given its next batch, so a rewrite whose rows do not fit is sorted by one.
+const DECODED_BYTES_PER_STORED_BYTE: u64 = 8;
 
-/// The rows of a batch of the rewrite's rows that hold about [`BATCH_BYTES`], if fewer than the
-/// session's batch size. A row's width is what the row groups of the largest files the rewrite
-/// reads hold uncompressed, as their footers record it: the manifests record only compressed
-/// sizes, which say little about strings that compress well. A footer that cannot be read leaves
-/// its file out.
-async fn batch_rows(
+/// The rows of a batch of the rewrite's rows, of `width` bytes each, that hold about
+/// [`BATCH_BYTES`], if fewer than the session's batch size.
+fn batch_rows(session: &dyn Session, width: u64) -> Option<usize> {
+    let batch_rows = usize::try_from(BATCH_BYTES / width.max(1))
+        .unwrap_or(usize::MAX)
+        .max(MIN_BATCH_ROWS);
+    (batch_rows < session.config().batch_size()).then_some(batch_rows)
+}
+
+/// The bytes of a row of the rewrite: what the row groups of the largest files the rewrite reads
+/// hold uncompressed, as their footers record it, for each of their rows. The manifests record
+/// only compressed sizes, which say little about strings that compress well. A footer that cannot
+/// be read leaves its file out.
+async fn row_width(
     session: &dyn Session,
     table_url: &url::Url,
     groups: &[Vec<IcebergFileScanTask>],
-) -> Option<usize> {
+) -> Option<u64> {
     let store = get_object_store_from_session(session, table_url).ok()?;
     let store = StoreContext::new(store, table_url).ok()?;
     let mut files: Vec<_> = groups
@@ -258,11 +290,7 @@ async fn batch_rows(
             Err(error) => log::debug!("cannot read the footer of {}: {error}", file.file_path),
         }
     }
-    let width = bytes.checked_div(rows)?.max(1);
-    let batch_rows = usize::try_from(BATCH_BYTES / width)
-        .unwrap_or(usize::MAX)
-        .max(MIN_BATCH_ROWS);
-    (batch_rows < session.config().batch_size()).then_some(batch_rows)
+    Some(bytes.checked_div(rows)?.max(1))
 }
 
 /// The uncompressed bytes and the rows of the row groups of the Parquet file at `path`, of
@@ -325,4 +353,61 @@ fn on_writers(
         Partitioning::UnknownPartitioning(writers)
     };
     Ok(Arc::new(ExplicitRepartitionExec::new(input, partitioning)))
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionConfig;
+
+    use super::sorters;
+    use crate::datasource::scan::IcebergFileScanTask;
+    use crate::spec::DataFile;
+    use crate::spec::delete_index::MatchedDeletes;
+
+    fn files(count: usize, bytes: u64) -> Vec<Vec<IcebergFileScanTask>> {
+        let task = |index: usize| {
+            let file: DataFile = serde_json::from_value(serde_json::json!({
+                "content": "DATA", "file_path": format!("s3://b/t/{index}.parquet"),
+                "file_format": "PARQUET", "partition": [], "record_count": 1,
+                "file_size_in_bytes": bytes, "partition_spec_id": 0
+            }))
+            .expect("data file");
+            IcebergFileScanTask {
+                data_file: Arc::new(file),
+                data_sequence_number: 1,
+                deletes: MatchedDeletes::default(),
+                residual: vec![],
+            }
+        };
+        vec![(0..count).map(task).collect()]
+    }
+
+    #[test]
+    fn rows_that_fit_a_quarter_of_the_pool_are_split_between_sorts() {
+        const MIB: u64 = 1 << 20;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(4096 << 20, 1.0)
+            .build_arc()
+            .expect("runtime");
+        let session = SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_target_partitions(8))
+            .with_runtime_env(runtime)
+            .build();
+        assert_eq!(sorters(&session, &files(64, 2 * MIB), None), Some(8));
+        assert_eq!(sorters(&session, &files(3, 2 * MIB), None), Some(3));
+        assert_eq!(sorters(&session, &files(64, 2 * MIB + 1), None), None);
+        assert_eq!(sorters(&session, &files(1, MIB), None), None);
+        // Rows whose footers say they take more decoded than the stored bytes suggest.
+        assert_eq!(sorters(&session, &files(64, MIB), Some(16 * MIB)), Some(8));
+        assert_eq!(sorters(&session, &files(64, MIB), Some(16 * MIB + 1)), None);
+        let unlimited = SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_target_partitions(8))
+            .build();
+        assert_eq!(sorters(&unlimited, &files(64, 1024 * MIB), None), Some(8));
+    }
 }
