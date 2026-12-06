@@ -30,6 +30,7 @@ LS_BRANCH_BIN = os.environ.get("LSIM_LS_BRANCH_BIN", "lakeserve-a7a4bdd")
 LS_METRICS = 18090
 LS_HTTP = 18080
 LS_SPARK = 18002
+LS_PG = 18432
 CH_HTTP = 18123
 CH_TCP = 19000
 
@@ -187,6 +188,10 @@ def start_lakeserve(binary: str, data_dir: Path, label: str, maintenance: bool =
     metrics = binary not in ("lakeserve-b3d87ed", "lakeserve-a08afac")
     if metrics:
         cmd += ["--metrics-address", f"127.0.0.1:{LS_METRICS}"]
+    # A binary with the PostgreSQL endpoint listens on 15432 unless told otherwise.
+    usage = subprocess.run([str(BIN / binary), "start", "--help"], capture_output=True, text=True).stdout
+    if "--pg-address" in usage:
+        cmd += ["--pg-address", f"127.0.0.1:{LS_PG}"]
     f = open(log, "ab")
     proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
     s = Server("ls", label, data_dir, proc, log, f"http://127.0.0.1:{LS_HTTP}", {"binary": binary, "maintenance": maintenance, "metrics": metrics})

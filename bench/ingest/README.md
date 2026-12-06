@@ -48,7 +48,8 @@ and a fuzzed load. Every run ends with an exact correctness check.
   `lakeserve start` takes half of for its pool; ClickHouse `max_server_memory_usage`).
 - Load generator: `taskset -c 8-11`, 4 Tokio threads.
 - Lakeserve: `lakeserve start` with defaults (`ingest.*` and `maintenance.*` defaults; maintenance
-  off only through `LAKESERVE_MAINTENANCE__ENABLED=false`), HTTP on 127.0.0.1:18080.
+  off only through `LAKESERVE_MAINTENANCE__ENABLED=false`), HTTP on 127.0.0.1:18080 and, for
+  a binary with the PostgreSQL endpoint, PostgreSQL on 127.0.0.1:18432.
 - ClickHouse: the `config.xml` and `users.xml` that `clickhouse install` writes, with paths,
   ports (HTTP 18123, TCP 19000), `max_server_memory_usage`, log level `information` (shipped:
   `trace`), `max_threads` 8 (it otherwise sizes from all 16 host cores, not its affinity) and the

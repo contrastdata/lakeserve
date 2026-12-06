@@ -90,6 +90,18 @@ def free_port():
         return s.getsockname()[1]
 
 
+_PG_FLAGS = {}
+
+
+def pg_address(binary):
+    """`--pg-address` on a free loopback port for a `lakeserve start` that serves PostgreSQL, which
+    otherwise listens on 15432 whatever else does; nothing for one that predates the endpoint."""
+    if binary not in _PG_FLAGS:
+        usage = subprocess.run([binary, "start", "--help"], capture_output=True, text=True).stdout
+        _PG_FLAGS[binary] = "--pg-address" in usage
+    return ["--pg-address", f"127.0.0.1:{free_port()}"] if _PG_FLAGS[binary] else []
+
+
 class Server:
     """A `lakeserve start` on a data directory, on loopback ports that were free when it started."""
 
@@ -120,7 +132,7 @@ class Server:
         self.http, spark = free_port(), free_port()
         log = open(os.path.join(self.data, "server.log"), "a")
         command = [self.binary, "start", "--data-dir", self.data, "--http-address", f"127.0.0.1:{self.http}",
-                   "--address", f"127.0.0.1:{spark}"]
+                   "--address", f"127.0.0.1:{spark}", *pg_address(self.binary)]
         self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                         env=self.env, preexec_fn=lambda: os.nice(10))
         self.starts += 1

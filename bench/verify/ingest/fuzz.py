@@ -101,7 +101,7 @@ class Server(mfuzz.Server):
         log.write(f"--- start {self.starts + 1} at {time.strftime('%H:%M:%S')}\n".encode())
         log.flush()
         command = [self.binary, "start", "--data-dir", self.data, "--http-address", f"127.0.0.1:{self.http}",
-                   "--address", f"127.0.0.1:{spark}"]
+                   "--address", f"127.0.0.1:{spark}", *mfuzz.pg_address(self.binary)]
 
         def prepare():
             os.nice(10)
