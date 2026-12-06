@@ -1197,7 +1197,15 @@ impl IcebergScan {
                     && let Some(source) = self.schema.field_by_id(field_id)
                 {
                     let scalar = match value {
-                        Some(value) => to_scalar(value, &source.field_type).ok(),
+                        Some(value) => to_scalar(value, &source.field_type)
+                            .and_then(|scalar| {
+                                if scalar.data_type() == *field.data_type() {
+                                    Ok(scalar)
+                                } else {
+                                    scalar.cast_to(field.data_type())
+                                }
+                            })
+                            .ok(),
                         None => ScalarValue::try_new_null(field.data_type()).ok(),
                     };
                     if let Some(scalar) = scalar {
