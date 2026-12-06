@@ -1177,17 +1177,21 @@ async fn an_aggregate_over_listed_files_takes_what_their_metadata_answers() -> R
             let source = Arc::new(IcebergTableSource::new(Arc::new(
                 f.scan.clone().with_streamed_files(streamed),
             )));
-            let plan = LogicalPlanBuilder::scan_with_filters("t", source, None, filters.clone())?
-                .aggregate(
-                    Vec::<Expr>::new(),
-                    vec![
-                        count(lit(1)),
-                        count(col("id")),
-                        min(col("id")),
-                        max(col("id")),
-                    ],
-                )?
-                .build()?;
+            let plan = LogicalPlanBuilder::table_scan(
+                datafusion::logical_expr::TableScanBuilder::new("t", source)
+                    .with_filters(filters.clone())
+                    .build()?,
+            )?
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![
+                    count(lit(1)),
+                    count(col("id")),
+                    min(col("id")),
+                    max(col("id")),
+                ],
+            )?
+            .build()?;
             let state = ctx.state();
             let rewritten = IcebergMetadataAggregateRewriter
                 .rewrite(plan, &state)

@@ -485,9 +485,16 @@ impl LakeserveOptions {
 /// DataFusion's options and Lakeserve's at their defaults: what every session starts from.
 pub fn default_session_options() -> ConfigOptions {
     let mut options = ConfigOptions::default();
+    options.optimizer.hash_join_single_partition_threshold = COLLECT_THRESHOLD_BYTES;
     options.extensions.insert(LakeserveOptions::default());
     options
 }
+
+/// The estimated build bytes below which a hash join collects its build, off a cluster (a
+/// coordinator with workers sets its own). DataFusion 56 raised its default from 1 MiB to 4 MiB
+/// (apache/datafusion#24558); in between, a build estimated small but large, such as TPC-DS q14b's
+/// INTERSECT of 8.6 M rows, is built on one thread instead of in every partition.
+pub const COLLECT_THRESHOLD_BYTES: usize = 1 << 20;
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
@@ -497,6 +504,15 @@ mod tests {
     use lakeserve_common_datafusion::options::{MAX_STALENESS_OPTION, max_staleness};
 
     use super::*;
+
+    #[test]
+    fn joins_collect_builds_below_one_mib() {
+        let options = default_session_options();
+        assert_eq!(
+            options.optimizer.hash_join_single_partition_threshold,
+            1 << 20
+        );
+    }
 
     #[test]
     fn options_are_set_by_their_dotted_keys() {

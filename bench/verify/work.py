@@ -36,9 +36,10 @@ SUITES = {
 # bytes: small scans vary with the moment a dynamic filter tightens.
 SHARE = 0.25
 SLACK = 16 << 20
-# EXPLAIN ANALYZE shows counts as DataFusion's `human_readable_count` does.
-UNITS = {"": 1, "K": 10**3, "M": 10**6, "B": 10**9, "T": 10**12}
-SCANNED = re.compile(r"\bbytes_scanned=([0-9.]+)(?: ([KMBT]))?\b")
+# EXPLAIN ANALYZE shows byte counts as DataFusion's `human_readable_size` does: a value with one
+# decimal and a binary unit.
+UNITS = {"B": 1, "KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30, "TB": 1 << 40}
+SCANNED = re.compile(r"\bbytes_scanned=([0-9.]+) (B|KB|MB|GB|TB)\b")
 
 
 def scanned(plan):

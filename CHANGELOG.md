@@ -47,6 +47,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
+  SF=10 runs 8-10% faster, TPC-H 4-6% and ClickBench 1-2%, on one node and on a cluster.
 - On a node that runs its queries itself, queries that run in the background (their scans read
   more than `admission.background_scan_bytes`) start once the memory budget has room for what
   their plan held when it last ran, instead of all at once, spilling together. ClickBench's 43
@@ -148,6 +150,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no
   effect: whether a scan reads its files as they are listed is chosen for each query (see
   `iceberg.stream_files`). It is still accepted.
+- Parquet files that Lakeserve writes order `float` and `double` statistics by the IEEE 754 total
+  order and record their NaN counts, as arrow-rs 60.1.0 does. A page or row group that holds only
+  NaN has NaN bounds instead of none. Readers that predate this order ignore the statistics of
+  these columns: they lose row-group pruning on them, not rows.
 
 ## 0.2.0 (2026-12-03)
 

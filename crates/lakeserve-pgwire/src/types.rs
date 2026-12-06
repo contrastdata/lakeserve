@@ -396,8 +396,8 @@ impl datafusion::logical_expr::ScalarUDFImpl for PgText {
             .config_options
             .execution
             .time_zone
-            .as_deref()
-            .and_then(|name| name.parse::<Tz>().ok())
+            .as_ref()
+            .and_then(|zone| zone.as_str().parse::<Tz>().ok())
             .unwrap_or(chrono_tz::UTC);
         let texts = pg_texts(field, &array, &EncodeContext { time_zone })
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;

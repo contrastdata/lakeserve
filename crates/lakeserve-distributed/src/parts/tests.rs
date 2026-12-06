@@ -901,7 +901,7 @@ async fn files_prune_as_planned_where_the_predicate_adapts_to_them() {
     };
     let field = |name: &str, data_type: DataType, id: &str| {
         Field::new(name, data_type, false)
-            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into())
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
     };
     let by_id: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(
         SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(StructFieldMatching::FieldId),
@@ -941,16 +941,13 @@ async fn files_prune_as_planned_where_the_predicate_adapts_to_them() {
     // Renamed and placed first, found by a name-mapping alias, as Lakeserve's adapter finds the
     // field of a file without field IDs, as this one.
     let aliased = |name: &str, id: &str, alias: &str| {
-        field(name, DataType::Int32, id).with_metadata(
-            [
-                (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()),
-                (
-                    FIELD_ALIASES_METADATA_KEY.to_string(),
-                    format!("[\"{alias}\"]"),
-                ),
-            ]
-            .into(),
-        )
+        field(name, DataType::Int32, id).with_metadata([
+            (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()),
+            (
+                FIELD_ALIASES_METADATA_KEY.to_string(),
+                format!("[\"{alias}\"]"),
+            ),
+        ])
     };
     let renamed = Schema::new(vec![aliased("renamed", "2", "b"), aliased("a", "1", "a")]);
     assert_eq!(
@@ -1256,7 +1253,7 @@ async fn parts_of_a_file_written_as_snowflake_writes_read_only_its_kept_pages() 
     // digits its values take, after a column that the table places later, under other names,
     // matched by field ID.
     let with_id = |field: Field, id: &str| {
-        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into())
+        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
     };
     let comment: ArrayRef = Arc::new(StringArray::from_iter_values(
         (0..1_000_000).map(|i| format!("c{i}")),

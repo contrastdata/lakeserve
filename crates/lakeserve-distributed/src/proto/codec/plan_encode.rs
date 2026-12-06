@@ -311,8 +311,13 @@ impl RemoteExecutionCodec {
                         options,
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
+                    // The schema evolution adapter goes as its modes (`struct_field_matching`,
+                    // `timezone_mode`), from which decoding builds it again: DataFusion refuses
+                    // to serialize a scan with an adapter factory of its own.
+                    let mut base = file_scan.clone();
+                    base.expr_adapter_factory = None;
                     let base_config = try_encode_message(serialize_file_scan_config(
-                        file_scan,
+                        &base,
                         self,
                         proto_converter,
                     )?)?;

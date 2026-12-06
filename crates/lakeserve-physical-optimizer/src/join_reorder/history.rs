@@ -201,6 +201,7 @@ mod tests {
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
     use datafusion::physical_plan::filter::FilterExec;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr, collect};
     use lakeserve_common_datafusion::history::{
         CardinalityHistory, Feedback, HistoryOptions, Observation, observe,
@@ -412,7 +413,9 @@ mod tests {
 
         // The statistics registry gives the joins the rows observed too.
         let registry = statistics_registry_with_history(Some(Arc::clone(&history)));
-        let statistics = registry.compute_base(plan.as_ref()).unwrap();
+        let statistics = StatisticsContext::new_with_registry(registry.clone())
+            .compute(plan.as_ref(), &StatisticsArgs::new())
+            .unwrap();
         assert_eq!(statistics.num_rows.get_value(), Some(&100));
     }
 
@@ -495,11 +498,15 @@ mod tests {
         // A tenth more fact rows in a later snapshot: the join is expected a tenth larger.
         let grown = star(&tables, 2, FACT_ROWS * 11 / 10).await;
         let registry = statistics_registry_with_history(Some(Arc::clone(&history)));
-        let statistics = registry.compute_base(grown.as_ref()).unwrap();
+        let statistics = StatisticsContext::new_with_registry(registry.clone())
+            .compute(grown.as_ref(), &StatisticsArgs::new())
+            .unwrap();
         assert_eq!(statistics.num_rows.get_value(), Some(&110));
         // Twice as many is past the drift: the estimate stands.
         let doubled = star(&tables, 3, FACT_ROWS * 2).await;
-        let statistics = registry.compute_base(doubled.as_ref()).unwrap();
+        let statistics = StatisticsContext::new_with_registry(registry.clone())
+            .compute(doubled.as_ref(), &StatisticsArgs::new())
+            .unwrap();
         assert_ne!(statistics.num_rows.get_value(), Some(&200));
     }
 
@@ -776,6 +783,7 @@ mod own_filter_tests {
     }
 
     /// An inner join on `on` that collects `build` and holds `filter` as its dynamic filter.
+    #[expect(deprecated)]
     fn join_filling(
         build: Arc<dyn ExecutionPlan>,
         probe: Arc<dyn ExecutionPlan>,
@@ -949,11 +957,14 @@ mod own_filter_tests {
             SortExec::new(ordering, joined).with_fetch(Some(3)),
         ));
         run(&tables, &plan).await;
-        // The sort's filter and the join's reached the scan of `f`.
-        assert_eq!(filled_in_scans(&plan), 2);
+        // The sort's filter and the join's reached the scan of `f`, and the sort's that of `d1`
+        // through the join's keys, as DataFusion 56 pushes it.
+        assert_eq!(filled_in_scans(&plan), 3);
         let (exact, lower_bounds) = split(&observe(&plan));
-        assert_eq!(exact, vec![5]);
-        assert_eq!(lower_bounds.len(), 2);
+        // `d1` is below the sort's filter too: its 5 rows are a lower bound, as are the join's
+        // and the scan of `f`.
+        assert!(exact.is_empty(), "{exact:?}");
+        assert_eq!(lower_bounds, vec![5, 100, 100]);
     }
 
     #[tokio::test]
@@ -992,11 +1003,13 @@ mod own_filter_tests {
             .unwrap(),
         ));
         run(&tables, &plan).await;
-        assert_eq!(filled_in_scans(&plan), 2);
+        // The aggregation's filter reaches the scans of `f` and, through the join's keys, of `d1`,
+        // as DataFusion 56 pushes it; the join's that of `f`.
+        assert_eq!(filled_in_scans(&plan), 3);
         let (exact, lower_bounds) = split(&observe(&plan));
-        // `d1` and the minimum; the join and the scan of `f` are below the aggregation's filter.
-        assert_eq!(exact, vec![1, 5]);
-        assert_eq!(lower_bounds.len(), 2);
+        // The minimum; `d1`, the join and the scan of `f` are below the aggregation's filter.
+        assert_eq!(exact, vec![1]);
+        assert_eq!(lower_bounds, vec![5, 100, 100]);
     }
 
     /// The 5 groups of `k1` of `d1` below 5 joined to the 100,000 rows of `f`, joined to the 1,000

@@ -14,7 +14,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::window::StandardWindowExpr;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, split_conjunction};
@@ -242,19 +242,18 @@ fn ranking(expr: &Arc<dyn WindowExpr>) -> Option<Ranked> {
 }
 
 /// The column a predicate bounds and the most rows it keeps by a ranking at least 1, if it is
-/// `c <= K`, `c < K`, `K >= c`, `K > c`, `c = 1` or `1 = c` with an integer literal.
+/// `c <= K`, `c < K`, `K >= c`, `K > c`, `c = 1` or `1 = c` with an integer literal, `c` a
+/// column or its cast to an integer type ([`bounded_column`]).
 fn limit_of(predicate: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
     let binary = predicate.downcast_ref::<BinaryExpr>()?;
     let (left, right) = (binary.left(), binary.right());
-    let (column, literal, op) = if let (Some(column), Some(literal)) = (
-        left.downcast_ref::<Column>(),
-        right.downcast_ref::<Literal>(),
-    ) {
+    let (column, literal, op) = if let (Some(column), Some(literal)) =
+        (bounded_column(left), right.downcast_ref::<Literal>())
+    {
         (column, literal, *binary.op())
-    } else if let (Some(literal), Some(column)) = (
-        left.downcast_ref::<Literal>(),
-        right.downcast_ref::<Column>(),
-    ) {
+    } else if let (Some(literal), Some(column)) =
+        (left.downcast_ref::<Literal>(), bounded_column(right))
+    {
         (column, literal, binary.op().swap()?)
     } else {
         return None;
@@ -268,6 +267,21 @@ fn limit_of(predicate: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
         _ => return None,
     };
     Some((column.index(), limit))
+}
+
+/// The column of `expr`, if it is a column or a cast of one to an integer type, as Spark plans
+/// cast a ranking to INT: DataFusion's ranking is an unsigned 64-bit integer, and since
+/// DataFusion 56 the optimizer no longer unwraps such a narrowing cast in a comparison. An
+/// integer cast never wraps: a ranking beyond the type is NULL or an error, never a value a
+/// bound keeps, so `CAST(r AS INT) <= K` keeps the rows of `r <= K`.
+fn bounded_column(expr: &Arc<dyn PhysicalExpr>) -> Option<&Column> {
+    if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        return match cast.cast_type().is_integer() {
+            true => cast.expr().downcast_ref::<Column>(),
+            false => None,
+        };
+    }
+    expr.downcast_ref::<Column>()
 }
 
 /// The value of an integer literal, if it is positive.
@@ -431,7 +445,7 @@ mod tests {
     };
     use datafusion::logical_expr::expr::WindowFunction;
     use datafusion::logical_expr::{
-        Expr, ExprFunctionExt, SortExpr, WindowFunctionDefinition, col, lit,
+        Expr, ExprFunctionExt, SortExpr, WindowFunctionDefinition, cast, col, lit,
     };
     use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
     use datafusion::physical_plan::{collect, displayable};
@@ -770,6 +784,19 @@ mod tests {
             )
             .await;
         assert!(plan.contains("limit=10"), "{plan}");
+        // A bound on the ranking cast to INT, as a Spark plan has it.
+        let function = over(rank(), &["k1", "k2"], order());
+        let plan = sessions
+            .check(
+                |t| {
+                    let bound = cast(r(), DataType::Int32).lt_eq(lit(3i32));
+                    ranked(t, function.clone(), bound, &[])
+                },
+                true,
+            )
+            .await;
+        assert!(plan.contains("CAST(r@"), "{plan}");
+        assert!(plan.contains("limit=3, ranked=rows"), "{plan}");
     }
 
     #[test]
@@ -957,15 +984,15 @@ mod tests {
             .check(|t| ranked(t, rn.clone(), r().lt_eq(lit(2u64)), &[]), false)
             .await;
         assert!(plan.contains("PartitionedTopKExec"), "{plan}");
-        // It leaves DENSE_RANK, which this rule cuts.
+        // Since DataFusion 56 it takes DENSE_RANK too.
         let dense = over(dense_rank(), &["k1"], o);
         let plan = sessions
             .check(
                 |t| ranked(t, dense.clone(), r().lt_eq(lit(2u64)), &[]),
-                true,
+                false,
             )
             .await;
-        assert!(!plan.contains("PartitionedTopKExec"), "{plan}");
+        assert!(plan.contains("PartitionedTopKExec"), "{plan}");
     }
 
     #[tokio::test]
