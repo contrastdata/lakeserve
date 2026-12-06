@@ -2,12 +2,11 @@
 //! directory, its tables in Iceberg there, and the web UI on a local address.
 
 use std::error::Error;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use lakeserve_spark_connect::auth::Password;
+use lakeserve_spark_connect::auth::{Password, write_password_files};
 
 use crate::cli::{CoordinatorArgs, StartArgs};
 use crate::config::Config;
@@ -38,8 +37,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
     let password_file = ensure_password(&data, &args)?;
     let [list, default] = local_catalog(&warehouse)?;
     // Only clients on this host may make the server fetch URLs, as they could themselves.
-    let local_only =
-        coordinator::is_loopback(args.address) && coordinator::is_loopback(args.http_address);
+    let local_only = listens_locally(&args);
     let defaults = [
         ("block_cache.disk.path", path_string(&cache)?),
         ("block_cache.disk.size", LOCAL_BLOCK_CACHE_BYTES.to_string()),
@@ -50,7 +48,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
     ];
     let config = Config::load(file, &defaults)?;
     eprintln!(
-        "Lakeserve: data in {}{}\n  web UI         http://{}\n  Spark Connect  sc://{}",
+        "Lakeserve: data in {}{}\n  web UI         http://{}\n  Spark Connect  sc://{}\n  Postgres       postgres://{}/{DEFAULT_DATABASE}",
         data.display(),
         if password_file.is_some() {
             ", with a password"
@@ -58,7 +56,8 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
             ""
         },
         args.http_address,
-        args.address
+        args.address,
+        args.pg_address
     );
     coordinator::run(
         config,
@@ -72,6 +71,8 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
             http_allowed_host: args.http_allowed_host,
             password_file,
             no_password: false,
+            pg_address: Some(args.pg_address),
+            pg_tls: args.pg_tls,
         },
     )
 }
@@ -128,6 +129,13 @@ pub(crate) fn data_dir(dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn Error>> 
     Ok(PathBuf::from(home).join(".lakeserve"))
 }
 
+/// Whether every endpoint of the server listens on a loopback address.
+fn listens_locally(args: &StartArgs) -> bool {
+    [args.address, args.http_address, args.pg_address]
+        .into_iter()
+        .all(coordinator::is_loopback)
+}
+
 /// The file of the server's password, if it has one: the data directory's `password`, which
 /// is created when the server listens beyond this host and has none, from `LAKESERVE_PASSWORD` or
 /// by asking on the terminal.
@@ -139,7 +147,7 @@ pub(crate) fn ensure_password(
     if file.exists() {
         return Ok(Some(file));
     }
-    if coordinator::is_loopback(args.address) && coordinator::is_loopback(args.http_address) {
+    if listens_locally(args) {
         return Ok(None);
     }
     std::fs::create_dir_all(data)?;
@@ -150,9 +158,10 @@ pub(crate) fn ensure_password(
     Ok(Some(file))
 }
 
-/// Writes a new password to `file`, readable by its owner only, as `--password-file` reads it:
-/// the password of `LAKESERVE_PASSWORD`, or else one asked for twice on the terminal after
-/// `reason`. An existing file is left as it is, and is an error.
+/// Writes a new password to `file`, and its SCRAM-SHA-256 verifier for PostgreSQL clients to
+/// `<file>.scram`, both readable by their owner only, as `--password-file` reads them: the
+/// password of `LAKESERVE_PASSWORD`, or else one asked for twice on the terminal after `reason`.
+/// An existing file is left as it is, and is an error.
 pub(crate) fn create_password_file(file: &Path, reason: &str) -> Result<(), Box<dyn Error>> {
     let plain = match std::env::var(PASSWORD_VARIABLE) {
         Ok(plain) => plain,
@@ -175,14 +184,7 @@ pub(crate) fn create_password_file(file: &Path, reason: &str) -> Result<(), Box<
     if plain.is_empty() {
         return Err("the password is empty".into());
     }
-    let stored = Password::new(&plain)?.to_stored();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-        .map_err(|e| format!("cannot create the password file {}: {e}", file.display()))?
-        .write_all(format!("{stored}\n").as_bytes())?;
+    write_password_files(file, &Password::new(&plain)?)?;
     Ok(())
 }
 

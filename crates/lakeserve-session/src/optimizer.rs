@@ -9,6 +9,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use lakeserve_common_datafusion::options::AutoDistinctRewrite;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_execution::optimizer::bucket_aware::BucketAwarePartitioning;
+use lakeserve_execution::optimizer::duplicate_insensitive::DuplicateInsensitiveJoins;
 use lakeserve_execution::optimizer::eager_aggregation::EagerAggregation;
 use lakeserve_execution::optimizer::group_limit::GroupLimit;
 use lakeserve_execution::optimizer::grouped_extrema::GroupedExtrema;
@@ -52,7 +53,10 @@ pub fn server_physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
 /// The physical rules that every server session runs once joins have their modes, before the
 /// enforcement of distribution: they choose how scans partition their output.
 pub fn server_partitioning_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
-    vec![Arc::new(BucketAwarePartitioning)]
+    vec![
+        Arc::new(BucketAwarePartitioning),
+        Arc::new(DuplicateInsensitiveJoins),
+    ]
 }
 
 /// Keep the native applicability and schema checks on automatic distinct rewrites.

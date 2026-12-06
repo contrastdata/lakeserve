@@ -111,6 +111,11 @@ impl PlannedFilter {
         self.summarize = false;
     }
 
+    /// Has the producers apply the filter in their scans as it arrives, without waiting for it.
+    pub(super) fn without_wait(&mut self) {
+        self.scan_wait_ms = 0;
+    }
+
     /// Whether the producers wait for the filter before their scans read.
     pub(super) fn waited_for(&self) -> bool {
         self.scan_filter.is_some() && self.scan_wait_ms > 0
@@ -354,16 +359,12 @@ fn started_late(
 /// Whether the build side of `join`, of about `rows` rows, reads at most `max_rows` rows by
 /// [`read_by_leaves`] and is [`selective`]: one that every worker builds soon, and whose filter
 /// rules out enough rows of the scans under its join.
-pub(super) fn small_selective_build(
-    join: &HashJoinExec,
-    rows: &Precision<usize>,
-    max_rows: usize,
-) -> bool {
+fn small_selective_build(join: &HashJoinExec, rows: &Precision<usize>, max_rows: usize) -> bool {
     read_by_leaves(join.left()).is_some_and(|read| read.0 <= max_rows && selective(rows, read))
 }
 
 /// The estimated rows of the build side of `join`.
-pub(super) fn build_rows(join: &HashJoinExec) -> Precision<usize> {
+fn build_rows(join: &HashJoinExec) -> Precision<usize> {
     StatisticsContext::new()
         .compute(join.left().as_ref(), &StatisticsArgs::new())
         .map_or(Precision::Absent, |statistics| statistics.num_rows)

@@ -812,7 +812,9 @@ impl IcebergRestCatalogProvider {
                                     .map(|f| f.name.clone())
                             })
                             .collect();
-                        if pk_columns.is_empty() {
+                        // A key of an identifier field that is not a top-level column (a
+                        // field of a struct) is not a key of the columns alone.
+                        if pk_columns.len() != ids.len() {
                             None
                         } else {
                             Some(vec![CatalogTableConstraint::PrimaryKey {

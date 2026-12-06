@@ -26,9 +26,19 @@ pub(crate) fn install(file: Option<&Path>, args: StartArgs) -> Result<(), Box<dy
         args.address.to_string(),
         "--http-address".to_string(),
         args.http_address.to_string(),
+        "--pg-address".to_string(),
+        args.pg_address.to_string(),
     ];
     for host in &args.http_allowed_host {
         command.extend(["--http-allowed-host".to_string(), host.clone()]);
+    }
+    for (flag, file) in [
+        ("--pg-tls-cert", &args.pg_tls.pg_tls_cert),
+        ("--pg-tls-key", &args.pg_tls.pg_tls_key),
+    ] {
+        if let Some(file) = file {
+            command.extend([flag.to_string(), path_string(&credential_path(file)?)?]);
+        }
     }
     if let Some(file) = file {
         command.extend([
@@ -39,12 +49,21 @@ pub(crate) fn install(file: Option<&Path>, args: StartArgs) -> Result<(), Box<dy
     let log = path_string(&data.join("lakeserve.log"))?;
     let installed = platform::install(&command, &log)?;
     eprintln!(
-        "Lakeserve runs as a service ({}), logging to {log}\n  web UI         http://{}\n  Spark Connect  sc://{}",
+        "Lakeserve runs as a service ({}), logging to {log}\n  web UI         http://{}\n  Spark Connect  sc://{}\n  Postgres       postgres://{}/default",
         installed.display(),
         args.http_address,
-        args.address
+        args.address,
+        args.pg_address
     );
     Ok(())
+}
+
+/// The absolute path of a TLS certificate or key for the service's command: symbolic links are
+/// kept, not resolved, so that a certificate renewed behind a link, as Certbot's `live/` links
+/// are, is the one the service loads when it restarts.
+fn credential_path(file: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    std::fs::metadata(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    Ok(std::path::absolute(file)?)
 }
 
 pub(crate) fn uninstall() -> Result<(), Box<dyn Error>> {
@@ -234,5 +253,23 @@ mod tests {
         ));
         assert!(unit.contains("StandardOutput=append:/tmp/l.log\n"));
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn a_certificate_behind_a_symbolic_link_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(archive.join("cert1.pem"), "old").unwrap();
+        let link = live.join("cert.pem");
+        std::os::unix::fs::symlink(archive.join("cert1.pem"), &link).unwrap();
+        assert_eq!(credential_path(&link).unwrap(), link);
+        // A relative path is made absolute, still through the link.
+        let relative = credential_path(Path::new(".")).unwrap();
+        assert!(relative.is_absolute(), "{}", relative.display());
+        assert!(credential_path(&live.join("missing.pem")).is_err());
     }
 }

@@ -27,10 +27,35 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   their bounds. These filters now skip nothing by the bounds of a floating-point column; `<`, `<=`
   and `=` still do.
 
+### Added
+
+- A PostgreSQL endpoint (wire protocol v3, experimental): `psql`, PostgreSQL drivers, ORMs and
+  BI tools connect with a `postgres://` URL. `lakeserve start` serves it on `127.0.0.1:15432`
+  (`--pg-address`); `lakeserve coordinator` serves it when given `--pg-address`. It runs simple
+  and extended queries, cancellation, TLS (`--pg-tls-cert`, `--pg-tls-key`) and SCRAM-SHA-256
+  with the server's password, answers `pg_catalog` and `information_schema` from Lakeserve's
+  catalog, and rewrites PostgreSQL syntax into Lakeserve's SQL. `UPDATE`, `DELETE`, `MERGE` and
+  `INSERT ... SELECT` report 0 affected rows. SCRAM checks clients against a verifier file of its
+  own, `<password-file>.scram`, which Lakeserve writes beside the password file whenever it
+  creates a password; a password file written by an earlier version has none, so rerun
+  `lakeserve password` for it (deleting the old file first) to enable PostgreSQL SCRAM logins.
+  `pg.require_tls` refuses clients that do not connect over TLS. Each open PostgreSQL connection
+  holds a Lakeserve session, so connections count against `spark.max_sessions`. See
+  [PostgreSQL endpoint](docs/postgres.md). At shutdown the PostgreSQL and HTTP endpoints now
+  stop accepting connections and give running statements `spark.shutdown_grace_secs` to finish,
+  as Spark Connect does.
+
 ### Faster
 
 - Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
   SF=10 runs 8-10% faster, TPC-H 4-6% and ClickBench 1-2%, on one node and on a cluster.
+- On a node that runs its queries itself, queries that run in the background (their scans read
+  more than `admission.background_scan_bytes`) start once the memory budget has room for what
+  their plan held when it last ran, instead of all at once, spilling together. ClickBench's 43
+  queries over 10 connections on 16 cores and 32 GiB (`lakeserve start`, half the memory) ran
+  1.88 queries/s instead of 0.36, as fast as one at a time (1.81): they wrote 0.7 GB of spill
+  files instead of 80 GB, and the slowest tenth of the queries took 15 s instead of 134 s. A
+  query whose plan holds little starts at once. See [capacity](docs/capacity.md#background-queries).
 - `date_add`, `date_sub`, `add_days`, `add_months` and `add_years` with a count from an integer
   column add it as a number instead of making an interval from text for each row:
   `date_add(DATE '1970-01-01', x)` over 10 million rows took as long as `date_from_unix_date(x)`,
@@ -43,6 +68,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the pages its filter keeps. These were skipped unless a file's column had the table's exact type
   and place. Bounds are read as the scan reads the column, by field ID, and widened to the
   table's type where the widening keeps values and order.
+- Joins under `SELECT DISTINCT`, under a `GROUP BY` with only `MIN`, `MAX` or `DISTINCT`
+  aggregates, and on the side of an `INTERSECT`, `EXCEPT`, `IN` or `EXISTS` that only filters
+  stop making a row for every match. An inner join there that returns the columns of one side only
+  returns each matching row of that side once, as a semi join; a broadcast join that must stay an
+  inner join first drops the duplicate keys of its probe side in each partition; and the filtering
+  side of a semi or anti join is made distinct on its keys before it is shuffled or broadcast,
+  where statistics count at least two rows for each key. TPC-DS q14a and q14b, `INTERSECT`s of
+  three joins of sales to items, ran 24% faster at SF100 on one node and 16-18% faster on a
+  cluster. Turn it off with `lakeserve.optimizer.duplicate_insensitive_joins`.
 - An aggregate over an inner join whose inputs both have many rows per join key, as in
   `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
   aggregates each input by its join key first and multiplies each side's sums and counts by the
