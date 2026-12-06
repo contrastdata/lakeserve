@@ -828,6 +828,18 @@
     Workers take the coordinator's value.
   experimental: false
 
+- key: optimizer.hash_join_key_summary_pushdown
+  type: boolean
+  default: "true"
+  description: |
+    Whether hash joins pass summaries of their build keys (the intervals the keys fall in) with
+    their dynamic filters, so that scans skip the files, row groups and pages that hold none of
+    them, and Iceberg scans rule files out by their bounds as they open them. A join keeps its
+    summaries only where a scan its filter reaches has files whose bounds on the key tell them
+    apart, as when a table is sorted, clustered or partitioned by it, and only as fine as that
+    scan's pages; elsewhere it computes none. Workers take the coordinator's value.
+  experimental: false
+
 - key: spark.session_timeout_secs
   type: number
   default: "900"
