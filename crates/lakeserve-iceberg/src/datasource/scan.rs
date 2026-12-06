@@ -94,8 +94,8 @@ mod statistics;
 mod value_index;
 
 use column_groups::snapshot_column_groups;
-use frequencies::FrequencyStatistics;
 pub(crate) use frequencies::FrequentItems;
+use frequencies::{FrequencyStatistics, FrequentColumns};
 use lakeserve_common_datafusion::statistics::decoded_size_estimate;
 pub use planned_files::PlannedFiles;
 use planned_files::{FileDeletes, FilesReuse, ScannedFiles};
@@ -165,6 +165,10 @@ pub struct IcebergScan {
     column_groups: Arc<Vec<(Vec<i32>, u64)>>,
     /// Where the snapshot's Puffin statistics count the frequent values of its columns.
     frequency_statistics: Option<Arc<FrequencyStatistics>>,
+    /// The frequent items sketches of the snapshot's columns, once
+    /// [`IcebergScan::load_frequent_values`] read them, with the snapshot's rows for each row the
+    /// statistics were taken of.
+    frequent_items: Option<Arc<FrequentColumns>>,
     /// The table's UUID, once its metadata is set, which names the table in what the optimizer
     /// learns of its scans; its location until then.
     table_id: Arc<str>,
@@ -350,6 +354,7 @@ impl IcebergScan {
             column_ndv: Arc::default(),
             column_groups: Arc::default(),
             frequency_statistics: None,
+            frequent_items: None,
             table_id,
             bloom_workload_table: None,
             file_sample: None,
@@ -407,6 +412,7 @@ impl IcebergScan {
             column_ndv: Arc::default(),
             column_groups: Arc::default(),
             frequency_statistics: None,
+            frequent_items: None,
             table_id,
             bloom_workload_table: None,
             file_sample: None,
@@ -459,6 +465,7 @@ impl IcebergScan {
             self.column_groups = Arc::new(snapshot_column_groups(metadata, snapshot.snapshot_id));
             self.frequency_statistics =
                 FrequencyStatistics::of(metadata, snapshot.snapshot_id).map(Arc::new);
+            self.frequent_items = None;
         }
         Ok(())
     }

@@ -309,3 +309,90 @@ async fn statistics_follow_deletes_and_analyze() -> Result<()> {
     assert_eq!(property(entry, 1, "lakeserve.unreflected-rows"), None);
     Ok(())
 }
+
+/// A join whose key holds many rows of both sides in one value makes far more rows than the
+/// key's distinct values tell: the values that the tables' statistics count show them, and the
+/// aggregate above the join is computed in part below both sides.
+#[tokio::test]
+async fn frequent_join_keys_show_the_rows_a_join_makes() -> Result<()> {
+    use datafusion::common::ScalarValue;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::logical_expr::LogicalPlan;
+    use lakeserve_execution::optimizer::eager_aggregation::EagerAggregation;
+    use lakeserve_execution::options::LakeserveOptions;
+    use lakeserve_iceberg::logical::IcebergTableSource;
+
+    let tables = Tables::new()?;
+    {
+        let state = tables.session.state_ref();
+        let mut state = state.write();
+        let config = state.config_mut();
+        config.set_extension(Arc::new(IcebergMetadataCache::new(
+            &IcebergMetadataCacheOptions::default(),
+        )));
+        config
+            .options_mut()
+            .extensions
+            .insert(LakeserveOptions::default());
+    }
+    // Three in ten rows of each table hold key 0; the others hold keys of their own.
+    for name in ["l", "r"] {
+        tables.create(name, "k BIGINT, v BIGINT", "iceberg").await?;
+        tables
+            .sql(&format!(
+                "INSERT INTO {name} SELECT CASE WHEN id % 10 < 3 THEN 0 ELSE id END, id \
+                 FROM range(20000)"
+            ))
+            .await?;
+    }
+    let sql = "SELECT count(*), sum(l.v) FROM l JOIN r ON l.k = r.k";
+    let plan = tables
+        .dataframe(sql, PlanConfig::default())
+        .await?
+        .logical_plan()
+        .clone();
+    let mut frequent = vec![];
+    plan.apply(|p| {
+        if let LogicalPlan::TableScan(scan) = p
+            && let Some(source) = scan.source.downcast_ref::<IcebergTableSource>()
+        {
+            frequent.push(source.frequent_values("k"));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(frequent.len(), 2);
+    for values in frequent {
+        let values = values.ok_or("no frequent values")?;
+        // The sketch's estimate of the 6,000 rows of key 0.
+        let (value, rows) = values.first().ok_or("no frequent value")?;
+        assert_eq!(value, &ScalarValue::Int64(Some(0)));
+        assert!((5800.0..=6200.0).contains(rows), "{rows}");
+    }
+    let state = SessionStateBuilder::new_from_existing(tables.session.state())
+        .with_optimizer_rule(Arc::new(EagerAggregation))
+        .build();
+    let optimized = state.optimize(&plan)?;
+    assert!(
+        optimized
+            .display_indent()
+            .to_string()
+            .contains("__eager_count"),
+        "{}",
+        optimized.display_indent()
+    );
+    let batches = datafusion::prelude::DataFrame::new(state, plan)
+        .collect()
+        .await?;
+    let batch = batches.first().ok_or("no rows")?;
+    let value = |column: usize| {
+        datafusion::arrow::util::display::array_value_to_string(batch.column(column), 0)
+    };
+    // 6,000 by 6,000 rows of key 0, and each of the 14,000 other keys once; the sum of `l.v` over
+    // them, each row of key 0 of `l` 6,000 times.
+    let zero = (0..20000i64).filter(|id| id % 10 < 3).sum::<i64>();
+    let other = (0..20000i64).filter(|id| id % 10 >= 3).sum::<i64>();
+    assert_eq!(value(0)?, "36014000");
+    assert_eq!(value(1)?, (zero * 6000 + other).to_string());
+    Ok(())
+}

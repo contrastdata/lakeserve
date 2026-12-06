@@ -77,6 +77,25 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   where statistics count at least two rows for each key. TPC-DS q14a and q14b, `INTERSECT`s of
   three joins of sales to items, ran 24% faster at SF100 on one node and 16-18% faster on a
   cluster. Turn it off with `lakeserve.optimizer.duplicate_insensitive_joins`.
+- An aggregate over joins on a key that a few values dominate, such as a count of the rows joined
+  per user where a few users hold thousands of rows in each table, is computed in part below the
+  joins. Planning now reads the most frequent values that a table's statistics count (the
+  frequent-items sketches written with its Iceberg statistics) and estimates a join from the rows
+  of each such value on both sides, where it took every key to hold as many rows: a join that a
+  few keys multiply into billions of rows was estimated at under a million and left as it was.
+  Equality and `IN` filters are estimated from the same counts. An aggregate pushed below a join
+  is pre-aggregated again where that side is itself such a join, and the work of pre-aggregating
+  it is counted from the rows of its inputs. A `COUNT(*)` over a star of four such joins on one
+  key, 18 billion joined rows, took 54 ms where it ran past a minute, and one of 11 billion rows
+  38 ms instead of 42 s.
+- Aggregates over `LEFT`, `RIGHT` and `FULL` outer joins that multiply rows are computed in part
+  below both inputs, as those over inner joins are: a row the join pads with nulls counts once,
+  as one row of its padded side.
+- A collected hash join whose probe side reads a scan of fewer row groups than the query has
+  partitions spreads that scan over all of them with a round-robin exchange, where the join is
+  estimated to make many times the rows it probes with or its build side holds more than 131,072
+  rows. Such a join, and every join above it on the same rows, ran on as many threads as the scan
+  had row groups.
 - An aggregate over an inner join whose inputs both have many rows per join key, as in
   `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
   aggregates each input by its join key first and multiplies each side's sums and counts by the
@@ -126,6 +145,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- Planning a query reads the frequent-items sketches of the Iceberg tables it resolves from their
+  statistics files, once per statistics file while the metadata cache keeps them.
 - The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no
   effect: whether a scan reads its files as they are listed is chosen for each query (see
   `iceberg.stream_files`). It is still accepted.

@@ -1,5 +1,5 @@
-//! Eager aggregation of both inputs of an inner join that multiplies rows (Yan and Larson's double
-//! eager group-by-count).
+//! Eager aggregation of both inputs of an inner or outer join that multiplies rows (Yan and
+//! Larson's double eager group-by-count).
 //!
 //! ```text
 //! Aggregate(G, [sum(l.x), count(*)])          Aggregate(G, [sum(px * cr), sum(cl * cr)])
@@ -12,7 +12,9 @@
 //!
 //! A joined row stands for one row of each input, so a side's partial sums and counts are
 //! multiplied by the other side's count, and extrema are kept as they are; a side that would not
-//! collapse joins as it is. Exact for SUM of decimals and integers (wrapping, or for Spark's checked
+//! collapse joins as it is. A row that an outer join pads stands for one row of its padded side:
+//! there, that side's count is 1 and its partial results are null, as its columns are. Exact for
+//! SUM of decimals and integers (wrapping, or for Spark's checked
 //! sum failing, in the multiplication, where the copies' sum would), COUNT, MIN and MAX;
 //! floating-point sums agree within rounding. It applies where, by the statistics of the inputs (see [`Cardinality`]), the join and
 //! the aggregate above it take at least [`MIN_SAVING`] times the rewrite's work.
@@ -21,6 +23,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Column, DFSchema, Result};
+use datafusion::functions::expr_fn::coalesce;
 use datafusion::functions_aggregate::count::{Count, count_all};
 use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::functions_aggregate::sum::sum_udaf;
@@ -47,6 +50,8 @@ struct SideRows {
     rows: u64,
     keys: u64,
     groups: u64,
+    /// The rows that pre-aggregating the side reads: see [`aggregation_work`].
+    work: u64,
 }
 
 /// How an aggregate is computed over the rows of its side, as they are or pre-aggregated.
@@ -65,8 +70,10 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     let Some(join) = join_input(aggregate) else {
         return Ok(None);
     };
-    if join.join_type != JoinType::Inner
-        || join.filter.is_some()
+    if !matches!(
+        join.join_type,
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+    ) || join.filter.is_some()
         || join.null_aware
         || join.on.is_empty()
     {
@@ -101,8 +108,13 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         log::trace!("double eager aggregation: no estimate of the rows of a join input");
         return Ok(None);
     };
-    let Some(pre_aggregated) = choose_sides(left, right) else {
-        log::trace!("double eager aggregation: {left:?} joined to {right:?} does not pay");
+    // The rows the join makes by the values its keys hold most often, which uniform keys do not
+    // show where a few keys hold many rows of both sides.
+    let joined = Cardinality::of(aggregate.input.as_ref()).map(|joined| joined.rows);
+    let Some(pre_aggregated) = choose_sides(left, right, join.join_type, joined) else {
+        log::trace!(
+            "double eager aggregation: {left:?} joined to {right:?} into {joined:?} rows does not pay"
+        );
         return Ok(None);
     };
     log::trace!(
@@ -211,16 +223,74 @@ fn side_rows(
         rows: cardinality.rows,
         keys: cardinality.distinct(&side_keys)?,
         groups: cardinality.distinct(groups)?,
+        work: aggregation_work(input, cardinality.rows),
     })
+}
+
+/// The rows that an aggregate over `plan`, of `rows` rows, reads once eager aggregation has
+/// rewritten it: its rows, or, where it is a join that makes [`MIN_SAVING`] times the rows its
+/// inputs hold, those of its inputs, which the aggregate pushed below the join then
+/// pre-aggregates in turn.
+fn aggregation_work(plan: &LogicalPlan, rows: u64) -> u64 {
+    let join = match plan {
+        LogicalPlan::Join(join) => join,
+        LogicalPlan::Projection(projection)
+            if projection.expr.iter().all(|e| matches!(e, Expr::Column(_))) =>
+        {
+            match projection.input.as_ref() {
+                LogicalPlan::Join(join) => join,
+                _ => return rows,
+            }
+        }
+        _ => return rows,
+    };
+    if !matches!(
+        join.join_type,
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+    ) || join.filter.is_some()
+        || join.null_aware
+        || join.on.is_empty()
+    {
+        return rows;
+    }
+    let inputs = |input: &LogicalPlan| Cardinality::of(input).map(|input| input.rows);
+    match (inputs(&join.left), inputs(&join.right)) {
+        (Some(left), Some(right))
+            if u128::from(left.saturating_add(right)) * MIN_SAVING <= u128::from(rows) =>
+        {
+            left.saturating_add(right)
+        }
+        _ => rows,
+    }
 }
 
 /// Which sides to pre-aggregate, left then right: of those choices that pay, the one with the
 /// least work. The work is the rows aggregated below the join, plus the rows the join makes, once
-/// as it makes them and once as the aggregate above reads them.
-fn choose_sides(left: SideRows, right: SideRows) -> Option<[bool; 2]> {
+/// as it makes them and once as the aggregate above reads them. An outer join makes at least a
+/// row for each row of the sides it preserves. `estimated` is the rows of the join as the
+/// values of its keys estimate them, where they make more than uniform keys would: the
+/// pre-aggregated sides join on keys of one row each, whose rows uniform keys estimate.
+fn choose_sides(
+    left: SideRows,
+    right: SideRows,
+    join_type: JoinType,
+    estimated: Option<u64>,
+) -> Option<[bool; 2]> {
     let keys = u128::from(left.keys.max(right.keys).max(1));
-    let joined = |left: u64, right: u64| u128::from(left) * u128::from(right) / keys;
-    let joined_before = joined(left.rows, right.rows);
+    let joined = |left: u64, right: u64| {
+        let matched = u128::from(left) * u128::from(right) / keys;
+        let preserved = |side: Side, rows: u64| {
+            if padded(side.other(), join_type) {
+                u128::from(rows)
+            } else {
+                0
+            }
+        };
+        matched
+            .max(preserved(Side::Left, left))
+            .max(preserved(Side::Right, right))
+    };
+    let joined_before = joined(left.rows, right.rows).max(u128::from(estimated.unwrap_or(0)));
     if joined_before < u128::from(MIN_ROWS) {
         return None;
     }
@@ -233,7 +303,7 @@ fn choose_sides(left: SideRows, right: SideRows) -> Option<[bool; 2]> {
             }
         };
         let aggregated =
-            u128::from(if l { left.rows } else { 0 }) + u128::from(if r { right.rows } else { 0 });
+            u128::from(if l { left.work } else { 0 }) + u128::from(if r { right.work } else { 0 });
         aggregated + 2 * joined(rows(left, l), rows(right, r))
     };
     [[true, true], [true, false], [false, true]]
@@ -269,15 +339,24 @@ fn build(
             right,
             join.on.clone(),
             None,
-            JoinType::Inner,
+            join.join_type,
             join.join_constraint,
             join.null_equality,
             false,
         )
         .ok()?,
     );
+    // The count of a side that the join pads with nulls is null in the rows it pads, which stand
+    // for one row of the other side each.
     let count = |side: Side| {
-        pre_aggregated[side.index()].then(|| Expr::Column(Column::from_name(count_name(side))))
+        pre_aggregated[side.index()].then(|| {
+            let count = Expr::Column(Column::from_name(count_name(side)));
+            if padded(side, join.join_type) {
+                coalesce(vec![count, lit(1i64)])
+            } else {
+                count
+            }
+        })
     };
     let final_name = |i: usize| format!("__eager_final_{i}");
     let mut upper = Vec::with_capacity(pushable.len());
@@ -327,7 +406,9 @@ fn pre_aggregate(
             partials.push(Expr::AggregateFunction(p.func.clone()).alias(partial_name(i)));
         }
     }
-    partials.push(count_all().alias(count_name(side)));
+    // `count_all` names its count already: one alias, which the rewrite of the aggregate takes
+    // again where this side is itself a join.
+    partials.push(count_all().unalias().alias(count_name(side)));
     let lower = Aggregate::try_new(
         input,
         groups.into_iter().map(Expr::Column).collect(),
@@ -342,6 +423,11 @@ fn partial_name(i: usize) -> String {
 
 fn count_name(side: Side) -> String {
     format!("__eager_count_{}", side.index())
+}
+
+/// Whether a join of `join_type` pads `side` with nulls where the other side has no match.
+fn padded(side: Side, join_type: JoinType) -> bool {
+    join_type == JoinType::Full || side.padded_by(join_type)
 }
 
 /// The aggregate above the join for `p` and its argument: over `partial`, its partial result, if
@@ -450,7 +536,12 @@ mod tests {
     use crate::options::{LakeserveOptions, default_session_options};
 
     fn side(rows: u64, keys: u64, groups: u64) -> SideRows {
-        SideRows { rows, keys, groups }
+        SideRows {
+            rows,
+            keys,
+            groups,
+            work: rows,
+        }
     }
 
     #[test]
@@ -458,14 +549,21 @@ mod tests {
         // 200,000 rows by (key, group) into 200,000 of 400,000 possible groups, joined on 1,000
         // keys to 120,000 rows: the right side collapses, the left does not.
         assert_eq!(
-            choose_sides(side(200_000, 1_000, 200_000), side(120_000, 1_000, 1_000)),
+            choose_sides(
+                side(200_000, 1_000, 200_000),
+                side(120_000, 1_000, 1_000),
+                JoinType::Inner,
+                None
+            ),
             Some([false, true])
         );
         // Thirty times the rows: both collapse.
         assert_eq!(
             choose_sides(
                 side(6_000_000, 1_000, 400_000),
-                side(3_600_000, 1_000, 1_000)
+                side(3_600_000, 1_000, 1_000),
+                JoinType::Inner,
+                None
             ),
             Some([true, true])
         );
@@ -473,23 +571,102 @@ mod tests {
         assert_eq!(
             choose_sides(
                 side(60_000_000, 15_000_000, 15_000_000),
-                side(15_000_000, 15_000_000, 15_000_000)
+                side(15_000_000, 15_000_000, 15_000_000),
+                JoinType::Inner,
+                None
             ),
             None
         );
         // A star of dimension rows per key that the facts collapse into is the one-sided rewrite's.
         assert_eq!(
-            choose_sides(side(60_000_000, 25, 25), side(25, 25, 25)),
+            choose_sides(
+                side(60_000_000, 25, 25),
+                side(25, 25, 25),
+                JoinType::Inner,
+                None
+            ),
             None
+        );
+        // A left join of facts to a key of a dimension keeps the rows of the facts.
+        assert_eq!(
+            choose_sides(
+                side(60_000_000, 15_000_000, 15_000_000),
+                side(15_000_000, 15_000_000, 15_000_000),
+                JoinType::Left,
+                None
+            ),
+            None
+        );
+        // A left join that multiplies rows collapses as an inner one does.
+        assert_eq!(
+            choose_sides(
+                side(6_000_000, 1_000, 400_000),
+                side(3_600_000, 1_000, 1_000),
+                JoinType::Left,
+                None
+            ),
+            Some([true, true])
+        );
+        // Uniform keys make too few rows, but a few keys that hold many rows of both sides make
+        // many: the smaller side collapses to a row per key, which the larger side's rows join.
+        assert_eq!(
+            choose_sides(
+                side(300_000, 20_000, 20_000),
+                side(50_000, 6_000, 6_000),
+                JoinType::Inner,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            choose_sides(
+                side(300_000, 20_000, 20_000),
+                side(50_000, 6_000, 6_000),
+                JoinType::Inner,
+                Some(40_000_000)
+            ),
+            Some([false, true])
+        );
+        // A side that is itself a join of fewer rows than it makes is pre-aggregated from them.
+        assert_eq!(
+            choose_sides(
+                side(4_600_000, 40_000, 40_000),
+                side(80_000, 25_000, 25_000),
+                JoinType::Inner,
+                Some(9_000_000)
+            ),
+            None
+        );
+        assert_eq!(
+            choose_sides(
+                SideRows {
+                    work: 150_000,
+                    ..side(4_600_000, 40_000, 40_000)
+                },
+                side(80_000, 25_000, 25_000),
+                JoinType::Inner,
+                Some(9_000_000)
+            ),
+            Some([true, true])
         );
         // Too few joined rows.
         assert_eq!(
-            choose_sides(side(20_000, 1_000, 1_000), side(12_000, 1_000, 1_000)),
+            choose_sides(
+                side(20_000, 1_000, 1_000),
+                side(12_000, 1_000, 1_000),
+                JoinType::Inner,
+                None
+            ),
             None
         );
         // A fan-out that pre-aggregation barely reduces.
         assert_eq!(
-            choose_sides(side(100_000, 100, 50_000), side(100_000, 100, 50_000)),
+            choose_sides(
+                side(100_000, 100, 50_000),
+                side(100_000, 100, 50_000),
+                JoinType::Inner,
+                None
+            ),
             None
         );
     }
@@ -800,8 +977,8 @@ mod tests {
                 false,
             ),
             13 => (
-                join(JoinType::Left, &[("lk", "rk")])
-                    .aggregate(vec![col("lg")], vec![sum(col("ri")), count_all()]),
+                join(JoinType::Full, &[("lk", "rk")])
+                    .aggregate(vec![col("lg")], vec![sum(col("ri") + col("li"))]),
                 false,
             ),
             14 => (
@@ -812,6 +989,61 @@ mod tests {
                 inner.aggregate(vec![col("lg")], vec![sum(col("ll") + col("ll"))]),
                 false,
             ),
+            // Outer joins: the rows a join pads stand for one row of their padded side.
+            16 => (
+                join(JoinType::Left, &[("lk", "rk")])
+                    .aggregate(vec![col("lg")], vec![sum(col("ri")), count_all()]),
+                true,
+            ),
+            17 => (
+                join(JoinType::Left, &[("lk", "rk")]).aggregate(
+                    vec![col("lg"), col("rg")],
+                    vec![
+                        count_all(),
+                        count(col("ri")),
+                        count(col("ld")),
+                        sum(col("ll")),
+                        sum(col("rd")),
+                        min(col("rf")),
+                        max(col("li")),
+                    ],
+                ),
+                true,
+            ),
+            18 => (
+                join(JoinType::Right, &[("lk", "rk")]).aggregate(
+                    vec![col("rg")],
+                    vec![
+                        count_all(),
+                        count(col("li")),
+                        sum(col("lf")),
+                        CheckedSum::udaf().call(vec![col("rm")]),
+                    ],
+                ),
+                true,
+            ),
+            19 => (
+                join(JoinType::Full, &[("lk", "rk"), ("lk2", "rk2")]).aggregate(
+                    vec![],
+                    vec![
+                        count_all(),
+                        count(col("li")),
+                        count(col("ri")),
+                        sum(col("ld")),
+                        sum(col("rf")),
+                        max(col("rd")),
+                    ],
+                ),
+                true,
+            ),
+            // A side that is itself a left join, below an inner one.
+            20 => (
+                join(JoinType::Left, &[("lk", "rk")])
+                    .join(s.clone(), JoinType::Inner, &["lk"], &["sk"], None)
+                    .unwrap()
+                    .aggregate(vec![col("sg")], vec![count_all(), sum(col("ri"))]),
+                true,
+            ),
             _ => return None,
         };
         Some((df.unwrap(), rewritten))
@@ -821,10 +1053,10 @@ mod tests {
     async fn the_rows_of_a_join_come_from_the_rows_and_keys_of_its_inputs() {
         let [l, r, _] = tables(true);
         let joined = l.join(r, JoinType::Inner, &["lk"], &["rk"], None).unwrap();
-        // 2,000,000 by 1,000,000 rows on 50 keys, of which the filter is taken to keep a tenth.
+        // 2,000,000 by 1,000,000 rows on 50 keys, of which the bound is taken to keep a third.
         let filtered = joined.clone().filter(col("rg").lt(lit(5))).unwrap();
         let cardinality = Cardinality::of(filtered.logical_plan()).unwrap();
-        assert_eq!(cardinality.rows, 4_000_000_000);
+        assert_eq!(cardinality.rows, 13_333_333_333);
         let lk = Column::new(Some("l"), "lk");
         assert_eq!(cardinality.distinct(std::slice::from_ref(&lk)), Some(50));
         let grouped = joined

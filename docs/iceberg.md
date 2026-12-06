@@ -203,7 +203,9 @@ ignore them, and the files they shape are ordinary Parquet.
 
 `compute_table_stats` also writes two Lakeserve Puffin blob types, both Experimental:
 
-- `lakeserve-frequent-items-v1`: the most frequent values of each column.
+- `lakeserve-frequent-items-v1`: the most frequent values of each column. Planning reads them
+  when it resolves the table, to estimate equality filters and the rows of joins whose keys a
+  few values dominate.
 - `lakeserve-column-group-theta-v1`: distinct counts of the column groups named by the
   procedure's `column_groups` argument.
 
