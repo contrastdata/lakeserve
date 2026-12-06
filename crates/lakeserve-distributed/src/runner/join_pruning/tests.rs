@@ -1498,6 +1498,58 @@ async fn builds_reading_filters_of_joins_above_are_still_built_once() {
     assert!(chained.iter().any(|c| c.build_once && c.needs.len() == 1));
 }
 
+/// DataFusion 56 gives a join a dynamic filter only where a scan below it reads the filter, which
+/// a window or an aggregate on its probe side may keep from any scan. Such a join is still built
+/// once; it prunes nothing, and no other build can read its keys.
+#[tokio::test]
+async fn joins_without_a_dynamic_filter_are_still_built_once() {
+    let ctx = context(&[]);
+    let plan = build_once_plan(&ctx, true, None).await;
+    let join = plan.downcast_ref::<HashJoinExec>().unwrap();
+    let unfiltered: Arc<dyn ExecutionPlan> = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(join.left()),
+            Arc::clone(join.right()),
+            join.on().to_vec(),
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+    assert!(unfiltered.dynamic_expressions_produced().is_empty());
+    let bytes = replicated_build_bytes(join.left(), 0).unwrap();
+    let once = |prune, chains| Selection {
+        prune,
+        build_once: Some(BuildOnce {
+            workers: 4,
+            min_bytes: 3 * bytes,
+            max_replicated_bytes: u64::MAX,
+            rows_inline_max: 0,
+        }),
+        ..selection(chains)
+    };
+    for (prune, chains) in [(false, false), (true, false), (true, true)] {
+        let selected = select(&unfiltered, once(prune, chains)).unwrap();
+        assert_eq!(selected.len(), 1, "prune {prune}, chains {chains}");
+        let candidate = &selected[0];
+        assert!(candidate.build_once && !candidate.prunes && candidate.filter.is_none());
+        assert!(candidate.scans.is_empty() && candidate.needs.is_empty());
+    }
+    // Not worth building once, it is not selected for anything else.
+    let not_worth = Selection {
+        build_once: Some(BuildOnce {
+            min_bytes: 3 * bytes + 1,
+            ..once(true, true).build_once.unwrap()
+        }),
+        ..once(true, true)
+    };
+    assert!(select(&unfiltered, not_worth).unwrap().is_empty());
+}
+
 /// A build whose keys so far rule out no probe unit stops at the first test, as more keys
 /// cannot rule out more; the join runs as planned, and answers alike. Off, it runs to the end.
 #[tokio::test]
