@@ -47,6 +47,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A hash join whose build side holds more distinct keys than an IN list does
+  (`optimizer.hash_join_inlist_pushdown_max_distinct_values`, 150) again skips the files, row
+  groups and pages of its probe side whose range of the join key holds none of those keys. The
+  Bloom filter it passes to the scan carries its own check of the build side, which the scan took
+  for a second join key, so it skipped nothing and read every row group. A table sorted by date,
+  joined to the dates of one month in each year, now reads the row groups of those dates: 443 of
+  3,000 at TPC-DS SF=1000, 2.0 GB instead of 13.6 GB. With
+  `optimizer.hash_join_key_summary_pushdown`, a join's key summaries also skip the row groups whose
+  join key is all NULL.
 - Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
   SF=10 runs 8-10% faster, TPC-H 4-6% and ClickBench 1-2%, on one node and on a cluster.
 - On a node that runs its queries itself, queries that run in the background (their scans read
