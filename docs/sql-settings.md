@@ -100,7 +100,10 @@ SET lakeserve.distributed.join_pruning=true;
 Runtime pruning by the summaries of join keys (`datafusion.optimizer.hash_join_key_summary_pushdown`)
 is on by default. A hash join keeps its summaries only where a scan its filter reaches has files
 whose bounds on the key tell them apart, and only as fine as that scan's pages, so tables whose
-files each hold the key's whole range pay nothing for it.
+files each hold the key's whole range pay nothing for it. On a cluster, a join's runtime filter
+carries the summaries to the scans of the stages that feed it, a partitioned join's too: each
+worker summarizes the keys of its partitions, the producers unite them, and their scans skip row
+groups and pages before they read. A summary whose gaps rule out little is not sent.
 
 With join pruning off, `build_once` and `adaptive_join_distribution` still use
 `join_pruning_max_build_rows`, `join_pruning_max_build_bytes`, `join_pruning_share_builds`,

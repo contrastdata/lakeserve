@@ -317,7 +317,8 @@ config_namespace! {
         /// On a coordinator with workers, whether the summaries of join keys
         /// (`datafusion.optimizer.hash_join_key_summary_pushdown`) and the bounds their scans
         /// prune by are kept only in the queries that join pruning acted on: elsewhere the joins
-        /// whose summaries would prune a scan run in a stage apart from it.
+        /// whose summaries would prune a scan run in a stage apart from it, and their runtime
+        /// filters carry summaries of their own to its scans.
         pub key_summary_follows_pruning: bool, default = true
         /// Whether join pruning also takes partitioned inner and right-semi hash joins, which
         /// then collect their evaluated build in place of partitioning it.

@@ -65,6 +65,9 @@ pub(super) struct PlannedFilter {
     scan_wait_ms: u64,
     /// Whether the build summarizes its keys for the scans.
     summarize: bool,
+    /// The narrowest gap between keys that the summaries leave out, by key column, as the
+    /// join's `key_summary_min_gaps` (none for none).
+    summary_min_gaps: Vec<u64>,
     /// Whether the coordinator may place the filter in the producers' scans itself.
     pub(super) inject: bool,
     /// The id of the join's dynamic filter, if the scans under its probe side hash its keys as
@@ -212,6 +215,11 @@ impl PlannedFilter {
             filter: self.filter,
             local: self.local,
             summarize: self.summarize,
+            summary_min_gaps: if self.summarize {
+                self.summary_min_gaps.clone()
+            } else {
+                vec![]
+            },
         }
     }
 
@@ -359,7 +367,10 @@ fn join_filters(
         (true, true) => scans.wait_ms,
         (true, false) => scans.partitioned_wait_ms,
     };
-    let summarize = wanted && local;
+    // The build summarizes its keys for the scans, collected or partitioned (each owner the keys
+    // of its partitions, which the producers unite), unless the physical optimizer found that no
+    // scan the join's filter reaches can prune by them (`HashJoinExec::key_summaries`).
+    let summarize = wanted && join.key_summaries;
     let mut filters = vec![];
     for (probe, columns) in probes {
         // The filter hashes build keys and probe columns alike only if their types are equal.
@@ -387,6 +398,7 @@ fn join_filters(
             scan_filter,
             scan_wait_ms,
             summarize,
+            summary_min_gaps: join.key_summary_min_gaps.clone(),
             inject,
             join_filter: dynamic_filter.filter(|_| probe_types == build_types),
             under_build: Arc::clone(&under_build),
@@ -1135,7 +1147,8 @@ mod tests {
         assert_eq!(filter.scan_wait_ms, 100);
         assert!(filter.waited_for());
         assert!(filter.inject);
-        assert!(!filter.summarize);
+        // Each owner summarizes the keys of its partitions, which the producers unite.
+        assert!(filter.summarize);
         // A build side past the bound, or no wait: the writers still apply the filter, and the
         // scans read every row.
         for scans in [partitioned_scans(100, 9), partitioned_scans(0, 10)] {
@@ -1154,6 +1167,28 @@ mod tests {
             ..partitioned_scans(100, 10)
         };
         assert_eq!(planned(scans)[0].scan_filter, Some(dynamic));
+    }
+
+    #[test]
+    fn a_join_whose_summaries_prune_no_scan_summarizes_no_filter() {
+        let build = hashed(rows_of("a", "x", 10), 0);
+        let probe = hashed(two_columns("b", "y"), 0);
+        let exchanges = [exchange(1, &build), exchange(2, &probe)];
+        let (join, dynamic) = partitioned_join(&build, &probe, &[(0, 0)]);
+        // As the physical optimizer leaves a join whose probe scans cannot prune by summaries.
+        let join: Arc<dyn ExecutionPlan> = Arc::new(
+            join.downcast_ref::<HashJoinExec>()
+                .unwrap()
+                .builder()
+                .with_key_summaries(false)
+                .build()
+                .unwrap(),
+        );
+        let filters = runtime_filters(&join, &exchanges, 0, partitioned_scans(100, 10)).unwrap();
+        assert_eq!(filters.len(), 1);
+        // The scans still apply the filter, by each row's keys.
+        assert_eq!(filters[0].scan_filter, Some(dynamic));
+        assert!(!filters[0].summarize);
     }
 
     #[test]
@@ -1204,6 +1239,7 @@ mod tests {
             scan_filter: None,
             scan_wait_ms: 0,
             summarize: false,
+            summary_min_gaps: vec![],
             inject: false,
             join_filter: None,
             under_build: Arc::default(),
