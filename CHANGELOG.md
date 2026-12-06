@@ -47,6 +47,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a cluster, a part that a query computes more than once, such as a common table expression
+  that it reads in several places, runs once before the rest of the query, and its rows are sent
+  to each worker in place of every copy, as one process already computed such parts once. It
+  applies where the copies it saves read at least `build_once_min_bytes` and a tenth of what the
+  query reads, it reads no runtime filter that a node outside it fills, and its rows stay within
+  `lakeserve.distributed.repeated_parts_max_bytes` (256 MiB); a part that passes that as it runs
+  is let go, and not tried again on the same data. On two workers at TPC-DS SF100, q14a ran 33%
+  faster, q47 31%, q57 20% and q14b 19%. Turn it off with
+  `lakeserve.distributed.repeated_parts`.
 - Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
   SF=10 runs 8-10% faster, TPC-H 4-6% and ClickBench 1-2%, on one node and on a cluster.
 - On a node that runs its queries itself, queries that run in the background (their scans read

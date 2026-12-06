@@ -7,6 +7,7 @@ mod group_limits;
 mod join_pruning;
 mod local;
 pub(crate) mod ranked_distinct;
+mod repeated_parts;
 mod rerun;
 #[cfg(test)]
 mod reuse_tests;
@@ -63,6 +64,7 @@ use self::background::{
 use self::group_limits::explained_group_limits;
 pub use self::join_pruning::{JOIN_PRUNING, JoinPruningCounters};
 use self::local::{LocalQueries, LocalQuery, prepare_here};
+pub use self::repeated_parts::{REPEATED_PARTS, RepeatedPartsCounters};
 use self::rerun::{
     RERUN_MEMBERSHIP_WAIT, Rerun, fail_when_stalled, final_error, held_while, rerun_once,
     reset_for_rerun,
@@ -494,14 +496,21 @@ impl DistributedJobRunner {
             } else {
                 plan
             };
+            // Parts that the plan computes more than once run once, first; the rows that stand
+            // in for them are held until the query ends.
+            let repeated = self.evaluate_repeated_parts(ctx, plan).await?;
             // Keep the small join builds that pruned the scans reserved until the query ends.
-            let pruned = self.prune_joins_reporting(ctx, plan).await?;
+            let pruned = self.prune_joins_reporting(ctx, repeated.plan).await?;
             if let (Some(analysis), Some(report)) = (&self.analysis, &pruned.report)
                 && let Ok(mut lines) = analysis.join_pruning.lock()
             {
                 lines.extend(report.lines());
             }
-            (Arc::clone(&pruned.plan), pruned.plan, None, pruned.memory)
+            let memory = match (pruned.memory, repeated.memory) {
+                (None, None) => None,
+                held => Some(held),
+            };
+            (Arc::clone(&pruned.plan), pruned.plan, None, memory)
         };
         // Fanout keeps encoders for many files live together. Two large local writes can
         // exhaust the pool before either finishes a file. Queue only those writers together
