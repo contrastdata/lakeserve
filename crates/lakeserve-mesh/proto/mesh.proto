@@ -46,6 +46,12 @@ message WorkerRouting {
   // Outstanding core-equivalents from other coordinators. The recipient counts its own dispatches.
   uint32 other_running = 1;
   repeated CachedBuild builds = 2;
+  // The share of the worker's CPU time that was busy, in thousandths, averaged over about two
+  // seconds: the host's CPU, or the cgroup quota that limits the worker. Absent where the worker
+  // cannot read it.
+  optional uint32 cpu_busy_permille = 3;
+  // The share of the same CPU time that the worker's own process used, as cpu_busy_permille.
+  optional uint32 process_busy_permille = 4;
 }
 
 message CachedBuild {

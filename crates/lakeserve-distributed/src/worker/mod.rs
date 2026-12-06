@@ -1,5 +1,6 @@
 //! The worker role: registers with the coordinators and runs the tasks they send.
 
+mod cpu;
 mod routing;
 mod stage;
 pub(crate) use stage::SharedBinding;

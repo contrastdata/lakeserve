@@ -92,8 +92,9 @@ impl StagePlanner<'_> {
             .map(|scan| (scan.node, scan.config.object_store_url.as_str()))
             .collect();
         let mut tasks = vec![];
-        let assignments = self.place_leaf(partitioned);
-        let assignments = match writer_partitions(plan)? {
+        let writers = writer_partitions(plan)?;
+        let assignments = self.place_leaf(partitioned, writers.is_some());
+        let assignments = match writers {
             Some(writers) => size_writer_assignments(assignments, writers)
                 .into_iter()
                 .map(|(assignment, count)| (assignment, Some(count)))
@@ -405,7 +406,7 @@ impl StagePlanner<'_> {
     ) -> Result<Vec<(usize, Arc<dyn ExecutionPlan>)>> {
         match stage {
             StagePlan::Leaf { plan, partitioned } => self
-                .place_leaf(partitioned)
+                .place_leaf(partitioned, writer_partitions(plan)?.is_some())
                 .into_iter()
                 .map(|a| Ok((a.worker, self.with_splits(plan, partitioned, a)?)))
                 .collect(),

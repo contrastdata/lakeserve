@@ -397,7 +397,7 @@ mod tests {
         let version = coordinator.membership().borrow().version;
         let report = WorkerRouting {
             other_running: 3,
-            builds: vec![],
+            ..Default::default()
         };
         let frame = Heartbeat {
             routing: Some(report),

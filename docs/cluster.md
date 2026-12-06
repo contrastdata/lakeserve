@@ -21,6 +21,26 @@ the plan runs.
   files. Placement and classification share it, so a query the coordinator answers itself is
   planned and placed that way.
 
+## Placement under load
+
+A stage whose scans are split between workers is placed when its query starts: each 64 MiB file
+range goes to the worker that rendezvous hashing prefers for it, which caches it, within
+`lakeserve.distributed.fanout_load_bound` of the worker's share of the stage. Every worker reports
+to its coordinators, about once a second, how busy its CPU has been over the last two seconds or so,
+the host's or, under a cgroup quota, the quota's (`worker/cpu.rs`). With
+`lakeserve.distributed.fanout_load_aware`, a worker whose CPU has stayed much busier than the
+workers' median sheds (`shedding.rs`): whatever keeps it busy, it takes three quarters, half or a
+quarter of its share, until its lead has stayed well below that for 10 seconds, longer if it sheds
+again soon after. Weighted rendezvous hashing makes it give up the same ranges whatever the query,
+each to the worker next in that range's ranking, so its cache moves to one other worker per range
+and comes back when it recovers. The other workers take shed ranges only within their own bound;
+what they have no room for stays with its owner. Stages too small to shed a few ranges of, and
+stages that write, are placed by cores. With `lakeserve.distributed.single_load_aware`,
+single-worker queries count a shedding worker as that share of its cores. Placement never changes
+once a stage starts: load that arrives later is not seen. `lakeserve_fanout_placed_bytes_total` and
+`lakeserve_fanout_stages_total` show how often load moved ranges, and the coordinator logs each
+change of a worker's share.
+
 ## Operator portability
 
 `lakeserve-distributed/src/planner/portability.rs` has one entry per physical operator, recording:
