@@ -604,6 +604,7 @@ pub struct OptimizerConfig {
     pub enable_window_topn: bool,
     pub enable_single_distinct_to_group_by: SingleDistinctToGroupByMode,
     pub expand_views_at_output: bool,
+    pub hash_join_key_summary_pushdown: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -91,13 +91,16 @@ Join pruning runs the small build sides of collected hash joins first. It then s
 row groups whose key bounds or buckets hold none of the build's keys. It is off by default.
 
 It helps when a filter selects few keys and the large table keeps those keys together. It can add
-latency when most files must still be read. To try it, compare a query with these settings off
-and on:
+latency when most files must still be read. To try it, compare a query with it off and on:
 
 ```sql
 SET lakeserve.distributed.join_pruning=true;
-SET datafusion.optimizer.hash_join_key_summary_pushdown=true;
 ```
+
+Runtime pruning by the summaries of join keys (`datafusion.optimizer.hash_join_key_summary_pushdown`)
+is on by default. A hash join keeps its summaries only where a scan its filter reaches has files
+whose bounds on the key tell them apart, and only as fine as that scan's pages, so tables whose
+files each hold the key's whole range pay nothing for it.
 
 With join pruning off, `build_once` and `adaptive_join_distribution` still use
 `join_pruning_max_build_rows`, `join_pruning_max_build_bytes`, `join_pruning_share_builds`,
@@ -194,7 +197,7 @@ section overrides it.
 | `datafusion.execution.time_zone` | none | the server's time zone | Follows `spark.sql.session.timeZone`. Setting it sets the session time zone; `RESET` returns to the server's. | Stable |
 | `datafusion.optimizer.use_statistics_registry` | `false` | `true` | Join reordering and join input selection use Lakeserve's statistics. Preset by `optimizer.use_statistics_registry`. | Stable |
 | `datafusion.optimizer.expand_views_at_output` | `false` | `true` | Results return `Utf8View` and `BinaryView` columns as `LargeUtf8` and `LargeBinary`. Preset by `optimizer.expand_views_at_output`. | Stable |
-| `datafusion.optimizer.hash_join_key_summary_pushdown` | `false` | `false` | Added in Lakeserve's DataFusion branch: scans prune by summaries of join keys as the joins build them. See [join pruning](#joins-pruning). | Experimental |
+| `datafusion.optimizer.hash_join_key_summary_pushdown` | `false` | `true` | Added in Lakeserve's DataFusion branch: scans prune by summaries of join keys as the joins build them, where the scanned files' bounds on the key tell them apart. Preset by `optimizer.hash_join_key_summary_pushdown`. See [join pruning](#joins-pruning). | Stable |
 | `datafusion.execution.meta_fetch_concurrency` | `32` | `512` | Files whose metadata a scan reads at once while planning. Preset by `execution.meta_fetch_concurrency`. | Stable |
 | `datafusion.execution.spill_compression` | `uncompressed` | `lz4_frame` | Preset by `runtime.temporary_files.compression`. | Stable |
 | `datafusion.execution.listing_table_ignore_subdirectory` | `true` | `false` | Listing a directory of files reads its subdirectories too. | Stable |
