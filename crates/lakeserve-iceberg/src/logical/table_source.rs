@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{Result, Statistics};
+use datafusion::common::{Result, ScalarValue, Statistics};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableSource};
 use lakeserve_source::datasource::{FileSample, MergeCapableSource};
 
@@ -119,6 +119,12 @@ impl IcebergTableSource {
     /// The statistics of the table's snapshot, by the columns of [`TableSource::schema`].
     pub fn statistics(&self) -> Statistics {
         self.scan.table_statistics()
+    }
+
+    /// The values of column `name` that the table's statistics count among its most frequent,
+    /// with the rows of the table that hold each.
+    pub fn frequent_values(&self, name: &str) -> Option<Arc<[(ScalarValue, f64)]>> {
+        self.scan.column_frequent_values(name)
     }
 }
 

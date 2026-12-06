@@ -590,6 +590,17 @@ impl Scan {
     }
 }
 
+/// The values of column `name` of the table that `source` reads that its statistics count among
+/// the most frequent, with the rows of the table that hold each.
+fn source_frequent_values(
+    source: &Arc<dyn TableSource>,
+    name: &str,
+) -> Option<Arc<[(ScalarValue, f64)]>> {
+    source
+        .downcast_ref::<IcebergTableSource>()?
+        .frequent_values(name)
+}
+
 /// The statistics of the table that `source` reads, by the columns of its schema.
 fn source_statistics(source: &Arc<dyn TableSource>) -> Option<Statistics> {
     if let Some(iceberg) = source.downcast_ref::<IcebergTableSource>() {
