@@ -221,41 +221,41 @@ object_store = { version = "0.13.2", features = ["aws", "gcp", "azure", "http"] 
 # in the lock file is patched, so no second copy from crates.io is linked. `ci/local-forks.toml`
 # builds against checkouts of the forks instead.
 # contrast-55.2.0-5 reads Parquet NaN counts, which need arrow-rs contrast-59.3.3-2 below.
-datafusion = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-catalog = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-catalog-listing = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-common = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-common-runtime = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-datasource = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-datasource-arrow = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-datasource-csv = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-datasource-json = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-datasource-parquet = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-doc = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-execution = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-expr = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-expr-common = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-functions = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-functions-aggregate = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-functions-aggregate-common = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-functions-nested = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-functions-table = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-functions-window = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-functions-window-common = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-macros = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-optimizer = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-physical-expr = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-physical-expr-adapter = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-physical-expr-common = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-physical-optimizer = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-physical-plan = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-proto = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-proto-common = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-proto-models = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-pruning = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-session = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-spark = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
-datafusion-sql = { git = "https://github.com/contrastdata/contrast-datafusion", tag = "contrast-55.2.0-5" }
+datafusion = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-catalog = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-catalog-listing = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-common = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-common-runtime = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-datasource = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-datasource-arrow = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-datasource-csv = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-datasource-json = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-datasource-parquet = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-doc = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-execution = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-expr = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-expr-common = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-functions = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-functions-aggregate = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-functions-aggregate-common = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-functions-nested = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-functions-table = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-functions-window = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-functions-window-common = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-macros = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-optimizer = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-physical-expr = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-physical-expr-adapter = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-physical-expr-common = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-physical-optimizer = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-physical-plan = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-proto = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-proto-common = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-proto-models = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-pruning = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-session = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-spark = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
+datafusion-sql = { git = "https://github.com/contrastdata/contrast-datafusion", rev = "35f188b32ceedd9d31ebe0b80436ec834c914a7e" }
 # Arrow and Parquet come from Lakeserve's fork of arrow-rs (contrastdata/contrast-arrow-rs, branch
 # `lakeserve`, based on 59.3.3) at a tag, as DataFusion's: its Parquet reader takes a cache of
 # decompressed pages. Every arrow-rs crate in the lock file is patched, so no second copy from
