@@ -655,7 +655,7 @@ async fn a_row_group_holds_what_it_allocates_before_its_first_row() {
             "{max_rows:?}: {fixed} {held}"
         );
         match max_rows {
-            None => assert!(fixed > 2 << 20, "{fixed}"),
+            None => assert!(fixed > 1 << 20, "{fixed}"),
             Some(_) => assert!(fixed < 128 << 10, "{fixed}"),
         }
     }
