@@ -328,6 +328,7 @@ fn apply_execution_options(options: &mut ConfigOptions, config: &AppConfig) -> R
         config.optimizer.enable_single_distinct_to_group_by
             != SingleDistinctToGroupByMode::Explicit(false);
     optimizer.expand_views_at_output = config.optimizer.expand_views_at_output;
+    optimizer.hash_join_key_summary_pushdown = config.optimizer.hash_join_key_summary_pushdown;
     Ok(())
 }
 
