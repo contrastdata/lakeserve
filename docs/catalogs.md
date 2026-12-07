@@ -43,6 +43,11 @@ For AWS Glue's or S3 Tables' REST endpoint, use `iceberg_rest` with `sigv4_regio
 `glue` catalog for tables with mixed-case names (see
 [Glue REST schema safety](#glue-rest-schema-safety)).
 
+S3 Tables manages its tables' files and drops a table only together with them, so with
+`sigv4_service = "s3tables"`, `DROP TABLE` deletes the table's data with or without `PURGE`
+(Lakeserve sends `purgeRequested=true`). Other REST catalogs are never asked to purge (see
+[file deletion](iceberg.md#maintenance-and-file-deletion)).
+
 ## Credentials
 
 - **AWS.** Glue catalogs, SigV4 signing and S3 use the default AWS credential chain, such as the
