@@ -51,6 +51,7 @@ url = { workspace = true }
 [dev-dependencies]
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
+flate2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = { workspace = true }
 tempfile = { workspace = true }

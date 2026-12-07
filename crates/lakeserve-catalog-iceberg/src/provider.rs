@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lakeserve_catalog::credentials::CatalogCredentials;
@@ -181,6 +182,10 @@ struct Endpoint {
     credentials: Arc<dyn CatalogCredentials>,
     http_client: reqwest::Client,
     signer: Option<Arc<dyn RequestSigner>>,
+    /// Set once the catalog answered a matching weak ETag in full, as one that compares
+    /// `If-None-Match` exactly does behind a proxy that compresses (and so weakens the ETags of)
+    /// its answers: `If-None-Match` then drops the `W/`.
+    strong_etags: Arc<AtomicBool>,
 }
 
 impl Endpoint {
@@ -233,6 +238,7 @@ pub struct IcebergRestCatalogProvider {
     signer: Option<Arc<dyn RequestSigner>>,
     table_states: TableStates,
     table_statuses: TableStatuses,
+    strong_etags: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -265,6 +271,7 @@ impl IcebergRestCatalogProvider {
             signer,
             table_states,
             table_statuses,
+            strong_etags: Arc::default(),
         })
     }
 
@@ -280,6 +287,7 @@ impl IcebergRestCatalogProvider {
             credentials: Arc::clone(&self.options.credentials),
             http_client: self.http_client.clone(),
             signer: self.signer.clone(),
+            strong_etags: Arc::clone(&self.strong_etags),
         })
     }
 
@@ -2205,6 +2213,9 @@ fn rest_http_client(
     request_timeout: Duration,
 ) -> CatalogResult<reqwest::Client> {
     reqwest::Client::builder()
+        // `loadTable` answers carry the whole table metadata, which grows with every snapshot
+        // and compresses well, so ask for gzip and decompress it.
+        .gzip(true)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
@@ -2575,11 +2586,15 @@ async fn fetch_table(
     display: String,
     metadata_files: Option<Arc<TableMetadataFiles>>,
 ) -> Result<Fetched, FetchError> {
+    let sent = etag.map(|etag| match etag.strip_prefix("W/") {
+        Some(strong) if endpoint.strong_etags.load(Ordering::Relaxed) => strong.to_string(),
+        _ => etag,
+    });
     let response = endpoint
         .with_auth_retry(|client| {
             let prefix = prefix.clone();
             let key = key.clone();
-            let etag = etag.clone();
+            let etag = sent.clone();
             async move {
                 // Branch and tag snapshots are enough here; time travel and the metadata
                 // tables read the metadata file, which lists every snapshot.
@@ -2604,6 +2619,15 @@ async fn fetch_table(
                 .get(reqwest::header::ETAG)
                 .and_then(|value| value.to_str().ok())
                 .map(ToOwned::to_owned);
+            if let Some(sent) = sent
+                && sent.starts_with("W/")
+                && etag.as_deref() == Some(sent.as_str())
+                && !endpoint.strong_etags.swap(true, Ordering::Relaxed)
+            {
+                log::info!(
+                    "{display}: the catalog ignores matching weak ETags; sending them strong"
+                );
+            }
             let mut result = response.inner;
             if let Some(files) = metadata_files {
                 files.apply_to_result(&mut result).await;

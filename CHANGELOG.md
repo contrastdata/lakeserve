@@ -142,6 +142,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   facts below an aggregation or a semi join, as it did for smaller dimensions, when reading the
   dimension again costs less than the rows it removes. TPC-DS q64 at SF=100 ran 7x faster on its
   first run, where it waited on which of two scans finished first.
+- Requests to an Iceberg REST catalog ask for gzip. Polaris, Lakekeeper, Nessie, Databricks Unity
+  Catalog and Iceberg's REST catalog then send table metadata 12-14x smaller: a table with 1.4 MB
+  of metadata loaded from Polaris over a 70 Mbit/s link in 80 ms instead of 207 ms. On a fast
+  local network, the catalog's compression can add a few milliseconds.
 
 ### Behaviour that changed
 
