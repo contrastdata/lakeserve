@@ -1,0 +1,696 @@
+//! Whether work small enough for one worker runs whole on one, or spread over the owners of its
+//! ranges: whichever is estimated to cost less, the query and the queries already running.
+//!
+//! A query or stage that decodes little runs whole on one worker by default
+//! (`single_worker_threshold`): it then starts no task on every worker, gathers no partial
+//! results, and no two workers read one file's metadata. But the stages of other queries read each
+//! range on the worker that owns it, so one worker reading a whole query reads the ranges that
+//! other workers hold from object storage, as if they were not cached. Spread over the owners of
+//! its ranges, each range is read where it is cached, on the cores of every worker.
+//!
+//! What each costs depends on where the ranges were read and on how busy the workers are:
+//!
+//! - Where: the coordinator records the workers that read each column of each range
+//!   ([`ReadLocality`]). A range is warm on the workers that read every column the work reads,
+//!   and cold elsewhere. A range no worker is known to have read
+//!   is cold anywhere: spreading it is not credited with fetching it faster, so work whose data is
+//!   nowhere warm stays whole, and is warm on its worker when it runs again. Data starts out warm
+//!   on its owners when it is written through the cluster, or read by a stage that fans out.
+//! - How busy: the coordinator times the tasks it runs on each worker ([`TaskTimes`]). Under
+//!   load a task waits before and while it runs, and that wait is about as long for a small task
+//!   as for one many times its size and varies widely from task to task. Work spread over several
+//!   workers finishes with its slowest task, so it pays the longest of their waits, which exceeds
+//!   the average wait the more workers it waits on (fork-join queueing; Dean and Barroso, "The
+//!   Tail at Scale"). Each way is costed as the expected time of its slowest task, from the waits
+//!   the latest small tasks on each worker met beyond their estimated time on an idle worker,
+//!   scaled by the tasks each worker runs now over those it ran on average (Little's law over the
+//!   same task times), plus the core time it takes from the tasks running there: to first order,
+//!   processor sharing delays each of them by that much. An
+//!   idle cluster spreads work wherever that is faster; a busy one keeps small work whole, where
+//!   its one task waits once. Whole work runs on the worker where it is expected to cost least:
+//!   where it is warm unless that worker waits longer than fetching it elsewhere takes.
+//! - Switching: running the work the other way may cost more only until that way's data is warm.
+//!   The choice for each piece of work keeps the way that is cheaper now until what the other
+//!   would have saved, warm, adds up to what its colder first run costs, as in the rent-or-buy
+//!   problem: at most twice what knowing the future would cost, and a passing change of load is
+//!   not worth a switch.
+//!
+//! The rates are those of a worker reading Parquet from object storage, measured on Graviton4
+//! hosts against S3 (see the constants). The choice follows from their ratios and the query's own
+//! data, locality and load, not from a size threshold.
+
+use datafusion::datasource::listing::PartitionedFile;
+use lakeserve_mesh::WorkerInfo;
+
+use super::placement::spread_owners;
+use super::split::{OWNER_SCORE_BUDGET, Split, ranked_workers};
+use crate::locality::{ReadLocality, worker_bit};
+use crate::task_times::Recent;
+#[cfg(doc)]
+use crate::task_times::TaskTimes;
+
+/// Decoded bytes a core scans, filters and aggregates per second: the scans and aggregations of
+/// single tables, warm on one worker, took 1.2 to 2.9 GB per second of a Graviton4 core, 1.4 at
+/// the median.
+const DECODE_BYTES_PER_CORE_SECOND: f64 = 1.4e9;
+
+/// Decoded bytes a worker fetches per second of ranges it does not hold: a cold read of a narrow
+/// column from S3 by one worker measured about 175 MB/s decoded.
+const FETCH_BYTES_PER_SECOND: f64 = 200e6;
+
+/// The first byte of a worker's cold reads from object storage: a round trip to S3 takes 20 to
+/// 30 ms, and a worker's reads of its ranges and their files' metadata go out together.
+const FETCH_LATENCY_SECONDS: f64 = 0.025;
+
+/// What each task beyond the first adds to a query's time: its start, plan decoding and the
+/// gathering of its partial results.
+const TASK_LATENCY_SECONDS: f64 = 0.002;
+
+/// Core time each task takes besides its scan: decoding its plan, opening its scans, and
+/// producing and merging partial results. Under saturation, spreading the short queries of a
+/// dashboard mix over four workers cost about 2% of throughput, some 5 ms of a core per task.
+const TASK_CORE_SECONDS: f64 = 0.005;
+
+/// How a query or stage small enough for one worker runs.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Choice {
+    /// Whole on one worker, the first of this ranking that has room for it; each worker with the
+    /// bytes of the work's ranges it is expected to hold, by which it is ranked.
+    Whole(Vec<(usize, u64)>),
+    /// Over the owners of its ranges, as a fanned-out stage is placed.
+    Spread,
+}
+
+/// What a worker would do of one way of running the work, in decoded bytes.
+#[derive(Debug, Default, Clone, Copy)]
+struct Share {
+    /// Of ranges it holds.
+    warm: f64,
+    /// Of ranges only other workers hold.
+    elsewhere: f64,
+    /// Of ranges no worker is known to have read.
+    nowhere: f64,
+    /// Whether the worker runs a task of it.
+    tasked: bool,
+}
+
+/// Chooses whether `splits`, which decode `decoded` bytes, run whole on one of `workers` or
+/// spread over the owners of their ranges, where spreading runs `stages` tasks on each worker
+/// and places ranges within `bound` of each worker's share. `recent` gives how busy each worker
+/// is, and `locality` the readers of each range.
+pub(super) fn choose(
+    splits: &[&Split],
+    decoded: u64,
+    stages: usize,
+    workers: &[WorkerInfo],
+    bound: f64,
+    recent: &[Recent],
+    locality: &ReadLocality,
+    memory: Option<Memory>,
+) -> (Choice, Vec<f64>, Memory) {
+    // As `by_owned_bytes` bounds the rendezvous scores of a task: past the budget, the largest
+    // splits stand for the rest.
+    let mut weighed: Vec<&Split> = splits.to_vec();
+    let limit = (OWNER_SCORE_BUDGET / workers.len().max(1)).max(1);
+    if weighed.len() > limit {
+        weighed.select_nth_unstable_by(limit - 1, |a, b| b.bytes.cmp(&a.bytes));
+        weighed.truncate(limit);
+    }
+    let total: u64 = weighed.iter().map(|split| split.bytes).sum();
+    let Some(largest) = weighed.iter().max_by_key(|split| split.bytes) else {
+        return (
+            Choice::Whole((0..workers.len()).map(|worker| (worker, 0)).collect()),
+            vec![],
+            Memory::default(),
+        );
+    };
+    // Ties go to the rendezvous order of the largest range, as a lookup of one file retries.
+    let fallback = ranked_workers(workers, location(&largest.file), largest.range);
+    if workers.len() < 2 || total == 0 {
+        return (
+            Choice::Whole(fallback.into_iter().map(|worker| (worker, 0)).collect()),
+            vec![],
+            Memory::default(),
+        );
+    }
+    let bits: Vec<u64> = workers.iter().map(|w| worker_bit(&w.id)).collect();
+    let holders: Vec<u64> = locality.holders(
+        weighed
+            .iter()
+            .map(|split| (location(&split.file), split.range, &split.columns[..])),
+    );
+    // Spread, each range goes where a fanned-out stage places it.
+    let owners = spread_owners(workers, &weighed, bound);
+    // A worker holds what it read, and is taken to hold what it owns and no worker is known to
+    // have read, as owners do once a stage reads it.
+    let mut held = vec![0u64; workers.len()];
+    for ((split, &holding), &owner) in weighed.iter().zip(&holders).zip(&owners) {
+        for (worker, &bit) in bits.iter().enumerate() {
+            if holding & bit != 0 || (holding == 0 && worker == owner) {
+                held[worker] += split.bytes;
+            }
+        }
+    }
+    let decoded_of = |split: &Split| decoded as f64 * split.bytes as f64 / total as f64;
+    // What each worker would do, its ranges where they are held now or, `warmed`, once it read them.
+    let shares = |runner: &dyn Fn(usize) -> usize, warmed: bool| {
+        let mut shares = vec![Share::default(); workers.len()];
+        for (i, split) in weighed.iter().enumerate() {
+            let worker = runner(i);
+            let share = &mut shares[worker];
+            share.tasked = true;
+            let bytes = decoded_of(split);
+            match holders[i] {
+                _ if warmed => share.warm += bytes,
+                0 => share.nowhere += bytes,
+                holding if holding & bits[worker] != 0 => share.warm += bytes,
+                _ => share.elsewhere += bytes,
+            }
+        }
+        shares
+    };
+    let stages = stages.max(1);
+    // Whole, the work may run on any worker: the one that holds its ranges reads them warm, and
+    // another fetches them, but may finish sooner if it waits less. Each is costed alike, and the
+    // ranking puts the cheapest first, so that work that a busy worker holds goes to one less busy
+    // when the waiting saved there outweighs the reading (as affinity scheduling weighs the
+    // queues of the servers that hold a task's data against those of the rest; Xie, Yekkehkhany
+    // and Lu, "Scheduling with multi-level data locality", 2016). Work warm on several workers
+    // goes to the least busy of them. Ties keep the order of the bytes held, then the rendezvous
+    // order.
+    let wholes: Vec<(f64, f64)> = (0..workers.len())
+        .map(|worker| {
+            let (cost, idle) = cost(&shares(&|_| worker, false), 1, workers, recent);
+            (cost, idle[worker])
+        })
+        .collect();
+    let mut ranking = fallback;
+    ranking.sort_by_key(|&worker| std::cmp::Reverse(held[worker]));
+    ranking.sort_by(|&a, &b| wholes[a].0.total_cmp(&wholes[b].0));
+    let whole_shares = shares(&|_| ranking[0], false);
+    let whole = wholes[ranking[0]].0;
+    let (spread, spread_idle) = cost(&shares(&|i| owners[i], false), stages, workers, recent);
+    log::debug!(
+        "{} ranges decoding {decoded} bytes in {stages} stages, recent {:?}: whole on {} {whole:.4} s, \
+         spread {spread:.4} s",
+        weighed.len(),
+        recent
+            .iter()
+            .map(|r| (r.delays.len(), mean(&r.delays), r.jobs, r.running))
+            .collect::<Vec<_>>(),
+        workers[ranking[0]].id,
+    );
+    // Running the work the other way may cost more this time only because its data is not where
+    // that way reads it, and once read there it is: switching pays a cold run once to save on every
+    // later one. As in the rent-or-buy problem, keep the way that is cheaper now (rent) until what
+    // the other would have saved, warm, adds up to what its colder first run costs (buy), then
+    // switch. That pays at most twice what knowing the future would (Karlin et al., competitive
+    // snoopy caching), and a passing change of load is not worth a switch.
+    let memory = memory.unwrap_or_default();
+    let cheaper = spread < whole;
+    let warm_whole = || cost(&shares(&|_| ranking[0], true), 1, workers, recent).0;
+    let warm_spread = || cost(&shares(&|i| owners[i], true), stages, workers, recent).0;
+    let (now, this_warm, other_now, other_warm) = match cheaper {
+        true => (spread, warm_spread(), whole, warm_whole()),
+        false => (whole, warm_whole(), spread, warm_spread()),
+    };
+    let mut regret = match memory.toward_spread == !cheaper {
+        true => memory.regret,
+        false => 0.0,
+    };
+    let mut spreads = cheaper;
+    if other_warm < this_warm {
+        regret += this_warm - other_warm;
+        let switching = (other_now - other_warm) - (now - this_warm);
+        if regret >= switching {
+            spreads = !cheaper;
+            regret = 0.0;
+        }
+    }
+    let memory = Memory {
+        toward_spread: !cheaper,
+        regret,
+    };
+    let read = whole_shares[ranking[0]];
+    log::debug!(
+        "{}: whole on {} would read {:.0} bytes warm, {:.0} that other workers hold, {:.0} that none \
+         read",
+        if spreads { "spread" } else { "whole" },
+        workers[ranking[0]].id,
+        read.warm,
+        read.elsewhere,
+        read.nowhere,
+    );
+    if spreads {
+        (Choice::Spread, spread_idle, memory)
+    } else {
+        // A whole run may start on another worker of the ranking, expected to take what it would
+        // there when idle.
+        let idle = wholes.iter().map(|&(_, idle)| idle).collect();
+        (
+            Choice::Whole(ranking.into_iter().map(|w| (w, held[w])).collect()),
+            idle,
+            memory,
+        )
+    }
+}
+
+/// What the choices for a piece of work saved up: the seconds that running it the other way
+/// (`toward_spread` or not) would have saved, with its data warm there.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Memory {
+    pub(crate) toward_spread: bool,
+    pub(crate) regret: f64,
+}
+
+/// The mean of `samples`, if any.
+fn mean(samples: &[f64]) -> Option<f64> {
+    (!samples.is_empty()).then(|| samples.iter().sum::<f64>() / samples.len() as f64)
+}
+
+/// What a worker's task of the work takes: the first round trip of its cold reads, then its
+/// fetching overlapped with its core time.
+#[derive(Debug, Default, Clone, Copy)]
+struct TaskTime {
+    first: f64,
+    fetch: f64,
+    /// Seconds on the worker's cores when it runs nothing else.
+    cpu: f64,
+}
+
+impl TaskTime {
+    fn idle(&self) -> f64 {
+        self.first + self.fetch.max(self.cpu)
+    }
+
+    /// What it may take on a worker, given how its recent tasks fared: its idle time, delayed
+    /// as one of them was, scaled to the tasks the worker runs now.
+    fn outcomes(&self, recent: &Recent) -> Vec<f64> {
+        let scale = recent.wait_scale();
+        match recent.delays.is_empty() {
+            true => vec![self.idle()],
+            false => recent
+                .delays
+                .iter()
+                .map(|delay| self.idle() + delay * scale)
+                .collect(),
+        }
+    }
+}
+
+/// The expected time until the slowest of several workers finishes, given what each worker's
+/// task may take as equally likely outcomes, independently; workers with none run no task. A query
+/// waits for all of its tasks, so spreading it pays the slowest worker's delay, which under load
+/// exceeds the average delay (fork-join queueing).
+fn expected_slowest(outcomes: &[Vec<f64>]) -> f64 {
+    let mut points: Vec<(f64, usize)> = outcomes
+        .iter()
+        .enumerate()
+        .flat_map(|(worker, values)| values.iter().map(move |&value| (value, worker)))
+        .collect();
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The distribution of the slowest is the product of the workers' distributions.
+    let mut counts = vec![0usize; outcomes.len()];
+    let mut missing = outcomes.iter().filter(|values| !values.is_empty()).count();
+    let mut product = 1.0;
+    let mut before = 0.0;
+    let mut expected = 0.0;
+    for (value, worker) in points {
+        let count = &mut counts[worker];
+        product *= match *count {
+            0 => {
+                missing -= 1;
+                1.0 / outcomes[worker].len() as f64
+            }
+            had => (had + 1) as f64 / had as f64,
+        };
+        *count += 1;
+        let cdf = if missing == 0 { product } else { 0.0 };
+        expected += value * (cdf - before);
+        before = cdf;
+    }
+    expected
+}
+
+/// The estimated seconds a way of running the work costs, with `stages` tasks on each worker
+/// that runs some of it: the time until its slowest task finishes, and the delay its core time
+/// causes the jobs running where it runs.
+///
+/// A worker overlaps fetching with decoding, so its time is the longer of the two, after the first
+/// round trip of its cold reads. Ranges only other workers hold are fetched by each worker at its
+/// own rate. Ranges no worker is known to have read are charged whole to every worker that reads
+/// any of them, as from one pipe: spreading cold data is not credited with fetching it faster,
+/// since workers that split a file each read its metadata.
+fn cost(
+    shares: &[Share],
+    stages: usize,
+    workers: &[WorkerInfo],
+    recent: &[Recent],
+) -> (f64, Vec<f64>) {
+    let nowhere = shares.iter().map(|share| share.nowhere).sum::<f64>() / FETCH_BYTES_PER_SECOND;
+    let mut outcomes: Vec<Vec<f64>> = vec![vec![]; workers.len()];
+    let mut idle = vec![0.0; workers.len()];
+    let mut taken = 0.0;
+    let mut tasks = 0usize;
+    for (worker, ((share, info), recent)) in shares.iter().zip(workers).zip(recent).enumerate() {
+        if !share.tasked {
+            continue;
+        }
+        tasks += stages;
+        let cores = f64::from(info.cores.max(1));
+        let core_seconds = (share.warm + share.elsewhere + share.nowhere)
+            / DECODE_BYTES_PER_CORE_SECOND
+            + TASK_CORE_SECONDS * stages as f64;
+        let time = TaskTime {
+            first: if share.elsewhere + share.nowhere > 0.0 {
+                FETCH_LATENCY_SECONDS
+            } else {
+                0.0
+            },
+            fetch: share.elsewhere / FETCH_BYTES_PER_SECOND
+                + if share.nowhere > 0.0 { nowhere } else { 0.0 },
+            cpu: core_seconds / cores,
+        };
+        idle[worker] = time.idle();
+        outcomes[worker] = time.outcomes(recent);
+        // Its core time delays each job running there by as much, as processor sharing divides
+        // the cores between them (to first order).
+        taken += core_seconds / cores * recent.running;
+    }
+    (
+        expected_slowest(&outcomes) + TASK_LATENCY_SECONDS * tasks.saturating_sub(1) as f64 + taken,
+        idle,
+    )
+}
+
+fn location(file: &PartitionedFile) -> &str {
+    file.object_meta.location.as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::split;
+    use crate::test::worker;
+
+    /// The default `fanout_load_bound`.
+    const BOUND: f64 = 1.25;
+
+    fn splits(count: usize, bytes: u64) -> Vec<Split> {
+        (0..count)
+            .map(|i| Split {
+                file: PartitionedFile::new(format!("t/{i}.parquet"), bytes),
+                range: 0,
+                bytes,
+                columns: std::sync::Arc::new([]),
+            })
+            .collect()
+    }
+
+    /// The choice with each worker running `jobs` lately, its small work delayed by about as many
+    /// times 10 ms.
+    fn pick(
+        splits: &[&Split],
+        decoded: u64,
+        stages: usize,
+        workers: &[WorkerInfo],
+        jobs: &[f64],
+        locality: &ReadLocality,
+        previous: Option<Memory>,
+    ) -> Choice {
+        let recent: Vec<Recent> = jobs.iter().map(|&jobs| loaded(jobs)).collect();
+        choose(
+            splits, decoded, stages, workers, BOUND, &recent, locality, previous,
+        )
+        .0
+    }
+
+    fn loaded(jobs: f64) -> Recent {
+        Recent {
+            delays: match jobs > 0.0 {
+                true => vec![0.0, 0.02 * jobs],
+                false => vec![],
+            },
+            jobs,
+            running: jobs,
+        }
+    }
+
+    #[test]
+    fn the_slowest_worker_is_expected_past_the_mean_of_any() {
+        assert!((expected_slowest(&[vec![1.0]]) - 1.0).abs() < 1e-9);
+        assert!((expected_slowest(&[vec![1.0, 3.0]]) - 2.0).abs() < 1e-9);
+        // Two workers each 1 or 3 equally: the slowest is 3 unless both are 1.
+        let both = expected_slowest(&[vec![1.0, 3.0], vec![1.0, 3.0]]);
+        assert!((both - 2.5).abs() < 1e-9, "{both}");
+        // A worker that runs nothing does not count.
+        let one = expected_slowest(&[vec![1.0, 3.0], vec![]]);
+        assert!((one - 2.0).abs() < 1e-9, "{one}");
+    }
+
+    fn workers() -> Vec<WorkerInfo> {
+        ["a", "b", "c", "d"].map(|id| worker(id, 8)).to_vec()
+    }
+
+    /// Each of `stages` read where a fanned-out stage places its splits.
+    fn read_by_owners(workers: &[WorkerInfo], stages: &[&[Split]]) -> ReadLocality {
+        let locality = ReadLocality::default();
+        for splits in stages {
+            let refs: Vec<&Split> = splits.iter().collect();
+            for (split, owner) in splits.iter().zip(spread_owners(workers, &refs, BOUND)) {
+                locality.record(&workers[owner].id, &split::reads([split])[..]);
+            }
+        }
+        locality
+    }
+
+    #[test]
+    fn work_whose_ranges_their_owners_hold_spreads_on_an_idle_cluster() {
+        let workers = workers();
+        let splits = splits(12, 8 << 20);
+        let locality = read_by_owners(&workers, &[&splits[..]]);
+        let refs: Vec<&Split> = splits.iter().collect();
+        assert_eq!(
+            pick(&refs, 60 << 20, 1, &workers, &[0.0; 4], &locality, None),
+            Choice::Spread
+        );
+        // The more stages spreading starts, the more it costs; past the time it saves, never.
+        let staged = pick(&refs, 60 << 20, 100, &workers, &[0.0; 4], &locality, None);
+        assert!(matches!(staged, Choice::Whole(_)), "{staged:?}");
+    }
+
+    #[test]
+    fn work_whose_ranges_no_worker_holds_runs_whole() {
+        let workers = workers();
+        let splits = splits(12, 8 << 20);
+        let refs: Vec<&Split> = splits.iter().collect();
+        let choice = pick(
+            &refs,
+            60 << 20,
+            1,
+            &workers,
+            &[0.0; 4],
+            &ReadLocality::default(),
+            None,
+        );
+        assert!(matches!(choice, Choice::Whole(_)), "{choice:?}");
+    }
+
+    #[test]
+    fn work_that_ran_whole_on_a_worker_runs_there_again() {
+        let workers = workers();
+        let splits = splits(12, 8 << 20);
+        let locality = ReadLocality::default();
+        locality.record("c", &split::reads(&splits)[..]);
+        let refs: Vec<&Split> = splits.iter().collect();
+        let choice = pick(&refs, 60 << 20, 1, &workers, &[0.0; 4], &locality, None);
+        assert!(matches!(choice, Choice::Whole(_)), "{choice:?}");
+        let Choice::Whole(ranking) = choice else {
+            return;
+        };
+        assert_eq!(
+            ranking[0],
+            (2, 12 * (8 << 20)),
+            "the worker that read it all"
+        );
+    }
+
+    /// The workers of a whole choice, the first first.
+    fn order(choice: &Choice) -> Vec<usize> {
+        match choice {
+            Choice::Whole(ranking) => ranking.iter().map(|&(worker, _)| worker).collect(),
+            Choice::Spread => vec![],
+        }
+    }
+
+    #[test]
+    fn a_busy_holder_gives_small_work_to_a_less_busy_worker_and_keeps_large_work() {
+        let workers = workers();
+        let small = splits(1, 2 << 20);
+        let large = splits(12, 64 << 20);
+        let locality = ReadLocality::default();
+        locality.record("c", &split::reads(&small)[..]);
+        locality.record("c", &split::reads(&large)[..]);
+        let small: Vec<&Split> = small.iter().collect();
+        let large: Vec<&Split> = large.iter().collect();
+        // The holder's small tasks waited up to 200 ms lately; the others' up to 20 ms.
+        let busy = [1.0, 1.0, 10.0, 1.0];
+        // Fetching 2 MiB takes some 35 ms: less than the wait it saves.
+        let choice = pick(&small, 2 << 20, 1, &workers, &busy, &locality, None);
+        assert!(order(&choice)[0] != 2, "{choice:?}");
+        assert_eq!(order(&choice).last(), Some(&2), "{choice:?}");
+        // Fetching 768 MiB takes seconds: it stays with its holder, the rest in rendezvous order.
+        let choice = pick(&large, 768 << 20, 1, &workers, &busy, &locality, None);
+        assert_eq!(order(&choice)[0], 2, "{choice:?}");
+        // Unloaded, the holder keeps both.
+        let choice = pick(&small, 2 << 20, 1, &workers, &[0.0; 4], &locality, None);
+        assert_eq!(order(&choice)[0], 2, "{choice:?}");
+    }
+
+    #[test]
+    fn work_warm_on_several_workers_runs_on_the_least_busy() {
+        let workers = workers();
+        let splits = splits(4, 8 << 20);
+        let locality = ReadLocality::default();
+        locality.record("a", &split::reads(&splits)[..]);
+        locality.record("d", &split::reads(&splits)[..]);
+        let refs: Vec<&Split> = splits.iter().collect();
+        let choice = pick(
+            &refs,
+            32 << 20,
+            1,
+            &workers,
+            &[6.0, 0.0, 0.0, 2.0],
+            &locality,
+            None,
+        );
+        assert_eq!(order(&choice)[..2], [3, 0], "{choice:?}");
+        // Each worker is expected to take its own time when idle: cold where it holds nothing.
+        let recent: Vec<Recent> = [6.0, 0.0, 0.0, 2.0].map(loaded).to_vec();
+        let (_, idle, _) = choose(
+            &refs,
+            32 << 20,
+            1,
+            &workers,
+            BOUND,
+            &recent,
+            &locality,
+            None,
+        );
+        assert!(idle[1] > idle[3] + 0.1, "{idle:?}");
+        assert_eq!(idle[0], idle[3]);
+    }
+
+    #[test]
+    fn work_placed_on_a_worker_meanwhile_sends_the_next_elsewhere() {
+        let workers = workers();
+        let splits = splits(4, 8 << 20);
+        let locality = ReadLocality::default();
+        locality.record("a", &split::reads(&splits)[..]);
+        locality.record("d", &split::reads(&splits)[..]);
+        let refs: Vec<&Split> = splits.iter().collect();
+        // Both waited alike lately, but four tasks have since started on the first.
+        let mut recent: Vec<Recent> = [2.0; 4].map(loaded).to_vec();
+        let choice = |recent: &[Recent]| {
+            order(&choose(&refs, 32 << 20, 1, &workers, BOUND, recent, &locality, None).0)
+        };
+        let first = choice(&recent)[0];
+        assert!([0, 3].contains(&first));
+        recent[first].running += 4.0;
+        let next = choice(&recent)[0];
+        assert!([0, 3].contains(&next) && next != first, "{next}");
+    }
+
+    #[test]
+    fn workers_holding_nothing_fall_back_in_the_rendezvous_order_of_the_largest_range() {
+        let workers = workers();
+        let one = splits(1, 8 << 20);
+        let refs: Vec<&Split> = one.iter().collect();
+        let choice = pick(
+            &refs,
+            8 << 20,
+            1,
+            &workers,
+            &[0.0; 4],
+            &ReadLocality::default(),
+            None,
+        );
+        assert!(matches!(choice, Choice::Whole(_)), "{choice:?}");
+        let Choice::Whole(ranking) = choice else {
+            return;
+        };
+        let order: Vec<usize> = ranking.iter().map(|&(worker, _)| worker).collect();
+        assert_eq!(order, ranked_workers(&workers, "t/0.parquet", 0));
+    }
+
+    #[test]
+    fn a_busy_cluster_keeps_small_work_whole_and_spreads_what_saves_more() {
+        let workers = workers();
+        let small = splits(4, 128 << 10);
+        let large = splits(12, 10 << 20);
+        let locality = read_by_owners(&workers, &[&small[..], &large[..]]);
+        let small: Vec<&Split> = small.iter().collect();
+        let large: Vec<&Split> = large.iter().collect();
+        // Every worker runs a job per core; half its small work waited some 160 ms.
+        let busy = [8.0; 4];
+        let choice = pick(&small, 512 << 10, 1, &workers, &busy, &locality, None);
+        assert!(matches!(choice, Choice::Whole(_)), "{choice:?}");
+        // Idle, the same small work spreads: its ranges are cached on their owners.
+        assert_eq!(
+            pick(&small, 512 << 10, 1, &workers, &[0.0; 4], &locality, None),
+            Choice::Spread
+        );
+        // Work that would read 90 MiB cold on one worker still spreads.
+        assert_eq!(
+            pick(&large, 120 << 20, 1, &workers, &busy, &locality, None),
+            Choice::Spread
+        );
+    }
+
+    #[test]
+    fn work_switches_ways_once_staying_has_cost_what_switching_does() {
+        let workers = workers();
+        let splits = splits(12, 64 << 20);
+        // One worker read it all: spread, the owners would read their shares cold.
+        let locality = ReadLocality::default();
+        locality.record("c", &split::reads(&splits)[..]);
+        let refs: Vec<&Split> = splits.iter().collect();
+        let idle = vec![Recent::default(); 4];
+        let mut memory = None;
+        let mut runs = 0;
+        loop {
+            let (choice, _, kept) = choose(
+                &refs,
+                768 << 20,
+                1,
+                &workers,
+                BOUND,
+                &idle,
+                &locality,
+                memory,
+            );
+            runs += 1;
+            if choice == Choice::Spread {
+                assert_eq!(kept.regret, 0.0, "a switch spends what was saved up");
+                break;
+            }
+            assert!(runs < 100, "never spread");
+            memory = Some(kept);
+        }
+        // Each run whole costs some 50 ms more than spread over owners holding their shares
+        // would, and warming them about a second: some twenty runs.
+        assert!((10..40).contains(&runs), "{runs}");
+    }
+
+    #[test]
+    fn many_splits_are_weighed_by_the_largest() {
+        let workers = workers();
+        let many = splits(OWNER_SCORE_BUDGET, 64 << 10);
+        let locality = read_by_owners(&workers, &[&many[..]]);
+        let refs: Vec<&Split> = many.iter().collect();
+        assert_eq!(
+            pick(&refs, 100 << 20, 1, &workers, &[0.0; 4], &locality, None),
+            Choice::Spread
+        );
+    }
+}

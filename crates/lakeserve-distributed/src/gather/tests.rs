@@ -71,6 +71,7 @@ async fn connected_task_stream() -> (TaskStream, StreamSender, Mux) {
     );
     (
         TaskStream {
+            timer: None,
             query,
             tasks: Arc::from([]),
             index: 0,

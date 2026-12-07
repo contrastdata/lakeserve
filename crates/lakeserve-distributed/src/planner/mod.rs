@@ -11,10 +11,12 @@ pub(crate) mod join_distribution;
 mod join_pruning_worker_tests;
 mod partition_collected_joins;
 mod placement;
+pub(crate) use spread::Memory;
 pub(crate) mod portability;
 mod qualify;
 mod runtime_filters;
 mod split;
+mod spread;
 mod stages;
 mod write;
 #[cfg(test)]
@@ -754,7 +756,141 @@ fn expected_workers(
         &workers,
         options.single_worker_threshold,
     );
-    Ok(if single { 1 } else { workers.len() })
+    let whole = single_worker_ranking(
+        cluster,
+        plan,
+        &scans,
+        single,
+        &workers,
+        options,
+        Weighing::Predict,
+    );
+    Ok(if whole.is_some() { 1 } else { workers.len() })
+}
+
+/// The workers ranked for running `plan`, which reads `scans`, whole on one of them, if it runs
+/// on one worker; `None` if it is spread over the workers.
+///
+/// It may run on one worker if it is `small` enough ([`runs_on_single_worker`]); then it does
+/// where that is estimated to cost less than spreading it ([`whole_or_spread`]), weighed by the
+/// bytes placement weighs ([`SingleWorkerScans::placement_bytes`]).
+fn single_worker_ranking(
+    cluster: &Cluster,
+    plan: &Arc<dyn ExecutionPlan>,
+    scans: &SingleWorkerScans<'_>,
+    small: bool,
+    workers: &[WorkerInfo],
+    options: &DistributedOptions,
+    weighing: Weighing,
+) -> Option<WholeRun> {
+    if !small {
+        return None;
+    }
+    let (ranking, idle) = whole_or_spread(
+        cluster,
+        scans.splits.iter(),
+        scans.placement_bytes(options),
+        spread_stages(plan),
+        workers,
+        options,
+        weighing,
+    );
+    ranking.map(|ranking| {
+        let expected = ranking
+            .first()
+            .and_then(|&(worker, _)| idle.get(worker).copied());
+        WholeRun { ranking, expected }
+    })
+}
+
+/// A query that runs whole on one worker.
+struct WholeRun {
+    /// The workers it may run on, the best first, with the bytes each holds of what it reads.
+    ranking: Vec<(usize, u64)>,
+    /// The seconds it is estimated to take on the first of them when idle, if estimated.
+    expected: Option<f64>,
+}
+
+/// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
+/// for each hash repartition, which becomes an exchange between stages.
+fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    let mut stages = 1;
+    let _ = plan.apply(|node| {
+        if node
+            .downcast_ref::<datafusion::physical_plan::repartition::RepartitionExec>()
+            .is_some_and(|repartition| {
+                matches!(
+                    repartition.partitioning(),
+                    datafusion::physical_expr::Partitioning::Hash(..)
+                )
+            })
+        {
+            stages += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    stages
+}
+
+/// Whether weighing a piece of work places it, and so records the choice that the next weighing
+/// of it continues from ([`spread::Memory`]), or only predicts where it will be placed, as
+/// classifying a plan before planning it does, any number of times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Weighing {
+    Predict,
+    Place,
+}
+
+/// The workers ranked for running work small enough for one worker, which reads `splits` and
+/// decodes `decoded` bytes, whole on the first; `None` if it is to be spread over the owners of
+/// its ranges instead, in `stages` stages, as [`spread::choose`] weighs it by where its ranges
+/// were read and how busy the workers are. Without `spread_by_cost`, or with one worker, it
+/// runs whole on the worker owning the most of it.
+fn whole_or_spread<'a>(
+    cluster: &Cluster,
+    splits: impl Iterator<Item = &'a split::Split> + Clone,
+    decoded: u64,
+    stages: usize,
+    workers: &[WorkerInfo],
+    options: &DistributedOptions,
+    weighing: Weighing,
+) -> (Option<Vec<(usize, u64)>>, Vec<f64>) {
+    if workers.len() < 2 || !options.spread_by_cost {
+        return (Some(split::by_owned_bytes(workers, splits)), vec![]);
+    }
+    let splits: Vec<&split::Split> = splits.collect();
+    let recent = cluster.recent(workers);
+    let work = work_key(&splits);
+    let previous = cluster.previous_choice(work);
+    let (choice, idle, memory) = spread::choose(
+        &splits,
+        decoded,
+        stages,
+        workers,
+        options.fanout_load_bound,
+        &recent,
+        cluster.locality(),
+        previous,
+    );
+    if weighing == Weighing::Place {
+        cluster.remember_choice(work, memory);
+    }
+    match choice {
+        spread::Choice::Whole(ranking) => (Some(ranking), idle),
+        spread::Choice::Spread => (None, idle),
+    }
+}
+
+/// What identifies a piece of work across queries: the ranges and columns it reads.
+fn work_key(splits: &[&split::Split]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = twox_hash::XxHash3_64::default();
+    for split in splits {
+        split.file.object_meta.location.as_ref().hash(&mut hasher);
+        split.range.hash(&mut hasher);
+        split.columns.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The scans of `plan` that every worker of a stage reads whole, as the build sides of collected
@@ -1286,7 +1422,16 @@ impl<'a> StagePlanner<'a> {
             return Ok(None);
         }
         let ranges = scans.splits.len();
-        let single = scans.on_single_worker(self.workers, self.options);
+        let whole = single_worker_ranking(
+            &self.query.cluster,
+            plan,
+            &scans,
+            scans.on_single_worker(self.workers, self.options),
+            self.workers,
+            self.options,
+            Weighing::Place,
+        );
+        let single = whole.is_some();
         if scans.pruned {
             let counter = match single {
                 true => &JOIN_PRUNING.single_worker,
@@ -1307,15 +1452,19 @@ impl<'a> StagePlanner<'a> {
                 scans.build_bytes
             );
         }
-        if !single {
+        let Some(whole) = whole else {
             log::debug!(
                 "query {}: scans read about {} bytes in {ranges} ranges; fanning out",
                 self.query.id,
                 scans.bytes
             );
             return Ok(None);
-        }
-        let ranking = split::by_owned_bytes(self.workers, scans.splits.iter())
+        };
+        let WholeRun {
+            ranking: whole,
+            expected,
+        } = whole;
+        let ranking = whole
             .into_iter()
             .map(|(w, bytes)| (self.workers[w].id.clone(), bytes))
             .collect();
@@ -1336,6 +1485,8 @@ impl<'a> StagePlanner<'a> {
             file_tables,
             shared_builds: encoded.builds,
             routing_builds: encoded.routing_builds,
+            reads: split::reads(&scans.splits),
+            expected,
             ..StageTask::new(Role::WorkerWhole, placement, encoded.plan)
         };
         let gather = GatherExec::try_new(
@@ -1468,7 +1619,10 @@ impl<'a> SingleWorkerScans<'a> {
                 }
                 let url = config.object_store_url.as_str();
                 scans.files.extend(files.iter().map(|file| (url, *file)));
-                scans.splits.extend(split_files(files));
+                let columns = qualify::read_column_names(config);
+                scans
+                    .splits
+                    .extend(split::reading(split_files(files), &columns));
             }
             Ok(TreeNodeRecursion::Continue)
         })?;

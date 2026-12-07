@@ -3,12 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::FileGroup;
 use lakeserve_common_datafusion::scan::ParquetScanMetadata;
 use lakeserve_mesh::WorkerInfo;
 use twox_hash::XxHash3_64;
+
+use crate::locality::RangeRead;
 
 /// The placement unit, a multiple of the block cache's blocks; coordinators sharing workers must
 /// agree on it.
@@ -21,6 +24,8 @@ pub(super) struct Split {
     /// The index of the range within its file, which placement hashes.
     pub(super) range: u64,
     pub(super) bytes: u64,
+    /// The columns its scan reads, by name; none if not known.
+    pub(super) columns: Arc<[Arc<str>]>,
 }
 
 /// The rendezvous score of a worker for a range: the worker with the highest score owns it.
@@ -40,6 +45,26 @@ fn score_with(key: &mut Vec<u8>, worker: &str, path: &str, range: u64) -> u64 {
     key.extend_from_slice(path.as_bytes());
     key.extend_from_slice(&range.to_le_bytes());
     XxHash3_64::oneshot(key)
+}
+
+/// What `splits` read of their file ranges.
+pub(crate) fn reads<'a>(splits: impl IntoIterator<Item = &'a Split>) -> Arc<[RangeRead]> {
+    splits
+        .into_iter()
+        .map(|split| RangeRead {
+            location: split.file.object_meta.location.to_string(),
+            range: split.range,
+            columns: Arc::clone(&split.columns),
+        })
+        .collect()
+}
+
+/// `splits` of a scan that reads `columns`.
+pub(super) fn reading(mut splits: Vec<Split>, columns: &Arc<[Arc<str>]>) -> Vec<Split> {
+    for split in &mut splits {
+        split.columns = Arc::clone(columns);
+    }
+    splits
 }
 
 /// The workers in order of preference for a range: its owner first, then its replacements.
@@ -156,7 +181,7 @@ pub(super) fn by_owned_bytes<'a>(
 
 /// The most rendezvous scores that ranking a single-worker task computes, which bounds what
 /// placement adds to a query small enough for one worker.
-const OWNER_SCORE_BUDGET: usize = 16 << 10;
+pub(super) const OWNER_SCORE_BUDGET: usize = 16 << 10;
 
 /// Splits each file of a scan once into placement ranges, whatever ranges the scan reads it in,
 /// keeping the ranges that some unit of the scan reads part of. A scan as planned reads every
@@ -205,6 +230,7 @@ pub(super) fn split_files<'a>(files: impl IntoIterator<Item = &'a PartitionedFil
                 file: split,
                 range,
                 bytes: bytes.end - bytes.start,
+                columns: Arc::new([]),
             });
         }
     }
@@ -329,6 +355,7 @@ fn divide(split: Split, pieces: u64) -> Vec<Split> {
                 file,
                 range: piece_range(split.range, piece),
                 bytes,
+                columns: Arc::clone(&split.columns),
             }
         })
         .collect()
@@ -649,6 +676,7 @@ mod tests {
                 file: PartitionedFile::new(format!("f{i}"), bytes),
                 range: 0,
                 bytes,
+                columns: Arc::new([]),
             })
             .collect();
         let groups = group_splits(splits, 2);

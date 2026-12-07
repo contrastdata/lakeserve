@@ -105,8 +105,12 @@ impl ConfigExtension for LakeserveOptions {
 config_namespace! {
     /// Options of how queries are cut into stages, placed on workers and run there.
     pub struct DistributedOptions {
-        /// Queries whose scans decode at most this many bytes run whole on one worker.
+        /// Queries whose scans decode at most this many bytes may run whole on one worker.
         pub single_worker_threshold: u64, default = 128 << 20
+        /// Whether a query or stage small enough for one worker is spread over the owners of its
+        /// ranges when that is estimated to cost less, by where its ranges were last read and how
+        /// busy the workers are. Without it, it runs whole on the worker owning the most of it.
+        pub spread_by_cost: bool, default = true
         /// The most bytes a stage may decode in scans that every worker of it reads whole.
         pub replicated_scan_max_size: u64, default = 2 << 30
         /// Whether a coordinator with workers chooses each inner hash join's distribution by

@@ -43,10 +43,12 @@ use crate::cluster::Cluster;
 use crate::error::{without_kind_prefix, worker_lost};
 use crate::ipc::BatchDecoder;
 use crate::load::Running;
+use crate::locality::RangeRead;
 use crate::query::{Query, encode_policy, encode_role};
 use crate::runner::{JOIN_PRUNING, JoinPruningCounters};
 use crate::shared_build::SharedRows;
 use crate::stage_input::exchanged;
+use crate::task_times::TaskTimer;
 use crate::write_output::WriteOutput;
 
 /// How the coordinator combines the streams of a stage's tasks.
@@ -212,6 +214,11 @@ pub(crate) struct StageTask {
     /// The evaluated builds the task's stages read by reference, whose rows its request carries
     /// to its worker if no earlier request of the query did.
     pub(crate) shared_builds: Vec<Arc<SharedRows>>,
+    /// What the task's own stage reads of file ranges: the worker that runs the task is recorded
+    /// as their reader.
+    pub(crate) reads: Arc<[RangeRead]>,
+    /// The seconds the task is estimated to take on an idle worker, if placement weighed it.
+    pub(crate) expected: Option<f64>,
 }
 
 impl StageTask {
@@ -235,6 +242,15 @@ impl StageTask {
             observe: false,
             routing_builds: vec![],
             shared_builds: vec![],
+            reads: Arc::new([]),
+            expected: None,
+        }
+    }
+
+    /// Records the worker that runs the task as the reader of the ranges it reads.
+    fn record_reads(&self, cluster: &Cluster, worker: &str) {
+        if !self.reads.is_empty() {
+            cluster.locality().record(worker, self.reads.iter());
         }
     }
 }
@@ -497,6 +513,8 @@ impl ExecutionPlan for GatherExec {
                 self.query.policy.worker_grant,
             )
             .ok_or_else(|| worker_lost(format!("no worker is left for {}", self.query.id)))?;
+        task.record_reads(&self.query.cluster, &worker);
+        let timer = self.query.cluster.task_times().start(&worker);
         let stream = TaskStream {
             query: Arc::clone(&self.query),
             tasks: Arc::clone(&self.tasks),
@@ -504,6 +522,7 @@ impl ExecutionPlan for GatherExec {
             peers: Arc::clone(&self.peers),
             worker,
             running: Some(running),
+            timer: Some(timer),
             attempt: 0,
             receiver: None,
             decoder: BatchDecoder::new(self.schema()),
@@ -545,6 +564,8 @@ struct TaskStream {
     worker: String,
     /// The task counted as running on `worker`.
     running: Option<Running>,
+    /// The task timed on `worker`.
+    timer: Option<TaskTimer>,
     attempt: u32,
     receiver: Option<StreamReceiver>,
     decoder: BatchDecoder,
@@ -567,6 +588,11 @@ impl TaskStream {
         let batch = self.receive().await;
         if !matches!(batch, Some(Ok(_))) {
             self.finished = true;
+        }
+        if batch.is_none()
+            && let Some(timer) = self.timer.take()
+        {
+            timer.finish(self.tasks.get(self.index).and_then(|task| task.expected));
         }
         match &batch {
             Some(Ok(batch)) => {
@@ -721,10 +747,12 @@ impl TaskStream {
             self.query.id,
             self.worker
         );
+        self.task().record_reads(&self.query.cluster, &next);
         if let Some(output) = &mut self.write_output {
             output.reset();
         }
         self.running = Some(running);
+        self.timer = Some(self.query.cluster.task_times().start(&next));
         self.worker = next;
         self.attempt += 1;
         Ok(())

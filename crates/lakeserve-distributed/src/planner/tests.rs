@@ -979,6 +979,106 @@ async fn an_inner_join_splits_its_larger_side_between_the_workers() {
     assert!(planner.place_leaf(partitioned, false).len() > 1);
 }
 
+/// A scan of an `a` column over `count` files of `bytes` each, one group.
+fn files_of(table: &str, count: usize, bytes: u64) -> Arc<dyn ExecutionPlan> {
+    let files = (0..count)
+        .map(|file| PartitionedFile::new(format!("{table}/{file}.parquet"), bytes))
+        .collect();
+    parquet_scan_of(files, None)
+}
+
+/// Records the owner of each range of `scan` as a reader of it, as a fanned-out stage of another
+/// query leaves it.
+fn read_by_owners(planner: &StagePlanner<'_>, scan: &Arc<dyn ExecutionPlan>) {
+    let config = parquet_scan(scan).unwrap().0;
+    let columns = qualify::read_column_names(config);
+    for split in split::reading(split::split_files(qualify::scan_files(config)), &columns) {
+        let location = split.file.object_meta.location.as_ref();
+        let owner = split::ranked_workers(planner.workers, location, split.range)[0];
+        planner
+            .query
+            .cluster
+            .locality()
+            .record(&planner.workers[owner].id, &split::reads([&split])[..]);
+    }
+}
+
+/// A query small enough for one worker runs whole on one unless spreading it over the owners of
+/// its ranges is estimated to cost less: on idle workers, when the owners hold its ranges.
+#[tokio::test]
+async fn a_small_query_spreads_over_the_owners_that_hold_its_ranges() {
+    let workers = [
+        worker("a", 4),
+        worker("b", 4),
+        worker("c", 4),
+        worker("d", 4),
+    ];
+    let options = DistributedOptions::default();
+    // 96 MiB over 12 files: within `single_worker_threshold`, its ranges over every worker.
+    let scan = files_of("t", 12, 8 << 20);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::clone(&scan)));
+    let mut placer = planner(&workers, &options).await;
+    // No worker is known to hold its ranges: it runs whole.
+    assert!(placer.single_worker_plan(&plan).unwrap().is_some());
+    // Once each range's owner read it, it is read there.
+    read_by_owners(&placer, &scan);
+    assert!(placer.single_worker_plan(&plan).unwrap().is_none());
+    // A stage small enough for one worker within a query is placed alike.
+    let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
+        panic!("a scan is a leaf stage");
+    };
+    assert!(placer.place_leaf(&partitioned, false).len() > 1);
+    // Without `spread_by_cost` it runs whole on the worker owning the most of it.
+    let whole = DistributedOptions {
+        spread_by_cost: false,
+        ..Default::default()
+    };
+    let placer = planner(&workers, &whole).await;
+    read_by_owners(&placer, &scan);
+    assert!(placer.single_worker_plan(&plan).unwrap().is_some());
+    assert_eq!(placer.place_leaf(&partitioned, false).len(), 1);
+}
+
+/// Classifying a plan, which happens several times before it is planned, only predicts where its
+/// small work runs: the choice that the next weighing continues from is recorded once, when the
+/// work is placed.
+#[tokio::test]
+async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does() {
+    let workers = [
+        worker("a", 4),
+        worker("b", 4),
+        worker("c", 4),
+        worker("d", 4),
+    ];
+    let options = DistributedOptions::default();
+    let scan = files_of("t", 12, 8 << 20);
+    let placer = planner(&workers, &options).await;
+    read_by_owners(&placer, &scan);
+    let config = parquet_scan(&scan).unwrap().0;
+    let columns = qualify::read_column_names(config);
+    let splits = split::reading(split::split_files(qualify::scan_files(config)), &columns);
+    let cluster = &placer.query.cluster;
+    let key = work_key(&splits.iter().collect::<Vec<_>>());
+    let weigh = |weighing| {
+        whole_or_spread(
+            cluster,
+            splits.iter(),
+            96 << 20,
+            1,
+            &workers,
+            &options,
+            weighing,
+        )
+        .0
+    };
+    for _ in 0..3 {
+        assert!(weigh(Weighing::Predict).is_none(), "spread over the owners");
+    }
+    assert!(cluster.previous_choice(key).is_none());
+    assert!(weigh(Weighing::Place).is_none());
+    assert!(cluster.previous_choice(key).is_some());
+}
+
 /// A join that keeps its build side's rows has no other placement in a stage than splitting its
 /// build side and running its probe side whole on each worker, whatever their sizes.
 #[tokio::test]
