@@ -104,6 +104,8 @@ impl Engine {
         let clients = (0..connections.max(urls.len()))
             .map(|_| {
                 reqwest::Client::builder()
+                    // Measure the engine, not response decompression.
+                    .no_gzip()
                     .tcp_nodelay(true)
                     .pool_max_idle_per_host(idle)
                     .build()

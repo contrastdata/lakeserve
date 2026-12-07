@@ -200,6 +200,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   then builds and probes only the rows that can match, and joins can be reordered across it.
   TPC-DS q93 at SF=1000, a LEFT JOIN of sales to returns under a join to the return reasons,
   ran in 1.5-2.0 s instead of 6.1-6.5 s warm on 64 cores.
+- Requests to an Iceberg REST catalog ask for gzip. Polaris, Lakekeeper, Nessie, Databricks Unity
+  Catalog and Iceberg's REST catalog then send table metadata 12-14x smaller: a table with 1.4 MB
+  of metadata loaded from Polaris over a 70 Mbit/s link in 80 ms instead of 207 ms. On a fast
+  local network, the catalog's compression can add a few milliseconds: set the catalog's `gzip`
+  to `false` for a catalog on the same host or network.
 
 ### Behaviour that changed
 

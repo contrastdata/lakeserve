@@ -10,7 +10,7 @@ use lakeserve_common_datafusion::catalog::{
     TableLifecycle,
 };
 use tempfile::TempDir;
-use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+use wiremock::matchers::{header, header_regex, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
@@ -155,6 +155,7 @@ fn test_options(properties: HashMap<String, String>) -> IcebergRestCatalogOption
         table_state: TableStateOptions::default(),
         metadata_files: None,
         warehouse_location: None,
+        gzip: true,
     }
 }
 
@@ -918,7 +919,7 @@ async fn a_listing_that_times_out_is_retryable() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     Mock::given(method("GET"))
         .and(path(ctx.path("/namespaces/ns1/tables")))
         .respond_with(
@@ -2265,6 +2266,130 @@ async fn get_table_of_a_missing_table_asks_once() {
     assert!(matches!(error, CatalogError::NotFound(..)), "{error:?}");
 }
 
+fn table_loaded_gzipped() -> ResponseTemplate {
+    use std::io::Write;
+    let body = serde_json::json!({
+        "metadata-location": "s3://bucket/table/metadata/v1.metadata.json",
+        "metadata": metadata_with_snapshots("s3://bucket/table/", &[1]),
+    });
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&serde_json::to_vec(&body).unwrap())
+        .unwrap();
+    ResponseTemplate::new(200)
+        .insert_header("Content-Encoding", "gzip")
+        .set_body_raw(encoder.finish().unwrap(), "application/json")
+}
+
+/// A catalog that answers `db1.table1` with the mocks a test mounts and asks for it again on
+/// every read, conditionally on the held ETag.
+async fn revalidating_catalog() -> (MockServer, IcebergRestCatalogProvider) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/config"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        })))
+        .mount(&server)
+        .await;
+    let mut options = test_options(HashMap::from([(
+        REST_CATALOG_PROP_URI.to_string(),
+        server.uri(),
+    )]));
+    options.table_state.max_staleness = Duration::ZERO;
+    let catalog = IcebergRestCatalogProvider::try_new("test".to_string(), options).unwrap();
+    (server, catalog)
+}
+
+async fn mount_table_load(
+    server: &MockServer,
+    if_none_match: Option<&'static str>,
+    response: ResponseTemplate,
+    times: u64,
+) {
+    Mock::given(method("GET"))
+        .and(path("/v1/namespaces/db1/tables/table1"))
+        .and(header_regex("Accept-Encoding", r"\bgzip\b"))
+        .and(move |request: &Request| {
+            request.headers.get("If-None-Match").map(|v| v.as_bytes())
+                == if_none_match.map(str::as_bytes)
+        })
+        .respond_with(response)
+        .expect(times)
+        .mount(server)
+        .await;
+}
+
+async fn assert_loads_table(catalog: &IcebergRestCatalogProvider, loads: usize) {
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    for _ in 0..loads {
+        let table = catalog.get_table(&namespace, "table1").await.unwrap();
+        assert_eq!(
+            metadata_location(&table).as_deref(),
+            Some("s3://bucket/table/metadata/v1.metadata.json")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_table_load_asks_for_gzip_and_reads_compressed_or_plain_answers() {
+    for response in [table_loaded_gzipped(), table_loaded()] {
+        let (server, catalog) = revalidating_catalog().await;
+        mount_table_load(&server, None, response, 1).await;
+        assert_loads_table(&catalog, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn a_compressed_answer_is_revalidated_with_its_etag() {
+    for etag in ["\"v1\"", "W/\"v1\""] {
+        let (server, catalog) = revalidating_catalog().await;
+        let loaded = table_loaded_gzipped().insert_header("ETag", etag);
+        mount_table_load(&server, None, loaded, 1).await;
+        mount_table_load(&server, Some(etag), ResponseTemplate::new(304), 2).await;
+        assert_loads_table(&catalog, 3).await;
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_without_gzip_is_not_asked_for_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(|request: &Request| !request.headers.contains_key("Accept-Encoding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let options = IcebergRestCatalogOptions {
+        gzip: false,
+        ..test_options(HashMap::from([(
+            REST_CATALOG_PROP_URI.to_string(),
+            server.uri(),
+        )]))
+    };
+    IcebergRestCatalogProvider::try_new("test".to_string(), options)
+        .unwrap()
+        .prepare()
+        .await
+        .unwrap();
+}
+
+/// A proxy that compresses the answers weakens the catalog's ETag, and a catalog that compares
+/// `If-None-Match` exactly answers only the strong tag with 304.
+#[tokio::test]
+async fn a_catalog_that_answers_a_matching_weak_etag_in_full_gets_strong_ones() {
+    let (server, catalog) = revalidating_catalog().await;
+    let loaded = || table_loaded_gzipped().insert_header("ETag", "W/\"v1\"");
+    mount_table_load(&server, None, loaded(), 1).await;
+    mount_table_load(&server, Some("W/\"v1\""), loaded(), 1).await;
+    mount_table_load(&server, Some("\"v1\""), ResponseTemplate::new(304), 2).await;
+    assert_loads_table(&catalog, 4).await;
+}
+
 #[tokio::test]
 async fn get_table_recovers_when_token_rotates() {
     let dir = TempDir::new().unwrap();
@@ -2317,6 +2442,7 @@ async fn get_table_recovers_when_token_rotates() {
             table_state: TableStateOptions::default(),
             metadata_files: None,
             warehouse_location: None,
+            gzip: true,
         },
     )
     .unwrap();
@@ -3615,7 +3741,7 @@ async fn commit_response_timeout_is_unknown() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -3638,9 +3764,9 @@ async fn a_commit_is_not_cut_off_at_the_time_limit_of_reads() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_secs(5)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_secs(5), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -3746,6 +3872,7 @@ async fn bootstrap_config_recovers_when_token_rotates_before_response() {
             table_state: TableStateOptions::default(),
             metadata_files: None,
             warehouse_location: None,
+            gzip: true,
         },
     )
     .unwrap();
@@ -3930,6 +4057,7 @@ async fn drop_database_cascade_recovers_when_token_rotates_midway() {
         table_state: TableStateOptions::default(),
         metadata_files: None,
         warehouse_location: None,
+        gzip: true,
     };
     let catalog = IcebergRestCatalogProvider::try_new(String::new(), options).unwrap();
 
