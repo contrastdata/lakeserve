@@ -38,6 +38,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   failed a create request without `stage-create`.
 - `DROP TABLE` works on S3 Tables (`sigv4_service = "s3tables"`), which drops a table only with
   its files: Lakeserve now asks it to purge them, with or without `PURGE`.
+- An `IN` list of floating-point values matches 0.0 and -0.0 as equal, as `=` does and as in Spark.
+  A list of more than one value could tell them apart: `x IN (-0.0, 9.5)` dropped rows holding
+  0.0, and `x NOT IN (0.0, ...)` kept rows holding -0.0. Snowflake's FLOAT columns, which hold 0.0,
+  are `float` in Iceberg. DataFusion 56 brought the fix.
 
 ### Added
 

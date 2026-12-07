@@ -908,4 +908,68 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_in_list_matches_either_signed_zero() -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Float32Array, Float64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        // 0.0 and -0.0 are equal in Spark. An IN list of more than one value used to hash them
+        // apart, so `x IN (-0.0, 9.5)` dropped the rows holding 0.0 (and the reverse), while
+        // `x = -0.0` kept them. Snowflake's FLOAT columns, read from Iceberg, are `float`.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.parquet");
+        let values = [1.5, 0.0, -0.0, 2.5];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Float64, false),
+            Field::new("y", DataType::Float32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Float64Array::from(values.to_vec())),
+                Arc::new(Float32Array::from(
+                    values.iter().map(|v| *v as f32).collect::<Vec<_>>(),
+                )),
+            ],
+        )?;
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let session = create_session()?;
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(crate::formats::create_data_source_registry()?);
+        let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
+        // Past a few values the list is matched through a hash set.
+        let long_list: String = (10..50).map(|v| format!(", {v}.5D")).collect();
+        for (filter, expected) in [
+            ("x IN (CAST('-0.0' AS DOUBLE), 9.5D)".to_string(), 2),
+            ("x IN (0.0D, 9.5D)".to_string(), 2),
+            ("x NOT IN (CAST('-0.0' AS DOUBLE), 9.5D)".to_string(), 2),
+            (format!("x IN (CAST('-0.0' AS DOUBLE){long_list})"), 2),
+            (format!("x NOT IN (0.0D{long_list})"), 2),
+            ("-x IN (0.0D, 9.5D)".to_string(), 2),
+            ("y IN (CAST('-0.0' AS DOUBLE), 9.5D)".to_string(), 2),
+            (
+                "y IN (CAST('-0.0' AS FLOAT), CAST(9.5 AS FLOAT))".to_string(),
+                2,
+            ),
+            (format!("y IN (0.0D{long_list})"), 2),
+        ] {
+            let plan = from_ast_statement(parse_one_statement(&format!(
+                "SELECT x FROM parquet.`{}` WHERE {filter}",
+                path.display()
+            ))?)?;
+            let plan = resolver.resolve_named_plan(plan).await?.plan;
+            let batches = session.execute_logical_plan(plan).await?.collect().await?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, expected, "{filter}");
+        }
+        Ok(())
+    }
 }
