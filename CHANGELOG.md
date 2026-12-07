@@ -52,6 +52,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- An aggregate over joins whose argument divides by a constant of at least 1, as TPC-DS q04's
+  `sum((ss_ext_list_price - ss_ext_wholesale_cost - ss_ext_discount_amt + ss_ext_sales_price) / 2)`
+  does, is computed in part below the joins, as one of sums, differences and products of decimals
+  already was: such a quotient cannot overflow, so computing it on rows the joins drop cannot
+  fail. At SF1000 on one 64-core node, q04 took 8-9.6 s instead of 9.4-18.7 s.
 - On one node, a `GROUP BY` over millions of keys whose partial aggregation's table outgrows a
   core's cache, while a fifth or more of a partition's first million rows still start groups,
   passes the rest of its rows on to the final aggregation, whose table holds only its partition's
