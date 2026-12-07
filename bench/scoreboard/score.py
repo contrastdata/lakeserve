@@ -104,6 +104,12 @@ def main():
     samples, errors, answers, crashed, noisy, peaks = load(a.dir)
 
     failures, known_failures, warnings, notes, cells = [], [], [], [], {}
+    # A query that gave one binary two answers anywhere in its suite has more than one right
+    # answer, as when rows tie on the sort keys at a LIMIT (TPC-DS q65): which one a binary gives
+    # can stay the same in one topology and change with the plan, so its answers are not compared.
+    unstable = collections.defaultdict(set)
+    for (suite, _), by_query in answers.items():
+        unstable[suite] |= {q for (_, q), seen in by_query.items() if len(seen) > 1}
 
     for cell in sorted(samples):
         suite, mode = cell
@@ -237,8 +243,8 @@ def main():
         for q in sorted(theirs_failed - ours_failed):
             warnings.append(f'**{name}** `{q}`: fails in `{reference}`, runs in main')
         if reference:
-            differ = sorted(q for q in common
-                            if len(answers[cell][(main_arm, q)]) == 1 == len(answers[cell][(reference, q)])
+            differ = sorted(q for q in common if q not in unstable[suite]
+                            and len(answers[cell][(main_arm, q)]) == 1 == len(answers[cell][(reference, q)])
                             and answers[cell][(main_arm, q)] != answers[cell][(reference, q)])
             if differ:
                 warnings.append(f'**{name}**: answers differ from `{reference}` on {", ".join(differ[:12])}'
