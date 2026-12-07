@@ -27,8 +27,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A `>`, `>=` or `<>` filter on a floating-point column no longer loses NaN rows of a file, row
   group or page whose other values fail it, such as `x > 5` over a row group of 1.0 and NaN.
   Parquet's bounds leave out NaN, which orders above every value, so the scan skipped the rows by
-  their bounds. These filters now skip nothing by the bounds of a floating-point column; `<`, `<=`
-  and `=` still do.
+  their bounds. These filters now skip by the bounds of a floating-point column only where the
+  file counts its NaN and counts none, in a row group or a page. Lakeserve writes the counts
+  (Parquet's `nan_count`); files without them are read whole for these filters. `<`, `<=` and
+  `=` skip as before.
 - Iceberg REST catalogs that hand out a percent-encoded `prefix`, as S3 Tables and Nessie do, work
   without a `prefix` setting. Lakeserve encoded the prefix again, so every request failed with
   400.
@@ -57,6 +59,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On one node, a `GROUP BY` over millions of keys whose partial aggregation's table outgrows a
+  core's cache, while a fifth or more of a partition's first million rows still start groups,
+  passes the rest of its rows on to the final aggregation, whose table holds only its partition's
+  share of the groups. On a 16-core c6a.4xlarge, ClickBench's `COUNT(DISTINCT UserID)` (Q5) ran 18%
+  faster, Q9 14%, Q16 13% and Q36 12%, and its hot score improved 1.7%; TPC-H and TPC-DS at SF100
+  did not change. Stages that run on workers keep aggregating before their shuffles, which would
+  carry the unreduced rows. Turn it off with
+  `datafusion.execution.skip_partial_aggregation_uncached_ratio_threshold = 1.0`.
 - On a cluster, a part that a query computes more than once, such as a common table expression
   that it reads in several places, runs once before the rest of the query, and its rows are sent
   to each worker in place of every copy, as one process already computed such parts once. It
