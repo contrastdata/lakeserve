@@ -84,16 +84,30 @@ impl Cardinality {
             }
             LogicalPlan::Filter(filter) => {
                 let input = Self::of(&filter.input)?;
-                let rows = filtered_rows(
-                    input.rows,
-                    std::slice::from_ref(&filter.predicate),
-                    &|column: &Column| {
-                        Some((
-                            input.distinct.get(column).copied(),
-                            input.frequent.get(column).cloned(),
-                        ))
-                    },
-                );
+                // A condition the scan below already holds, as pushed down, counts once.
+                let held: &[Expr] = match filter.input.as_ref() {
+                    LogicalPlan::TableScan(scan) => &scan.filters,
+                    _ => &[],
+                };
+                let conditions: Vec<Expr> = split_conjunction(&filter.predicate)
+                    .into_iter()
+                    .filter(|condition| {
+                        !held
+                            .iter()
+                            .flat_map(|filter| split_conjunction(filter))
+                            .any(|held| held == *condition)
+                    })
+                    .cloned()
+                    .collect();
+                if conditions.is_empty() {
+                    return Some(input);
+                }
+                let rows = filtered_rows(input.rows, &conditions, &|column: &Column| {
+                    Some((
+                        input.distinct.get(column).copied(),
+                        input.frequent.get(column).cloned(),
+                    ))
+                });
                 Some(input.filtered(rows))
             }
             LogicalPlan::Projection(projection) => {

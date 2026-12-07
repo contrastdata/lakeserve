@@ -9,6 +9,16 @@
 //! than the inner join does, the cost of a plan being the rows its joins return, as in the `C_out`
 //! cost of join ordering: below a selective inner join, the semi join would probe every row of
 //! the input the inner join would have reduced.
+//!
+//! By the same measure a semi join moves below another that filters the same input, so that
+//! several filter it in order of how many rows they keep, the fewest first. Anti joins keep their
+//! place: their estimates are the least reliable, and their order decides which builds later
+//! runs reuse. Decorrelation
+//! stacks them in the order of the query's conditions instead. The order decides more than the
+//! rows the upper join probes: a join builds on its input's side when that side is the smaller,
+//! and its dynamic filter then reaches the subquery's scans, through an aggregate grouped by the
+//! key. `x IN (SELECT k FROM t GROUP BY k HAVING ...)` applied after the other filters of `x`
+//! aggregates only the groups of the keys of `x` they kept.
 
 use std::sync::Arc;
 
@@ -184,6 +194,17 @@ impl<'a> SemiJoin<'a> {
                 None => Ok(None),
             };
         }
+        // Semi joins among themselves only: an anti join keeps its place, whose estimates
+        // (`NOT EXISTS` with correlated conditions, `NOT IN`) are the least reliable.
+        if let Some(lower) = plan
+            .downcast_ref::<HashJoinExec>()
+            .and_then(SemiJoin::try_new)
+        {
+            if is_semi(self.join.join_type()) && is_semi(lower.join.join_type()) {
+                return self.push_below_semi_join(plan, &lower, columns, below_join, statistics);
+            }
+            return here(plan);
+        }
         let Some(inner) = plan
             .downcast_ref::<HashJoinExec>()
             .filter(|join| *join.join_type() == JoinType::Inner)
@@ -235,6 +256,67 @@ impl<'a> SemiJoin<'a> {
         let children = match side {
             JoinSide::Left => vec![input, Arc::clone(inner.right())],
             _ => vec![Arc::clone(inner.left()), input],
+        };
+        Ok(Some(replace_children_if_necessary(
+            Arc::clone(plan),
+            children,
+        )?))
+    }
+
+    /// `plan`, the semi or anti join `lower` of the input whose rows both return, with this join
+    /// applied below it if it then returns fewer rows than `lower` does: filters of one input in
+    /// any order return the same rows, and the more selective first leaves the other fewer rows to
+    /// probe, or to build on. A semi join of `k IN (SELECT ...)` above another that the planner
+    /// put first, in the order of the query's conditions, moves below it if it keeps fewer rows.
+    fn push_below_semi_join(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        lower: &SemiJoin<'_>,
+        columns: &[usize],
+        below_join: bool,
+        statistics: &SessionStatistics,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let here = |plan: &Arc<dyn ExecutionPlan>| -> Result<Option<Arc<dyn ExecutionPlan>>> {
+            if below_join {
+                Ok(Some(self.apply(plan, columns)?))
+            } else {
+                Ok(None)
+            }
+        };
+        // A limit on the lower join's rows would apply after this join's filter.
+        if lower.join.fetch().is_some() {
+            return here(plan);
+        }
+        // The lower join returns its input's columns, or a projection of them.
+        let Some(input_columns) = columns
+            .iter()
+            .map(|&index| match lower.join.projection.as_deref() {
+                Some(projection) => projection.get(index).copied(),
+                None => Some(index),
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return here(plan);
+        };
+        let input = lower.input();
+        let reduced = self.apply(input, &input_columns)?;
+        let rows = |plan: &Arc<dyn ExecutionPlan>| -> Result<Option<usize>> {
+            Ok(statistics
+                .compute(plan.as_ref())?
+                .num_rows
+                .get_value()
+                .copied())
+        };
+        match (rows(&reduced)?, rows(plan)?) {
+            (Some(reduced_rows), Some(lower_rows)) if reduced_rows < lower_rows => {}
+            _ => return here(plan),
+        }
+        let input = self
+            .push(input, &input_columns, true, statistics)?
+            .unwrap_or(reduced);
+        let children = match lower.side {
+            JoinSide::Left => vec![input, Arc::clone(lower.other())],
+            _ => vec![Arc::clone(lower.other()), input],
         };
         Ok(Some(replace_children_if_necessary(
             Arc::clone(plan),
@@ -297,6 +379,11 @@ impl<'a> SemiJoin<'a> {
             .with_projection(None)
             .build_exec()
     }
+}
+
+/// Whether a join of `join_type` returns the rows of one input with a match in the other.
+fn is_semi(join_type: &JoinType) -> bool {
+    matches!(join_type, JoinType::LeftSemi | JoinType::RightSemi)
 }
 
 /// `plan`'s output columns `projection`, in order.
@@ -412,6 +499,70 @@ mod tests {
         let inner = join(orders, customers, (1, 0), JoinType::Inner)?;
         let plan = pushed(join(inner, keys, (0, 0), JoinType::LeftAnti)?)?;
         assert_eq!(join_type(&plan), Some(JoinType::LeftAnti));
+        Ok(())
+    }
+
+    #[test]
+    fn the_more_selective_of_two_semi_joins_filters_first() -> Result<()> {
+        // 100,000 sales of 1,000 items and 10,000 customers; the item subquery keeps every item,
+        // the customer subquery 100 customers. Planned in the order of the conditions, the item
+        // join filters first.
+        let sales = table("s", 100_000, &[1000, 10_000]);
+        let items = table("i", 1000, &[1000]);
+        let customers = table("c", 100, &[100]);
+        let by_item = join(sales, items, (0, 0), JoinType::LeftSemi)?;
+        let plan = pushed(join(by_item, customers, (1, 0), JoinType::LeftSemi)?)?;
+        let lower = plan.children()[0];
+        assert_eq!(join_type(&plan), Some(JoinType::LeftSemi));
+        assert_eq!(join_type(lower), Some(JoinType::LeftSemi));
+        // The customer join now filters the sales, and the item join filters what it kept.
+        assert_eq!(plan.children()[1].schema().field(0).name(), "i0");
+        assert_eq!(lower.children()[1].schema().field(0).name(), "c0");
+        assert_eq!(plan.schema().fields().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn the_less_selective_of_two_semi_joins_stays_above() -> Result<()> {
+        let sales = table("s", 100_000, &[1000, 10_000]);
+        let items = table("i", 1000, &[1000]);
+        let customers = table("c", 100, &[100]);
+        let by_customer = join(sales, customers, (1, 0), JoinType::LeftSemi)?;
+        let plan = pushed(join(by_customer, items, (0, 0), JoinType::LeftSemi)?)?;
+        assert_eq!(plan.children()[1].schema().field(0).name(), "i0");
+        assert_eq!(
+            plan.children()[0].children()[1].schema().field(0).name(),
+            "c0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn semi_and_anti_joins_keep_their_order() -> Result<()> {
+        // Though the semi join keeps fewer rows than the anti join, and the anti join fewer than
+        // the semi join below it, neither moves.
+        let sales = table("s", 100_000, &[1000, 10_000]);
+        let returned = table("r", 10, &[10]);
+        let customers = table("c", 100, &[100]);
+        let anti = join(
+            Arc::clone(&sales),
+            Arc::clone(&returned),
+            (0, 0),
+            JoinType::LeftAnti,
+        )?;
+        let plan = pushed(join(
+            anti,
+            Arc::clone(&customers),
+            (1, 0),
+            JoinType::LeftSemi,
+        )?)?;
+        assert_eq!(join_type(&plan), Some(JoinType::LeftSemi));
+        assert_eq!(join_type(plan.children()[0]), Some(JoinType::LeftAnti));
+        let items = table("i", 1000, &[1000]);
+        let semi = join(sales, items, (0, 0), JoinType::LeftSemi)?;
+        let plan = pushed(join(semi, customers, (1, 0), JoinType::LeftAnti)?)?;
+        assert_eq!(join_type(&plan), Some(JoinType::LeftAnti));
+        assert_eq!(join_type(plan.children()[0]), Some(JoinType::LeftSemi));
         Ok(())
     }
 }

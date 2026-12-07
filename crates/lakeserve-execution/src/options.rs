@@ -177,6 +177,24 @@ config_namespace! {
         /// places it there itself: a semi or anti join, or one above an aggregate or another
         /// join, hands its scans none.
         pub runtime_filter_scan_inject: bool, default = true
+        /// How long the producers of a stage further under a join's probe side wait, before
+        /// their scans read, for the join's runtime filter, when its keys pass to those scans
+        /// through the stages between, as through an aggregate grouped by them: `x IN (SELECT k
+        /// FROM t GROUP BY k HAVING ...)` aggregates only the groups of the keys of `x`. Such a
+        /// filter is forwarded to the stages the probe stage reads when they read at least
+        /// `runtime_filter_scan_forwarded_min_ratio` times the build side's estimated rows, so
+        /// that its build costs little next to what it saves; not when the build side is an
+        /// aggregation by the keys of a table they read, or a join of such aggregations on those
+        /// keys, whose keys are all theirs; and not where the build would wait, through other
+        /// forwarded filters, for them. The build's own inputs may take a while, hence a wait
+        /// longer than `runtime_filter_scan_partitioned_wait_ms`; a build that gives up on its
+        /// filter tells them at once. A filter late by then is applied by the probe exchange's
+        /// writer alone. 0 forwards none.
+        pub runtime_filter_scan_forwarded_wait_ms: u64, default = 10_000
+        /// How many times the build side's estimated rows the producers of a stage further under
+        /// a join's probe side must read, by the statistics of their scans' files, for the join's
+        /// runtime filter to be forwarded to their scans (`runtime_filter_scan_forwarded_wait_ms`).
+        pub runtime_filter_scan_forwarded_min_ratio: usize, default = 64
         /// The parts in which a scan below a top-N reads each of its file ranges, which carry the
         /// bounds of the ordered columns over their pages, so that the scan takes first those that
         /// may hold the first rows and rules out the others by the top-N's filter as it opens
@@ -236,6 +254,15 @@ config_namespace! {
         /// the rows a build keeps or `join_pruning_max_shared_bytes`, and its join builds as
         /// planned.
         pub build_once: bool, default = true
+        /// On a cluster, whether a part of a plan that it computes more than once, as a common
+        /// table expression that a query reads in several places, is evaluated once before the
+        /// rest of its query, and its rows read in place of every copy: where its scans read at
+        /// least `build_once_min_bytes` and its rows stay within `repeated_parts_max_bytes`.
+        /// One process computes such parts once as it runs them.
+        pub repeated_parts: bool, default = true
+        /// The most bytes of rows of a part that `repeated_parts` evaluates first: a part whose
+        /// rows pass it as they come is let go, and its copies run as planned.
+        pub repeated_parts_max_bytes: u64, default = 256 << 20
         /// On a cluster with `join_pruning_share_builds`, whether builds keep their rows up to the
         /// session's collected-join thresholds rather than `join_pruning_max_build_rows` and
         /// `join_pruning_max_build_bytes` alone.

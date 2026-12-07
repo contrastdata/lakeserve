@@ -8,6 +8,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
+  on, as when it held more keys than the filter may, waited out their whole wait: they now learn
+  it at once.
 - A write to an Iceberg table whose `main` is a tag fails, as in Iceberg, instead of moving the
   tag to the new snapshot.
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
@@ -47,6 +50,23 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On one node, a `GROUP BY` over millions of keys whose partial aggregation's table outgrows a
+  core's cache, while a fifth or more of a partition's first million rows still start groups,
+  passes the rest of its rows on to the final aggregation, whose table holds only its partition's
+  share of the groups. On a 16-core c6a.4xlarge, ClickBench's `COUNT(DISTINCT UserID)` (Q5) ran 18%
+  faster, Q9 14%, Q16 13% and Q36 12%, and its hot score improved 1.7%; TPC-H and TPC-DS at SF100
+  did not change. Stages that run on workers keep aggregating before their shuffles, which would
+  carry the unreduced rows. Turn it off with
+  `datafusion.execution.skip_partial_aggregation_uncached_ratio_threshold = 1.0`.
+- On a cluster, a part that a query computes more than once, such as a common table expression
+  that it reads in several places, runs once before the rest of the query, and its rows are sent
+  to each worker in place of every copy, as one process already computed such parts once. It
+  applies where the copies it saves read at least `build_once_min_bytes` and a tenth of what the
+  query reads, it reads no runtime filter that a node outside it fills, and its rows stay within
+  `lakeserve.distributed.repeated_parts_max_bytes` (256 MiB); a part that passes that as it runs
+  is let go, and not tried again on the same data. On two workers at TPC-DS SF100, q14a ran 33%
+  faster, q47 31%, q57 20% and q14b 19%. Turn it off with
+  `lakeserve.distributed.repeated_parts`.
 - Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
   SF=10 runs 8-10% faster, TPC-H 4-6% and ClickBench 1-2%, on one node and on a cluster.
 - On a node that runs its queries itself, queries that run in the background (their scans read
@@ -96,6 +116,29 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   estimated to make many times the rows it probes with or its build side holds more than 131,072
   rows. Such a join, and every join above it on the same rows, ran on as many threads as the scan
   had row groups.
+- An aggregate grouped by the key a dimension is joined on, as in `SELECT c_customer_sk,
+  sum(ss_quantity * ss_sales_price) FROM store_sales JOIN customer ON ss_customer_sk =
+  c_customer_sk GROUP BY c_customer_sk`, sums the facts by their key before the dimension joins
+  them, when statistics show several facts per key: the join and the aggregate above see each key
+  once instead of every fact. It no longer needs each partition to shrink, nor the aggregate above
+  to group by strings, since the aggregate above then sees no row twice.
+- Several `IN (SELECT ...)` and `EXISTS` filters of one table apply in the order of how many rows
+  they keep, the fewest first, rather than in the order of the query's conditions (`NOT IN` and
+  `NOT EXISTS` keep their place). A filter by an aggregate's keys, as
+  `x IN (SELECT k FROM t GROUP BY k HAVING ...)`, then builds on the rows the others kept, and its
+  keys reach the aggregate's scans: TPC-DS q23 at scale factor 1000 aggregates 117 million
+  `store_sales` rows by item and day instead of 1.66 billion, twice.
+- On a cluster, a join's runtime filter reaches the scans of the stages its probe stage reads when
+  its keys pass to them, as through an aggregation by them: those scans wait for it
+  (`lakeserve.distributed.runtime_filter_scan_forwarded_wait_ms`, 10 s) when they read at least
+  64 times the rows the join builds, unless the build side aggregates a table they read by the
+  same keys, or joins such aggregations (a filter holding every key they see). Before, only the
+  writer of the aggregated rows applied it, after the scans had read and aggregated every row. On
+  the four-worker cluster, TPC-DS q23a and q23b at scale factor 1000 take 6 s instead of 20.
+- On a cluster, each branch of a union that no stage holds, as under `SELECT sum(x) FROM (...
+  UNION ALL ...)`, runs on the workers as a stage of its own when that leaves the coordinator
+  less to compute over, instead of the coordinator joining or aggregating what the branches
+  read.
 - An aggregate over an inner join whose inputs both have many rows per join key, as in
   `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
   aggregates each input by its join key first and multiplies each side's sums and counts by the
@@ -142,6 +185,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   facts below an aggregation or a semi join, as it did for smaller dimensions, when reading the
   dimension again costs less than the rows it removes. TPC-DS q64 at SF=100 ran 7x faster on its
   first run, where it waited on which of two scans finished first.
+- An outer join whose padded rows a join above it rejects runs as an inner join, as it already
+  did under a `WHERE` filter that rejects them: in `a LEFT JOIN b ON ... JOIN c ON b.x = c.x`, or
+  `a LEFT JOIN b ON ..., c WHERE b.x = c.x`, no row with `b.x` NULL can match `c`. The join
+  then builds and probes only the rows that can match, and joins can be reordered across it.
+  TPC-DS q93 at SF=1000, a LEFT JOIN of sales to returns under a join to the return reasons,
+  ran in 1.5-2.0 s instead of 6.1-6.5 s warm on 64 cores.
 - Requests to an Iceberg REST catalog ask for gzip. Polaris, Lakekeeper, Nessie, Databricks Unity
   Catalog and Iceberg's REST catalog then send table metadata 12-14x smaller: a table with 1.4 MB
   of metadata loaded from Polaris over a 70 Mbit/s link in 80 ms instead of 207 ms. On a fast

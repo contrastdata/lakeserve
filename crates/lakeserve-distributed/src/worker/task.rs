@@ -343,7 +343,8 @@ async fn start_writer(
     let filters = request
         .filter_uses
         .iter()
-        .filter(|used| used.exchange == stage.exchange)
+        // A filter forwarded to this stage's scans checks keys that are not its rows' columns.
+        .filter(|used| used.exchange == stage.exchange && used.scan_exchange.is_none())
         .map(|used| writer_filter(worker, used, &key, &hash_exprs, &schema, ctx))
         .collect::<Result<Vec<_>>>()?;
     let scan_filters = scan_filters(worker, request, &key, &plan, stage.partition_count as usize)?;
@@ -475,8 +476,10 @@ fn writer_filter(
 }
 
 /// The dynamic filters of joins in the scans of a writer's stage that the request's runtime
-/// filters fill before the scans read. Any other that no node of the stage fills is completed now,
-/// so that the scans never wait for it.
+/// filters fill before the scans read: those of the stage's exchange, and those forwarded to its
+/// scans from an exchange above it (`RuntimeFilterUse.scan_exchange`), whose parts this worker
+/// holds as that exchange's. Any other that no node of the stage fills is completed now, so that
+/// the scans never wait for it.
 fn scan_filters(
     worker: &Worker,
     request: &StartTask,
@@ -487,19 +490,28 @@ fn scan_filters(
     let mut unfilled = unfilled_scan_filters(plan)?;
     let mut scan_filters = vec![];
     for used in &request.filter_uses {
-        let Some(id) = used.scan_filter.filter(|_| used.exchange == key.exchange) else {
+        let scanned_by = used.scan_exchange.unwrap_or(used.exchange);
+        let Some(id) = used.scan_filter.filter(|_| scanned_by == key.exchange) else {
             continue;
         };
         let Some(dynamic) = unfilled.remove(&id) else {
             continue;
         };
         let filter_key = FilterKey {
-            exchange: key.clone(),
+            exchange: ExchangeKey {
+                exchange: used.exchange,
+                ..key.clone()
+            },
             filter: used.filter,
         };
         let filter = worker
             .runtime_filters
             .filter(&filter_key, used.owners as usize);
+        // A partitioned join's parts are by the partitions of its probe exchange.
+        let partitions = match used.partitions {
+            0 => partitions,
+            of_exchange => of_exchange as usize,
+        };
         scan_filters.push(ScanFilter::new(
             filter,
             dynamic,

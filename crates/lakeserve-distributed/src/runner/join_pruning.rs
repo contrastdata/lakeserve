@@ -524,7 +524,7 @@ fn with_substitutes(
 // DataFusion deprecates `with_dynamic_filter_expr` without a replacement: it sets a join's filter
 // only when it decodes a plan. The rebuilt joins keep theirs with it.
 #[expect(deprecated)]
-fn fresh_copy(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+pub(super) fn fresh_copy(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     Arc::clone(plan)
         .transform_up(|node| {
             let filter = node.downcast_ref::<HashJoinExec>().and_then(|join| {
@@ -2662,7 +2662,7 @@ fn sorted(batches: &[RecordBatch], schema: &SchemaRef, ordering: &LexOrdering) -
 /// `batch` in buffers of its own rows. Taking rows copies the views of string and binary view
 /// columns but keeps the data buffers they point into, which may hold the strings of every row
 /// they were cut from: those columns are gathered into buffers of their own too.
-fn compact(batch: &RecordBatch) -> Result<RecordBatch> {
+pub(super) fn compact(batch: &RecordBatch) -> Result<RecordBatch> {
     let rows = u32::try_from(batch.num_rows()).map_err(|_| {
         datafusion::common::DataFusionError::Execution("a build batch is too large".to_string())
     })?;

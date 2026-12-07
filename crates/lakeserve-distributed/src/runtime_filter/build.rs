@@ -484,6 +484,33 @@ impl RuntimeFilterBuilder {
         }
     }
 
+    /// Gives up on the filter of `target`: abandoned among this worker's own filters if local,
+    /// or else the frames that tell each producer this owner's part will not come, so that
+    /// those waiting for it stop rather than wait out their time.
+    fn abandoned(&self, target: &Target) -> Vec<(String, Frame)> {
+        let key = self.filter_key(target);
+        if self.local {
+            self.task.local_filters.abandon(&key, 1);
+            return vec![];
+        }
+        let part = RuntimeFilterPart {
+            query_id: key.exchange.query.clone(),
+            attempt: key.exchange.attempt,
+            exchange: key.exchange.exchange,
+            owner: self.owner,
+            owners: self.owners,
+            filter: key.filter,
+            abandoned: true,
+            ..Default::default()
+        };
+        let frame = Frame::control(FrameKind::RuntimeFilter, &part);
+        target
+            .producers
+            .iter()
+            .map(|producer| (producer.clone(), frame.clone()))
+            .collect()
+    }
+
     /// The filter of `keys`: added to this worker's own filters if local, or else the frames
     /// that carry it to each producer.
     fn build(&self, (keys, summaries): Complete) -> Vec<(String, Frame)> {
@@ -499,7 +526,14 @@ impl RuntimeFilterBuilder {
                 let keys = filling.keys();
                 (keys, filling.to_bloom(keys))
             }
-            Keys::Abandoned => return vec![],
+            // Producers that wait for the filter learn that it will not come.
+            Keys::Abandoned => {
+                return self
+                    .targets
+                    .iter()
+                    .flat_map(|target| self.abandoned(target))
+                    .collect();
+            }
         };
         self.measured.keys.set(keys);
         self.measured.bytes.set(bloom.bytes());
@@ -515,6 +549,8 @@ impl RuntimeFilterBuilder {
                 );
                 if self.local {
                     self.task.local_filters.abandon(&key, 1);
+                } else {
+                    frames.extend(self.abandoned(target));
                 }
                 continue;
             }
@@ -557,6 +593,7 @@ fn part_frames(
             filter: key.filter,
             chunk: chunk as u32,
             chunks: chunks.len() as u32,
+            abandoned: false,
         });
     parts
         .map(|part| Frame::control(FrameKind::RuntimeFilter, &part))

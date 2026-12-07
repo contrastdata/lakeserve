@@ -63,7 +63,9 @@ instructions a statement takes, which the scoreboard does not count yet.
 
 Against the release, queries are counted and the worst named, not judged: the cell is what holds
 main to the release. Answers that differ from the reference are reported, not judged:
-`bench/verify` is what checks answers.
+`bench/verify` is what checks answers. A query that gives any binary two answers anywhere in its
+suite is not compared: it has more than one right answer, as when rows tie on the sort keys at a
+LIMIT (TPC-DS q65), and which one a binary gives can change with the plan.
 
 A run that fails opens the issue labelled `scoreboard`, or adds to the open one; the next run that
 passes closes it. `prev` moves only on a run that passes, so a loss stays a failure until it is
