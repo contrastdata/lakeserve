@@ -76,6 +76,13 @@ impl KeyOutcomes {
         }
     }
 
+    /// Forgets every outcome, as a coordinator that starts knows none.
+    pub(crate) fn clear(&self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.by_key.clear();
+        }
+    }
+
     /// The outcome remembered for `key`, if it is younger than `ttl`.
     pub(crate) fn recent(&self, key: u64, ttl: Duration) -> Option<KeyOutcome> {
         let mut entries = self.entries.lock().ok()?;

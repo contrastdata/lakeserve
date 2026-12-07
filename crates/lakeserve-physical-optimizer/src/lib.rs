@@ -34,7 +34,7 @@ use crate::input_file_name::{
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
 };
 use crate::join_reorder::JoinReorder;
-pub use crate::join_reorder::{JoinReorderOptions, reduce_join_groups};
+pub use crate::join_reorder::{JoinReorderOptions, forget_join_orders, reduce_join_groups};
 use crate::narrow_partitioning::NarrowAggregatePartitioning;
 use crate::offset::OffsetSafeRequirements;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;

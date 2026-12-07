@@ -3,6 +3,7 @@
 //! into the rest of the plan.
 
 mod analyze;
+mod caches;
 mod cluster;
 mod codec;
 mod error;
@@ -40,6 +41,7 @@ mod warm;
 mod worker;
 mod write_output;
 
+pub use caches::{ClearNodeCaches, WorkerCachesCleared};
 pub use cluster::Cluster;
 pub use options::CLUSTERED_SESSION_DEFAULTS;
 pub use placements::{PlacementCounts, Placements, Unplaced};

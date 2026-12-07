@@ -298,6 +298,12 @@ impl TableStates {
         self.entries.invalidate(key);
     }
 
+    /// Drops the held state of every table, so that the next query of each loads it from the
+    /// catalog.
+    pub fn clear(&self) {
+        self.entries.invalidate_all();
+    }
+
     /// Returns the table's load result, from held state or from `fetch`.
     /// `fetch` receives the held ETag, if any, and must be callable from a background task.
     pub async fn get<F, Fut>(&self, key: TableKey, fetch: F) -> CatalogResult<Arc<LoadTableResult>>
@@ -517,6 +523,11 @@ impl TableStatuses {
         Self {
             statuses: Cache::new(max_tables),
         }
+    }
+
+    /// Forgets every converted status.
+    pub fn clear(&self) {
+        self.statuses.invalidate_all();
     }
 
     /// The status of the table as `convert` converts `result`, converted once per result.

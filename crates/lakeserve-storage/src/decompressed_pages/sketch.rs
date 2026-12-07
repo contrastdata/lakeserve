@@ -33,6 +33,14 @@ impl FrequencySketch {
         }
     }
 
+    /// Forgets every read, as a new sketch knows none.
+    pub(super) fn reset(&self) {
+        for word in &self.words {
+            word.store(0, Ordering::Relaxed);
+        }
+        self.reads.store(0, Ordering::Relaxed);
+    }
+
     /// Counts a read of `hash`, and returns how often it was read recently, this read included.
     pub(super) fn increment(&self, hash: u64) -> u64 {
         let mut least = MAX_COUNT;

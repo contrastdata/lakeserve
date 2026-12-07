@@ -247,11 +247,12 @@ impl CardinalityHistory {
         self.len() == 0
     }
 
-    /// Forgets all it holds.
+    /// Forgets all it holds, and how the queries timed with and without it did.
     pub fn clear(&self) {
         if let Ok(mut entries) = self.entries.lock() {
             *entries = Entries::default();
         }
+        self.verdicts.clear();
     }
 
     /// What the history knows of the rows of `key`, read from the tables at `current`.

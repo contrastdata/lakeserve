@@ -165,6 +165,7 @@ async fn real_workers_write_leaf_and_hash_stages_before_coordinator_commit() {
                 connections_per_peer: 1,
                 mesh: Handle::current(),
                 background: Handle::current(),
+                clear_caches: None,
             };
             workers.spawn(run_worker(fixture.session(true, 0).state(), options));
         }

@@ -86,6 +86,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use bytes::Bytes;
@@ -490,6 +491,19 @@ pub struct BlockCache {
 /// join's probe side uses.
 pub const MIN_BYTES_IN_FLIGHT: u64 = 16 << 20;
 
+/// How often [`BlockCache::clear`] looks whether the fetches in flight have ended.
+const CLEAR_POLL: Duration = Duration::from_millis(10);
+
+/// What [`BlockCache::clear`] removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClearedBlocks {
+    /// The disk space that the cached blocks and object metadata took.
+    pub disk_bytes: u64,
+    /// The fetches still in flight when the wait for them ran out, whose blocks may be cached
+    /// after all.
+    pub fetches_in_flight: usize,
+}
+
 /// What prefetches did, in bytes of blocks.
 #[derive(Default)]
 struct PrefetchCounters {
@@ -744,6 +758,36 @@ impl BlockCache {
     /// filling it: `block_cache.disk.large_scan_bytes`, or the cache's disk space.
     pub fn large_scan_threshold(&self) -> u64 {
         self.large_scan_bytes
+    }
+
+    /// Empties the cache as a server that starts with an empty cache directory finds it: drops
+    /// the blocks waiting to be completed, waits up to `wait` for the fetches in flight to end,
+    /// as they would fill it again, and then forgets every object, block and tiny read and
+    /// deletes their files, which takes their pages out of the OS page cache too. The measured
+    /// latency and rate of the store are forgotten as well. Reads that run meanwhile fill it
+    /// again. Returns what it removed.
+    pub async fn clear(&self, wait: Duration) -> ClearedBlocks {
+        self.completions.drop_pending();
+        let start = Instant::now();
+        let busy = || !lock(&self.fetching).is_empty() || self.completions.in_flight() > 0;
+        while busy() && start.elapsed() < wait {
+            tokio::time::sleep(CLEAR_POLL).await;
+        }
+        let fetches_in_flight = lock(&self.fetching).len();
+        self.metas.invalidate_all();
+        self.tiny_reads.invalidate_all();
+        let disk_bytes = self.disk_bytes();
+        if let Some(files) = &self.files {
+            let files = Arc::clone(files);
+            if let Err(e) = self.runtime.spawn_blocking(move || files.clear()).await {
+                log::warn!("cannot empty the block cache: {e}");
+            }
+        }
+        self.io.reset();
+        ClearedBlocks {
+            disk_bytes,
+            fetches_in_flight,
+        }
     }
 
     /// The directories of the cached blocks, if the cache has a disk.

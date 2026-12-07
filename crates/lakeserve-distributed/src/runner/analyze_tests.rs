@@ -92,6 +92,7 @@ async fn explain_analyze_measures_the_stages_that_the_workers_ran() {
             connections_per_peer: 1,
             mesh: Handle::current(),
             background: Handle::current(),
+            clear_caches: None,
         };
         workers.spawn(run_worker(session(&store).state(), options));
     }

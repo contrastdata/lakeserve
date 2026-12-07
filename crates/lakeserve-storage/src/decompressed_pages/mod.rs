@@ -202,6 +202,19 @@ impl DecompressedPages {
         before.saturating_sub(self.pages.weight())
     }
 
+    /// Drops every page and forgets how often pages were read and what holding them saved, as an
+    /// empty cache knows nothing; the governor's allowance stays. Returns the bytes dropped.
+    pub fn clear(&self) -> u64 {
+        let bytes = self.pages.weight();
+        // The copies count toward no query, so they are freed outside any.
+        detached(|| self.pages.clear());
+        self.sketch.reset();
+        *lock(&self.curve) = Curve::new(self.limit);
+        *lock(&self.sizer) = Sizer::new(FLOOR, self.limit);
+        self.apply_capacity();
+        bytes
+    }
+
     /// Sets the target size after an interval of `interval` in which `refault_bytes` of files
     /// were read again after the OS page cache dropped them.
     pub fn retune(&self, interval: Duration, refault_bytes: u64) {
@@ -402,5 +415,24 @@ mod tests {
         });
         assert!(pages.get(&key, true).is_err());
         assert!(evicting.allocated().signed().unsigned_abs() < PAGE / 4);
+    }
+
+    #[test]
+    fn a_cleared_cache_admits_pages_as_an_empty_one_does() {
+        let pages = DecompressedPages::new(64 << 20).unwrap();
+        let key = PageKey { file: 1, offset: 0 };
+        let page = Bytes::from(vec![1u8; PAGE]);
+        let _ = pages.get(&key, true);
+        let miss = pages.get(&key, true).err().unwrap();
+        pages.offer(miss, &page, true);
+        assert!(pages.get(&key, true).is_ok());
+        assert!(pages.clear() >= PAGE as u64);
+        assert_eq!(pages.memory_used(), 0);
+        // The page is missed, and its reads before are forgotten: a single read admits it no
+        // more than it would a page never read.
+        let miss = pages.get(&key, true).err().unwrap();
+        assert_eq!(miss.reads, 1);
+        pages.offer(miss, &page, true);
+        assert!(pages.get(&key, true).is_err());
     }
 }

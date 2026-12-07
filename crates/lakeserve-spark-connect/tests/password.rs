@@ -185,6 +185,7 @@ async fn both_endpoints_ask_for_the_password() {
         listener: http_listener,
         allowed_hosts: AllowedHosts::default(),
         contrast_link: true,
+        clear_caches: None,
     };
     serve(listener, Some(http), requests, config, services)
         .await

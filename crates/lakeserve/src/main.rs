@@ -3,6 +3,7 @@
 mod background;
 mod banner;
 mod budget;
+mod caches;
 mod cli;
 mod client;
 mod config;

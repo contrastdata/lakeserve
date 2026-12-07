@@ -34,6 +34,13 @@ struct State {
 }
 
 impl IoRate {
+    /// Forgets what was measured, as a cache that has fetched nothing yet knows nothing.
+    pub fn reset(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = State::default();
+        }
+    }
+
     /// Records that a request waited `latency` for its first byte.
     pub fn latency(&self, latency: Duration, now: Instant) {
         let Ok(mut state) = self.state.lock() else {

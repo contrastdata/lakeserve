@@ -1,6 +1,7 @@
 //! A small HTTP interface beside Spark Connect: `POST /v1/query` runs SQL through the same service
-//! that Spark Connect clients use, with its sessions, admission and query counters, and `GET /`
-//! serves a page that runs queries from a browser.
+//! that Spark Connect clients use, with its sessions, admission and query counters, `GET /`
+//! serves a page that runs queries from a browser, and `POST /v1/caches/clear` empties the caches
+//! of the server and its workers, so that the queries after it run cold.
 //!
 //! A request is a JSON object `{"sql": "...", "session": "<uuid>", "max_wait_ms": N}`; the session
 //! is optional, and the response names the session it ran in, so that a client keeps its `USE` and
@@ -30,6 +31,7 @@ use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
@@ -130,6 +132,35 @@ pub struct HttpEndpoint {
     pub allowed_hosts: AllowedHosts,
     /// Whether the page links to Contrast's hosted Lakeserve (`banner.contrast_link`).
     pub contrast_link: bool,
+    /// Empties the caches of the server and its workers for `POST /v1/caches/clear`; without
+    /// it, that path is not found.
+    pub clear_caches: Option<ClearCaches>,
+}
+
+/// Empties the caches of a server and of its workers, as a restart of them all would, waiting up
+/// to the duration for the fetches in flight that would fill their block caches again; then
+/// what each node removed.
+pub type ClearCaches =
+    Arc<dyn Fn(Duration) -> BoxFuture<'static, Vec<NodeCachesCleared>> + Send + Sync>;
+
+/// What one node removed from its caches, or why it did not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCachesCleared {
+    /// `coordinator`, or the worker's name.
+    pub node: String,
+    pub cleared: Result<CachesCleared, String>,
+}
+
+/// What one node removed from its caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CachesCleared {
+    /// The disk space of the blocks and object metadata that the block cache held.
+    pub block_cache_bytes: u64,
+    /// The block cache's fetches still in flight once the wait for them ran out, which may cache
+    /// their blocks after all.
+    pub fetches_in_flight: u64,
+    /// The bytes of decoded metadata, decompressed pages and reusable results held in memory.
+    pub memory_bytes: u64,
 }
 
 /// The host names that a request's `Host` header may give besides IP addresses and `localhost`,
@@ -322,6 +353,7 @@ pub(crate) async fn serve_http(
         listener,
         allowed_hosts,
         contrast_link,
+        clear_caches,
     } = endpoint;
     if let Ok(address) = listener.local_addr() {
         info!("HTTP endpoint listening on {address}");
@@ -357,12 +389,14 @@ pub(crate) async fn serve_http(
         let server = Arc::clone(&server);
         let authenticator = authenticator.clone();
         let allowed_hosts = Arc::clone(&allowed_hosts);
+        let clear_caches = clear_caches.clone();
         let stopping = shutdown.stopping.clone();
         tasks.spawn(async move {
             let service = service_fn(move |request: Request<Incoming>| {
                 let server = Arc::clone(&server);
                 let authenticator = authenticator.clone();
                 let allowed_hosts = Arc::clone(&allowed_hosts);
+                let clear_caches = clear_caches.clone();
                 async move {
                     let response = if let Some(refused) =
                         refusal(&allowed_hosts, request.method(), request.headers())
@@ -370,13 +404,16 @@ pub(crate) async fn serve_http(
                         refused
                     } else {
                         let plain = password(&request);
+                        let endpoint = Routes {
+                            server: &server,
+                            contrast_link,
+                            clear_caches: clear_caches.as_ref(),
+                        };
                         match authenticator.as_deref() {
-                            None => respond(&server, request, contrast_link).await,
+                            None => respond(endpoint, request).await,
                             Some(authenticator) => {
                                 match authenticator.check(plain, Some(peer.ip())).await {
-                                    Verdict::Admitted => {
-                                        respond(&server, request, contrast_link).await
-                                    }
+                                    Verdict::Admitted => respond(endpoint, request).await,
                                     Verdict::Refused => unauthorized(),
                                     Verdict::Throttled { seconds } => throttled(seconds),
                                 }
@@ -446,20 +483,107 @@ fn unauthorized() -> Response<Full<Bytes>> {
     response
 }
 
-async fn respond(
-    server: &SparkConnectServer,
-    request: Request<Incoming>,
+/// What the endpoint answers a request with.
+#[derive(Clone, Copy)]
+struct Routes<'a> {
+    server: &'a SparkConnectServer,
     contrast_link: bool,
-) -> Response<Full<Bytes>> {
-    match (request.method(), request.uri().path()) {
-        (&Method::GET, "/") => response(
+    clear_caches: Option<&'a ClearCaches>,
+}
+
+async fn respond(endpoint: Routes<'_>, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    match (
+        request.method(),
+        request.uri().path(),
+        endpoint.clear_caches,
+    ) {
+        (&Method::GET, "/", _) => response(
             StatusCode::OK,
             "text/html; charset=utf-8",
-            page(contrast_link),
+            page(endpoint.contrast_link),
         ),
-        (&Method::POST, "/v1/query") => query(server, request).await,
+        (&Method::POST, "/v1/query", _) => query(endpoint.server, request).await,
+        (&Method::POST, "/v1/caches/clear", Some(clear)) => {
+            clear_caches(endpoint.server, clear, request.uri().query()).await
+        }
         _ => response(StatusCode::NOT_FOUND, "text/plain", "not found\n"),
     }
+}
+
+/// How long `POST /v1/caches/clear` waits for the fetches in flight, unless it names a wait.
+const CLEAR_WAIT: Duration = Duration::from_secs(10);
+/// The longest wait that `POST /v1/caches/clear` may name.
+const MAX_CLEAR_WAIT: Duration = Duration::from_secs(600);
+
+/// Empties what the sessions of `server` share of catalogs and files, then the caches of the
+/// server and its workers with `clear`, waiting for the fetches in flight as long as `query`'s
+/// `wait_ms` says; then what each node removed, with status 200 if every node emptied its caches
+/// and 502 if one did not. The catalogs go first, so that none loads a table's metadata again
+/// from what the caches still hold.
+async fn clear_caches(
+    server: &SparkConnectServer,
+    clear: &ClearCaches,
+    query: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let wait = match clear_wait(query) {
+        Ok(wait) => wait,
+        Err(message) => return error(StatusCode::BAD_REQUEST, None, &message),
+    };
+    let started = Instant::now();
+    server.clear_session_caches();
+    let nodes = clear(wait).await;
+    let all = nodes.iter().all(|node| node.cleared.is_ok());
+    let nodes = nodes
+        .iter()
+        .map(|node| match &node.cleared {
+            Ok(cleared) => json!({
+                "node": node.node,
+                "block_cache_bytes": cleared.block_cache_bytes,
+                "fetches_in_flight": cleared.fetches_in_flight,
+                "memory_bytes": cleared.memory_bytes,
+            }),
+            Err(message) => json!({ "node": node.node, "error": message }),
+        })
+        .collect::<Vec<_>>();
+    let status = match all {
+        true => StatusCode::OK,
+        false => StatusCode::BAD_GATEWAY,
+    };
+    json_response(
+        status,
+        json!({
+            "nodes": nodes,
+            "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }),
+    )
+}
+
+/// The wait for fetches in flight that the query string of `POST /v1/caches/clear` names as
+/// `wait_ms`, else [`CLEAR_WAIT`].
+fn clear_wait(query: Option<&str>) -> Result<Duration, String> {
+    let mut wait = CLEAR_WAIT;
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        match pair.split_once('=') {
+            Some(("wait_ms", value)) => {
+                let millis = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("wait_ms must be a number of milliseconds: {value}"))?;
+                wait = Duration::from_millis(millis);
+                if wait > MAX_CLEAR_WAIT {
+                    return Err(format!(
+                        "wait_ms may be at most {}",
+                        MAX_CLEAR_WAIT.as_millis()
+                    ));
+                }
+            }
+            _ => return Err(format!("unknown parameter: {pair}")),
+        }
+    }
+    Ok(wait)
 }
 
 async fn query(server: &SparkConnectServer, request: Request<Incoming>) -> Response<Full<Bytes>> {

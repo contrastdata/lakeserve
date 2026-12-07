@@ -1011,6 +1011,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         &self.name
     }
 
+    /// The catalog's configuration and credentials stay, as a server loads them as it starts.
+    fn clear_caches(&self) {
+        self.table_states.clear();
+        self.table_statuses.clear();
+    }
+
     /// Loads the catalog's configuration, which also loads the credentials that sign requests
     /// and opens a connection the first query reuses.
     async fn prepare(&self) -> CatalogResult<()> {

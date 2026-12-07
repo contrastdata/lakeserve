@@ -143,6 +143,13 @@ fn lookup(key: u64) -> Option<JoinOrder> {
     Some(Arc::clone(order))
 }
 
+/// Forgets every join order kept, as a process that starts keeps none.
+pub fn clear() {
+    if let Ok(mut regions) = REGIONS.lock() {
+        regions.orders.clear();
+    }
+}
+
 /// Keeps `order`, the plans of the sets of the join order found for `key`.
 pub(crate) fn put(key: u64, order: Vec<(JoinSet, Arc<DPPlan>)>) {
     let Ok(mut regions) = REGIONS.lock() else {

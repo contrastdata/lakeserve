@@ -1559,6 +1559,65 @@ fn footers_and_tiny_reads_are_kept_in_slices_across_a_restart() {
 }
 
 #[test]
+fn a_cleared_cache_deletes_its_files_and_fetches_as_an_empty_one_does() {
+    let reads = |size: u64| {
+        [
+            // A footer's slices, a tiny read's slice, and most of a block.
+            size - (512 << 10)..size,
+            100_000..100_032,
+            BLOCK_SIZE..2 * BLOCK_SIZE - 100,
+        ]
+    };
+    run(async {
+        let size = 3 * BLOCK_SIZE + 5000;
+        let path = Path::from("f");
+        // The requests that the reads make of a cache that starts empty.
+        let dir = tempfile::tempdir().unwrap();
+        let (empty, _) = store_with(size as usize, &config(&dir, 64 << 20), Some(dir)).await;
+        for range in reads(size) {
+            empty.get_range(&path, range).await.unwrap();
+        }
+        let fetched = empty.requests();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, data) = store_with(size as usize, &config(&dir, 64 << 20), Some(dir)).await;
+        store.learn().await;
+        for range in reads(size) {
+            store.get_range(&path, range).await.unwrap();
+        }
+        settled(&store).await;
+        let held = store.cache.disk_bytes();
+        assert!(held > 0);
+        assert!(!store.file_names().is_empty());
+        let cleared = store.cache.clear(Duration::from_secs(10)).await;
+        assert_eq!(
+            cleared,
+            ClearedBlocks {
+                disk_bytes: held,
+                fetches_in_flight: 0
+            }
+        );
+        assert_eq!(store.cache.disk_bytes(), 0);
+        assert_eq!(store.files().held_bytes(), 0);
+        assert!(store.file_names().is_empty(), "{:?}", store.file_names());
+        let requests = store.requests();
+        for range in reads(size) {
+            let read = store.get_range(&path, range.clone()).await.unwrap();
+            assert_eq!(&read[..], &data[range.start as usize..range.end as usize]);
+        }
+        assert_eq!(store.requests() - requests, fetched);
+        // And caches what it fetched again.
+        settled(&store).await;
+        assert!(store.cache.disk_bytes() > 0);
+        let requests = store.requests();
+        for range in reads(size) {
+            store.get_range(&path, range).await.unwrap();
+        }
+        assert_eq!(store.requests(), requests);
+    })
+}
+
+#[test]
 fn preloaded_and_head_metadata_recover_persisted_slices() {
     run(async {
         let dir = tempfile::tempdir().unwrap();

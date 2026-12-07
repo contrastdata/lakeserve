@@ -963,6 +963,7 @@ fn a_coordinator_places_postgresql_queries_on_its_workers() {
                     connections_per_peer: 1,
                     mesh: runtime.clone(),
                     background: runtime.clone(),
+                    clear_caches: None,
                 },
             ));
         }
@@ -4701,6 +4702,7 @@ fn a_long_join_delays_neither_connections_nor_other_queries_nor_its_cancellation
             listener: http_listener,
             allowed_hosts: lakeserve_spark_connect::http::AllowedHosts::new(vec![]),
             contrast_link: false,
+            clear_caches: None,
         };
         let test = async move {
             tokio::time::timeout(TIMEOUT, async move {
@@ -4844,6 +4846,7 @@ fn a_stopping_server_closes_its_http_connections() {
                 listener: http_listener,
                 allowed_hosts: lakeserve_spark_connect::http::AllowedHosts::new(vec![]),
                 contrast_link: false,
+                clear_caches: None,
             };
             let test = async move {
                 // A connection that waits for its next request after its first.

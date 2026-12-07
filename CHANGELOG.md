@@ -29,6 +29,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `POST /v1/caches/clear` on the HTTP endpoint (experimental) empties the caches of the
+  coordinator and its workers as a restart with empty block cache directories would: the block
+  cache and its files, decoded Iceberg metadata and Parquet footers, decompressed pages, reusable
+  results, the rows queries observed and what the catalogs hold of their tables. Benchmarks can
+  measure each statement cold without restarting the server. See
+  [the HTTP API](docs/http-api.md#emptying-the-caches).
 - A PostgreSQL endpoint (wire protocol v3, experimental): `psql`, PostgreSQL drivers, ORMs and
   BI tools connect with a `postgres://` URL. `lakeserve start` serves it on `127.0.0.1:15432`
   (`--pg-address`); `lakeserve coordinator` serves it when given `--pg-address`. It runs simple

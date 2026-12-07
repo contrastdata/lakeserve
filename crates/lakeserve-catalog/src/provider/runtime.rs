@@ -72,6 +72,10 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.inner.get_name()
     }
 
+    fn clear_caches(&self) {
+        self.inner.clear_caches();
+    }
+
     async fn prepare(&self) -> CatalogResult<()> {
         let inner = self.inner.clone();
         self.run("prepare", async move { inner.prepare().await })

@@ -94,6 +94,7 @@ async fn start_cluster() -> Box<dyn JobRunner> {
                 connections_per_peer: 1,
                 mesh: runtime.clone(),
                 background: runtime.clone(),
+                clear_caches: None,
             },
         ));
     }

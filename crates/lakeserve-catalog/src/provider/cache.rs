@@ -208,6 +208,19 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.get_name()
     }
 
+    fn clear_caches(&self) {
+        if let Some(cache) = &self.database_cache {
+            cache.invalidate_all();
+        }
+        if let Some(cache) = &self.table_cache {
+            cache.invalidate_all();
+        }
+        if let Some(cache) = &self.view_cache {
+            cache.invalidate_all();
+        }
+        self.inner.clear_caches();
+    }
+
     async fn prepare(&self) -> CatalogResult<()> {
         self.inner.prepare().await
     }

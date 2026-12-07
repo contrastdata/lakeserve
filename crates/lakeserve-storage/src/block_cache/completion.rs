@@ -97,6 +97,18 @@ impl Completions {
     pub(super) fn pending(&self) -> usize {
         lock(&self.pending).0.len()
     }
+
+    /// Drops the blocks waiting to be completed.
+    pub(super) fn drop_pending(&self) {
+        let mut pending = lock(&self.pending);
+        pending.0.clear();
+        pending.1.clear();
+    }
+
+    /// The blocks being completed.
+    pub(super) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
 }
 
 /// Completes the pending blocks of `cache` while reads leave room on the link, until it has none

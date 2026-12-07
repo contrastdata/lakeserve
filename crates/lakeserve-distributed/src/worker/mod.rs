@@ -17,7 +17,7 @@ use lakeserve_common_datafusion::session::topology::ProcessResources;
 use lakeserve_execution::memory_pool::query_memory;
 use lakeserve_memory::Tracked;
 use lakeserve_mesh::proto::{
-    EndQuery, ErrorMessage, RuntimeFilterPart, ShuffleRead, StartTask, WarmFiles,
+    ClearCaches, EndQuery, ErrorMessage, RuntimeFilterPart, ShuffleRead, StartTask, WarmFiles,
 };
 use lakeserve_mesh::{
     Connection, ControlFrame, FrameKind, MeshCompression, MeshError, MeshResult, Mux, Registration,
@@ -29,6 +29,7 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use self::task::run_task;
+use crate::caches::{ClearNodeCaches, clear_caches};
 use crate::error::fail_stream;
 use crate::fingerprint::build_fingerprint;
 use crate::ipc::BatchEncoder;
@@ -59,6 +60,9 @@ pub struct WorkerOptions {
     pub mesh: Handle,
     /// Where the tasks of background queries run, at a lower priority than the others.
     pub background: Handle,
+    /// Empties the worker's caches when a coordinator asks; without it, the worker answers that
+    /// it cannot.
+    pub clear_caches: Option<ClearNodeCaches>,
 }
 
 struct Worker {
@@ -76,6 +80,7 @@ struct Worker {
     shared_builds: SharedBuildStore,
     active: Arc<WorkerLoad>,
     shared: bool,
+    clear_caches: Option<ClearNodeCaches>,
 }
 
 /// A query on this worker.
@@ -158,6 +163,7 @@ pub async fn run_worker_until(
         shared_builds: SharedBuildStore::default(),
         active: Arc::default(),
         shared: info.coordinators > 1,
+        clear_caches: options.clear_caches,
     });
     // Coordinators share nothing but their workers: each places the work of its own queries.
     let coordinators = options.coordinators.iter().map(|coordinator| {
@@ -298,6 +304,13 @@ async fn serve(mut registration: Registration, worker: &Arc<Worker>, coordinator
                     Ok(end) => worker.end_query(&end.query_id),
                     Err(e) => log::warn!("ignoring the end of a query: {e}"),
                 }
+                continue;
+            }
+            (FrameKind::ClearCaches, Some(answer)) => {
+                let request = frame
+                    .decode_message::<ClearCaches>()
+                    .map_err(|e| e.to_string());
+                tokio::spawn(clear_caches(worker.clear_caches.clone(), request, answer));
                 continue;
             }
             (FrameKind::WarmFiles, None) => {

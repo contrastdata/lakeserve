@@ -81,6 +81,12 @@ whose `layout` file is not the cache's.
 Each file carries a CRC-32 of each 64 KiB. A restarted server checks a chunk the first time it
 reads it from disk, and fetches the block again on a mismatch.
 
+## Emptying the cache
+
+`POST /v1/caches/clear` on the [HTTP endpoint](http-api.md#emptying-the-caches) empties the block
+caches of the coordinator and its workers, and deletes their files, while they run, as deleting
+the directories before a restart would. Benchmarks use it to measure queries cold.
+
 ## Changed objects
 
 Blocks are keyed by an object's location, size and entity tag. A listing or HEAD that shows an

@@ -61,6 +61,11 @@ pub(crate) fn run(mut config: Config, memory: u64, args: WorkerArgs) -> Result<(
             connections_per_peer: mesh.connections_per_peer,
             mesh: runtimes.mesh().clone(),
             background: runtimes.background().clone(),
+            clear_caches: Some(
+                node.caches
+                    .clone()
+                    .for_worker(Arc::clone(session.runtime_env())),
+            ),
         };
         run_worker_until(session, options, shutdown_signal()).await?;
         finish_cleanups().await;

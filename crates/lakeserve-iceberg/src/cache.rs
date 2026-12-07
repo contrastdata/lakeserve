@@ -306,6 +306,22 @@ impl IcebergMetadataCache {
         self.metadata.get(location)
     }
 
+    /// Forgets every table's metadata, snapshot files, manifests, position deletes, statistics
+    /// and written files, as a server that starts holds none; returns the bytes of the
+    /// manifests and position deletes it held, as estimated. Loads in flight keep what they
+    /// load.
+    pub fn clear(&self) -> u64 {
+        let bytes = self.manifests_memory_used() + self.position_deletes_memory_used();
+        self.metadata.invalidate_all();
+        self.snapshots.invalidate_all();
+        self.manifests.invalidate_all();
+        self.position_deletes.invalidate_all();
+        self.written.invalidate_all();
+        self.statistics.invalidate_all();
+        self.snapshot_sketches.invalidate_all();
+        bytes
+    }
+
     /// The bytes of resolved manifests held, as estimated.
     pub fn manifests_memory_used(&self) -> u64 {
         self.manifests.weighted_size()

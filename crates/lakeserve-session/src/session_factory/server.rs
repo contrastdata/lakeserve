@@ -168,6 +168,13 @@ impl ServerSessionFactory {
 }
 
 impl SessionFactory<ServerSessionInfo> for ServerSessionFactory {
+    fn clear_caches(&self) {
+        self.catalog_providers.clear_caches();
+        self.table_pins.clear();
+        self.runtime_env.clear_caches();
+        lakeserve_physical_optimizer::forget_join_orders();
+    }
+
     fn create(&self, mut info: ServerSessionInfo) -> Result<SessionContext> {
         let state = self.create_session_state(&mut info)?;
         let context = SessionContext::new_with_state(state);

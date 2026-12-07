@@ -442,6 +442,14 @@ impl CatalogProvider for GlueCatalogProvider {
         &self.name
     }
 
+    /// The client and its credentials stay, as a server prepares them as it starts.
+    fn clear_caches(&self) {
+        self.tables.invalidate_all();
+        self.recent.invalidate_all();
+        self.absent.invalidate_all();
+        self.database_locations.invalidate_all();
+    }
+
     async fn prepare(&self) -> CatalogResult<()> {
         self.client
             .get_databases()

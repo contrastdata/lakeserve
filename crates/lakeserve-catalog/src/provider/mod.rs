@@ -34,6 +34,10 @@ pub trait CatalogProvider: Send + Sync {
         Ok(())
     }
 
+    /// Forgets what the catalog holds of its databases, tables and views, as the catalog a
+    /// server creates knows none of them; it asks again when they are next used.
+    fn clear_caches(&self) {}
+
     /// The namespace used for unqualified objects when this is not the current catalog.
     fn default_namespace(&self) -> Namespace {
         Namespace {

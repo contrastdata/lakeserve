@@ -70,6 +70,18 @@ impl SharedCatalogProviders {
         }
     }
 
+    /// Has each catalog forget what it holds of its tables, as a catalog a server creates knows
+    /// none of them.
+    pub fn clear_caches(&self) {
+        let providers = match self.providers.lock() {
+            Ok(providers) => providers.values().cloned().collect::<Vec<_>>(),
+            Err(_) => return,
+        };
+        for provider in providers {
+            provider.clear_caches();
+        }
+    }
+
     fn get_or_try_create(
         &self,
         name: &str,

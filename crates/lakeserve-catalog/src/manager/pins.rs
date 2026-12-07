@@ -156,6 +156,15 @@ pub struct TablePins {
 }
 
 impl TablePins {
+    /// Lets go of every state held, so that sessions next read each table as the catalog has
+    /// it, as on a server that starts. What was replaced or dropped meanwhile is still
+    /// remembered, so that a state asked for before is not held after all.
+    pub fn clear(&self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.tables.clear();
+        held.not_held.clear();
+    }
+
     /// The state of `table` that a session which allows `staleness`, and which last changed the
     /// table at `changed`, reads at `now` without asking the catalog, if there is one.
     pub fn get(

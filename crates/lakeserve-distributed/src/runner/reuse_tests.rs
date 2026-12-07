@@ -342,6 +342,7 @@ impl Servers {
                 connections_per_peer: 1,
                 mesh: Handle::current(),
                 background: Handle::current(),
+                clear_caches: None,
             };
             // A worker reuses what the session of a query is set to, which comes with the query.
             let session = SessionContext::new_with_config(config(&[], kept));

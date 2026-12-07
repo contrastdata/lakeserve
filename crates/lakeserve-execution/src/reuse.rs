@@ -20,7 +20,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use datafusion::config::ConfigOptions;
@@ -290,7 +290,7 @@ pub struct ArtifactCacheStats {
 
 /// The artifacts a server keeps, of the plans of all its sessions.
 pub struct ArtifactCache {
-    join_history: OnceLock<Arc<JoinBuildHistory>>,
+    join_history: Mutex<Option<Arc<JoinBuildHistory>>>,
     limit: usize,
     state: Mutex<State>,
     counters: Counters,
@@ -315,7 +315,7 @@ impl ArtifactCache {
                     ..State::default()
                 }),
                 counters: Counters::default(),
-                join_history: OnceLock::new(),
+                join_history: Mutex::default(),
             })
         })
     }
@@ -488,6 +488,31 @@ impl ArtifactCache {
         bytes
     }
 
+    /// Evicts every artifact that no query holds, and forgets what the builds of joins cost, as
+    /// a server that starts holds and knows nothing; returns the bytes evicted. What a query
+    /// still holds stays, and is evicted once it is free.
+    pub fn clear(&self) -> usize {
+        let now = Instant::now();
+        let evicted = {
+            let mut state = self.state();
+            let capacity = state.capacity;
+            state.capacity = 0;
+            let evicted = state.trim(now);
+            state.capacity = capacity;
+            evicted
+        };
+        *self
+            .join_history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.counters
+            .evicted
+            .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        let bytes = evicted.iter().map(|entry| entry.bytes).sum();
+        free(evicted);
+        bytes
+    }
+
     /// The entries of the cache as of now. Listing them uses none, and changes neither their
     /// benefit nor the counts of the cache; the cache is locked only while they are copied.
     pub fn entries(&self) -> Vec<ArtifactEntry> {
@@ -602,8 +627,13 @@ impl ArtifactCache {
 impl PlanArtifacts for ArtifactCache {
     fn join_build_history(&self, options: &ConfigOptions) -> Option<Arc<JoinBuildHistory>> {
         let reuse = &LakeserveOptions::of(options).ok()?.reuse;
-        (reuse.enabled && reuse.join_builds == JoinBuildReuse::Adaptive)
-            .then(|| Arc::clone(self.join_history.get_or_init(Default::default)))
+        (reuse.enabled && reuse.join_builds == JoinBuildReuse::Adaptive).then(|| {
+            let mut history = self
+                .join_history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(history.get_or_insert_with(Default::default))
+        })
     }
 
     fn fingerprint(
@@ -1095,6 +1125,26 @@ mod tests {
         drop(used);
         assert!(!insert(&cache, 3, 1000, secs(1000)));
         assert_eq!((cache.held(), cache.stats().evicted), (0, 3));
+        check(&cache);
+    }
+
+    #[test]
+    fn clearing_evicts_what_no_query_uses_and_keeps_the_capacity() {
+        let cache = cache(4, 1000);
+        let entry = 1000 + ENTRY_OVERHEAD;
+        for n in 1..=3 {
+            assert!(insert(&cache, n, 1000, secs(n)));
+        }
+        let used = cache.get(&key(1)).unwrap();
+        assert_eq!(cache.clear(), 2 * entry);
+        assert_eq!(cache.held(), entry);
+        assert_eq!(cache.capacity(), cache.limit());
+        assert!(holds(&cache, 1) && !holds(&cache, 2) && !holds(&cache, 3));
+        drop(used);
+        assert_eq!(cache.clear(), entry);
+        assert_eq!((cache.held(), cache.stats().entries), (0, 0));
+        // It stores again as an empty cache does.
+        assert!(insert(&cache, 4, 1000, secs(1)));
         check(&cache);
     }
 

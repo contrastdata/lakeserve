@@ -44,6 +44,7 @@ pub enum FrameKind {
     WarmFiles = 15,
     Observations = 16,
     StageMetrics = 17,
+    ClearCaches = 18,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -69,6 +70,7 @@ impl TryFrom<u8> for FrameKind {
             15 => WarmFiles,
             16 => Observations,
             17 => StageMetrics,
+            18 => ClearCaches,
             other => return Err(MeshError::Protocol(format!("unknown frame kind {other}"))),
         })
     }
@@ -83,7 +85,10 @@ impl FrameKind {
 
     /// Whether the frame asks the peer to produce on the stream it names.
     pub(crate) fn opens_stream(self) -> bool {
-        matches!(self, FrameKind::StartTask | FrameKind::ShuffleRead)
+        matches!(
+            self,
+            FrameKind::StartTask | FrameKind::ShuffleRead | FrameKind::ClearCaches
+        )
     }
 }
 

@@ -207,6 +207,7 @@ async fn a_collected_join_over_an_evaluated_build_runs_on_the_workers() {
             connections_per_peer: 1,
             mesh: Handle::current(),
             background: Handle::current(),
+            clear_caches: None,
         };
         workers.spawn(run_worker(
             session(Some(Arc::clone(&store))).state(),
@@ -380,6 +381,7 @@ async fn a_shared_build_reaches_each_worker_once_and_the_joins_build_from_it() {
             connections_per_peer: 1,
             mesh: Handle::current(),
             background: Handle::current(),
+            clear_caches: None,
         };
         let state = session(Some(Arc::clone(&store))).state();
         pools.push(Arc::clone(&state.runtime_env().memory_pool));
@@ -497,6 +499,7 @@ async fn a_task_rerun_on_another_worker_receives_the_rows() {
             connections_per_peer: 1,
             mesh: Handle::current(),
             background: Handle::current(),
+            clear_caches: None,
         };
         tokio::spawn(run_worker(
             session(Some(Arc::clone(&store))).state(),
@@ -665,6 +668,7 @@ async fn a_pruned_build_is_not_read_whole_by_one_worker() {
             connections_per_peer: 1,
             mesh: Handle::current(),
             background: Handle::current(),
+            clear_caches: None,
         };
         workers.spawn(run_worker(
             session(Some(Arc::clone(&store))).state(),

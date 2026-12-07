@@ -1,6 +1,7 @@
 # HTTP API
 
-A coordinator can serve a web UI at `GET /` and a JSON query endpoint at `POST /v1/query`.
+A coordinator can serve a web UI at `GET /`, a JSON query endpoint at `POST /v1/query`, and
+`POST /v1/caches/clear`, which empties the caches of the coordinator and its workers.
 `lakeserve start` serves them on `127.0.0.1:15080` (flag `--http-address`). `lakeserve
 coordinator` serves them only when given `--http-address`. HTTP queries share sessions, admission
 and limits with Spark Connect. The Status column is defined in [README.md](README.md#status).
@@ -35,6 +36,7 @@ a running request.
 |---|---|---|
 | `GET /` | The web UI. It runs SQL through `POST /v1/query` and keeps one session per browser tab. | Stable |
 | `POST /v1/query` | Runs one SQL text and returns its result as JSON. | Stable |
+| `POST /v1/caches/clear` | Empties the caches of the coordinator and its workers. See [Emptying the caches](#emptying-the-caches). | Experimental |
 | anything else | `404` with the body `not found`. | Stable |
 
 Every request must pass the [host and origin checks](#security), then the password if the server
@@ -75,7 +77,7 @@ to completion before the response is sent.
 | `400` | The body is not valid JSON of the shape above, or the statement failed (parse, analysis, execution or internal error). |
 | `401` | The server has a password and the request did not carry it. The response has `WWW-Authenticate: Basic realm="Lakeserve", charset="UTF-8"`, so browsers ask for it. |
 | `403` | The `Host` header is missing or not allowed, or a browser sent the `POST` from a page of another origin. See [Security](#security). |
-| `404` | A path or method other than `GET /` and `POST /v1/query`. |
+| `404` | A path or method other than `GET /`, `POST /v1/query` and `POST /v1/caches/clear`. |
 | `413` | The body is larger than 1 MiB. |
 | `429` | Too many password attempts; the server pauses checks from this address for a few seconds (see [Authentication](#authentication)). The response has `retry_after_ms` and a `Retry-After` header in whole seconds. |
 | `503` | The server is at capacity: admission refused the request or its wait ran out, or no session could be freed (see [Sessions](#sessions)). A retry may succeed. When the server names a delay, the response has `retry_after_ms` and a `Retry-After` header in whole seconds, rounded up, at least 1. |
@@ -92,6 +94,61 @@ to completion before the response is sent.
   `INVALID_HANDLE.SESSION_CLOSED`. Send no `session` to get a new one.
 - Naming any other unknown session (for example, one from before a restart) starts a new session
   under that ID.
+
+## Emptying the caches
+
+`POST /v1/caches/clear` puts the coordinator and every worker in the state a restart with empty
+[block cache](block-cache.md) directories would leave them in, without stopping them, so that
+the queries after it run cold. Benchmarks call it between statements instead of restarting the
+server. It takes no body.
+
+```sh
+curl -s -X POST http://127.0.0.1:15080/v1/caches/clear
+```
+
+It empties, on every node:
+
+- the block cache: its blocks, metadata and tiny reads, and their files on disk, which also
+  takes their pages out of the OS page cache, and its measurements of the object store;
+- decoded Iceberg metadata (table metadata, snapshots' file lists, manifests, position deletes,
+  statistics), Parquet footers and page indexes, decompressed Parquet pages, the granules that
+  filters matched nothing in, and reusable results (`reuse.enabled`);
+
+and on the coordinator:
+
+- what the catalogs hold of their tables, the table states that sessions pinned, and shared file
+  listings and statistics;
+- the rows that queries observed of scans and joins, join orders planned before, and what queries
+  learned of group limits.
+
+Sessions stay open, with their settings and temporary views, and credentials and connections stay,
+as a server prepares them as it starts. The OS page cache of other files is left as it is: drop it
+as root (`sync; echo 3 > /proc/sys/vm/drop_caches`) to match a cold start of the host. An
+aggregation keeps the size its hash table reached before.
+
+The block cache first waits for the fetches in flight, which would fill it again, up to `wait_ms`
+milliseconds of the query string (default 10,000, at most 600,000): `POST
+/v1/caches/clear?wait_ms=30000`. Queries that run meanwhile fill the caches again.
+
+The response lists each node and what it removed, and the time it took:
+
+```json
+{"nodes": [{"node": "coordinator", "block_cache_bytes": 1073741824, "fetches_in_flight": 0, "memory_bytes": 52428800},
+           {"node": "worker-1", "error": "the worker left the cluster"}],
+ "elapsed_ms": 412}
+```
+
+| Field | Meaning |
+|---|---|
+| `node` | `coordinator`, or the worker's name. |
+| `block_cache_bytes` | The disk space the block cache's blocks and metadata took. |
+| `fetches_in_flight` | Fetches still in flight when the wait ran out. Their blocks may be cached after all. |
+| `memory_bytes` | The bytes of decoded metadata, pages, granules, observed rows and reusable results held in memory, as estimated. |
+| `error` | Why the node did not empty its caches. |
+
+The status is `200` when every node emptied its caches, `502` when a worker did not, and `400`
+for an unknown parameter or a `wait_ms` out of range. A coordinator reached without
+`--http-address` has no such endpoint; `lakeserve start` has it.
 
 ## Authentication
 

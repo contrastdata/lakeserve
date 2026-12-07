@@ -38,6 +38,7 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::background::background_runtime;
 use crate::budget::MemoryBudget;
+use crate::caches::NodeCaches;
 use crate::governor::{GovernorHandle, MemoryGovernor};
 use crate::huge_pages::HugePages;
 use crate::metadata::DecodedMetadata;
@@ -129,6 +130,8 @@ impl Drop for TelemetryGuard {
 pub(crate) struct Node {
     pub resources: ServerResources,
     pub block_cache: Arc<BlockCache>,
+    /// What the node keeps for later queries, which it empties when asked.
+    pub caches: NodeCaches,
     /// Where queries spill, whose directories the node locks while it runs.
     _spill: SpillPlacement,
     _governor: GovernorHandle,
@@ -299,6 +302,17 @@ impl Node {
             );
         }
         crate::spill::keep_cache_limited(Arc::clone(&cache));
+        let conditions = (config.parquet.condition_cache_size_limit > 0).then(|| {
+            Arc::new(ConditionCache::new(
+                config.parquet.condition_cache_size_limit,
+            ))
+        });
+        let caches = NodeCaches {
+            block_cache: Arc::clone(&cache),
+            metadata: metadata.clone(),
+            artifacts: artifacts.clone(),
+            conditions: conditions.clone(),
+        };
         let pool = Self::memory_pool(budget.execution, budget.query_floor, governor.arbiter());
         let slack = governor.slack();
         let scan_gate = governor.scan_gate();
@@ -375,11 +389,7 @@ impl Node {
                 file_metadata_cache: metadata.footers,
                 plan_artifacts: artifacts,
                 cardinality_history: metadata.history,
-                condition_cache: (config.parquet.condition_cache_size_limit > 0).then(|| {
-                    Arc::new(ConditionCache::new(
-                        config.parquet.condition_cache_size_limit,
-                    ))
-                }),
+                condition_cache: conditions,
                 session_options: default_session_options(),
                 // The sessions run Lakeserve's rules themselves; a node adds only the local ones
                 // (see `with_local_rules`).
@@ -390,6 +400,7 @@ impl Node {
                 disk_manager: Some(disk_manager),
             },
             block_cache: cache,
+            caches,
             _spill: spill,
             _governor: governor,
             _page_tuner: page_tuner,

@@ -65,6 +65,12 @@ impl SessionManager {
         })
     }
 
+    /// Forgets what the sessions share of catalogs and files, as a server that starts knows none
+    /// of it; the sessions stay open.
+    pub fn clear_caches(&self) {
+        self.session_factory.clear_caches();
+    }
+
     /// The context of the session, created if there is none. Requests that race to create the
     /// same session all get the one that is kept first. A session that fails to be created leaves
     /// nothing behind, and none is created for the ID of a session that was closed and is still

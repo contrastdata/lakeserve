@@ -61,6 +61,11 @@ impl SparkConnectServer {
         }
     }
 
+    /// Has the sessions forget what they share of catalogs and files, as on a server that starts.
+    pub(crate) fn clear_session_caches(&self) {
+        self.session_manager.clear_caches();
+    }
+
     /// The executions that cannot be reattached and have not ended.
     pub(crate) fn executions(&self) -> &TaskTracker {
         &self.executions

@@ -970,6 +970,28 @@ impl BlockFiles {
         drop(self.runtime.spawn_blocking(move || files.delete_removed()));
     }
 
+    /// Removes every block and object metadata and the bytes kept of them, and deletes their
+    /// files, so that reads find none, as in a cache that starts with an empty directory. A
+    /// block still waiting to be written is not written, and one whose write ends meanwhile has
+    /// its file deleted by the write (see `QueuedWrite::run`). The entries' eviction history
+    /// stays.
+    pub(super) fn clear(&self) {
+        let kept = mem::take(&mut *lock(&self.held));
+        for kept in kept.values() {
+            self.uncount(kept);
+        }
+        drop(kept);
+        // Drained before the deletions are locked: the index takes no lock of ours as it drains.
+        let removed: Vec<BlockFile> = [&self.index, &self.metadata]
+            .into_iter()
+            .flat_map(|index| index.drain())
+            .filter(|(_, entry)| entry.is_written())
+            .map(|(id, entry)| entry.file(id))
+            .collect();
+        lock(&self.deletions).extend(removed);
+        self.delete_removed();
+    }
+
     /// Forgets the file of `generation` of block `id`, which could not be read, unless the
     /// block was written again since.
     pub(super) fn forget(&self, id: u128, generation: u64) {

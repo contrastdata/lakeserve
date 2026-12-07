@@ -12,7 +12,9 @@ use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use lakeserve_spark_connect::entrypoint::{ServerServices, serve};
-use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
+use lakeserve_spark_connect::http::{
+    AllowedHosts, CachesCleared, ClearCaches, HttpEndpoint, NodeCachesCleared,
+};
 use lakeserve_telemetry::telemetry::init_telemetry;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -119,7 +121,44 @@ async fn a_post_from_another_site_is_refused_and_a_plain_one_runs() {
         .await;
         assert!(head.starts_with("http/1.1 404"), "{head}");
         assert!(!head.contains("access-control-"), "{head}");
+        // Emptying the caches waits as long as the request says, and reports each node.
+        let (head, body) = send(address, "POST /v1/caches/clear?wait_ms=250 HTTP/1.1", "").await;
+        assert!(head.starts_with("http/1.1 502"), "{head}");
+        assert!(
+            body.contains(
+                r#"{"node":"coordinator","block_cache_bytes":4096,"fetches_in_flight":0,"memory_bytes":250}"#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"node":"w1","error":"the worker left"}"#),
+            "{body}"
+        );
+        let (head, body) = send(address, "POST /v1/caches/clear?wait=1 HTTP/1.1", "").await;
+        assert!(head.starts_with("http/1.1 400"), "{head}");
+        assert!(body.contains("unknown parameter: wait=1"), "{body}");
+        let (head, _) = send(address, "GET /v1/caches/clear HTTP/1.1", "").await;
+        assert!(head.starts_with("http/1.1 404"), "{head}");
     };
+    // Reports the wait it was given as the coordinator's bytes in memory.
+    let clear_caches: ClearCaches = Arc::new(|wait: Duration| {
+        Box::pin(async move {
+            vec![
+                NodeCachesCleared {
+                    node: "coordinator".to_string(),
+                    cleared: Ok(CachesCleared {
+                        block_cache_bytes: 4096,
+                        fetches_in_flight: 0,
+                        memory_bytes: wait.as_millis() as u64,
+                    }),
+                },
+                NodeCachesCleared {
+                    node: "w1".to_string(),
+                    cleared: Err("the worker left".to_string()),
+                },
+            ]
+        })
+    });
     let services = ServerServices {
         runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
         resources: Default::default(),
@@ -132,6 +171,7 @@ async fn a_post_from_another_site_is_refused_and_a_plain_one_runs() {
         listener: http,
         allowed_hosts: AllowedHosts::default(),
         contrast_link: true,
+        clear_caches: Some(clear_caches),
     };
     serve(listener, Some(endpoint), requests, config, services)
         .await

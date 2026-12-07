@@ -520,6 +520,11 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         &self.name
     }
 
+    fn clear_caches(&self) {
+        self.table_states.clear();
+        self.table_statuses.clear();
+    }
+
     /// Commits are requirements and updates, as for Iceberg REST catalogs, which this catalog
     /// applies itself.
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {

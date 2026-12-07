@@ -148,6 +148,16 @@ impl RuntimeEnvFactory {
         }
     }
 
+    /// Forgets the file listings and statistics that every session shares, if they share them.
+    pub fn clear_caches(&self) {
+        if let Some(listings) = self.global_file_listing_cache.get() {
+            listings.clear();
+        }
+        if let Some(statistics) = self.global_file_statistics_cache.get() {
+            statistics.clear();
+        }
+    }
+
     pub fn create<M>(&self, mutator: M) -> Result<Arc<RuntimeEnv>>
     where
         M: FnOnce(RuntimeEnvBuilder) -> Result<RuntimeEnvBuilder>,

@@ -13,6 +13,10 @@ pub use server::{ServerSessionFactory, ServerSessionInfo, ServerSessionMutator};
 pub trait SessionFactory<I>: Send + Sync {
     /// A DataFusion [`SessionContext`] for `info`, opaque session-specific information.
     fn create(&self, info: I) -> Result<SessionContext>;
+
+    /// Forgets what the factory's sessions share of catalogs and files, as a server that starts
+    /// knows none of it, without closing a session.
+    fn clear_caches(&self) {}
 }
 
 fn temporary_file_compression(

@@ -36,6 +36,7 @@ mod cost_model;
 mod dp_plan;
 mod early_filter;
 pub use early_filter::reduce_join_groups;
+pub use memo::clear as forget_join_orders;
 mod enumerator;
 mod graph;
 mod history;

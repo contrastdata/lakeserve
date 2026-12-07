@@ -206,6 +206,13 @@ impl Verdicts {
         }
     }
 
+    /// Forgets every query's verdict, so that each plans next as it did the first time.
+    pub fn clear(&self) {
+        if let Ok(mut queries) = self.queries.lock() {
+            *queries = Default::default();
+        }
+    }
+
     /// How the query of fingerprint `query` plans next.
     pub fn mode(&self, query: u64) -> PlanMode {
         let Ok(queries) = self.queries.lock() else {

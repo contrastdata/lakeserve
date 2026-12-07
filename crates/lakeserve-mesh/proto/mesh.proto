@@ -383,6 +383,25 @@ message WarmFile {
   repeated uint64 bounds = 4;
 }
 
+// Asks a worker to empty its caches as a restart would, on the stream the frame opens; the worker
+// sends one CachesCleared message on it once it has, and ends it.
+message ClearCaches {
+  // The longest the worker waits for the fetches in flight, which would fill its block cache
+  // again, before it empties the cache.
+  uint64 wait_ms = 1;
+}
+
+// What one node removed from its caches.
+message CachesCleared {
+  // The disk space of the blocks and object metadata that the block cache held.
+  uint64 block_cache_bytes = 1;
+  // The block cache's fetches still in flight once its wait for them ran out, which may cache
+  // their blocks after all.
+  uint64 fetches_in_flight = 2;
+  // The bytes of decoded metadata, decompressed pages and reusable results it held in memory.
+  uint64 memory_bytes = 3;
+}
+
 // Opens a stream for one partition of an exchange, from its producer to the reading worker.
 message ShuffleRead {
   string query_id = 1;

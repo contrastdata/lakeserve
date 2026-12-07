@@ -20,7 +20,7 @@ use lakeserve_pgwire::{PgEndpoint, endpoint as pg_endpoint};
 use lakeserve_session::session_factory::RuntimeJobRunnerFactory;
 use lakeserve_spark_connect::auth::{Password, read_password_files, scram_file};
 use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
-use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
+use lakeserve_spark_connect::http::{AllowedHosts, ClearCaches, HttpEndpoint};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use log::{info, warn};
 use tokio::net::TcpListener;
@@ -92,6 +92,7 @@ pub(crate) fn run(
                 listener: TcpListener::bind(address).await?,
                 allowed_hosts: AllowedHosts::new(args.http_allowed_host.clone()),
                 contrast_link: banner.contrast_link,
+                clear_caches: Some(Arc::clone(&engine.clear_caches)),
             }),
             None => None,
         };
@@ -167,6 +168,8 @@ pub(crate) fn run(
 /// same way.
 pub(crate) struct Engine {
     pub app: Arc<AppConfig>,
+    /// Empties the caches of the coordinator and of its workers.
+    pub clear_caches: ClearCaches,
     /// The services for a session manager; without a password, which only endpoints check.
     pub services: ServerServices,
     /// Where requests wait for a place, which a stopping server closes.
@@ -262,6 +265,7 @@ pub(crate) fn run_engine(
             placements.unwrap_or_default(),
         )
         .await?;
+        let clear_caches = node.caches.clone().for_coordinator(cluster.clone());
         let mut resources = node.resources.clone();
         if let Some(cluster) = &cluster {
             resources.partitioning_rules.push(Arc::new(
@@ -281,6 +285,7 @@ pub(crate) fn run_engine(
         .with_resources(node.process_resources(local_cores));
         let engine = Engine {
             app: Arc::clone(&app),
+            clear_caches,
             services: ServerServices {
                 runtime: runtimes.handle(),
                 resources,

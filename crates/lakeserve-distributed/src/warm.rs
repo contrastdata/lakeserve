@@ -286,6 +286,7 @@ mod tests {
                 connections_per_peer: 1,
                 mesh: Handle::current(),
                 background: Handle::current(),
+                clear_caches: None,
             };
             workers.spawn(run_worker(session.state(), options));
         }
