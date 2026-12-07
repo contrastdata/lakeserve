@@ -151,6 +151,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   facts below an aggregation or a semi join, as it did for smaller dimensions, when reading the
   dimension again costs less than the rows it removes. TPC-DS q64 at SF=100 ran 7x faster on its
   first run, where it waited on which of two scans finished first.
+- An outer join whose padded rows a join above it rejects runs as an inner join, as it already
+  did under a `WHERE` filter that rejects them: in `a LEFT JOIN b ON ... JOIN c ON b.x = c.x`, or
+  `a LEFT JOIN b ON ..., c WHERE b.x = c.x`, no row with `b.x` NULL can match `c`. The join
+  then builds and probes only the rows that can match, and joins can be reordered across it.
+  TPC-DS q93 at SF=1000, a LEFT JOIN of sales to returns under a join to the return reasons,
+  ran in 1.5-2.0 s instead of 6.1-6.5 s warm on 64 cores.
 
 ### Behaviour that changed
 
