@@ -364,6 +364,8 @@ In a REST or Glue catalog:
   deleted and the server logs a warning.
 - `DROP TABLE` without `PURGE` and `DROP DATABASE ... CASCADE` only remove tables from the
   catalog. No files are deleted.
+- S3 Tables (`sigv4_service = "s3tables"`) drops a table only with its files, so every
+  `DROP TABLE` there asks it to purge (`purgeRequested=true`) and the service deletes them.
 
 ### `iceberg_local` catalogs
 

@@ -122,11 +122,18 @@ impl CatalogConfig<'_> {
             .map(|value| value.trim_end_matches('/').to_string())
     }
 
-    fn prefix(&self) -> Option<&str> {
+    /// The path prefix, decoded since the client encodes it and a server may hand it out
+    /// encoded already, as S3 Tables and Nessie do.
+    fn prefix(&self) -> Option<String> {
         self.properties
             .get(REST_CATALOG_PROP_PREFIX)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
+            .map(|value| {
+                percent_decode_str(value)
+                    .decode_utf8()
+                    .map_or_else(|_| value.to_string(), Cow::into_owned)
+            })
     }
 
     fn namespace_separator(&self) -> CatalogResult<String> {
@@ -266,6 +273,16 @@ impl IcebergRestCatalogProvider {
             table_states,
             table_statuses,
         })
+    }
+
+    /// Whether the catalog keeps its tables' files to itself, as S3 Tables does, so that dropping
+    /// a table always deletes them.
+    fn manages_table_files(&self) -> bool {
+        self.options
+            .sigv4
+            .as_ref()
+            .and_then(|sigv4| sigv4.service.as_deref())
+            == Some("s3tables")
     }
 
     /// The endpoint of `config`, which builds a client with the current credential per request.
@@ -494,7 +511,7 @@ impl IcebergRestCatalogProvider {
             return Ok(result);
         }
         let endpoint = Arc::new(self.endpoint(catalog_config)?);
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let request = key.clone();
         let display = format!(
             "{}.{}",
@@ -1033,8 +1050,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
     /// Lakeserve deletes a purged table's files itself, as Spark does with an Iceberg catalog,
     /// since a REST catalog need not delete them (AWS Glue rejects `purgeRequested`).
+    /// S3 Tables manages its tables' files and only drops a table with them.
     fn purges_dropped_tables(&self) -> bool {
-        false
+        self.manages_table_files()
     }
 
     async fn plan_lakehouse_create(
@@ -1110,7 +1128,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             namespace: Box::new(database.clone().into()),
             properties: if props.is_empty() { None } else { Some(props) },
         };
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
 
         let result = self
             .with_write_auth_retry(|client| {
@@ -1154,7 +1172,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
     async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
         let catalog_config = self.resolved_catalog_config().await?;
         let namespace = catalog_config.namespace_string(database)?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
 
         let result = self
             .with_auth_retry(|client| {
@@ -1205,7 +1223,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let parent = prefix
             .map(|namespace| catalog_config.namespace_string(namespace))
             .transpose()?;
-        let request_prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let request_prefix = catalog_config.prefix();
 
         let namespaces = self
             .list_all_pages("namespaces", |client, page_token| {
@@ -1240,7 +1258,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let catalog_config = self.resolved_catalog_config().await?;
 
         let DropDatabaseOptions { if_exists, cascade } = options;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let ns_string = catalog_config.namespace_string(database)?;
         let drop_namespace = || async {
             match self
@@ -1398,7 +1416,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 metadata_location: metadata_location.to_string(),
                 overwrite: Some(false),
             };
-            let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+            let prefix = catalog_config.prefix();
             let namespace = catalog_config.namespace_string(database)?;
             let result = self
                 .with_write_auth_retry(|client| {
@@ -1461,7 +1479,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
         let catalog_config = self.resolved_catalog_config().await?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
 
         let tables = self
@@ -1515,7 +1533,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             if_exists,
             purge: _,
         } = options;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let purge = self.manages_table_files();
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let table_name = table.to_string();
         match self
@@ -1525,7 +1544,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 let table_name = table_name.clone();
                 async move {
                     client
-                        .drop_table(prefix, namespace, table_name, Some(false))
+                        .drop_table(prefix, namespace, table_name, Some(purge))
                         .await
                 }
             })
@@ -1549,7 +1568,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         destination_table: &str,
     ) -> CatalogResult<()> {
         let config = self.resolved_catalog_config().await?;
-        let prefix = config.prefix().map(ToOwned::to_owned);
+        let prefix = config.prefix();
         let body = crate::r#gen::RenameTableRequest {
             source: Box::new(crate::r#gen::TableIdentifier {
                 name: table.into(),
@@ -1733,7 +1752,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         };
         self.validate_glue_commit(database, table, &mut request)
             .await?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let table_name = table.to_string();
         let response = self
             .with_write_auth_retry(|client| {
@@ -2019,7 +2038,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             properties: props,
         };
 
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let result = self
             .with_write_auth_retry(|client| {
@@ -2050,7 +2069,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         if !catalog_config.supports_view_endpoint(V1_LOAD_VIEW) {
             return Err(not_found());
         }
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let view_name = view.to_string();
         let result = self
@@ -2084,7 +2103,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         if !catalog_config.supports_view_endpoint(V1_LIST_VIEWS) {
             return Ok(Vec::new());
         }
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
 
         let views = self
@@ -2149,7 +2168,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 ))
             };
         }
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let view_name = view.to_string();
         match self

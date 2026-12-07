@@ -408,7 +408,7 @@ async fn test_prefix_merge_matrix() {
         None,
     )
     .await;
-    assert_eq!(config.prefix(), Some("default_prefix"));
+    assert_eq!(config.prefix().as_deref(), Some("default_prefix"));
 
     let config = load_merged_test_config(
         HashMap::from([(
@@ -423,7 +423,7 @@ async fn test_prefix_merge_matrix() {
         None,
     )
     .await;
-    assert_eq!(config.prefix(), Some("client_prefix"));
+    assert_eq!(config.prefix().as_deref(), Some("client_prefix"));
 
     let config = load_merged_test_config(
         HashMap::from([(
@@ -441,7 +441,7 @@ async fn test_prefix_merge_matrix() {
         None,
     )
     .await;
-    assert_eq!(config.prefix(), Some("server_prefix"));
+    assert_eq!(config.prefix().as_deref(), Some("server_prefix"));
 
     let config = load_merged_test_config(
         HashMap::new(),
@@ -1563,6 +1563,76 @@ async fn test_drop_table_impl(name: Option<&str>) {
 async fn test_drop_table() {
     test_drop_table_impl(None).await;
     test_drop_table_impl(Some("test")).await;
+}
+
+#[tokio::test]
+async fn s3_tables_drops_a_table_with_its_files() {
+    let mut ctx = TestContext::new(Some("test")).await;
+    ctx.catalog.options.sigv4 = Some(SigV4Options {
+        region: "us-west-2".to_string(),
+        service: Some("s3tables".to_string()),
+    });
+    assert!(ctx.catalog.purges_dropped_tables());
+    Mock::given(method("DELETE"))
+        .and(path(ctx.path("/namespaces/ns1/tables/table1").as_str()))
+        .and(query_param("purgeRequested", "true"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&ctx.server)
+        .await;
+    let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+    for purge in [false, true] {
+        ctx.catalog
+            .drop_table(
+                &namespace,
+                "table1",
+                DropTableOptions {
+                    if_exists: false,
+                    purge,
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_prefix_is_sent_as_the_server_encodes_it() {
+    for (client, server) in [
+        (None, Some("main%7Cwarehouse")),
+        (Some("main|warehouse"), None),
+        (Some("main%7Cwarehouse"), None),
+    ] {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {},
+                "overrides": server.map_or_else(HashMap::new, |prefix| {
+                    HashMap::from([(REST_CATALOG_PROP_PREFIX, prefix)])
+                }),
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/main%7Cwarehouse/namespaces/db1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"namespace": ["db1"], "properties": {}})),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let mut properties = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), mock.uri())]);
+        if let Some(prefix) = client {
+            properties.insert(REST_CATALOG_PROP_PREFIX.to_string(), prefix.to_string());
+        }
+        let catalog =
+            IcebergRestCatalogProvider::try_new("test".to_string(), test_options(properties))
+                .unwrap();
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        catalog.get_database(&namespace).await.unwrap();
+    }
 }
 
 async fn test_drop_view_impl(name: Option<&str>) {
@@ -2711,6 +2781,37 @@ async fn a_namespace_without_a_location_uses_the_warehouse_location() {
     options.is_write_precondition = false;
 
     catalog
+        .create_table(&namespace, "table1", options)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_created_table_is_not_staged() {
+    let ctx = TestContext::new(Some("test")).await;
+    ctx.mock_get_json(
+        &ctx.path("/namespaces/db1"),
+        serde_json::json!({"namespace": ["db1"], "properties": {}}),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path(ctx.path("/namespaces/db1/tables")))
+        .and(|request: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            body["stage-create"] == false
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(create_table_response_with_access_session_hints()),
+        )
+        .expect(1)
+        .mount(&ctx.server)
+        .await;
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    let mut options = simple_create_table_options();
+    options.is_write_precondition = false;
+
+    ctx.catalog
         .create_table(&namespace, "table1", options)
         .await
         .unwrap();

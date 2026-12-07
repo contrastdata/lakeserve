@@ -29,6 +29,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Parquet's bounds leave out NaN, which orders above every value, so the scan skipped the rows by
   their bounds. These filters now skip nothing by the bounds of a floating-point column; `<`, `<=`
   and `=` still do.
+- Iceberg REST catalogs that hand out a percent-encoded `prefix`, as S3 Tables and Nessie do, work
+  without a `prefix` setting. Lakeserve encoded the prefix again, so every request failed with
+  400.
+- `CREATE TABLE` in an Iceberg REST catalog works on S3 Tables and Nessie, which rejected or
+  failed a create request without `stage-create`.
+- `DROP TABLE` works on S3 Tables (`sigv4_service = "s3tables"`), which drops a table only with
+  its files: Lakeserve now asks it to purge them, with or without `PURGE`.
 
 ### Added
 
