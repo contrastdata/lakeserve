@@ -185,6 +185,7 @@ fn catalog_provider(
             sigv4_region,
             sigv4_service,
             warehouse_location,
+            gzip,
             cache,
         } => {
             let options = IcebergRestCatalogOptions {
@@ -206,6 +207,7 @@ fn catalog_provider(
                 table_state: table_state_options(cache),
                 metadata_files: shared.metadata_files.clone(),
                 warehouse_location: warehouse_location.clone(),
+                gzip: *gzip,
             };
             let provider = shared_catalog_provider(
                 name,
@@ -418,6 +420,7 @@ mod tests {
             sigv4_region: None,
             sigv4_service: None,
             warehouse_location: None,
+            gzip: true,
             cache,
         }
     }

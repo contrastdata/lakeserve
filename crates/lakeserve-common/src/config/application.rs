@@ -657,6 +657,10 @@ pub enum CatalogType {
         /// name them. AWS Glue's Iceberg REST endpoint needs a location for every new table.
         #[serde(skip_serializing_if = "Option::is_none")]
         warehouse_location: Option<String>,
+        /// Whether requests ask for gzip-compressed answers. Turn it off for a catalog on the same
+        /// host or a fast local network, where compressing costs more than the transfer saves.
+        #[serde(default = "default_true")]
+        gzip: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },

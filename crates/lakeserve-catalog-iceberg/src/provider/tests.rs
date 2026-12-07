@@ -155,6 +155,7 @@ fn test_options(properties: HashMap<String, String>) -> IcebergRestCatalogOption
         table_state: TableStateOptions::default(),
         metadata_files: None,
         warehouse_location: None,
+        gzip: true,
     }
 }
 
@@ -918,7 +919,7 @@ async fn a_listing_that_times_out_is_retryable() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     Mock::given(method("GET"))
         .and(path(ctx.path("/namespaces/ns1/tables")))
         .respond_with(
@@ -2281,6 +2282,32 @@ async fn a_compressed_answer_is_revalidated_with_its_etag() {
     }
 }
 
+#[tokio::test]
+async fn a_catalog_without_gzip_is_not_asked_for_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(|request: &Request| !request.headers.contains_key("Accept-Encoding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let options = IcebergRestCatalogOptions {
+        gzip: false,
+        ..test_options(HashMap::from([(
+            REST_CATALOG_PROP_URI.to_string(),
+            server.uri(),
+        )]))
+    };
+    IcebergRestCatalogProvider::try_new("test".to_string(), options)
+        .unwrap()
+        .prepare()
+        .await
+        .unwrap();
+}
+
 /// A proxy that compresses the answers weakens the catalog's ETag, and a catalog that compares
 /// `If-None-Match` exactly answers only the strong tag with 304.
 #[tokio::test]
@@ -2345,6 +2372,7 @@ async fn get_table_recovers_when_token_rotates() {
             table_state: TableStateOptions::default(),
             metadata_files: None,
             warehouse_location: None,
+            gzip: true,
         },
     )
     .unwrap();
@@ -3612,7 +3640,7 @@ async fn commit_response_timeout_is_unknown() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -3635,9 +3663,9 @@ async fn a_commit_is_not_cut_off_at_the_time_limit_of_reads() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_secs(5)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_secs(5), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -3743,6 +3771,7 @@ async fn bootstrap_config_recovers_when_token_rotates_before_response() {
             table_state: TableStateOptions::default(),
             metadata_files: None,
             warehouse_location: None,
+            gzip: true,
         },
     )
     .unwrap();
@@ -3927,6 +3956,7 @@ async fn drop_database_cascade_recovers_when_token_rotates_midway() {
         table_state: TableStateOptions::default(),
         metadata_files: None,
         warehouse_location: None,
+        gzip: true,
     };
     let catalog = IcebergRestCatalogProvider::try_new(String::new(), options).unwrap();
 

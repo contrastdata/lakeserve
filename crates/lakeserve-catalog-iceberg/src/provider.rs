@@ -173,6 +173,8 @@ pub struct IcebergRestCatalogOptions {
     /// Where tables of a namespace without a location are created (see
     /// [`IcebergRestCatalogProvider::default_table_location`]).
     pub warehouse_location: Option<String>,
+    /// Whether requests ask for gzip-compressed answers.
+    pub gzip: bool,
 }
 
 /// A catalog base URL with what each request needs to authenticate.
@@ -257,8 +259,13 @@ impl IcebergRestCatalogProvider {
         let http_client = rest_http_client(
             REST_CONNECT_TIMEOUT,
             REST_REQUEST_TIMEOUT.max(options.table_state.request_timeout),
+            options.gzip,
         )?;
-        let write_http_client = rest_http_client(REST_CONNECT_TIMEOUT, REST_WRITE_REQUEST_TIMEOUT)?;
+        let write_http_client = rest_http_client(
+            REST_CONNECT_TIMEOUT,
+            REST_WRITE_REQUEST_TIMEOUT,
+            options.gzip,
+        )?;
         let table_states = TableStates::new(options.table_state)
             .with_refresh_files(options.metadata_files.clone());
         let table_statuses = TableStatuses::new(options.table_state.max_tables);
@@ -2211,11 +2218,12 @@ impl ListingPage for crate::r#gen::ListTablesResponse {
 fn rest_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
+    gzip: bool,
 ) -> CatalogResult<reqwest::Client> {
     reqwest::Client::builder()
         // `loadTable` answers carry the whole table metadata, which grows with every snapshot
-        // and compresses well, so ask for gzip and decompress it.
-        .gzip(true)
+        // and compresses well.
+        .gzip(gzip)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
