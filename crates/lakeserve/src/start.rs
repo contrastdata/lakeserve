@@ -42,9 +42,12 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
         ("block_cache.disk.path", path_string(&cache)?),
         ("block_cache.disk.size", LOCAL_BLOCK_CACHE_BYTES.to_string()),
         ("memory.fraction", LOCAL_MEMORY_FRACTION.to_string()),
+        ("maintenance.enabled", true.to_string()),
         list,
         default,
         ("runtime.read_http_urls", local_only.to_string()),
+        ("ingest.enabled", true.to_string()),
+        ("ingest.directory", path_string(&data.join("ingest"))?),
     ];
     let config = Config::load(file, &defaults)?;
     eprintln!(
@@ -64,7 +67,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
         memory,
         CoordinatorArgs {
             address: args.address,
-            metrics_address: None,
+            metrics_address: args.metrics_address,
             mesh_address: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 15010)),
             mesh_secret_file: None,
             http_address: Some(args.http_address),

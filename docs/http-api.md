@@ -1,9 +1,10 @@
 # HTTP API
 
-A coordinator can serve a web UI at `GET /` and a JSON query endpoint at `POST /v1/query`.
-`lakeserve start` serves them on `127.0.0.1:15080` (flag `--http-address`). `lakeserve
-coordinator` serves them only when given `--http-address`. HTTP queries share sessions, admission
-and limits with Spark Connect. The Status column is defined in [README.md](README.md#status).
+A coordinator can serve a web UI at `GET /`, a JSON query endpoint at `POST /v1/query` and an
+endpoint that appends rows to a table at `POST /v1/ingest`. `lakeserve start` serves them on
+`127.0.0.1:15080` (flag `--http-address`). `lakeserve coordinator` serves them only when given
+`--http-address`. HTTP queries share sessions, admission and limits with Spark Connect. The
+Status column is defined in [README.md](README.md#status).
 
 ## Examples
 
@@ -35,6 +36,9 @@ a running request.
 |---|---|---|
 | `GET /` | The web UI. It runs SQL through `POST /v1/query` and keeps one session per browser tab. | Stable |
 | `POST /v1/query` | Runs one SQL text and returns its result as JSON. | Stable |
+| `POST /v1/ingest` | Appends the rows of its body to an Iceberg table. See [`POST /v1/ingest`](#post-v1ingest). | Experimental |
+| `GET /v1/ingest` | The state of ingest per table. See [`GET /v1/ingest`](#get-v1ingest). | Experimental |
+| `GET /v1/maintenance` | What [automatic table maintenance](#get-v1maintenance) knows of each table and last did, as JSON. | Experimental |
 | anything else | `404` with the body `not found`. | Stable |
 
 Every request must pass the [host and origin checks](#security), then the password if the server
@@ -75,10 +79,84 @@ to completion before the response is sent.
 | `400` | The body is not valid JSON of the shape above, or the statement failed (parse, analysis, execution or internal error). |
 | `401` | The server has a password and the request did not carry it. The response has `WWW-Authenticate: Basic realm="Lakeserve", charset="UTF-8"`, so browsers ask for it. |
 | `403` | The `Host` header is missing or not allowed, or a browser sent the `POST` from a page of another origin. See [Security](#security). |
-| `404` | A path or method other than `GET /` and `POST /v1/query`. |
+| `404` | A path or method other than those under [Endpoints](#endpoints). |
 | `413` | The body is larger than 1 MiB. |
 | `429` | Too many password attempts; the server pauses checks from this address for a few seconds (see [Authentication](#authentication)). The response has `retry_after_ms` and a `Retry-After` header in whole seconds. |
 | `503` | The server is at capacity: admission refused the request or its wait ran out, or no session could be freed (see [Sessions](#sessions)). A retry may succeed. When the server names a delay, the response has `retry_after_ms` and a `Retry-After` header in whole seconds, rounded up, at least 1. |
+
+## `POST /v1/ingest`
+
+Appends rows to an Iceberg table through a journal on the coordinator, which commits them to the
+table about once a second. [Buffered ingest](ingest.md) says what an answer guarantees and how
+the table is written. The endpoint answers `503` unless ingest is on (`ingest.enabled`;
+`lakeserve start` has it on).
+
+```sh
+curl -s 'http://127.0.0.1:15080/v1/ingest?table=spans' \
+  -d '{"id": 1, "name": "a"}
+{"id": 2, "name": "b"}'
+```
+
+| Query parameter | Default | Meaning | Status |
+|---|---|---|---|
+| `table` | required | The table, as SQL names it: `t`, `db.t` or `catalog.db.t`, URL-encoded. | Experimental |
+| `wait` | `durable` | `durable` answers once the rows are in the journal. `published` answers once queries see them. | Experimental |
+| `max_wait_ms` | `ingest.max_wait_ms` (30000) | With `wait=published`, the longest wait in milliseconds; at most `ingest.max_wait_ms`. | Experimental |
+
+Any other parameter fails the request with `400`.
+
+The body holds the rows, at most `ingest.max_request_bytes` (16 MiB):
+
+| `Content-Type` | Body | Status |
+|---|---|---|
+| `application/x-ndjson`, `application/jsonl`, `application/x-jsonlines`, `application/json`, `text/plain`, `application/x-www-form-urlencoded`, or none | Newline-delimited JSON: one object per line, its fields named as the table's columns. Blank lines are skipped. | Experimental |
+| `application/vnd.apache.arrow.stream` | One Arrow IPC stream, its columns named as the table's. | Experimental |
+
+A `Content-Encoding` other than `identity` is refused with `415`: bodies are not decompressed.
+
+Response:
+
+| Field | Type | Present | Meaning | Status |
+|---|---|---|---|---|
+| `table` | string | on `200` and `202` | The table's full name. | Experimental |
+| `rows` | integer | on `200` and `202` | Rows taken from the request. | Experimental |
+| `sequence` | integer | on `200` and `202` | The number of this append in the table's journal, counted from 1. | Experimental |
+| `published` | boolean | with `wait=published` | Whether queries see the rows. | Experimental |
+| `message` | string | on `202` | Why the rows are not published yet. | Experimental |
+| `error` | string | on failure | The error message. `session` is `null`. | Experimental |
+| `retry_after_ms` | integer | on `429` | How long to wait before retrying. | Experimental |
+
+| Status | When |
+|---|---|
+| `200` | The rows are durable in the journal and will be committed to the table exactly once. With `wait=published`: queries see them. |
+| `202` | With `wait=published`: the rows are durable in the journal, and were not committed within the wait. Do not send them again. |
+| `400` | No `table`, an unknown parameter, a table name that does not parse, a body that is not what its `Content-Type` says, or rows that do not fit the table. Nothing was taken. |
+| `401`, `403` | As for `POST /v1/query`. |
+| `404` | The table does not exist. |
+| `413` | The body is larger than `ingest.max_request_bytes`. |
+| `415` | A `Content-Type` that is not listed above, or a `Content-Encoding`. |
+| `429` | The table's journal or its memory is full until commits catch up (see [overload](ingest.md#overload)). The response has `retry_after_ms` and a `Retry-After` header in whole seconds. Nothing was taken. |
+| `503` | Ingest is off or stopping, the journal cannot be written, or publication to the table is stalled (see [other writers](ingest.md#other-writers-of-the-table)). Nothing was taken. |
+
+## `GET /v1/ingest`
+
+Returns `{"tables": [...]}` with one object per table that has a journal, or `503` when ingest
+is off. A table gets its journal with the first request that names it.
+
+| Field | Type | Meaning | Status |
+|---|---|---|---|
+| `table` | string | The table's full name. | Experimental |
+| `state` | string | `recovering` (reading its journal after a start), `active`, `failed` (the journal cannot be used; see `last_error`) or `closed`. | Experimental |
+| `accepted_sequence` | integer | The last append taken. | Experimental |
+| `durable_sequence` | integer | The last append synced to disk. | Experimental |
+| `published_sequence` | integer | The last append committed to the table. | Experimental |
+| `buffered_rows`, `buffered_bytes` | integer | Rows, and bytes of their Arrow encoding, taken and not yet committed. | Experimental |
+| `memory_bytes` | integer | Bytes of those held in memory. | Experimental |
+| `journal_bytes`, `journal_segments` | integer | The journal's files on disk. | Experimental |
+| `throttled` | boolean | Table maintenance is far behind: publication commits less often, in larger commits. | Experimental |
+| `paused` | boolean | Publication waits for table maintenance to catch up. | Experimental |
+| `stalled` | boolean | Publication is stopped until someone acts; `last_error` says why. | Experimental |
+| `last_error` | string or `null` | The last failure of a publication or of reading the journal. | Experimental |
 
 ## Sessions
 
@@ -119,6 +197,12 @@ iterations), so the server limits them:
 
 Behind a proxy that gives every client one address, one client guessing passwords can lock out
 the others until one of them has logged in.
+
+## `GET /v1/maintenance`
+
+Returns what [automatic table maintenance](maintenance.md#seeing-what-it-does) knows of each
+table as JSON (`{"enabled": false, ...}` when maintenance is off). It takes the same password as
+`POST /v1/query`. Experimental.
 
 ## Metrics endpoint
 

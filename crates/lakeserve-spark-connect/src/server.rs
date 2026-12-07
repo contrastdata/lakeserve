@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_stream;
@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::entrypoint::AdmissionControl;
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
 use crate::executor::ExecutorMetadata;
+use crate::maintenance::MaintenanceService;
 use crate::proto::expression::udf_kind;
 use crate::query_events::{Execution, QueryCounters};
 use crate::service;
@@ -42,6 +43,8 @@ pub struct SparkConnectServer {
     session_manager: SessionManager,
     admission: AdmissionControl,
     queries: Arc<QueryCounters>,
+    /// Table maintenance, once the server has started it.
+    maintenance: OnceLock<Arc<MaintenanceService>>,
     /// The executions that cannot be reattached, each tracked until it ends, so that a stopping
     /// server lets them finish within its grace period whatever endpoint started them.
     executions: TaskTracker,
@@ -57,8 +60,20 @@ impl SparkConnectServer {
             session_manager,
             admission,
             queries,
+            maintenance: OnceLock::new(),
             executions: TaskTracker::new(),
         }
+    }
+
+    /// Table maintenance, if the server runs it.
+    pub(crate) fn maintenance(&self) -> Option<&Arc<MaintenanceService>> {
+        self.maintenance.get()
+    }
+
+    /// Makes the server's table maintenance known to its HTTP endpoint. Only the first call
+    /// has an effect.
+    pub(crate) fn set_maintenance(&self, maintenance: Arc<MaintenanceService>) {
+        let _ = self.maintenance.set(maintenance);
     }
 
     /// The executions that cannot be reattached and have not ended.

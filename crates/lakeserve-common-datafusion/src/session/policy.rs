@@ -16,7 +16,9 @@ pub struct QueryPolicy {
     /// The query runs again, alone, after running out of memory: its operators spill what they
     /// would otherwise fail for.
     pub memory_retry: bool,
-    /// The query runs at the lower priority of long queries, behind short ones.
+    /// The query runs at the lower priority of long queries, behind short ones. A runner sets
+    /// it for a query whose scans read much; a session whose configuration has it set runs
+    /// every query in the background.
     pub background: bool,
     /// The query runs for `EXPLAIN ANALYZE`: its stages report what they measured.
     pub analyze: bool,

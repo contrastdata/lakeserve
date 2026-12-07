@@ -155,10 +155,16 @@ server. systemd's default of 90 is enough. Docker's 10 is not: use `docker stop 
 
 ### Table maintenance and leftover files
 
-Lakeserve does not maintain tables, and answers maintenance procedures with an error. Run
-compaction, snapshot expiry and orphan-file removal with Spark (Iceberg's `rewrite_data_files`,
-`expire_snapshots` and `remove_orphan_files`) or the catalog's table optimizers, such as AWS
-Glue's and S3 Tables'. See [maintenance](iceberg.md#maintenance-and-file-deletion).
+A coordinator does not maintain tables unless `maintenance.enabled` is set. It then compacts
+the tables of the catalogs in `maintenance.catalogs` and expires their snapshots in the
+background, through its workers: see [automatic table maintenance](maintenance.md). In a
+catalog that is not an `iceberg_local` one, only the tables that set the property
+`lakeserve.maintenance.enabled` to `true` are maintained, so that a table is not maintained
+both by Lakeserve and by its catalog's table optimizer, such as AWS Glue's or S3 Tables'.
+
+Without it, Lakeserve compacts and expires snapshots when the `rewrite_data_files` and
+`expire_snapshots` procedures are called: call them yourself, or use the catalog's table
+optimizers. See [maintenance](iceberg.md#maintenance-and-file-deletion).
 
 A write that fails, is interrupted or is stopped by SIGTERM deletes its files and aborts its
 uploads. A server that is killed or runs out of memory leaves them. Orphan-file removal deletes

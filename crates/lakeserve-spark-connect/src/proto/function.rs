@@ -22,7 +22,6 @@ mod tests {
     use lakeserve_session::error::SessionResult;
     use lakeserve_session::runtime::ServerResources;
     use lakeserve_session::session_factory::SessionJobRunnerFactory;
-    use lakeserve_telemetry::telemetry::init_telemetry;
     use serde::{Deserialize, Serialize};
 
     use super::hive_string::hive_rows;
@@ -36,6 +35,7 @@ mod tests {
     use crate::spark::connect::data_type::Kind;
     use crate::spark::connect::relation::RelType;
     use crate::spark::connect::{KeyValue, Relation, Sql};
+    use crate::testing::init_test_telemetry;
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -223,7 +223,7 @@ mod tests {
         let handle = runtime.handle();
         handle
             .primary()
-            .block_on(async { init_telemetry(&config.telemetry, &config.catalog.system) })?;
+            .block_on(async { init_test_telemetry(&config) })?;
         let mut system = ActorSystem::new();
         let manager = handle.primary().block_on(async {
             create_spark_session_manager(

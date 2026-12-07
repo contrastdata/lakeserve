@@ -26,7 +26,7 @@ pub mod procedure_exec;
 pub(crate) mod write_context;
 pub mod write_distribution;
 mod write_locality;
-mod write_location;
+pub(crate) mod write_location;
 #[cfg(test)]
 mod write_plan_tests;
 pub mod write_requirements;
@@ -36,6 +36,7 @@ mod writer_exec;
 mod writer_options;
 
 pub use commit::commit_exec::IcebergCommitExec;
+pub use commit::property_swap::{PropertySwap, PropertySwapConflict};
 pub use delete_apply_exec::IcebergDeleteApplyExec;
 pub use equality_delete_writer_exec::IcebergEqualityDeleteWriterExec;
 pub use merge_metadata_exec::IcebergMergeMetadataExec;

@@ -11,6 +11,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_expr::registry::FunctionRegistry;
+use lakeserve_catalog::manager::drops::DropListeners;
 use lakeserve_catalog::manager::pins::TablePins;
 use lakeserve_catalog::provider::CatalogCacheManager;
 use lakeserve_catalog::temp_view::TemporaryViewManager;
@@ -31,6 +32,7 @@ use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
+use lakeserve_iceberg::commit_observer::CommitObservers;
 use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
 use lakeserve_object_store::DynamicObjectStoreRegistry;
 use lakeserve_physical_optimizer::{
@@ -89,7 +91,10 @@ pub struct ServerSessionFactory {
     global_temporary_views: Arc<TemporaryViewManager>,
     /// The states of tables that the queries of sessions with a maximum staleness read.
     table_pins: Arc<TablePins>,
+    /// The listeners of the tables that the sessions drop, which they all share.
+    drop_listeners: Arc<DropListeners>,
     iceberg_cache: Arc<IcebergMetadataCache>,
+    commit_observers: Arc<CommitObservers>,
     cardinality_history: Option<Arc<CardinalityHistory>>,
     parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
     plan_artifacts: Option<Arc<ArtifactCache>>,
@@ -116,6 +121,7 @@ impl ServerSessionFactory {
             std::mem::take(&mut resources.session_options),
         )?));
         let iceberg_cache = Arc::clone(&resources.iceberg_cache);
+        let commit_observers = Arc::clone(&resources.commit_observers);
         let metadata_files = TableMetadataFiles {
             prefetch_on_refresh: config.iceberg.manifest_prefetch_on_refresh,
             object_stores: Arc::new(DynamicObjectStoreRegistry::new(
@@ -156,7 +162,9 @@ impl ServerSessionFactory {
             catalog_providers,
             global_temporary_views: Arc::default(),
             table_pins: Arc::default(),
+            drop_listeners: Arc::default(),
             iceberg_cache,
+            commit_observers,
             cardinality_history,
             parquet_reader_factory,
             plan_artifacts,
@@ -205,9 +213,11 @@ impl ServerSessionFactory {
                     &self.catalog_providers,
                     &self.global_temporary_views,
                 )?
-                .with_table_pins(Arc::clone(&self.table_pins)),
+                .with_table_pins(Arc::clone(&self.table_pins))
+                .with_drop_listeners(Arc::clone(&self.drop_listeners)),
             ))
             .with_extension(Arc::clone(&self.iceberg_cache))
+            .with_extension(Arc::clone(&self.commit_observers))
             .with_extension(Arc::new(ActivityTracker::new()))
             .with_extension(Arc::new(JobService::new(job_runner)))
             .with_extension(Arc::new(Parallelism::new(self.parallelism_configured)))

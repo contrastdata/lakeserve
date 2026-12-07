@@ -44,6 +44,11 @@ use crate::spec::schema::Schema as IcebergSchema;
 use crate::spec::types::values::Literal;
 use crate::utils::conversions::array_value_to_literal;
 
+/// The estimate of a row group in progress past which a file that has not reached its target
+/// writes it before taking more rows: the estimate counts the values of the pages that have not
+/// filled yet as they are, not compressed, so a larger one says little about the file.
+const MIN_CALIBRATED_ROW_GROUP: u64 = 1 << 20;
+
 /// How long a writer waits for room for what its files hold before it fails: a full server frees
 /// memory as uploads finish and other operators spill. Scans read ahead while their writers
 /// wait, so a longer wait would let a stalled write grow past the server's hard limit.
@@ -108,7 +113,8 @@ struct PartitionWriter {
 /// What a table writer did to stay within its memory.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WriterStats {
-    /// Files closed before they filled, as a writer kept the most files open it may.
+    /// Files closed before they filled, as a writer kept the most files open it may or the pool
+    /// refused what its open files hold.
     pub files_closed_for_memory: usize,
     /// Row groups ended early to free memory, in files that stay open.
     pub row_groups_ended_for_memory: usize,
@@ -198,13 +204,17 @@ impl IcebergTableWriter {
     /// largest first, while the pool refuses them, what the files hold outside their pages, and
     /// the flush of the largest row group in progress. While the pool refuses those, pages move
     /// to disk, the largest row group ends early if it is no smaller than
-    /// [`Self::min_early_row_group`], and then the writer waits for room, as uploads finish and
-    /// the server frees memory, for up to [`MEMORY_WAIT`].
+    /// [`Self::min_early_row_group`], files close, least recently written first, while more than
+    /// one is open or another is about to, and then the writer waits for room, as uploads finish and the server frees
+    /// memory, for up to [`MEMORY_WAIT`].
     async fn reserve(&mut self) -> Result<()> {
         self.reserve_with_extra(0).await
     }
 
+    /// Reserves as [`Self::reserve`] does, with `extra` bytes for a file about to open: then
+    /// every open file may close for it.
     async fn reserve_with_extra(&mut self, extra: usize) -> Result<()> {
+        let keep_open = usize::from(extra == 0);
         self.reserve_pages()?;
         let mut waited = Duration::ZERO;
         loop {
@@ -229,6 +239,14 @@ impl IcebergTableWriter {
                 self.reserve_pages()?;
                 continue;
             }
+            // Every open file holds its encoders and Bloom filters outside its pages: with more
+            // than one open, or another about to open, the least recently written closes,
+            // however small, before the writer waits or fails.
+            if self.writers.len() > keep_open && self.close_least_recent_file().await? {
+                self.stats.files_closed_for_memory += 1;
+                self.reserve_pages()?;
+                continue;
+            }
             // A query the server cancelled is refused everything from then on.
             if waited >= MEMORY_WAIT || self.memory.cancelled() {
                 return Err(error);
@@ -238,6 +256,22 @@ impl IcebergTableWriter {
             waited += pause;
             self.stats.memory_wait += pause;
         }
+    }
+
+    /// Closes the file of the partition written least recently, if one is open.
+    async fn close_least_recent_file(&mut self) -> Result<bool> {
+        let oldest = self
+            .writers
+            .iter()
+            .min_by_key(|(_, writer)| writer.last_used)
+            .map(|(key, _)| key.clone());
+        let Some(writer) = oldest.and_then(|key| self.writers.remove(&key)) else {
+            return Ok(false);
+        };
+        Box::pin(self.flush_partition(writer))
+            .await
+            .map_err(DataFusionError::Execution)?;
+        Ok(true)
     }
 
     /// The smallest row group that ends early for memory, a sixteenth of the row group size
@@ -412,19 +446,11 @@ impl IcebergTableWriter {
         batch: RecordBatch,
     ) -> Result<()> {
         if !self.writers.contains_key(key) {
-            if self.writers.len() >= self.config.fanout_max_open_files.max(1) {
-                let oldest = self
-                    .writers
-                    .iter()
-                    .min_by_key(|(_, writer)| writer.last_used)
-                    .map(|(key, _)| key.clone());
-                if let Some(writer) = oldest.and_then(|key| self.writers.remove(&key)) {
-                    self.flush_partition(writer)
-                        .await
-                        .map_err(DataFusionError::Execution)?;
-                    self.stats.files_closed_for_memory += 1;
-                    self.reserve().await?;
-                }
+            if self.writers.len() >= self.config.fanout_max_open_files.max(1)
+                && self.close_least_recent_file().await?
+            {
+                self.stats.files_closed_for_memory += 1;
+                self.reserve().await?;
             }
             let partition_values = self
                 .partition_literals(values, row)
@@ -469,8 +495,25 @@ impl IcebergTableWriter {
             .write_partition_state(state, batch, &partition_dir)
             .await
             .map_err(DataFusionError::Execution)?;
-        let full = matches!(&state, PartitionWriterState::Open { writer, .. }
-            if writer.estimated_size() >= self.config.target_file_size_bytes);
+        let mut state = state;
+        let target = self.config.target_file_size_bytes;
+        let full = match &mut state {
+            PartitionWriterState::Open { writer, .. }
+                if writer.expected_size() >= target
+                    || writer.in_progress_size() as u64 >= target.max(MIN_CALIBRATED_ROW_GROUP) =>
+            {
+                // The row group in progress is written once it seems to fill the file, or once
+                // its estimate is too large to say how it compresses, its pages being compressed
+                // as they fill: the file ends once what it wrote reaches three quarters of its
+                // target, and otherwise takes another row group, sized by how the last one took.
+                !writer
+                    .end_row_group()
+                    .await
+                    .map_err(DataFusionError::Execution)?
+                    || writer.written_size() >= target - target / 4
+            }
+            _ => false,
+        };
         if full {
             if let Some(mut writer) = self.writers.remove(key) {
                 writer.state = state;
@@ -523,13 +566,10 @@ impl IcebergTableWriter {
                 num_rows: 0,
             })
         } else {
+            // The batch is held only while it is written, as by any operator it passes through:
+            // what the file keeps of it the reservation after the write counts.
             let (writer, file_path, pages) = self
-                .new_arrow_writer(
-                    batch.schema(),
-                    Some(batch),
-                    partition_dir,
-                    batch.get_array_memory_size(),
-                )
+                .new_arrow_writer(batch.schema(), Some(batch), partition_dir, 0)
                 .await?;
             Ok(PartitionWriterState::Open {
                 writer: Box::new(writer),
@@ -647,9 +687,6 @@ impl IcebergTableWriter {
         ),
         String,
     > {
-        Box::pin(self.reserve_with_extra(headroom))
-            .await
-            .map_err(|e| e.to_string())?;
         for (i, f) in schema.fields().iter().enumerate() {
             log::trace!(
                 "iceberg.table_writer.writer_schema: field[{}]='{}' type={:?} field_id_meta={:?}",
@@ -675,9 +712,13 @@ impl IcebergTableWriter {
             Some(Arc::new(pages.clone())),
             sample,
             self.config.adaptive_compression,
+            self.config.max_rows,
         )?
         .with_default_bloom_filter_columns(&self.config.default_bloom_filter_columns)
         .with_encoders(self.config.encoders);
+        Box::pin(self.reserve_with_extra(headroom + writer.row_group_fixed_bytes()))
+            .await
+            .map_err(|e| e.to_string())?;
         Ok((writer, file_path, pages))
     }
 

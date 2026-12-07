@@ -8,6 +8,7 @@ use lakeserve_source::lakeprocedure::LakeProcedureCall;
 use serde::{Deserialize, Serialize};
 
 use super::compute_table_stats::ComputeTableStatsPlan;
+use super::rewrite_data_files::RewriteDataFilesOutput;
 use super::table::ProcedureTable;
 
 /// What a procedure with an input does with what its input computes.
@@ -15,6 +16,18 @@ use super::table::ProcedureTable;
 pub(crate) enum ProcedureInput {
     /// Writes and commits the statistics file of the sketches its input computed.
     ComputeTableStats(ComputeTableStatsPlan),
+    /// Reports the rewrite of data files that its input wrote and committed.
+    RewriteDataFiles(RewriteDataFilesOutput),
+}
+
+impl ProcedureInput {
+    /// The procedure that takes this input.
+    pub(crate) fn procedure(&self) -> &'static str {
+        match self {
+            Self::ComputeTableStats(_) => "compute_table_stats",
+            Self::RewriteDataFiles(_) => "rewrite_data_files",
+        }
+    }
 }
 
 /// A bound Iceberg system procedure call.

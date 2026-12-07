@@ -10,6 +10,7 @@ SQL over HTTP. To try it, follow the quickstart in the [README](../README.md), o
 |---|---|
 | [Local database](local-database.md) | `lakeserve start` on one machine: tables, cache, web UI, running in the background. |
 | [Deploying](deploying.md) | A coordinator and workers: hosts, roles, running them, proxies. |
+| [Automatic table maintenance](maintenance.md) | Compaction and snapshot expiry in the background: which tables, what runs, what it costs, how to turn it off. |
 | [Catalogs and storage](catalogs.md) | Glue, Iceberg REST and local catalogs, credentials, table freshness. |
 | [Block cache and spill files](block-cache.md) | Where table data is cached and queries spill, and how much disk they take. |
 | [Capacity and overload](capacity.md) | Memory, admission, queueing and CPU sharing. |
@@ -25,7 +26,8 @@ SQL over HTTP. To try it, follow the quickstart in the [README](../README.md), o
 |---|---|
 | [Querying files](querying-files.md) | `lakeserve local`: SQL over files, standard input, URLs and Iceberg tables without a server, in a shell or a script. |
 | [Spark Connect](spark-connect.md) | Which parts of the Spark Connect protocol work. |
-| [HTTP API](http-api.md) | `POST /v1/query` and the web UI. |
+| [HTTP API](http-api.md) | `POST /v1/query`, `POST /v1/ingest` and the web UI. |
+| [Buffered ingest](ingest.md) | Appending rows over HTTP: what an acknowledgement guarantees, when queries see the rows, and what else may write to the table. |
 | [PostgreSQL endpoint](postgres.md) | `psql`, PostgreSQL drivers, ORMs and BI tools over PostgreSQL's wire protocol. |
 | [SQL statements](sql-reference.md) | Supported Spark SQL statements and data types. |
 | [SQL functions](sql-functions.md) | Built-in functions. |

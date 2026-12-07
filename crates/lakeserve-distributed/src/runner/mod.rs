@@ -238,7 +238,13 @@ impl DistributedJobRunner {
                 .distributed
                 .rerun_stall_timeout_secs,
         );
-        let priority = QueryPriority::of(&plan, self.background.scan_bytes_threshold);
+        // A session that runs the server's own work, such as table maintenance, asks for the
+        // background whatever its plans read.
+        let priority = if QueryPolicy::of(ctx.state_ref().read().config()).background {
+            QueryPriority::Background
+        } else {
+            QueryPriority::of(&plan, self.background.scan_bytes_threshold)
+        };
         if priority == QueryPriority::Interactive {
             let (stream, kept) = self
                 .execute_placed(ctx, plan, priority, progress.clone(), keeps)
@@ -813,7 +819,10 @@ impl SessionJobRunnerFactory for DistributedJobRunnerFactory {
             local: Arc::new(LocalJobRunner::with_prepared_execution(
                 session_id,
                 |ctx, plan| {
-                    let state = SessionStateBuilder::new_from_existing(ctx.state());
+                    // The query's task keeps the session's id, which a commit reports to the
+                    // server's commit observers.
+                    let state = SessionStateBuilder::new_from_existing(ctx.state())
+                        .with_session_id(ctx.session_id());
                     let task = query_task_context(state)?;
                     running_as(query_memory(&task));
                     let (plan, ranges) = crate::repeated_reads::share(&task, plan)?;

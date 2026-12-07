@@ -2,9 +2,12 @@
 //! with jitter, as Iceberg's `Tasks` retries a commit.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use rand::{RngExt, rng};
+use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
 
 const NUM_RETRIES: &str = "commit.retry.num-retries";
@@ -112,6 +115,23 @@ impl CommitAttempts {
     }
 }
 
+/// The turns of commit attempts, of which tables share a fixed number.
+const COMMIT_TURNS: usize = 64;
+
+static TURNS: LazyLock<Vec<Mutex<()>>> =
+    LazyLock::new(|| (0..COMMIT_TURNS).map(|_| Mutex::new(())).collect());
+
+/// Waits for the turn of a commit attempt to the table at `location`: the attempts of this process
+/// to one table are made one at a time. Attempts that race make all but one of them read and
+/// validate again, and an attempt that takes longer than the appends between others, as a
+/// rewrite that validates what was committed since it started does, would lose every race.
+pub async fn commit_turn(location: &str) -> MutexGuard<'static, ()> {
+    let mut hasher = DefaultHasher::new();
+    location.hash(&mut hasher);
+    let turn = usize::try_from(hasher.finish() % COMMIT_TURNS as u64).unwrap_or_default();
+    TURNS[turn].lock().await
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
@@ -159,6 +179,19 @@ mod tests {
         assert!(!attempts.retry().await);
         assert_eq!(before.elapsed(), Duration::ZERO);
         assert_eq!(attempts.failed(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempts_to_one_table_take_turns() {
+        let first = commit_turn("s3://bucket/turns/t").await;
+        let second = tokio::spawn(async {
+            let _turn = commit_turn("s3://bucket/turns/t").await;
+            Instant::now()
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let released = Instant::now();
+        drop(first);
+        assert!(second.await.unwrap() >= released);
     }
 
     #[tokio::test(start_paused = true)]

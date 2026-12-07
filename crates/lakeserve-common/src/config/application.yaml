@@ -957,6 +957,17 @@
   description: How long a decoded table metadata file is kept after its last use, in seconds.
   experimental: false
 
+- key: iceberg.metadata_cache.size_limit
+  type: number
+  default: "0"
+  description: |
+    The most bytes of decoded Iceberg table metadata files the server keeps, as measured when
+    each was decoded; the least recently used goes first. `0` means a sixty-fourth of the
+    server's memory. A table that commits often writes a new metadata file each time, each of
+    them holding the table's snapshots, so the limit keeps the newest versions of the tables in
+    use rather than thousands of old ones. Not set aside from queries.
+  experimental: false
+
 - key: iceberg.snapshot_cache.max_entries
   type: number
   default: "256"
@@ -988,6 +999,61 @@
     The limit is not set aside: queries leave decoded metadata a sixty-fourth of the server's
     memory to grow into, and the OS page cache gives way to what it holds.
   experimental: false
+
+- key: maintenance.enabled
+  type: boolean
+  default: "false"
+  description: |
+    Whether the coordinator maintains Iceberg tables in the background: it merges small data
+    files and expires old snapshots, deleting the files that only they reached.
+    `lakeserve start` turns it on. Workers never schedule maintenance.
+  experimental: true
+
+- key: maintenance.catalogs
+  type: array
+  default: "[]"
+  description: |
+    The names of the catalogs whose tables are maintained. Empty means every `iceberg_local`
+    catalog. In a listed `iceberg_local` catalog every Iceberg table is maintained unless its
+    table property `lakeserve.maintenance.enabled` is `false`. In a listed catalog of another
+    type only the tables whose property is `true` are maintained. A table of a catalog that is
+    not listed is never maintained.
+  experimental: true
+
+- key: maintenance.max_concurrent_jobs
+  type: number
+  default: "2"
+  description: |
+    Maintenance actions that run at once, over all tables. A table runs one action at a time.
+  experimental: true
+
+- key: maintenance.snapshot_max_age_secs
+  type: number
+  default: "432000"
+  description: |
+    The age, in seconds, past which the snapshots of a table that does not set
+    `history.expire.max-snapshot-age-ms` are expired. The default is that property's: 5 days.
+  experimental: true
+
+- key: maintenance.max_snapshots
+  type: number
+  default: "500"
+  description: |
+    The most snapshots that a table that does not set `history.expire.max-snapshot-age-ms`
+    keeps: the snapshots older than its newest `max_snapshots` are expired before they reach
+    `maintenance.snapshot_max_age_secs`, so that a table that commits every second does not
+    grow its metadata without bound. Time travel reaches that many snapshots back. A table that
+    sets the property is not capped.
+  experimental: true
+
+- key: maintenance.shutdown_grace_secs
+  type: number
+  default: "5"
+  description: |
+    How long a stopping server waits for a running maintenance action, in seconds, counted from
+    the signal, beside `spark.shutdown_grace_secs`. An action that takes longer is cancelled: it
+    commits nothing and deletes the files it wrote.
+  experimental: true
 
 - key: catalog.system.store
   type: string
@@ -1067,6 +1133,74 @@
   description: |
     The batch size for exporting logs. Multiple batches may be sent in each export interval
     if the number of queued log records exceeds the batch size. It must be positive.
+  experimental: true
+
+- key: ingest.enabled
+  type: boolean
+  default: "false"
+  description: |
+    Whether the coordinator takes buffered appends at `POST /v1/ingest`: rows are written to a
+    group-synced journal on local disk, acknowledged once durable there, and committed to their
+    Iceberg table in batches. `lakeserve start` turns it on. It needs `ingest.directory` and the
+    HTTP endpoint.
+  experimental: true
+
+- key: ingest.directory
+  type: string
+  default: ""
+  description: |
+    The local directory of the ingest journals, one subdirectory per table. One process uses it
+    at a time. Acknowledged rows that are not yet in their table are only here: keep it on a
+    disk that outlives the process. `lakeserve start` uses `ingest` in its data directory.
+  experimental: true
+
+- key: ingest.publish_interval_ms
+  type: number
+  default: "1000"
+  description: |
+    A table's journaled rows are committed to it once the oldest has waited this long, in
+    milliseconds. This is how long an acknowledged row takes to become visible to queries when
+    appends are few, and it sets how many commits and data files a steady stream of small
+    appends makes.
+  experimental: true
+
+- key: ingest.max_request_bytes
+  type: number
+  default: "16777216"
+  description: |
+    The largest body of a `POST /v1/ingest` request, in bytes. A larger one gets `413`.
+  experimental: true
+
+- key: ingest.max_journal_bytes
+  type: number
+  default: "4294967296"
+  description: |
+    The most bytes of journaled rows per table that wait to be committed. Past it, appends to
+    the table get `429` until commits catch up.
+  experimental: true
+
+- key: ingest.max_buffered_bytes
+  type: number
+  default: "268435456"
+  description: |
+    The most bytes of encoded appends per table that wait for the journal disk write before
+    further appends get `429`.
+  experimental: true
+
+- key: ingest.max_wait_ms
+  type: number
+  default: "30000"
+  description: |
+    The longest a `POST /v1/ingest?wait=published` request waits for its rows to be committed,
+    in milliseconds, before it answers `202`.
+  experimental: true
+
+- key: ingest.shutdown_timeout_secs
+  type: number
+  default: "5"
+  description: |
+    How long a stopping server takes to commit the rows its journals hold, in seconds. Rows
+    that are not committed by then stay in the journal and are committed after the next start.
   experimental: true
 
 - key: session

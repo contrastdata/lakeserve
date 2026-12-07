@@ -16,7 +16,10 @@ use lakeserve_source::lakeprocedure::{
 mod arguments;
 pub(crate) mod compute_table_stats;
 mod descriptor;
+pub(crate) mod expire_snapshots;
 mod logical;
+mod reachable;
+pub(crate) mod rewrite_data_files;
 pub(crate) mod snapshot;
 pub(crate) mod table;
 
@@ -26,6 +29,7 @@ use arguments::{
 pub(crate) use compute_table_stats::commit_table_stats;
 use descriptor::IcebergProcedureType;
 pub(crate) use logical::{IcebergProcedureNode, ProcedureInput};
+pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
 use table::{ProcedureTable, load_current_metadata};
 
@@ -76,6 +80,22 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     call.clone(),
                     input,
                     ProcedureInput::ComputeTableStats(plan),
+                )?),
+            });
+            return Ok(LakeProcedurePlan::coordinator(implementation));
+        }
+        if matches!(procedure_type, IcebergProcedureType::RewriteDataFiles) {
+            let LakeProcedurePlanningTarget::Table { info, predicates } = target else {
+                return plan_err!("Iceberg system procedures require a table target");
+            };
+            let (input, output) =
+                rewrite_data_files::plan_rewrite_data_files(session, *info, &predicates, call)
+                    .await?;
+            let implementation = LogicalPlan::Extension(Extension {
+                node: Arc::new(IcebergProcedureNode::try_new_with_input(
+                    call.clone(),
+                    input,
+                    ProcedureInput::RewriteDataFiles(output),
                 )?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));
@@ -184,6 +204,16 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::ExpireSnapshots => {
+            expire_snapshots::expire_snapshots(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                &invocation,
+            )
+            .await
+        }
         unsupported => not_impl_err!(
             "Iceberg system procedure '{}' is not implemented",
             unsupported.name()
@@ -203,12 +233,16 @@ mod tests {
             source.resolve_procedure(&namespace, "rollback_to_snapshot"),
             LakeProcedureResolution::Supported(_)
         ));
+        for supported in ["rewrite_data_files", "expire_snapshots"] {
+            assert!(matches!(
+                source.resolve_procedure(&namespace, supported),
+                LakeProcedureResolution::Supported(_)
+            ));
+        }
         for maintenance in [
-            "rewrite_data_files",
             "rewrite_manifests",
-            "rewrite_position_delete_files",
             "remove_orphan_files",
-            "expire_snapshots",
+            "rewrite_position_delete_files",
         ] {
             let resolution = source.resolve_procedure(&namespace, maintenance);
             assert!(
@@ -286,6 +320,8 @@ mod tests {
                 "rollback_to_snapshot",
                 "rollback_to_timestamp",
                 "set_current_snapshot",
+                "rewrite_data_files",
+                "expire_snapshots",
                 "ancestors_of",
                 "fast_forward",
                 "compute_table_stats",

@@ -20,6 +20,7 @@ use lakeserve_common_datafusion::scan::ParquetReaderFactoryProvider;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
+use lakeserve_iceberg::commit_observer::CommitObservers;
 use lakeserve_object_store::{DynamicObjectStoreRegistry, ObjectStoreLayers};
 use lakeserve_storage::file_listing_cache::MokaFileListingCache;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
@@ -41,6 +42,9 @@ pub struct ServerResources {
     pub parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
     /// The decoded Iceberg metadata of every session, on their configurations.
     pub iceberg_cache: Arc<IcebergMetadataCache>,
+    /// Told of the commits that every session makes to Iceberg tables, on their
+    /// configurations.
+    pub commit_observers: Arc<CommitObservers>,
     /// The decoded Parquet footers and page indexes of every session, unless the configuration
     /// gives each session its own.
     pub file_metadata_cache: Arc<MokaFileMetadataCache>,
@@ -81,6 +85,7 @@ impl Default for ServerResources {
             iceberg_cache: Arc::new(IcebergMetadataCache::new(
                 &IcebergMetadataCacheOptions::default(),
             )),
+            commit_observers: Arc::default(),
             // DataFusion's default size.
             file_metadata_cache: Arc::new(MokaFileMetadataCache::new(None, Some(50 << 20))),
             condition_cache: None,

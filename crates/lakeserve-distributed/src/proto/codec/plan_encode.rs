@@ -597,6 +597,7 @@ impl RemoteExecutionCodec {
                 ),
                 dynamic_partition_overwrite: iceberg_commit_exec.dynamic_partition_overwrite(),
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
+                remove_dangling_deletes: iceberg_commit_exec.remove_dangling_deletes(),
                 snapshot_id: iceberg_commit_exec.snapshot_id(),
                 validation_json: iceberg_commit_exec
                     .validation()
@@ -606,6 +607,10 @@ impl RemoteExecutionCodec {
                 staged_table_json: iceberg_commit_exec
                     .staged_table()
                     .map(|staged| self.try_encode_json(staged, "Iceberg staged table"))
+                    .transpose()?,
+                property_swap_json: iceberg_commit_exec
+                    .property_swap()
+                    .map(|swap| self.try_encode_json(swap, "Iceberg property swap"))
                     .transpose()?,
                 output: Some(r#gen::iceberg_commit_exec_node::Output::CommandOutput(
                     Self::encode_command_output(iceberg_commit_exec.output()),

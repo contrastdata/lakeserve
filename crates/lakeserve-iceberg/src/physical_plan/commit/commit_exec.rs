@@ -44,6 +44,7 @@ use crate::catalog_support::commit::{
     CatalogCommitOutcome, CatalogTableInfo, IcebergCatalogCommitCoordinator,
     IcebergCatalogCommitMode, catalog_requirements,
 };
+use crate::commit_observer::{CommitObservers, TableCommit, TableCommitKind, qualified};
 use crate::io::StoreContext;
 use crate::lake_source::{
     catalog_managed_iceberg_from_properties, metadata_location_from_properties,
@@ -53,17 +54,20 @@ use crate::operations::bootstrap::{
     NewTableMetadataStyle, PersistStrategy, bootstrap_first_snapshot,
     bootstrap_new_table_with_style, prepare_bootstrap_snapshot, publish_staged_snapshot,
 };
-use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy};
+use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy, commit_turn};
+use crate::operations::dangling_deletes::dangling_delete_files;
 use crate::operations::helpers::{SchemaFor, check_schema_format_version};
 use crate::operations::metadata_commit::{
     MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
     apply_snapshot_updates, check_requirements, delete_removed_metadata_files,
 };
+use crate::operations::purge::is_not_found;
 use crate::operations::staged::StagedTable;
 use crate::operations::statistics_file::{WrittenStatistics, snapshot_statistics};
 use crate::operations::{CommitStatement, SnapshotProducer, SnapshotUpdateKind, Transaction};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
 use crate::physical_plan::commit::IcebergCommitInfo;
+use crate::physical_plan::commit::property_swap::PropertySwap;
 use crate::physical_plan::commit::validation::{CommitValidation, PendingCommit};
 use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
@@ -71,12 +75,17 @@ use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Literal, MAIN_BRANCH, PartitionKey, PartitionSpec,
     Schema as IcebergSchema, StructType, TableMetadata, TableRequirement, Type,
 };
+use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
     metadata_location_to_object_path_string, table_metadata_location,
 };
 use crate::utils::metadata::metadata_files_for_version;
 use crate::utils::{external_error, get_object_store_from_context};
+
+/// How many times an attempt reads the table's current metadata again when the file it found is
+/// gone before it reads it, because later commits replaced it and their clean-up deleted it.
+const MAX_GONE_METADATA_READS: usize = 3;
 
 fn commit_count_batch(schema: SchemaRef, row_count: u64) -> Result<RecordBatch> {
     let row_count = i64::try_from(row_count).map_err(|e| {
@@ -113,7 +122,34 @@ fn empty_rewrite_is_noop(
     snapshot_update_kind: SnapshotUpdateKind,
     dynamic_partition_overwrite: bool,
 ) -> bool {
-    snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite
+    (snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite)
+        || snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles
+}
+
+/// The data sequence number of the files a rewrite of data files adds: that of the snapshot it
+/// read, which the table must still have.
+fn rewrite_sequence_number(
+    metadata: &TableMetadata,
+    validation: Option<&CommitValidation>,
+) -> Result<i64> {
+    let starting = validation
+        .and_then(|validation| validation.starting_snapshot_id)
+        .ok_or_else(|| {
+            DataFusionError::Internal(
+                "a rewrite of Iceberg data files requires the snapshot it read".to_string(),
+            )
+        })?;
+    metadata
+        .snapshots
+        .iter()
+        .find(|snapshot| snapshot.snapshot_id() == starting)
+        .map(|snapshot| snapshot.sequence_number())
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Cannot commit the rewrite: snapshot {starting}, which it read, is no longer in \
+                 the table"
+            ))
+        })
 }
 
 /// Exactly one of the first attempt's commit and its runner's retry can claim this permit.
@@ -162,7 +198,11 @@ pub struct IcebergCommitExec {
     snapshot_id: i64,
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
+    /// Whether a rewrite of data files also removes the delete files that apply to no data
+    /// file once it commits.
+    remove_dangling_deletes: bool,
     staged_table: Option<Box<StagedTable>>,
+    property_swap: Option<PropertySwap>,
     output: CommandOutput,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
@@ -197,7 +237,9 @@ impl IcebergCommitExec {
             snapshot_id: crate::utils::snapshot_id::generate_snapshot_id(),
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
+            remove_dangling_deletes: false,
             staged_table: None,
+            property_swap: None,
             output: CommandOutput::Count,
             metrics: ExecutionPlanMetricsSet::new(),
             cache,
@@ -256,12 +298,34 @@ impl IcebergCommitExec {
         self.staged_table.as_deref()
     }
 
+    /// Moves a table property in the commit that adds the snapshot, and only onto a table that
+    /// has the property's expected value: see [`PropertySwap`].
+    pub fn with_property_swap(mut self, property_swap: Option<PropertySwap>) -> Self {
+        self.property_swap = property_swap;
+        self
+    }
+
+    pub fn property_swap(&self) -> Option<&PropertySwap> {
+        self.property_swap.as_ref()
+    }
+
     pub fn removed_data_file_paths(&self) -> &[String] {
         &self.removed_data_file_paths
     }
 
     pub fn dynamic_partition_overwrite(&self) -> bool {
         self.dynamic_partition_overwrite
+    }
+
+    /// Has a rewrite of data files remove the delete files that apply to no data file once it
+    /// commits, as the `remove-dangling-deletes` option of `rewrite_data_files` asks.
+    pub fn with_remove_dangling_deletes(mut self, enabled: bool) -> Self {
+        self.remove_dangling_deletes = enabled;
+        self
+    }
+
+    pub fn remove_dangling_deletes(&self) -> bool {
+        self.remove_dangling_deletes
     }
 
     pub fn table_url(&self) -> &Url {
@@ -935,7 +999,9 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_snapshot_id(self.snapshot_id)
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
+        .with_remove_dangling_deletes(self.remove_dangling_deletes)
         .with_staged_table(self.staged_table.as_deref().cloned())
+        .with_property_swap(self.property_swap.clone())
         .with_output(self.output);
         Ok(Arc::new(commit))
     }
@@ -974,7 +1040,9 @@ impl ExecutionPlan for IcebergCommitExec {
         let validation = self.validation.clone();
         let planned_removed_data_file_paths = self.removed_data_file_paths.clone();
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
+        let remove_dangling_deletes = self.remove_dangling_deletes;
         let staged_table = self.staged_table.clone();
+        let property_swap = self.property_swap.clone();
         let output = self.output;
         let schema = self.schema();
         let metrics = CommitMetrics::new(&self.metrics);
@@ -984,6 +1052,7 @@ impl ExecutionPlan for IcebergCommitExec {
             let mut statement = CommitStatement::new(snapshot_id)
                 .with_metadata_cache(IcebergMetadataCache::of(context.session_config()).ok());
             let mut written = Vec::new();
+            let mut observed = None;
             let result = async {
             let object_store = get_object_store_from_context(&context, &table_url)?;
             let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
@@ -1021,6 +1090,9 @@ impl ExecutionPlan for IcebergCommitExec {
             // No-op path (e.g. IgnoreIfExists on existing table): no rows, no meta.
             if commit_meta.is_none() && added_data_files.is_empty() && added_delete_files.is_empty()
             {
+                if property_swap.is_some() {
+                    return internal_err!("a write that swaps a table property wrote nothing");
+                }
                 return commit_output_batch(schema, &output, 0);
             }
 
@@ -1031,6 +1103,11 @@ impl ExecutionPlan for IcebergCommitExec {
             })?;
 
             let skip_empty_commit = commit_meta.skip_empty_commit;
+            observed = Some(ObservedCommit::new(
+                commit_meta.lakehouse_table.as_ref().or(lakehouse_table.as_ref()),
+                &added_data_files,
+                &added_delete_files,
+            ));
             let mut removed_data_file_paths = planned_removed_data_file_paths;
             let mut removed_delete_files = Vec::new();
             let replaced_delete_file_paths = commit_meta.replaced_delete_file_paths;
@@ -1055,6 +1132,9 @@ impl ExecutionPlan for IcebergCommitExec {
                 partition_spec: commit_meta.partition_spec,
                 statistics: commit_meta.statistics,
             };
+            if property_swap.is_some() && staged_table.is_some() {
+                return internal_err!("a commit that creates a table cannot swap a property of it");
+            }
             if let Some(staged) = staged_table {
                 Self::commit_staged_table(&context, &table_url, &store_ctx, &commit_info, *staged, &mut statement)
                     .await?;
@@ -1149,6 +1229,9 @@ impl ExecutionPlan for IcebergCommitExec {
                 path
             } else {
                 check_requirements(None, &commit_info.requirements)?;
+                if property_swap.is_some() {
+                    return plan_err!("Iceberg table does not exist: {table_url}");
+                }
                 if let Some(catalog_table) = catalog_metadata_update_table {
                     let bootstrap_result = bootstrap_new_table_with_style(
                         &table_url,
@@ -1216,27 +1299,65 @@ impl ExecutionPlan for IcebergCommitExec {
             // tell whether an earlier request of it took effect.
             let mut last_outcome_unknown = false;
             loop {
+                let turn = commit_turn(table_url.as_str()).await;
                 let first_attempt = attempts.is_none();
                 let previous_outcome_unknown = std::mem::take(&mut last_outcome_unknown);
                 let read = async {
-                    let catalog_metadata_location = if first_attempt {
-                        catalog_metadata_location.clone()
-                    } else if let Some(catalog_table) = catalog_metadata_table {
-                        Self::load_catalog_metadata_location(&context, catalog_table).await?
-                    } else {
-                        catalog_metadata_location.clone()
-                    };
-                    let latest_meta = if first_attempt {
-                        initial_latest_meta.clone()
-                    } else if let Some(location) = catalog_metadata_location.as_deref() {
-                        metadata_location_to_object_path_string(location)?
-                    } else {
-                        crate::table::find_latest_metadata_file(&object_store, &table_url).await?
-                    };
-                    let bytes = load_metadata_file_bytes(&object_store, &latest_meta).await?;
-                    let table_meta = TableMetadata::from_json(&bytes)
-                        .map_err(external_error)?;
-                    Ok::<_, DataFusionError>((catalog_metadata_location, latest_meta, table_meta))
+                    // The first attempt starts from the state the statement was planned on, as
+                    // the cache holds it. Its file may be gone, when later commits replaced it
+                    // and their clean-up deleted it: the attempt then reads the table as it is
+                    // now, as a retry does, and validates against what was committed since.
+                    let mut planned = first_attempt;
+                    let mut gone = 0;
+                    loop {
+                        let catalog_metadata_location = if planned {
+                            catalog_metadata_location.clone()
+                        } else if let Some(catalog_table) = catalog_metadata_table {
+                            Self::load_catalog_metadata_location(&context, catalog_table).await?
+                        } else {
+                            catalog_metadata_location.clone()
+                        };
+                        let latest_meta = if planned {
+                            initial_latest_meta.clone()
+                        } else if let Some(location) = catalog_metadata_location.as_deref() {
+                            metadata_location_to_object_path_string(location)?
+                        } else {
+                            crate::table::find_latest_metadata_file(&object_store, &table_url)
+                                .await?
+                        };
+                        let cached = match (planned, catalog_metadata_location.as_deref()) {
+                            (true, Some(location)) => IcebergMetadataCache::of(
+                                context.session_config(),
+                            )
+                            .ok()
+                            .and_then(|cache| cache.table_metadata(location)),
+                            _ => None,
+                        };
+                        if let Some(table_meta) = cached {
+                            return Ok::<_, DataFusionError>((
+                                catalog_metadata_location,
+                                latest_meta,
+                                table_meta.as_ref().clone(),
+                            ));
+                        }
+                        match load_metadata_file_bytes(&object_store, &latest_meta).await {
+                            Ok(bytes) => {
+                                let table_meta =
+                                    TableMetadata::from_json(&bytes).map_err(external_error)?;
+                                return Ok((catalog_metadata_location, latest_meta, table_meta));
+                            }
+                            Err(error) if is_not_found(&error) && gone < MAX_GONE_METADATA_READS => {
+                                planned = false;
+                                gone += 1;
+                            }
+                            Err(error) if is_not_found(&error) => {
+                                return Err(metadata_file_gone(
+                                    catalog_metadata_location.as_deref().unwrap_or(&latest_meta),
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                 }
                 .await;
                 let (catalog_metadata_location, latest_meta, mut table_meta) = match read {
@@ -1310,15 +1431,40 @@ impl ExecutionPlan for IcebergCommitExec {
                         .validate(&store_ctx, &table_meta, &pending)
                         .await?;
                 }
+                // The files a rewrite adds keep the data sequence number of the snapshot it
+                // read, whatever was committed since.
+                let added_data_sequence_number =
+                    if snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles {
+                        Some(rewrite_sequence_number(&table_meta, validation.as_ref())?)
+                    } else {
+                        None
+                    };
+                if let Some(sequence_number) = added_data_sequence_number
+                    && remove_dangling_deletes
+                {
+                    removed_delete_files = dangling_delete_files(
+                        &store_ctx,
+                        &table_meta,
+                        &removed_data_file_paths,
+                        &commit_info.data_files,
+                        sequence_number,
+                    )
+                    .await?;
+                }
                 if (skip_empty_commit
                     || empty_rewrite_is_noop(snapshot_update_kind, dynamic_partition_overwrite))
                     && commit_info.data_files.is_empty()
                     && commit_info.delete_files.is_empty()
                     && removed_data_file_paths.is_empty()
+                    && removed_delete_files.is_empty()
+                    && property_swap.is_none()
                 {
                     return commit_output_batch(schema, &output, commit_info.row_count);
                 }
                 let mut metadata_updates = Vec::new();
+                if let Some(swap) = &property_swap {
+                    metadata_updates.push(swap.apply(&mut table_meta)?);
+                }
                 if let Some(new_schema) = commit_info.schema.clone() {
                     let schema_id = new_schema.schema_id();
                     let should_add_schema = !table_meta
@@ -1483,6 +1629,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                     }
                                     None => true,
                                 };
+                                drop(turn);
                                 if !attempts.retry().await {
                                     return Err(if outcome_unknown {
                                         commit_state_unknown_error(
@@ -1543,6 +1690,7 @@ impl ExecutionPlan for IcebergCommitExec {
                             Ok(()) => {}
                             Err(error) if is_catalog_conflict(&error) => {
                                 log::warn!("Iceberg metadata location update conflict: {error}");
+                                drop(turn);
                                 if !attempts.retry().await {
                                     return Err(commit_conflict_error(attempts));
                                 }
@@ -1594,6 +1742,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         existing_for_next,
                         attempts.failed() + 2
                     );
+                    drop(turn);
                     if !attempts.retry().await {
                         return Err(commit_conflict_error(attempts));
                     }
@@ -1654,6 +1803,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 .with_replaced_delete_file_paths(replaced_delete_file_paths.clone())
                 .with_partition_specs(table_meta.partition_specs.clone())
                 .with_row_lineage_start_row_id(row_lineage_start_row_id)
+                .with_added_data_sequence_number(added_data_sequence_number)
                 .mark_dynamic_partition_overwrite(dynamic_partition_overwrite)
                 .with_base_main_reference(table_meta.refs.get(MAIN_BRANCH))
                 .with_table_properties(&table_meta.properties)
@@ -1761,6 +1911,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                 }
                                 None => true,
                             };
+                            drop(turn);
                             if !attempts.retry().await {
                                 return Err(if outcome_unknown {
                                     commit_state_unknown_error(
@@ -1808,6 +1959,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     MetadataWriteOutcome::Conflict => {
                         statement.publication_did_not_happen();
                         prepared_snapshot.cleanup(&mut statement).await;
+                        drop(turn);
                         if !attempts.retry().await {
                             return Err(commit_conflict_error(attempts));
                         }
@@ -1855,6 +2007,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                     prepared_metadata.discard(&store_ctx).await;
                                     statement.publication_did_not_happen();
                                     prepared_snapshot.cleanup(&mut statement).await;
+                                    drop(turn);
                                     if !attempts.retry().await {
                                         return Err(commit_conflict_error(attempts));
                                     }
@@ -1906,6 +2059,9 @@ impl ExecutionPlan for IcebergCommitExec {
                     {
                         jobs.runner().written(written);
                     }
+                    if let Some(observed) = observed.filter(|_| statement.published()) {
+                        observed.notify(&context, &table_url, snapshot_update_kind);
+                    }
                 }
                 Err(_) => statement.abandon().await,
             }
@@ -1945,6 +2101,53 @@ fn written_files(store: &StoreContext, table_url: &Url, files: &[DataFile]) -> V
             })
         })
         .collect()
+}
+
+/// What the observers of the server's commits are told of a commit, once it is in the table.
+struct ObservedCommit {
+    table: Option<Vec<String>>,
+    added_data_files: u64,
+    added_data_bytes: u64,
+    added_delete_files: u64,
+}
+
+impl ObservedCommit {
+    fn new(
+        table: Option<&LakehouseExecutionContext>,
+        data_files: &[DataFile],
+        delete_files: &[DataFile],
+    ) -> Self {
+        Self {
+            table: table.map(|context| context.catalog_table().to_vec()),
+            added_data_files: data_files.len() as u64,
+            added_data_bytes: data_files
+                .iter()
+                .map(|file| file.file_size_in_bytes())
+                .sum(),
+            added_delete_files: delete_files.len() as u64,
+        }
+    }
+
+    fn notify(&self, context: &TaskContext, table_url: &Url, kind: SnapshotUpdateKind) {
+        let session_id = context.session_id();
+        let table = self
+            .table
+            .as_deref()
+            .map(|table| qualified(context.session_config(), table));
+        let commit = TableCommit {
+            table: table.as_deref(),
+            location: table_url.as_str(),
+            kind: match kind {
+                SnapshotUpdateKind::RewriteDataFiles => TableCommitKind::Rewrite,
+                _ => TableCommitKind::Write,
+            },
+            added_data_files: self.added_data_files,
+            added_data_bytes: self.added_data_bytes,
+            added_delete_files: self.added_delete_files,
+            session_id: session_id.as_str(),
+        };
+        CommitObservers::notify(context.session_config(), &commit);
+    }
 }
 
 /// What a commit added, and the time it took once the writers finished.

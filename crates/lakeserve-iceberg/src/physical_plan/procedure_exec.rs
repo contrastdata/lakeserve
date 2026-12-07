@@ -11,8 +11,11 @@ use datafusion_common::{Result, exec_err, internal_err};
 use lakeserve_physical_plan::lake_procedure::prepare_lake_procedure_execution;
 use lakeserve_source::lakeprocedure::{LakeProcedureAccess, LakeProcedureCall};
 
+use crate::commit_observer::{CommitObservers, TableCommit, TableCommitKind, qualified};
 use crate::procedure::table::ProcedureTable;
-use crate::procedure::{ProcedureInput, commit_table_stats, execute_iceberg_procedure};
+use crate::procedure::{
+    ProcedureInput, commit_table_stats, execute_iceberg_procedure, rewrite_data_files_output,
+};
 
 /// Provider-owned leaf implementation of Iceberg procedures.
 ///
@@ -184,9 +187,7 @@ impl IcebergProcedureExec {
                     .invocation
                     .procedure
                     .name
-                    .eq_ignore_ascii_case(match plan {
-                        ProcedureInput::ComputeTableStats(_) => "compute_table_stats",
-                    }) => {}
+                    .eq_ignore_ascii_case(plan.procedure()) => {}
             (LakeProcedureAccess::MetadataCommit, Some(_), _, _) => {
                 return internal_err!(
                     "Iceberg metadata commit must reacquire its table at execution time"
@@ -312,25 +313,61 @@ impl ExecutionPlan for IcebergProcedureExec {
                 }
             };
             table.validate_for_call(&call)?;
-            if let Some(ProcedureInput::ComputeTableStats(plan)) = &input_plan {
-                let input = input.ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "compute_table_stats is missing its sketch input".to_string(),
+            // The commit of a rewrite of data files tells the server's observers itself.
+            let observed = (!matches!(input_plan, Some(ProcedureInput::RewriteDataFiles(_))))
+                .then(|| table.observed_commit(&call))
+                .flatten();
+            let result = async {
+                if let Some(ProcedureInput::ComputeTableStats(plan)) = &input_plan {
+                    let input = input.ok_or_else(|| {
+                        datafusion_common::DataFusionError::Internal(
+                            "compute_table_stats is missing its sketch input".to_string(),
+                        )
+                    })?;
+                    let sketches =
+                        datafusion::physical_plan::collect(input, Arc::clone(&context)).await?;
+                    return commit_table_stats(
+                        context.as_ref(),
+                        &table,
+                        plan,
+                        sketches,
+                        execution_schema,
                     )
-                })?;
-                let sketches =
+                    .await;
+                }
+                if let Some(ProcedureInput::RewriteDataFiles(output)) = &input_plan {
+                    let input = input.ok_or_else(|| {
+                        datafusion_common::DataFusionError::Internal(
+                            "rewrite_data_files is missing its rewrite input".to_string(),
+                        )
+                    })?;
                     datafusion::physical_plan::collect(input, Arc::clone(&context)).await?;
-                return commit_table_stats(
-                    context.as_ref(),
-                    &table,
-                    plan,
-                    sketches,
-                    execution_schema,
-                )
-                .await;
+                    return rewrite_data_files_output(
+                        context.as_ref(),
+                        &table,
+                        output,
+                        execution_schema,
+                    )
+                    .await;
+                }
+                execute_iceberg_procedure(context.as_ref(), table, call.invocation).await
             }
-            let batch = execute_iceberg_procedure(context.as_ref(), table, call.invocation).await?;
-            Ok(batch)
+            .await;
+            if let (Ok(_), Some((table, location))) = (&result, &observed) {
+                let session_id = context.session_id();
+                let table = qualified(context.session_config(), table);
+                let commit = TableCommit {
+                    table: Some(&table),
+                    location,
+                    kind: TableCommitKind::Metadata,
+                    added_data_files: 0,
+                    added_data_bytes: 0,
+                    added_delete_files: 0,
+                    session_id: session_id.as_str(),
+                };
+                CommitObservers::notify(context.session_config(), &commit);
+            }
+            result
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }

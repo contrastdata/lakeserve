@@ -30,8 +30,15 @@ The configuration file and `LAKESERVE_` variables override these, for example to
 catalog. `catalog.list` replaces the whole list, so name `local` in it too (see
 [how settings combine](configuration.md#how-settings-combine)).
 
-A local database does not maintain its tables. Spark can, through a Hadoop catalog on the
-warehouse directory. A table that sets `write.metadata.delete-after-commit.enabled` keeps at most
+[Buffered ingest](ingest.md) is on: `POST /v1/ingest?table=NAME` appends rows to a table
+through a journal in `ingest` under the data directory, and commits them about once a second.
+
+A local database maintains its tables in the background: it merges the small files that
+frequent writes and ingest leave and expires old snapshots, keeping 5 days of them and at most the newest
+500 per table. The files that a merge replaced stay on disk until the snapshots that read them
+expire. [Automatic table maintenance](maintenance.md) says what runs, what it costs and how to
+turn it off for the server (`LAKESERVE_MAINTENANCE__ENABLED=false`) or for one table. A table
+that sets `write.metadata.delete-after-commit.enabled` keeps at most
 `write.metadata.previous-versions-max` (100) old metadata files.
 
 ## HTTP endpoint and web UI

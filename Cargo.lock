@@ -4877,6 +4877,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakeserve-ingest"
+version = "0.2.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "crc32fast",
+ "libc",
+ "log",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "lakeserve-logical-optimizer"
 version = "0.2.0"
 dependencies = [
@@ -5184,10 +5199,13 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lakeserve-catalog",
  "lakeserve-common",
  "lakeserve-common-datafusion",
  "lakeserve-data-source",
  "lakeserve-execution",
+ "lakeserve-iceberg",
+ "lakeserve-ingest",
  "lakeserve-memory",
  "lakeserve-plan",
  "lakeserve-session",
@@ -5222,6 +5240,7 @@ dependencies = [
  "tonic-reflection",
  "tonic-types",
  "tower",
+ "url",
  "uuid",
 ]
 
