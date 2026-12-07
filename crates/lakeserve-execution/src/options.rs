@@ -236,6 +236,15 @@ config_namespace! {
         /// the rows a build keeps or `join_pruning_max_shared_bytes`, and its join builds as
         /// planned.
         pub build_once: bool, default = true
+        /// On a cluster, whether a part of a plan that it computes more than once, as a common
+        /// table expression that a query reads in several places, is evaluated once before the
+        /// rest of its query, and its rows read in place of every copy: where its scans read at
+        /// least `build_once_min_bytes` and its rows stay within `repeated_parts_max_bytes`.
+        /// One process computes such parts once as it runs them.
+        pub repeated_parts: bool, default = true
+        /// The most bytes of rows of a part that `repeated_parts` evaluates first: a part whose
+        /// rows pass it as they come is let go, and its copies run as planned.
+        pub repeated_parts_max_bytes: u64, default = 256 << 20
         /// On a cluster with `join_pruning_share_builds`, whether builds keep their rows up to the
         /// session's collected-join thresholds rather than `join_pruning_max_build_rows` and
         /// `join_pruning_max_build_bytes` alone.

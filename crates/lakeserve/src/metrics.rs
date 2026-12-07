@@ -13,7 +13,7 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use lakeserve_distributed::{JOIN_PRUNING, Placements};
+use lakeserve_distributed::{JOIN_PRUNING, Placements, REPEATED_PARTS};
 use lakeserve_execution::admission::Admission;
 use lakeserve_execution::memory_pool::ServerMemoryPool;
 use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
@@ -245,6 +245,31 @@ impl Metrics {
         }
         let pruning = &JOIN_PRUNING;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let repeated = &REPEATED_PARTS;
+        for (name, help, value) in [
+            (
+                "lakeserve_repeated_parts_evaluated_total",
+                "Parts that a query computes more than once, evaluated once first on a cluster.",
+                load(&repeated.evaluated),
+            ),
+            (
+                "lakeserve_repeated_parts_copies_replaced_total",
+                "Copies of repeated parts that read the evaluated rows in place of running.",
+                load(&repeated.copies_replaced),
+            ),
+            (
+                "lakeserve_repeated_parts_bytes_total",
+                "Bytes of the rows of repeated parts evaluated first.",
+                load(&repeated.bytes),
+            ),
+            (
+                "lakeserve_repeated_parts_let_go_total",
+                "Repeated parts evaluated first whose rows passed a cap or that failed: their copies ran as planned.",
+                load(&repeated.let_go),
+            ),
+        ] {
+            write_metric(out, "counter", name, help, value);
+        }
         for (name, help, value) in [
             (
                 "lakeserve_join_pruning_queries_total",
