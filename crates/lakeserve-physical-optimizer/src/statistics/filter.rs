@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn comparisons_with_unknown_values_take_postgres_defaults() -> Result<()> {
+    fn comparisons_with_unknown_values_take_defaults() -> Result<()> {
         let unknown = || -> Arc<dyn PhysicalExpr> {
             Arc::new(ScalarSubqueryExpr::new(
                 DataType::Int64,
@@ -489,11 +489,9 @@ mod tests {
             ))
         };
         let t0 = || -> Arc<dyn PhysicalExpr> { Arc::new(Column::new("t0", 0)) };
-        // A third of the rows, and one of the 100 values.
-        assert_eq!(
-            filtered_rows(binary(t0(), Operator::Gt, unknown()))?,
-            33_333
-        );
+        // 5% of the rows, as Oracle takes an unpeeked bind, and one of the 100 values, as
+        // PostgreSQL takes a value it doesn't know.
+        assert_eq!(filtered_rows(binary(t0(), Operator::Gt, unknown()))?, 5000);
         assert_eq!(filtered_rows(binary(unknown(), Operator::Eq, t0()))?, 1000);
         Ok(())
     }
