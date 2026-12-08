@@ -27,7 +27,7 @@ pub(crate) use reader::{reading, reading_in};
 pub(crate) use registry::ExchangeRegistry;
 #[cfg(test)]
 pub(crate) use writer::UNREAD;
-pub(crate) use writer::{ShuffleWriter, Stop};
+pub(crate) use writer::{Ended, ShuffleWriter, Stop};
 
 use crate::peers::Peers;
 use crate::runtime_filter::RuntimeFilterRegistry;

@@ -98,8 +98,10 @@ impl Stop {
 }
 
 impl ShuffleWriter {
-    /// Streams the exchange to its readers until the inputs end or `stop` stops the writer.
-    pub(crate) async fn run(self, ctx: Arc<TaskContext>, stop: Stop) -> Result<()> {
+    /// Streams the exchange to its readers until the inputs end or `stop` stops the writer; tells
+    /// whether the inputs returned all of their rows, which a writer that was stopped, or whose
+    /// readers all cancelled, did not.
+    pub(crate) async fn run(self, ctx: Arc<TaskContext>, stop: Stop) -> Result<Ended> {
         // The scans read once their joins' filters are filled, or the wait for them is over, or
         // the query ended, which stops the writer below. A filter that the producer waits for none
         // of is filled when it arrives, for the rows the scans have yet to read, while the writer
@@ -203,9 +205,10 @@ impl ShuffleWriter {
         );
         match end {
             // A stopped writer ends with its task or its query, which report the error.
-            InputsEnd::Stopped(_) => Ok(()),
+            InputsEnd::Stopped(_) => Ok(Ended::Early),
             // A writer that no worker reads has no one left to send rows to.
-            InputsEnd::Finished | InputsEnd::Unread(_) => written,
+            InputsEnd::Unread(_) => written.map(|()| Ended::Early),
+            InputsEnd::Finished => written.map(|()| Ended::Whole),
             InputsEnd::Failed(e) => written.and(Err(DataFusionError::Shared(e))),
         }
     }
@@ -287,6 +290,16 @@ fn spawn_partition_writers(
         partitions.push((buffer, queue));
     }
     (partitions, writers)
+}
+
+/// How a writer that did not fail ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// Its inputs returned all of their rows.
+    Whole,
+    /// It was stopped, or the readers of every partition cancelled, first: its stage's operators
+    /// output only some of their rows.
+    Early,
 }
 
 /// How a writer's inputs ended.

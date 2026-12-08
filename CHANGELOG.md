@@ -8,6 +8,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- On a cluster, a query no longer switches plans from one run to the next because the history
+  took a stage that stopped early for one that ran whole. A stage whose readers all cancelled, as
+  under a join that needs no more of its rows, or that was stopped, reported the rows it had
+  output by then as all of its rows: an aggregation that had read nothing yet counted as empty,
+  and the next run planned around it. Its rows are now lower bounds, as those of a stage that
+  fails are. TPC-DS q23a at SF10 on two workers alternated between 0.6 s and 2.2–3.4 s.
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on, as when it held more keys than the filter may, waited out their whole wait: they now learn
   it at once.

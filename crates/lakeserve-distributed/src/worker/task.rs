@@ -35,7 +35,7 @@ use crate::runtime_filter::{
     unfilled_scan_filters,
 };
 use crate::shared_build::decode_rows;
-use crate::shuffle::{ExchangeKey, ShuffleWriter, Stop, TaskInputs};
+use crate::shuffle::{Ended, ExchangeKey, ShuffleWriter, Stop, TaskInputs};
 
 impl Worker {
     /// The task context that every task and stage of the request's query shares, with the
@@ -409,6 +409,8 @@ fn spawn_writer(
             if outcome.is_ok() {
                 observe_builds(&report.routing_builds, &report.plan, &ctx);
             }
+            // A writer that ended early, stopped or no longer read, saw only some of its
+            // operators' rows: what they output is a lower bound, as of a stage that failed.
             if report.observe {
                 report_stage(
                     &report.coordinator,
@@ -416,7 +418,7 @@ fn spawn_writer(
                     &report.query_id,
                     report.attempt,
                     report.exchange,
-                    outcome.is_ok(),
+                    matches!(outcome, Ok(Ended::Whole)),
                 )
                 .await;
             }
