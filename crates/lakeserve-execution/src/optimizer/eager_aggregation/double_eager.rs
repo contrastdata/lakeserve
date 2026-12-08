@@ -18,10 +18,29 @@
 //! sum failing, in the multiplication, where the copies' sum would), COUNT, MIN and MAX;
 //! floating-point sums agree within rounding. It applies where, by the statistics of the inputs (see [`Cardinality`]), the join and
 //! the aggregate above it take at least [`MIN_SAVING`] times the rewrite's work.
+//!
+//! The rows of such a join depend on how many rows of each side its most frequent keys hold,
+//! which statistics may not count. Where they do not show the rewrite paying, but the join's key
+//! repeats on both sides, as their tables hold it (a many-to-many join, which a foreign key
+//! joined to the key it references is not), each side is instead pre-aggregated in each
+//! partition of its input only, as Trino pushes a partial aggregation through a join. Partial
+//! groups of a key join and multiply as its complete groups do, so the result is the same; a
+//! partial aggregation's table that outgrows the cache emits its groups, which bounds its work,
+//! and the keys that hold the most rows, which make most of the join's rows, are those it
+//! collapses most. Where the other side is itself a join, a side is pre-aggregated so only where
+//! the join is estimated to keep at least [`MIN_RETENTION`] of its rows, as DuckDB declines to
+//! pre-aggregate below a join that drops rows: join reordering takes a pre-aggregated side for
+//! one row of each key, and may join it to the other side's tables before those that select its
+//! rows, which then multiply the join's rows rather than reduce them. Such a side's count is
+//! named with [`PARTITION_COUNT_PREFIX`], by which [`PartitionPreAggregation`] finds the
+//! aggregation to plan as its partial aggregation alone, which keeps aggregating.
+//!
+//! [`PartitionPreAggregation`]: crate::optimizer::partition_pre_aggregation::PartitionPreAggregation
 
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column, DFSchema, Result};
 use datafusion::functions::expr_fn::coalesce;
 use datafusion::functions_aggregate::count::{Count, count_all};
@@ -43,6 +62,19 @@ use super::{
 
 /// How many times the work of the rewrite the join and aggregate it replaces must take.
 const MIN_SAVING: u128 = 4;
+/// The fewest rows of its table for each value of a side's key, on both sides, at which a join
+/// is taken to multiply rows: a key that its table holds in one row is the key of that table.
+const MIN_ROWS_PER_KEY: f64 = 1.5;
+/// The share of a side's rows below which its estimated groups make it collapse, where it groups
+/// by more columns than its key.
+const MAX_GROUP_SHARE: f64 = 0.9;
+/// The share of a side's rows that the join must be estimated to make for the side to be
+/// pre-aggregated in each partition, as DuckDB's `MIN_JOIN_RETENTION`.
+const MIN_RETENTION: f64 = 0.7;
+
+/// The prefix of the name of the count of a side that is pre-aggregated in each partition of its
+/// input only.
+pub(crate) const PARTITION_COUNT_PREFIX: &str = "__eager_partition_count_";
 
 /// The rows of one join input and their distinct join keys and groups, by statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,25 +133,30 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     let Some(lower_groups) = lower_groups(join, &keys, &groups) else {
         return Ok(None);
     };
-    let (Some(left), Some(right)) = (
-        side_rows(&join.left, &keys, Side::Left, &lower_groups[0]),
-        side_rows(&join.right, &keys, Side::Right, &lower_groups[1]),
-    ) else {
-        log::trace!("double eager aggregation: no estimate of the rows of a join input");
-        return Ok(None);
-    };
     // The rows the join makes by the values its keys hold most often, which uniform keys do not
     // show where a few keys hold many rows of both sides.
     let joined = Cardinality::of(aggregate.input.as_ref()).map(|joined| joined.rows);
-    let Some(pre_aggregated) = choose_sides(left, right, join.join_type, joined) else {
-        log::trace!(
-            "double eager aggregation: {left:?} joined to {right:?} into {joined:?} rows does not pay"
-        );
-        return Ok(None);
+    let estimated = match (
+        side_rows(&join.left, &keys, Side::Left, &lower_groups[0]),
+        side_rows(&join.right, &keys, Side::Right, &lower_groups[1]),
+    ) {
+        (Some(left), Some(right)) => {
+            let chosen = choose_sides(left, right, join.join_type, joined);
+            log::trace!(
+                "double eager aggregation: {left:?} joined to {right:?} into {joined:?} rows, \
+                 pre-aggregating {chosen:?}"
+            );
+            chosen
+        }
+        _ => None,
     };
-    log::trace!(
-        "double eager aggregation: {left:?} joined to {right:?}, pre-aggregating {pre_aggregated:?}"
-    );
+    let (pre_aggregated, lower) = match estimated {
+        Some(sides) => (sides, Lower::Complete),
+        None => match partition_sides(join, &keys, &lower_groups, joined) {
+            Some(sides) => (sides, Lower::Partitions),
+            None => return Ok(None),
+        },
+    };
     let rewritten = build(
         join,
         &pushable,
@@ -127,6 +164,7 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         groups,
         lower_groups,
         pre_aggregated,
+        lower,
     );
     Ok(rewritten.filter(|plan| {
         plan.schema()
@@ -314,6 +352,69 @@ fn choose_sides(
         .map(|(_, sides)| sides)
 }
 
+/// Which sides of a many-to-many join to pre-aggregate in each partition of their inputs, left
+/// then right, where statistics do not show a complete pre-aggregation paying: those of a join
+/// on one key of at least [`MIN_ROWS`] rows of its inputs, which their tables hold
+/// [`MIN_ROWS_PER_KEY`] times as many rows of as values of the key on both sides, that the join,
+/// estimated to make `joined` rows, keeps [`MIN_RETENTION`] of where the other side is a join,
+/// and that group by the key alone or into fewer groups than [`MAX_GROUP_SHARE`] of their rows.
+fn partition_sides(
+    join: &Join,
+    keys: &[[Column; 2]],
+    lower_groups: &[Vec<Column>; 2],
+    joined: Option<u64>,
+) -> Option<[bool; 2]> {
+    let joined = joined? as f64;
+    let [key_columns] = keys else {
+        return None;
+    };
+    let inputs = [Cardinality::of(&join.left)?, Cardinality::of(&join.right)?];
+    if inputs[0].rows.saturating_add(inputs[1].rows) < MIN_ROWS {
+        return None;
+    }
+    let repeats = |side: usize| {
+        inputs[side]
+            .rows_per_value(&key_columns[side])
+            .is_some_and(|rows| rows >= MIN_ROWS_PER_KEY)
+    };
+    if !(repeats(0) && repeats(1)) {
+        return None;
+    }
+    let joins = [has_join(&join.left), has_join(&join.right)];
+    let collapses = |side: usize| {
+        let input = &inputs[side];
+        let rows = input.rows as f64;
+        (!joins[1 - side] || joined >= MIN_RETENTION * rows)
+            && (lower_groups[side].len() == 1
+                || input
+                    .distinct(&lower_groups[side])
+                    .is_some_and(|groups| (groups as f64) < MAX_GROUP_SHARE * rows))
+    };
+    let sides = [collapses(0), collapses(1)];
+    log::trace!(
+        "double eager aggregation: a many-to-many join of {} and {} rows, pre-aggregating \
+         {sides:?} in each partition",
+        inputs[0].rows,
+        inputs[1].rows
+    );
+    sides.contains(&true).then_some(sides)
+}
+
+/// Whether `plan` joins tables.
+fn has_join(plan: &LogicalPlan) -> bool {
+    plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(_))))
+        .unwrap_or(true)
+}
+
+/// How a side is pre-aggregated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lower {
+    /// Into a row for each group.
+    Complete,
+    /// In each partition of its input, into a row for each group of the partition at most.
+    Partitions,
+}
+
 /// The rewritten plan, if each step builds: not, for instance, where an input has a column named
 /// like a partial.
 fn build(
@@ -323,13 +424,15 @@ fn build(
     groups: Vec<Column>,
     lower_groups: [Vec<Column>; 2],
     pre_aggregated: [bool; 2],
+    lower: Lower,
 ) -> Option<LogicalPlan> {
     let mut inputs = [Arc::clone(&join.left), Arc::clone(&join.right)];
     for (side, lower_groups) in [Side::Left, Side::Right].into_iter().zip(lower_groups) {
         if pre_aggregated[side.index()] {
             let input = Arc::clone(&inputs[side.index()]);
-            let lower = pre_aggregate(input, side, lower_groups, pushable, measures)?;
-            inputs[side.index()] = Arc::new(lower);
+            let pre_aggregated =
+                pre_aggregate(input, side, lower_groups, pushable, measures, lower)?;
+            inputs[side.index()] = Arc::new(pre_aggregated);
         }
     }
     let [left, right] = inputs;
@@ -350,7 +453,7 @@ fn build(
     // for one row of the other side each.
     let count = |side: Side| {
         pre_aggregated[side.index()].then(|| {
-            let count = Expr::Column(Column::from_name(count_name(side)));
+            let count = Expr::Column(Column::from_name(count_name(side, lower)));
             if padded(side, join.join_type) {
                 coalesce(vec![count, lit(1i64)])
             } else {
@@ -399,6 +502,7 @@ fn pre_aggregate(
     groups: Vec<Column>,
     pushable: &[Pushable<'_>],
     measures: &[Measure],
+    lower: Lower,
 ) -> Option<LogicalPlan> {
     let mut partials = vec![];
     for (i, (p, measure)) in pushable.iter().zip(measures).enumerate() {
@@ -408,7 +512,7 @@ fn pre_aggregate(
     }
     // `count_all` names its count already: one alias, which the rewrite of the aggregate takes
     // again where this side is itself a join.
-    partials.push(count_all().unalias().alias(count_name(side)));
+    partials.push(count_all().unalias().alias(count_name(side, lower)));
     let lower = Aggregate::try_new(
         input,
         groups.into_iter().map(Expr::Column).collect(),
@@ -421,8 +525,11 @@ fn partial_name(i: usize) -> String {
     format!("__eager_partial_{i}")
 }
 
-fn count_name(side: Side) -> String {
-    format!("__eager_count_{}", side.index())
+fn count_name(side: Side, lower: Lower) -> String {
+    match lower {
+        Lower::Complete => format!("__eager_count_{}", side.index()),
+        Lower::Partitions => format!("{PARTITION_COUNT_PREFIX}{}", side.index()),
+    }
 }
 
 /// Whether a join of `join_type` pads `side` with nulls where the other side has no match.
@@ -526,13 +633,15 @@ mod tests {
     use datafusion::execution::SessionStateBuilder;
     use datafusion::functions_aggregate::expr_fn::{avg, count, max, min, sum};
     use datafusion::logical_expr::{TableType, col};
-    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
+    use datafusion::physical_plan::{ExecutionPlan, displayable};
     use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
 
     use super::*;
     use crate::optimizer::eager_aggregation::EagerAggregation;
+    use crate::optimizer::partition_pre_aggregation::PartitionPreAggregation;
     use crate::options::{LakeserveOptions, default_session_options};
 
     fn side(rows: u64, keys: u64, groups: u64) -> SideRows {
@@ -704,8 +813,15 @@ mod tests {
     }
 
     /// `rows` rows of keys from 0 to 49, a tenth of them null, with group and value columns of
-    /// each type; its statistics claim `claimed_rows` rows, so that the join looks large.
-    fn table(rng: &mut StdRng, prefix: &str, rows: usize, claimed_rows: usize) -> WithStatistics {
+    /// each type; its statistics claim `claimed_rows` rows, so that the join looks large, and
+    /// `claimed_keys` distinct keys.
+    fn table(
+        rng: &mut StdRng,
+        prefix: &str,
+        rows: usize,
+        claimed_rows: usize,
+        claimed_keys: usize,
+    ) -> WithStatistics {
         let schema = Arc::new(Schema::new(vec![
             Field::new(format!("{prefix}k"), DataType::Int32, true),
             Field::new(format!("{prefix}k2"), DataType::Int32, false),
@@ -765,7 +881,7 @@ mod tests {
         ];
         // The 64-bit values are as many as the rows claimed: grouped by them, a side does not
         // collapse.
-        let distinct = [50, 3, 7, 2000, claimed_rows, rows, 400, rows];
+        let distinct = [claimed_keys, 3, 7, 2000, claimed_rows, rows, 400, rows];
         let statistics = Statistics {
             num_rows: Precision::Inexact(claimed_rows),
             total_byte_size: Precision::Absent,
@@ -794,8 +910,15 @@ mod tests {
         }
     }
 
-    /// Tables `l`, `r` and `s` in a session with eager aggregation on or off.
+    /// Tables `l`, `r` and `s` in a session with eager aggregation on or off, of 50 keys each.
     fn tables(eager: bool) -> [DataFrame; 3] {
+        tables_of_keys(eager, 0)
+    }
+
+    /// Tables `l`, `r` and `s` in a session with eager aggregation on or off, whose statistics
+    /// claim a key for each `rows_per_key` rows, or 50 keys for 0; the session plans the
+    /// aggregations pre-aggregated in each partition as servers do.
+    fn tables_of_keys(eager: bool, rows_per_key: usize) -> [DataFrame; 3] {
         let mut options = default_session_options();
         options.execution.target_partitions = 4;
         options
@@ -804,10 +927,17 @@ mod tests {
             .unwrap()
             .optimizer
             .enable_eager_aggregation = eager;
+        let mut physical_rules = PhysicalOptimizer::new().rules;
+        let distribution = physical_rules
+            .iter()
+            .position(|rule| rule.name() == "EnsureRequirements")
+            .unwrap();
+        physical_rules.insert(distribution, Arc::new(PartitionPreAggregation));
         let state = SessionStateBuilder::new()
             .with_config(SessionConfig::from(options))
             .with_default_features()
             .with_optimizer_rule(Arc::new(EagerAggregation))
+            .with_physical_optimizer_rules(physical_rules)
             .build();
         let ctx = SessionContext::new_with_state(state);
         let mut rng = StdRng::seed_from_u64(7);
@@ -817,7 +947,8 @@ mod tests {
             ("s", 1000, 500_000),
         ]
         .map(|(name, rows, claimed_rows)| {
-            let table = table(&mut rng, name, rows, claimed_rows);
+            let claimed_keys = usize::checked_div(claimed_rows, rows_per_key).unwrap_or(50);
+            let table = table(&mut rng, name, rows, claimed_rows, claimed_keys);
             ctx.read_table(Arc::new(table))
                 .unwrap()
                 .alias(name)
@@ -832,6 +963,11 @@ mod tests {
         let rewritten = plan.display_indent().to_string().contains("__eager_count");
         let batches = match df.collect().await {
             Ok(batches) => batches,
+            // A checked sum overflows in the multiplication by a count where the plan without
+            // the rewrite overflows in the addition of the copies.
+            Err(error) if error.to_string().contains("[ARITHMETIC_OVERFLOW]") => {
+                return ("error: arithmetic overflow".to_string(), rewritten);
+            }
             Err(error) => return (format!("error: {}", error.strip_backtrace()), rewritten),
         };
         let mut lines = pretty_format_batches(&batches)
@@ -1063,6 +1199,110 @@ mod tests {
             .aggregate(vec![col("lg"), col("rg")], vec![])
             .unwrap();
         assert_eq!(Cardinality::of(grouped.logical_plan()).unwrap().rows, 49);
+    }
+
+    #[test]
+    fn the_rows_of_each_key_are_those_of_its_table_multiplied_by_joins() {
+        // Two rows of each key in both tables.
+        let [l, r, s] = tables_of_keys(true, 2);
+        let lk = Column::new(Some("l"), "lk");
+        let rk = Column::new(Some("r"), "rk");
+        let per_value = |df: &DataFrame, column: &Column| {
+            Cardinality::of(df.logical_plan())
+                .unwrap()
+                .rows_per_value(column)
+        };
+        // A filter keeps some rows of each key, as many as it keeps of the others.
+        let filtered = l.clone().filter(col("lg").lt(lit(5))).unwrap();
+        assert_eq!(per_value(&filtered, &lk), Some(2.0));
+        // Each row of a side is copied for each row of the other that holds its key.
+        let joined = filtered
+            .join(r, JoinType::Inner, &["lk"], &["rk"], None)
+            .unwrap();
+        assert_eq!(per_value(&joined, &lk), Some(4.0));
+        assert_eq!(per_value(&joined, &rk), Some(4.0));
+        // Grouped by a key alone, each of its values is held once.
+        let grouped = s.aggregate(vec![col("sk")], vec![count_all()]).unwrap();
+        assert_eq!(
+            per_value(&grouped, &Column::new(Some("s"), "sk")),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn many_to_many_joins_are_pre_aggregated_in_each_partition_where_statistics_do_not_show_it_paying()
+     {
+        // Two rows of each key on both sides: a join that statistics take to make as many rows
+        // as its larger side, which a complete pre-aggregation does not pay for.
+        let [l, r, _] = tables_of_keys(true, 2);
+        let joined = l
+            .clone()
+            .join(r.clone(), JoinType::Inner, &["lk"], &["rk"], None)
+            .unwrap();
+        let plan = |df: DataFrame| {
+            df.into_optimized_plan()
+                .unwrap()
+                .display_indent()
+                .to_string()
+        };
+        let counted = plan(joined.clone().aggregate(vec![], vec![count_all()]).unwrap());
+        assert!(counted.contains("__eager_partition_count_0"), "{counted}");
+        assert!(counted.contains("__eager_partition_count_1"), "{counted}");
+        assert!(!counted.contains("__eager_count"), "{counted}");
+        // A side grouped by columns as many as its rows joins as it is.
+        let unique = plan(
+            joined
+                .clone()
+                .aggregate(vec![col("ll")], vec![count_all()])
+                .unwrap(),
+        );
+        assert!(!unique.contains("__eager_partition_count_0"), "{unique}");
+        assert!(unique.contains("__eager_partition_count_1"), "{unique}");
+        // A key that its table holds once on one side: a foreign key joined to its key.
+        let [l, r, _] = tables_of_keys(true, 1);
+        let keyed = plan(
+            l.join(r, JoinType::Inner, &["lk"], &["rk"], None)
+                .unwrap()
+                .aggregate(vec![col("lg")], vec![count_all()])
+                .unwrap(),
+        );
+        assert!(!keyed.contains("__eager"), "{keyed}");
+    }
+
+    #[tokio::test]
+    async fn pre_aggregating_in_each_partition_answers_as_the_join_does() {
+        let (on, off) = (tables_of_keys(true, 2), tables_of_keys(false, 2));
+        let mut pre_aggregated = 0;
+        for n in 0.. {
+            let Some((plain, _)) = query(&off, n) else {
+                break;
+            };
+            let (expected_rows, _) = run(plain).await;
+            let (eager, _) = query(&on, n).unwrap();
+            let logical = eager.clone().into_optimized_plan().unwrap();
+            if logical
+                .display_indent()
+                .to_string()
+                .contains(PARTITION_COUNT_PREFIX)
+            {
+                pre_aggregated += 1;
+                // Planned as partial aggregations alone, which keep aggregating.
+                let physical = eager.clone().create_physical_plan().await.unwrap();
+                let physical = displayable(physical.as_ref()).indent(true).to_string();
+                let counted = format!("as {PARTITION_COUNT_PREFIX}");
+                for line in physical.lines().filter(|line| {
+                    line.trim_start().starts_with("AggregateExec") && line.contains(&counted)
+                }) {
+                    assert!(
+                        line.contains("mode=Partial") && line.contains("keeps_aggregating=true"),
+                        "query {n}: {physical}"
+                    );
+                }
+            }
+            let (rows, _) = run(eager).await;
+            assert_eq!(rows, expected_rows, "query {n}");
+        }
+        assert!(pre_aggregated >= 10, "{pre_aggregated}");
     }
 
     #[tokio::test]
