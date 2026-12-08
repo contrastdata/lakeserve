@@ -1,7 +1,10 @@
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use datafusion::common::stats::Precision;
-use datafusion::common::{ColumnStatistics, JoinType, NullEquality, Result, Statistics};
+use datafusion::common::{
+    ColumnStatistics, JoinType, NullEquality, Result, ScalarValue, Statistics,
+};
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_expr::expressions::Column;
@@ -85,9 +88,22 @@ impl StatisticsProvider for EquiJoinStatisticsProvider {
                 };
                 let left_padded = matches!(join_type, JoinType::Right | JoinType::Full);
                 let right_padded = matches!(join_type, JoinType::Left | JoinType::Full);
-                let columns = scale_columns(left, rows, left_padded)
+                let mut columns = scale_columns(left, rows, left_padded)
                     .chain(scale_columns(right, rows, right_padded))
                     .collect::<Vec<_>>();
+                if join_type == JoinType::Inner {
+                    let width = left.column_statistics.len();
+                    for (l, r) in &keys {
+                        let (Some(li), Some(ri)) = (l.index, r.index) else {
+                            continue;
+                        };
+                        if let Some(range) = shared_range(&l.statistics, &r.statistics) {
+                            for index in [li, width + ri] {
+                                with_range(&mut columns[index], &range);
+                            }
+                        }
+                    }
+                }
                 (rows, columns)
             }
             _ => {
@@ -113,25 +129,24 @@ impl StatisticsProvider for EquiJoinStatisticsProvider {
                 } else {
                     semi
                 };
-                let key_indices = keys
-                    .iter()
-                    .filter_map(|(key, _)| key.index)
-                    .collect::<Vec<_>>();
-                let columns = scale_columns(outer, rows, false)
-                    .enumerate()
-                    .map(|(index, mut column)| {
-                        if key_indices.contains(&index) {
-                            column.null_count = key_null_count(
-                                &outer.column_statistics[index],
-                                outer_rows,
-                                rows,
-                                is_anti,
-                                null_equality,
-                            );
-                        }
-                        column
-                    })
-                    .collect();
+                let mut columns = scale_columns(outer, rows, false).collect::<Vec<_>>();
+                for (key, other) in &keys {
+                    let Some(index) = key.index else {
+                        continue;
+                    };
+                    columns[index].null_count = key_null_count(
+                        &outer.column_statistics[index],
+                        outer_rows,
+                        rows,
+                        is_anti,
+                        null_equality,
+                    );
+                    if !is_anti
+                        && let Some(range) = shared_range(&key.statistics, &other.statistics)
+                    {
+                        with_range(&mut columns[index], &range);
+                    }
+                }
                 (rows, columns)
             }
         };
@@ -577,6 +592,40 @@ fn scale_columns(
     })
 }
 
+/// The range of the values of two keys that a join holds equal: the values both sides' bounds
+/// allow, as Trino's estimate of an equality of two columns and Spark's join estimation narrow
+/// the joined columns to the intersection of their ranges. Where a semi join keeps the dates of
+/// the weeks of one year, their week numbers lie in that year's, not across the whole table.
+fn shared_range(a: &ColumnStatistics, b: &ColumnStatistics) -> Option<(ScalarValue, ScalarValue)> {
+    let bound = |a: &Precision<ScalarValue>, b: &Precision<ScalarValue>, keep: Ordering| match (
+        a.get_value(),
+        b.get_value(),
+    ) {
+        (Some(a), Some(b)) if a.data_type() == b.data_type() => {
+            Some(if a.partial_cmp(b)? == keep { a } else { b }.clone())
+        }
+        (Some(_), Some(_)) => None,
+        (a, b) => a.or(b).cloned(),
+    };
+    let min = bound(&a.min_value, &b.min_value, Ordering::Greater)?;
+    let max = bound(&a.max_value, &b.max_value, Ordering::Less)?;
+    (min.partial_cmp(&max)? != Ordering::Greater).then_some((min, max))
+}
+
+/// `column` with its values in `range`, of at most as many distinct values as it holds.
+fn with_range(column: &mut ColumnStatistics, (min, max): &(ScalarValue, ScalarValue)) {
+    column.min_value = Precision::Inexact(min.clone());
+    column.max_value = Precision::Inexact(max.clone());
+    if let Some(width) = Interval::try_new(min.clone(), max.clone())
+        .ok()
+        .and_then(|interval| interval.cardinality())
+    {
+        column.distinct_count = column.distinct_count.min(&Precision::Inexact(
+            usize::try_from(width).unwrap_or(usize::MAX),
+        ));
+    }
+}
+
 /// The null count of a key column of a semi or anti join's output: a semi join drops null keys
 /// unless nulls match, and an anti join keeps them.
 fn key_null_count(
@@ -624,7 +673,7 @@ mod tests {
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::stats::Precision;
-    use datafusion::common::{JoinType, NullEquality, Result, Statistics};
+    use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, Statistics};
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::PhysicalExprRef;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
@@ -832,6 +881,45 @@ mod tests {
             JoinType::LeftAnti,
         )?;
         assert_eq!(estimated_rows(&anti)?, Some(500));
+        Ok(())
+    }
+
+    #[test]
+    fn joined_keys_lie_in_the_range_both_sides_hold() -> Result<()> {
+        // Keys from 1 to 1000 joined with keys from 1 to 100 lie from 1 to 100 on both sides.
+        let statistics = |plan: &Arc<dyn ExecutionPlan>| {
+            StatisticsContext::new_with_registry(statistics_registry())
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+        };
+        let hundred = Precision::Inexact(ScalarValue::Int64(Some(100)));
+        let inner = join(
+            table("a", 5000, &[1000]),
+            table("b", 300, &[100]),
+            &[(0, 0)],
+            JoinType::Inner,
+        )?;
+        let inner = statistics(&inner)?;
+        let columns = &inner.column_statistics;
+        assert_eq!(columns[0].max_value, hundred);
+        assert_eq!(columns[1].max_value, hundred);
+        assert_eq!(columns[0].distinct_count, Precision::Inexact(100));
+        let semi = join(
+            table("a", 5000, &[1000]),
+            table("b", 300, &[100]),
+            &[(0, 0)],
+            JoinType::LeftSemi,
+        )?;
+        assert_eq!(statistics(&semi)?.column_statistics[0].max_value, hundred);
+        let anti = join(
+            table("a", 5000, &[1000]),
+            table("b", 300, &[100]),
+            &[(0, 0)],
+            JoinType::LeftAnti,
+        )?;
+        assert_eq!(
+            statistics(&anti)?.column_statistics[0].max_value,
+            Precision::Inexact(ScalarValue::Int64(Some(1000)))
+        );
         Ok(())
     }
 
