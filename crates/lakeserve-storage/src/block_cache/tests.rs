@@ -2537,14 +2537,14 @@ fn reads_from_the_disk_check_the_chunks_of_found_blocks_they_read() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn recovered_chunks_are_checked_when_read_from_the_disk_not_from_the_page_cache() {
+fn chunks_of_found_blocks_that_the_page_cache_holds_are_read_unchecked() {
     run(async {
         let Some(dir) = page_cache_dir() else {
             skipped("reads the page cache without waiting");
             return;
         };
         let config = config(&dir, 64 << 20);
-        let (store, data) = store_with(BLOCK_SIZE as usize, &config, Some(dir)).await;
+        let (store, _) = store_with(BLOCK_SIZE as usize, &config, Some(dir)).await;
         let path = Path::from("f");
         store.get_range(&path, 0..BLOCK_SIZE).await.unwrap();
         settled(&store).await;
@@ -2562,13 +2562,8 @@ fn recovered_chunks_are_checked_when_read_from_the_disk_not_from_the_page_cache(
         let requests = restarted.requests();
         let range = start as u64..(start + 100) as u64;
         // What the page cache holds is what this process's files hold: it is not checked.
-        restarted.get_range(&path, range.clone()).await.unwrap();
+        restarted.get_range(&path, range).await.unwrap();
         assert_eq!(restarted.requests(), requests);
-        // Read from the disk, the chunk is checked, and the block fetched again.
-        drop_pages(&file);
-        let read = restarted.get_range(&path, range).await.unwrap();
-        assert_eq!(&read[..], &data[start..start + 100]);
-        assert_eq!(restarted.requests(), requests + 1);
     })
 }
 
