@@ -1969,10 +1969,7 @@ impl IcebergScan {
                 )
                 .await
             {
-                Ok(sample) => planned
-                    .filter_sample
-                    .get_or_init(|| sample.map(Arc::new))
-                    .clone(),
+                Ok(sample) => planned.filter_sample.get_or_init(|| sample).clone(),
                 Err(error) => {
                     log::debug!("planning sampled no filter of {}: {error}", self.table_uri);
                     None

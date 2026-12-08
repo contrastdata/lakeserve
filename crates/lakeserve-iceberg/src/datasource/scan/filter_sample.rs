@@ -44,7 +44,8 @@ impl IcebergScan {
     /// more rows than the session's `filter_sample_max_rows` and have no deletes: planning runs
     /// the filtered scan, of those columns and the filters', on a copy of the scan, which reads
     /// through `readers`, the scan's own, so that the query finds in their cache what planning
-    /// read.
+    /// read. The metadata cache holds the sample for later scans of the snapshot with the same
+    /// filters and columns.
     pub(super) async fn filter_sample(
         &self,
         session: &dyn Session,
@@ -52,7 +53,7 @@ impl IcebergScan {
         url: ObjectStoreUrl,
         readers: Arc<dyn ParquetFileReaderFactory>,
         projection: Option<Vec<usize>>,
-    ) -> Result<Option<FilterSample>> {
+    ) -> Result<Option<Arc<FilterSample>>> {
         let Some(filter) = conjunction(planned.pushdown_filters.iter().cloned()) else {
             return Ok(None);
         };
@@ -63,7 +64,7 @@ impl IcebergScan {
             return Ok(None);
         }
         let filter_columns = filter.column_refs();
-        let projection = projection
+        let mut projection = projection
             .unwrap_or_else(|| (0..self.arrow_schema.fields().len()).collect())
             .into_iter()
             .filter(|&index| {
@@ -74,6 +75,28 @@ impl IcebergScan {
                         .any(|column| column.name == *field.name())
             })
             .collect::<Vec<_>>();
+        // The scan's projection can list the columns in any order; the sample finds them by name.
+        projection.sort_unstable();
+        // A snapshot's files never change: a filter that planning ran on them keeps the same rows.
+        let cache = self.metadata_cache(session).ok();
+        let key = self.snapshot.as_ref().map(|snapshot| {
+            let columns = projection
+                .iter()
+                .map(|&index| self.arrow_schema.field(index).name().as_str())
+                .collect::<Vec<_>>();
+            format!(
+                "{}@{}:{:?}:{:?}:{columns:?}",
+                self.table_uri,
+                snapshot.snapshot_id(),
+                planned.filters,
+                planned.pushdown_filters,
+            )
+        });
+        if let (Some(cache), Some(key)) = (&cache, &key)
+            && let Some(sample) = cache.filter_sample(key)
+        {
+            return Ok(Some(sample));
+        }
         let source = self.build_parquet_source(session, planned.nan_free, readers);
         let config = FileScanConfigBuilder::new(url, source)
             .with_file_groups(Self::create_file_groups(
@@ -92,6 +115,10 @@ impl IcebergScan {
         while let Some(batch) = batches.try_next().await? {
             sampler.push(&batch)?;
         }
-        Ok(Some(sampler.finish(&predicate, table_rows)?))
+        let sample = Arc::new(sampler.finish(&predicate, table_rows)?);
+        if let (Some(cache), Some(key)) = (cache, key) {
+            cache.insert_filter_sample(key, Arc::clone(&sample));
+        }
+        Ok(Some(sample))
     }
 }
