@@ -542,7 +542,7 @@ async fn workers_read_whole_bucket_groups_of_every_scan_of_a_join() {
     let Some(StagePlan::Leaf { plan, partitioned }) = planner.stage_plan(&join).unwrap() else {
         panic!("a join of bucket groups is a leaf stage");
     };
-    let assignments = planner.place_leaf(&partitioned);
+    let assignments = planner.place_leaf(&partitioned, false);
     assert!(assignments.len() > 1, "the groups spread over the workers");
     let mut placed = vec![0; 8];
     for assignment in assignments {
@@ -976,7 +976,7 @@ async fn an_inner_join_splits_its_larger_side_between_the_workers() {
     };
     let split: Vec<usize> = partitioned.iter().map(|scan| scan.node).collect();
     assert_eq!(split, [fact_id]);
-    assert!(planner.place_leaf(partitioned).len() > 1);
+    assert!(planner.place_leaf(partitioned, false).len() > 1);
 }
 
 /// A join that keeps its build side's rows has no other placement in a stage than splitting its

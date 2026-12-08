@@ -149,7 +149,7 @@ async fn writing_stages_scan_in_a_partition_per_core() {
         let Some(StagePlan::Leaf { plan, partitioned }) = planner.stage_plan(stage).unwrap() else {
             panic!("a scan of files is a leaf stage");
         };
-        let assignments = planner.place_leaf(&partitioned);
+        let assignments = planner.place_leaf(&partitioned, false);
         assert_eq!(assignments.len(), 2);
         for assignment in assignments {
             let cores = workers[assignment.worker].cores as usize;

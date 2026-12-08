@@ -48,6 +48,12 @@ message WorkerRouting {
   repeated CachedBuild builds = 2;
   // The worker's query memory; absent if it has no budget, or the worker does not say.
   WorkerMemory memory = 3;
+  // The share of the worker's CPU time that was busy, in thousandths, averaged over about two
+  // seconds: the host's CPU, or the cgroup quota that limits the worker. Absent where the worker
+  // cannot read it.
+  optional uint32 cpu_busy_permille = 4;
+  // The share of the same CPU time that the worker's own process used, as cpu_busy_permille.
+  optional uint32 process_busy_permille = 5;
 }
 
 // A worker's query memory. `free` and `room` count what the worker holds beyond what its
