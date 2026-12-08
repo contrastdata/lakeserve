@@ -99,7 +99,9 @@ impl Stop {
 
 impl ShuffleWriter {
     /// Streams the exchange to its readers until the inputs end or `stop` stops the writer.
-    pub(crate) async fn run(self, ctx: Arc<TaskContext>, stop: Stop) -> Result<()> {
+    /// Returns whether the inputs ran to their end: those of a writer that was stopped, or that
+    /// no worker reads any more, returned only some of their rows, or none.
+    pub(crate) async fn run(self, ctx: Arc<TaskContext>, stop: Stop) -> Result<bool> {
         // The scans read once their joins' filters are filled, or the wait for them is over, or
         // the query ended, which stops the writer below. A filter that the producer waits for none
         // of is filled when it arrives, for the rows the scans have yet to read, while the writer
@@ -202,10 +204,11 @@ impl ShuffleWriter {
             metrics.clone_inner().aggregate_by_name()
         );
         match end {
+            InputsEnd::Finished => written.map(|()| true),
             // A stopped writer ends with its task or its query, which report the error.
-            InputsEnd::Stopped(_) => Ok(()),
+            InputsEnd::Stopped(_) => Ok(false),
             // A writer that no worker reads has no one left to send rows to.
-            InputsEnd::Finished | InputsEnd::Unread(_) => written,
+            InputsEnd::Unread(_) => written.map(|()| false),
             InputsEnd::Failed(e) => written.and(Err(DataFusionError::Shared(e))),
         }
     }
