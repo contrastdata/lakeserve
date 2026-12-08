@@ -280,12 +280,14 @@ pub(crate) fn relation_group_domain(
 }
 
 /// The groups of an aggregation of `input`, whose rows have `statistics`, by its input columns
-/// `columns`, if counts of groups of the columns of a table that some of them were read from bound
-/// them: the product of the columns' distinct values, as DataFusion takes it, with each such
-/// table's columns taking instead the estimate of their combinations, thinned as a filter of the
-/// table's rows thins a column's distinct values, and at most the product of their own. `nulls`
-/// counts a null of a column as one more value, as DataFusion's estimate of keys that are columns
-/// counts it.
+/// `columns`, if the tables that some of them were read from bound them: the product of the
+/// columns' distinct values, as DataFusion takes it, with each table's columns taking instead at
+/// most as many combinations as the table has rows, as PostgreSQL's `estimate_num_groups` clamps
+/// the product of each relation's columns, or the estimate of their combinations from counts of
+/// groups of its columns. Fewer rows than the table's thin the combinations as a filter of the
+/// table's rows thins a column's distinct values, and more, which can only repeat the table's
+/// rows, reach those that the rows of a join referencing them draw (see [`repeated_groups`]). `nulls` counts a null of a column
+/// as one more value, as DataFusion's estimate of keys that are columns counts it.
 pub(crate) fn grouped_columns_estimate(
     input: &Arc<dyn ExecutionPlan>,
     statistics: &Statistics,
@@ -299,49 +301,77 @@ pub(crate) fn grouped_columns_estimate(
         Some(distinct.saturating_add(usize::from(null)).max(1))
     };
     let mut product = 1usize;
-    let mut tables: Vec<(Table, usize)> = vec![];
+    // Each table read, with the counts of groups of its columns if its scan has them, and the
+    // product of its columns' distinct values.
+    let mut tables: Vec<(&Arc<dyn ExecutionPlan>, Option<Table>, usize)> = vec![];
     for &index in columns {
         let Some(own) = factor(index) else {
             return Ok(None);
         };
-        let Some((found, name, distinct)) = Table::of(input, index)? else {
+        let Some((leaf, _)) = base_column(input, index) else {
             product = product.saturating_mul(own);
             continue;
         };
-        match tables
-            .iter_mut()
-            .find(|(table, _)| Arc::ptr_eq(table.leaf, found.leaf))
-        {
-            Some((table, factors)) => {
-                table.columns.push((name, distinct));
-                *factors = factors.saturating_mul(own);
-            }
+        let position = match tables.iter().position(|(read, ..)| Arc::ptr_eq(read, leaf)) {
+            Some(position) => position,
             None => {
-                let mut found = found;
-                found.columns.push((name, distinct));
-                tables.push((found, own));
+                tables.push((leaf, None, 1));
+                tables.len() - 1
             }
+        };
+        let (_, counted, factors) = &mut tables[position];
+        *factors = factors.saturating_mul(own);
+        if let Some((found, name, distinct)) = Table::of(input, index)? {
+            counted.get_or_insert(found).columns.push((name, distinct));
         }
     }
     let rows = statistics.num_rows.get_value().copied();
     let mut estimated = false;
-    for (table, factors) in tables {
-        let table_rows = table.rows();
-        let columns = TableColumns::new(table.statistics, table.columns);
-        let Some(groups) = columns.estimate(table_rows, GroupUse::Aggregate) else {
+    for (leaf, counted, factors) in tables {
+        let table_rows = match &counted {
+            Some(table) => Some(table.rows()),
+            None => table_statistics(leaf)?.num_rows.get_value().copied(),
+        };
+        let Some(table_rows) = table_rows.filter(|&table_rows| table_rows > 0) else {
             product = product.saturating_mul(factors);
             continue;
+        };
+        let counted = counted.and_then(|table| {
+            TableColumns::new(table.statistics, table.columns)
+                .estimate(table_rows, GroupUse::Aggregate)
+        });
+        let groups = match counted {
+            Some(groups) => groups,
+            None if factors > table_rows => table_rows,
+            None => {
+                product = product.saturating_mul(factors);
+                continue;
+            }
         };
         let groups = match rows {
             Some(rows) if rows < table_rows => {
                 ndv_after_selectivity(groups, table_rows, rows as f64 / table_rows as f64)
             }
+            Some(rows) if rows > table_rows => repeated_groups(groups, rows),
             _ => groups,
         };
         product = product.saturating_mul(groups.min(factors).max(1));
         estimated = true;
     }
     Ok(estimated.then_some(product))
+}
+
+/// The combinations, of `groups`, that `rows` rows of a join reach when each row takes one of
+/// them at random, as the rows of a larger table referencing a table's rows do: a combination is
+/// missed with probability `(1 - 1/groups)^rows` (Cardenas, "Analysis and performance of inverted
+/// data base structures", CACM 1975). The rows of one year of sales of a few lines per customer
+/// reach fewer of the customers than those of a year of many.
+fn repeated_groups(groups: usize, rows: usize) -> usize {
+    if groups <= 1 {
+        return groups;
+    }
+    let missed = (rows as f64 * (-1.0 / groups as f64).ln_1p()).exp();
+    ((groups as f64 * (1.0 - missed)).round() as usize).clamp(1, groups)
 }
 
 #[cfg(test)]
@@ -628,6 +658,56 @@ mod plan_tests {
         let thinned = ndv_after_selectivity(4000, 60_000, kept as f64 / 60_000.0);
         assert!(thinned < kept, "{thinned} {kept}");
         assert_eq!(rows(&aggregate(filter)?)?, Some(thinned));
+        Ok(())
+    }
+
+    /// The groups of `sales` rows of sales of 1000 customers joined with the customers, by the
+    /// input columns `columns`: a customer's key and two names are 0 to 2, the sale's year 4.
+    fn customer_groups(sales: usize, columns: &[usize]) -> Result<Option<usize>> {
+        let customer = table("c", 1000, &[1000, 300, 400]);
+        let sales = table("s", sales, &[1000, 5]);
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            Arc::clone(&customer),
+            Arc::clone(&sales),
+            vec![(column(&customer, 0), column(&sales, 0))],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let schema = join.schema();
+        let group = PhysicalGroupBy::new_single(
+            columns
+                .iter()
+                .map(|&index| (column(&join, index), schema.field(index).name().clone()))
+                .collect(),
+        );
+        let aggregate: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            group,
+            vec![],
+            vec![],
+            join,
+            schema,
+        )?);
+        rows(&aggregate)
+    }
+
+    #[test]
+    fn aggregations_by_columns_of_a_table_have_at_most_its_rows() -> Result<()> {
+        // The customer's columns hold at most its 1000 rows of combinations, not the product of
+        // their distinct values, and the year multiplies them.
+        assert_eq!(customer_groups(100_000, &[0, 1, 2, 4])?, Some(5000));
+        Ok(())
+    }
+
+    #[test]
+    fn rows_repeating_a_table_reach_fewer_of_its_rows_the_fewer_they_are() -> Result<()> {
+        // 2000 sales miss a customer with probability (1 - 1/1000)^2000, 100,000 almost never.
+        assert_eq!(customer_groups(2000, &[0, 1, 2])?, Some(865));
+        assert_eq!(customer_groups(100_000, &[0, 1, 2])?, Some(1000));
         Ok(())
     }
 
