@@ -30,7 +30,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, Result};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource};
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, KeySetExpr};
 use datafusion::physical_expr::utils::split_conjunction;
@@ -53,7 +53,7 @@ use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceCh
 use datafusion::prelude::SessionConfig;
 use lakeserve_common::storage_credentials::is_scoped_scheme;
 use lakeserve_common_datafusion::fingerprint::query_fingerprints;
-use lakeserve_common_datafusion::scan::{StatisticsForBounds, parquet_scan};
+use lakeserve_common_datafusion::scan::{parquet_scan, without_statistics_bounds};
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::{Classification, PlacementClass, Role};
 use lakeserve_common_datafusion::utils::plan::node_id;
@@ -423,6 +423,19 @@ pub(crate) fn distribute(
     plan: Arc<dyn ExecutionPlan>,
     session: &SessionConfig,
 ) -> Result<Distributed> {
+    let summaries = session.options().optimizer.hash_join_key_summary_pushdown;
+    distribute_summarizing(cluster, plan, session, summaries)
+}
+
+/// As [`distribute`], with runtime filters that carry summaries of their keys only if
+/// `summaries`: the session's `datafusion.optimizer.hash_join_key_summary_pushdown` as the
+/// query was planned, which the workers' own joins may do without.
+pub(crate) fn distribute_summarizing(
+    cluster: &Cluster,
+    plan: Arc<dyn ExecutionPlan>,
+    session: &SessionConfig,
+    summaries: bool,
+) -> Result<Distributed> {
     let config = session.options().as_ref();
     let workers = compatible_workers(cluster);
     if workers.is_empty() {
@@ -452,6 +465,7 @@ pub(crate) fn distribute(
                 .unwrap_or_else(|| Arc::new(query_fingerprints(config)))
         });
     let mut planner = StagePlanner::new(query, &workers, options);
+    planner.summaries = summaries;
     planner.reuse = fingerprints.as_deref();
     planner.build_session =
         (reuse.enabled && reuse.join_builds != JoinBuildReuse::Off && !reuse.verify)
@@ -589,35 +603,10 @@ pub(crate) fn without_key_summary_scans(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|node| {
-        let Some((config, source)) = parquet_scan(&node) else {
-            return Ok(Transformed::no(node));
-        };
-        if !source.statistics_bounds() {
-            return Ok(Transformed::no(node));
-        }
-        let groups = config
-            .file_groups
-            .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .map(|unit| {
-                        let mut unit = unit.clone();
-                        if unit.extensions.get::<StatisticsForBounds>().is_some() {
-                            unit.statistics = None;
-                        }
-                        unit
-                    })
-                    .collect()
-            })
-            .collect();
-        let config = FileScanConfigBuilder::from(config.clone())
-            .with_source(Arc::new(source.clone().with_statistics_bounds(false)))
-            .with_file_groups(groups)
-            .build();
-        Ok(Transformed::yes(
-            DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
-        ))
+        Ok(match without_statistics_bounds(&node) {
+            Some(scan) => Transformed::yes(scan),
+            None => Transformed::no(node),
+        })
     })
     .map(|transformed| transformed.data)
 }
@@ -816,6 +805,9 @@ struct StagePlanner<'a> {
     /// The runtime filters forwarded so far ([`StagePlanner::forward_targets`]): the exchange
     /// node whose producers wait, and the nodes under the build side of the join they wait for.
     forwarded_waits: RefCell<Vec<(usize, Arc<HashSet<usize>>)>>,
+    /// Whether runtime filters may carry summaries of their keys: the session's
+    /// `datafusion.optimizer.hash_join_key_summary_pushdown` as the query was planned.
+    summaries: bool,
 }
 
 /// A plan with its unions' branches exchanged, and that plan as cut.
@@ -848,6 +840,7 @@ impl<'a> StagePlanner<'a> {
             refusal: RefCell::new(None),
             stage_union_branches: false,
             forwarded_waits: RefCell::new(vec![]),
+            summaries: true,
         }
     }
 

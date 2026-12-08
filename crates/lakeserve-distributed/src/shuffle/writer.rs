@@ -103,9 +103,9 @@ impl ShuffleWriter {
     /// no worker reads any more, returned only some of their rows, or none.
     pub(crate) async fn run(self, ctx: Arc<TaskContext>, stop: Stop) -> Result<bool> {
         // The scans read once their joins' filters are filled, or the wait for them is over, or
-        // the query ended, which stops the writer below. A filter that the producer waits for none
-        // of is filled when it arrives, for the rows the scans have yet to read, while the writer
-        // runs.
+        // the query ended, which stops the writer below. A filter still missing then, or that the
+        // producer waits for none of, is filled when it arrives, for the rows the scans have yet
+        // to read, while the writer runs.
         let settled = futures::future::join_all(self.scan_filters.iter().map(ScanFilter::settle));
         let query = stop.query.clone();
         let exchange = self.key.exchange;

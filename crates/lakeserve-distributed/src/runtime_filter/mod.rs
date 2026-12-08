@@ -9,7 +9,7 @@ mod registry;
 mod scan;
 
 pub(crate) use bloom::{contains_by_owner, drop_unmatched};
-pub(crate) use build::{attach_filter_builds, unread_filter_parts};
+pub(crate) use build::{SUMMARY_ROWS, attach_filter_builds, unread_filter_parts};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{JoinType, Result};
 use datafusion::physical_expr::PhysicalExprRef;

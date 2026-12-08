@@ -291,6 +291,10 @@ message RuntimeFilterBuild {
   // The producers apply the filter in their scans (`RuntimeFilterUse.scan_filter`), which test
   // the summaries of its keys against their row groups: the build summarizes its keys.
   bool summarize = 10;
+  // The narrowest gap between keys that the summaries of each key column leave out, as the
+  // join's `key_summary_min_gaps`: the values the narrowest page of the probe side's scans
+  // spans. None (or 0) for none.
+  repeated uint64 summary_min_gaps = 11;
 }
 
 // A runtime filter the producers of `exchange` apply once the parts of all its `owners` have
@@ -314,6 +318,10 @@ message RuntimeFilterUse {
   // The partitions of `exchange`, by which such a producer finds the owner of a partitioned
   // join's part that holds a row's keys; 0 for those of the producer's own exchange.
   uint32 partitions = 8;
+  // Whether the scans still apply a filter that arrives after `scan_wait_ms`, to the files and
+  // rows they have yet to read: one that carries summaries of its keys, or that no writer
+  // applies. A filter the producer waits for none of is always applied as it arrives.
+  bool apply_late = 9;
 }
 
 // One owner's part of a runtime filter: a Bloom filter of the build keys it read.
@@ -334,6 +342,10 @@ message RuntimeFilterPart {
   // The owner gave up on its part, as when it held more keys than the filter may: the filter
   // will not be complete, and the producers waiting for it stop. No words.
   bool abandoned = 11;
+  // The summaries of the owner's keys, one per key column (empty bytes for a column it did not
+  // summarize), as `KeySummary::to_bytes` writes them: in chunk 0 of a filter whose build
+  // summarizes its keys (`RuntimeFilterBuild.summarize`), none otherwise.
+  repeated bytes summaries = 12;
 }
 
 message ShuffleStage {

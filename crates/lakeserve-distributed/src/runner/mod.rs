@@ -75,8 +75,8 @@ use crate::gather::GatherExec;
 use crate::history::observed;
 use crate::options::reduce_before_shuffles;
 use crate::planner::{
-    Distributed, Effects, Reason, distribute, effects, touched_by_join_pruning,
-    without_key_summary_scans,
+    Distributed, Effects, Reason, distribute, distribute_summarizing, effects,
+    touched_by_join_pruning, without_key_summary_scans,
 };
 use crate::priority::QueryPriority;
 use crate::query::QueryEnd;
@@ -871,7 +871,9 @@ async fn place(
     };
     // On workers the summaries of join keys prune only where join pruning put a join beside the
     // scan its filter reaches, or prunes a scan itself: elsewhere the join and the scan are in
-    // different stages, and the summaries and the bounds they need cost without pruning.
+    // different stages, and the summaries and the bounds they need cost without pruning. Runtime
+    // filters summarize the keys for the scans of other stages themselves.
+    let summaries = options.optimizer.hash_join_key_summary_pushdown;
     let worker_plan = if follows
         && options.optimizer.hash_join_key_summary_pushdown
         && !touched_by_join_pruning(&plan, rows_inline_max)?
@@ -881,7 +883,7 @@ async fn place(
     } else {
         Arc::clone(&plan)
     };
-    let why = match distribute(cluster, worker_plan, &session)? {
+    let why = match distribute_summarizing(cluster, worker_plan, &session, summaries)? {
         Distributed::Unplaced(why, detail) => {
             if let Some(detail) = detail {
                 log::debug!("no part of a query runs on the workers: {detail}");

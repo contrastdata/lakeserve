@@ -50,6 +50,7 @@ mod explicit_repartition;
 mod filter_pushdown;
 mod input_file_name;
 mod join_reorder;
+mod key_summaries;
 mod mixed_numeric;
 mod narrow_partitioning;
 mod offset;

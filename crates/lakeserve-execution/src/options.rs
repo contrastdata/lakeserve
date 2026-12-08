@@ -154,8 +154,8 @@ config_namespace! {
         /// whose build side reads no exchange and at most `runtime_filter_scan_max_rows` rows:
         /// with it, its scans prune row groups by the build's keys and skip the rows that cannot
         /// match while they decode, as a scan under the join in one process does; without it by
-        /// then, they read every row and the writer drops what the filter rules out. 0 leaves
-        /// scans unfiltered.
+        /// then, they apply it as it arrives, to the rows and files they have yet to read. 0
+        /// leaves scans unfiltered.
         pub runtime_filter_scan_wait_ms: u64, default = 500
         /// The most rows, by the statistics of its leaves' files, that the build side of a
         /// collected join reads for producers to wait for its runtime filter
@@ -166,8 +166,22 @@ config_namespace! {
         /// How long producers wait, before their scans read, for the runtime filter of a
         /// partitioned join whose build side is small (`runtime_filter_scan_partitioned_max_rows`),
         /// to apply it in their scans as `runtime_filter_scan_wait_ms` does a collected join's; a
-        /// filter late by then is applied by the writer alone. 0 leaves such scans unfiltered.
+        /// filter late by then is applied as it arrives if its summaries likely rule out most of
+        /// the probe side (`runtime_filter_scan_summary_wait_ms`), else left to the writer. 0
+        /// leaves such scans unfiltered.
         pub runtime_filter_scan_partitioned_wait_ms: u64, default = 100
+        /// How long producers wait at least for a runtime filter that the waits above apply to
+        /// and whose summaries of its keys likely rule out most of the probe side: its join keeps
+        /// them only where a scan it filters has files whose bounds on the key tell them apart,
+        /// and its build is estimated at no more than a key for every four pages of the probe
+        /// side (some twenty thousand rows each), which more keys likely all hit. The scans then
+        /// skip whole files, row groups and pages before they read them, which pays for a longer
+        /// wait than a test of the rows they decode. Impala, Doris and Trino's Iceberg connector
+        /// wait about a second for their runtime filters. A build that gives up on its filter
+        /// (too many keys) ends the wait at once, and such a filter late by then is applied as it
+        /// arrives. A build estimated past the rows its workers summarize waits as one without
+        /// summaries.
+        pub runtime_filter_scan_summary_wait_ms: u64, default = 1000
         /// The most build rows, as estimated, of a partitioned join whose filter producers wait
         /// for (`runtime_filter_scan_partitioned_wait_ms`): a larger build side is built too late
         /// for the wait to pay.
@@ -317,7 +331,8 @@ config_namespace! {
         /// On a coordinator with workers, whether the summaries of join keys
         /// (`datafusion.optimizer.hash_join_key_summary_pushdown`) and the bounds their scans
         /// prune by are kept only in the queries that join pruning acted on: elsewhere the joins
-        /// whose summaries would prune a scan run in a stage apart from it.
+        /// whose summaries would prune a scan run in a stage apart from it, and their runtime
+        /// filters carry summaries of their own to its scans.
         pub key_summary_follows_pruning: bool, default = true
         /// Whether join pruning also takes partitioned inner and right-semi hash joins, which
         /// then collect their evaluated build in place of partitioning it.
@@ -420,6 +435,13 @@ config_namespace! {
         /// table that it estimates a join or an aggregation on without a count of exactly them:
         /// `wanted column group: table=<location> columns=<a,b> use=<join|aggregate>`.
         pub log_wanted_column_groups: bool, default = false
+        /// The fewest data files of a scan's snapshot for which a read-only query of several
+        /// tables reads the scan's files as its plan lists them, as it reads the only scan of a
+        /// query, rather than from a list chosen at planning: the scan starts reading sooner, but
+        /// planning does not see its files, so joins do not prune them before the query runs and
+        /// what the query computes is not kept for later queries by them. 0 chooses the files of
+        /// every scan of such a query at planning.
+        pub listed_join_scan_min_files: u64, default = 0
     }
 }
 

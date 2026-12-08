@@ -4,6 +4,37 @@ What changed for people who run or query Lakeserve, newest release first. Each r
 needs action before upgrading, then what was fixed and added. Changes that only move code are not
 listed. [docs/README.md](docs/README.md#versions) says what a version number promises.
 
+## Unreleased
+
+### Fixed
+
+- On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
+  on while it still read its build side, as when it ran out of memory or held more keys than the
+  filter may, waited until the worker read its partitions to their end: they now learn it at once.
+- On a cluster, a scan whose runtime filter came later than its wait read the rest of its files
+  without it: a filter whose summaries of its keys likely rule out most of the files and row
+  groups the scan has yet to read is now applied to them as it arrives, as Impala, Doris and
+  Trino apply late filters. Any other is still left to the stage's writer, which tests each row
+  by it either way.
+
+### Faster
+
+- Hash joins prune their probe side's files, row groups and pages at run time by summaries of
+  their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
+  `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
+  where a scan its filter reaches can prune by them, and only as fine as that scan's pages, so
+  layouts whose files each span the key's whole range pay nothing, and their scans stop testing
+  their Iceberg bounds. On a cluster, runtime filters carry them to the scans of other stages, a
+  partitioned join's too, and scans wait up to
+  `lakeserve.distributed.runtime_filter_scan_summary_wait_ms` (1 s, as Impala, Doris and Trino
+  wait) for a filter that carries them when the build side is estimated small enough for them to
+  rule out most of the probe side's pages. On TPC-H SF100 `lineitem` clustered by order key, joined
+  with the orders of 100 customers, a warm query on a cluster took 61 ms instead of 326 ms; joined
+  with the orders of 10 customers, on a cluster without a disk cache, 0.31 s instead of 1.55 s and
+  3 CPU seconds instead of 71, and in one process without a disk cache and with 6 GB of memory,
+  0.54 s instead of 1.80 s. The only scan of a read-only query also leaves out the files its
+  filters rule out by their Iceberg bounds before reading their footers.
+
 ## 0.2.1 (2026-12-08)
 
 ### Before you upgrade

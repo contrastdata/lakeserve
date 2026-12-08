@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{RecordBatch, new_empty_array};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::key_summary::KeySummary;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -41,9 +41,14 @@ use crate::shuffle::{ExchangeKey, TaskInputs};
 const MEMORY_SHARE: usize = 16;
 /// Build rows whose key hashes a worker keeps exactly, sizing its filter by the distinct keys.
 const EXACT_HASHES: usize = 1 << 16;
-/// The most build rows of a local filter whose keys are summarized for scans: past it, summing
-/// them up costs more than a scan of the few row groups their bounds rule out saves.
-const SUMMARY_ROWS: usize = 1 << 20;
+/// The most build rows of a worker's part of a filter whose keys are summarized for scans: past
+/// it, summing them up costs more than a scan of the few row groups their bounds rule out saves.
+pub(crate) const SUMMARY_ROWS: usize = 1 << 20;
+/// A summary of several intervals whose gaps, beyond the narrowest gap it leaves out, hold less
+/// than this share of its range is not sent: it rules out about as little of the probe side as
+/// its least and greatest key do, which its one interval would then hold, and testing pages
+/// against it costs their page index. As the joins of one process drop such summaries.
+const MIN_GAP_SHARE: f64 = 0.1;
 
 /// Wraps the build sides of the joins in `plan` that this worker builds runtime filters from.
 /// `plan` is the task's stage (`stage` 0) or the stage producing exchange `stage`.
@@ -94,7 +99,8 @@ pub(crate) fn attach_filter_builds(
             Arc::clone(task),
             ctx.memory_pool(),
             max_bytes,
-        );
+        )
+        .with_empty_summaries(&join.left().schema());
         wrap_build_side(node, builder).map(Transformed::yes)
     })
     .map(|t| t.data)
@@ -117,7 +123,8 @@ fn wrap_build_side(
     )
 }
 
-/// The keys of a complete build side, with the summaries of a local filter's, by key column.
+/// The keys of a complete build side, with their summaries by key column if the build
+/// summarizes them.
 type Complete = (Keys, Option<Vec<Option<KeySummary>>>);
 
 /// What a worker has of a filter's keys.
@@ -131,8 +138,8 @@ enum Keys {
 
 struct Collected {
     keys: Keys,
-    /// The summaries of the keys so far, one per key column, of a local filter that a scan may
-    /// apply; `None` once a column's type has none, or past `SUMMARY_ROWS` rows.
+    /// The summaries of the keys so far, one per key column, of a filter that scans apply;
+    /// `None` once a column's type has none, or past `SUMMARY_ROWS` rows.
     summaries: Option<Vec<Option<KeySummary>>>,
     /// The rows summarized so far.
     summarized: usize,
@@ -149,8 +156,9 @@ impl Collected {
         self.reservation.free();
     }
 
-    /// Adds the summaries of a batch of `rows` rows, one per key column, to the summaries.
-    fn summarize(&mut self, rows: usize, batch: Vec<Option<KeySummary>>) {
+    /// Adds the summaries of a batch of `rows` rows, one per key column, to the summaries, which
+    /// leave out only the gaps of at least `min_gaps` values of each column.
+    fn summarize(&mut self, rows: usize, batch: Vec<Option<KeySummary>>, min_gaps: &[u128]) {
         let Some(summaries) = &mut self.summaries else {
             return;
         };
@@ -159,16 +167,32 @@ impl Collected {
             self.summaries = None;
             return;
         }
-        for (summary, batch) in summaries.iter_mut().zip(batch) {
+        for (column, (summary, batch)) in summaries.iter_mut().zip(batch).enumerate() {
             *summary = match (summary.take(), batch) {
-                (Some(summary), Some(batch)) => {
-                    KeySummary::union(&[&summary, &batch], SUMMARY_INTERVALS)
-                }
+                (Some(summary), Some(batch)) => KeySummary::union_with_min_gap(
+                    &[&summary, &batch],
+                    SUMMARY_INTERVALS,
+                    min_gap(min_gaps, column),
+                ),
+                // A build that starts without summaries takes those of its first batch.
                 (None, batch) if self.summarized == rows => batch,
                 _ => None,
             };
         }
     }
+}
+
+/// The narrowest gap between keys that the summaries of key column `column` leave out.
+fn min_gap(min_gaps: &[u128], column: usize) -> u128 {
+    min_gaps.get(column).copied().unwrap_or(0)
+}
+
+/// Whether a summary of an owner's keys is worth sending to the scans: one of no keys (the
+/// owner's part rules out every row), one interval (the least and greatest key, which the filter
+/// tests nowhere else), or intervals whose gaps hold enough of their range to rule out units of
+/// `min_gap` values, such as the probe side's pages.
+fn informative(summary: &KeySummary, min_gap: u128) -> bool {
+    summary.num_intervals() <= 1 || summary.gap_share(min_gap) >= MIN_GAP_SHARE
 }
 
 /// An exchange a filter is for.
@@ -190,9 +214,15 @@ struct RuntimeFilterBuilder {
     max_keys: usize,
     /// Set once the filter is abandoned, so that later batches are not hashed.
     abandoned: AtomicBool,
-    /// Whether the batches' keys are still summarized: for a local filter that producers apply
-    /// in their scans, until the build has more rows than `SUMMARY_ROWS` or a key column has no
-    /// summary.
+    /// Set once the producers were told that the filter will not come, so that they are told once.
+    released: AtomicBool,
+    /// The narrowest gap between keys that the summaries of each key column leave out: the
+    /// values the narrowest page of the probe side spans (see `HashJoinExec::key_summary_min_gaps`).
+    min_gaps: Vec<u128>,
+    /// Whether the batches' keys are still summarized: for a filter that producers apply in
+    /// their scans, until this worker's part of the build has more rows than `SUMMARY_ROWS` or a
+    /// key column has no summary. A partitioned join's parts each summarize the keys of their
+    /// owner's partitions, which the producers unite.
     summarizing: AtomicBool,
     targets: Vec<Target>,
     local: bool,
@@ -271,13 +301,19 @@ impl RuntimeFilterBuilder {
         let metrics = ExecutionPlanMetricsSet::new();
         let measured = BuildMetrics::new(&metrics);
         measured.max_keys.set(max_keys);
-        let summarize = build.local && builds.iter().any(|build| build.summarize);
+        let summarize = builds.iter().any(|build| build.summarize);
         let summaries = summarize.then(|| vec![None; key_exprs.len()]);
         Self {
             key_exprs,
             partitions,
             max_keys,
             abandoned: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            min_gaps: build
+                .summary_min_gaps
+                .iter()
+                .map(|&gap| u128::from(gap))
+                .collect(),
             summarizing: AtomicBool::new(summarize),
             targets,
             local: build.local,
@@ -294,6 +330,25 @@ impl RuntimeFilterBuilder {
             metrics,
             measured,
         }
+    }
+
+    /// Starts the summaries of a build that summarizes its keys from those of no keys, of the
+    /// keys' types in `schema`: an owner whose partitions hold no rows summarizes none of them,
+    /// rather than leaving the summaries of the other owners' keys without its part.
+    fn with_empty_summaries(self, schema: &Schema) -> Self {
+        {
+            let mut collected = self.collected();
+            if let Some(summaries) = &mut collected.summaries {
+                for (summary, key) in summaries.iter_mut().zip(&self.key_exprs) {
+                    *summary = key.data_type(schema).ok().and_then(|data_type| {
+                        KeySummary::try_new(&[new_empty_array(&data_type)], SUMMARY_INTERVALS)
+                            .ok()
+                            .flatten()
+                    });
+                }
+            }
+        }
+        self
     }
 
     fn collected(&self) -> MutexGuard<'_, Collected> {
@@ -314,16 +369,21 @@ impl RuntimeFilterBuilder {
             let summaries = self
                 .key_exprs
                 .iter()
-                .map(|expr| {
+                .enumerate()
+                .map(|(column, expr)| {
                     let keys = expr.evaluate(batch)?.into_array(batch.num_rows())?;
-                    Ok(KeySummary::try_new(&[keys], SUMMARY_INTERVALS)
-                        .ok()
-                        .flatten())
+                    Ok(KeySummary::try_new_with_min_gap(
+                        &[keys],
+                        SUMMARY_INTERVALS,
+                        min_gap(&self.min_gaps, column),
+                    )
+                    .ok()
+                    .flatten())
                 })
                 .collect::<Result<Vec<_>>>();
             let mut collected = self.collected();
             match summaries {
-                Ok(summaries) => collected.summarize(batch.num_rows(), summaries),
+                Ok(summaries) => collected.summarize(batch.num_rows(), summaries, &self.min_gaps),
                 Err(_) => collected.summaries = None,
             }
             if collected.summaries.is_none() {
@@ -393,12 +453,27 @@ impl RuntimeFilterBuilder {
         self.release_waiting();
     }
 
-    /// Tells the producers on this worker that wait for a local filter that it will not come.
+    /// Tells the producers that wait for the filter that it will not come: those on this worker
+    /// of a local filter, or every producer of a partitioned join's, which cannot be complete
+    /// without this owner's part. An owner that gives up while it reads its partitions (past its
+    /// keys, out of memory, or a partition that failed) says so then rather than once they end,
+    /// as producers wait long for a filter with summaries (`runtime_filter_scan_summary_wait_ms`).
     fn release_waiting(&self) {
-        if self.local {
-            for target in &self.targets {
-                self.task.local_filters.abandon(&self.filter_key(target), 1);
-            }
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let frames: Vec<_> = self
+            .targets
+            .iter()
+            .flat_map(|target| self.abandoned(target))
+            .collect();
+        if frames.is_empty() {
+            return;
+        }
+        let task = Arc::clone(&self.task);
+        // Abandoning runs on the runtime's threads or on its blocking ones, which both have it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { send_parts(&task, frames).await });
         }
     }
 
@@ -422,8 +497,8 @@ impl RuntimeFilterBuilder {
         }
     }
 
-    /// The keys, with the summaries of a local filter's, once every partition is complete and
-    /// unless the filter was abandoned.
+    /// The keys, with their summaries if the build summarizes them, once every partition is
+    /// complete and unless the filter was abandoned.
     fn take_complete_keys(&self) -> Option<Complete> {
         let mut collected = self.collected();
         collected.complete += 1;
@@ -432,7 +507,20 @@ impl RuntimeFilterBuilder {
         }
         match std::mem::replace(&mut collected.keys, Keys::Abandoned) {
             Keys::Abandoned => None,
-            keys => Some((keys, collected.summaries.take())),
+            keys => {
+                let summaries = collected.summaries.take().map(|summaries| {
+                    summaries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(column, summary)| {
+                            summary.filter(|summary| {
+                                informative(summary, min_gap(&self.min_gaps, column))
+                            })
+                        })
+                        .collect()
+                });
+                Some((keys, summaries))
+            }
         }
     }
 
@@ -561,7 +649,14 @@ impl RuntimeFilterBuilder {
                     .add(&key, 0, 1, bloom.clone(), summaries);
                 continue;
             }
-            let parts = part_frames(&key, self.owner, self.owners, &bloom, &chunks);
+            let parts = part_frames(
+                &key,
+                self.owner,
+                self.owners,
+                &bloom,
+                &chunks,
+                summaries.as_deref().unwrap_or_default(),
+            );
             for producer in &target.producers {
                 frames.extend(parts.iter().map(|part| (producer.clone(), part.clone())));
             }
@@ -571,13 +666,15 @@ impl RuntimeFilterBuilder {
 }
 
 /// The frames that carry `bloom`, whose bytes are `chunks`, to a producer as the part of `owner`
-/// of `owners` of the filter `key`, a chunk each.
+/// of `owners` of the filter `key`, a chunk each; the first carries the `summaries` of the
+/// owner's keys, if any.
 fn part_frames(
     key: &FilterKey,
     owner: u32,
     owners: u32,
     bloom: &Bloom,
     chunks: &[Bytes],
+    summaries: &[Option<KeySummary>],
 ) -> Vec<Frame> {
     let parts = chunks
         .iter()
@@ -594,6 +691,19 @@ fn part_frames(
             chunk: chunk as u32,
             chunks: chunks.len() as u32,
             abandoned: false,
+            summaries: if chunk == 0 {
+                summaries
+                    .iter()
+                    .map(|summary| {
+                        summary
+                            .as_ref()
+                            .map(KeySummary::to_bytes)
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            } else {
+                vec![]
+            },
         });
     parts
         .map(|part| Frame::control(FrameKind::RuntimeFilter, &part))
@@ -658,6 +768,7 @@ fn unread_parts(task: &TaskInputs, exchange: u32) -> Vec<(String, Frame)> {
             build.owners,
             &nothing,
             &nothing.to_chunks(),
+            &[],
         );
         for producer in &build.producers {
             frames.extend(parts.iter().map(|part| (producer.clone(), part.clone())));
@@ -822,6 +933,7 @@ impl RecordBatchStream for BuildSideStream {
 mod tests {
     use std::collections::HashMap;
 
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::execution::memory_pool::UnboundedMemoryPool;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::empty::EmptyExec;
@@ -890,6 +1002,127 @@ mod tests {
         };
         let filter = task.local_filters.filter(&key, 1);
         filter.ready().map(<[Bloom]>::to_vec)
+    }
+
+    /// The parts that owner 1 of 2 of a partitioned join's filter that summarizes its keys,
+    /// leaving out gaps of at least `min_gap` keys, sends to its producer, having read `keys`.
+    fn partitioned_parts(keys: &[i64], min_gap: u64) -> Vec<RuntimeFilterPart> {
+        let task = Arc::new(TaskInputs {
+            query_id: "q".into(),
+            attempt: 0,
+            inputs: HashMap::new(),
+            addresses: HashMap::new(),
+            peers: Arc::new(Peers::new(Secret::new(b"s"), Handle::current())),
+            filter_builds: vec![],
+            local_filters: Arc::new(RuntimeFilterRegistry::default()),
+        });
+        let build = RuntimeFilterBuild {
+            exchange: 1,
+            max_keys: 100_000,
+            owner: 1,
+            owners: 2,
+            summarize: true,
+            summary_min_gaps: vec![min_gap],
+            producers: vec!["p".into()],
+            ..Default::default()
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let schema = batch(vec![]).schema();
+        let builder = RuntimeFilterBuilder::new(
+            vec![Arc::new(Column::new("k", 0))],
+            1,
+            &[&build],
+            task,
+            &pool,
+            DistributedOptions::default().runtime_filter_max_size,
+        )
+        .with_empty_summaries(&schema);
+        let mut hashes = vec![];
+        if !keys.is_empty() {
+            builder.observe(&batch(keys.to_vec()), &mut hashes);
+        }
+        let keys = builder.take_complete_keys().unwrap();
+        builder
+            .build(keys)
+            .into_iter()
+            .map(|(producer, frame)| {
+                assert_eq!(producer, "p");
+                frame.decode_message::<RuntimeFilterPart>().unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_owners_part_of_a_partitioned_filter_carries_the_summaries_of_its_keys() {
+        let summary = |part: &RuntimeFilterPart| {
+            assert_eq!(part.summaries.len(), 1);
+            KeySummary::try_from_bytes(&part.summaries[0]).unwrap()
+        };
+        let parts = partitioned_parts(&[5, 6, 7, 100], 0);
+        assert_eq!(parts.len(), 1);
+        assert_eq!((parts[0].owner, parts[0].owners), (1, 2));
+        let read = summary(&parts[0]);
+        assert!(read.is_exact());
+        assert_eq!(read.num_keys(), Some(4));
+        // An owner whose partitions hold no rows summarizes no keys, rather than none of the
+        // filter's: the producers unite its empty summary with the other owners'.
+        let parts = partitioned_parts(&[], 0);
+        assert!(summary(&parts[0]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_part_leaves_out_summaries_that_rule_out_little() {
+        let sent = |keys: &[i64], min_gap| {
+            let parts = partitioned_parts(keys, min_gap);
+            let bytes = &parts[0].summaries[0];
+            (!bytes.is_empty()).then(|| KeySummary::try_from_bytes(bytes).unwrap())
+        };
+        // Runs of 95 keys apart by 5: the gaps hold 5% of the range, and the summary is not sent.
+        let runs: Vec<i64> = (0..10_000).filter(|key| key % 100 < 95).collect();
+        assert!(sent(&runs, 0).is_none());
+        // Keys apart by 1,000 in two clusters: the gaps hold most of the range.
+        let clusters: Vec<i64> = (0..10).chain(5_000..5_010).collect();
+        let clustered = sent(&clusters, 0).unwrap();
+        assert_eq!(clustered.num_intervals(), 2);
+        // With pages 6,000 values wide, no page fits between them: one interval, the least and
+        // greatest key, which the filter tests nowhere else.
+        let one = sent(&clusters, 6_000).unwrap();
+        assert_eq!(one.num_intervals(), 1);
+    }
+
+    #[test]
+    fn only_the_first_chunk_of_a_part_carries_its_summaries() {
+        let key = FilterKey {
+            exchange: ExchangeKey {
+                query: "q".into(),
+                attempt: 0,
+                exchange: 1,
+            },
+            filter: 0,
+        };
+        let bloom = Bloom::for_keys(1);
+        let words = bloom.to_bytes();
+        let half = words.len() / 2;
+        let chunks = [words.slice(..half), words.slice(half..)];
+        let keys: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let summaries = [KeySummary::try_new(&[keys], SUMMARY_INTERVALS).unwrap()];
+        let frames = part_frames(&key, 0, 2, &bloom, &chunks, &summaries);
+        let parts: Vec<RuntimeFilterPart> = frames
+            .iter()
+            .map(|frame| frame.decode_message().unwrap())
+            .collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].summaries.len(), 1);
+        assert!(parts[1].summaries.is_empty());
+        // A filter without summaries sends none.
+        let frames = part_frames(&key, 0, 2, &bloom, &chunks, &[]);
+        assert!(frames.iter().all(|frame| {
+            frame
+                .decode_message::<RuntimeFilterPart>()
+                .unwrap()
+                .summaries
+                .is_empty()
+        }));
     }
 
     #[tokio::test]
@@ -1023,6 +1256,68 @@ mod tests {
             }
         });
         (address, parts)
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_gives_up_while_it_reads_tells_the_producers_at_once() {
+        let filters = Arc::new(RuntimeFilterRegistry::default());
+        let (address, mut arrived) = producer(Arc::clone(&filters)).await;
+        let task = Arc::new(TaskInputs {
+            query_id: "q".into(),
+            attempt: 0,
+            inputs: HashMap::new(),
+            addresses: HashMap::from([("p".to_string(), address)]),
+            peers: Arc::new(Peers::new(Secret::new(b"s"), Handle::current())),
+            filter_builds: vec![],
+            local_filters: Arc::new(RuntimeFilterRegistry::default()),
+        });
+        let build = RuntimeFilterBuild {
+            exchange: 1,
+            producers: vec!["p".into()],
+            owner: 1,
+            owners: 2,
+            max_keys: 100_000,
+            ..Default::default()
+        };
+        // A pool too small for the keys of the first batch.
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(64),
+        );
+        let builder = RuntimeFilterBuilder::new(
+            vec![Arc::new(Column::new("k", 0))],
+            2,
+            &[&build],
+            task,
+            &pool,
+            DistributedOptions::default().runtime_filter_max_size,
+        );
+        let key = FilterKey {
+            exchange: ExchangeKey {
+                query: "q".into(),
+                attempt: 0,
+                exchange: 1,
+            },
+            filter: 0,
+        };
+        let waiting = filters.filter(&key, 2);
+        let mut hashes = vec![];
+        builder.observe(&batch((0..1_000).collect()), &mut hashes);
+        // Neither of the owner's two partitions has ended, and the producer knows already.
+        let timeout = std::time::Duration::from_secs(30);
+        let part = tokio::time::timeout(timeout, arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(part.abandoned);
+        assert_eq!((part.exchange, part.filter), (1, 0));
+        assert_eq!((part.owner, part.owners), (1, 2));
+        waiting.settled_within(timeout).await;
+        assert!(waiting.is_settled());
+        assert!(waiting.complete().is_none());
+        // Told once: abandoning again sends nothing more.
+        builder.abandon();
+        let again = tokio::time::timeout(std::time::Duration::from_millis(200), arrived.recv());
+        assert!(again.await.is_err());
     }
 
     #[tokio::test]

@@ -516,12 +516,15 @@ fn scan_filters(
             0 => partitions,
             of_exchange => of_exchange as usize,
         };
-        scan_filters.push(ScanFilter::new(
-            filter,
-            dynamic,
-            Duration::from_millis(used.scan_wait_ms),
-            partitions,
-        ));
+        scan_filters.push(
+            ScanFilter::new(
+                filter,
+                dynamic,
+                Duration::from_millis(used.scan_wait_ms),
+                partitions,
+            )
+            .applied_late(used.apply_late),
+        );
     }
     unfilled.values().for_each(complete_unfilled);
     Ok(scan_filters)
