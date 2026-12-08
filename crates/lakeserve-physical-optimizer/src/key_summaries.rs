@@ -22,6 +22,11 @@
 //! Nor does it carry a summary whose gaps, less a page each, hold less than a tenth of its range,
 //! as a build of keys spread thinly over the probe side's whole range: such a summary rules out
 //! few pages beyond the bounds of the keys, and testing it costs the scans more than it saves.
+//!
+//! A scan whose dynamic filters all come from joins whose summaries go also stops testing its
+//! files' bounds as it opens them (`without_statistics_bounds`): their bounds do not tell them
+//! apart on those keys, so no file is ruled out, and testing each file against a filter of many
+//! keys took 6% of a query's CPU (TPC-DS q82 over 136 files of `inventory`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -37,7 +42,7 @@ use datafusion::physical_expr::utils::split_conjunction;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::HashJoinExec;
 use lakeserve_common_datafusion::scan::{
-    bounds_tell_units_apart, narrowest_page_span, parquet_scan,
+    bounds_tell_units_apart, narrowest_page_span, parquet_scan, without_statistics_bounds,
 };
 
 /// `plan` with the summaries of the build keys of each hash join turned off unless a scan that
@@ -75,6 +80,9 @@ pub(crate) fn keep_pruning_summaries(
         return Ok(plan);
     }
     plan.transform_up(|node| {
+        if let Some(scan) = without_unused_bounds(&node, &off) {
+            return Ok(Transformed::yes(scan));
+        }
         let Some(join) = node.downcast_ref::<HashJoinExec>() else {
             return Ok(Transformed::no(node));
         };
@@ -93,6 +101,30 @@ pub(crate) fn keep_pruning_summaries(
         ))
     })
     .map(|transformed| transformed.data)
+}
+
+/// `node`, a scan that tests its files' bounds as it opens them, as one that does not, if every
+/// dynamic filter it reads comes from a join whose summaries go (`off`): those bounds do not
+/// tell its files apart on the joins' keys. A scan that reads another dynamic filter, as a
+/// top-N's or that of a join that keeps its summaries, or none, keeps them.
+fn without_unused_bounds(
+    node: &Arc<dyn ExecutionPlan>,
+    off: &HashSet<u64>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let (_, source) = parquet_scan(node)?;
+    if !source.statistics_bounds() {
+        return None;
+    }
+    let predicate = source.filter()?;
+    let mut dynamic = split_conjunction(&predicate)
+        .into_iter()
+        .filter(|conjunct| conjunct.is::<DynamicFilterPhysicalExpr>())
+        .peekable();
+    dynamic.peek()?;
+    dynamic
+        .all(|conjunct| conjunct.expression_id().is_some_and(|id| off.contains(&id)))
+        .then(|| without_statistics_bounds(node))
+        .flatten()
 }
 
 /// The id of the dynamic filter that `join` produces, if any.
@@ -219,7 +251,7 @@ mod tests {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
     use datafusion::physical_plan::joins::PartitionMode;
-    use lakeserve_common_datafusion::scan::FileBounds;
+    use lakeserve_common_datafusion::scan::{FileBounds, StatisticsForBounds};
 
     use super::*;
 
@@ -250,7 +282,22 @@ mod tests {
     }
 
     fn scan(files: Vec<PartitionedFile>) -> Arc<dyn ExecutionPlan> {
-        let source = Arc::new(ParquetSource::new(schema()));
+        scan_testing_bounds(files, false)
+    }
+
+    /// A scan of `files` that tests their bounds as it opens them if `bounds`, as Iceberg's scans
+    /// do with summaries on.
+    fn scan_testing_bounds(files: Vec<PartitionedFile>, bounds: bool) -> Arc<dyn ExecutionPlan> {
+        let files = files
+            .into_iter()
+            .map(|mut file| {
+                if bounds {
+                    file.extensions.insert(StatisticsForBounds);
+                }
+                file
+            })
+            .collect::<Vec<_>>();
+        let source = Arc::new(ParquetSource::new(schema()).with_statistics_bounds(bounds));
         let mut config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source);
         if !files.is_empty() {
             config = config.with_file_group(FileGroup::new(files));
@@ -261,6 +308,13 @@ mod tests {
     /// Whether the join of `probe` with a build on `keys` columns keeps its summaries after
     /// filter pushdown and this rule, and their least gaps.
     fn planned(probe: Vec<PartitionedFile>, keys: usize) -> Result<(bool, Vec<u64>)> {
+        let plan = planned_join(scan(probe), keys)?;
+        let join = plan.downcast_ref::<HashJoinExec>().unwrap();
+        Ok((join.key_summaries, join.key_summary_min_gaps.clone()))
+    }
+
+    /// The join of `probe` with a build on `keys` columns after filter pushdown and this rule.
+    fn planned_join(probe: Arc<dyn ExecutionPlan>, keys: usize) -> Result<Arc<dyn ExecutionPlan>> {
         let on = (0..keys)
             .map(|key| {
                 let name = ["a", "b"][key];
@@ -272,7 +326,7 @@ mod tests {
             .collect();
         let join = Arc::new(HashJoinExec::try_new(
             scan(vec![file("build", 10, [(0, 9), (0, 9)])]),
-            scan(probe),
+            probe,
             on,
             None,
             &JoinType::Inner,
@@ -284,9 +338,7 @@ mod tests {
         let mut config = ConfigOptions::new();
         config.optimizer.hash_join_key_summary_pushdown = true;
         let plan = FilterPushdown::new_post_optimization().optimize(join, &config)?;
-        let plan = keep_pruning_summaries(plan, &config)?;
-        let join = plan.downcast_ref::<HashJoinExec>().unwrap();
-        Ok((join.key_summaries, join.key_summary_min_gaps.clone()))
+        keep_pruning_summaries(plan, &config)
     }
 
     /// Ten files of 100,000 rows, each of a tenth of `a`'s range and all of `b`'s.
@@ -325,6 +377,34 @@ mod tests {
     #[test]
     fn keys_whose_files_span_the_range_keep_no_gap() -> Result<()> {
         assert_eq!(planned(sorted_by_a(), 2)?, (true, vec![200, u64::MAX]));
+        Ok(())
+    }
+
+    /// A scan that tests its files' bounds as it opens them keeps testing them where they tell
+    /// its files apart on the join's key, and stops where each file spans the key's whole range:
+    /// no file would be ruled out, and each test costs.
+    #[test]
+    fn scans_stop_testing_bounds_that_tell_no_file_apart() -> Result<()> {
+        let probe_after = |files: Vec<PartitionedFile>| -> Result<(bool, bool, bool)> {
+            let plan = planned_join(scan_testing_bounds(files, true), 1)?;
+            let join = plan.downcast_ref::<HashJoinExec>().unwrap();
+            let (config, source) = parquet_scan(join.right()).unwrap();
+            let unit_statistics = config
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .all(|unit| unit.statistics.is_some());
+            Ok((
+                join.key_summaries,
+                source.statistics_bounds(),
+                unit_statistics,
+            ))
+        };
+        assert_eq!(probe_after(sorted_by_a())?, (true, true, true));
+        let wide = (0..10)
+            .map(|i| file(&format!("f{i}"), 100_000, [(0, 9999), (0, 9999)]))
+            .collect();
+        assert_eq!(probe_after(wide)?, (false, false, false));
         Ok(())
     }
 
