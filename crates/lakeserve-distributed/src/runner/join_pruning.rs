@@ -189,8 +189,9 @@ struct Candidate {
     join: usize,
     /// Whether the join is partitioned, and collects its build once it is evaluated.
     partitioned: bool,
-    /// The id of the join's dynamic filter.
-    filter: u64,
+    /// The id of the join's dynamic filter. DataFusion 56 gives a join one only where a scan
+    /// below it reads it, so a join selected to be built once or to adapt may have none.
+    filter: Option<u64>,
     /// The dynamic filters of other selected joins that the build's scans read: their builds are
     /// evaluated first, and their keys stand in for those filters in this one's.
     needs: HashSet<u64>,
@@ -801,15 +802,12 @@ fn candidate(
         return Ok(None);
     }
     let (max_rows, chains) = (selection.max_rows, selection.chains);
-    // A hash join produces at most its own dynamic filter.
-    let Some(id) = join
+    // A hash join produces at most its own dynamic filter, and none that nothing below it reads.
+    let id = join
         .dynamic_expressions_produced()
         .iter()
         .find(|filter| filter.is::<DynamicFilterPhysicalExpr>())
-        .and_then(|filter| filter.expression_id())
-    else {
-        return Ok(None);
-    };
+        .and_then(|filter| filter.expression_id());
     // A partitioned join's build is evaluated without the exchange that partitions it.
     let build = if partitioned {
         unpartitioned(join.left())
@@ -821,15 +819,15 @@ fn candidate(
     }
     // A join that reaches no scan worth pruning is still selected if another build reads its
     // filter (see `select`): its keys stand in for it there.
-    let scans = match selection.prune {
-        true => reached_scans(
+    let scans = match (selection.prune, id) {
+        (true, Some(id)) => reached_scans(
             join.right(),
             id,
             join.on().len(),
             uses,
             selection.skip_unprunable,
         )?,
-        false => vec![],
+        _ => vec![],
     };
     if effects(build)? != Effects::None || uses_scalar_subquery(build)? {
         return Ok(None);
@@ -954,7 +952,7 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
             candidate.prunes
                 || candidate.build_once
                 || candidate.adaptive.is_some()
-                || needed.contains(&candidate.filter)
+                || candidate.filter.is_some_and(|id| needed.contains(&id))
         });
         if candidates.len() == before {
             break;
@@ -976,7 +974,7 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
     // A build is evaluated only after the builds of the joins whose filters it reads: those
     // must be selected too, and in no cycle.
     loop {
-        let produced: HashSet<u64> = candidates.iter().map(|c| c.filter).collect();
+        let produced: HashSet<u64> = candidates.iter().filter_map(|c| c.filter).collect();
         let before = candidates.len();
         candidates.retain(|candidate| candidate.needs.is_subset(&produced));
         if candidates.len() == before {
@@ -987,15 +985,16 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
     loop {
         let ready: Vec<u64> = candidates
             .iter()
-            .filter(|c| !ordered.contains(&c.filter) && c.needs.is_subset(&ordered))
-            .map(|c| c.filter)
+            .filter(|c| c.needs.is_subset(&ordered))
+            .filter_map(|c| c.filter)
+            .filter(|id| !ordered.contains(id))
             .collect();
         if ready.is_empty() {
             break;
         }
         ordered.extend(ready);
     }
-    candidates.retain(|candidate| ordered.contains(&candidate.filter));
+    candidates.retain(|candidate| candidate.needs.is_subset(&ordered));
     // Joins kept for builds that are no longer selected are not either.
     loop {
         let needed: HashSet<u64> = candidates
@@ -1007,7 +1006,7 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
             candidate.prunes
                 || candidate.build_once
                 || candidate.adaptive.is_some()
-                || needed.contains(&candidate.filter)
+                || candidate.filter.is_some_and(|id| needed.contains(&id))
         });
         if candidates.len() == before {
             break;
@@ -1838,15 +1837,17 @@ impl DistributedJobRunner {
         let summaries_used: Vec<bool> = candidates
             .iter()
             .map(|c| {
-                Ok((!c.scans.is_empty() || needed.contains(&c.filter))
-                    && !c.partitioned
-                    && can_reuse_summary(&c.build)?)
+                Ok(
+                    (!c.scans.is_empty() || c.filter.is_some_and(|id| needed.contains(&id)))
+                        && !c.partitioned
+                        && can_reuse_summary(&c.build)?,
+                )
             })
             .collect::<Result<_>>()?;
         // Whether a later build reads a build's keys in place of its join's filter.
         let chained: Vec<bool> = candidates
             .iter()
-            .map(|c| needed.contains(&c.filter))
+            .map(|c| c.filter.is_some_and(|id| needed.contains(&id)))
             .collect();
         // The scans the selected joins reach, for testing the keys of a build as it is read.
         let reached: HashSet<usize> = candidates
@@ -1921,7 +1922,7 @@ impl DistributedJobRunner {
                 .into_iter()
                 .partition(|&index| !candidates[index].needs.is_disjoint(&failed));
             for index in blocked {
-                failed.insert(candidates[index].filter);
+                failed.extend(candidates[index].filter);
                 reports[index] = Some(BuildReport {
                     wave,
                     outcome: BuildOutcome::Skipped,
@@ -2041,7 +2042,7 @@ impl DistributedJobRunner {
                     report.not_kept += 1;
                 }
                 let Some(build) = build else {
-                    failed.insert(candidate.filter);
+                    failed.extend(candidate.filter);
                     reports[index] = Some(BuildReport {
                         wave,
                         outcome: BuildOutcome::Abandoned,
@@ -2055,13 +2056,15 @@ impl DistributedJobRunner {
                     continue;
                 };
                 let key_sets = build.sets.clone();
-                substitutes.insert(
-                    candidate.filter,
-                    key_sets
-                        .iter()
-                        .map(|set| set.as_ref().map(|set| Arc::clone(set.summary())))
-                        .collect(),
-                );
+                if let Some(id) = candidate.filter {
+                    substitutes.insert(
+                        id,
+                        key_sets
+                            .iter()
+                            .map(|set| set.as_ref().map(|set| Arc::clone(set.summary())))
+                            .collect(),
+                    );
+                }
                 reports[index] = Some(BuildReport {
                     wave,
                     outcome: match build.summary_only {
