@@ -251,6 +251,9 @@ pub struct IcebergRestCatalogProvider {
     table_states: TableStates,
     table_statuses: TableStatuses,
     strong_etags: Arc<AtomicBool>,
+    /// Set once the catalog was seen to vend storage credentials that `vended_credentials` leaves
+    /// unused, which is logged once.
+    unused_vended_credentials_logged: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -289,6 +292,7 @@ impl IcebergRestCatalogProvider {
             table_states,
             table_statuses,
             strong_etags: Arc::default(),
+            unused_vended_credentials_logged: AtomicBool::new(false),
         })
     }
 
@@ -1944,6 +1948,17 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             &result,
             self.options.vended_credentials,
         )?;
+        if !self.options.vended_credentials
+            && rest_session.storage_credential_count > 0
+            && !self
+                .unused_vended_credentials_logged
+                .swap(true, Ordering::Relaxed)
+        {
+            log::warn!(
+                "Iceberg REST catalog {} vends storage credentials, which Lakeserve leaves unused and reads its tables with the server's own; set the catalog's vended_credentials = true to read with them",
+                self.name
+            );
+        }
         if rest_session.scan_planning_mode.as_deref() == Some("server") {
             context.scan = ScanAuthority::IcebergRestServerSide;
         } else {
