@@ -115,8 +115,12 @@ pub(crate) enum Placement {
         worker: String,
         fallbacks: Vec<String>,
     },
-    /// On the first worker of `ranking` with room for it when it starts.
-    Balanced { ranking: Vec<(String, u64)> },
+    /// On the first worker of `ranking` with room for it when it starts; with `load_aware`, a
+    /// worker whose host stays much busier than the others' has room for fewer.
+    Balanced {
+        ranking: Vec<(String, u64)>,
+        load_aware: bool,
+    },
 }
 
 impl Placement {
@@ -134,7 +138,10 @@ impl Placement {
                 let running = cluster.load().start(worker, live_cores(&live, worker));
                 Some((worker.clone(), running))
             }
-            Placement::Balanced { ranking } => cluster.start_single(ranking, builds, &live, grant),
+            Placement::Balanced {
+                ranking,
+                load_aware,
+            } => cluster.start_single(ranking, builds, &live, grant, *load_aware),
         }
     }
 
@@ -160,7 +167,10 @@ impl Placement {
                 let running = cluster.load().start(id, live_cores(&live, id));
                 Some((id.clone(), running))
             }
-            Placement::Balanced { ranking } => cluster.start_single(ranking, builds, &live, grant),
+            Placement::Balanced {
+                ranking,
+                load_aware,
+            } => cluster.start_single(ranking, builds, &live, grant, *load_aware),
         }
     }
 }

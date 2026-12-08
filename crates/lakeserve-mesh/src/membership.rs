@@ -434,6 +434,7 @@ mod tests {
                 ended: vec![ended],
                 ..WorkerMemory::default()
             }),
+            ..Default::default()
         };
         let frame = Heartbeat {
             routing: Some(report),

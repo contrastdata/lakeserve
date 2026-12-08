@@ -30,6 +30,7 @@ mod resize;
 mod runner;
 mod runtime_filter;
 mod shared_build;
+mod shedding;
 mod shuffle;
 mod spilling;
 mod stage_input;

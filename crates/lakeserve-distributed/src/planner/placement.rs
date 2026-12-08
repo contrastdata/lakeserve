@@ -25,9 +25,9 @@ use super::qualify::{
 };
 use super::split::{
     Split, by_owned_bytes, divide_splits, group_splits, ranked_workers, split_files,
+    weighted_ranked_workers,
 };
 use super::write::writer_partitions;
-use crate::load::LOAD_BOUND;
 use crate::parts::free_scans;
 
 /// A task ships what planning read of its files only within this many bytes, which a lookup that
@@ -67,10 +67,36 @@ impl Assignment {
     }
 }
 
+/// The bytes a placement put on the worker that each unit's range prefers when no worker is
+/// loaded, its rendezvous owner, and on others: a unit on another worker is read, and cached,
+/// where other placements of its range do not look for it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlacedBytes {
+    pub(crate) owner: u64,
+    pub(crate) other: u64,
+}
+
+/// What placing the split stages of one cut of a plan did, for [`Placements`] once the cut is
+/// the one that runs.
+///
+/// [`Placements`]: crate::placements::Placements
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FanoutStats {
+    pub(crate) placed: PlacedBytes,
+    pub(crate) stages: u64,
+    /// Of the stages, those that shedding workers took less of.
+    pub(crate) shed: u64,
+}
+
 impl StagePlanner<'_> {
     /// Assigns the splits of a leaf stage's partitioned scans to workers: each on its own, or
-    /// those of a bucket group of every scan together.
-    pub(super) fn place_leaf(&self, partitioned: &[PartitionedScan<'_>]) -> Vec<Assignment> {
+    /// those of a bucket group of every scan together. A stage that `writes` is placed by cores
+    /// alone: its writers' partitions follow its assignments' bytes.
+    pub(super) fn place_leaf(
+        &self,
+        partitioned: &[PartitionedScan<'_>],
+        writes: bool,
+    ) -> Vec<Assignment> {
         let units: Vec<Unit> = match key_groups(partitioned).flatten() {
             Some(count) => (0..count)
                 .map(|group| Unit {
@@ -124,9 +150,28 @@ impl StagePlanner<'_> {
             .sum();
         let count = units.len();
         let single = bytes <= self.options.single_worker_threshold;
-        let assignments = assign(self.workers, units, single);
+        // A loaded worker sheds whole units: too few, and one unit is too large a part of the stage.
+        let shares = match writes || single || count < MIN_UNITS_PER_WORKER * self.workers.len() {
+            true => None,
+            false => self.shares.as_deref(),
+        };
+        let (assignments, placed) = assign(
+            self.workers,
+            units,
+            single,
+            shares,
+            self.options.fanout_load_bound,
+        );
+        if !single {
+            let mut stats = self.fanout_stats.borrow_mut();
+            stats.placed.owner += placed.owner;
+            stats.placed.other += placed.other;
+            stats.stages += 1;
+            stats.shed += u64::from(shares.is_some());
+        }
         log::debug!(
-            "query {}: placed {count} units of {bytes} bytes (single {single}) as {:?}",
+            "query {}: placed {count} units of {bytes} bytes (single {single}, shares {shares:?}) \
+             as {:?}",
             self.query.id,
             assignments
                 .iter()
@@ -216,20 +261,43 @@ impl Unit {
     }
 }
 
+/// The fewest units per worker a stage must have for loaded workers to shed some of them.
+const MIN_UNITS_PER_WORKER: usize = 4;
+
 /// Assigns units to workers by rendezvous hashing of their largest splits with bounded loads,
 /// largest first.
 ///
-/// A unit goes to the highest-ranked worker whose bytes stay within [`LOAD_BOUND`] of its cores'
-/// share, so that no worker holds up the query while placement changes little with the
-/// membership. A `single` worker takes all its ranges together.
-fn assign(workers: &[WorkerInfo], mut units: Vec<Unit>, single: bool) -> Vec<Assignment> {
+/// A unit goes to the highest-ranked worker whose bytes stay within `bound` of its cores' share,
+/// so that no worker holds up the query while placement changes little with the membership. A
+/// worker with a share below 1 in `shares` ([`Shares`]) sheds: its bound shrinks by its share,
+/// and weighted rendezvous hashing, weighted by the shares, ranks it lower for a subset of the
+/// ranges it owns, the same whatever the query, which go to their next worker. The others' bounds stay as they
+/// are, so a unit that no worker of its ranking has room for stays with its owner. A `single`
+/// worker takes all the ranges together, the owner of most of their bytes.
+///
+/// [`Shares`]: crate::shedding::Shares
+fn assign(
+    workers: &[WorkerInfo],
+    mut units: Vec<Unit>,
+    single: bool,
+    shares: Option<&[f64]>,
+    bound: f64,
+) -> (Vec<Assignment>, PlacedBytes) {
+    // The owner when no worker is loaded, and the ranking placement follows.
     let rank = |unit: &Unit| match unit.largest() {
-        Some(split) => ranked_workers(
-            workers,
-            split.file.object_meta.location.as_ref(),
-            split.range,
-        ),
-        None => (0..workers.len()).collect(),
+        Some(split) => {
+            let path = split.file.object_meta.location.as_ref();
+            let unweighted = ranked_workers(workers, path, split.range);
+            let ranking = match shares {
+                Some(shares) => weighted_ranked_workers(workers, path, split.range, shares),
+                None => unweighted.clone(),
+            };
+            (unweighted, ranking)
+        }
+        None => {
+            let all: Vec<usize> = (0..workers.len()).collect();
+            (all.clone(), all)
+        }
     };
     let total: u64 = units.iter().map(Unit::bytes).sum();
     let largest = units.iter().max_by_key(|unit| unit.bytes());
@@ -244,7 +312,13 @@ fn assign(workers: &[WorkerInfo], mut units: Vec<Unit>, single: bool) -> Vec<Ass
         .map(|(w, _)| w)
         .collect::<Vec<_>>()
     });
-    let caps = load_caps(workers, total, largest.map_or(0, Unit::bytes));
+    let caps = load_caps(
+        workers,
+        shares,
+        bound,
+        total,
+        largest.map_or(0, Unit::bytes),
+    );
     units.sort_by(|a, b| {
         b.bytes()
             .cmp(&a.bytes())
@@ -254,6 +328,7 @@ fn assign(workers: &[WorkerInfo], mut units: Vec<Unit>, single: bool) -> Vec<Ass
             })
     });
     let mut load = vec![0u64; workers.len()];
+    let mut placed = PlacedBytes::default();
     let mut assignments: Vec<Assignment> = (0..workers.len())
         .map(|worker| Assignment {
             worker,
@@ -262,24 +337,17 @@ fn assign(workers: &[WorkerInfo], mut units: Vec<Unit>, single: bool) -> Vec<Ass
             fallbacks: vec![],
         })
         .collect();
-    for unit in units {
+    let mut place = |unit: Unit, owner: usize, fallbacks: Vec<usize>, load: &mut [u64]| {
         let bytes = unit.bytes();
-        let (ranking, owner) = match &single {
-            Some(ranking) => (ranking.clone(), ranking[0]),
-            None => {
-                let ranking = rank(&unit);
-                let owner = ranking
-                    .iter()
-                    .copied()
-                    .find(|&w| load[w] + bytes <= caps[w])
-                    .unwrap_or(ranking[0]);
-                (ranking, owner)
-            }
-        };
+        match fallbacks.first() == Some(&owner) {
+            true => placed.owner += bytes,
+            false => placed.other += bytes,
+        }
         load[owner] += bytes;
         let assignment = &mut assignments[owner];
         if assignment.fallbacks.is_empty() {
-            assignment.fallbacks = ranking;
+            // Reruns follow the ranking of no load, which a lost worker's loss changes anyway.
+            assignment.fallbacks = fallbacks;
         }
         if let Some(group) = unit.group {
             assignment.groups.get_or_insert_default().push(group);
@@ -287,20 +355,71 @@ fn assign(workers: &[WorkerInfo], mut units: Vec<Unit>, single: bool) -> Vec<Ass
         for (scan, split) in unit.splits {
             assignment.splits.entry(scan).or_default().push(split);
         }
+    };
+    match (&single, shares) {
+        (Some(ranking), _) => {
+            for unit in units {
+                place(unit, ranking[0], ranking.clone(), &mut load);
+            }
+        }
+        (None, None) => {
+            for unit in units {
+                let (unweighted, _) = rank(&unit);
+                let owner = unweighted
+                    .iter()
+                    .copied()
+                    .find(|&w| load[w] + unit.bytes() <= caps[w])
+                    .unwrap_or(unweighted[0]);
+                place(unit, owner, unweighted, &mut load);
+            }
+        }
+        // Units that stay with their owner first, so that what loaded workers shed goes only
+        // where there is room besides what each worker owns.
+        (None, Some(_)) => {
+            let mut shed = vec![];
+            for unit in units {
+                let (unweighted, ranking) = rank(&unit);
+                let owner = unweighted[0];
+                match ranking[0] == owner && load[owner] + unit.bytes() <= caps[owner] {
+                    true => place(unit, owner, unweighted, &mut load),
+                    false => shed.push((unit, unweighted, ranking)),
+                }
+            }
+            for (unit, unweighted, ranking) in shed {
+                let owner = ranking
+                    .iter()
+                    .copied()
+                    .find(|&w| load[w] + unit.bytes() <= caps[w])
+                    .unwrap_or(unweighted[0]);
+                place(unit, owner, unweighted, &mut load);
+            }
+        }
     }
     assignments.retain(|a| !a.splits.is_empty());
-    assignments
+    (assignments, placed)
 }
 
-/// The most bytes each worker takes of `total`: its cores' share within [`LOAD_BOUND`], and at
-/// least the `largest` split.
-fn load_caps(workers: &[WorkerInfo], total: u64, largest: u64) -> Vec<u64> {
+/// The most bytes each worker takes of `total`: its cores' share within `bound`, times its share
+/// in `shares` if given, and at least the `largest` split.
+fn load_caps(
+    workers: &[WorkerInfo],
+    shares: Option<&[f64]>,
+    bound: f64,
+    total: u64,
+    largest: u64,
+) -> Vec<u64> {
     let all_cores: usize = workers.iter().map(|w| w.cores as usize).sum();
     workers
         .iter()
-        .map(|w| {
-            let share = total as f64 * f64::from(w.cores) / all_cores as f64;
-            ((share * LOAD_BOUND) as u64).max(largest)
+        .enumerate()
+        .map(|(i, w)| {
+            let share = total as f64 * f64::from(w.cores) / all_cores.max(1) as f64;
+            let reduced = shares
+                .and_then(|shares| shares.get(i).copied())
+                .unwrap_or(1.0)
+                .min(1.0);
+            // A bound below 1, or not a number, would leave no worker room for its own share.
+            ((share * bound.max(1.0) * reduced) as u64).max(largest)
         })
         .collect()
 }
@@ -390,17 +509,196 @@ mod tests {
         }
     }
 
+    fn ranges(count: usize, bytes: u64) -> Vec<Unit> {
+        (0..count)
+            .map(|i| split(&format!("s3://b/t/f{i}"), bytes))
+            .collect()
+    }
+
+    fn bytes_by_worker(assignments: &[Assignment], workers: usize) -> Vec<u64> {
+        let mut bytes = vec![0; workers];
+        for a in assignments {
+            bytes[a.worker] += a.bytes();
+        }
+        bytes
+    }
+
+    fn owners(assignments: &[Assignment]) -> BTreeMap<String, usize> {
+        assignments
+            .iter()
+            .flat_map(|a| {
+                a.splits
+                    .values()
+                    .flatten()
+                    .map(move |s| (s.file.object_meta.location.to_string(), a.worker))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn equal_weights_rank_as_unweighted_rendezvous_hashing() {
+        let workers = [
+            worker("a", 16),
+            worker("b", 16),
+            worker("c", 16),
+            worker("d", 16),
+        ];
+        for i in 0..2000 {
+            let path = format!("s3://b/t/f{i}");
+            assert_eq!(
+                weighted_ranked_workers(&workers, &path, 3, &[1.0; 4]),
+                ranked_workers(&workers, &path, 3)
+            );
+            assert_eq!(
+                weighted_ranked_workers(&workers, &path, 3, &[0.5; 4]),
+                ranked_workers(&workers, &path, 3)
+            );
+        }
+    }
+
+    #[test]
+    fn a_loaded_worker_gives_up_a_nested_set_of_ranges_each_to_its_next_worker() {
+        let workers = [
+            worker("a", 16),
+            worker("b", 16),
+            worker("c", 16),
+            worker("d", 16),
+        ];
+        let owned = |weight: f64| -> Vec<(usize, usize)> {
+            (0..4000)
+                .map(|i| {
+                    let path = format!("s3://b/t/f{i}");
+                    let weighted =
+                        weighted_ranked_workers(&workers, &path, 0, &[weight, 1.0, 1.0, 1.0]);
+                    let unweighted = ranked_workers(&workers, &path, 0);
+                    // The others keep their relative order.
+                    let others =
+                        |r: &[usize]| r.iter().copied().filter(|&w| w != 0).collect::<Vec<_>>();
+                    assert_eq!(others(&weighted), others(&unweighted));
+                    (weighted[0], unweighted[0])
+                })
+                .collect()
+        };
+        let (full, three_quarters, half) = (owned(1.0), owned(0.75), owned(0.5));
+        for i in 0..full.len() {
+            // What a keeps at half it keeps at three quarters, and that it owned unweighted.
+            if half[i].0 == 0 {
+                assert_eq!(three_quarters[i].0, 0);
+            }
+            if three_quarters[i].0 == 0 {
+                assert_eq!(full[i].0, 0);
+            }
+            // A range a gave up goes to its next worker, as it would were a gone.
+            assert_eq!(full[i].0, full[i].1);
+        }
+        // Its share of the ranges follows its weight: w / (w + 3).
+        let share = |owned: &[(usize, usize)]| {
+            owned.iter().filter(|(o, _)| *o == 0).count() as f64 / owned.len() as f64
+        };
+        assert!((share(&full) - 0.25).abs() < 0.03, "{}", share(&full));
+        assert!((share(&three_quarters) - 0.75 / 3.75).abs() < 0.03);
+        assert!((share(&half) - 0.5 / 3.5).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_loaded_worker_takes_a_share_by_its_weight_and_keeps_its_own_ranges() {
+        let workers = [
+            worker("a", 16),
+            worker("b", 16),
+            worker("c", 16),
+            worker("d", 16),
+        ];
+        let (idle, idle_placed) = assign(&workers, ranges(256, 64 << 20), false, None, 1.25);
+        let weights = [0.5, 1.0, 1.0, 1.0];
+        let (loaded, placed) = assign(&workers, ranges(256, 64 << 20), false, Some(&weights), 1.25);
+        let total = 256u64 * (64 << 20);
+        assert_eq!(idle_placed.owner + idle_placed.other, total);
+        assert_eq!(placed.owner + placed.other, total);
+        let bytes = bytes_by_worker(&loaded, 4);
+        // a's share is 8 of the 56 weighted cores, within its bound.
+        let a_share = total as f64 * 8.0 / 56.0;
+        assert!((bytes[0] as f64) <= a_share * 1.25, "{bytes:?}");
+        assert!((bytes[0] as f64) >= a_share * 0.75, "{bytes:?}");
+        // Every range a keeps loaded, it had idle.
+        let (idle_owners, loaded_owners) = (owners(&idle), owners(&loaded));
+        for (path, worker) in &loaded_owners {
+            if *worker == 0 {
+                assert_eq!(idle_owners[path], 0, "{path}");
+            }
+        }
+        // What moved, moved off a: the other workers keep what they had.
+        let moved = loaded_owners
+            .iter()
+            .filter(|(path, worker)| idle_owners[*path] != **worker)
+            .filter(|(path, _)| idle_owners[*path] != 0)
+            .count();
+        assert!(
+            moved <= 256 / 20,
+            "{moved} ranges moved between unloaded workers"
+        );
+        assert!(placed.other > idle_placed.other);
+    }
+
+    #[test]
+    fn a_tighter_bound_balances_the_workers_more_evenly() {
+        let workers = [
+            worker("a", 16),
+            worker("b", 16),
+            worker("c", 16),
+            worker("d", 16),
+        ];
+        let spread = |bound| {
+            let (assignments, placed) = assign(&workers, ranges(64, 64 << 20), false, None, bound);
+            let bytes = bytes_by_worker(&assignments, 4);
+            (bytes.iter().copied().max().unwrap_or(0), placed.other)
+        };
+        let (loose, loose_other) = spread(1.25);
+        let (tight, tight_other) = spread(1.0);
+        assert_eq!(tight, 16 * (64 << 20));
+        assert!(tight <= loose);
+        assert!(tight_other >= loose_other);
+    }
+
+    #[test]
+    fn units_the_others_have_no_room_for_stay_with_their_owner() {
+        let workers = [
+            worker("a", 16),
+            worker("b", 16),
+            worker("c", 16),
+            worker("d", 16),
+        ];
+        let total = 256u64 * (64 << 20);
+        let (idle, _) = assign(&workers, ranges(256, 64 << 20), false, None, 1.25);
+        let weights = [0.5, 0.5, 1.0, 1.0];
+        let (loaded, _) = assign(&workers, ranges(256, 64 << 20), false, Some(&weights), 1.25);
+        let bytes = bytes_by_worker(&loaded, 4);
+        // The unloaded workers take no more than their own bound: shedding never piles on.
+        for w in [2, 3] {
+            assert!(bytes[w] as f64 <= total as f64 / 4.0 * 1.25, "{bytes:?}");
+        }
+        // The loaded workers shed what the others had room for, and kept the rest.
+        assert_eq!(bytes.iter().sum::<u64>(), total);
+        assert!(bytes[0] + bytes[1] < bytes_by_worker(&idle, 4)[..2].iter().sum::<u64>());
+        // Every unit that moved went to an unloaded worker.
+        let (idle_owners, loaded_owners) = (owners(&idle), owners(&loaded));
+        for (path, worker) in &loaded_owners {
+            if idle_owners[path] != *worker {
+                assert!(*worker >= 2, "{path} moved to a loaded worker");
+            }
+        }
+    }
+
     #[test]
     fn splits_beyond_a_workers_bound_go_to_the_next_of_their_ranking() {
         let workers = [worker("a", 4), worker("b", 4)];
         let splits: Vec<_> = (0..64).map(|i| split(&format!("f{i}"), 100)).collect();
-        let assignments = assign(&workers, splits, false);
+        let (assignments, _) = assign(&workers, splits, false, None, 1.25);
         // Each worker's share of 6400 bytes is 3200, bounded at 4000.
         let bytes: Vec<u64> = assignments.iter().map(Assignment::bytes).collect();
         assert_eq!(bytes.iter().sum::<u64>(), 6400);
         assert!(bytes.iter().all(|&b| b <= 4000), "{bytes:?}");
         // For a single worker, the owner of the largest split takes them all.
         let splits: Vec<_> = (0..64).map(|i| split(&format!("f{i}"), 100)).collect();
-        assert_eq!(assign(&workers, splits, true).len(), 1);
+        assert_eq!(assign(&workers, splits, true, None, 1.25).0.len(), 1);
     }
 }

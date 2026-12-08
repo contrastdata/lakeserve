@@ -22,6 +22,7 @@ use crate::load::{Running, WorkerLoad};
 use crate::options::{OptionChanges, changed_options, default_entries};
 use crate::placements::Placements;
 use crate::reports::Reports;
+use crate::shedding::{Shares, Shedding};
 
 /// The coordinator's handle on the cluster; cheap to clone.
 #[derive(Clone)]
@@ -38,6 +39,8 @@ struct State {
     instance: String,
     next_query: AtomicU64,
     load: Arc<WorkerLoad>,
+    /// Which workers shed, across this coordinator's queries.
+    shedding: Shedding,
     /// What the workers' stages observe, for the coordinator's history, if it keeps one.
     reports: Option<Arc<Reports>>,
     /// What the stages of queries that run for EXPLAIN ANALYZE measured.
@@ -113,6 +116,7 @@ impl Cluster {
             instance: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
             next_query: AtomicU64::new(1),
             load: Arc::default(),
+            shedding: Shedding::default(),
             reports,
             metrics,
             placements,
@@ -152,25 +156,49 @@ impl Cluster {
         &self.0.load
     }
 
+    /// The share each worker takes of work placed on the workers now, from how busy their CPUs
+    /// last reported being, among the workers that run this coordinator's build.
+    pub(crate) fn shares(&self) -> Shares {
+        let fingerprint = crate::fingerprint::build_fingerprint();
+        let members: Vec<WorkerInfo> = self
+            .membership()
+            .workers
+            .iter()
+            .filter(|w| w.build_fingerprint == fingerprint)
+            .cloned()
+            .collect();
+        self.0
+            .shedding
+            .shares(&members, &self.0.coordinator.routing(), Instant::now())
+    }
+
     /// Picks the worker of a single-worker query, ranked by `ranking` and the bytes its cached
     /// `builds` save on each worker, and counts the query on it: see
     /// [`WorkerLoad::start_single`]. A query admitted with `grant` on its worker goes first to the
     /// workers whose memory, as they last reported it, has room for the grant, ranked as they
-    /// are: one that would spill elsewhere loses more than its cached data saves.
+    /// are: one that would spill elsewhere loses more than its cached data saves. With
+    /// `load_aware`, a worker that sheds for work the running counts do not see, as other
+    /// programs', has room for fewer ([`Shares::uncounted`]).
+    ///
+    /// [`Shares::uncounted`]: crate::shedding::Shares::uncounted
     pub(crate) fn start_single(
         &self,
         ranking: &[(String, u64)],
         builds: &[Vec<u8>],
         live: &[WorkerInfo],
         grant: Option<Grant>,
+        load_aware: bool,
     ) -> Option<(String, Running)> {
         let roomy = grant.map_or_else(HashSet::new, |grant| self.with_room_for(grant));
-        let reports =
-            if live.len() > 1 && (!builds.is_empty() || live.iter().any(|w| w.coordinators > 1)) {
-                self.0.coordinator.routing()
-            } else {
-                HashMap::new()
-            };
+        let reports = if live.len() > 1
+            && (load_aware || !builds.is_empty() || live.iter().any(|w| w.coordinators > 1))
+        {
+            self.0.coordinator.routing()
+        } else {
+            HashMap::new()
+        };
+        let now = Instant::now();
+        let shares = load_aware.then(|| self.shares().uncounted(live)).flatten();
         let mut ranked: Vec<_> = ranking.iter().collect();
         if builds.is_empty()
             || reports
@@ -199,7 +227,8 @@ impl Cluster {
             ranked.into_iter().map(|(id, _)| id),
             live,
             &reports,
-            Instant::now(),
+            shares.as_deref(),
+            now,
         )
     }
 

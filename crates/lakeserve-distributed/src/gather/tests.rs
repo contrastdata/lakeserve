@@ -284,7 +284,10 @@ async fn a_gather_has_the_fingerprint_of_its_stage_and_of_how_it_combines_the_ta
     // The gather of a stage whose rows have the fingerprint of the bytes `rows`, which are one
     // of several valid results if `any_valid`, and the states of an aggregation if `partial`.
     let of = |mode: GatherMode, stage: Option<(u8, bool, bool)>| {
-        let placement = Placement::Balanced { ranking: vec![] };
+        let placement = Placement::Balanced {
+            ranking: vec![],
+            load_aware: false,
+        };
         let plan = Arc::new(EmptyExec::new(crate::test::batch(vec![]).schema()));
         let tasks = vec![StageTask::new(Role::WorkerWhole, placement, vec![])];
         let stage = stage.map(|(rows, any_valid, partial)| PlanFingerprint {
