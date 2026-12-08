@@ -405,8 +405,12 @@ fn spawn_writer(
                 key.query
             );
         }
+        // A stage that was stopped, as when its query ends without reading it, did not run to
+        // its end: its joins' builds may be partial, and the rows its operators counted are
+        // lower bounds, which the coordinator's history must not keep as exact.
+        let complete = matches!(outcome, Ok(true));
         if let Some(report) = report {
-            if outcome.is_ok() {
+            if complete {
                 observe_builds(&report.routing_builds, &report.plan, &ctx);
             }
             if report.observe {
@@ -416,7 +420,7 @@ fn spawn_writer(
                     &report.query_id,
                     report.attempt,
                     report.exchange,
-                    outcome.is_ok(),
+                    complete,
                 )
                 .await;
             }
@@ -427,7 +431,7 @@ fn spawn_writer(
                     &report.query_id,
                     report.attempt,
                     report.exchange,
-                    outcome.is_ok(),
+                    complete,
                 )
                 .await;
             }
@@ -558,4 +562,159 @@ async fn send_output(
         completions.finish()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::SendableRecordBatchStream;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+    use lakeserve_mesh::proto::StageMetrics;
+    use lakeserve_mesh::{
+        Connection, ControlFrame, Frame, FrameKind, MeshCompression, Secret, StreamReceiver,
+    };
+    use tokio::net::TcpListener;
+    use tokio::runtime::Handle;
+    use tokio::sync::mpsc::Receiver;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::shuffle::ExchangeRegistry;
+
+    /// A partition of no rows that ends, or never does.
+    #[derive(Debug)]
+    struct NoRows {
+        schema: SchemaRef,
+        ends: bool,
+    }
+
+    impl PartitionStream for NoRows {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let rows = if self.ends {
+                futures::stream::empty().boxed()
+            } else {
+                futures::stream::pending().boxed()
+            };
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                rows,
+            ))
+        }
+    }
+
+    /// A worker's connection to its coordinator, what the coordinator receives over it, and a
+    /// stream that the coordinator reads from the worker, both of its ends.
+    async fn coordinator() -> (Mux, Receiver<ControlFrame>, StreamSender, StreamReceiver) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let secret = Secret::new(b"test");
+        let accepted = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            Connection::accept(stream, &Secret::new(b"test"), &Handle::current())
+                .await
+                .unwrap()
+        });
+        let connection = Connection::connect(address, &secret, &Handle::current())
+            .await
+            .unwrap();
+        let (coordinator, received) = Mux::new(connection);
+        let (worker, mut control) = Mux::new(accepted.await.unwrap());
+        let receiver = coordinator.open();
+        let read = Frame::new(FrameKind::ShuffleRead, receiver.id(), bytes::Bytes::new());
+        coordinator.send(read).await.unwrap();
+        let sender = control.recv().await.unwrap().stream.unwrap();
+        (worker, received, sender, receiver)
+    }
+
+    /// Runs a writer of one partition of no rows that `ends` or never does, as a task starts
+    /// it, and returns whether its stage reports that it ran to its end; `stop` runs once the
+    /// writer has started.
+    async fn reported_complete(ends: bool, stop: impl FnOnce(&CancellationToken)) -> bool {
+        // The reader keeps its end for the test: it does not cancel.
+        let (worker, mut received, stream, _reader) = coordinator().await;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let partition = NoRows {
+            schema: Arc::clone(&schema),
+            ends,
+        };
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            StreamingTableExec::try_new(
+                schema,
+                vec![Arc::new(partition)],
+                None,
+                vec![],
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let (attach, reader) = oneshot::channel();
+        let _ = attach.send(stream);
+        let writer = ShuffleWriter {
+            key: ExchangeKey {
+                query: "q".into(),
+                attempt: 0,
+                exchange: 1,
+            },
+            plan: Arc::clone(&plan),
+            hash_exprs: vec![Arc::new(Column::new("a", 0))],
+            filters: vec![],
+            scan_filters: vec![],
+            encoder: BatchEncoder::new(MeshCompression::None),
+            readers: vec![reader],
+            exchanges: Arc::new(ExchangeRegistry::default()),
+        };
+        let (_task, stopped) = watch::channel(None);
+        let query = CancellationToken::new();
+        let report = StageReport {
+            coordinator: worker,
+            plan,
+            query_id: "q".to_string(),
+            attempt: 0,
+            exchange: 1,
+            observe: true,
+            routing_builds: vec![],
+            analyze: true,
+        };
+        spawn_writer(
+            writer,
+            &Arc::new(RuntimeFilterRegistry::default()),
+            Arc::new(TaskContext::default()),
+            Stop {
+                task: stopped,
+                query: query.clone(),
+            },
+            Some(report),
+            None,
+        );
+        stop(&query);
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ControlFrame { frame, .. } = received.recv().await.unwrap();
+                if frame.kind == FrameKind::StageMetrics {
+                    return frame.decode_message::<StageMetrics>().unwrap();
+                }
+            }
+        });
+        received.await.unwrap().complete
+    }
+
+    #[tokio::test]
+    async fn a_stage_whose_inputs_ended_reports_that_it_ran_to_its_end() {
+        assert!(reported_complete(true, |_| {}).await);
+    }
+
+    /// A stage that its query stopped counted only the rows it read until then, none here. Were
+    /// it to report that it ran to its end, the coordinator's history would keep those counts as
+    /// exact and plan the next run of the query as if its operators returned no rows.
+    #[tokio::test]
+    async fn a_stage_that_its_query_stopped_reports_that_it_did_not_run_to_its_end() {
+        assert!(!reported_complete(false, CancellationToken::cancel).await);
+    }
 }
