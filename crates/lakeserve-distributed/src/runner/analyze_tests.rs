@@ -113,6 +113,7 @@ async fn explain_analyze_measures_the_stages_that_the_workers_ran() {
             },
             0,
         )),
+        memory: None,
         local_queries: Arc::default(),
         here: lakeserve_common_datafusion::session::topology::ProcessResources::with_cores(4),
         warm_written: true,

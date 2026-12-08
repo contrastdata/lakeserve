@@ -30,6 +30,7 @@ use datafusion::physical_plan::{
     ReplaceChildrenOptions, SpillManager,
 };
 use futures::StreamExt;
+use lakeserve_common_datafusion::session::policy::Grant;
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_mesh::proto::{
     FileTable, Peer, PlannedFile, RuntimeFilterBuild, RuntimeFilterUse, SharedBuild, ShuffleInput,
@@ -119,20 +120,32 @@ pub(crate) enum Placement {
 }
 
 impl Placement {
-    /// The worker the task starts on, counted as running there.
-    fn first(&self, cluster: &Cluster, builds: &[Vec<u8>]) -> Option<(String, Running)> {
+    /// The worker the task starts on, counted as running there; a query admitted with `grant` on
+    /// its worker goes where the grant fits if it may choose (see [`Cluster::start_single`]).
+    fn first(
+        &self,
+        cluster: &Cluster,
+        builds: &[Vec<u8>],
+        grant: Option<Grant>,
+    ) -> Option<(String, Running)> {
         let live = cluster.workers();
         match self {
             Placement::Fixed { worker, .. } => {
                 let running = cluster.load().start(worker, live_cores(&live, worker));
                 Some((worker.clone(), running))
             }
-            Placement::Balanced { ranking } => cluster.start_single(ranking, builds, &live),
+            Placement::Balanced { ranking } => cluster.start_single(ranking, builds, &live, grant),
         }
     }
 
     /// The worker the task runs on again after losing `lost`.
-    fn next(&self, cluster: &Cluster, lost: &str, builds: &[Vec<u8>]) -> Option<(String, Running)> {
+    fn next(
+        &self,
+        cluster: &Cluster,
+        lost: &str,
+        builds: &[Vec<u8>],
+        grant: Option<Grant>,
+    ) -> Option<(String, Running)> {
         let live: Vec<WorkerInfo> = cluster
             .workers()
             .iter()
@@ -147,7 +160,7 @@ impl Placement {
                 let running = cluster.load().start(id, live_cores(&live, id));
                 Some((id.clone(), running))
             }
-            Placement::Balanced { ranking } => cluster.start_single(ranking, builds, &live),
+            Placement::Balanced { ranking } => cluster.start_single(ranking, builds, &live, grant),
         }
     }
 }
@@ -468,7 +481,11 @@ impl ExecutionPlan for GatherExec {
         };
         let (worker, running) = task
             .placement
-            .first(&self.query.cluster, &task.routing_builds)
+            .first(
+                &self.query.cluster,
+                &task.routing_builds,
+                self.query.policy.worker_grant,
+            )
             .ok_or_else(|| worker_lost(format!("no worker is left for {}", self.query.id)))?;
         let stream = TaskStream {
             query: Arc::clone(&self.query),
@@ -640,6 +657,10 @@ impl TaskStream {
                 });
             }
         }
+        // A worker that reports its memory will report what the query held there.
+        if let Some(grant) = self.query.policy.worker_grant {
+            self.query.cluster.grant_sent(&self.worker, grant.id);
+        }
         let request = StartTask {
             query_id: self.query.id.to_string(),
             plan: task.plan.to_vec(),
@@ -681,6 +702,7 @@ impl TaskStream {
             &self.query.cluster,
             &self.worker,
             &self.task().routing_builds,
+            self.query.policy.worker_grant,
         ) else {
             return Err(self.failure(error, retryable));
         };

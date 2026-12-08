@@ -46,6 +46,36 @@ message WorkerRouting {
   // Outstanding core-equivalents from other coordinators. The recipient counts its own dispatches.
   uint32 other_running = 1;
   repeated CachedBuild builds = 2;
+  // The worker's query memory; absent if it has no budget, or the worker does not say.
+  WorkerMemory memory = 3;
+}
+
+// A worker's query memory. `free` and `room` count what the worker holds beyond what its
+// allocator counts as used; the floor, the light bytes and grants are as the allocator counts them.
+message WorkerMemory {
+  // What the budget leaves for queries to start with: what the worker does not use, less what the
+  // queries it granted memory have yet to take of their grants.
+  uint64 free = 1;
+  // What the budget leaves beyond what the worker uses.
+  uint64 room = 2;
+  uint64 budget = 3;
+  // What a heavy query may always hold.
+  uint64 query_floor = 4;
+  // What a light query holds at most.
+  uint64 light_bytes = 5;
+  // The grants of the recipient's queries that the worker holds.
+  repeated uint64 grants = 6;
+  // The grants of the recipient's queries that ended on the worker since its last report.
+  repeated EndedGrant ended = 7;
+}
+
+// A grant that ended on a worker.
+message EndedGrant {
+  uint64 id = 1;
+  // The most the query held there at once, as the allocator counts it.
+  uint64 peak = 2;
+  // Whether the query held all it would have: it was not refused memory or cancelled for memory.
+  bool clean = 3;
 }
 
 message CachedBuild {
@@ -122,6 +152,16 @@ message QueryPolicy {
   // The query runs for EXPLAIN ANALYZE: each stage of the request reports what its operators
   // measured to the coordinator once it ends, as a StageMetrics frame.
   bool analyze = 3;
+  // The memory the coordinator admitted the query with on the receiving worker, which the worker
+  // charges the query until it held it there; absent if it was admitted on no memory.
+  MemoryGrant memory_grant = 4;
+}
+
+message MemoryGrant {
+  // Unique among the grants of the coordinator, not of the worker.
+  uint64 id = 1;
+  // As the allocator counts them.
+  uint64 bytes = 2;
 }
 
 // What a task's own stage is of its query.

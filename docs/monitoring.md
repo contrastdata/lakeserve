@@ -44,6 +44,11 @@ Present on coordinators only.
 | `lakeserve_admission_running` | gauge | | Queries that hold a place to run. | Stable |
 | `lakeserve_admission_queued` | gauge | | Queries waiting for a place. | Stable |
 | `lakeserve_admission_overloaded` | gauge | | `1` while the queue is overloaded (newest waiters go first, old ones are shed), else `0`. | Stable |
+| `lakeserve_memory_admission_wait_seconds` | histogram | `priority`: `interactive`, `background` | Time queries waited for the memory their plans need before they started (see [capacity](capacity.md#waiting-for-memory)). | Experimental |
+| `lakeserve_memory_admission_needs_total` | counter | `source`: `exact`, `shape`, `prior`, `small` | Queries admitted on memory, by where their need came from: runs of the same plan, runs of the plan with other literals, or for a plan never seen, a guess for one that holds state or little for one that streams. | Experimental |
+| `lakeserve_memory_admission_waiting` | gauge | `priority`: `interactive`, `background` | Queries waiting for memory. | Experimental |
+| `lakeserve_memory_admission_progress_starts_total` | counter | | Queries that started without room for their need, as the first to wait while no query admitted on memory ran. | Experimental |
+| `lakeserve_memory_admission_overdue_starts_total` | counter | | Queries that started without room for their need, as the first to wait after waiting 60 seconds. At most one starts so every 5 seconds. | Experimental |
 
 ### Memory
 
@@ -58,6 +63,7 @@ Present on coordinators only.
 | `lakeserve_query_memory_held_bytes` | gauge | | Bytes running queries hold, including others' allocations they hold. | Stable |
 | `lakeserve_query_memory_adopted_bytes` | gauge | | Bytes running queries hold that other threads allocated for them, such as block cache reads. | Stable |
 | `lakeserve_query_memory_reserved_bytes` | gauge | | Bytes running queries have reserved from the query memory pool. | Stable |
+| `lakeserve_query_memory_granted_bytes` | gauge | | Bytes running queries were granted when admitted on memory, which the budget counts as theirs until they end. | Experimental |
 | `lakeserve_heavy_queries` | gauge | | Running queries that hold more memory than a light query may. | Stable |
 | `lakeserve_scan_gate_waiting_reads` | gauge | | Scan reads waiting for memory to fall below the budget. | Stable |
 | `lakeserve_memory_reclaims_total` | counter | | Times the server made operators spill to free memory. | Stable |

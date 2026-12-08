@@ -12,7 +12,7 @@ use lakeserve_distributed::{
     BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory, Placements,
 };
 use lakeserve_execution::admission::{
-    Admission, AdmissionConfig, AdmissionOptions, DEFAULT_MAX_QUEUED,
+    Admission, AdmissionConfig, AdmissionOptions, DEFAULT_MAX_QUEUED, MemoryAdmissionMode,
 };
 use lakeserve_mesh::{Coordinator, Secret};
 use lakeserve_object_store::cleanup;
@@ -277,6 +277,7 @@ pub(crate) fn run_engine(
             },
             admission_config.background_max_running,
         )
+        .with_memory_admission(admission_config.memory == MemoryAdmissionMode::On)
         .with_written_files_warmed(block_cache.disk.write_through)
         .with_resources(node.process_resources(local_cores));
         let engine = Engine {

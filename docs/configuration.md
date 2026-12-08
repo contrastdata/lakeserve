@@ -342,6 +342,7 @@ least 1 GiB, and at most `size` if set). See [Block cache and spill files](block
 | `admission.background_scan_bytes` | `1073741824` (1 GiB) | Queries whose scans read more bytes than this run in the background, at a lower OS priority. | Stable |
 | `admission.queue_timeout_ms` | unset | A fixed wait in milliseconds, in arrival order without shedding, instead of a wait based on how long queries hold their places. | Experimental |
 | `admission.background_max_running` | `0` | Background queries that run at once; `0` adds no limit beyond `max_running` and the memory each needs (see [capacity](capacity.md#background-queries)). | Experimental |
+| `admission.memory` | `on` | Whether queries start once the memory has room for what their plans need beside what running queries were granted (`on`), or without waiting for memory (`off`), background queries too. See [capacity](capacity.md#waiting-for-memory). | Experimental |
 | `admission.cpu_slots.mode` | `enforce` | How running queries share the cores: `enforce` (work beyond a query's share waits), `observe` (shares computed, nothing waits) or `off`. | Experimental |
 
 ## Mesh

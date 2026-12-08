@@ -13,7 +13,10 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use lakeserve_distributed::{JOIN_PRUNING, Placements, REPEATED_PARTS};
+use lakeserve_distributed::{
+    JOIN_PRUNING, MEMORY_ADMISSION, MemoryAdmissionCounters, Placements, REPEATED_PARTS,
+    WAIT_BUCKETS,
+};
 use lakeserve_execution::admission::Admission;
 use lakeserve_execution::memory_pool::ServerMemoryPool;
 use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
@@ -75,6 +78,7 @@ impl Metrics {
         if let Some(served) = &self.served {
             render_queries(&mut out, &served.queries);
             render_admission(&mut out, &served.admission);
+            render_memory_admission(&mut out, &MEMORY_ADMISSION);
             if let Some(placements) = &served.placements {
                 render_placements(&mut out, placements);
             }
@@ -173,7 +177,7 @@ impl Metrics {
             ),
             (
                 "lakeserve_memory_cancelled_queries_total",
-                "Queries the server cancelled, each the one that held the most, to stay below its hard limit.",
+                "Queries the server cancelled, each the one that held the most beyond its grant, to stay below its hard limit.",
                 self.pool.cancelled_queries(),
             ),
         ] {
@@ -624,6 +628,17 @@ impl Metrics {
                 Some(self.pool.reserved_by_queries()),
             ),
             (
+                "lakeserve_query_memory_granted_bytes",
+                "Bytes running queries were granted when they were admitted on memory, as the allocator counts them.",
+                Some(
+                    self.pool
+                        .grants()
+                        .iter()
+                        .map(|grant| usize::try_from(grant.bytes).unwrap_or(usize::MAX))
+                        .fold(0, usize::saturating_add),
+                ),
+            ),
+            (
                 "lakeserve_heavy_queries",
                 "Running queries that hold more memory than a light query may.",
                 Some(self.pool.heavy_queries()),
@@ -807,6 +822,82 @@ fn render_admission(out: &mut String, admission: &Admission) {
     );
 }
 
+/// What memory admission did: how long queries waited for memory, by priority, where their needs
+/// came from, the queries that wait now, and those that started as no granted query ran.
+fn render_memory_admission(out: &mut String, admission: &MemoryAdmissionCounters) {
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_memory_admission_wait_seconds How long queries waited for the memory \
+         their plans need before they started, by priority.\n\
+         # TYPE lakeserve_memory_admission_wait_seconds histogram"
+    );
+    for (priority, waits) in ["interactive", "background"].iter().zip(&admission.waits) {
+        let mut count = 0;
+        for (bucket, bound) in waits.buckets.iter().zip(
+            WAIT_BUCKETS
+                .iter()
+                .map(|bound| bound.to_string())
+                .chain(["+Inf".to_string()]),
+        ) {
+            count += load(bucket);
+            let _ = writeln!(
+                out,
+                "lakeserve_memory_admission_wait_seconds_bucket{{priority=\"{priority}\",le=\"{bound}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "lakeserve_memory_admission_wait_seconds_sum{{priority=\"{priority}\"}} {:.6}\n\
+             lakeserve_memory_admission_wait_seconds_count{{priority=\"{priority}\"}} {count}",
+            load(&waits.micros) as f64 / 1e6,
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_memory_admission_needs_total Queries admitted on memory, by where their \
+         need came from: runs of the same plan (exact), of the plan with other literals (shape), \
+         or for a plan never seen, a guess for one that holds state (prior) or little for one \
+         that streams (small).\n\
+         # TYPE lakeserve_memory_admission_needs_total counter"
+    );
+    for (source, count) in MemoryAdmissionCounters::need_sources()
+        .iter()
+        .zip(&admission.needs)
+    {
+        let _ = writeln!(
+            out,
+            "lakeserve_memory_admission_needs_total{{source=\"{source}\"}} {}",
+            load(count)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_memory_admission_waiting Queries that wait for memory, by priority.\n\
+         # TYPE lakeserve_memory_admission_waiting gauge\n\
+         lakeserve_memory_admission_waiting{{priority=\"interactive\"}} {}\n\
+         lakeserve_memory_admission_waiting{{priority=\"background\"}} {}",
+        load(&admission.waiting[0]),
+        load(&admission.waiting[1]),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_memory_admission_progress_starts_total",
+        "Queries that started without room for their need, as the first to wait while no query \
+         admitted on memory ran.",
+        load(&admission.progress_starts),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_memory_admission_overdue_starts_total",
+        "Queries that started without room for their need, as the first to wait after waiting 60 \
+         seconds.",
+        load(&admission.overdue_starts),
+    );
+}
+
 /// The queries a coordinator answered, by how they ended, and the time they took.
 fn render_placements(out: &mut String, placements: &Placements) {
     let counts = placements.counts();
@@ -936,6 +1027,32 @@ mod tests {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn memory_admission_renders_its_waits_as_a_histogram_by_priority() {
+        let counters = MemoryAdmissionCounters::new();
+        counters.waits[1].observe(std::time::Duration::from_millis(300));
+        counters.waits[1].observe(std::time::Duration::from_secs(20));
+        counters.needs[0].store(3, Ordering::Relaxed);
+        let mut out = String::new();
+        render_memory_admission(&mut out, &counters);
+        let lines: Vec<_> = out.lines().filter(|line| !line.starts_with('#')).collect();
+        for line in [
+            "lakeserve_memory_admission_wait_seconds_bucket{priority=\"interactive\",le=\"+Inf\"} 0",
+            "lakeserve_memory_admission_wait_seconds_bucket{priority=\"background\",le=\"0.1\"} 0",
+            "lakeserve_memory_admission_wait_seconds_bucket{priority=\"background\",le=\"0.5\"} 1",
+            "lakeserve_memory_admission_wait_seconds_bucket{priority=\"background\",le=\"30\"} 2",
+            "lakeserve_memory_admission_wait_seconds_sum{priority=\"background\"} 20.300000",
+            "lakeserve_memory_admission_wait_seconds_count{priority=\"background\"} 2",
+            "lakeserve_memory_admission_needs_total{source=\"exact\"} 3",
+            "lakeserve_memory_admission_needs_total{source=\"small\"} 0",
+            "lakeserve_memory_admission_waiting{priority=\"background\"} 0",
+            "lakeserve_memory_admission_progress_starts_total 0",
+            "lakeserve_memory_admission_overdue_starts_total 0",
+        ] {
+            assert!(lines.contains(&line), "{line} in {lines:#?}");
+        }
+    }
 
     #[test]
     fn placements_render_by_where_and_why() {

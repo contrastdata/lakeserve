@@ -1,15 +1,18 @@
 //! The coordinator's view of its workers.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use datafusion::config::ConfigOptions;
 use datafusion::physical_plan::fingerprint::Fingerprint;
 use lakeserve_common_datafusion::history::CardinalityHistory;
+use lakeserve_common_datafusion::session::policy::Grant;
 use lakeserve_execution::reuse::build_savings_bytes;
-use lakeserve_mesh::proto::{StageMetrics, StageObservations, WorkerRouting};
+use lakeserve_mesh::proto::{
+    EndedGrant, StageMetrics, StageObservations, WorkerMemory, WorkerRouting,
+};
 use lakeserve_mesh::{Coordinator, FrameKind, Membership, Mux, WorkerInfo};
 use tokio::sync::watch;
 
@@ -45,7 +48,19 @@ struct State {
     key_outcomes: KeyOutcomes,
     /// The last membership version whose workers of another build were reported.
     reported_other_builds: AtomicU64,
+    /// The grants of this coordinator's queries that went to workers, by grant.
+    sent_grants: Mutex<BTreeMap<u64, SentGrant>>,
 }
+
+/// Where a grant of a query went.
+#[derive(Debug, Default)]
+struct SentGrant {
+    /// The workers that report their memory and that it was sent to.
+    workers: BTreeSet<String>,
+}
+
+/// The grants whose workers the coordinator keeps; the oldest are forgotten first.
+const KEPT_GRANTS: usize = 4096;
 
 impl std::fmt::Debug for Cluster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -103,6 +118,7 @@ impl Cluster {
             placements,
             key_outcomes: KeyOutcomes::default(),
             reported_other_builds: AtomicU64::new(0),
+            sent_grants: Mutex::default(),
         }))
     }
 
@@ -136,47 +152,133 @@ impl Cluster {
         &self.0.load
     }
 
+    /// Picks the worker of a single-worker query, ranked by `ranking` and the bytes its cached
+    /// `builds` save on each worker, and counts the query on it: see
+    /// [`WorkerLoad::start_single`]. A query admitted with `grant` on its worker goes first to the
+    /// workers whose memory, as they last reported it, has room for the grant, ranked as they
+    /// are: one that would spill elsewhere loses more than its cached data saves.
     pub(crate) fn start_single(
         &self,
         ranking: &[(String, u64)],
         builds: &[Vec<u8>],
         live: &[WorkerInfo],
+        grant: Option<Grant>,
     ) -> Option<(String, Running)> {
+        let roomy = grant.map_or_else(HashSet::new, |grant| self.with_room_for(grant));
         let reports =
             if live.len() > 1 && (!builds.is_empty() || live.iter().any(|w| w.coordinators > 1)) {
                 self.0.coordinator.routing()
             } else {
                 HashMap::new()
             };
+        let mut ranked: Vec<_> = ranking.iter().collect();
         if builds.is_empty()
             || reports
                 .values()
                 .all(|report| report.routing.builds.is_empty())
         {
-            return self.load().start_single(
-                ranking.iter().map(|(id, _)| id),
-                live,
-                &reports,
-                Instant::now(),
-            );
+            ranked.sort_by_key(|(id, _)| !roomy.contains(id));
+        } else {
+            let needed: HashSet<_> = builds
+                .iter()
+                .filter_map(|bytes| {
+                    Some(Fingerprint::from_bytes(bytes.as_slice().try_into().ok()?))
+                })
+                .collect();
+            ranked.sort_by_cached_key(|(id, bytes)| {
+                let saved = reports
+                    .get(id)
+                    .map_or(0, |r| saved_build_bytes(&r.routing, &needed));
+                (
+                    !roomy.contains(id),
+                    std::cmp::Reverse(u128::from(*bytes) + saved),
+                )
+            });
         }
-        let needed: std::collections::HashSet<_> = builds
-            .iter()
-            .filter_map(|bytes| Some(Fingerprint::from_bytes(bytes.as_slice().try_into().ok()?)))
-            .collect();
-        let mut ranked: Vec<_> = ranking.iter().collect();
-        ranked.sort_by_cached_key(|(id, bytes)| {
-            let saved = reports
-                .get(id)
-                .map_or(0, |r| saved_build_bytes(&r.routing, &needed));
-            std::cmp::Reverse(u128::from(*bytes) + saved)
-        });
         self.load().start_single(
             ranked.into_iter().map(|(id, _)| id),
             live,
             &reports,
             Instant::now(),
         )
+    }
+
+    /// The live workers whose free memory, as they last reported it, holds `grant`.
+    fn with_room_for(&self, grant: Grant) -> HashSet<String> {
+        self.worker_memory()
+            .into_iter()
+            .filter(|(_, memory)| memory.free >= grant.bytes)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// What the live workers that report their memory and have a budget last reported of it, by
+    /// worker, unless the report is a few seconds old.
+    pub(crate) fn worker_memory(&self) -> Vec<(String, WorkerMemory)> {
+        let reports = self.0.coordinator.routing();
+        self.workers()
+            .iter()
+            .filter_map(|worker| {
+                let memory = reports.get(&worker.id)?.routing.memory.as_ref()?;
+                (memory.budget > 0).then(|| (worker.id.clone(), memory.clone()))
+            })
+            .collect()
+    }
+
+    /// The grants of this coordinator's queries that ended on the workers since this was last
+    /// asked, oldest first, with the worker of each.
+    pub(crate) fn take_ended_grants(&self) -> Vec<(String, EndedGrant)> {
+        self.0.coordinator.take_ended_grants()
+    }
+
+    fn sent_grants(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, SentGrant>> {
+        self.0
+            .sent_grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where the grant `id` went, kept until [`Self::reached`] is asked.
+    fn sent_grant(sent: &mut BTreeMap<u64, SentGrant>, id: u64) -> &mut SentGrant {
+        if !sent.contains_key(&id) {
+            while sent.len() >= KEPT_GRANTS {
+                sent.pop_first();
+            }
+        }
+        sent.entry(id).or_default()
+    }
+
+    /// Notes that the grant `id` was sent to `worker`. A worker that reports its memory, or that
+    /// registered a budget for its queries and so reports its memory once it holds a grant of
+    /// this coordinator's, will report what the query held: it counts as reached by the grant
+    /// until [`Self::reached`] is asked. One that does not is never waited for.
+    pub(crate) fn grant_sent(&self, worker: &str, id: u64) {
+        let reports = self.0.coordinator.routing();
+        let reports_memory = reports
+            .get(worker)
+            .and_then(|report| report.routing.memory.as_ref())
+            .is_some_and(|memory| memory.budget > 0)
+            || self
+                .workers()
+                .iter()
+                .any(|live| live.id == worker && live.memory_limit.is_some());
+        if reports_memory {
+            let mut sent = self.sent_grants();
+            Self::sent_grant(&mut sent, id)
+                .workers
+                .insert(worker.to_string());
+        }
+    }
+
+    /// The live workers that report their memory that the grant `id` was sent to, which it is
+    /// forgotten for.
+    pub(crate) fn reached(&self, id: u64) -> Vec<String> {
+        let sent = self.sent_grants().remove(&id).unwrap_or_default();
+        let live = self.workers();
+        sent.workers
+            .into_iter()
+            .filter(|worker| live.iter().any(|live| &live.id == worker))
+            .collect()
     }
 
     /// The live workers.
@@ -222,10 +324,7 @@ impl Cluster {
 }
 
 /// The equivalent scan bytes saved by this worker's confirmed, reusable builds.
-fn saved_build_bytes(
-    report: &WorkerRouting,
-    needed: &std::collections::HashSet<Fingerprint>,
-) -> u128 {
+fn saved_build_bytes(report: &WorkerRouting, needed: &HashSet<Fingerprint>) -> u128 {
     report
         .builds
         .iter()

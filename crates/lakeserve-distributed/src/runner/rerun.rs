@@ -123,7 +123,7 @@ fn drop_in_background<T: Send + 'static>(value: T) {
 }
 
 /// Whether a query failed for want of memory, here or on a worker.
-fn ran_out_of_memory(error: &DataFusionError) -> bool {
+pub(super) fn ran_out_of_memory(error: &DataFusionError) -> bool {
     matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 

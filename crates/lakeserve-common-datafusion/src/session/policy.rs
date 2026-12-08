@@ -20,6 +20,22 @@ pub struct QueryPolicy {
     pub background: bool,
     /// The query runs for `EXPLAIN ANALYZE`: its stages report what they measured.
     pub analyze: bool,
+    /// The memory the query was admitted with in the process that runs this part of it, which
+    /// that process charges it until it held it; `None` if it was admitted on no memory.
+    pub memory_grant: Option<Grant>,
+    /// The memory the query was admitted with on each worker that runs a part of it, which each
+    /// worker charges it as its own grant; `None` if no worker was granted memory for it.
+    pub worker_grant: Option<Grant>,
+}
+
+/// The memory a query was admitted with in one process: what it is expected to hold there at its
+/// peak, in bytes as the allocator counts them. The process's budget counts what it holds beyond
+/// that count as used, so a grant does not count it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Grant {
+    /// The grant's identity, unique among the grants of the process that admitted the query.
+    pub id: u64,
+    pub bytes: u64,
 }
 
 impl QueryPolicy {
@@ -56,6 +72,14 @@ mod tests {
             memory_retry: true,
             background: true,
             analyze: false,
+            memory_grant: Some(Grant {
+                id: 7,
+                bytes: 1 << 20,
+            }),
+            worker_grant: Some(Grant {
+                id: 7,
+                bytes: 4 << 20,
+            }),
         };
         policy.install(&mut config);
         assert_eq!(QueryPolicy::of(&config), policy);

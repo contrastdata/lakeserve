@@ -93,6 +93,9 @@ pub struct AdmissionConfig {
     pub background_max_running: u16,
     /// Background queries that may wait for an execution slot or an exclusive memory retry.
     pub background_max_queued: usize,
+    /// Whether queries start once the memory has room for what their plans need (`on`), or at
+    /// once (`off`).
+    pub memory: MemoryAdmissionMode,
     /// How queries share the node's cores: each poll of a query's spawned work holds one of a slot
     /// per core, divided between queries by their demand and by a weight that falls as their work
     /// runs, so that short queries beside long ones keep their latency. See
@@ -115,9 +118,18 @@ impl Default for AdmissionConfig {
             background_scan_bytes: 1 << 30,
             background_max_running: 0,
             background_max_queued: 4,
+            memory: MemoryAdmissionMode::On,
             cpu_slots: CpuSlotsConfig::default(),
         }
     }
+}
+
+/// Whether queries wait for memory before they start: `admission.memory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryAdmissionMode {
+    On,
+    Off,
 }
 
 /// The `admission.cpu_slots` section: how queries share the node's cores.

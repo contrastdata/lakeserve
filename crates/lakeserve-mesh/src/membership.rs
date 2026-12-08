@@ -5,7 +5,7 @@
 //! notice lost workers sooner through connection errors; membership only decides where new work
 //! goes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use crate::connection::{Connection, Secret, accept_connections};
 use crate::error::{MeshError, MeshResult};
 use crate::frame::{Frame, FrameKind};
-use crate::proto::{Heartbeat, Register, Registered, WorkerRouting};
+use crate::proto::{EndedGrant, Heartbeat, Register, Registered, WorkerRouting};
 use crate::runtime::on_runtime;
 use crate::stream::{ControlFrame, Mux};
 
@@ -26,6 +26,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// Rides out a node whose threads query operators hold for seconds; a dead worker is noticed at
 /// once through its connection.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The ended grants that workers reported and the coordinator kept for whoever takes them; the
+/// oldest are forgotten first.
+const KEPT_ENDED: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerInfo {
@@ -80,6 +83,8 @@ struct Registry {
     version: u64,
     workers: HashMap<String, (WorkerInfo, Mux)>,
     routing: HashMap<String, (Instant, Arc<WorkerRouting>)>,
+    /// The grants that ended on the workers, with the worker of each, oldest first.
+    ended: VecDeque<(String, EndedGrant)>,
 }
 
 impl Registry {
@@ -123,6 +128,7 @@ impl Coordinator {
                 version: 0,
                 workers: HashMap::new(),
                 routing: HashMap::new(),
+                ended: VecDeque::new(),
             })),
             membership: watch::channel(Membership::default()).0,
             reports: Arc::default(),
@@ -174,6 +180,13 @@ impl Coordinator {
                 (id.clone(), report)
             })
             .collect()
+    }
+
+    /// The grants of this coordinator's queries that ended on the workers since this was last
+    /// asked, oldest first, with the id of the worker of each. A worker's report says only what
+    /// ended since its last one, so the reports' ended grants are kept here until taken.
+    pub fn take_ended_grants(&self) -> Vec<(String, EndedGrant)> {
+        self.registry().ended.drain(..).collect()
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -232,8 +245,19 @@ impl Coordinator {
                         Ok(heartbeat) => heartbeat,
                         Err(err) => break Err(err),
                     };
-                    if let Some(report) = heartbeat.routing {
+                    if let Some(mut report) = heartbeat.routing {
+                        let ended = report
+                            .memory
+                            .as_mut()
+                            .map(|memory| std::mem::take(&mut memory.ended))
+                            .unwrap_or_default();
                         let mut registry = self.registry();
+                        for grant in ended {
+                            if registry.ended.len() >= KEPT_ENDED {
+                                registry.ended.pop_front();
+                            }
+                            registry.ended.push_back((id.clone(), grant));
+                        }
                         if registry
                             .workers
                             .get(&id)
@@ -361,6 +385,7 @@ async fn send_heartbeats(mux: Mux) {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::proto::WorkerMemory;
 
     fn worker(id: &str) -> WorkerInfo {
         WorkerInfo {
@@ -395,9 +420,20 @@ mod tests {
             .await
             .unwrap();
         let version = coordinator.membership().borrow().version;
+        let ended = EndedGrant {
+            id: 7,
+            peak: 1 << 20,
+            clean: true,
+        };
         let report = WorkerRouting {
             other_running: 3,
             builds: vec![],
+            memory: Some(WorkerMemory {
+                free: 1 << 30,
+                grants: vec![8],
+                ended: vec![ended],
+                ..WorkerMemory::default()
+            }),
         };
         let frame = Heartbeat {
             routing: Some(report),
@@ -415,6 +451,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(coordinator.routing()["a"].routing.other_running, 3);
+        // What ended since the worker's last report is kept until taken, once.
+        let memory = coordinator.routing()["a"].routing.memory.clone().unwrap();
+        assert_eq!((memory.grants, memory.ended), (vec![8], vec![]));
+        assert_eq!(coordinator.take_ended_grants(), [("a".to_string(), ended)]);
+        assert!(coordinator.take_ended_grants().is_empty());
         assert_eq!(coordinator.membership().borrow().version, version);
         {
             let mut registry = coordinator.registry();

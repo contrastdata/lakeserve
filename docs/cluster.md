@@ -43,7 +43,42 @@ the step applies, and why not when it does not. Add a new step there, not to one
 
 `lakeserve_common_datafusion::session::policy::QueryPolicy` (memory retry, priority, analysis)
 goes to the workers with every task, along with the session's options and the task's role. Policy
-that one process keeps to itself makes workers run the query differently.
+that one process keeps to itself makes workers run the query differently. Its memory grants are
+the exception: `memory_grant` is what the process that holds it admitted the query with, and
+`worker_grant` is sent to each worker as that worker's `memory_grant` (`encode_policy`).
+
+## Memory admission
+
+The coordinator admits each query on memory once, in `execute_at_priority`
+(`lakeserve-distributed/src/runner/admission`), before it is placed, against the memory of every
+process the query will run in. Admission reads processes through its `Sites`: `LocalSites` for a
+single node, `ClusterSites` for the coordinator's own pool and its workers' last reports. A plan's
+need is kept under keys that include where it runs (local, one worker or fanned out), as the most
+it held here and on the worker that held the most.
+
+- A query that runs on the coordinator takes its need of the coordinator's memory. One that fans
+  out takes its worker need of every worker that reports its memory, and one that runs on one
+  worker takes it of the worker with the most free; `Cluster::start_single` then prefers, in their
+  ranking, the workers whose reported free memory holds the grant.
+- `GatherExec` sends each worker the grant with its `StartTask` and notes the workers it reached
+  (`Cluster::grant_sent`). The worker registers it with the query's pool (`worker/grants.rs`)
+  under an id of its own, since two coordinators number their grants alike, and tells each
+  coordinator only of the grants of its own queries.
+- Each worker's heartbeat (`WorkerRouting.memory`, `worker/routing.rs`) reports its free memory,
+  room, budget, floor, the grants it holds and the grants that ended since its last report
+  with what their queries held, to each coordinator that sent it a grant. A heartbeat carries the
+  cached builds whole too, so one goes out for memory alone at most every 100 ms: once a grant
+  starts or ends or free memory moves by a 64th of the budget, and at least every second.
+- A grant counts against a worker until the worker's report shows it. A worker that does not
+  report memory, or whose report is older than three seconds, is not waited for, and what queries
+  were to take of it stays to take until it reports again. What queries were to take of a worker
+  that left is forgotten.
+- A query's need is kept once it ended here and on every worker it reached (that reports its
+  memory or registered a budget), or a minute after it ended with what reported by then. A query
+  whose output did not end and that did not fail for want of memory is not kept.
+- A run again after a lost worker holds the same grants; what its first run held here no longer
+  counts. A run again after running out of memory is granted what the plan needs once the failed
+  run is kept, here and on the workers.
 
 ## Seeing where a query ran
 
