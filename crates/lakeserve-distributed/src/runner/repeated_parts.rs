@@ -600,6 +600,10 @@ fn collect_part_builds(
         let Some(build) = part_rows_unexchanged(join.left(), source)? else {
             return Ok(Transformed::no(node));
         };
+        log::debug!(
+            "repeated parts: a partitioned {} join collects a part's rows",
+            join.join_type()
+        );
         Ok(Transformed::yes(collected(join, build)?))
     })
     .map(|transformed| transformed.data)
