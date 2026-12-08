@@ -4,7 +4,30 @@ What changed for people who run or query Lakeserve, newest release first. Each r
 needs action before upgrading, then what was fixed and added. Changes that only move code are not
 listed. [docs/README.md](docs/README.md#versions) says what a version number promises.
 
-## Unreleased
+## 0.2.1 (2026-12-08)
+
+### Before you upgrade
+
+- **PostgreSQL port.** `lakeserve start` and `lakeserve install` now also listen for PostgreSQL
+  clients on `127.0.0.1:15432`, and a server does not start if that port is taken ("cannot listen
+  for PostgreSQL clients"). Give each server on a host its own `--pg-address`, or move whatever
+  else holds the port. `lakeserve coordinator` serves PostgreSQL only when given `--pg-address`.
+- **Passwords for PostgreSQL clients.** A password file written by an earlier version has no
+  SCRAM-SHA-256 verifier beside it, so PostgreSQL clients cannot log in with it; Spark Connect and
+  HTTP are unaffected. To let them, delete the file and write the password again with
+  `lakeserve password`.
+
+### Behaviour that changed
+
+- Planning a query reads the frequent-items sketches of the Iceberg tables it resolves from their
+  statistics files, once per statistics file while the metadata cache keeps them.
+- The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no
+  effect: whether a scan reads its files as they are listed is chosen for each query (see
+  `iceberg.stream_files`). It is still accepted.
+- Parquet files that Lakeserve writes order `float` and `double` statistics by the IEEE 754 total
+  order and record their NaN counts, as arrow-rs 60.1.0 does. A page or row group that holds only
+  NaN has NaN bounds instead of none. Readers that predate this order ignore the statistics of
+  these columns: they lose row-group pruning on them, not rows.
 
 ### Fixed
 
@@ -223,18 +246,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   of metadata loaded from Polaris over a 70 Mbit/s link in 80 ms instead of 207 ms. On a fast
   local network, the catalog's compression can add a few milliseconds: set the catalog's `gzip`
   to `false` for a catalog on the same host or network.
-
-### Behaviour that changed
-
-- Planning a query reads the frequent-items sketches of the Iceberg tables it resolves from their
-  statistics files, once per statistics file while the metadata cache keeps them.
-- The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no
-  effect: whether a scan reads its files as they are listed is chosen for each query (see
-  `iceberg.stream_files`). It is still accepted.
-- Parquet files that Lakeserve writes order `float` and `double` statistics by the IEEE 754 total
-  order and record their NaN counts, as arrow-rs 60.1.0 does. A page or row group that holds only
-  NaN has NaN bounds instead of none. Readers that predate this order ignore the statistics of
-  these columns: they lose row-group pruning on them, not rows.
 
 ## 0.2.0 (2026-12-03)
 
