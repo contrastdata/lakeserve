@@ -668,9 +668,13 @@ mod tests {
     #[test]
     fn fallback_uses_only_a_private_disk_directory() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let parent =
-            Path::new(&std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into()))
-                .join(format!("spill-fallback-test-{}", std::process::id()));
+        // Beside the test binary, by an absolute path: tests that load the configuration in a
+        // jail change the working directory of the process meanwhile.
+        let binary = std::env::current_exe().unwrap();
+        let parent = binary
+            .parent()
+            .unwrap()
+            .join(format!("spill-fallback-test-{}", std::process::id()));
         std::fs::create_dir_all(&parent).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(private_disk_temp(&parent).is_err());
