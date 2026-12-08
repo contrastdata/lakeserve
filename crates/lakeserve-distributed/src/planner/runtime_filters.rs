@@ -107,6 +107,9 @@ pub(super) struct ScanFilters {
     pub(super) partitioned_wait_ms: u64,
     /// The most estimated build rows of a partitioned join whose filter producers wait for.
     pub(super) partitioned_max_rows: usize,
+    /// How long producers wait at least for a filter they wait for at all that carries summaries
+    /// of its keys, by which their scans skip files, row groups and pages before reading them.
+    pub(super) summary_wait_ms: u64,
     /// Whether the coordinator places a filter in the scans its keys come from when no dynamic
     /// filter of its join reached them.
     pub(super) inject: bool,
@@ -362,15 +365,21 @@ fn join_filters(
     let wanted = probe_types == build_types && (quick || small_partitioned);
     let scan_filter = dynamic_filter.filter(|_| wanted);
     let inject = wanted && scans.inject;
+    // The build summarizes its keys for the scans, collected or partitioned (each owner the keys
+    // of its partitions, which the producers unite), unless the physical optimizer found that no
+    // scan the join's filter reaches can prune by them (`HashJoinExec::key_summaries`).
+    let summarize = wanted && join.key_summaries;
+    // Summaries spare the scans whole files and row groups, not just rows they decode: such a
+    // filter is worth a longer wait, which a build that gives up on it ends at once.
     let scan_wait_ms = match (wanted, local) {
         (false, _) => 0,
         (true, true) => scans.wait_ms,
         (true, false) => scans.partitioned_wait_ms,
     };
-    // The build summarizes its keys for the scans, collected or partitioned (each owner the keys
-    // of its partitions, which the producers unite), unless the physical optimizer found that no
-    // scan the join's filter reaches can prune by them (`HashJoinExec::key_summaries`).
-    let summarize = wanted && join.key_summaries;
+    let scan_wait_ms = match summarize && scan_wait_ms > 0 {
+        true => scan_wait_ms.max(scans.summary_wait_ms),
+        false => scan_wait_ms,
+    };
     let mut filters = vec![];
     for (probe, columns) in probes {
         // The filter hashes build keys and probe columns alike only if their types are equal.
@@ -1118,13 +1127,15 @@ mod tests {
     }
 
     /// Producers wait `partitioned_wait_ms` for the filter of a partitioned join of at most
-    /// `partitioned_max_rows` build rows; a collected join's settings are the defaults.
+    /// `partitioned_max_rows` build rows; a collected join's settings are the defaults, and a
+    /// filter with summaries is waited for at least a second.
     fn partitioned_scans(partitioned_wait_ms: u64, partitioned_max_rows: usize) -> ScanFilters {
         ScanFilters {
             wait_ms: 500,
             max_rows: 1 << 20,
             partitioned_wait_ms,
             partitioned_max_rows,
+            summary_wait_ms: 1000,
             inject: true,
         }
     }
@@ -1144,11 +1155,12 @@ mod tests {
         assert_eq!((filter.probe, filter.local), (2, false));
         assert!(filter.key_columns.is_empty());
         assert_eq!(filter.scan_filter, Some(dynamic));
-        assert_eq!(filter.scan_wait_ms, 100);
         assert!(filter.waited_for());
         assert!(filter.inject);
-        // Each owner summarizes the keys of its partitions, which the producers unite.
+        // Each owner summarizes the keys of its partitions, which the producers unite, and by
+        // which the scans skip files before reading them: the filter is worth the longer wait.
         assert!(filter.summarize);
+        assert_eq!(filter.scan_wait_ms, 1000);
         // A build side past the bound, or no wait: the writers still apply the filter, and the
         // scans read every row.
         for scans in [partitioned_scans(100, 9), partitioned_scans(0, 10)] {
@@ -1186,9 +1198,11 @@ mod tests {
         );
         let filters = runtime_filters(&join, &exchanges, 0, partitioned_scans(100, 10)).unwrap();
         assert_eq!(filters.len(), 1);
-        // The scans still apply the filter, by each row's keys.
+        // The scans still apply the filter, by each row's keys, and wait for it only as long as
+        // a test of the rows they decode is worth.
         assert_eq!(filters[0].scan_filter, Some(dynamic));
         assert!(!filters[0].summarize);
+        assert_eq!(filters[0].scan_wait_ms, 100);
     }
 
     #[test]

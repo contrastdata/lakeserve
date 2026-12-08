@@ -335,7 +335,7 @@ impl Join {
 
 /// A session whose queries fan out over the workers, whose hash joins are all partitioned, and
 /// whose producers wait `wait_ms` for a partitioned join's filter of at most `max_rows` build
-/// rows (the default if `None`).
+/// rows (the default if `None`), with summaries or not.
 fn partitioned_session(wait_ms: u64, max_rows: Option<usize>) -> SessionContext {
     let mut options = default_session_options();
     let mut set = |option: &str, value: &str| options.set(option, value).unwrap();
@@ -353,6 +353,12 @@ fn partitioned_session(wait_ms: u64, max_rows: Option<usize>) -> SessionContext 
     set("lakeserve.distributed.adaptive_join_distribution", "false");
     set(
         "lakeserve.distributed.runtime_filter_scan_partitioned_wait_ms",
+        &wait_ms.to_string(),
+    );
+    // However the join's filter is summarized: a wait of 1 ms stays one that the filter most
+    // likely misses.
+    set(
+        "lakeserve.distributed.runtime_filter_scan_summary_wait_ms",
         &wait_ms.to_string(),
     );
     if let Some(max_rows) = max_rows {

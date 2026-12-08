@@ -4,6 +4,34 @@ What changed for people who run or query Lakeserve, newest release first. Each r
 needs action before upgrading, then what was fixed and added. Changes that only move code are not
 listed. [docs/README.md](docs/README.md#versions) says what a version number promises.
 
+## Unreleased
+
+### Fixed
+
+- On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
+  on while it still read its build side, as when it ran out of memory or held more keys than the
+  filter may, waited until the worker read its partitions to their end: they now learn it at once.
+- On a cluster, a scan whose runtime filter came later than its wait read the rest of its files
+  without it: it now applies the filter to the files and rows it has yet to read once it arrives,
+  as Impala, Doris and Trino do.
+
+### Faster
+
+- Hash joins prune their probe side's files, row groups and pages at run time by summaries of
+  their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
+  `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
+  where a scan its filter reaches can prune by them, and only as fine as that scan's pages, so
+  layouts whose files each span the key's whole range pay nothing, and their scans stop testing
+  their Iceberg bounds. On a cluster, runtime filters carry them to the scans of other stages, a
+  partitioned join's too, and scans wait up to
+  `lakeserve.distributed.runtime_filter_scan_summary_wait_ms` (1 s, as Impala, Doris and Trino
+  wait) for a filter that carries them. On TPC-H SF100 `lineitem` clustered by order key, joined
+  with the orders of 100 customers, a warm query took 37 ms instead of 250 ms in one process and
+  56 ms instead of 348 ms on a cluster; on a cluster without a disk cache, joined with the orders
+  of 10 customers, 0.78 s instead of 1.67 s, and 3 CPU seconds instead of 70. The only scan of a
+  read-only query also leaves out the files its filters rule out by their Iceberg bounds before
+  reading their footers.
+
 ## 0.2.1 (2026-12-08)
 
 ### Before you upgrade
@@ -131,16 +159,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   1.88 queries/s instead of 0.36, as fast as one at a time (1.81): they wrote 0.7 GB of spill
   files instead of 80 GB, and the slowest tenth of the queries took 15 s instead of 134 s. A
   query whose plan holds little starts at once. See [capacity](docs/capacity.md#background-queries).
-- Hash joins prune their probe side's files, row groups and pages at run time by summaries of
-  their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
-  `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
-  where a scan its filter reaches can prune by them, and only as fine as that scan's pages, so
-  layouts whose files each span the key's whole range pay nothing. On a cluster, runtime filters
-  carry them to the scans of other stages, a partitioned join's too. On TPC-H SF100 `lineitem`
-  clustered by order key, joined with the orders of 100 customers, a warm query took 37 ms
-  instead of 250 ms in one process and 56 ms instead of 348 ms on a cluster. The only scan of a
-  read-only query also leaves out the files its filters rule out by their Iceberg bounds before
-  reading their footers.
 - `date_add`, `date_sub`, `add_days`, `add_months` and `add_years` with a count from an integer
   column add it as a number instead of making an interval from text for each row:
   `date_add(DATE '1970-01-01', x)` over 10 million rows took as long as `date_from_unix_date(x)`,

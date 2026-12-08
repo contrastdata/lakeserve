@@ -6,9 +6,14 @@
 //! the join (`RuntimeFilterUse.scan_filter`). Before the scans read, the producer waits a little
 //! for the join's keys, then fills the dynamic filter with them: the summaries of the keys, which
 //! the scans test the bounds of their row groups and pages against, and a test of each row's keys
-//! that the scans apply while they decode. Either way the dynamic filter is complete before the
-//! scans read, so that they never wait for it: a filter that is late leaves the writer to drop the
-//! rows it rules out, as it does without this.
+//! that the scans apply while they decode. A filter whose summaries the scans can prune by is
+//! waited for longest (`runtime_filter_scan_summary_wait_ms`), as Impala, Doris and Trino's
+//! Iceberg connector wait about a second for theirs.
+//!
+//! A filter still missing when the wait is over is applied as it arrives, as by a producer that
+//! waits for none, so that how soon the build ends against the wait never decides between a scan
+//! that prunes and one that reads everything: under load, or from a cold cache, a build that
+//! misses the wait still prunes the files the scans open after it arrives.
 //!
 //! A producer that waits for no filter applies it as it arrives: the scans test each row against
 //! its parts, which keep every row until they have all arrived, so that the scans read on as they
@@ -73,19 +78,25 @@ impl ScanFilter {
     }
 
     /// Waits for the runtime filter, at most for the producer's wait, and fills the dynamic filter
-    /// with it if it is complete by then, else completes it unfilled. A producer that waits for
-    /// none and finds it missing has the dynamic filter test rows against the parts as they
+    /// with it if it is complete by then, or completes it unfilled if its build abandoned it. A
+    /// filter still missing by then has the dynamic filter test rows against the parts as they
     /// arrive, until [`Self::fill_late`]; returns whether it does.
     pub(crate) async fn settle(&self) -> Result<bool> {
-        if self.wait.is_zero() && !self.filter.is_settled() {
-            log::debug!("scan filter {:?} late", self.dynamic.expression_id());
-            self.test_on_arrival()?;
-            return Ok(true);
-        }
         let started = Instant::now();
-        self.filter.settled_within(self.wait).await;
-        self.fill(started)?;
-        Ok(false)
+        if !self.wait.is_zero() {
+            self.filter.settled_within(self.wait).await;
+        }
+        if self.filter.is_settled() {
+            self.fill(started)?;
+            return Ok(false);
+        }
+        log::debug!(
+            "scan filter {:?} late after {:?}",
+            self.dynamic.expression_id(),
+            started.elapsed()
+        );
+        self.test_on_arrival()?;
+        Ok(true)
     }
 
     /// Has the dynamic filter test each row's keys against the runtime filter's parts, which keep
@@ -504,14 +515,45 @@ mod tests {
             [Some(true), Some(true)]
         );
 
-        // A filter that does not arrive in time leaves the scan's filter `true`, and complete.
+        // A filter that does not arrive in time is applied as it arrives: the scan's filter stays
+        // pending, testing rows already, and is filled, summaries and all, once it comes.
         let (_, dynamic) = scan_with_filter();
-        let late = filters.filter(&FilterKey { filter: 2, ..key() }, 1);
-        let filled_late = ScanFilter::new(late, Arc::clone(&dynamic), Duration::from_millis(10), 1)
+        let late_key = FilterKey { filter: 2, ..key() };
+        let late = ScanFilter::new(
+            filters.filter(&late_key, 1),
+            Arc::clone(&dynamic),
+            Duration::from_millis(10),
+            1,
+        );
+        assert!(late.settle().await.unwrap());
+        let pending = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        assert!(!pending.is_complete());
+        assert_eq!(kept(&pending.current().unwrap(), vec![1, 3]), [true, true]);
+        let keys: ArrayRef = Arc::new(Int64Array::from(vec![3, 7]));
+        let summary = KeySummary::try_new(&[keys], SUMMARY_INTERVALS).unwrap();
+        let mut bloom = crate::runtime_filter::bloom::Bloom::for_keys(2);
+        hashes.iter().for_each(|&hash| bloom.insert(hash));
+        filters.add(&late_key, 0, 1, bloom, vec![summary]);
+        late.fill_late().await.unwrap();
+        assert!(pending.is_complete());
+        assert_eq!(
+            kept(&pending.current().unwrap(), vec![1, 3, 5, 7]),
+            [false, true, false, true]
+        );
+
+        // One that its build abandons while the producer waits completes the scan's filter
+        // unfilled, at once.
+        let (_, dynamic) = scan_with_filter();
+        let given_up_key = FilterKey { filter: 7, ..key() };
+        let given_up = filters.filter(&given_up_key, 1);
+        filters.abandon(&given_up_key, 1);
+        let started = Instant::now();
+        let waited = ScanFilter::new(given_up, Arc::clone(&dynamic), Duration::from_secs(60), 1)
             .settle()
             .await
             .unwrap();
-        assert!(!filled_late);
+        assert!(!waited);
+        assert!(started.elapsed() < Duration::from_secs(10));
         let settled = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
         assert!(settled.is_complete());
         assert_eq!(kept(&settled.current().unwrap(), vec![1]), [true]);

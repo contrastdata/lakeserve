@@ -214,6 +214,8 @@ struct RuntimeFilterBuilder {
     max_keys: usize,
     /// Set once the filter is abandoned, so that later batches are not hashed.
     abandoned: AtomicBool,
+    /// Set once the producers were told that the filter will not come, so that they are told once.
+    released: AtomicBool,
     /// The narrowest gap between keys that the summaries of each key column leave out: the
     /// values the narrowest page of the probe side spans (see `HashJoinExec::key_summary_min_gaps`).
     min_gaps: Vec<u128>,
@@ -306,6 +308,7 @@ impl RuntimeFilterBuilder {
             partitions,
             max_keys,
             abandoned: AtomicBool::new(false),
+            released: AtomicBool::new(false),
             min_gaps: build
                 .summary_min_gaps
                 .iter()
@@ -450,12 +453,27 @@ impl RuntimeFilterBuilder {
         self.release_waiting();
     }
 
-    /// Tells the producers on this worker that wait for a local filter that it will not come.
+    /// Tells the producers that wait for the filter that it will not come: those on this worker
+    /// of a local filter, or every producer of a partitioned join's, which cannot be complete
+    /// without this owner's part. An owner that gives up while it reads its partitions (past its
+    /// keys, out of memory, or a partition that failed) says so then rather than once they end,
+    /// as producers wait long for a filter with summaries (`runtime_filter_scan_summary_wait_ms`).
     fn release_waiting(&self) {
-        if self.local {
-            for target in &self.targets {
-                self.task.local_filters.abandon(&self.filter_key(target), 1);
-            }
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let frames: Vec<_> = self
+            .targets
+            .iter()
+            .flat_map(|target| self.abandoned(target))
+            .collect();
+        if frames.is_empty() {
+            return;
+        }
+        let task = Arc::clone(&self.task);
+        // Abandoning runs on the runtime's threads or on its blocking ones, which both have it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { send_parts(&task, frames).await });
         }
     }
 
@@ -1238,6 +1256,68 @@ mod tests {
             }
         });
         (address, parts)
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_gives_up_while_it_reads_tells_the_producers_at_once() {
+        let filters = Arc::new(RuntimeFilterRegistry::default());
+        let (address, mut arrived) = producer(Arc::clone(&filters)).await;
+        let task = Arc::new(TaskInputs {
+            query_id: "q".into(),
+            attempt: 0,
+            inputs: HashMap::new(),
+            addresses: HashMap::from([("p".to_string(), address)]),
+            peers: Arc::new(Peers::new(Secret::new(b"s"), Handle::current())),
+            filter_builds: vec![],
+            local_filters: Arc::new(RuntimeFilterRegistry::default()),
+        });
+        let build = RuntimeFilterBuild {
+            exchange: 1,
+            producers: vec!["p".into()],
+            owner: 1,
+            owners: 2,
+            max_keys: 100_000,
+            ..Default::default()
+        };
+        // A pool too small for the keys of the first batch.
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(64),
+        );
+        let builder = RuntimeFilterBuilder::new(
+            vec![Arc::new(Column::new("k", 0))],
+            2,
+            &[&build],
+            task,
+            &pool,
+            DistributedOptions::default().runtime_filter_max_size,
+        );
+        let key = FilterKey {
+            exchange: ExchangeKey {
+                query: "q".into(),
+                attempt: 0,
+                exchange: 1,
+            },
+            filter: 0,
+        };
+        let waiting = filters.filter(&key, 2);
+        let mut hashes = vec![];
+        builder.observe(&batch((0..1_000).collect()), &mut hashes);
+        // Neither of the owner's two partitions has ended, and the producer knows already.
+        let timeout = std::time::Duration::from_secs(30);
+        let part = tokio::time::timeout(timeout, arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(part.abandoned);
+        assert_eq!((part.exchange, part.filter), (1, 0));
+        assert_eq!((part.owner, part.owners), (1, 2));
+        waiting.settled_within(timeout).await;
+        assert!(waiting.is_settled());
+        assert!(waiting.complete().is_none());
+        // Told once: abandoning again sends nothing more.
+        builder.abandon();
+        let again = tokio::time::timeout(std::time::Duration::from_millis(200), arrived.recv());
+        assert!(again.await.is_err());
     }
 
     #[tokio::test]

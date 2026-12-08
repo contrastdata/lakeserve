@@ -262,6 +262,7 @@ impl StagePlanner<'_> {
             max_rows: self.options.runtime_filter_scan_max_rows,
             partitioned_wait_ms: self.options.runtime_filter_scan_partitioned_wait_ms,
             partitioned_max_rows: self.options.runtime_filter_scan_partitioned_max_rows,
+            summary_wait_ms: self.options.runtime_filter_scan_summary_wait_ms,
             inject: self.options.runtime_filter_scan_inject,
         }
     }
@@ -1753,8 +1754,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let wait = options.runtime_filter_scan_partitioned_wait_ms;
-        assert!(wait > 0);
+        // The join keeps its summaries, as one the physical optimizer has not turned them off
+        // for: the producers wait for them as long as for any filter with summaries.
+        let wait = options
+            .runtime_filter_scan_partitioned_wait_ms
+            .max(options.runtime_filter_scan_summary_wait_ms);
+        assert!(wait > options.runtime_filter_scan_partitioned_wait_ms);
         assert_eq!(uses(4), [(2, Some(id), wait), (2, Some(id), wait)]);
         assert_eq!(uses(2), [(2, Some(id), wait), (2, Some(id), wait)]);
         // With fewer partitions than workers, the writers alone apply the filter.
