@@ -56,6 +56,9 @@ mod key_aligned;
 
 pub(crate) use double_eager::PARTITION_COUNT_PREFIX;
 
+/// How the partial aggregates that a pre-aggregation outputs are named, followed by their index.
+pub(crate) const PARTIAL_PREFIX: &str = "__eager_partial_";
+
 /// The pre-aggregation must reduce each partition of its input at least this many times.
 const MIN_REDUCTION: u64 = 10;
 /// The share of the groups at which DataFusion's partial aggregation gives up that the
@@ -190,7 +193,7 @@ fn rewrite_aggregate(aggregate: &Aggregate, bounds: &Bounds) -> Result<Option<Lo
         return Ok(None);
     }
     let partial_names = (0..pushable.len())
-        .map(|i| format!("__eager_partial_{i}"))
+        .map(|i| format!("{PARTIAL_PREFIX}{i}"))
         .collect::<Vec<_>>();
     let joined = pre_aggregated_join(join, side, fact_groups, &pushable, &partial_names)?;
     let final_names = (0..pushable.len())

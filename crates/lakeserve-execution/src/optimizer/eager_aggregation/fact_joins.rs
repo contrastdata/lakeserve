@@ -43,7 +43,8 @@ use lakeserve_function::scalar::math::spark_decimal_divide::{
 };
 
 use super::{
-    MIN_ROWS, filtered_domain, final_aggregate, pushable_aggregates, restore_output, table_scan,
+    MIN_ROWS, PARTIAL_PREFIX, filtered_domain, final_aggregate, pushable_aggregates,
+    restore_output, table_scan,
 };
 
 /// The fewest groups, by statistics, of the aggregate above that make it costly enough to repay a
@@ -147,7 +148,7 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     }
 
     let partial_names = (0..pushable.len())
-        .map(|i| format!("__eager_partial_{i}"))
+        .map(|i| format!("{PARTIAL_PREFIX}{i}"))
         .collect::<Vec<_>>();
     let fact_inputs: Vec<usize> = (0..graph.inputs.len())
         .filter(|i| facts.contains(i))

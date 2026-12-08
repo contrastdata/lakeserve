@@ -57,7 +57,8 @@ use lakeserve_function::scalar::math::spark_checked_arithmetic::SparkCheckedArit
 use super::cardinality::Cardinality;
 use super::fact_joins::cannot_fail;
 use super::{
-    MIN_ROWS, Pushable, Side, column_groups, join_input, pushable_aggregates, restore_output,
+    MIN_ROWS, PARTIAL_PREFIX, Pushable, Side, column_groups, join_input, pushable_aggregates,
+    restore_output,
 };
 
 /// How many times the work of the rewrite the join and aggregate it replaces must take.
@@ -133,13 +134,21 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     let Some(lower_groups) = lower_groups(join, &keys, &groups) else {
         return Ok(None);
     };
+    let inputs = [Cardinality::of(&join.left), Cardinality::of(&join.right)];
     // The rows the join makes by the values its keys hold most often, which uniform keys do not
     // show where a few keys hold many rows of both sides.
-    let joined = Cardinality::of(aggregate.input.as_ref()).map(|joined| joined.rows);
-    let estimated = match (
-        side_rows(&join.left, &keys, Side::Left, &lower_groups[0]),
-        side_rows(&join.right, &keys, Side::Right, &lower_groups[1]),
-    ) {
+    let joined = match &inputs {
+        [Some(left), Some(right)] => {
+            Cardinality::joined(join, left.clone(), right.clone()).map(|joined| joined.rows)
+        }
+        _ => None,
+    };
+    let side = |side: Side| {
+        let input = inputs[side.index()].as_ref()?;
+        let plan = [&join.left, &join.right][side.index()];
+        side_rows(plan, input, &keys, side, &lower_groups[side.index()])
+    };
+    let estimated = match (side(Side::Left), side(Side::Right)) {
         (Some(left), Some(right)) => {
             let chosen = choose_sides(left, right, join.join_type, joined);
             log::trace!(
@@ -152,7 +161,7 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     };
     let (pre_aggregated, lower) = match estimated {
         Some(sides) => (sides, Lower::Complete),
-        None => match partition_sides(join, &keys, &lower_groups, joined) {
+        None => match partition_sides(join, &inputs, &keys, &lower_groups, joined) {
             Some(sides) => (sides, Lower::Partitions),
             None => return Ok(None),
         },
@@ -244,15 +253,15 @@ fn measure(join: &Join, p: &Pushable<'_>) -> Option<Measure> {
     .then_some(Measure::Additive(side?))
 }
 
-/// The rows of the `side` input by statistics, with the distinct values of its columns of `keys`
-/// and of `groups`, if they are known.
+/// The rows of the `side` input, `input` of cardinality `cardinality`, with the distinct values of
+/// its columns of `keys` and of `groups`, if they are known.
 fn side_rows(
     input: &LogicalPlan,
+    cardinality: &Cardinality,
     keys: &[[Column; 2]],
     side: Side,
     groups: &[Column],
 ) -> Option<SideRows> {
-    let cardinality = Cardinality::of(input)?;
     let side_keys = keys
         .iter()
         .map(|pair| pair[side.index()].clone())
@@ -354,12 +363,14 @@ fn choose_sides(
 
 /// Which sides of a many-to-many join to pre-aggregate in each partition of their inputs, left
 /// then right, where statistics do not show a complete pre-aggregation paying: those of a join
-/// on one key of at least [`MIN_ROWS`] rows of its inputs, which their tables hold
-/// [`MIN_ROWS_PER_KEY`] times as many rows of as values of the key on both sides, that the join,
-/// estimated to make `joined` rows, keeps [`MIN_RETENTION`] of where the other side is a join,
-/// and that group by the key alone or into fewer groups than [`MAX_GROUP_SHARE`] of their rows.
+/// on one key of at least [`MIN_ROWS`] rows of its inputs (of cardinalities `inputs`), which
+/// their tables hold [`MIN_ROWS_PER_KEY`] times as many rows of as values of the key on both
+/// sides, that the join, estimated to make `joined` rows, keeps [`MIN_RETENTION`] of where the
+/// other side is a join, and that group by the key alone or into fewer groups than
+/// [`MAX_GROUP_SHARE`] of their rows.
 fn partition_sides(
     join: &Join,
+    inputs: &[Option<Cardinality>; 2],
     keys: &[[Column; 2]],
     lower_groups: &[Vec<Column>; 2],
     joined: Option<u64>,
@@ -368,7 +379,10 @@ fn partition_sides(
     let [key_columns] = keys else {
         return None;
     };
-    let inputs = [Cardinality::of(&join.left)?, Cardinality::of(&join.right)?];
+    let [Some(left), Some(right)] = inputs else {
+        return None;
+    };
+    let inputs = [left, right];
     if inputs[0].rows.saturating_add(inputs[1].rows) < MIN_ROWS {
         return None;
     }
@@ -522,7 +536,7 @@ fn pre_aggregate(
 }
 
 fn partial_name(i: usize) -> String {
-    format!("__eager_partial_{i}")
+    format!("{PARTIAL_PREFIX}{i}")
 }
 
 fn count_name(side: Side, lower: Lower) -> String {

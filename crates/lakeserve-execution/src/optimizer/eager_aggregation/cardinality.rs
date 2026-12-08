@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use datafusion::common::{Column, JoinType, ScalarValue};
 use datafusion::logical_expr::utils::split_conjunction;
-use datafusion::logical_expr::{BinaryExpr, Expr, LogicalPlan, Operator};
+use datafusion::logical_expr::{BinaryExpr, Expr, Join, LogicalPlan, Operator};
 
 use super::{FILTERED_SHARE, kept_rows, source_frequent_values, source_statistics};
 
@@ -186,98 +186,7 @@ impl Cardinality {
             }
             LogicalPlan::Sort(sort) => Self::of(&sort.input),
             LogicalPlan::Join(join) => {
-                let left = Self::of(&join.left)?;
-                let right = Self::of(&join.right)?;
-                // An outer join makes a row for each row of a side it preserves that matches none.
-                let preserved = match join.join_type {
-                    JoinType::Inner => 0,
-                    JoinType::Left => left.rows,
-                    JoinType::Right => right.rows,
-                    JoinType::Full => left.rows.saturating_add(right.rows),
-                    JoinType::LeftSemi | JoinType::LeftAnti => return Some(left),
-                    JoinType::RightSemi | JoinType::RightAnti => return Some(right),
-                    _ => return None,
-                };
-                let mut keys = Vec::with_capacity(join.on.len());
-                for (l, r) in &join.on {
-                    let (Expr::Column(l), Expr::Column(r)) = (l, r) else {
-                        return None;
-                    };
-                    keys.push((l, r));
-                }
-                // The first key whose values either side counts joins by them; each other key
-                // keeps a row of the product for each of the values of the side with more of them.
-                let counted = keys.iter().position(|(l, r)| {
-                    left.frequent.contains_key(*l) || right.frequent.contains_key(*r)
-                });
-                let (matched, key_values) = match counted {
-                    Some(index) => {
-                        let (l, r) = keys[index];
-                        matched_rows(&left, l, &right, r)?
-                    }
-                    None => ((left.rows as f64) * (right.rows as f64), None),
-                };
-                let mut joined = matched;
-                for (index, (l, r)) in keys.iter().enumerate() {
-                    if Some(index) == counted {
-                        continue;
-                    }
-                    let domain = left.distinct.get(*l)?.max(right.distinct.get(*r)?).max(&1);
-                    joined /= *domain as f64;
-                }
-                let joined = joined.min(u64::MAX as f64).round() as u64;
-                let joined = match &join.filter {
-                    Some(filter) => kept_rows(joined, std::slice::from_ref(filter)),
-                    None => joined,
-                };
-                let rows = joined.max(preserved);
-                // The values of the other columns are taken to be as frequent among the rows the
-                // join makes as among the rows of their side.
-                let mut frequent = HashMap::new();
-                for side in [&left, &right] {
-                    let scale = rows as f64 / side.rows.max(1) as f64;
-                    for (column, values) in &side.frequent {
-                        frequent.insert(column.clone(), scaled(values, scale));
-                    }
-                }
-                // The rows of each value of the counted key, which the other keys and the join's
-                // filter keep as they keep the rows of all.
-                if let (Some(index), Some(values)) = (counted, key_values) {
-                    let (l, r) = keys[index];
-                    let values = scaled(&values, joined as f64 / matched.max(1.0));
-                    frequent.insert(l.clone(), Arc::clone(&values));
-                    frequent.insert(r.clone(), values);
-                }
-                // A join on one key copies each row of a side once for each row of the other side
-                // that holds its key; the keys' values as their tables hold them tell how often.
-                let copies = |side: &Cardinality, key: Option<&Column>| match (keys.as_slice(), key)
-                {
-                    ([_], Some(key)) if join.filter.is_none() => {
-                        side.per_value.get(key).copied().unwrap_or(1.0)
-                    }
-                    _ => 1.0,
-                };
-                let (left_copies, right_copies) = (
-                    copies(&right, keys.first().map(|(_, r)| *r)),
-                    copies(&left, keys.first().map(|(l, _)| *l)),
-                );
-                let mut per_value = HashMap::new();
-                for (side, copies) in [(&left, left_copies), (&right, right_copies)] {
-                    for (column, rows) in &side.per_value {
-                        per_value.insert(column.clone(), rows * copies);
-                    }
-                }
-                let mut distinct = left.distinct;
-                distinct.extend(right.distinct);
-                Some(
-                    Self {
-                        rows,
-                        distinct,
-                        frequent,
-                        per_value,
-                    }
-                    .capped(),
-                )
+                Self::joined(join, Self::of(&join.left)?, Self::of(&join.right)?)
             }
             LogicalPlan::Aggregate(aggregate) => {
                 let input = Self::of(&aggregate.input)?;
@@ -320,6 +229,99 @@ impl Cardinality {
             }
             _ => None,
         }
+    }
+
+    /// The cardinality of `join`, whose inputs have the cardinalities `left` and `right`.
+    pub(super) fn joined(join: &Join, left: Self, right: Self) -> Option<Self> {
+        // An outer join makes a row for each row of a side it preserves that matches none.
+        let preserved = match join.join_type {
+            JoinType::Inner => 0,
+            JoinType::Left => left.rows,
+            JoinType::Right => right.rows,
+            JoinType::Full => left.rows.saturating_add(right.rows),
+            JoinType::LeftSemi | JoinType::LeftAnti => return Some(left),
+            JoinType::RightSemi | JoinType::RightAnti => return Some(right),
+            _ => return None,
+        };
+        let mut keys = Vec::with_capacity(join.on.len());
+        for (l, r) in &join.on {
+            let (Expr::Column(l), Expr::Column(r)) = (l, r) else {
+                return None;
+            };
+            keys.push((l, r));
+        }
+        // The first key whose values either side counts joins by them; each other key
+        // keeps a row of the product for each of the values of the side with more of them.
+        let counted = keys
+            .iter()
+            .position(|(l, r)| left.frequent.contains_key(*l) || right.frequent.contains_key(*r));
+        let (matched, key_values) = match counted {
+            Some(index) => {
+                let (l, r) = keys[index];
+                matched_rows(&left, l, &right, r)?
+            }
+            None => ((left.rows as f64) * (right.rows as f64), None),
+        };
+        let mut joined = matched;
+        for (index, (l, r)) in keys.iter().enumerate() {
+            if Some(index) == counted {
+                continue;
+            }
+            let domain = left.distinct.get(*l)?.max(right.distinct.get(*r)?).max(&1);
+            joined /= *domain as f64;
+        }
+        let joined = joined.min(u64::MAX as f64).round() as u64;
+        let joined = match &join.filter {
+            Some(filter) => kept_rows(joined, std::slice::from_ref(filter)),
+            None => joined,
+        };
+        let rows = joined.max(preserved);
+        // The values of the other columns are taken to be as frequent among the rows the
+        // join makes as among the rows of their side.
+        let mut frequent = HashMap::new();
+        for side in [&left, &right] {
+            let scale = rows as f64 / side.rows.max(1) as f64;
+            for (column, values) in &side.frequent {
+                frequent.insert(column.clone(), scaled(values, scale));
+            }
+        }
+        // The rows of each value of the counted key, which the other keys and the join's
+        // filter keep as they keep the rows of all.
+        if let (Some(index), Some(values)) = (counted, key_values) {
+            let (l, r) = keys[index];
+            let values = scaled(&values, joined as f64 / matched.max(1.0));
+            frequent.insert(l.clone(), Arc::clone(&values));
+            frequent.insert(r.clone(), values);
+        }
+        // A join on one key copies each row of a side once for each row of the other side
+        // that holds its key; the keys' values as their tables hold them tell how often.
+        let copies = |side: &Cardinality, key: Option<&Column>| match (keys.as_slice(), key) {
+            ([_], Some(key)) if join.filter.is_none() => {
+                side.per_value.get(key).copied().unwrap_or(1.0)
+            }
+            _ => 1.0,
+        };
+        let (left_copies, right_copies) = (
+            copies(&right, keys.first().map(|(_, r)| *r)),
+            copies(&left, keys.first().map(|(l, _)| *l)),
+        );
+        let mut per_value = HashMap::new();
+        for (side, copies) in [(&left, left_copies), (&right, right_copies)] {
+            for (column, rows) in &side.per_value {
+                per_value.insert(column.clone(), rows * copies);
+            }
+        }
+        let mut distinct = left.distinct;
+        distinct.extend(right.distinct);
+        Some(
+            Self {
+                rows,
+                distinct,
+                frequent,
+                per_value,
+            }
+            .capped(),
+        )
     }
 
     /// The rows of the output for each distinct value of `column` as its table holds them, if its
