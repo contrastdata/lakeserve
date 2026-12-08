@@ -33,6 +33,10 @@ pub(super) struct Cardinality {
     /// The values that columns hold most often, with the rows of the output that hold each, of
     /// the columns whose tables' statistics count them.
     frequent: HashMap<Column, Frequent>,
+    /// The rows of the output for each distinct value of a column as its table holds them, of
+    /// filters regardless, multiplied by the joins that copy its rows: see
+    /// [`Self::rows_per_value`].
+    per_value: HashMap<Column, f64>,
 }
 
 impl Cardinality {
@@ -57,6 +61,7 @@ impl Cardinality {
                 });
                 let mut distinct = HashMap::new();
                 let mut frequent = HashMap::new();
+                let mut per_value = HashMap::new();
                 for (qualifier, field) in scan.projected_schema.iter() {
                     let Ok(index) = schema.index_of(field.name()) else {
                         continue;
@@ -68,6 +73,8 @@ impl Cardinality {
                         .and_then(|column| column.distinct_count.get_value())
                     {
                         distinct.insert(column.clone(), ndv as u64);
+                        let ndv = (ndv as u64).clamp(1, table_rows.max(1));
+                        per_value.insert(column.clone(), table_rows as f64 / ndv as f64);
                     }
                     if let Some(values) = source_frequent_values(&scan.source, field.name()) {
                         frequent.insert(column, values);
@@ -78,6 +85,7 @@ impl Cardinality {
                         rows: table_rows,
                         distinct,
                         frequent,
+                        per_value,
                     }
                     .filtered(rows),
                 )
@@ -114,6 +122,7 @@ impl Cardinality {
                 let input = Self::of(&projection.input)?;
                 let mut distinct = HashMap::new();
                 let mut frequent = HashMap::new();
+                let mut per_value = HashMap::new();
                 for (expr, (qualifier, field)) in
                     projection.expr.iter().zip(projection.schema.iter())
                 {
@@ -129,6 +138,9 @@ impl Cardinality {
                     if let Some(&ndv) = input.distinct.get(source) {
                         distinct.insert(output.clone(), ndv);
                     }
+                    if let Some(&rows) = input.per_value.get(source) {
+                        per_value.insert(output.clone(), rows);
+                    }
                     if let Some(values) = input.frequent.get(source) {
                         frequent.insert(output, Arc::clone(values));
                     }
@@ -137,6 +149,7 @@ impl Cardinality {
                     rows: input.rows,
                     distinct,
                     frequent,
+                    per_value,
                 })
             }
             LogicalPlan::SubqueryAlias(alias) => {
@@ -158,10 +171,17 @@ impl Cardinality {
                         Some((outer.clone(), Arc::clone(input.frequent.get(inner)?)))
                     })
                     .collect();
+                let per_value = columns
+                    .iter()
+                    .filter_map(|(inner, outer)| {
+                        Some((outer.clone(), *input.per_value.get(inner)?))
+                    })
+                    .collect();
                 Some(Self {
                     rows: input.rows,
                     distinct,
                     frequent,
+                    per_value,
                 })
             }
             LogicalPlan::Sort(sort) => Self::of(&sort.input),
@@ -228,6 +248,25 @@ impl Cardinality {
                     frequent.insert(l.clone(), Arc::clone(&values));
                     frequent.insert(r.clone(), values);
                 }
+                // A join on one key copies each row of a side once for each row of the other side
+                // that holds its key; the keys' values as their tables hold them tell how often.
+                let copies = |side: &Cardinality, key: Option<&Column>| match (keys.as_slice(), key)
+                {
+                    ([_], Some(key)) if join.filter.is_none() => {
+                        side.per_value.get(key).copied().unwrap_or(1.0)
+                    }
+                    _ => 1.0,
+                };
+                let (left_copies, right_copies) = (
+                    copies(&right, keys.first().map(|(_, r)| *r)),
+                    copies(&left, keys.first().map(|(l, _)| *l)),
+                );
+                let mut per_value = HashMap::new();
+                for (side, copies) in [(&left, left_copies), (&right, right_copies)] {
+                    for (column, rows) in &side.per_value {
+                        per_value.insert(column.clone(), rows * copies);
+                    }
+                }
                 let mut distinct = left.distinct;
                 distinct.extend(right.distinct);
                 Some(
@@ -235,6 +274,7 @@ impl Cardinality {
                         rows,
                         distinct,
                         frequent,
+                        per_value,
                     }
                     .capped(),
                 )
@@ -256,15 +296,39 @@ impl Cardinality {
                     .filter_map(|(group, output)| Some((output, *input.distinct.get(group)?)))
                     .collect();
                 // A group's values are as frequent as the groups that hold them, which statistics
-                // do not tell.
+                // do not tell, but for the only column of a grouping: once each.
+                let per_value = match groups.as_slice() {
+                    [_] => aggregate
+                        .schema
+                        .columns()
+                        .into_iter()
+                        .take(1)
+                        .map(|output| (output, 1.0))
+                        .collect(),
+                    _ => groups
+                        .iter()
+                        .zip(aggregate.schema.columns())
+                        .filter_map(|(group, output)| Some((output, *input.per_value.get(group)?)))
+                        .collect(),
+                };
                 Some(Self {
                     rows,
                     distinct,
                     frequent: HashMap::new(),
+                    per_value,
                 })
             }
             _ => None,
         }
+    }
+
+    /// The rows of the output for each distinct value of `column` as its table holds them, if its
+    /// table counts them: filters keep some rows of a value, as they keep some of its others, and
+    /// so do not tell whether a column repeats its values, while a key a table holds once is held
+    /// once by any of its rows that a filter keeps. A join on one key multiplies the rows of each
+    /// value of a side's column by the rows of the other side for each value of its key.
+    pub(super) fn rows_per_value(&self, column: &Column) -> Option<f64> {
+        self.per_value.get(column).copied()
     }
 
     /// The distinct combinations of `columns`, if each has a distinct count, at most the rows.
@@ -534,6 +598,7 @@ mod tests {
             rows,
             distinct: HashMap::from([(column.clone(), ndv)]),
             frequent: HashMap::new(),
+            per_value: HashMap::new(),
         };
         if !frequent.is_empty() {
             cardinality.frequent.insert(

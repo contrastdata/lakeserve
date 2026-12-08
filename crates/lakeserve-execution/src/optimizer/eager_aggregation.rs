@@ -54,6 +54,8 @@ mod fact_joins;
 mod join_extrema;
 mod key_aligned;
 
+pub(crate) use double_eager::PARTITION_COUNT_PREFIX;
+
 /// The pre-aggregation must reduce each partition of its input at least this many times.
 const MIN_REDUCTION: u64 = 10;
 /// The share of the groups at which DataFusion's partial aggregation gives up that the

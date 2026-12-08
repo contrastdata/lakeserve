@@ -14,6 +14,7 @@ use lakeserve_execution::optimizer::eager_aggregation::EagerAggregation;
 use lakeserve_execution::optimizer::group_limit::GroupLimit;
 use lakeserve_execution::optimizer::grouped_extrema::GroupedExtrema;
 use lakeserve_execution::optimizer::late_materialization::LateMaterialization;
+use lakeserve_execution::optimizer::partition_pre_aggregation::PartitionPreAggregation;
 use lakeserve_execution::optimizer::window_group_limit::WindowGroupLimit;
 
 pub(crate) mod distinct_membership;
@@ -54,6 +55,7 @@ pub fn server_physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
 /// enforcement of distribution: they choose how scans partition their output.
 pub fn server_partitioning_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     vec![
+        Arc::new(PartitionPreAggregation),
         Arc::new(BucketAwarePartitioning),
         Arc::new(DuplicateInsensitiveJoins),
     ]
