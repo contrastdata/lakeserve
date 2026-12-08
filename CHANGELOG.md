@@ -29,11 +29,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `lakeserve.distributed.runtime_filter_scan_summary_wait_ms` (1 s, as Impala, Doris and Trino
   wait) for a filter that carries them when the build side is estimated small enough for them to
   rule out most of the probe side's pages. On TPC-H SF100 `lineitem` clustered by order key, joined
-  with the orders of 100 customers, a warm query took 37 ms instead of 250 ms in one process and
-  56 ms instead of 348 ms on a cluster; on a cluster without a disk cache, joined with the orders
-  of 10 customers, 0.78 s instead of 1.67 s, and 3 CPU seconds instead of 70. The only scan of a
-  read-only query also leaves out the files its filters rule out by their Iceberg bounds before
-  reading their footers.
+  with the orders of 100 customers, a warm query on a cluster took 61 ms instead of 326 ms; joined
+  with the orders of 10 customers, on a cluster without a disk cache, 0.31 s instead of 1.55 s and
+  3 CPU seconds instead of 71, and in one process without a disk cache and with 6 GB of memory,
+  0.54 s instead of 1.80 s. The only scan of a read-only query also leaves out the files its
+  filters rule out by their Iceberg bounds before reading their footers.
 
 ## 0.2.1 (2026-12-08)
 
