@@ -186,6 +186,7 @@ fn catalog_provider(
             sigv4_service,
             warehouse_location,
             gzip,
+            vended_credentials,
             cache,
         } => {
             let options = IcebergRestCatalogOptions {
@@ -208,6 +209,7 @@ fn catalog_provider(
                 metadata_files: shared.metadata_files.clone(),
                 warehouse_location: warehouse_location.clone(),
                 gzip: *gzip,
+                vended_credentials: *vended_credentials,
             };
             let provider = shared_catalog_provider(
                 name,
@@ -421,6 +423,7 @@ mod tests {
             sigv4_service: None,
             warehouse_location: None,
             gzip: true,
+            vended_credentials: true,
             cache,
         }
     }

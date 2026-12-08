@@ -1,3 +1,9 @@
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use lakeserve_common::storage_credentials::StorageCredentials;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -132,6 +138,56 @@ pub struct IcebergRestTableSessionRef {
     pub storage_credential_count: usize,
     #[serde(default)]
     pub remote_signing_enabled: bool,
+    /// The storage credentials that the catalog vended for this access, which reads of the
+    /// table's data use instead of the server's own. Never serialized, so they stay in the
+    /// process that began the access.
+    #[serde(skip)]
+    pub vended_credentials: VendedStorageCredentials,
+}
+
+/// Storage credentials that a catalog vended for one access to a table.
+///
+/// They are secrets of the operation, not part of what identifies it: every value compares
+/// equal and hashes alike, as the session's fingerprint already covers what the catalog vended,
+/// and `Debug` names no setting.
+#[derive(Clone, Default)]
+pub struct VendedStorageCredentials(Option<Arc<StorageCredentials>>);
+
+impl VendedStorageCredentials {
+    pub fn new(credentials: Option<StorageCredentials>) -> Self {
+        Self(credentials.map(Arc::new))
+    }
+
+    pub fn get(&self) -> Option<&StorageCredentials> {
+        self.0.as_deref()
+    }
+}
+
+impl fmt::Debug for VendedStorageCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.get() {
+            Some(credentials) => write!(f, "VendedStorageCredentials({})", credentials.options()),
+            None => f.write_str("VendedStorageCredentials(None)"),
+        }
+    }
+}
+
+impl PartialEq for VendedStorageCredentials {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VendedStorageCredentials {}
+
+impl Hash for VendedStorageCredentials {
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
+}
+
+impl PartialOrd for VendedStorageCredentials {
+    fn partial_cmp(&self, _other: &Self) -> Option<Ordering> {
+        Some(Ordering::Equal)
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -312,6 +368,7 @@ mod tests {
             scan_planning_mode: Some("client".to_string()),
             storage_credential_count: 1,
             remote_signing_enabled: false,
+            vended_credentials: VendedStorageCredentials::default(),
         });
         assert!(binding.matches_execution(&context));
 
@@ -333,5 +390,38 @@ mod tests {
         assert_eq!(session.scan_planning_mode, None);
         assert_eq!(session.storage_credential_count, 0);
         assert!(!session.remote_signing_enabled);
+        assert!(session.vended_credentials.get().is_none());
+    }
+
+    #[test]
+    fn vended_credentials_are_neither_serialized_nor_printed() {
+        let mut options = vec![
+            ("s3.access-key-id".to_string(), "AKIA_VENDED".to_string()),
+            (
+                "s3.secret-access-key".to_string(),
+                "VENDED_SECRET".to_string(),
+            ),
+            ("s3.session-token".to_string(), "VENDED_SESSION".to_string()),
+        ];
+        let credentials = StorageCredentials::extract(&mut options).unwrap();
+        let session = IcebergRestTableSessionRef {
+            fingerprint: "rest".to_string(),
+            scan_planning_mode: None,
+            storage_credential_count: 1,
+            remote_signing_enabled: false,
+            vended_credentials: VendedStorageCredentials::new(credentials),
+        };
+        for text in [
+            serde_json::to_string(&session).unwrap(),
+            format!("{session:?}"),
+        ] {
+            for secret in ["AKIA_VENDED", "VENDED_SECRET", "VENDED_SESSION"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+        let decoded: IcebergRestTableSessionRef =
+            serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
+        assert!(decoded.vended_credentials.get().is_none());
+        assert!(session.vended_credentials.get().is_some());
     }
 }

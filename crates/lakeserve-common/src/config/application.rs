@@ -661,6 +661,12 @@ pub enum CatalogType {
         /// host or a fast local network, where compressing costs more than the transfer saves.
         #[serde(default = "default_true")]
         gzip: bool,
+        /// Whether reads of tables' data use the storage credentials the catalog vends, rather
+        /// than the server's own. Such reads skip the server's shared caches and run on a
+        /// cluster's coordinator only; turn it off where the server's own credentials can read
+        /// the catalog's tables.
+        #[serde(default = "default_true")]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },

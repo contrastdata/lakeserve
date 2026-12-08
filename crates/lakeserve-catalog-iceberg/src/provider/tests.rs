@@ -156,6 +156,7 @@ fn test_options(properties: HashMap<String, String>) -> IcebergRestCatalogOption
         metadata_files: None,
         warehouse_location: None,
         gzip: true,
+        vended_credentials: true,
     }
 }
 
@@ -2366,6 +2367,7 @@ async fn a_catalog_without_gzip_is_not_asked_for_it() {
         .await;
     let options = IcebergRestCatalogOptions {
         gzip: false,
+        vended_credentials: true,
         ..test_options(HashMap::from([(
             REST_CATALOG_PROP_URI.to_string(),
             server.uri(),
@@ -2443,6 +2445,7 @@ async fn get_table_recovers_when_token_rotates() {
             metadata_files: None,
             warehouse_location: None,
             gzip: true,
+            vended_credentials: true,
         },
     )
     .unwrap();
@@ -3201,6 +3204,167 @@ async fn begin_table_access_preserves_rest_session_hints_without_secret_values()
     assert!(!serialized.contains("storage-secret"));
 }
 
+fn vended_load_table_response(config: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "metadata-location": "s3://bucket/table/metadata/v1.metadata.json",
+        "metadata": {
+            "format-version": 2,
+            "table-uuid": "12345678-1234-1234-1234-123456789012",
+            "location": "s3://bucket/table",
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"}
+            ]}]
+        },
+        "config": {"client.region": "us-west-2"},
+        "storage-credentials": [
+            {"prefix": "s3://bucket/", "config": config}
+        ]
+    })
+}
+
+async fn begin_read_access(ctx: &TestContext) -> TableAccessSession {
+    let context = LakehouseExecutionContext::catalog_table_context(
+        CatalogProviderId("test".to_string()),
+        vec!["test".to_string(), "db1".to_string(), "table1".to_string()],
+        CatalogTableIdentity {
+            table_id: None,
+            table_uri: Some("s3://bucket/table".to_string()),
+        },
+        LakehouseOperation::Read,
+        LakehouseFormat::Iceberg,
+        LakehouseAuthority::CatalogAuthoritative {
+            lifecycle: TableLifecycle::External,
+            pointer: MetadataPointerAuthority::IcebergRest,
+            commit: CommitAuthority::IcebergRestCommit,
+        },
+        ScanAuthority::ClientLakeSource,
+    );
+    ctx.catalog
+        .begin_table_access(
+            &Namespace::try_from(vec!["db1".to_string()]).unwrap(),
+            "table1",
+            BeginTableAccessRequest {
+                context,
+                purpose: TableAccessPurpose::DataRead,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn begin_table_access_carries_the_credentials_the_catalog_vended() {
+    let ctx = TestContext::new(Some("test")).await;
+    Mock::given(method("GET"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .and(header(
+            "X-Iceberg-Access-Delegation",
+            REST_ACCESS_DELEGATION_VENDED_CREDENTIALS,
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(vended_load_table_response(
+                serde_json::json!({
+                    "s3.access-key-id": "AKIA-VENDED",
+                    "s3.secret-access-key": "vended-secret",
+                    "s3.session-token": "vended-session",
+                    "s3.session-token-expires-at-ms": "4102444800000"
+                }),
+            )),
+        )
+        .expect(1)
+        .mount(&ctx.server)
+        .await;
+
+    let session = begin_read_access(&ctx).await;
+    let rest_session = session.context.rest_session.as_ref().unwrap();
+    let Some(lakeserve_common::storage_credentials::StorageCredentials::S3(s3)) =
+        rest_session.vended_credentials.get()
+    else {
+        panic!("expected vended S3 credentials");
+    };
+    assert_eq!(s3.access_key_id.expose(), "AKIA-VENDED");
+    assert_eq!(s3.secret_access_key.expose(), "vended-secret");
+    assert_eq!(
+        s3.session_token.as_ref().unwrap().expose(),
+        "vended-session"
+    );
+    assert_eq!(s3.region.as_deref(), Some("us-west-2"));
+
+    for text in [
+        serde_json::to_string(&session.context).unwrap(),
+        format!("{session:?}"),
+    ] {
+        for secret in ["AKIA-VENDED", "vended-secret", "vended-session"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn begin_table_access_leaves_vended_credentials_unused_when_turned_off() {
+    let mut ctx = TestContext::new(Some("test")).await;
+    ctx.catalog.options.vended_credentials = false;
+    Mock::given(method("GET"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(vended_load_table_response(
+                serde_json::json!({
+                    "s3.access-key-id": "AKIA-VENDED",
+                    "s3.secret-access-key": "vended-secret",
+                    "s3.session-token-expires-at-ms": "0"
+                }),
+            )),
+        )
+        .expect(1)
+        .mount(&ctx.server)
+        .await;
+
+    let session = begin_read_access(&ctx).await;
+    let rest_session = session.context.rest_session.as_ref().unwrap();
+    assert_eq!(rest_session.storage_credential_count, 1);
+    assert!(rest_session.vended_credentials.get().is_none());
+}
+
+#[tokio::test]
+async fn begin_table_access_loads_again_for_credentials_about_to_expire() {
+    let ctx = TestContext::new(Some("test")).await;
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 60_000;
+    // Both loads are sent in full: the second one does not revalidate what the first one held.
+    Mock::given(method("GET"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .and(|request: &Request| !request.headers.contains_key("If-None-Match"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"v1\"")
+                .set_body_json(vended_load_table_response(serde_json::json!({
+                    "s3.access-key-id": "AKIA-VENDED",
+                    "s3.secret-access-key": "vended-secret",
+                    "s3.session-token-expires-at-ms": expires_at.to_string()
+                }))),
+        )
+        .expect(2)
+        .mount(&ctx.server)
+        .await;
+
+    let session = begin_read_access(&ctx).await;
+    // Credentials the catalog keeps vending about to expire are still used.
+    assert!(
+        session
+            .context
+            .rest_session
+            .as_ref()
+            .unwrap()
+            .vended_credentials
+            .get()
+            .is_some()
+    );
+}
+
 async fn test_get_view_impl(name: Option<&str>) {
     let ctx = TestContext::new(name).await;
     let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
@@ -3873,6 +4037,7 @@ async fn bootstrap_config_recovers_when_token_rotates_before_response() {
             metadata_files: None,
             warehouse_location: None,
             gzip: true,
+            vended_credentials: true,
         },
     )
     .unwrap();
@@ -4058,6 +4223,7 @@ async fn drop_database_cascade_recovers_when_token_rotates_midway() {
         metadata_files: None,
         warehouse_location: None,
         gzip: true,
+        vended_credentials: true,
     };
     let catalog = IcebergRestCatalogProvider::try_new(String::new(), options).unwrap();
 

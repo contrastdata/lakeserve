@@ -8,6 +8,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Reads of tables in an Iceberg REST catalog that vends storage credentials, such as Snowflake's
+  Horizon catalog or Polaris, use those credentials. Lakeserve requested them but read with the
+  server's own, so tables in storage only the catalog can grant, such as Snowflake-managed
+  storage, could not be read. Credentials are replaced before they expire. Writes, metadata tables
+  and procedures still use the server's own credentials.
+
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on, as when it held more keys than the filter may, waited out their whole wait: they now learn
   it at once.
