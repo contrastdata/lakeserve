@@ -14,9 +14,9 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_physical_expr::intervals::utils::check_support;
 use datafusion_physical_expr::{AnalysisContext, analyze};
+use lakeserve_common_datafusion::statistics::Estimates;
 use log::trace;
 
 use crate::join_reorder::JoinReorderOptions;
@@ -62,6 +62,15 @@ pub struct GraphBuilder {
     options: JoinReorderOptions,
     /// The session's statistics registry, which estimates the filters of relations if set.
     statistics_registry: Option<StatisticsRegistry>,
+    /// The session's estimates (see `lakeserve_common_datafusion::statistics::Estimates`), by
+    /// which grouped relations are sized and filters' selectivities estimated.
+    estimates: Estimates<'static>,
+    /// The statistics of the relations below their filters: each operator's own, whose rows and
+    /// distinct counts describe the same rows. The session's estimates may correct the rows but
+    /// not the distinct counts, and the reorder's model divides one by the other: a relation of
+    /// few corrected rows and many distinct values looks like a cheap cross join. The reorder
+    /// corrects its joins by the history itself (see `history`).
+    relations: Estimates<'static>,
 }
 
 impl GraphBuilder {
@@ -72,12 +81,20 @@ impl GraphBuilder {
             expr_to_stable_id: HashMap::new(),
             options,
             statistics_registry: None,
+            estimates: Estimates::unregistered(),
+            relations: Estimates::unregistered(),
         }
     }
 
     pub fn with_statistics_registry(mut self, registry: Option<StatisticsRegistry>) -> Self {
+        self.estimates = Estimates::with_registry(registry.clone());
         self.statistics_registry = registry;
         self
+    }
+
+    /// The statistics of a relation's plan, by the builder's `relations` estimates.
+    fn statistics(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<datafusion::common::Statistics> {
+        Ok(Arc::unwrap_or_clone(self.relations.statistics(plan)?))
     }
 
     /// Build query graph from the given execution plan.
@@ -680,10 +697,7 @@ impl GraphBuilder {
             .statistics_registry
             .as_ref()
             .filter(|_| grouped)
-            .map(|registry| {
-                StatisticsContext::new_with_registry(registry.clone())
-                    .compute_extended(plan.as_ref(), &StatisticsArgs::new())
-            })
+            .map(|_| self.estimates.extended(&plan))
             .transpose()?;
         let (stats, initial_cardinality, base_cardinality) = if let Some(estimate) = grouped_stats
             && let Some(&rows) = estimate.base().num_rows.get_value()
@@ -700,7 +714,7 @@ impl GraphBuilder {
             //   base column stats as a best-effort proxy for join planning.
             let (pre_filter_plan, selectivity) =
                 self.peel_filter_chain_and_estimate_selectivity(plan.clone())?;
-            let pre_stats = overall_statistics(pre_filter_plan.as_ref())?;
+            let pre_stats = self.statistics(&pre_filter_plan)?;
             let base = match pre_stats.num_rows {
                 Precision::Exact(count) => count as f64,
                 Precision::Inexact(count) => count as f64,
@@ -721,7 +735,7 @@ impl GraphBuilder {
             while let Some(p) = cur.downcast_ref::<ProjectionExec>() {
                 cur = p.input().clone();
             }
-            let stats = overall_statistics(cur.as_ref())?;
+            let stats = self.statistics(&cur)?;
             let initial_cardinality = match stats.num_rows {
                 Precision::Exact(count) => count as f64,
                 Precision::Inexact(count) => count as f64,
@@ -729,7 +743,7 @@ impl GraphBuilder {
             };
             (stats, initial_cardinality, initial_cardinality)
         } else {
-            let stats = overall_statistics(plan.as_ref())?;
+            let stats = self.statistics(&plan)?;
             let initial_cardinality = match stats.num_rows {
                 Precision::Exact(count) => count as f64,
                 Precision::Inexact(count) => count as f64,
@@ -775,15 +789,13 @@ impl GraphBuilder {
         &self,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<(Arc<dyn ExecutionPlan>, f64)> {
-        if let Some(registry) = &self.statistics_registry {
+        if self.statistics_registry.is_some() {
             let mut input = Arc::clone(&plan);
             while let Some(filter) = input.downcast_ref::<FilterExec>() {
                 input = Arc::clone(filter.input());
             }
             let rows = |plan: &Arc<dyn ExecutionPlan>| -> Result<Option<usize>> {
-                let statistics = StatisticsContext::new_with_registry(registry.clone())
-                    .compute_extended(plan.as_ref(), &StatisticsArgs::new())?;
-                Ok(statistics.base().num_rows.get_value().copied())
+                Ok(self.estimates.rows(plan))
             };
             if let (Some(filtered), Some(rows)) = (rows(&plan)?, rows(&input)?)
                 && rows > 0
@@ -797,7 +809,7 @@ impl GraphBuilder {
 
         while let Some(filter) = cur.downcast_ref::<FilterExec>() {
             let input = filter.input().clone();
-            let input_stats = overall_statistics(input.as_ref())?;
+            let input_stats = self.statistics(&input)?;
             let input_schema = input.schema();
 
             let sel = self.estimate_filter_selectivity(
@@ -1025,11 +1037,6 @@ impl GraphBuilder {
         // For complex expressions, return None
         Ok(None)
     }
-}
-
-fn overall_statistics(plan: &dyn ExecutionPlan) -> Result<datafusion::common::Statistics> {
-    let stats = StatisticsContext::new().compute(plan, &StatisticsArgs::new())?;
-    Ok(Arc::unwrap_or_clone(stats))
 }
 
 impl Default for GraphBuilder {

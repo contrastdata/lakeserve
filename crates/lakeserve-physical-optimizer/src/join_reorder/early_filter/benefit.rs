@@ -14,16 +14,16 @@ pub(super) fn worthwhile(
     restriction: &Restriction,
     downstream_work: f64,
     options: &super::super::JoinReorderOptions,
+    estimates: &Estimates<'_>,
 ) -> Result<bool> {
-    let target_stats = StatisticsContext::new().compute(target.as_ref(), &StatisticsArgs::new())?;
+    let target_stats = estimates.statistics(target)?;
     let Some(&target_rows) = target_stats.num_rows.get_value() else {
         return Ok(false);
     };
     if target_rows <= restriction.rows.saturating_mul(4) {
         return Ok(false);
     }
-    let source_stats =
-        StatisticsContext::new().compute(restriction.keys.as_ref(), &StatisticsArgs::new())?;
+    let source_stats = estimates.statistics(&restriction.keys)?;
     let retained = keys
         .iter()
         .enumerate()

@@ -22,7 +22,7 @@ use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_mesh::proto::{
-    Peer, RuntimeFilterBuild, RuntimeFilterUse, ShuffleInput, ShuffleStage,
+    HistoryRead, Peer, RuntimeFilterBuild, RuntimeFilterUse, ShuffleInput, ShuffleStage,
 };
 
 use super::placement::planned_files;
@@ -37,6 +37,7 @@ use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
 use crate::proto::{
     RemoteExecutionCodec, encode_remote_physical_expr, encode_remote_physical_plan,
 };
+use crate::reports::{UNKNOWN_REDUCTION, history_read};
 use crate::shared_build::{SharedRows, with_shared_references};
 use crate::stage_input::{StageInputExec, exchanged};
 
@@ -125,6 +126,7 @@ impl StagePlanner<'_> {
                 splits,
                 bytes,
                 planned_files,
+                observe: self.observes(&file_tables, false),
                 file_tables,
                 shared_builds: encoded.builds,
                 routing_builds: encoded.routing_builds,
@@ -175,7 +177,7 @@ impl StagePlanner<'_> {
             by_exchange: BTreeMap::new(),
             partition_counts: BTreeMap::new(),
         };
-        let mut filters = runtime_filters(plan, inputs, 0, self.scan_filters())?;
+        let mut filters = runtime_filters(plan, inputs, 0, self.scan_filters(), &self.estimates)?;
         if !self.collect_producers(inputs, partitions, &mut producers, &mut filters)? {
             return Ok(None);
         }
@@ -206,16 +208,27 @@ impl StagePlanner<'_> {
         if let (Some(of_query), Some(of_stage)) = (self.reuse, &of_stage) {
             exchange_fingerprints(plan, of_stage, inputs, of_query, &mut fingerprints)?;
         }
+        let mut histories = BTreeMap::new();
+        if self.query.cluster.reports().is_some() {
+            history_reads(inputs, &filters, &mut histories);
+        }
         let read = Read {
             producers: &producer_ids,
             partition_counts: &partition_counts,
             fingerprints: &fingerprints,
             filters: if self.reuse.is_some() { &filters } else { &[] },
+            histories: &histories,
         };
         let mut tasks = vec![];
         for (index, (stages, mut builds)) in by_worker.into_iter().zip(builds_by_worker).enumerate()
         {
             let stage = gather.on_worker(self.bind_stage_inputs(plan, inputs, index, partitions)?);
+            // The table versions of the stage's own scans, as a build side's, for what it
+            // observes; not their identities, which reuse would read (see `file_tables`).
+            let file_tables = match self.query.cluster.reports() {
+                Some(_) => crate::reports::file_tables(&stage, false),
+                None => vec![],
+            };
             let Some(encoded) = encode_stage(stage, self.build_session)? else {
                 self.refuse(WhyNot::of(Reason::Unencodable));
                 return Ok(None);
@@ -243,6 +256,8 @@ impl StagePlanner<'_> {
                 producers: stages,
                 shared_builds: builds,
                 inputs: read.inputs(index, owners),
+                observe: self.observes(&file_tables, true),
+                file_tables,
                 filter_builds,
                 filter_uses,
                 routing_builds: encoded.routing_builds,
@@ -403,6 +418,10 @@ impl StagePlanner<'_> {
                     routing_builds: encoded.routing_builds,
                     hash_exprs: hash_exprs.clone(),
                     partition_count: partitions as u32,
+                    observe: self.observes(
+                        &file_tables,
+                        matches!(exchange.input, StagePlan::Intermediate { .. }),
+                    ),
                     file_tables,
                 });
                 producers
@@ -423,7 +442,13 @@ impl StagePlanner<'_> {
                     false => self.scan_filters(),
                     true => self.scan_filters().not_waited_for(),
                 };
-                filters.extend(runtime_filters(plan, inputs, exchange.id, scans)?);
+                filters.extend(runtime_filters(
+                    plan,
+                    inputs,
+                    exchange.id,
+                    scans,
+                    &self.estimates,
+                )?);
                 if !self.collect_producers(inputs, *input_partitions, producers, filters)? {
                     return Ok(false);
                 }
@@ -651,6 +676,30 @@ fn exchange_fingerprints(
     Ok(())
 }
 
+/// What the readers of each exchange under `inputs` key its rows as, for the history: the plan
+/// that feeds it, as planning described it, and the runtime filters that reduced its rows, by the
+/// id of the join's dynamic filter that accounts for what they drop, or [`UNKNOWN_REDUCTION`] if
+/// the join has none. A filter forwarded to an exchange further down reduces its rows too, which
+/// no join of the stage that reads them accounts for.
+fn history_reads(
+    inputs: &[PlannedExchange<'_>],
+    filters: &[PlannedFilter],
+    reads: &mut BTreeMap<u32, HistoryRead>,
+) {
+    for exchange in inputs {
+        let (StagePlan::Leaf { plan, .. } | StagePlan::Intermediate { plan, .. }) = &exchange.input;
+        let reductions = filters
+            .iter()
+            .filter(|filter| filter.probe == exchange.id || filter.forwarded.contains(&exchange.id))
+            .map(|filter| filter.join_filter().unwrap_or(UNKNOWN_REDUCTION))
+            .collect();
+        reads.insert(exchange.id, history_read(plan.as_ref(), reductions));
+        if let StagePlan::Intermediate { inputs, .. } = &exchange.input {
+            history_reads(inputs, filters, reads);
+        }
+    }
+}
+
 /// The tables of the scans of `plan` that read the dynamic filter `id`.
 fn scanned_tables(plan: &Arc<dyn ExecutionPlan>, id: u64) -> impl Iterator<Item = String> {
     let mut tables = vec![];
@@ -732,6 +781,8 @@ struct Read<'a> {
     /// The runtime filters of a session that reuses what the parts of its plans compute, whose
     /// ids tell the rows read through them from the rows of the exchange.
     filters: &'a [PlannedFilter],
+    /// What the history keys the rows of each exchange as, if the coordinator keeps one.
+    histories: &'a BTreeMap<u32, HistoryRead>,
 }
 
 impl Read<'_> {
@@ -753,6 +804,7 @@ impl Read<'_> {
                 fingerprint: fingerprint.map_or(vec![], |(rows, _)| rows.as_bytes().to_vec()),
                 partial: fingerprint.is_some_and(|(_, partial)| *partial),
                 filters: filters.map(PlannedFilter::id).collect(),
+                history: self.histories.get(&exchange).cloned(),
             }
         };
         self.producers.iter().map(input).collect()
@@ -1616,7 +1668,14 @@ mod tests {
                 },
             },
         ];
-        let mut filters = runtime_filters(&join, &inputs, 0, planner.scan_filters()).unwrap();
+        let mut filters = runtime_filters(
+            &join,
+            &inputs,
+            0,
+            planner.scan_filters(),
+            &planner.estimates,
+        )
+        .unwrap();
         assert_eq!(filters.len(), 1);
         assert_eq!(filters[0].probe, 2);
         if let Some(partitions) = partitions {
@@ -1860,7 +1919,14 @@ mod tests {
                 },
             },
         ];
-        let mut filters = runtime_filters(&join, &inputs, 0, planner.scan_filters()).unwrap();
+        let mut filters = runtime_filters(
+            &join,
+            &inputs,
+            0,
+            planner.scan_filters(),
+            &planner.estimates,
+        )
+        .unwrap();
         let workers = planner.workers.len();
         let mut producers = Producers {
             by_worker: vec![vec![]; workers],
@@ -1941,6 +2007,7 @@ mod tests {
             partition_counts: &BTreeMap::from([(2, 4), (3, 4)]),
             fingerprints: &BTreeMap::new(),
             filters: &filters,
+            histories: &BTreeMap::new(),
         };
         for input in read.inputs(0, 2) {
             assert_eq!(

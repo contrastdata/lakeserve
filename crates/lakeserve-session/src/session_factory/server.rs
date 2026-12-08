@@ -29,6 +29,7 @@ use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, TARGET_PARTITIONS};
 use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
 use lakeserve_common_datafusion::session::topology::Deployment;
+use lakeserve_common_datafusion::statistics::SessionRegistry;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
@@ -239,6 +240,10 @@ impl ServerSessionFactory {
         if let Some(history) = &self.cardinality_history {
             config = config.with_extension(Arc::clone(history));
         }
+        // What holds only the session's configuration estimates as its optimizer rules do.
+        config = config.with_extension(Arc::new(SessionRegistry(
+            statistics_registry_with_history(self.cardinality_history.clone()),
+        )));
         if deployment == Deployment::SingleProcess {
             config = config.with_extension(Arc::new(ScanBytes::default()));
         }
@@ -248,6 +253,10 @@ impl ServerSessionFactory {
 
     fn create_session_state(&self, info: &mut ServerSessionInfo) -> Result<SessionState> {
         let config = self.create_session_config(info)?;
+        let registry = match config.get_extension::<SessionRegistry>() {
+            Some(registry) => registry.0.clone(),
+            None => statistics_registry_with_history(self.cardinality_history.clone()),
+        };
         let runtime = self
             .runtime_env
             .create(|builder| self.mutator.mutate_runtime_env(builder, info))?;
@@ -270,9 +279,7 @@ impl ServerSessionFactory {
                 history: self.cardinality_history.clone(),
                 ..Default::default()
             }))
-            .with_statistics_registry(statistics_registry_with_history(
-                self.cardinality_history.clone(),
-            ))
+            .with_statistics_registry(registry)
             .with_query_planner(new_query_planner());
         let builder = self.mutator.mutate_state(builder, info)?;
         Ok(builder.build())

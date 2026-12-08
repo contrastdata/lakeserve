@@ -224,12 +224,13 @@ async fn handle_execute_plan(
                 return Ok(service.runner().execute(ctx, plan).in_span(span).await?);
             }
             // A run that fails for memory runs again on the plan made then, from what it saw.
-            let (plan, replan, validation) =
+            let (plan, replan, scope, validation) =
                 resolve_and_execute_plan_replannable(ctx, spark.plan_config()?, plan).await?;
             let span = Span::enter_with_parent("JobRunner::execute", &span);
-            let stream = service
-                .runner()
-                .execute_replannable(ctx, plan, replan)
+            // The runner decides what to evaluate first, prune and distribute by the estimates
+            // the query was planned with.
+            let stream = scope
+                .run(service.runner().execute_replannable(ctx, plan, replan))
                 .in_span(span)
                 .await?;
             // A query's run is timed for the history to keep what plans it faster.

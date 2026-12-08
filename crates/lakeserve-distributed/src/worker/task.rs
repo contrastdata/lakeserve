@@ -27,6 +27,7 @@ use crate::analyze::report_metrics;
 use crate::error::{fail_stream, worker_lost};
 use crate::ipc::BatchEncoder;
 use crate::options::session_options;
+use crate::proto::subquery_values::SubqueryValues;
 use crate::proto::{RemoteExecutionCodec, decode_remote_physical_expr};
 use crate::query::{decode_policy, decode_role};
 use crate::reports::report_stage;
@@ -253,7 +254,7 @@ async fn run_plan(
     }
     // The task's own stage is the whole plan when the coordinator placed it on this worker alone.
     let role = decode_role(request.role);
-    let plan = prepare_stage(
+    let (plan, subqueries) = prepare_stage(
         &ctx,
         &request.plan,
         0,
@@ -271,11 +272,12 @@ async fn run_plan(
     if outcome.is_ok() {
         observe_builds(&request.routing_builds, &plan, &ctx);
     }
-    if !request.file_tables.is_empty() {
+    if request.observe {
         let complete = outcome.is_ok();
         report_stage(
             coordinator,
             &plan,
+            &subqueries,
             &request.query_id,
             request.attempt,
             0,
@@ -300,7 +302,7 @@ async fn start_writer(
     if stage.partition_count == 0 {
         return internal_err!("exchange {} has no partitions", stage.exchange);
     }
-    let plan = prepare_stage(
+    let (plan, subqueries) = prepare_stage(
         ctx,
         &stage.plan,
         stage.exchange,
@@ -314,7 +316,7 @@ async fn start_writer(
     let (plan, ranges) = crate::repeated_reads::share(ctx, plan)?;
     // Once the writer ends, what its stage observed goes to the coordinator's history, and for
     // EXPLAIN ANALYZE, what its operators measured.
-    let observe = !stage.file_tables.is_empty();
+    let observe = stage.observe;
     let analyze = QueryPolicy::of(ctx.session_config()).analyze;
     let report = (observe || analyze || !stage.routing_builds.is_empty()).then(|| StageReport {
         coordinator: coordinator.clone(),
@@ -323,6 +325,7 @@ async fn start_writer(
         attempt: request.attempt,
         exchange: stage.exchange,
         observe,
+        subqueries,
         routing_builds: stage.routing_builds.clone(),
         analyze,
     });
@@ -378,6 +381,8 @@ struct StageReport {
     exchange: u32,
     /// Whether it reports what it observed, for the coordinator's history.
     observe: bool,
+    /// The values of the scalar subqueries the stage uses, by which it keys what it observed.
+    subqueries: SubqueryValues,
     routing_builds: Vec<Vec<u8>>,
     /// Whether it reports what its operators measured, for EXPLAIN ANALYZE.
     analyze: bool,
@@ -417,6 +422,7 @@ fn spawn_writer(
                 report_stage(
                     &report.coordinator,
                     &report.plan,
+                    &report.subqueries,
                     &report.query_id,
                     report.attempt,
                     report.exchange,
@@ -682,6 +688,7 @@ mod tests {
             attempt: 0,
             exchange: 1,
             observe: true,
+            subqueries: Default::default(),
             routing_builds: vec![],
             analyze: true,
         };

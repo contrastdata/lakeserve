@@ -25,11 +25,11 @@ use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::windows::BoundedWindowAggExec;
 use datafusion_common::{JoinType, Result};
 use datafusion_expr::LogicalPlan;
 use lakeserve_common_datafusion::session::parallelism::Parallelism;
+use lakeserve_common_datafusion::statistics::Estimates;
 
 /// The most memory per target partition for which one partition is considered. A cost
 /// threshold.
@@ -66,6 +66,7 @@ pub(super) fn use_one_partition(
     if !simple_window(logical) {
         return Ok(false);
     }
+    let estimates = Estimates::of_state(state);
     physical.exists(|node| {
         let Some(join) = node
             .downcast_ref::<BoundedWindowAggExec>()
@@ -77,6 +78,7 @@ pub(super) fn use_one_partition(
             join,
             pool,
             config.options().execution.sort_spill_reservation_bytes,
+            &estimates,
         ))
     })
 }
@@ -106,7 +108,12 @@ fn scan_input(plan: &LogicalPlan) -> bool {
     }
 }
 
-fn dense_build_fits(join: &HashJoinExec, pool: usize, sort: usize) -> bool {
+fn dense_build_fits(
+    join: &HashJoinExec,
+    pool: usize,
+    sort: usize,
+    estimates: &Estimates<'_>,
+) -> bool {
     if *join.join_type() != JoinType::RightSemi
         || *join.partition_mode() != PartitionMode::Partitioned
         || join.on().len() != 1
@@ -120,8 +127,7 @@ fn dense_build_fits(join: &HashJoinExec, pool: usize, sort: usize) -> bool {
     {
         return false;
     }
-    let Ok(stats) = StatisticsContext::new().compute(join.left().as_ref(), &StatisticsArgs::new())
-    else {
+    let Ok(stats) = estimates.statistics(join.left()) else {
         return false;
     };
     let Some(rows) = stats.num_rows.get_value().copied() else {

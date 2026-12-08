@@ -30,7 +30,6 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_common::{Column, Result, internal_err};
 use datafusion_expr::expr_fn::scalar_subquery;
 use datafusion_expr::logical_plan::{Aggregate, Projection};
@@ -38,6 +37,7 @@ use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use lakeserve_common_datafusion::metadata_aggregate::distinct_count_column;
 use lakeserve_common_datafusion::session::parallelism::session_topology;
 use lakeserve_common_datafusion::session::topology::PlacementClass;
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_physical_plan::serial_subqueries::SerialScalarSubqueryExec;
 
 /// Bytes a distinct value's hash table entry takes beside the value itself.
@@ -66,7 +66,12 @@ pub(super) fn serial_counts(
     {
         return Ok(None);
     }
-    let Some(sets) = DistinctSets::of(physical, aggregate.aggr_expr.len())? else {
+    let Some(sets) = DistinctSets::of(
+        physical,
+        aggregate.aggr_expr.len(),
+        &Estimates::of_state(state),
+    )?
+    else {
         return Ok(None);
     };
     // This process keeps the final sets, and here also the partial ones, of at most as many
@@ -208,7 +213,11 @@ struct DistinctSets {
 impl DistinctSets {
     /// The sets of `physical`'s distinct counts, `count` of them over the input of one aggregate,
     /// if the input's statistics bound them.
-    fn of(physical: &Arc<dyn ExecutionPlan>, count: usize) -> Result<Option<Self>> {
+    fn of(
+        physical: &Arc<dyn ExecutionPlan>,
+        count: usize,
+        estimates: &Estimates<'_>,
+    ) -> Result<Option<Self>> {
         let mut found = None;
         physical.apply(|node| {
             if let Some(aggregate) = node.downcast_ref::<AggregateExec>()
@@ -229,12 +238,9 @@ impl DistinctSets {
             return Ok(None);
         };
         let input = aggregate.input();
-        let Some(statistics) = unfiltered_statistics(input).or_else(|| {
-            StatisticsContext::new()
-                .compute(input.as_ref(), &StatisticsArgs::new())
-                .ok()
-                .map(Arc::unwrap_or_clone)
-        }) else {
+        let Some(statistics) = unfiltered_statistics(input)
+            .or_else(|| estimates.statistics(input).ok().map(Arc::unwrap_or_clone))
+        else {
             return Ok(None);
         };
         let Some(&rows) = statistics.num_rows.get_value() else {
@@ -452,6 +458,7 @@ mod tests {
     use lakeserve_common_datafusion::session::topology::{
         Classification, ProcessResources, Topology,
     };
+    use lakeserve_common_datafusion::statistics::Estimates;
     use lakeserve_physical_plan::serial_subqueries::SerialScalarSubqueryExec;
 
     /// A session of `limit` bytes of query memory with table `t` of 4,000 rows: `a` with 1,000
@@ -715,7 +722,7 @@ mod tests {
     async fn bounds() -> Result<(usize, usize)> {
         let room = session(1 << 30)?;
         let planned = plan(&room, split_queries()[0]).await?;
-        let Some(sets) = super::DistinctSets::of(&planned, 3)? else {
+        let Some(sets) = super::DistinctSets::of(&planned, 3, &Estimates::unregistered())? else {
             return datafusion_common::internal_err!("query 0 has bounded sets");
         };
         Ok((sets.bytes(1.0), sets.bytes(0.5)))

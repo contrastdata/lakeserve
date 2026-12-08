@@ -16,9 +16,12 @@ mod store;
 mod validate;
 
 pub use key::{ColumnRef, Conditions, JoinKey, ScanDescription, describe_scan, join_key, render};
-pub use observe::{Description, Leaf, Observation, describe, observe};
+pub use observe::{
+    Description, KeyContext, Leaf, Observation, ReadRows, SemiFraction, describe,
+    describe_finished, describe_in, observe, observe_in, semi_fraction,
+};
 pub use store::{CardinalityHistory, Feedback, HistoryCounters, HistoryOptions};
 pub use validate::{
-    PlanMode, Validation, Verdicts, history_hidden, observed_joins_hidden, timed, without_history,
-    without_observed_joins,
+    HistoryScope, PlanMode, Validation, Verdicts, history_hidden, observed_joins_hidden, timed,
+    without_history, without_observed_joins,
 };

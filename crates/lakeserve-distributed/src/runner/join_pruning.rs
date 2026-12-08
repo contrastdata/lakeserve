@@ -52,7 +52,6 @@ use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_datasource::ScanCost;
@@ -64,6 +63,7 @@ use lakeserve_common_datafusion::scan::{
 };
 use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 use lakeserve_common_datafusion::session::topology::PlacementClass;
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::options::{DistributedOptions, JoinBuildReuse, LakeserveOptions};
 use lakeserve_execution::pruning_keys::{KeySet, PruningBuild};
@@ -717,7 +717,7 @@ fn candidate(
     uses: &HashMap<usize, usize>,
     replicated: &HashSet<usize>,
     join_filters: &HashSet<u64>,
-    statistics: &StatisticsContext,
+    statistics: &Estimates<'_>,
 ) -> Result<Option<Candidate>> {
     // DataFusion decided where the join's filter may drop probe rows when it pushed it; the
     // pass also keeps to joins that drop unmatched probe rows and match no NULLs. A partitioned
@@ -729,10 +729,7 @@ fn candidate(
                 && is_hash_exchange(join.left())
                 && is_hash_exchange(join.right()) =>
         {
-            let probe = statistics
-                .compute(unpartitioned(join.right()).as_ref(), &StatisticsArgs::new())
-                .ok()
-                .and_then(|statistics| statistics.total_byte_size.get_value().copied());
+            let probe = statistics.bytes(unpartitioned(join.right()));
             probe.and_then(|bytes| adaptive.caps(bytes as u64))
         }
         _ => None,
@@ -815,7 +812,7 @@ fn candidate(
         needs.clear();
     }
     let rows = statistics
-        .compute(build.as_ref(), &StatisticsArgs::new())
+        .statistics(build)
         .map_or(Precision::Absent, |statistics| statistics.num_rows);
     // A build selected to be built once is not held to the row estimate: the planner collected
     // its join on its own estimate, and the evaluation lets the build go once it passes the caps.
@@ -857,7 +854,11 @@ fn candidate(
 
 /// The pruning joins of `plan`: not inside another's build side, smallest build first, at most
 /// [`MAX_JOINS`].
-fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Candidate>> {
+fn select(
+    plan: &Arc<dyn ExecutionPlan>,
+    selection: Selection,
+    estimates: &Estimates<'_>,
+) -> Result<Vec<Candidate>> {
     let uses = node_uses(plan)?;
     let replicated = match selection.build_once {
         Some(build_once) => replicated_scans(plan, build_once.rows_inline_max),
@@ -876,8 +877,8 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
         Ok(TreeNodeRecursion::Continue)
     })?;
     let mut candidates = vec![];
-    // One context for every join's estimates: each subtree's statistics are computed once.
-    let statistics = StatisticsContext::new();
+    // The query's estimates, as the planner sized its joins: each subtree's are computed once.
+    let statistics = estimates;
     plan.apply(|node| {
         if let Some(join) = node.downcast_ref::<HashJoinExec>()
             && let Some(candidate) = candidate(
@@ -887,7 +888,7 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
                 &uses,
                 &replicated,
                 &join_filters,
-                &statistics,
+                statistics,
             )?
         {
             candidates.push(candidate);
@@ -1768,7 +1769,8 @@ impl DistributedJobRunner {
         {
             return Ok(unchanged(plan));
         }
-        let candidates = select(&plan, selection)?;
+        let estimates = Estimates::of_state(&ctx.state());
+        let candidates = select(&plan, selection, &estimates)?;
         if candidates.is_empty() {
             return Ok(unchanged(plan));
         }

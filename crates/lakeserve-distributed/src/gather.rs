@@ -182,6 +182,8 @@ pub(crate) struct StageTask {
     /// The table versions of the files the task's own stage scans, for what it observes of
     /// them; none if the coordinator keeps no history.
     pub(crate) file_tables: Vec<FileTable>,
+    /// Whether the task's own stage reports what it observes, for the coordinator's history.
+    pub(crate) observe: bool,
     /// Coordinator identities of the hash builds in the encoded stage.
     pub(crate) routing_builds: Vec<Vec<u8>>,
     /// The evaluated builds the task's stages read by reference, whose rows its request carries
@@ -207,6 +209,7 @@ impl StageTask {
             filter_uses: vec![],
             planned_files: vec![],
             file_tables: vec![],
+            observe: false,
             routing_builds: vec![],
             shared_builds: vec![],
         }
@@ -654,6 +657,7 @@ impl TaskStream {
             routing_builds: task.routing_builds.clone(),
             policy: Some(encode_policy(self.query.policy)),
             role: encode_role(task.role) as i32,
+            observe: task.observe,
         };
         mux.send(Frame::new(
             FrameKind::StartTask,

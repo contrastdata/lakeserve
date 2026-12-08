@@ -14,7 +14,7 @@ use datafusion_common::display::{PlanType, StringifiedPlan, ToStringifiedPlan};
 use datafusion_expr::LogicalPlan;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::history::{
-    CardinalityHistory, PlanMode, Validation, without_history, without_observed_joins,
+    CardinalityHistory, HistoryScope, PlanMode, Validation, without_history, without_observed_joins,
 };
 use lakeserve_common_datafusion::rename::physical_plan::rename_physical_plan;
 use lakeserve_common_datafusion::session::job::Replan;
@@ -59,12 +59,18 @@ pub async fn resolve_and_execute_plan(
 /// runner that runs the job again, as once it ran out of memory, plans it with what the session
 /// learned from the failed run.
 ///
-/// With it comes how to time the run, if the session's history validates its plans.
+/// With it come how much of the history the query was planned with, which the run is to see too
+/// (see [`HistoryScope`]), and how to time the run, if the session's history validates its plans.
 pub async fn resolve_and_execute_plan_replannable(
     ctx: &SessionContext,
     config: Arc<PlanConfig>,
     plan: spec::Plan,
-) -> PlanResult<(Arc<dyn ExecutionPlan>, Replan, Option<Validation>)> {
+) -> PlanResult<(
+    Arc<dyn ExecutionPlan>,
+    Replan,
+    HistoryScope,
+    Option<Validation>,
+)> {
     let (physical, (state, logical, fields)) = resolve_plan(ctx, config, plan, None).await?;
     let (mode, validation) = planning(&state, &logical);
     let validation = validation.map(|(history, query)| Validation {
@@ -77,7 +83,7 @@ pub async fn resolve_and_execute_plan_replannable(
         let (state, logical, fields) = (state.clone(), logical.clone(), fields.clone());
         Box::pin(async move { physical_plan(&state, &logical, fields.as_deref(), mode).await })
     });
-    Ok((physical, replan, validation))
+    Ok((physical, replan, HistoryScope::of(mode), validation))
 }
 
 /// How the final logical plan `plan` plans with the history: as the session pins it
@@ -135,6 +141,18 @@ async fn physical_plan(
 /// probe in the available memory, and with distinct counts that may not fit in memory together
 /// counted one at a time. EXPLAIN discards its first optimizer trace on a replan.
 async fn sized_plan(
+    state: &SessionState,
+    plan: &LogicalPlan,
+    mode: PlanMode,
+    before_replan: impl FnOnce() -> Result<()>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    // What sizes the plan sees as much of the history as its planning.
+    HistoryScope::of(mode)
+        .run(sized_plan_in_scope(state, plan, mode, before_replan))
+        .await
+}
+
+async fn sized_plan_in_scope(
     state: &SessionState,
     plan: &LogicalPlan,
     mode: PlanMode,

@@ -49,6 +49,47 @@ pub async fn without_observed_joins<F: Future>(planning: F) -> F::Output {
     WITHOUT_OBSERVED_JOINS.scope(true, planning).await
 }
 
+/// How much of the history the work in progress sees: a query's plan mode, which follows the query
+/// from its planning to the decisions that its runner makes by the same estimates (which parts to
+/// evaluate first, which joins to prune scans with, where its stages go), wherever they run. A
+/// query planned without the history is run without it too: what is timed for the mode is a plan
+/// of one model throughout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryScope {
+    without_history: bool,
+    without_observed_joins: bool,
+}
+
+impl HistoryScope {
+    /// The scope of the work in progress.
+    pub fn current() -> Self {
+        Self {
+            without_history: WITHOUT_HISTORY.try_with(|hidden| *hidden).unwrap_or(false),
+            without_observed_joins: WITHOUT_OBSERVED_JOINS
+                .try_with(|hidden| *hidden)
+                .unwrap_or(false),
+        }
+    }
+
+    /// The scope of a query planned in `mode`.
+    pub fn of(mode: PlanMode) -> Self {
+        Self {
+            without_history: mode == PlanMode::WithoutHistory,
+            without_observed_joins: mode == PlanMode::WithoutObservedJoins,
+        }
+    }
+
+    /// `work` run in this scope, as on another task or runtime than the one it was taken on.
+    pub async fn run<F: Future>(self, work: F) -> F::Output {
+        WITHOUT_HISTORY
+            .scope(
+                self.without_history,
+                WITHOUT_OBSERVED_JOINS.scope(self.without_observed_joins, work),
+            )
+            .await
+    }
+}
+
 /// Whether the planning in progress does without the history.
 pub fn history_hidden() -> bool {
     WITHOUT_HISTORY.try_with(|hidden| *hidden).unwrap_or(false)

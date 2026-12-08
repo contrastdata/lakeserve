@@ -546,6 +546,7 @@ fn reader_of(producers: &[(&str, &str)]) -> Arc<dyn ExecutionPlan> {
         fingerprint: vec![1; 16],
         partial: false,
         filters: vec![],
+        history: None,
     };
     reading_in(task, input)
 }

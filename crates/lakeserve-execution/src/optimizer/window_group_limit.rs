@@ -19,7 +19,9 @@ use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::window::StandardWindowExpr;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, split_conjunction};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::{
+    ConfigOnlyContext, PhysicalOptimizerContext, PhysicalOptimizerRule,
+};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateOutputMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -27,13 +29,13 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::windows::{
     BoundedWindowAggExec, WindowAggExec, WindowExpr, WindowUDFExpr,
 };
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
+use lakeserve_common_datafusion::statistics::Estimates;
 
 use crate::options::LakeserveOptions;
 use crate::window_group_limit::{
@@ -51,12 +53,25 @@ impl PhysicalOptimizerRule for WindowGroupLimit {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if !LakeserveOptions::of(config)?.optimizer.window_group_limit {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !LakeserveOptions::of(context.config_options())?
+            .optimizer
+            .window_group_limit
+        {
             return Ok(plan);
         }
+        // The rows a cut expects come from the estimates of the optimizer run.
+        let estimates = Estimates::of_optimizer(context);
         // A cut that cannot be planned leaves its window as it was.
         plan.transform_down(|node| {
-            Ok(match limited(&node).ok().flatten() {
+            Ok(match limited(&node, &estimates).ok().flatten() {
                 Some(limited) => Transformed::yes(limited),
                 None => Transformed::no(node),
             })
@@ -123,7 +138,10 @@ fn evaluable(
 
 /// `plan` with the cuts below the window it filters, if it is a filter that bounds the ranking
 /// of the window below it.
-fn limited(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+fn limited(
+    plan: &Arc<dyn ExecutionPlan>,
+    estimates: &Estimates<'_>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(filter) = plan.downcast_ref::<FilterExec>() else {
         return Ok(None);
     };
@@ -147,7 +165,7 @@ fn limited(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan
     let Some(bound) = bound_of(filter, &projections, exprs, input) else {
         return Ok(None);
     };
-    let Some(input) = cut_below(input, &bound)? else {
+    let Some(input) = cut_below(input, &bound, estimates)? else {
         return Ok(None);
     };
     // Rebuild from the window up: the cuts keep each partition's order and partitioning, so the
@@ -313,11 +331,12 @@ fn column_below(index: usize, projections: &[&ProjectionExec]) -> Option<usize> 
 fn cut_below(
     plan: &Arc<dyn ExecutionPlan>,
     bound: &Bound,
+    estimates: &Estimates<'_>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>()
         && merge.fetch().is_none()
     {
-        return cut_below(merge.input(), bound)?
+        return cut_below(merge.input(), bound, estimates)?
             .map(|input| replace_children(Arc::clone(plan), vec![input]))
             .transpose();
     }
@@ -327,7 +346,7 @@ fn cut_below(
         let Some(below) = bound.below(projection) else {
             return Ok(None);
         };
-        return cut_below(projection.input(), &below)?
+        return cut_below(projection.input(), &below, estimates)?
             .map(|input| replace_children(Arc::clone(plan), vec![input]))
             .transpose();
     }
@@ -343,12 +362,17 @@ fn cut_below(
     }
     let input = match exchange_input(input) {
         Some(exchanged) if !exchanged.is::<WindowGroupLimitExec>() => {
-            let partial = cut(Arc::clone(exchanged), bound, Placement::BelowExchange)?;
+            let partial = cut(
+                Arc::clone(exchanged),
+                bound,
+                Placement::BelowExchange,
+                estimates,
+            )?;
             replace_children(Arc::clone(input), vec![partial])?
         }
         _ => Arc::clone(input),
     };
-    let input = cut(input, bound, Placement::BelowSort)?;
+    let input = cut(input, bound, Placement::BelowSort, estimates)?;
     replace_children(Arc::clone(plan), vec![input]).map(Some)
 }
 
@@ -399,12 +423,11 @@ fn cut(
     input: Arc<dyn ExecutionPlan>,
     bound: &Bound,
     placement: Placement,
+    estimates: &Estimates<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    // The rows each stream is expected to see, if the input's statistics tell.
-    let rows = StatisticsContext::new()
-        .compute(input.as_ref(), &StatisticsArgs::new())
-        .ok()
-        .and_then(|statistics| statistics.num_rows.get_value().copied())
+    // The rows each stream is expected to see, if the input's estimates tell.
+    let rows = estimates
+        .rows(&input)
         .map(|rows| rows / input.output_partitioning().partition_count().max(1));
     Ok(Arc::new(WindowGroupLimitExec::try_new(
         input,

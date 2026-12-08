@@ -29,6 +29,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::union::UnionExec;
 use lakeserve_common_datafusion::scan::parquet_scan;
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_mesh::proto::{RuntimeFilterBuild, RuntimeFilterUse};
 
@@ -281,6 +282,7 @@ pub(super) fn runtime_filters(
     inputs: &[PlannedExchange<'_>],
     stage: u32,
     scans: ScanFilters,
+    estimates: &Estimates<'_>,
 ) -> Result<Vec<PlannedFilter>> {
     let mut chosen: BTreeMap<(u32, bool, Vec<u32>), PlannedFilter> = BTreeMap::new();
     let size = |p: &Precision<usize>| p.get_value().copied().unwrap_or(usize::MAX);
@@ -303,7 +305,7 @@ pub(super) fn runtime_filters(
             true => scans.not_waited_for(),
             false => scans,
         };
-        for filter in join_filters(join, stage, index, inputs, scans)? {
+        for filter in join_filters(join, stage, index, inputs, scans, estimates)? {
             let slot = (filter.probe, filter.local, filter.key_columns.clone());
             if chosen
                 .get(&slot)
@@ -325,6 +327,7 @@ fn join_filters(
     index: u32,
     inputs: &[PlannedExchange<'_>],
     scans: ScanFilters,
+    estimates: &Estimates<'_>,
 ) -> Result<Vec<PlannedFilter>> {
     let local = match join.partition_mode() {
         PartitionMode::Partitioned => false,
@@ -342,7 +345,7 @@ fn join_filters(
         .iter()
         .map(|(left, _)| left.data_type(&join.left().schema()))
         .collect::<Result<Vec<_>>>()?;
-    let rows = build_rows(join);
+    let rows = build_rows(join, estimates);
     let keys: Vec<PhysicalExprRef> = join.on().iter().map(|(_, r)| Arc::clone(r)).collect();
     // The scans hash the join's probe keys as the producers hash the exchange's columns.
     let probe_types = keys
@@ -611,9 +614,9 @@ fn small_selective_build(join: &HashJoinExec, rows: &Precision<usize>, max_rows:
 }
 
 /// The estimated rows of the build side of `join`.
-fn build_rows(join: &HashJoinExec) -> Precision<usize> {
-    StatisticsContext::new()
-        .compute(join.left().as_ref(), &StatisticsArgs::new())
+fn build_rows(join: &HashJoinExec, estimates: &Estimates<'_>) -> Precision<usize> {
+    estimates
+        .statistics(join.left())
         .map_or(Precision::Absent, |statistics| statistics.num_rows)
 }
 
@@ -1202,7 +1205,9 @@ mod tests {
         // A probe side of some fifty pages, which the ten build keys mostly rule out.
         let exchanges = [exchange(1, &build), estimated(2, &probe, 1_000_000)];
         let (join, dynamic) = partitioned_join(&build, &probe, &[(0, 0)]);
-        let planned = |scans| runtime_filters(&join, &exchanges, 0, scans).unwrap();
+        let planned = |scans| {
+            runtime_filters(&join, &exchanges, 0, scans, &Estimates::unregistered()).unwrap()
+        };
         // Ten build rows, within the bound: the producers of the probe exchange fill the join's
         // dynamic filter in their scans, by the exchange's hash keys, in parts of every owner.
         let filters = planned(partitioned_scans(100, 10));
@@ -1252,7 +1257,14 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let filters = runtime_filters(&join, &exchanges, 0, partitioned_scans(100, 10)).unwrap();
+        let filters = runtime_filters(
+            &join,
+            &exchanges,
+            0,
+            partitioned_scans(100, 10),
+            &Estimates::unregistered(),
+        )
+        .unwrap();
         assert_eq!(filters.len(), 1);
         // The scans still apply the filter, by each row's keys, and wait for it only as long as
         // a test of the rows they decode is worth.
@@ -1271,8 +1283,14 @@ mod tests {
             let probe = hashed(two_columns("b", "y"), 0);
             let exchanges = [exchange(1, &build), estimated(2, &probe, usize::MAX)];
             let (join, _) = partitioned_join(&build, &probe, &[(0, 0)]);
-            let filters =
-                runtime_filters(&join, &exchanges, 0, partitioned_scans(100, usize::MAX)).unwrap();
+            let filters = runtime_filters(
+                &join,
+                &exchanges,
+                0,
+                partitioned_scans(100, usize::MAX),
+                &Estimates::unregistered(),
+            )
+            .unwrap();
             assert_eq!(filters.len(), 1);
             assert_eq!(filters[0].summarize, summarized, "{rows} rows");
             let wait = if summarized { 1000 } else { 100 };
@@ -1302,8 +1320,14 @@ mod tests {
             };
             let exchanges = [exchange(1, &build), probe_exchange];
             let (join, _) = partitioned_join(&build, &probe, &[(0, 0)]);
-            let filters =
-                runtime_filters(&join, &exchanges, 0, partitioned_scans(100, 10)).unwrap();
+            let filters = runtime_filters(
+                &join,
+                &exchanges,
+                0,
+                partitioned_scans(100, 10),
+                &Estimates::unregistered(),
+            )
+            .unwrap();
             assert_eq!(filters.len(), 1);
             assert!(filters[0].summarize, "{probe_rows:?}");
             assert_eq!(filters[0].scan_wait_ms, wait, "{probe_rows:?}");
@@ -1330,7 +1354,8 @@ mod tests {
             summaries: false,
             ..partitioned_scans(100, 10)
         };
-        let filters = runtime_filters(&join, &exchanges, 0, scans).unwrap();
+        let filters =
+            runtime_filters(&join, &exchanges, 0, scans, &Estimates::unregistered()).unwrap();
         assert_eq!(filters.len(), 1);
         assert!(!filters[0].summarize);
         assert_eq!(filters[0].scan_wait_ms, 100);
@@ -1345,11 +1370,17 @@ mod tests {
         let probes = |probe: &Arc<dyn ExecutionPlan>, on: &[(usize, usize)]| {
             let exchanges = [exchange(1, &build), exchange(2, probe)];
             let (join, _) = partitioned_join(&build, probe, on);
-            runtime_filters(&join, &exchanges, 0, partitioned_scans(100, 10))
-                .unwrap()
-                .iter()
-                .map(|filter| filter.probe)
-                .collect::<Vec<_>>()
+            runtime_filters(
+                &join,
+                &exchanges,
+                0,
+                partitioned_scans(100, 10),
+                &Estimates::unregistered(),
+            )
+            .unwrap()
+            .iter()
+            .map(|filter| filter.probe)
+            .collect::<Vec<_>>()
         };
         let by_b_y = hashed_by(two_columns("b", "y"), &[0, 1]);
         // Joined on (a, x) = (b, y), hashed by (b, y).
