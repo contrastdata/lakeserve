@@ -52,7 +52,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 | Table encryption | Not implemented | Encryption keys and `key_metadata` are ignored. An encrypted table cannot be read. |
 | Views | Experimental | In `iceberg_rest` catalogs whose server offers the view endpoints, with the `spark` dialect. See [SQL statements](sql-reference.md). |
 | Paged listings from an `iceberg_rest` catalog | Stable | `SHOW DATABASES`, `SHOW TABLES`, `SHOW VIEWS` and `DROP DATABASE ... CASCADE` read every page. A repeated page token fails the statement. |
-| Vended credentials from an `iceberg_rest` catalog | Not implemented | Requested, and a warning is logged when vended. Reads and writes use the server's own storage credentials. |
+| Vended credentials from an `iceberg_rest` catalog | Experimental | Off unless the catalog sets `vended_credentials = true`, as in Trino and Spark. Then reads of a table's data use the S3, Google Cloud Storage or Azure credentials the catalog vends for its location, as a read with [storage credentials](#storage-credentials) does, bypassing the shared caches and running on a cluster's coordinator only. They are replaced 5 minutes before they expire, or 10 minutes after the catalog sent them if it gives no expiry. Credentials that cannot be used, such as an `s3.endpoint` that `iceberg.storage_credentials.allowed_endpoint_hosts` does not allow, are logged and the read uses the server's own. Writes, metadata tables and procedures use the server's own, with a warning. |
 | Remote signing from an `iceberg_rest` catalog | Not implemented | Logged as a warning. Requests are signed with the server's own credentials. |
 | Server-side scan planning | Not implemented | A table whose catalog requires it is rejected when read. |
 
@@ -90,7 +90,8 @@ Pass storage credentials for one read as read options, with Iceberg's FileIO nam
 | Azure | `adls.token` or `adls.sas-token.<account host>` |
 
 The read then uses only these credentials and bypasses the server's shared caches. Give options
-for one store only. Any other option under `s3.`, `gcs.`, `adls.`, `azure.` or `client.` is an
+for one store only. Reads of the tables of an `iceberg_rest` catalog with `vended_credentials =
+true` use the credentials the catalog vends in the same way, unless the read gives its own. Any other option under `s3.`, `gcs.`, `adls.`, `azure.` or `client.` is an
 error. Writes with storage options are rejected.
 
 ## Table properties

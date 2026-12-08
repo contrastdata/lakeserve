@@ -36,7 +36,7 @@ use lakeserve_common_datafusion::catalog::managed::METADATA_LOCATION_KEY;
 use lakeserve_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
     DatabaseStatus, IcebergRestTableSessionRef, ScanAuthority, TableAccessSessionRef,
-    TableColumnStatus, TableKind, TableStatus,
+    TableColumnStatus, TableKind, TableStatus, VendedStorageCredentials,
 };
 use lakeserve_iceberg::operations::commit_retry::CommitRetryPolicy;
 use lakeserve_iceberg::utils::partition_transform::{
@@ -51,6 +51,7 @@ use tokio::sync::OnceCell;
 
 mod lifecycle;
 mod schema_guard;
+mod vended;
 
 use self::lifecycle::create_table_request;
 pub(crate) use self::lifecycle::{planned_table_status, table_definition};
@@ -182,6 +183,8 @@ pub struct IcebergRestCatalogOptions {
     pub warehouse_location: Option<String>,
     /// Whether requests ask for gzip-compressed answers.
     pub gzip: bool,
+    /// Whether reads of tables' data use the storage credentials the catalog vends.
+    pub vended_credentials: bool,
 }
 
 /// A catalog base URL with what each request needs to authenticate.
@@ -248,6 +251,9 @@ pub struct IcebergRestCatalogProvider {
     table_states: TableStates,
     table_statuses: TableStatuses,
     strong_etags: Arc<AtomicBool>,
+    /// Set once the catalog was seen to vend storage credentials that `vended_credentials` leaves
+    /// unused, which is logged once.
+    unused_vended_credentials_logged: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -286,6 +292,7 @@ impl IcebergRestCatalogProvider {
             table_states,
             table_statuses,
             strong_etags: Arc::default(),
+            unused_vended_credentials_logged: AtomicBool::new(false),
         })
     }
 
@@ -647,6 +654,7 @@ impl IcebergRestCatalogProvider {
         table: &str,
         catalog_config: &CatalogConfig<'_>,
         result: &crate::r#gen::LoadTableResult,
+        use_vended_credentials: bool,
     ) -> CatalogResult<IcebergRestTableSessionRef> {
         let config = result.config.as_ref();
         let credentials = result.storage_credentials.as_deref();
@@ -660,6 +668,11 @@ impl IcebergRestCatalogProvider {
             remote_signing_enabled,
             result,
         );
+        let display = format!(
+            "{}.{}",
+            quote_namespace_if_needed(database),
+            quote_name_if_needed(table)
+        );
         Ok(IcebergRestTableSessionRef {
             fingerprint,
             scan_planning_mode,
@@ -667,6 +680,11 @@ impl IcebergRestCatalogProvider {
                 .map(|credentials| credentials.len())
                 .unwrap_or(0),
             remote_signing_enabled,
+            vended_credentials: VendedStorageCredentials::new(
+                use_vended_credentials
+                    .then(|| vended::vended_credentials(result, &display))
+                    .flatten(),
+            ),
         })
     }
 
@@ -1892,7 +1910,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             purpose: _,
         } = request;
         let catalog_config = self.resolved_catalog_config().await?;
-        let result = self
+        let mut result = self
             .load_table_result(
                 database,
                 table,
@@ -1900,10 +1918,47 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 TableLoad::Read,
             )
             .await?;
-        // TODO: Convert preserved REST table-session credentials into operation-scoped
-        // FileIO/object-store access instead of only fingerprinting the session.
-        let rest_session =
-            Self::rest_table_session_ref(&self.name, database, table, catalog_config, &result)?;
+        // Held state may be revalidated by 304s long after the catalog sent its credentials:
+        // credentials about to expire are replaced by loading the table again, in full.
+        let key = TableKey {
+            namespace: catalog_config.namespace_string(database)?,
+            table: table.to_string(),
+            data_access: Some(REST_ACCESS_DELEGATION_VENDED_CREDENTIALS.to_string()),
+        };
+        if self.options.vended_credentials
+            && vended::needs_fresh_credentials(&result, self.table_states.loaded_at(&key, &result))
+        {
+            self.table_states.invalidate(&key);
+            result = self
+                .load_table_result(
+                    database,
+                    table,
+                    Some(REST_ACCESS_DELEGATION_VENDED_CREDENTIALS),
+                    TableLoad::Read,
+                )
+                .await?;
+        }
+        // The session carries the vended credentials, which reads of the table's data use (see
+        // `lakeserve_iceberg`'s `build_iceberg_scan`).
+        let rest_session = Self::rest_table_session_ref(
+            &self.name,
+            database,
+            table,
+            catalog_config,
+            &result,
+            self.options.vended_credentials,
+        )?;
+        if !self.options.vended_credentials
+            && rest_session.storage_credential_count > 0
+            && !self
+                .unused_vended_credentials_logged
+                .swap(true, Ordering::Relaxed)
+        {
+            log::warn!(
+                "Iceberg REST catalog {} vends storage credentials, which Lakeserve leaves unused and reads its tables with the server's own; set the catalog's vended_credentials = true to read with them",
+                self.name
+            );
+        }
         if rest_session.scan_planning_mode.as_deref() == Some("server") {
             context.scan = ScanAuthority::IcebergRestServerSide;
         } else {

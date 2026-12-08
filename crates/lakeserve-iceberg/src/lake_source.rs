@@ -24,6 +24,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
+use lakeserve_common::storage_credentials::StorageCredentials;
 use lakeserve_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
 use lakeserve_common_datafusion::catalog::managed::metadata_location_value;
 use lakeserve_common_datafusion::catalog::{
@@ -223,7 +224,13 @@ impl LakeRelationProvider for IcebergLakeSource {
             return not_impl_err!("{}", relation_type.unsupported_reason());
         }
         crate::scoped::reject_storage_option_layers(&info.options, "Iceberg metadata tables")?;
-        let read = resolve_iceberg_read(ctx, info, IcebergReadPurpose::MetadataRelation).await?;
+        let read = resolve_iceberg_read(
+            ctx,
+            info,
+            IcebergReadPurpose::MetadataRelation,
+            VendedCredentialUse::NotApplied,
+        )
+        .await?;
         Ok(datafusion::datasource::provider_as_source(
             metadata_relation_provider(ctx, read.table_url, read.metadata_location, relation_type)
                 .await?,
@@ -1645,10 +1652,25 @@ pub(crate) async fn build_iceberg_scan(
     mut info: SourceInfo,
 ) -> Result<Arc<IcebergScan>> {
     // A read may give storage credentials of its own, which it alone reads the table with.
+    // Otherwise it reads with those its catalog vended for the access, if any.
     let credentials = crate::scoped::extract_storage_credentials(&mut info.options)?;
-    let read = resolve_iceberg_read(ctx, info, IcebergReadPurpose::DataScan).await?;
-    let (table_url, scoped) = match &credentials {
-        Some(credentials) => {
+    let vended = match &credentials {
+        Some(_) => None,
+        None => vended_storage_credentials(info.lakehouse_table.as_ref()).cloned(),
+    };
+    let catalog_table = info
+        .lakehouse_table
+        .as_ref()
+        .map(|context| context.catalog_table().join("."));
+    let read = resolve_iceberg_read(
+        ctx,
+        info,
+        IcebergReadPurpose::DataScan,
+        VendedCredentialUse::from_applied(credentials.is_some() || vended.is_some()),
+    )
+    .await?;
+    let (table_url, scoped) = match (&credentials, &vended) {
+        (Some(credentials), _) => {
             let (url, scoped) = crate::scoped::scope_read(
                 ctx,
                 &read.table_url,
@@ -1658,7 +1680,25 @@ pub(crate) async fn build_iceberg_scan(
             .await?;
             (url, Some(scoped))
         }
-        None => (read.table_url, None),
+        (None, Some(vended)) => match crate::scoped::scope_read(
+            ctx,
+            &read.table_url,
+            read.metadata_location.as_deref(),
+            vended,
+        )
+        .await
+        {
+            Ok((url, scoped)) => (url, Some(scoped)),
+            Err(error) => {
+                // As before vended credentials were applied: the server's own may still read it.
+                warn!(
+                    "Iceberg REST catalog table {} is read with the server's storage credentials, as those the catalog vended cannot be used: {error}",
+                    catalog_table.as_deref().unwrap_or_default()
+                );
+                (read.table_url, None)
+            }
+        },
+        (None, None) => (read.table_url, None),
     };
     let cache = match &scoped {
         Some(scoped) => Arc::clone(scoped.cache()),
@@ -1698,7 +1738,8 @@ pub(crate) async fn load_iceberg_read_table(
     read_purpose: IcebergReadPurpose,
 ) -> Result<(Table, IcebergReadOptions)> {
     crate::scoped::reject_storage_option_layers(&info.options, "Iceberg table procedures")?;
-    let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
+    let read =
+        resolve_iceberg_read(ctx, info, read_purpose, VendedCredentialUse::NotApplied).await?;
     let table = Table::load_with_metadata_location(
         ctx.runtime_env().as_ref(),
         IcebergMetadataCache::of(ctx.config())?.as_ref(),
@@ -1715,10 +1756,36 @@ struct IcebergResolvedRead {
     options: IcebergReadOptions,
 }
 
+/// Whether an access to a catalog table reads with storage credentials other than the server's:
+/// those its catalog vended, or the read's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VendedCredentialUse {
+    Applied,
+    NotApplied,
+}
+
+impl VendedCredentialUse {
+    fn from_applied(applied: bool) -> Self {
+        if applied {
+            Self::Applied
+        } else {
+            Self::NotApplied
+        }
+    }
+}
+
+/// The storage credentials that the catalog of a table vended for the access in `context`.
+fn vended_storage_credentials(
+    context: Option<&LakehouseExecutionContext>,
+) -> Option<&StorageCredentials> {
+    context?.rest_session.as_ref()?.vended_credentials.get()
+}
+
 async fn resolve_iceberg_read(
     ctx: &dyn Session,
     info: SourceInfo,
     read_purpose: IcebergReadPurpose,
+    vended: VendedCredentialUse,
 ) -> Result<IcebergResolvedRead> {
     let SourceInfo {
         paths,
@@ -1734,10 +1801,10 @@ async fn resolve_iceberg_read(
 
     match read_purpose {
         IcebergReadPurpose::DataScan => {
-            validate_iceberg_read_lakehouse_context(lakehouse_table.as_ref())?
+            validate_iceberg_read_lakehouse_context(lakehouse_table.as_ref(), vended)?
         }
         IcebergReadPurpose::MetadataRelation => {
-            validate_iceberg_lakehouse_storage_access(lakehouse_table.as_ref())?
+            check_iceberg_lakehouse_storage_access(lakehouse_table.as_ref(), vended)?
         }
     }
     let table_url = IcebergLakeSource::parse_table_url(paths).await?;
@@ -1758,11 +1825,12 @@ async fn resolve_iceberg_read(
 
 fn validate_iceberg_read_lakehouse_context(
     lakehouse_table: Option<&LakehouseExecutionContext>,
+    vended: VendedCredentialUse,
 ) -> Result<()> {
     let Some(context) = lakehouse_table else {
         return Ok(());
     };
-    validate_iceberg_lakehouse_storage_access(Some(context))?;
+    check_iceberg_lakehouse_storage_access(Some(context), vended)?;
     if context.scan == ScanAuthority::IcebergRestServerSide {
         // TODO: Implement Iceberg REST server-side scan planning sessions before
         // allowing server-mode tables to fall through to client-side storage access.
@@ -1774,8 +1842,17 @@ fn validate_iceberg_read_lakehouse_context(
     Ok(())
 }
 
+/// Checks how an access to a catalog table that does not read with the storage credentials its
+/// catalog vended may reach storage.
 pub(crate) fn validate_iceberg_lakehouse_storage_access(
     lakehouse_table: Option<&LakehouseExecutionContext>,
+) -> Result<()> {
+    check_iceberg_lakehouse_storage_access(lakehouse_table, VendedCredentialUse::NotApplied)
+}
+
+fn check_iceberg_lakehouse_storage_access(
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    vended: VendedCredentialUse,
 ) -> Result<()> {
     let Some(context) = lakehouse_table else {
         return Ok(());
@@ -1791,16 +1868,13 @@ pub(crate) fn validate_iceberg_lakehouse_storage_access(
             context.catalog_table().join(".")
         );
     }
-    if context
-        .rest_session
-        .as_ref()
-        .is_some_and(|session| session.storage_credential_count > 0)
+    if vended == VendedCredentialUse::NotApplied
+        && vended_storage_credentials(Some(context)).is_some()
     {
-        // TODO: Apply REST vended credentials to operation-scoped storage access, as reads
-        // with storage options do through `crate::scoped` (the credentials are the same
-        // FileIO properties; the catalog context carries only their count so far).
+        // TODO: Apply vended credentials to writes, metadata tables and procedures, which
+        // register no scoped store yet.
         warn!(
-            "Iceberg REST catalog table {} advertises vended storage credentials, which is not implemented yet",
+            "Iceberg REST catalog table {} vends storage credentials, which only reads of its data use; this access uses the server's own",
             context.catalog_table().join(".")
         );
     }
@@ -2076,7 +2150,7 @@ mod tests {
     use lakeserve_common_datafusion::catalog::{
         CatalogProviderId, CatalogTableIdentity, CommitAuthority, IcebergRestTableSessionRef,
         LakehouseAuthority, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
-        TableLifecycle,
+        TableLifecycle, VendedStorageCredentials,
     };
 
     use super::*;
@@ -2338,7 +2412,10 @@ mod tests {
             ScanAuthority::IcebergRestServerSide,
         );
 
-        let result = validate_iceberg_read_lakehouse_context(Some(&context));
+        let result = validate_iceberg_read_lakehouse_context(
+            Some(&context),
+            VendedCredentialUse::NotApplied,
+        );
         assert!(matches!(
             &result,
             Err(err) if format!("{err}").contains("requires server-side scan planning")
@@ -2368,6 +2445,7 @@ mod tests {
             scan_planning_mode: Some("client".to_string()),
             storage_credential_count: 0,
             remote_signing_enabled: true,
+            vended_credentials: Default::default(),
         });
 
         let result = validate_iceberg_lakehouse_storage_access(Some(&context));
@@ -2397,9 +2475,56 @@ mod tests {
             scan_planning_mode: Some("client".to_string()),
             storage_credential_count: 1,
             remote_signing_enabled: false,
+            vended_credentials: Default::default(),
         });
 
         let result = validate_iceberg_lakehouse_storage_access(Some(&context));
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn data_reads_take_the_credentials_the_catalog_vended() {
+        let mut context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("rest".to_string()),
+            vec!["rest".to_string(), "db".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some("s3://bucket/table".to_string()),
+            },
+            LakehouseOperation::Read,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        assert!(vended_storage_credentials(None).is_none());
+        assert!(vended_storage_credentials(Some(&context)).is_none());
+        let credentials = StorageCredentials::from_vended(
+            "s3",
+            [("s3.access-key-id", "AKIA"), ("s3.secret-access-key", "S")],
+        )
+        .ok()
+        .flatten();
+        assert!(credentials.is_some());
+        context.rest_session = Some(IcebergRestTableSessionRef {
+            fingerprint: "rest-session".to_string(),
+            scan_planning_mode: Some("client".to_string()),
+            storage_credential_count: 1,
+            remote_signing_enabled: false,
+            vended_credentials: VendedStorageCredentials::new(credentials),
+        });
+        assert!(matches!(
+            vended_storage_credentials(Some(&context)),
+            Some(StorageCredentials::S3(_))
+        ));
+        for vended in [
+            VendedCredentialUse::Applied,
+            VendedCredentialUse::NotApplied,
+        ] {
+            assert!(validate_iceberg_read_lakehouse_context(Some(&context), vended).is_ok());
+        }
     }
 }

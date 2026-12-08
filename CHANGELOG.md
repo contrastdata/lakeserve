@@ -68,6 +68,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Iceberg REST catalogs can read tables with the storage credentials the catalog vends:
+  `vended_credentials = true` on the catalog, off by default as in Trino and Spark. Tables in
+  storage only the catalog grants access to, such as Snowflake-managed storage read through
+  Horizon, could not be read before. Credentials are replaced before they expire. Writes, metadata
+  tables and procedures still use the server's own credentials.
 - A PostgreSQL endpoint (wire protocol v3, experimental): `psql`, PostgreSQL drivers, ORMs and
   BI tools connect with a `postgres://` URL. `lakeserve start` serves it on `127.0.0.1:15432`
   (`--pg-address`); `lakeserve coordinator` serves it when given `--pg-address`. It runs simple

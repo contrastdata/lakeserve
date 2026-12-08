@@ -661,6 +661,12 @@ pub enum CatalogType {
         /// host or a fast local network, where compressing costs more than the transfer saves.
         #[serde(default = "default_true")]
         gzip: bool,
+        /// Whether reads of tables' data use the storage credentials the catalog vends, rather
+        /// than the server's own, as Trino's `vended-credentials-enabled` and Spark's
+        /// `header.X-Iceberg-Access-Delegation` choose. Off unless set: such reads skip the
+        /// server's shared caches and run on a cluster's coordinator only.
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },

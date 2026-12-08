@@ -136,7 +136,79 @@ impl StoreKind {
     }
 }
 
+impl StoreKind {
+    /// The kind of store that `key`, a lowercase storage option, is for, if it is one that
+    /// credentials are made of.
+    fn of_option(key: &str) -> Option<Self> {
+        match key {
+            S3_ACCESS_KEY_ID | S3_SECRET_ACCESS_KEY | S3_SESSION_TOKEN | S3_REGION
+            | CLIENT_REGION | S3_ENDPOINT | S3_PATH_STYLE_ACCESS => Some(StoreKind::S3),
+            GCS_OAUTH2_TOKEN => Some(StoreKind::Gcs),
+            ADLS_TOKEN => Some(StoreKind::Azure),
+            key if key
+                .strip_prefix(ADLS_SAS_TOKEN_PREFIX)
+                .is_some_and(|host| !host.is_empty()) =>
+            {
+                Some(StoreKind::Azure)
+            }
+            _ => None,
+        }
+    }
+
+    /// The kind of store that URLs with `scheme` name, if credentials can be given for it.
+    fn of_scheme(scheme: &str) -> Option<Self> {
+        match scheme.to_ascii_lowercase().as_str() {
+            "s3" | "s3a" => Some(StoreKind::S3),
+            "gs" => Some(StoreKind::Gcs),
+            "abfs" | "abfss" => Some(StoreKind::Azure),
+            _ => None,
+        }
+    }
+
+    /// Whether `key`, a lowercase storage option of this kind, holds a secret.
+    fn is_secret(key: &str) -> bool {
+        matches!(
+            key,
+            S3_ACCESS_KEY_ID
+                | S3_SECRET_ACCESS_KEY
+                | S3_SESSION_TOKEN
+                | GCS_OAUTH2_TOKEN
+                | ADLS_TOKEN
+        ) || key.starts_with(ADLS_SAS_TOKEN_PREFIX)
+    }
+}
+
 impl StorageCredentials {
+    /// The credentials that an Iceberg REST catalog vended for a table whose URL has `scheme`,
+    /// from the FileIO properties it gave, later ones overriding earlier ones with the same key.
+    ///
+    /// Unlike a read's options, properties that credentials are not made of, or that are for
+    /// another kind of store than the table's, are ignored: catalogs also give expiry times,
+    /// flags such as `s3.remote-signing-enabled`, and settings of other stores. `None` if the
+    /// properties hold no secret for the table's kind of store, or the scheme takes none.
+    pub fn from_vended<'a>(
+        scheme: &str,
+        properties: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Option<Self>, StorageCredentialError> {
+        let Some(kind) = StoreKind::of_scheme(scheme) else {
+            return Ok(None);
+        };
+        let mut storage = BTreeMap::<String, (String, String)>::new();
+        for (key, value) in properties {
+            let lower = key.trim().to_ascii_lowercase();
+            if StoreKind::of_option(&lower) == Some(kind) {
+                storage.insert(lower, (key.to_string(), value.to_string()));
+            }
+        }
+        if !storage
+            .iter()
+            .any(|(key, (_, value))| StoreKind::is_secret(key) && !value.trim().is_empty())
+        {
+            return Ok(None);
+        }
+        Self::from_storage_options(storage)
+    }
+
     /// Removes the storage options from `options` and returns the credentials they give, or
     /// `None` if there are none. Later options override earlier ones with the same key.
     pub fn extract(
@@ -166,22 +238,10 @@ impl StorageCredentials {
         }
         let mut kinds = Vec::new();
         for (key, (original, _)) in &options {
-            let kind = match key.as_str() {
-                S3_ACCESS_KEY_ID | S3_SECRET_ACCESS_KEY | S3_SESSION_TOKEN | S3_REGION
-                | CLIENT_REGION | S3_ENDPOINT | S3_PATH_STYLE_ACCESS => StoreKind::S3,
-                GCS_OAUTH2_TOKEN => StoreKind::Gcs,
-                ADLS_TOKEN => StoreKind::Azure,
-                key if key
-                    .strip_prefix(ADLS_SAS_TOKEN_PREFIX)
-                    .is_some_and(|host| !host.is_empty()) =>
-                {
-                    StoreKind::Azure
-                }
-                _ => {
-                    return Err(StorageCredentialError::new(format!(
-                        "unsupported storage option '{original}'"
-                    )));
-                }
+            let Some(kind) = StoreKind::of_option(key) else {
+                return Err(StorageCredentialError::new(format!(
+                    "unsupported storage option '{original}'"
+                )));
             };
             if !kinds.contains(&kind) {
                 kinds.push(kind);
@@ -498,6 +558,91 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn vended_properties_give_the_credentials_of_the_table_s_store_only() {
+        let properties = [
+            ("s3.access-key-id", "AKIA_VENDED"),
+            ("s3.secret-access-key", "VENDED_SECRET"),
+            ("s3.session-token", "VENDED_SESSION"),
+            ("s3.session-token-expires-at-ms", "1700000000000"),
+            ("s3.remote-signing-enabled", "false"),
+            ("client.region", "us-west-2"),
+            ("gcs.oauth2.token", "GCS_TOKEN"),
+            (
+                "adls.sas-token-expires-at-ms.account.dfs.core.windows.net",
+                "1",
+            ),
+            ("token", "CATALOG_TOKEN"),
+        ];
+        let credentials = StorageCredentials::from_vended("s3a", properties)
+            .unwrap()
+            .unwrap();
+        let StorageCredentials::S3(s3) = credentials else {
+            panic!("expected S3 credentials");
+        };
+        assert_eq!(s3.access_key_id.expose(), "AKIA_VENDED");
+        assert_eq!(s3.secret_access_key.expose(), "VENDED_SECRET");
+        assert_eq!(s3.session_token.unwrap().expose(), "VENDED_SESSION");
+        assert_eq!(s3.region.as_deref(), Some("us-west-2"));
+
+        let credentials = StorageCredentials::from_vended("gs", properties)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(credentials, StorageCredentials::Gcs(gcs) if gcs.token.expose() == "GCS_TOKEN")
+        );
+    }
+
+    #[test]
+    fn vended_properties_without_a_secret_give_no_credentials() {
+        let properties = [
+            ("client.region", "us-west-2"),
+            ("s3.endpoint", "https://s3.example.com"),
+            ("s3.access-key-id", " "),
+        ];
+        assert!(
+            StorageCredentials::from_vended("s3", properties)
+                .unwrap()
+                .is_none()
+        );
+        let properties = [("s3.access-key-id", "AKIA"), ("s3.secret-access-key", "S")];
+        assert!(
+            StorageCredentials::from_vended("file", properties)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            StorageCredentials::from_vended("abfss", properties)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vended_properties_that_are_incomplete_fail_without_their_values() {
+        let error = StorageCredentials::from_vended("s3", [("s3.session-token", "VENDED_SESSION")])
+            .unwrap_err();
+        assert!(error.to_string().contains("need both"));
+        assert!(!error.to_string().contains("VENDED_SESSION"));
+    }
+
+    #[test]
+    fn later_vended_properties_override_earlier_ones() {
+        let properties = [
+            ("s3.access-key-id", "AKIA_OLD"),
+            ("s3.secret-access-key", "OLD"),
+            ("S3.Access-Key-Id", "AKIA_NEW"),
+            ("s3.secret-access-key", "NEW"),
+        ];
+        let Some(StorageCredentials::S3(s3)) =
+            StorageCredentials::from_vended("s3", properties).unwrap()
+        else {
+            panic!("expected S3 credentials");
+        };
+        assert_eq!(s3.access_key_id.expose(), "AKIA_NEW");
+        assert_eq!(s3.secret_access_key.expose(), "NEW");
     }
 
     #[test]
