@@ -67,6 +67,9 @@ pub(super) struct PlannedFilter {
     scan_wait_ms: u64,
     /// Whether the build summarizes its keys for the scans.
     summarize: bool,
+    /// Whether the scans apply the filter if it comes after their wait: only when its summaries
+    /// likely rule out most of the probe side's pages.
+    apply_late: bool,
     /// The narrowest gap between keys that the summaries leave out, by key column, as the
     /// join's `key_summary_min_gaps` (none for none).
     summary_min_gaps: Vec<u64>,
@@ -141,6 +144,7 @@ impl PlannedFilter {
         self.scan_filter = None;
         self.scan_wait_ms = 0;
         self.summarize = false;
+        self.apply_late = false;
     }
 
     /// Has the producers apply the filter in their scans as it arrives, without waiting for it.
@@ -246,8 +250,9 @@ impl PlannedFilter {
             scan_exchange: None,
             partitions: 0,
             // Late, the filter spares the scans only the files and row groups its summaries rule
-            // out: the writer tests each row by its keys either way.
-            apply_late: self.summarize,
+            // out, and until it arrives their test keeps every row it decodes: the writer tests
+            // each row by its keys either way.
+            apply_late: self.apply_late,
         }
     }
 
@@ -387,16 +392,10 @@ fn join_filters(
         && scans.summaries
         && join.key_summaries
         && rows.get_value().is_some_and(|&rows| rows <= summary_rows);
-    // Summaries spare the scans whole files and row groups, not just rows they decode: such a
-    // filter is worth a longer wait, which a build that gives up on it ends at once.
-    let scan_wait_ms = match (wanted, local) {
+    let base_wait_ms = match (wanted, local) {
         (false, _) => 0,
         (true, true) => scans.wait_ms,
         (true, false) => scans.partitioned_wait_ms,
-    };
-    let scan_wait_ms = match summarize && scan_wait_ms > 0 {
-        true => scan_wait_ms.max(scans.summary_wait_ms),
-        false => scan_wait_ms,
     };
     let mut filters = vec![];
     for (probe, columns) in probes {
@@ -407,6 +406,16 @@ fn join_filters(
         {
             continue;
         }
+        // Summaries spare the scans whole files and row groups, not just rows they decode: a
+        // filter whose summaries likely rule out most of the probe side is worth a longer wait,
+        // which a build that gives up on it ends at once, and is still worth applying late.
+        // Another is left to the writer once late, as without summaries: the scans would test
+        // each row they decode until it arrived, to keep them all.
+        let skips_most = summarize && summaries_skip_most(rows.get_value().copied(), probe.rows);
+        let scan_wait_ms = match skips_most && base_wait_ms > 0 {
+            true => base_wait_ms.max(scans.summary_wait_ms),
+            false => base_wait_ms,
+        };
         filters.push(PlannedFilter {
             stage,
             join: index,
@@ -425,6 +434,7 @@ fn join_filters(
             scan_filter,
             scan_wait_ms,
             summarize,
+            apply_late: skips_most,
             summary_min_gaps: join.key_summary_min_gaps.clone(),
             inject,
             join_filter: dynamic_filter.filter(|_| probe_types == build_types),
@@ -437,6 +447,23 @@ fn join_filters(
         });
     }
     Ok(filters)
+}
+
+/// The rows of a probe side's page, about as the scans write them: the least span summaries
+/// rule out.
+const PROBE_PAGE_ROWS: usize = 20_000;
+
+/// Whether `build_rows` keys, by estimate, likely rule out most of a probe side of `probe_rows`
+/// rows. Keys spread over `U` pages hit about `1 - e^(-K/U)` of them: at most a key for every
+/// four pages leaves some four fifths unread, as Databricks prunes dynamically only by a
+/// selective build. Either estimate unknown, the summaries are not waited for longer.
+fn summaries_skip_most(build_rows: Option<usize>, probe_rows: Option<usize>) -> bool {
+    match (build_rows, probe_rows) {
+        (Some(build_rows), Some(probe_rows)) => {
+            build_rows.saturating_mul(4) <= probe_rows / PROBE_PAGE_ROWS
+        }
+        _ => false,
+    }
 }
 
 /// The tables that `plan` reads, if it is an aggregation grouped by `keys`, columns of its output,
@@ -948,6 +975,14 @@ mod tests {
     use crate::planner::stages::StagePlan;
     use crate::test::hash_join;
 
+    /// The exchange `id` over `plan`, whose input is estimated at `rows` rows.
+    fn estimated(id: u32, plan: &Arc<dyn ExecutionPlan>, rows: usize) -> PlannedExchange<'_> {
+        PlannedExchange {
+            rows: Some(rows),
+            ..exchange(id, plan)
+        }
+    }
+
     fn exchange(id: u32, plan: &Arc<dyn ExecutionPlan>) -> PlannedExchange<'_> {
         let repartition = plan.downcast_ref::<RepartitionExec>().unwrap();
         let Partitioning::Hash(hash_exprs, _) = repartition.partitioning() else {
@@ -1164,7 +1199,8 @@ mod tests {
     fn producers_wait_for_a_partitioned_joins_filter_only_while_its_build_side_is_small() {
         let build = hashed(rows_of("a", "x", 10), 0);
         let probe = hashed(two_columns("b", "y"), 0);
-        let exchanges = [exchange(1, &build), exchange(2, &probe)];
+        // A probe side of some fifty pages, which the ten build keys mostly rule out.
+        let exchanges = [exchange(1, &build), estimated(2, &probe, 1_000_000)];
         let (join, dynamic) = partitioned_join(&build, &probe, &[(0, 0)]);
         let planned = |scans| runtime_filters(&join, &exchanges, 0, scans).unwrap();
         // Ten build rows, within the bound: the producers of the probe exchange fill the join's
@@ -1233,7 +1269,7 @@ mod tests {
         for (rows, summarized) in [(SUMMARY_ROWS * 2 + 1, false), (10, true)] {
             let build = hashed(rows_of("a", "x", rows as i64), 0);
             let probe = hashed(two_columns("b", "y"), 0);
-            let exchanges = [exchange(1, &build), exchange(2, &probe)];
+            let exchanges = [exchange(1, &build), estimated(2, &probe, usize::MAX)];
             let (join, _) = partitioned_join(&build, &probe, &[(0, 0)]);
             let filters =
                 runtime_filters(&join, &exchanges, 0, partitioned_scans(100, usize::MAX)).unwrap();
@@ -1248,6 +1284,38 @@ mod tests {
             );
             assert!(filters[0].forwarded_use_message(2, 3).apply_late);
         }
+    }
+
+    #[test]
+    fn only_summaries_that_likely_rule_out_most_of_the_probe_side_are_waited_for_longer() {
+        // Ten build keys over a probe side of a million rows, some fifty pages, leave most pages
+        // unread: the filter is worth the summaries' wait, and applying late. Over a hundred
+        // thousand rows, five pages, they likely hit most of them: the scans wait as long as for
+        // a filter without summaries, and leave it to the writer once late. Without an estimate,
+        // so do they.
+        for (probe_rows, wait) in [(Some(1_000_000), 1000), (Some(100_000), 100), (None, 100)] {
+            let build = hashed(rows_of("a", "x", 10), 0);
+            let probe = hashed(two_columns("b", "y"), 0);
+            let probe_exchange = PlannedExchange {
+                rows: probe_rows,
+                ..exchange(2, &probe)
+            };
+            let exchanges = [exchange(1, &build), probe_exchange];
+            let (join, _) = partitioned_join(&build, &probe, &[(0, 0)]);
+            let filters =
+                runtime_filters(&join, &exchanges, 0, partitioned_scans(100, 10)).unwrap();
+            assert_eq!(filters.len(), 1);
+            assert!(filters[0].summarize, "{probe_rows:?}");
+            assert_eq!(filters[0].scan_wait_ms, wait, "{probe_rows:?}");
+            assert_eq!(
+                filters[0].use_message(2).apply_late,
+                wait == 1000,
+                "{probe_rows:?}"
+            );
+        }
+        assert!(summaries_skip_most(Some(10_000), Some(800_000_000)));
+        assert!(!summaries_skip_most(Some(10_000), Some(600_000_000)));
+        assert!(!summaries_skip_most(Some(10), None));
     }
 
     #[test]
@@ -1316,6 +1384,7 @@ mod tests {
             scan_filter: None,
             scan_wait_ms: 0,
             summarize: false,
+            apply_late: false,
             summary_min_gaps: vec![],
             inject: false,
             join_filter: None,

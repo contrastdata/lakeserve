@@ -166,17 +166,21 @@ config_namespace! {
         /// How long producers wait, before their scans read, for the runtime filter of a
         /// partitioned join whose build side is small (`runtime_filter_scan_partitioned_max_rows`),
         /// to apply it in their scans as `runtime_filter_scan_wait_ms` does a collected join's; a
-        /// filter late by then is applied as it arrives if it carries summaries of its keys, else
-        /// left to the writer. 0 leaves such scans unfiltered.
+        /// filter late by then is applied as it arrives if its summaries likely rule out most of
+        /// the probe side (`runtime_filter_scan_summary_wait_ms`), else left to the writer. 0
+        /// leaves such scans unfiltered.
         pub runtime_filter_scan_partitioned_wait_ms: u64, default = 100
         /// How long producers wait at least for a runtime filter that the waits above apply to
-        /// and that carries summaries of its keys, which its join keeps only where a scan it
-        /// filters has files whose bounds on the key tell them apart: the scans then skip whole
-        /// files, row groups and pages before they read them, which pays for a longer wait than a
-        /// test of the rows they decode. Impala, Doris and Trino's Iceberg connector wait about a
-        /// second for their runtime filters. A build that gives up on its filter (too many keys)
-        /// ends the wait at once, and a filter late by then is applied as it arrives. A build
-        /// estimated past the rows its workers summarize waits as one without summaries.
+        /// and whose summaries of its keys likely rule out most of the probe side: its join keeps
+        /// them only where a scan it filters has files whose bounds on the key tell them apart,
+        /// and its build is estimated at no more than a key for every four pages of the probe
+        /// side (some twenty thousand rows each), which more keys likely all hit. The scans then
+        /// skip whole files, row groups and pages before they read them, which pays for a longer
+        /// wait than a test of the rows they decode. Impala, Doris and Trino's Iceberg connector
+        /// wait about a second for their runtime filters. A build that gives up on its filter
+        /// (too many keys) ends the wait at once, and such a filter late by then is applied as it
+        /// arrives. A build estimated past the rows its workers summarize waits as one without
+        /// summaries.
         pub runtime_filter_scan_summary_wait_ms: u64, default = 1000
         /// The most build rows, as estimated, of a partitioned join whose filter producers wait
         /// for (`runtime_filter_scan_partitioned_wait_ms`): a larger build side is built too late

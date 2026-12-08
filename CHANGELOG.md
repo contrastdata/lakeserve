@@ -12,9 +12,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   on while it still read its build side, as when it ran out of memory or held more keys than the
   filter may, waited until the worker read its partitions to their end: they now learn it at once.
 - On a cluster, a scan whose runtime filter came later than its wait read the rest of its files
-  without it: a filter that carries summaries of its keys is now applied as it arrives, to the
-  files and row groups the scan has yet to read, as Impala, Doris and Trino apply late filters.
-  One without them is still left to the stage's writer, which tests each row by it either way.
+  without it: a filter whose summaries of its keys likely rule out most of the files and row
+  groups the scan has yet to read is now applied to them as it arrives, as Impala, Doris and
+  Trino apply late filters. Any other is still left to the stage's writer, which tests each row
+  by it either way.
 
 ### Faster
 
@@ -26,7 +27,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   their Iceberg bounds. On a cluster, runtime filters carry them to the scans of other stages, a
   partitioned join's too, and scans wait up to
   `lakeserve.distributed.runtime_filter_scan_summary_wait_ms` (1 s, as Impala, Doris and Trino
-  wait) for a filter that carries them. On TPC-H SF100 `lineitem` clustered by order key, joined
+  wait) for a filter that carries them when the build side is estimated small enough for them to
+  rule out most of the probe side's pages. On TPC-H SF100 `lineitem` clustered by order key, joined
   with the orders of 100 customers, a warm query took 37 ms instead of 250 ms in one process and
   56 ms instead of 348 ms on a cluster; on a cluster without a disk cache, joined with the orders
   of 10 customers, 0.78 s instead of 1.67 s, and 3 CPU seconds instead of 70. The only scan of a

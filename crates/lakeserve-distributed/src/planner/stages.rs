@@ -1757,11 +1757,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // The join keeps its summaries, as one the physical optimizer has not turned them off
-        // for: the producers wait for them as long as for any filter with summaries.
-        let wait = options
-            .runtime_filter_scan_partitioned_wait_ms
-            .max(options.runtime_filter_scan_summary_wait_ms);
-        assert!(wait > options.runtime_filter_scan_partitioned_wait_ms);
+        // for, but without an estimate of the probe side they are not waited for longer than
+        // any partitioned join's filter.
+        let wait = options.runtime_filter_scan_partitioned_wait_ms;
         assert_eq!(uses(4), [(2, Some(id), wait), (2, Some(id), wait)]);
         assert_eq!(uses(2), [(2, Some(id), wait), (2, Some(id), wait)]);
         // With fewer partitions than workers, the writers alone apply the filter.
