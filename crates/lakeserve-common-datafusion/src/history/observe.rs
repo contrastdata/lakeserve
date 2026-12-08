@@ -37,7 +37,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 
 use crate::history::key::{
-    ColumnRef, Conditions, JoinKey, describe_scan, join_key, render, row_preserving_input,
+    ColumnRef, Conditions, JoinKey, describe_scan_in, join_key, render_in, row_preserving_input,
     unwrapped,
 };
 use crate::scan::ScanTable;
@@ -60,6 +60,33 @@ pub struct Description {
 }
 
 impl Description {
+    /// The description of the inner join of `leaves` on `conditions`, whose output columns are
+    /// `columns`: what [`Self::leaves`], [`Self::conditions`] and [`Self::columns`] return, as
+    /// a description that travels with a plan is rebuilt.
+    pub fn from_parts(
+        leaves: Vec<Leaf>,
+        conditions: Conditions,
+        columns: Vec<Option<ColumnRef>>,
+    ) -> Self {
+        Self {
+            leaves,
+            conditions,
+            columns,
+        }
+    }
+
+    pub fn leaves(&self) -> &[Leaf] {
+        &self.leaves
+    }
+
+    pub fn conditions(&self) -> &Conditions {
+        &self.conditions
+    }
+
+    pub fn columns(&self) -> &[Option<ColumnRef>] {
+        &self.columns
+    }
+
     pub fn key(&self) -> JoinKey {
         join_key(&self.leaf_keys(), &self.conditions)
     }
@@ -110,11 +137,45 @@ impl Description {
     }
 }
 
+/// What the keys of a plan's operators see beyond the plan, where it runs apart from the plan it
+/// was planned in, as a stage on a worker does: the rows that other stages computed, which it
+/// reads, and the values of the scalar subqueries that the coordinator evaluated, which it reads
+/// as literals. Planning keys the operators by the whole plan; with these, a stage keys its own as
+/// planning did, so that what it observes is what planning looks up.
+pub trait KeyContext {
+    /// What `plan` reads, if it is a node that reads rows computed elsewhere.
+    fn read(&self, plan: &dyn ExecutionPlan) -> Option<&ReadRows>;
+
+    /// The index of the scalar subquery whose value `expr` is, if it is one.
+    fn subquery(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<usize>;
+}
+
+/// What a node reads that reads rows another stage computed (see [`KeyContext`]).
+#[derive(Debug, Clone, Default)]
+pub struct ReadRows {
+    /// The rows, as the plan that computes them is described, if it is.
+    pub rows: Option<Description>,
+    /// If the rows are the states of an aggregation, the aggregation that finishing them
+    /// computes, as a final aggregation over the node is described ([`describe_finished`]).
+    pub finished: Option<Description>,
+    /// The dynamic filters, by id, that reduced the rows before they were read: an operator over
+    /// the node outputs what its key names only if the operator that produces the filter, which
+    /// accounts for what it drops, is above it. An id that no operator produces stands for a
+    /// reduction of unknown origin.
+    pub filters: Vec<u64>,
+    /// What tells the rows this node reads from those that another node, on another worker,
+    /// reads of the same: the shares of all such nodes add up to the rows.
+    pub share: u64,
+}
+
 /// An outer, semi or anti join as a leaf of its own: inner joins do not reorder across it. Its
 /// key is its type's, with the join of its sides that an inner join on its conditions would be,
 /// the side it keeps first: a right join is the left join of its sides swapped. Its columns are
 /// those of the sides it outputs.
-fn describe_other_join(join: &HashJoinExec) -> Option<Description> {
+fn describe_other_join(
+    join: &HashJoinExec,
+    context: Option<&dyn KeyContext>,
+) -> Option<Description> {
     let swapped = matches!(
         join.join_type(),
         JoinType::Right | JoinType::RightSemi | JoinType::RightAnti
@@ -126,8 +187,8 @@ fn describe_other_join(join: &HashJoinExec) -> Option<Description> {
         JoinType::RightAnti => JoinType::LeftAnti,
         other => *other,
     };
-    let left = describe(join.left().as_ref())?;
-    let right = describe(join.right().as_ref())?;
+    let left = describe_in(join.left().as_ref(), context)?;
+    let right = describe_in(join.right().as_ref(), context)?;
     let mut conditions = Conditions::default();
     for (l, r) in join.on() {
         let l = l.downcast_ref::<Column>()?.index();
@@ -139,15 +200,19 @@ fn describe_other_join(join: &HashJoinExec) -> Option<Description> {
     }
     if let Some(filter) = join.filter() {
         let indices = filter.column_indices();
-        conditions.add(filter.expression(), |column| {
-            let index = indices.get(column.index())?;
-            let side = match index.side {
-                JoinSide::Left => &left.columns,
-                JoinSide::Right => &right.columns,
-                JoinSide::None => return None,
-            };
-            side.get(index.index)?.clone()
-        })?;
+        conditions.add_in(
+            filter.expression(),
+            |column| {
+                let index = indices.get(column.index())?;
+                let side = match index.side {
+                    JoinSide::Left => &left.columns,
+                    JoinSide::Right => &right.columns,
+                    JoinSide::None => return None,
+                };
+                side.get(index.index)?.clone()
+            },
+            context,
+        )?;
     }
     let (first, second) = if swapped {
         (&right, &left)
@@ -188,12 +253,97 @@ fn describe_other_join(join: &HashJoinExec) -> Option<Description> {
     )
 }
 
+/// Where the history keeps the share of its kept side's rows that a semi or anti join keeps: the
+/// rows its kept side read, and those it kept, under keys of their own (see [`semi_fraction`]).
+#[derive(Debug, Clone)]
+pub struct SemiFraction {
+    pub input: JoinKey,
+    pub output: JoinKey,
+    /// The table versions the side that filters reads, which the share is of.
+    pub tables: Vec<ScanTable>,
+}
+
+/// The keys of the share of its kept side's rows that the semi or anti `join` keeps: by its type,
+/// the side that filters, and the columns of each side's keys, as the scans they come from read
+/// them (see [`ColumnRef`]); not by the rest of the kept side. Rows of the same columns keep about the same share whatever else filtered them, as
+/// planning's estimate of a semi join assumes: the share a join kept of some rows tells what it
+/// keeps of others, which the history never saw it join.
+///
+/// A semi join's side that filters is nearly always the probe side of its join, below its
+/// dynamic filter, and so a lower bound in the history (see [`Observation::exact`]): its own rows
+/// tell the semi join nothing. The share is exact all the same, as the dynamic filter drops only
+/// rows that match no kept row. None for a join with a filter, which keeps a share of what else
+/// its rows hold, or a null-aware one.
+pub fn semi_fraction(
+    join: &HashJoinExec,
+    context: Option<&dyn KeyContext>,
+) -> Option<SemiFraction> {
+    let (kept_type, kept_left) = match join.join_type() {
+        JoinType::LeftSemi => (JoinType::LeftSemi, true),
+        JoinType::RightSemi => (JoinType::LeftSemi, false),
+        JoinType::LeftAnti => (JoinType::LeftAnti, true),
+        JoinType::RightAnti => (JoinType::LeftAnti, false),
+        _ => return None,
+    };
+    if join.filter().is_some() || join.null_aware {
+        return None;
+    }
+    let (kept, filtering) = if kept_left {
+        (join.left(), join.right())
+    } else {
+        (join.right(), join.left())
+    };
+    let kept = describe_in(kept.as_ref(), context)?;
+    let filtering = describe_in(filtering.as_ref(), context)?;
+    let mut hasher = DefaultHasher::new();
+    "semi fraction".hash(&mut hasher);
+    format!("{kept_type:?}").hash(&mut hasher);
+    format!("{:?}", join.null_equality()).hash(&mut hasher);
+    filtering.key().hash(&mut hasher);
+    for (left, right) in join.on() {
+        let (kept_key, filtering_key) = if kept_left {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        kept.column(kept_key.downcast_ref::<Column>()?.index())?
+            .hash(&mut hasher);
+        filtering
+            .column(filtering_key.downcast_ref::<Column>()?.index())?
+            .hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    let derived = |part: &str| {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        part.hash(&mut hasher);
+        JoinKey(hasher.finish())
+    };
+    Some(SemiFraction {
+        input: derived("input"),
+        output: derived("output"),
+        tables: filtering.tables(),
+    })
+}
+
 /// `plan` as a leaf or an inner join of leaves, if it is one: inner hash joins, with their
 /// filters, of scans that [`describe_scan`] describes, of aggregations of such, and of filters
 /// over such, with projections and operators that keep rows in between.
 pub fn describe(plan: &dyn ExecutionPlan) -> Option<Description> {
+    describe_in(plan, None)
+}
+
+/// [`describe`], with what the plan's keys see beyond it (see [`KeyContext`]): a node that reads
+/// rows another stage computed is what that stage's plan is.
+pub fn describe_in(
+    plan: &dyn ExecutionPlan,
+    context: Option<&dyn KeyContext>,
+) -> Option<Description> {
     let plan = unwrapped(plan);
-    if let Some(scan) = describe_scan(plan) {
+    if let Some(read) = context.and_then(|context| context.read(plan)) {
+        return read.rows.clone();
+    }
+    if let Some(scan) = describe_scan_in(plan, context) {
         let columns = (0..scan.columns.len()).map(|i| scan.column(i)).collect();
         return Some(Description {
             leaves: vec![Leaf {
@@ -208,10 +358,10 @@ pub fn describe(plan: &dyn ExecutionPlan) -> Option<Description> {
         if join.join_type() != &JoinType::Inner
             || join.null_equality() != NullEquality::NullEqualsNothing
         {
-            return describe_other_join(join);
+            return describe_other_join(join, context);
         }
-        let left = describe(join.left().as_ref())?;
-        let right = describe(join.right().as_ref())?;
+        let left = describe_in(join.left().as_ref(), context)?;
+        let right = describe_in(join.right().as_ref(), context)?;
         let mut conditions = left.conditions;
         conditions.extend(right.conditions);
         for (l, r) in join.on() {
@@ -224,15 +374,19 @@ pub fn describe(plan: &dyn ExecutionPlan) -> Option<Description> {
         }
         if let Some(filter) = join.filter() {
             let indices = filter.column_indices();
-            conditions.add(filter.expression(), |column| {
-                let index = indices.get(column.index())?;
-                let side = match index.side {
-                    JoinSide::Left => &left.columns,
-                    JoinSide::Right => &right.columns,
-                    JoinSide::None => return None,
-                };
-                side.get(index.index)?.clone()
-            })?;
+            conditions.add_in(
+                filter.expression(),
+                |column| {
+                    let index = indices.get(column.index())?;
+                    let side = match index.side {
+                        JoinSide::Left => &left.columns,
+                        JoinSide::Right => &right.columns,
+                        JoinSide::None => return None,
+                    };
+                    side.get(index.index)?.clone()
+                },
+                context,
+            )?;
         }
         let mut leaves = left.leaves;
         leaves.extend(right.leaves);
@@ -251,15 +405,15 @@ pub fn describe(plan: &dyn ExecutionPlan) -> Option<Description> {
         });
     }
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
-        return describe_aggregate(aggregate);
+        return describe_aggregate(aggregate, context);
     }
     if let Some(filter) = plan.downcast_ref::<FilterExec>() {
         // A filter over a scan is part of the scan's key (see `describe_scan`); over another
         // relation it makes a leaf of its own.
-        let input = describe(filter.input().as_ref())?;
+        let input = describe_in(filter.input().as_ref(), context)?;
         let mut conjuncts = split_conjunction(filter.predicate())
             .into_iter()
-            .map(|conjunct| render(conjunct, &|c: &Column| input.column(c.index())))
+            .map(|conjunct| render_in(conjunct, &|c: &Column| input.column(c.index()), context))
             .collect::<Option<Vec<_>>>()?;
         conjuncts.sort_unstable();
         let mut hasher = DefaultHasher::new();
@@ -277,7 +431,7 @@ pub fn describe(plan: &dyn ExecutionPlan) -> Option<Description> {
         return Some(described);
     }
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        let input = describe(projection.input().as_ref())?;
+        let input = describe_in(projection.input().as_ref(), context)?;
         let columns = projection
             .expr()
             .iter()
@@ -288,44 +442,77 @@ pub fn describe(plan: &dyn ExecutionPlan) -> Option<Description> {
             .collect();
         return Some(Description { columns, ..input });
     }
-    describe(row_preserving_input(plan)?)
+    describe_in(row_preserving_input(plan)?, context)
 }
 
 /// An aggregation as a leaf: a single or final aggregation, the latter with the partial one it
 /// merges below it, so that planning combining the two leaves the key unchanged. Its key holds
 /// its input's, its groups and its aggregate functions; its output columns are its groups and
 /// its values, by their text.
-fn describe_aggregate(aggregate: &AggregateExec) -> Option<Description> {
-    let (input, partial) = match aggregate.mode() {
+fn describe_aggregate(
+    aggregate: &AggregateExec,
+    context: Option<&dyn KeyContext>,
+) -> Option<Description> {
+    if aggregate.limit_options().is_some() {
+        return None;
+    }
+    match aggregate.mode() {
         AggregateMode::Single | AggregateMode::SinglePartitioned => {
-            (aggregate.input().as_ref(), aggregate)
+            describe_grouping(aggregate, context)
         }
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
             let mut node = unwrapped(aggregate.input().as_ref());
             while let Some(input) = row_preserving_input(node) {
                 node = unwrapped(input);
             }
-            let partial = node.downcast_ref::<AggregateExec>()?;
-            if partial.mode() != &AggregateMode::Partial {
-                return None;
+            // The partial aggregation ran in another stage, which described what it finishes to.
+            if let Some(read) = context.and_then(|context| context.read(node)) {
+                return read.finished.clone();
             }
-            (partial.input().as_ref(), partial)
+            describe_partial(node, context)
         }
-        _ => return None,
-    };
-    if !partial.group_expr().is_single()
-        || partial.filter_expr().iter().any(Option::is_some)
-        || aggregate.limit_options().is_some()
-    {
+        _ => None,
+    }
+}
+
+/// The aggregation that a final aggregation over `plan` computes, if `plan` is a partial
+/// aggregation below operators that keep its rows: as [`describe`] describes the final one.
+pub fn describe_finished(plan: &dyn ExecutionPlan) -> Option<Description> {
+    let mut node = unwrapped(plan);
+    while let Some(input) = row_preserving_input(node) {
+        node = unwrapped(input);
+    }
+    describe_partial(node, None)
+}
+
+/// The aggregation that `plan` is the partial of, if it is a partial aggregation.
+fn describe_partial(
+    plan: &dyn ExecutionPlan,
+    context: Option<&dyn KeyContext>,
+) -> Option<Description> {
+    let partial = plan.downcast_ref::<AggregateExec>()?;
+    if partial.mode() != &AggregateMode::Partial {
         return None;
     }
-    let input = describe(input)?;
+    describe_grouping(partial, context)
+}
+
+/// The aggregation whose groups and aggregate functions are those of `partial`, a single or
+/// partial aggregation, over its input.
+fn describe_grouping(
+    partial: &AggregateExec,
+    context: Option<&dyn KeyContext>,
+) -> Option<Description> {
+    if !partial.group_expr().is_single() || partial.filter_expr().iter().any(Option::is_some) {
+        return None;
+    }
+    let input = describe_in(partial.input().as_ref(), context)?;
     let column = |c: &Column| input.column(c.index());
     let groups = partial
         .group_expr()
         .expr()
         .iter()
-        .map(|(expr, _)| render(expr, &column))
+        .map(|(expr, _)| render_in(expr, &column, context))
         .collect::<Option<Vec<_>>>()?;
     let values = partial
         .aggr_expr()
@@ -334,7 +521,7 @@ fn describe_aggregate(aggregate: &AggregateExec) -> Option<Description> {
             let arguments = expr
                 .expressions()
                 .iter()
-                .map(|argument| render(argument, &column))
+                .map(|argument| render_in(argument, &column, context))
                 .collect::<Option<Vec<_>>>()?;
             Some(format!(
                 "{}({}{})",
@@ -389,15 +576,34 @@ pub struct Observation {
 
 /// What the scans and inner joins of `plan` output, once it has run to its end.
 pub fn observe(plan: &Arc<dyn ExecutionPlan>) -> Vec<Observation> {
+    observe_with(plan, None)
+}
+
+/// [`observe`] for a plan that runs apart from the plan it was planned in, as a stage on a
+/// worker does, keyed as planning keyed it (see [`KeyContext`]).
+pub fn observe_in(plan: &Arc<dyn ExecutionPlan>, context: &dyn KeyContext) -> Vec<Observation> {
+    observe_with(plan, Some(context))
+}
+
+fn observe_with(
+    plan: &Arc<dyn ExecutionPlan>,
+    context: Option<&dyn KeyContext>,
+) -> Vec<Observation> {
     let mut observations = vec![];
-    let filters = AppliedFilters::of(plan.as_ref());
+    let filters = AppliedFilters::of(plan.as_ref(), context);
     // A filled dynamic filter that no producer in `plan` accounts for, such as one that a join of
     // another stage filled, reduces every operator over the operator that applies it.
     let reductions = Reductions {
         nodes: filters.outside.clone(),
         ..Reductions::default()
     };
-    walk(plan.as_ref(), &reductions, &filters, &mut observations);
+    walk(
+        plan.as_ref(),
+        &reductions,
+        &filters,
+        context,
+        &mut observations,
+    );
     observations
 }
 
@@ -420,8 +626,26 @@ struct AppliedFilters {
     outside: Vec<*const ()>,
 }
 
+/// A filled dynamic filter that an operator applies: the instance it holds, or the id of one
+/// that reduced the rows it reads from another stage (see [`ReadRows::filters`]).
+#[derive(Debug)]
+enum Applied {
+    Instance(Arc<dyn PhysicalExpr>),
+    Id(u64),
+}
+
+impl Applied {
+    /// Whether `own`, a filter that an operator produces, is this one.
+    fn is(&self, own: &Arc<dyn PhysicalExpr>) -> bool {
+        match self {
+            Applied::Instance(filter) => same_filter(own, filter),
+            Applied::Id(id) => own.expression_id() == Some(*id),
+        }
+    }
+}
+
 impl AppliedFilters {
-    fn of(plan: &dyn ExecutionPlan) -> Self {
+    fn of(plan: &dyn ExecutionPlan, context: Option<&dyn KeyContext>) -> Self {
         let mut applied = vec![];
         let mut producers = vec![];
         let mut all = vec![];
@@ -429,7 +653,12 @@ impl AppliedFilters {
         while let Some(node) = pending.pop() {
             all.push(address(node));
             for filter in filters_applied(node) {
-                applied.push((address(node), filter));
+                applied.push((address(node), Applied::Instance(filter)));
+            }
+            if let Some(read) = context.and_then(|context| context.read(node)) {
+                for &id in &read.filters {
+                    applied.push((address(node), Applied::Id(id)));
+                }
             }
             if let Some(input) = filtered_input(node) {
                 producers.push((node, input));
@@ -454,7 +683,7 @@ impl AppliedFilters {
                 // An operator that the plan holds elsewhere too, as a subplan that two parents
                 // share, applies the filter outside the producer's input as well.
                 if occurrences(&below, *node) == occurrences(&all, *node)
-                    && produced.iter().any(|own| same_filter(own, filter))
+                    && produced.iter().any(|own| filter.is(own))
                 {
                     accounted[index] = true;
                     nodes.push(*node);
@@ -616,10 +845,15 @@ fn walk(
     plan: &dyn ExecutionPlan,
     reductions: &Reductions,
     filters: &AppliedFilters,
+    context: Option<&dyn KeyContext>,
     observations: &mut Vec<Observation>,
 ) {
     let plan = unwrapped(plan);
-    if let Some(scan) = describe_scan(plan) {
+    // What another stage computed was observed there.
+    if context.and_then(|context| context.read(plan)).is_some() {
+        return;
+    }
+    if let Some(scan) = describe_scan_in(plan, context) {
         if let Some(rows) = chain_output_rows(plan) {
             observations.push(Observation {
                 key: scan.key,
@@ -627,30 +861,53 @@ fn walk(
                 rows,
                 exact: !reductions.reach(plan),
                 tables: vec![scan.table],
-                files: files_read(plan),
+                files: files_read(plan, context),
             });
         }
         return;
     }
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
-        if let Some(description) = describe(plan)
+        let exact = !reductions.reach(plan);
+        if let Some(description) = describe_in(plan, context)
             && let Some(rows) = output_rows(plan)
         {
             observations.push(Observation {
                 key: description.key(),
                 leaves: description.leaf_keys(),
                 rows,
-                exact: !reductions.reach(plan),
+                exact,
                 tables: description.tables(),
-                files: files_read(plan),
+                files: files_read(plan, context),
             });
+        }
+        // The share a semi or anti join keeps of its kept side, when that is its build side, which
+        // it reads whole. A kept probe side is read below the join's own dynamic filter, which has
+        // dropped the rows the join would not keep.
+        if exact
+            && matches!(join.join_type(), JoinType::LeftSemi | JoinType::LeftAnti)
+            && let Some(input) = chain_output_rows(join.left().as_ref())
+            && input > 0
+            && let Some(output) = output_rows(plan)
+            && let Some(fraction) = semi_fraction(join, context)
+        {
+            let files = files_read(plan, context);
+            for (key, rows) in [(fraction.input, input), (fraction.output, output)] {
+                observations.push(Observation {
+                    key,
+                    leaves: vec![key],
+                    rows,
+                    exact: true,
+                    tables: fraction.tables.clone(),
+                    files,
+                });
+            }
         }
         // The build side is read whole before the probe side.
         let build = Reductions {
             early: false,
             ..reductions.clone()
         };
-        walk(join.left().as_ref(), &build, filters, observations);
+        walk(join.left().as_ref(), &build, filters, context, observations);
         // The probe side's scans that its keys come from get the build side's dynamic filters;
         // and none of it is read if the build side is empty.
         let mut probe = reductions.clone();
@@ -660,7 +917,13 @@ fn walk(
             probe.filter_on(join.right().as_ref(), index);
         }
         probe.nodes.extend(filters.covered_by(plan));
-        walk(join.right().as_ref(), &probe, filters, observations);
+        walk(
+            join.right().as_ref(),
+            &probe,
+            filters,
+            context,
+            observations,
+        );
         return;
     }
     // An aggregation or a filter over a relation that is not a scan is a leaf of its own.
@@ -669,7 +932,7 @@ fn walk(
         .is_some_and(|aggregate| aggregate.mode() != &AggregateMode::Partial)
         || plan.is::<FilterExec>();
     if leaf
-        && let Some(description) = describe(plan)
+        && let Some(description) = describe_in(plan, context)
         && let Some(rows) = output_rows(plan)
     {
         observations.push(Observation {
@@ -678,7 +941,7 @@ fn walk(
             rows,
             exact: !reductions.reach(plan),
             tables: description.tables(),
-            files: files_read(plan),
+            files: files_read(plan, context),
         });
     }
     let mut inputs = reductions.clone();
@@ -718,15 +981,21 @@ fn walk(
     // pushed.
     inputs.nodes.extend(filters.covered_by(plan));
     for child in plan.children() {
-        walk(child.as_ref(), &inputs, filters, observations);
+        walk(child.as_ref(), &inputs, filters, context, observations);
     }
 }
 
-/// A digest of the file ranges the scans below `plan` read.
-fn files_read(plan: &dyn ExecutionPlan) -> u64 {
+/// A digest of the file ranges the scans below `plan` read, and of the shares of other stages'
+/// rows that the nodes below it read (see [`ReadRows::share`]).
+fn files_read(plan: &dyn ExecutionPlan, context: Option<&dyn KeyContext>) -> u64 {
     let mut files = vec![];
+    let mut shares = vec![];
     let mut pending = vec![unwrapped(plan)];
     while let Some(node) = pending.pop() {
+        if let Some(read) = context.and_then(|context| context.read(node)) {
+            shares.push(read.share);
+            continue;
+        }
         if let Some(scan) = node.downcast_ref::<DataSourceExec>()
             && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
         {
@@ -742,8 +1011,12 @@ fn files_read(plan: &dyn ExecutionPlan) -> u64 {
         );
     }
     files.sort();
+    shares.sort_unstable();
     let mut hasher = DefaultHasher::new();
     files.hash(&mut hasher);
+    if !shares.is_empty() {
+        shares.hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -876,12 +1149,14 @@ fn reading(plan: &dyn ExecutionPlan) -> Reading {
         | "CoalescePartitionsExec"
         | "CooperativeExec"
         | "BufferExec"
+        | "RuntimeFilterBuildExec"
         | "SortPreservingMergeExec"
         | "UnionExec"
         | "InterleaveExec"
         | "WindowAggExec"
         | "BoundedWindowAggExec"
-        | "DataSinkExec" => {
+        | "DataSinkExec"
+        | "ScalarSubqueryExec" => {
             if plan.fetch().is_some() {
                 Reading::MayStopEarly
             } else {

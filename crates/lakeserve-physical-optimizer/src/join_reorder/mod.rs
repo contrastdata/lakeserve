@@ -190,11 +190,11 @@ impl PhysicalOptimizerRule for JoinReorder {
         // Copy selective dimension keys below aggregates and semi joins whose filter side is
         // more than a scan, which join enumeration never reorders across. This runs first so
         // that enumeration sees the statistics of the reduced inputs.
-        let plan = early_filter::propagate(plan, config, &self.options)?;
+        let statistics = session_statistics(context);
+        let plan = early_filter::propagate(plan, config, &self.options, statistics.estimates())?;
 
         // Search and optimize reorderable regions. We traverse bottom-up so nested reorderable
         // regions inside "leaf" plans (as seen by a higher-level region) are also visited.
-        let statistics = session_statistics(context);
         let options = JoinReorderOptions {
             broadcast_bytes: config.optimizer.hash_join_single_partition_threshold,
             broadcast_rows: config.optimizer.hash_join_single_partition_threshold_rows,

@@ -296,6 +296,47 @@ async fn scans_left_on_the_coordinator_lose_dynamic_filters_nothing_produces() {
 }
 
 #[tokio::test]
+async fn a_placement_that_strips_a_scan_s_dynamic_filter_counts_the_scan() {
+    let (workers, options) = (
+        [worker("a", 4), worker("b", 4)],
+        DistributedOptions::default(),
+    );
+    let mut planner = planner(&workers, &options).await;
+    let estimates = Estimates::unregistered();
+    let orphan = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::new(Column::new("a", 0))],
+        lit(true),
+    ));
+    // Nothing in the stage of the scan produces its filter: the scan reads its files whole.
+    let filtered = parquet_scan_of(files(&["t.parquet", "u.parquet"]), Some(orphan));
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::clone(&filtered)));
+    let placed = planner
+        .cut_checked(Arc::clone(&plan), &ConfigOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stripped_dynamic_filters(&plan, &placed).unwrap(), 1);
+    let (config, _) = parquet_scan(&filtered).unwrap();
+    let scanned = qualify::scan_bytes_of(config);
+    assert!(scanned > 0);
+    assert_eq!(
+        unfiltered_scan_bytes(&plan, &placed, &estimates).unwrap(),
+        scanned
+    );
+    // A scan without a dynamic filter loses none.
+    let unfiltered: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(
+        parquet_scan_of(files(&["t.parquet"]), None),
+    ));
+    let placed = planner
+        .cut_checked(Arc::clone(&unfiltered), &ConfigOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unfiltered_scan_bytes(&unfiltered, &placed, &estimates).unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn workers_fetch_the_rows_of_the_top_n_of_their_splits() {
     let (workers, options) = (
         [worker("a", 4), worker("b", 4)],

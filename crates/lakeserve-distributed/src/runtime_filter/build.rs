@@ -1389,6 +1389,7 @@ mod tests {
                 fingerprint: vec![1; 16],
                 partial: false,
                 filters: vec![],
+                history: None,
             },
         );
         reader.not_run(&Arc::new(TaskContext::default())).unwrap();
@@ -1449,6 +1450,7 @@ mod tests {
                 fingerprint: vec![1; 16],
                 partial: false,
                 filters: read.map(|read| filter_id(1, read)).into_iter().collect(),
+                history: None,
             });
             let join = hash_join(
                 Arc::new(build_side),

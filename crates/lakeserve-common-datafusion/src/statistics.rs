@@ -1,8 +1,14 @@
+use std::sync::Arc;
+
 use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::execution::SessionState;
 use datafusion::physical_optimizer::PhysicalOptimizerContext;
-use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
-use datafusion_common::ScalarValue;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::operator_statistics::{ExtendedStatistics, StatisticsRegistry};
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::prelude::SessionConfig;
 use datafusion_common::stats::{ColumnStatistics, Precision, Statistics};
+use datafusion_common::{Result, ScalarValue};
 
 /// The statistics registry that a session's optimizer rules plan with, if they use one:
 /// `datafusion.optimizer.use_statistics_registry` is set and the session has a registry.
@@ -13,6 +19,123 @@ pub fn planning_statistics_registry(
         context.statistics_registry()
     } else {
         None
+    }
+}
+
+/// The statistics registry of a session, kept in its configuration as well as its state, so that
+/// what holds only the configuration (the distributed planner, the preparation of a plan to run)
+/// estimates with the same providers as the optimizer rules. A session without one estimates
+/// with each operator's own statistics.
+#[derive(Debug, Clone)]
+pub struct SessionRegistry(pub StatisticsRegistry);
+
+/// The estimates that the decisions about one query size its plan's nodes by: the optimizer rules
+/// that order, distribute and partition its joins, the distributed planner that cuts and places
+/// it, and the runner that evaluates parts of it first, prunes its scans and spills its joins.
+///
+/// Every such decision estimates through one of these, built from the session, so that they all
+/// see the same rows and bytes of a node: the session's statistics registry with the rows that
+/// earlier queries observed, as much of them as the query plans with (see
+/// [`crate::history::HistoryScope`]); or each operator's own statistics if the session turns the
+/// registry off (`datafusion.optimizer.use_statistics_registry`). A decision that sized nodes
+/// otherwise would disagree with the others about the same plan, as a broadcast that the join
+/// selection chose by corrected rows and that the distributed planner priced by uncorrected ones.
+///
+/// The estimates are kept as they are computed, by node, for the life of the value: one value
+/// for a pass over a plan computes each node once. Within an optimizer run they are those of the
+/// run, which DataFusion's rules share (see [`Self::of_optimizer`]).
+pub struct Estimates<'a> {
+    context: EstimatesContext<'a>,
+}
+
+enum EstimatesContext<'a> {
+    Shared(&'a StatisticsContext),
+    Owned(StatisticsContext),
+}
+
+impl Estimates<'static> {
+    /// Estimates with `registry`'s providers, or each operator's own statistics without one.
+    pub fn with_registry(registry: Option<StatisticsRegistry>) -> Self {
+        Self {
+            context: EstimatesContext::Owned(StatisticsContext::new_with_registry(
+                registry.unwrap_or_default(),
+            )),
+        }
+    }
+
+    /// Estimates by each operator's own statistics: what a process that keeps no registry, such
+    /// as a worker, estimates with.
+    pub fn unregistered() -> Self {
+        Self::with_registry(None)
+    }
+
+    /// The estimates of a session with configuration `config` (see [`SessionRegistry`]).
+    pub fn of_session(config: &SessionConfig) -> Self {
+        let registry = config
+            .options()
+            .optimizer
+            .use_statistics_registry
+            .then(|| config.get_extension::<SessionRegistry>())
+            .flatten()
+            .map(|registry| registry.0.clone());
+        Self::with_registry(registry)
+    }
+
+    /// The estimates of a session with state `state`.
+    pub fn of_state(state: &SessionState) -> Self {
+        Self::with_registry(planning_statistics_registry(state).cloned())
+    }
+}
+
+impl<'a> Estimates<'a> {
+    /// The estimates of an optimizer run: the statistics that its rules share, if it shares them,
+    /// so that what one rule estimated the next reuses; else those of its registry.
+    pub fn of_optimizer(context: &'a dyn PhysicalOptimizerContext) -> Self {
+        match context.statistics_context() {
+            Some(shared) => Self {
+                context: EstimatesContext::Shared(shared),
+            },
+            None => Estimates::with_registry(planning_statistics_registry(context).cloned()),
+        }
+    }
+
+    /// The context the estimates are computed and kept in.
+    pub fn context(&self) -> &StatisticsContext {
+        match &self.context {
+            EstimatesContext::Shared(context) => context,
+            EstimatesContext::Owned(context) => context,
+        }
+    }
+
+    /// The statistics of `plan`'s output.
+    pub fn statistics(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<Statistics>> {
+        self.context().compute_arc(plan, &StatisticsArgs::new())
+    }
+
+    /// The statistics of `plan`'s output with what the providers add to them.
+    pub fn extended(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<ExtendedStatistics>> {
+        self.context()
+            .compute_extended_arc(plan, &StatisticsArgs::new())
+    }
+
+    /// The statistics of `plan`, a node that no `Arc` holds, such as one borrowed from its
+    /// parent: what it computes below `plan` is kept, `plan`'s own is not.
+    pub fn statistics_of(&self, plan: &dyn ExecutionPlan) -> Result<Arc<Statistics>> {
+        self.context().compute(plan, &StatisticsArgs::new())
+    }
+
+    /// The estimated rows of `plan`'s output, if the estimates have them.
+    pub fn rows(&self, plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        self.statistics(plan)
+            .ok()
+            .and_then(|statistics| statistics.num_rows.get_value().copied())
+    }
+
+    /// The estimated bytes of `plan`'s output, if the estimates have them.
+    pub fn bytes(&self, plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        self.statistics(plan)
+            .ok()
+            .and_then(|statistics| statistics.total_byte_size.get_value().copied())
     }
 }
 

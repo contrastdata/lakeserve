@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use lakeserve_mesh::proto::{RuntimeFilterBuild, ShuffleInput};
 pub(crate) use partition::{hash_partition_ids, hash_rows};
-pub(crate) use reader::{bind_inputs, reads_exchange};
+pub(crate) use reader::{bind_inputs, exchange_read, reads_exchange};
 #[cfg(test)]
 pub(crate) use reader::{reading, reading_in};
 pub(crate) use registry::ExchangeRegistry;

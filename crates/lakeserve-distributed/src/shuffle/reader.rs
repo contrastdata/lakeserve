@@ -73,6 +73,12 @@ pub(crate) fn reads_exchange(node: &Arc<dyn ExecutionPlan>) -> bool {
     node.is::<ShuffleReaderExec>()
 }
 
+/// What `node` reads of an exchange, if it reads one.
+pub(crate) fn exchange_read(node: &dyn ExecutionPlan) -> Option<&ShuffleInput> {
+    node.downcast_ref::<ShuffleReaderExec>()
+        .map(|reader| reader.input.as_ref())
+}
+
 /// Reads this worker's partitions of an exchange from every worker that produces it.
 pub(crate) struct ShuffleReaderExec {
     task: Arc<TaskInputs>,
@@ -159,6 +165,8 @@ impl ExecutionPlan for ShuffleReaderExec {
             fingerprint,
             partial,
             filters,
+            // What the history keys the rows as.
+            history: _,
         } = input.as_ref();
         let Ok(fingerprint) = <[u8; 16]>::try_from(fingerprint.as_slice()) else {
             return Err(NoFingerprint::new(
@@ -463,6 +471,7 @@ mod tests {
             fingerprint: vec![fingerprint; 16],
             partial: false,
             filters: vec![],
+            history: None,
         }
     }
 

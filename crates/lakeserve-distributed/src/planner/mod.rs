@@ -47,7 +47,6 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use datafusion::prelude::SessionConfig;
@@ -56,6 +55,7 @@ use lakeserve_common_datafusion::fingerprint::query_fingerprints;
 use lakeserve_common_datafusion::scan::{parquet_scan, without_statistics_bounds};
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::{Classification, PlacementClass, Role};
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::group_limit::GroupLimitExec;
 use lakeserve_execution::options::{DistributedOptions, JoinBuildReuse, LakeserveOptions};
@@ -248,20 +248,30 @@ fn moves_or_finishes(node: &Arc<dyn ExecutionPlan>) -> bool {
 /// the stages it gathers under an operator other than those that only move or finish rows
 /// ([`moves_or_finishes`]). A stage's rows are its statistics' bytes, else the bytes its tasks read
 /// of files; `u64::MAX` for a stage with neither.
-fn coordinator_input_bytes(placed: &Arc<dyn ExecutionPlan>) -> u64 {
-    gathered_bytes(placed, false)
+fn coordinator_input_bytes(placed: &Arc<dyn ExecutionPlan>, estimates: &Estimates<'_>) -> u64 {
+    gathered_bytes(placed, false, estimates)
 }
 
 /// [`coordinator_input_bytes`], or with each stage counted at most the bytes of the inputs it
 /// returns rows of, if `bounded` ([`bytes_at_most`]).
-fn gathered_bytes(placed: &Arc<dyn ExecutionPlan>, bounded: bool) -> u64 {
-    fn add(node: &Arc<dyn ExecutionPlan>, computed: bool, bounded: bool, bytes: &mut u64) {
+fn gathered_bytes(
+    placed: &Arc<dyn ExecutionPlan>,
+    bounded: bool,
+    estimates: &Estimates<'_>,
+) -> u64 {
+    fn add(
+        node: &Arc<dyn ExecutionPlan>,
+        computed: bool,
+        bounded: bool,
+        estimates: &Estimates<'_>,
+        bytes: &mut u64,
+    ) {
         if let Some(gather) = node.downcast_ref::<GatherExec>() {
             if computed {
                 let read: u64 = gather.tasks().iter().map(|task| task.bytes).sum();
                 let estimate = match bounded {
-                    true => bytes_at_most(gather.stage()),
-                    false => estimated_bytes(gather.stage()),
+                    true => bytes_at_most(gather.stage(), estimates),
+                    false => estimated_bytes(gather.stage(), estimates),
                 }
                 .or((read > 0).then_some(read));
                 *bytes = bytes.saturating_add(estimate.unwrap_or(u64::MAX));
@@ -270,31 +280,27 @@ fn gathered_bytes(placed: &Arc<dyn ExecutionPlan>, bounded: bool) -> u64 {
         }
         let computed = computed || !moves_or_finishes(node);
         for child in node.children() {
-            add(child, computed, bounded, bytes);
+            add(child, computed, bounded, estimates, bytes);
         }
     }
     let mut bytes = 0;
-    add(placed, false, bounded, &mut bytes);
+    add(placed, false, bounded, estimates, &mut bytes);
     bytes
 }
 
-/// The bytes of `plan`'s rows by its statistics.
-fn estimated_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
-    StatisticsContext::new()
-        .compute(plan.as_ref(), &StatisticsArgs::new())
-        .ok()
-        .and_then(|statistics| statistics.total_byte_size.get_value().copied())
-        .map(|bytes| bytes as u64)
+/// The bytes of `plan`'s rows by the query's estimates.
+fn estimated_bytes(plan: &Arc<dyn ExecutionPlan>, estimates: &Estimates<'_>) -> Option<u64> {
+    estimates.bytes(plan).map(|bytes| bytes as u64)
 }
 
 /// The bytes `plan` returns by its statistics, but at most those of the input it returns rows
 /// of, for operators that return at most their input's rows and columns: a semi or anti join
 /// returns rows of one input, as a filter, an aggregation by keys or a projection of columns do
 /// of theirs. Statistics of joins without the distinct counts of their keys may be far above.
-fn bytes_at_most(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+fn bytes_at_most(plan: &Arc<dyn ExecutionPlan>, estimates: &Estimates<'_>) -> Option<u64> {
     // A scan without statistics of its bytes by the sizes of its files, as its tasks read them.
-    let own = estimated_bytes(plan).or_else(|| file_bytes(plan));
-    let through = rows_of(plan).and_then(bytes_at_most);
+    let own = estimated_bytes(plan, estimates).or_else(|| file_bytes(plan));
+    let through = rows_of(plan).and_then(|input| bytes_at_most(input, estimates));
     match (own, through) {
         (Some(own), Some(through)) => Some(own.min(through)),
         (own, through) => own.or(through),
@@ -359,9 +365,17 @@ fn stripped_dynamic_filters(
     planned: &Arc<dyn ExecutionPlan>,
     placed: &Arc<dyn ExecutionPlan>,
 ) -> Result<usize> {
+    Ok(stripped_filter_ids(planned, placed)?.len())
+}
+
+/// The ids of the dynamic filters that [`stripped_dynamic_filters`] counts.
+fn stripped_filter_ids(
+    planned: &Arc<dyn ExecutionPlan>,
+    placed: &Arc<dyn ExecutionPlan>,
+) -> Result<HashSet<u64>> {
     let read = scan_dynamic_filters(planned)?;
     if read.is_empty() {
-        return Ok(0);
+        return Ok(read);
     }
     let mut kept = HashSet::new();
     let mut stages = vec![];
@@ -391,7 +405,38 @@ fn stripped_dynamic_filters(
                 .filter(|id| produced.contains(id)),
         );
     }
-    Ok(read.difference(&kept).count())
+    Ok(read.difference(&kept).copied().collect())
+}
+
+/// The bytes of the scans of `planned` that read a dynamic filter that `placed`, the plan as cut,
+/// strips (see [`stripped_dynamic_filters`]), as a worker decodes them: what the filter would have
+/// kept them from reading, at most all of it, which they now read. A placement that keeps a join here, away from the
+/// scans its filter reaches, costs that as well as the gathered rows the join computes over.
+fn unfiltered_scan_bytes(
+    planned: &Arc<dyn ExecutionPlan>,
+    placed: &Arc<dyn ExecutionPlan>,
+    estimates: &Estimates<'_>,
+) -> Result<u64> {
+    let stripped = stripped_filter_ids(planned, placed)?;
+    if stripped.is_empty() {
+        return Ok(0);
+    }
+    let mut bytes = 0u64;
+    planned.apply(|node| {
+        if node_scan_dynamic_filters(node)
+            .iter()
+            .any(|id| stripped.contains(id))
+        {
+            let scanned = node
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+                .map(qualify::scan_bytes_of)
+                .or_else(|| estimated_bytes(node, estimates));
+            bytes = bytes.saturating_add(scanned.unwrap_or(u64::MAX));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(bytes)
 }
 
 /// The ids of the dynamic filters that the scans of `plan` read.
@@ -466,6 +511,7 @@ pub(crate) fn distribute_summarizing(
         });
     let mut planner = StagePlanner::new(query, &workers, options);
     planner.summaries = summaries;
+    planner.estimates = Estimates::of_session(session);
     planner.reuse = fingerprints.as_deref();
     planner.build_session =
         (reuse.enabled && reuse.join_builds != JoinBuildReuse::Off && !reuse.verify)
@@ -808,6 +854,9 @@ struct StagePlanner<'a> {
     /// Whether runtime filters may carry summaries of their keys: the session's
     /// `datafusion.optimizer.hash_join_key_summary_pushdown` as the query was planned.
     summaries: bool,
+    /// The query's estimates, by which the planner sizes stages, exchanges and filters as the
+    /// optimizer rules sized the plan (see [`Estimates`]).
+    estimates: Estimates<'static>,
 }
 
 /// A plan with its unions' branches exchanged, and that plan as cut.
@@ -822,6 +871,14 @@ impl<'a> StagePlanner<'a> {
         } else {
             vec![]
         }
+    }
+
+    /// Whether the workers that run a stage report what it observed for the coordinator's
+    /// history: if it keeps one, and the stage scans tables (`file_tables`) or `reads_exchanges`,
+    /// whose rows the stage's operators are keyed by as the plans that feed them (see
+    /// [`crate::reports::history_read`]).
+    fn observes(&self, file_tables: &[FileTable], reads_exchanges: bool) -> bool {
+        self.query.cluster.reports().is_some() && (!file_tables.is_empty() || reads_exchanges)
     }
 
     fn new(query: Arc<Query>, workers: &'a [WorkerInfo], options: &'a DistributedOptions) -> Self {
@@ -841,6 +898,7 @@ impl<'a> StagePlanner<'a> {
             stage_union_branches: false,
             forwarded_waits: RefCell::new(vec![]),
             summaries: true,
+            estimates: Estimates::unregistered(),
         }
     }
 
@@ -955,7 +1013,10 @@ impl<'a> StagePlanner<'a> {
     /// that is worth an exchange.
     ///
     /// The gate is the coordinator's input: the estimated bytes of gathered rows that it computes
-    /// over in `cut` ([`coordinator_input_bytes`]). The rewrite is taken only when that is more
+    /// over in `cut` ([`coordinator_input_bytes`]), with the bytes of the scans that lose their
+    /// dynamic filters as the joins producing them stay here ([`unfiltered_scan_bytes`]): a join
+    /// over few gathered rows costs the coordinator little, but what its filter would have
+    /// pruned is read whole. The rewrite is taken only when that is more
     /// than one exchange's price ([`exchange_bytes`], 128 MiB unless `costed_join_exchange_bytes`
     /// sets it), and the rewritten plan, as cut, leaves the coordinator less and runs every
     /// [`PartitionedUnionExec`] in a stage. The price is the join-distribution cost model's: what
@@ -973,12 +1034,13 @@ impl<'a> StagePlanner<'a> {
     ) -> Result<Option<Exchanged>> {
         let here = match cut {
             Some(cut) if coordinator_residue(cut)?.is_empty() => return Ok(None),
-            Some(cut) => coordinator_input_bytes(cut),
+            Some(cut) => coordinator_input_bytes(cut, &self.estimates)
+                .saturating_add(unfiltered_scan_bytes(planned, cut, &self.estimates)?),
             None => u64::MAX,
         };
         log::debug!(
-            "query {}: the coordinator computes over {here} bytes of gathered rows; an exchange \
-             costs {}",
+            "query {}: the coordinator computes over {here} bytes of gathered rows and of scans \
+             whose dynamic filters the placement strips; an exchange costs {}",
             self.query.id,
             exchange_bytes(self.options)
         );
@@ -997,7 +1059,9 @@ impl<'a> StagePlanner<'a> {
             return Ok(None);
         };
         let residue = coordinator_residue(&exchanged)?;
-        let there = coordinator_input_bytes(&exchanged);
+        let there = coordinator_input_bytes(&exchanged, &self.estimates).saturating_add(
+            unfiltered_scan_bytes(&rewritten, &exchanged, &self.estimates)?,
+        );
         if residue.iter().any(|name| name == "PartitionedUnionExec")
             || (cut.is_some() && there >= here)
         {
@@ -1014,9 +1078,9 @@ impl<'a> StagePlanner<'a> {
     /// `planned` as cut with each branch of a union kept here run as a stage of its own, when
     /// that moves work off the coordinator worth more than a stage boundary: as
     /// [`StagePlanner::exchanged_unions`] does for a union under a hash repartition, gated by the
-    /// estimated bytes of gathered rows the coordinator computes over in `cut`, and taken only if
-    /// the coordinator then computes over fewer, each stage counted at most the bytes of the
-    /// input it returns rows of ([`bytes_at_most`]). A union under an aggregation without keys, as of
+    /// estimated bytes of gathered rows the coordinator computes over in `cut` and of the scans
+    /// that lose their dynamic filters, and taken only if those are then fewer, each stage
+    /// counted at most the bytes of the input it returns rows of ([`bytes_at_most`]). A union under an aggregation without keys, as of
     /// `SELECT sum(x) FROM (... UNION ALL ...)`, has no repartition to exchange its branches by:
     /// the joins and aggregations at the top of its branches ran here over the gathered rows of
     /// the exchanges they read.
@@ -1036,7 +1100,8 @@ impl<'a> StagePlanner<'a> {
             }
             // Both placements count each gathered stage at most the bytes of the input it
             // returns rows of: a semi join of exchanges often has no statistics.
-            Some(cut) => gathered_bytes(cut, true),
+            Some(cut) => gathered_bytes(cut, true, &self.estimates)
+                .saturating_add(unfiltered_scan_bytes(planned, cut, &self.estimates)?),
             None => u64::MAX,
         };
         if here <= exchange_bytes(self.options) {
@@ -1048,7 +1113,8 @@ impl<'a> StagePlanner<'a> {
         let Some(branches) = branches? else {
             return Ok(None);
         };
-        let there = gathered_bytes(&branches, true);
+        let there = gathered_bytes(&branches, true, &self.estimates)
+            .saturating_add(unfiltered_scan_bytes(planned, &branches, &self.estimates)?);
         if there >= here {
             return Ok(None);
         }
@@ -1149,10 +1215,7 @@ impl<'a> StagePlanner<'a> {
             };
             let id = self.next_exchange;
             self.next_exchange += 1;
-            let rows = StatisticsContext::new()
-                .compute(exchange.input.as_ref(), &StatisticsArgs::new())
-                .ok()
-                .and_then(|statistics| statistics.num_rows.get_value().copied());
+            let rows = self.estimates.rows(exchange.input);
             inputs.push(PlannedExchange {
                 id,
                 rows,
@@ -1243,6 +1306,7 @@ impl<'a> StagePlanner<'a> {
             splits: ranges,
             bytes: scans.bytes,
             planned_files: planned_files(scans.files),
+            observe: self.observes(&file_tables, false),
             file_tables,
             shared_builds: encoded.builds,
             routing_builds: encoded.routing_builds,

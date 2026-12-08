@@ -56,7 +56,7 @@ use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::topology::PlacementClass;
-use lakeserve_common_datafusion::statistics::planning_statistics_registry;
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::kept_rows::reusing_rows;
 use lakeserve_execution::options::LakeserveOptions;
@@ -169,15 +169,13 @@ impl DistributedJobRunner {
             shared: vec![],
         };
         let state = ctx.state();
-        // One context for the pass, which keeps the estimates of the nodes it walked.
-        let statistics = match planning_statistics_registry(&state) {
-            Some(registry) => StatisticsContext::new_with_registry(registry.clone()),
-            None => StatisticsContext::new(),
-        };
+        // The query's estimates for the pass, which keep those of the nodes it walked.
+        let estimates = Estimates::of_state(&state);
+        let statistics = estimates.context();
         let mut tried = HashSet::new();
         let mut plan = plan;
         for _ in 0..MAX_PARTS {
-            let Some((key, chosen)) = choose(&plan, &config, &tried, &worth, &statistics)? else {
+            let Some((key, chosen)) = choose(&plan, &config, &tried, &worth, statistics)? else {
                 break;
             };
             tried.insert(key);

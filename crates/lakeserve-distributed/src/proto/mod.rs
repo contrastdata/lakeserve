@@ -6,7 +6,7 @@ mod encode;
 mod partitioning;
 
 pub use codec::RemoteExecutionCodec;
-pub use converter::scalar_subquery_value;
+pub use converter::{scalar_subquery_value, subquery_values};
 pub use decode::{decode_remote_physical_expr, decode_remote_physical_plan};
 pub use encode::{encode_remote_physical_expr, encode_remote_physical_plan};
 #[cfg(test)]

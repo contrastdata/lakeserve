@@ -11,7 +11,7 @@ use datafusion::physical_plan::operator_statistics::{
 };
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs, StatisticsContext};
 use lakeserve_common_datafusion::history::CardinalityHistory;
-use lakeserve_common_datafusion::statistics::planning_statistics_registry;
+use lakeserve_common_datafusion::statistics::{Estimates, planning_statistics_registry};
 
 pub use self::domain::base_column;
 pub use self::expression::{ExpressionStatisticsProvider, GroupStatisticsProvider};
@@ -70,10 +70,20 @@ fn estimating_providers() -> Vec<Arc<dyn StatisticsProvider>> {
 
 /// The statistics the optimizer rules of a session estimate with: the session's registry when
 /// `datafusion.optimizer.use_statistics_registry` is set, as DataFusion's join selection uses
-/// it, and each operator's own estimate otherwise.
-#[derive(Default)]
+/// it, and each operator's own estimate otherwise. They are the estimates of the optimizer run
+/// (see [`Estimates::of_optimizer`]), which every rule of the run shares.
 pub struct SessionStatistics<'a> {
     registry: Option<Cow<'a, StatisticsRegistry>>,
+    estimates: Estimates<'a>,
+}
+
+impl Default for SessionStatistics<'_> {
+    fn default() -> Self {
+        Self {
+            registry: None,
+            estimates: Estimates::unregistered(),
+        }
+    }
 }
 
 impl SessionStatistics<'_> {
@@ -81,24 +91,32 @@ impl SessionStatistics<'_> {
         self.registry.as_deref()
     }
 
+    pub fn estimates(&self) -> &Estimates<'_> {
+        &self.estimates
+    }
+
     pub fn compute(&self, plan: &dyn ExecutionPlan) -> Result<Arc<Statistics>> {
-        match &self.registry {
-            Some(registry) => StatisticsContext::new_with_registry(registry.clone().into_owned())
-                .compute(plan, &StatisticsArgs::new()),
-            None => StatisticsContext::new().compute(plan, &StatisticsArgs::new()),
-        }
+        self.estimates.statistics_of(plan)
     }
 }
 
 pub fn session_statistics(context: &dyn PhysicalOptimizerContext) -> SessionStatistics<'_> {
-    let registry = match planning_statistics_registry(context) {
-        Some(registry) => Some(Cow::Borrowed(registry)),
+    match planning_statistics_registry(context) {
+        Some(registry) => SessionStatistics {
+            registry: Some(Cow::Borrowed(registry)),
+            estimates: Estimates::of_optimizer(context),
+        },
+        // A context without a registry of its own, as a rule's `optimize` has, estimates with
+        // the registry's providers without the history.
         None if context.config_options().optimizer.use_statistics_registry => {
-            Some(Cow::Owned(statistics_registry()))
+            let registry = statistics_registry();
+            SessionStatistics {
+                estimates: Estimates::with_registry(Some(registry.clone())),
+                registry: Some(Cow::Owned(registry)),
+            }
         }
-        None => None,
-    };
-    SessionStatistics { registry }
+        None => SessionStatistics::default(),
+    }
 }
 
 /// An operator's own estimate from the registry's statistics of its inputs, so that operators

@@ -20,13 +20,22 @@ use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
-use lakeserve_common_datafusion::history::{CardinalityHistory, JoinKey, Observation, observe};
+use lakeserve_common_datafusion::history::{
+    CardinalityHistory, ColumnRef, Conditions, Description, JoinKey, KeyContext, Leaf, Observation,
+    ReadRows, describe, describe_finished, observe_in,
+};
 use lakeserve_common_datafusion::scan::ScanTable;
-use lakeserve_mesh::proto::{FileTable, StageObservation, StageObservations, TableVersion};
+use lakeserve_mesh::proto::{
+    FileTable, HistoryColumn, HistoryDescription, HistoryEquality, HistoryLeaf, HistoryRead,
+    ShuffleInput, StageObservation, StageObservations, TableVersion,
+};
 use lakeserve_mesh::{Frame, FrameKind, Mux};
 
 use crate::gather::GatherExec;
+use crate::proto::subquery_values::SubqueryValues;
+use crate::shuffle::exchange_read;
 
 /// How long after a query ends the coordinator waits for the reports of its last stages.
 const LATE_REPORTS: Duration = Duration::from_secs(5);
@@ -138,20 +147,216 @@ pub(crate) fn attach_file_tables(
     .map(|transformed| transformed.data)
 }
 
+/// The id of a dynamic filter that stands for a reduction of an exchange's rows that no operator
+/// accounts for (see [`ReadRows::filters`]).
+pub(crate) const UNKNOWN_REDUCTION: u64 = u64::MAX;
+
+/// What the readers of an exchange fed by `producer`, a plan as planning holds it, key its rows
+/// as: what `producer` computes, and what finishing it computes if it is a partial aggregation;
+/// with the dynamic filters, by id, that reduce the rows on their way (`filters`).
+pub(crate) fn history_read(producer: &dyn ExecutionPlan, filters: Vec<u64>) -> HistoryRead {
+    HistoryRead {
+        rows: describe(producer).as_ref().map(encode_description),
+        finished: describe_finished(producer).as_ref().map(encode_description),
+        filters,
+    }
+}
+
+fn encode_description(description: &Description) -> HistoryDescription {
+    let column = |column: Option<&ColumnRef>| match column {
+        Some(column) => HistoryColumn {
+            present: true,
+            scan: column.scan.0,
+            column: column.column.to_string(),
+        },
+        None => HistoryColumn::default(),
+    };
+    HistoryDescription {
+        leaves: description
+            .leaves()
+            .iter()
+            .map(|leaf| HistoryLeaf {
+                key: leaf.key.0,
+                tables: leaf.tables.iter().map(table_version).collect(),
+            })
+            .collect(),
+        equalities: description
+            .conditions()
+            .equalities
+            .iter()
+            .map(|(left, right)| HistoryEquality {
+                left: Some(column(Some(left))),
+                right: Some(column(Some(right))),
+            })
+            .collect(),
+        residuals: description.conditions().residuals.clone(),
+        columns: description
+            .columns()
+            .iter()
+            .map(|c| column(c.as_ref()))
+            .collect(),
+    }
+}
+
+fn decode_description(description: &HistoryDescription) -> Option<Description> {
+    let column = |column: &HistoryColumn| {
+        column.present.then(|| ColumnRef {
+            scan: JoinKey(column.scan),
+            column: Arc::from(column.column.as_str()),
+        })
+    };
+    let equalities = description
+        .equalities
+        .iter()
+        .map(|equality| {
+            Some((
+                column(equality.left.as_ref()?)?,
+                column(equality.right.as_ref()?)?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Description::from_parts(
+        description
+            .leaves
+            .iter()
+            .map(|leaf| Leaf {
+                key: JoinKey(leaf.key),
+                tables: leaf.tables.iter().map(scan_table).collect(),
+            })
+            .collect(),
+        Conditions {
+            equalities,
+            residuals: description.residuals.clone(),
+        },
+        description.columns.iter().map(column).collect(),
+    ))
+}
+
+fn table_version(table: &ScanTable) -> TableVersion {
+    TableVersion {
+        table: table.table.to_string(),
+        snapshot: table.snapshot,
+        rows: table.rows,
+    }
+}
+
+fn scan_table(table: &TableVersion) -> ScanTable {
+    ScanTable {
+        table: Arc::from(table.table.as_str()),
+        snapshot: table.snapshot,
+        rows: table.rows,
+    }
+}
+
+/// What a worker's reader of `input` reads, for the history; `None` if the coordinator sent no
+/// description of it.
+fn read_rows(input: &ShuffleInput) -> Option<ReadRows> {
+    let history = input.history.as_ref()?;
+    // The partitions tell this reader's share of the exchange from the other workers'.
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&(input.exchange, &input.partitions), &mut hasher);
+    Some(ReadRows {
+        rows: history.rows.as_ref().and_then(decode_description),
+        finished: history.finished.as_ref().and_then(decode_description),
+        filters: history.filters.clone(),
+        share: std::hash::Hasher::finish(&hasher),
+    })
+}
+
+/// What a stage on a worker keys beyond itself (see [`KeyContext`]): the rows of the exchanges it
+/// reads, as the coordinator described them, and the values of the scalar subqueries it uses.
+struct StageKeys<'a> {
+    reads: HashMap<*const (), ReadRows>,
+    subqueries: &'a SubqueryValues,
+}
+
+impl<'a> StageKeys<'a> {
+    fn of(plan: &Arc<dyn ExecutionPlan>, subqueries: &'a SubqueryValues) -> Self {
+        let mut reads = HashMap::new();
+        let _ = plan.apply(|node| {
+            if let Some(read) = exchange_read(node.as_ref()).and_then(read_rows) {
+                reads.insert(address(node.as_ref()), read);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        Self { reads, subqueries }
+    }
+}
+
+impl KeyContext for StageKeys<'_> {
+    fn read(&self, plan: &dyn ExecutionPlan) -> Option<&ReadRows> {
+        self.reads.get(&address(plan))
+    }
+
+    fn subquery(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+        self.subqueries.index_of(expr)
+    }
+}
+
+/// What the coordinator's part of a distributed plan keys beyond itself: the rows of each stage
+/// it gathers, as the stage was planned.
+pub(crate) struct GatheredKeys {
+    reads: HashMap<*const (), ReadRows>,
+}
+
+impl GatheredKeys {
+    pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>) -> Self {
+        let mut reads = HashMap::new();
+        let _ = plan.apply(|node| {
+            if let Some(gather) = node.downcast_ref::<GatherExec>() {
+                let stage = gather.stage().as_ref();
+                reads.insert(
+                    address(node.as_ref()),
+                    ReadRows {
+                        rows: describe(stage),
+                        finished: describe_finished(stage),
+                        filters: vec![],
+                        share: 0,
+                    },
+                );
+                // What the stage's operators output the workers report.
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        Self { reads }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reads.is_empty()
+    }
+}
+
+impl KeyContext for GatheredKeys {
+    fn read(&self, plan: &dyn ExecutionPlan) -> Option<&ReadRows> {
+        self.reads.get(&address(plan))
+    }
+
+    fn subquery(&self, _expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+        // The coordinator's plan holds its subqueries themselves.
+        None
+    }
+}
+
+fn address(plan: &dyn ExecutionPlan) -> *const () {
+    plan as *const dyn ExecutionPlan as *const ()
+}
+
 /// Sends what `plan`, a stage of query `query_id` that produces `exchange` (0 for a task's own
-/// stage), observed to the coordinator over `mux`; as lower bounds unless `complete`.
+/// stage), observed to the coordinator over `mux`, keyed with the values of the scalar
+/// subqueries it uses (`subqueries`); as lower bounds unless `complete`. It sends a report even
+/// of nothing: the coordinator waits for every worker's report of a stage.
 pub(crate) async fn report_stage(
     mux: &Mux,
     plan: &Arc<dyn ExecutionPlan>,
+    subqueries: &SubqueryValues,
     query_id: &str,
     attempt: u32,
     exchange: u32,
     complete: bool,
 ) {
-    let observations = lakeserve_memory::detached(|| observe(plan));
-    if observations.is_empty() {
-        return;
-    }
+    let observations =
+        lakeserve_memory::detached(|| observe_in(plan, &StageKeys::of(plan, subqueries)));
     let report = StageObservations {
         query_id: query_id.to_string(),
         attempt,
@@ -164,15 +369,7 @@ pub(crate) async fn report_stage(
                 leaves: observation.leaves.iter().map(|leaf| leaf.0).collect(),
                 rows: observation.rows,
                 exact: observation.exact && complete,
-                tables: observation
-                    .tables
-                    .into_iter()
-                    .map(|table| TableVersion {
-                        table: table.table.to_string(),
-                        snapshot: table.snapshot,
-                        rows: table.rows,
-                    })
-                    .collect(),
+                tables: observation.tables.iter().map(table_version).collect(),
                 files: observation.files,
             })
             .collect(),
@@ -217,8 +414,8 @@ impl Reports {
         }
     }
 
-    /// Expects the reports of the stages of the placed `plan`'s queries, that scan tables;
-    /// returns what keeps the rest once the plan's stream ends.
+    /// Expects the reports of the stages of the placed `plan`'s queries that observe (see
+    /// `StageTask::observe`); returns what keeps the rest once the plan's stream ends.
     pub(crate) fn expect(self: &Arc<Self>, plan: &Arc<dyn ExecutionPlan>) -> ReportsEnd {
         let mut queries = HashMap::<String, Expected>::new();
         let _ = plan.apply(|node| {
@@ -227,11 +424,11 @@ impl Reports {
             };
             let expected = queries.entry(gather.query().id.to_string()).or_default();
             for task in gather.tasks() {
-                if !task.file_tables.is_empty() {
+                if task.observe {
                     *expected.reporters.entry(0).or_default() += 1;
                 }
                 for producer in &task.producers {
-                    if !producer.file_tables.is_empty() {
+                    if producer.observe {
                         *expected.reporters.entry(producer.exchange).or_default() += 1;
                     }
                 }
@@ -297,12 +494,8 @@ impl Reports {
                 let share = shares.entry(observation.files).or_default();
                 *share = (*share).max(observation.rows);
                 *exact &= observation.exact && report.complete;
-                for table in observation.tables {
-                    let table = ScanTable {
-                        table: Arc::from(table.table.as_str()),
-                        snapshot: table.snapshot,
-                        rows: table.rows,
-                    };
+                for table in &observation.tables {
+                    let table = scan_table(table);
                     if !tables.contains(&table) {
                         tables.push(table);
                     }
@@ -369,7 +562,7 @@ impl Drop for ReportsEnd {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use lakeserve_common_datafusion::history::{Feedback, HistoryOptions};
+    use lakeserve_common_datafusion::history::{Feedback, HistoryOptions, observe};
 
     use super::*;
 
@@ -557,6 +750,61 @@ mod tests {
         observations.sort_unstable();
         // The filter reduced the scan, read only below the join; the join's rows are exact.
         assert_eq!(observations, vec![(5, true), (100, false), (100, true)]);
+    }
+
+    #[test]
+    fn an_exchange_s_readers_key_its_rows_as_planning_keyed_its_producer() {
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::aggregates::{
+            AggregateExec, AggregateMode, PhysicalGroupBy,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let scan = scan_of_written(dir.path(), "k", 10, |i| i % 3);
+        let group = PhysicalGroupBy::new_single(vec![(
+            Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>,
+            "k".to_string(),
+        )]);
+        let partial = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group,
+                vec![],
+                vec![],
+                Arc::clone(&scan),
+                scan.schema(),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let input = ShuffleInput {
+            exchange: 2,
+            partitions: vec![1],
+            history: Some(history_read(partial.as_ref(), vec![9])),
+            ..ShuffleInput::default()
+        };
+        let read = read_rows(&input).unwrap();
+        // The states of an aggregation are no relation, but what finishing them computes is,
+        // keyed as planning keyed the final aggregation.
+        assert!(read.rows.is_none());
+        let finished = describe_finished(partial.as_ref()).unwrap();
+        assert_eq!(read.finished.unwrap().key(), finished.key());
+        assert_eq!(read.filters, vec![9]);
+        // A scan's rows, with its columns and table versions.
+        let scanned = ShuffleInput {
+            history: Some(history_read(scan.as_ref(), vec![])),
+            ..input.clone()
+        };
+        let rows = read_rows(&scanned).unwrap().rows.unwrap();
+        let planned = describe(scan.as_ref()).unwrap();
+        assert_eq!(rows.key(), planned.key());
+        assert_eq!(rows.columns(), planned.columns());
+        assert_eq!(rows.tables(), planned.tables());
+        // Another worker's partitions are another share of the rows.
+        let other = ShuffleInput {
+            partitions: vec![0],
+            ..input
+        };
+        assert_ne!(read_rows(&other).unwrap().share, read.share);
     }
 
     #[test]

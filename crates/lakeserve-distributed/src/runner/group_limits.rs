@@ -41,7 +41,6 @@ use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, Partitioning, displayable,
@@ -51,7 +50,7 @@ use futures::TryStreamExt;
 use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::parallelism::planning_state;
 use lakeserve_common_datafusion::session::topology::PlacementClass;
-use lakeserve_common_datafusion::statistics::planning_statistics_registry;
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::group_limit::GroupLimitExec;
 use lakeserve_execution::options::{DistributedOptions, LakeserveOptions};
@@ -451,12 +450,8 @@ fn produced_filters(plan: &Plan) -> HashSet<u64> {
 
 /// The statistics of `plan` as planning estimates them, if it does.
 fn statistics_of(plan: &Plan, state: &SessionState) -> Option<Arc<Statistics>> {
-    let statistics = match planning_statistics_registry(state) {
-        Some(registry) => StatisticsContext::new_with_registry(registry.clone())
-            .compute(plan.as_ref(), &StatisticsArgs::new()),
-        None => StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()),
-    };
-    statistics
+    Estimates::of_state(state)
+        .statistics(plan)
         .inspect_err(|e| log::debug!("no statistics under a group limit: {e}"))
         .ok()
 }

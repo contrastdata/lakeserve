@@ -118,6 +118,14 @@ impl RemoteExecutionCodec {
                     None,
                 )?))
             }
+            // Decoded in converter.rs; this arm is a fallback.
+            ExprKind::SubqueryValue(node) => {
+                let [value] = inputs else {
+                    return plan_err!("a subquery value has one input, got {}", inputs.len());
+                };
+                crate::proto::subquery_values::decoded(value, node.index);
+                Ok(Arc::clone(value))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }

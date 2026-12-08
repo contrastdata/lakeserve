@@ -1117,22 +1117,26 @@ mod aggregate_tests {
 mod leaf_tests {
     use std::sync::Arc;
 
+    use datafusion::arrow::array::RecordBatch;
     use datafusion::common::{JoinType, NullEquality};
+    use datafusion::datasource::source::DataSourceExec;
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr, collect};
     use lakeserve_common_datafusion::history::{
         CardinalityHistory, Feedback, HistoryOptions, observe,
     };
 
     use super::HistoryLookup;
-    use super::tests::Tables;
+    use super::tests::{Tables, below, history, join};
     use crate::join_reorder::JoinReorderOptions;
     use crate::join_reorder::builder::GraphBuilder;
     use crate::join_reorder::join_set::JoinSet;
+    use crate::statistics_registry_with_history;
 
     fn column(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Arc<dyn PhysicalExpr> {
         Arc::new(Column::new(name, plan.schema().index_of(name).unwrap()))
@@ -1273,5 +1277,110 @@ mod leaf_tests {
                 &graph,
             ) == Some(Feedback::Exact(200.0))
         }));
+    }
+
+    fn semi_join(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        on: (&str, &str),
+        join_type: JoinType,
+    ) -> Arc<dyn ExecutionPlan> {
+        let on = vec![(column(&left, on.0), column(&right, on.1))];
+        Arc::new(
+            HashJoinExec::try_new(
+                left,
+                right,
+                on,
+                None,
+                &join_type,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_share_a_semi_join_kept_of_some_rows_estimates_it_over_others() {
+        let tables = Tables::new();
+        let fact = || async {
+            tables
+                .scan("f", 1, 2_000, &[("k1", |i| i % 100), ("k2", |i| i % 10)])
+                .await
+        };
+        // The subquery's side: 5 of the 100 keys of `k1`.
+        let keys = || async { below(tables.scan("d1", 1, 100, &[("a", |i| i)]).await, "a", 5) };
+        // The fact table kept as the build side, the subquery's side probed under its filter.
+        let plan = semi_join(fact().await, keys().await, ("k1", "a"), JoinType::LeftSemi);
+        let output = collect(Arc::clone(&plan), Arc::clone(&tables.context))
+            .await
+            .unwrap();
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 100);
+        let observations = observe(&plan);
+        let history = history();
+        history.record(observations);
+
+        // The fact table's rows that another join filtered, which a query ran, but never with the
+        // semi join: it keeps the same share of them, in either orientation.
+        let d2 = below(tables.scan("d2", 1, 10, &[("b", |i| i)]).await, "b", 5);
+        let kept = join(d2, fact().await, ("b", "k2"));
+        collect(Arc::clone(&kept), Arc::clone(&tables.context))
+            .await
+            .unwrap();
+        history.record(observe(&kept));
+        let registry = statistics_registry_with_history(Some(Arc::clone(&history)));
+        let rows = |plan: &Arc<dyn ExecutionPlan>| {
+            StatisticsContext::new_with_registry(registry.clone())
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+                .unwrap()
+                .num_rows
+                .get_value()
+                .copied()
+        };
+        assert_eq!(rows(&kept), Some(1_000));
+        let left = semi_join(
+            Arc::clone(&kept),
+            keys().await,
+            ("k1", "a"),
+            JoinType::LeftSemi,
+        );
+        assert_eq!(rows(&left), Some(50));
+        let right = semi_join(
+            keys().await,
+            Arc::clone(&kept),
+            ("a", "k1"),
+            JoinType::RightSemi,
+        );
+        assert_eq!(rows(&right), Some(50));
+        // A join on another column keeps a share of its own.
+        let other = semi_join(kept, keys().await, ("k2", "a"), JoinType::LeftSemi);
+        assert_ne!(rows(&other), Some(50));
+    }
+
+    #[tokio::test]
+    async fn a_projection_pushed_into_a_scan_keeps_its_columns_table_names() {
+        use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+
+        let tables = Tables::new();
+        let scan = tables
+            .scan("f", 1, 10, &[("k1", |i| i), ("k2", |i| i)])
+            .await;
+        let projection = ProjectionExec::try_new(
+            vec![ProjectionExpr::new(column(&scan, "k2"), "#7")],
+            Arc::clone(&scan),
+        )
+        .unwrap();
+        let pushed = scan
+            .try_swapping_with_projection(&projection)
+            .unwrap()
+            .unwrap();
+        assert!(pushed.is::<DataSourceExec>());
+        assert_eq!(pushed.schema().field(0).name(), "#7");
+        let described = lakeserve_common_datafusion::history::describe(pushed.as_ref()).unwrap();
+        let unpushed = lakeserve_common_datafusion::history::describe(&projection).unwrap();
+        assert_eq!(described.column(0).unwrap().column.as_ref(), "k2");
+        assert_eq!(described.column(0), unpushed.column(0));
     }
 }

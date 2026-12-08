@@ -20,6 +20,11 @@ use super::*;
 use crate::runner::rerun::reset_for_rerun;
 use crate::runner::{Background, BackgroundOptions};
 
+/// The pruning joins of `plan`, estimated by each operator's own statistics.
+fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Candidate>> {
+    super::select(plan, selection, &Estimates::unregistered())
+}
+
 /// The selection of every join, chains as given.
 fn selection(chains: bool) -> Selection {
     Selection {

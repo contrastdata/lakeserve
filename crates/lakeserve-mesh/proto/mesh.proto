@@ -107,6 +107,9 @@ message StartTask {
   QueryPolicy policy = 15;
   // What the task's own stage is of the query.
   TaskRole role = 16;
+  // Whether the task's own stage observes the rows its operators output for the coordinator's
+  // history: one that scans tables or reads exchanges, when the coordinator keeps a history.
+  bool observe = 17;
 }
 
 // How a query runs, wherever its operators run: the coordinator's QueryPolicy.
@@ -359,6 +362,8 @@ message ShuffleStage {
   repeated FileTable file_tables = 5;
   // As StartTask.routing_builds, for this producer.
   repeated bytes routing_builds = 6;
+  // As StartTask.observe, for this stage.
+  bool observe = 7;
 }
 
 message ShuffleInput {
@@ -378,6 +383,46 @@ message ShuffleInput {
   // from the others of its query. A reader of filtered rows has a fingerprint only under the
   // join that builds the filter: which rows pass depends on when the filter arrives.
   repeated uint64 filters = 7;
+  // What the exchange's rows are for the coordinator's history, if it keeps one.
+  HistoryRead history = 8;
+}
+
+// The rows of an exchange as the coordinator's history keys them: the plan that feeds the
+// exchange as planning described it, so that a stage that reads the exchange keys its own
+// operators as planning does.
+message HistoryRead {
+  // The rows, if the plan is described.
+  HistoryDescription rows = 1;
+  // If the rows are the states of an aggregation, the aggregation that finishing them computes.
+  HistoryDescription finished = 2;
+  // The dynamic filters, by id, that reduced the rows in the exchange's producers.
+  repeated uint64 filters = 3;
+}
+
+// A relation of the history: an inner join of leaves on equalities of their columns and other
+// conditions, with the leaf column that each of its output columns is.
+message HistoryDescription {
+  repeated HistoryLeaf leaves = 1;
+  repeated HistoryEquality equalities = 2;
+  repeated string residuals = 3;
+  repeated HistoryColumn columns = 4;
+}
+
+message HistoryLeaf {
+  uint64 key = 1;
+  repeated TableVersion tables = 2;
+}
+
+message HistoryEquality {
+  HistoryColumn left = 1;
+  HistoryColumn right = 2;
+}
+
+// A column of a leaf, or none if `present` is false.
+message HistoryColumn {
+  bool present = 1;
+  uint64 scan = 2;
+  string column = 3;
 }
 
 message Peer {

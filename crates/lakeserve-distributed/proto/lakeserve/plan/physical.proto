@@ -95,7 +95,15 @@ message ExtendedPhysicalExprNode {
     IcebergPartitionTransformExprNode iceberg_partition_transform = 5;
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     KeySetExprNode key_set = 7;
+    SubqueryValueExprNode subquery_value = 8;
   }
+}
+
+// The value of a scalar subquery that the coordinator evaluated, which decodes as the literal
+// that is its one input: scans prune by literals. The index tells the history which subquery the
+// value is, so that a worker keys the operators that use it as planning keyed them.
+message SubqueryValueExprNode {
+  uint64 index = 1;
 }
 
 // The summaries of a join's build keys that stand in for its dynamic filter in a build evaluated

@@ -27,6 +27,7 @@ use crate::proto::encode::{try_encode_field_ref, try_encode_higher_order_udf};
 use crate::proto::r#gen::extended_physical_expr_node::ExprKind;
 use crate::proto::r#gen::{
     ExtendedPhysicalExprNode, HigherOrderUdfExprNode, LambdaExprNode, LambdaVariableExprNode,
+    SubqueryValueExprNode,
 };
 
 #[derive(Default)]
@@ -92,6 +93,14 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
                 let body = self.proto_to_physical_expr(body, input_schema, ctx)?;
                 Ok(Arc::new(LambdaExpr::try_new(node.params, body)?) as Arc<dyn PhysicalExpr>)
             }
+            Some((ExprKind::SubqueryValue(node), inputs)) => {
+                let [value] = inputs else {
+                    return plan_err!("a subquery value has one input, got {}", inputs.len());
+                };
+                let value = self.proto_to_physical_expr(value, input_schema, ctx)?;
+                subquery_values::decoded(&value, node.index);
+                Ok(value)
+            }
             _ => self.default_proto_to_physical_expr(proto, input_schema, ctx),
         }?;
 
@@ -125,12 +134,19 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         }
         // A scalar subquery evaluated before its plan was cut travels as its value: the results
         // it reads stay with the coordinator.
-        if let Some(value) = expr
-            .downcast_ref::<ScalarSubqueryExpr>()
-            .and_then(scalar_subquery_value)
+        // Its index goes with it, for the history (see `SubqueryValueExprNode`).
+        if let Some(subquery) = expr.downcast_ref::<ScalarSubqueryExpr>()
+            && let Some(value) = scalar_subquery_value(subquery)
         {
             let literal: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(value));
-            return serialize_physical_expr_with_converter(&literal, codec, self);
+            let literal = serialize_physical_expr_with_converter(&literal, codec, self)?;
+            return extension_expr_to_proto(
+                expr,
+                ExprKind::SubqueryValue(SubqueryValueExprNode {
+                    index: subquery.index().as_usize() as u64,
+                }),
+                vec![literal],
+            );
         }
         if let Some(lambda) = expr.downcast_ref::<LambdaExpr>() {
             return self.lambda_expr_to_proto(expr, lambda, codec);
@@ -380,4 +396,105 @@ fn extend_lambda_schema(base: &Schema, params: &[String], fields: &[FieldRef]) -
         output.push(Arc::new(field.as_ref().clone().with_name(name)));
     }
     Schema::new_with_metadata(output, base.metadata().clone())
+}
+
+/// The literals that decoding a plan made of the values of scalar subqueries, with the index of
+/// each subquery: a worker keys the operators that use one as planning keyed them, by the
+/// subquery (see `lakeserve_common_datafusion::history::KeyContext::subquery`).
+pub mod subquery_values {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use datafusion::physical_expr::PhysicalExpr;
+
+    /// The values of scalar subqueries in a decoded plan, by the literal each decoded to.
+    #[derive(Debug, Default, Clone)]
+    pub struct SubqueryValues(Vec<(Arc<dyn PhysicalExpr>, usize)>);
+
+    impl SubqueryValues {
+        /// The index of the subquery whose value `expr` is, if it is one's.
+        pub fn index_of(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+            self.0
+                .iter()
+                .find(|(literal, _)| Arc::ptr_eq(literal, expr))
+                .map(|(_, index)| *index)
+        }
+    }
+
+    thread_local! {
+        static DECODED: RefCell<Option<SubqueryValues>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `decode`, with the subquery values that it decodes on this thread.
+    pub fn collecting<T>(decode: impl FnOnce() -> T) -> (T, SubqueryValues) {
+        let outer = DECODED.with(|decoded| decoded.replace(Some(SubqueryValues::default())));
+        let result = decode();
+        let values = DECODED
+            .with(|decoded| decoded.replace(outer))
+            .unwrap_or_default();
+        (result, values)
+    }
+
+    /// Notes that `literal` is the value of subquery `index`, if a decoding collects them.
+    pub(crate) fn decoded(literal: &Arc<dyn PhysicalExpr>, index: u64) {
+        DECODED.with(|decoded| {
+            if let Some(values) = decoded.borrow_mut().as_mut() {
+                values.0.push((Arc::clone(literal), index as usize));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::execution::TaskContext;
+    use datafusion::logical_expr::Operator;
+    use datafusion::logical_expr::physical_planning_context::SubqueryIndex;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+
+    use super::*;
+    use crate::proto::{
+        RemoteExecutionCodec, decode_remote_physical_expr, encode_remote_physical_expr,
+    };
+
+    #[test]
+    fn an_evaluated_subquery_decodes_as_a_literal_that_names_the_subquery() {
+        let results = ScalarSubqueryResults::new(3);
+        let index = SubqueryIndex::new(2);
+        let subquery: Arc<dyn PhysicalExpr> = Arc::new(ScalarSubqueryExpr::new(
+            DataType::Int64,
+            true,
+            index,
+            results.clone(),
+        ));
+        results.set(index, ScalarValue::Int64(Some(7))).unwrap();
+        let condition: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("x", 0)),
+            Operator::Gt,
+            subquery,
+        ));
+        let schema = Schema::new(vec![Field::new("x", DataType::Int64, true)]);
+        let encoded = encode_remote_physical_expr(&RemoteExecutionCodec, &condition).unwrap();
+        let (decoded, values) = subquery_values::collecting(|| {
+            decode_remote_physical_expr(
+                &TaskContext::default(),
+                &RemoteExecutionCodec,
+                &encoded,
+                &schema,
+            )
+        });
+        let decoded = decoded.unwrap();
+        // Scans prune by the literal, and the history keys it as the subquery.
+        let value = decoded.downcast_ref::<BinaryExpr>().unwrap().right();
+        assert_eq!(
+            value.downcast_ref::<Literal>().unwrap().value(),
+            &ScalarValue::Int64(Some(7))
+        );
+        assert_eq!(values.index_of(value), Some(2));
+        // Another literal of the same value is not the subquery's.
+        let other: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Int64(Some(7))));
+        assert_eq!(values.index_of(&other), None);
+    }
 }
