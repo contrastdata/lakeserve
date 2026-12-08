@@ -34,6 +34,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   3 CPU seconds instead of 71, and in one process without a disk cache and with 6 GB of memory,
   0.54 s instead of 1.80 s. The only scan of a read-only query also leaves out the files its
   filters rule out by their Iceberg bounds before reading their footers.
+- On a cluster, a partitioned join that builds on a part of a query computed once beforehand
+  (`distributed.repeated_parts`), such as a subquery that two branches of a `UNION ALL` read,
+  collects the part's rows when they fit a collected join's build, and runs on the workers. Those
+  rows held in memory could not be hashed for it by any stage, so the join and the stages above it
+  ran on the coordinator over gathered rows, without the runtime filters that the join's other
+  side sends to its scans. TPC-DS q23a and q23b at SF=10 on a coordinator and two workers, once
+  the history has planned them: 1.4-2.3 s to 0.57 s and 1.6 s to 0.69 s.
 
 ## 0.2.1 (2026-12-08)
 
