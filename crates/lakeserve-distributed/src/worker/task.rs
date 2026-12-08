@@ -39,8 +39,8 @@ use crate::shuffle::{ExchangeKey, ShuffleWriter, Stop, TaskInputs};
 
 impl Worker {
     /// The task context that every task and stage of the request's query shares, with the
-    /// options of the query's session and one memory pool for the query, and the token cancelled
-    /// when the query ends.
+    /// options of the query's session and one memory pool for the query, which holds the grant the
+    /// coordinator admitted the query with here, and the token cancelled when the query ends.
     pub(super) fn query(
         &self,
         request: &StartTask,
@@ -64,8 +64,12 @@ impl Worker {
         }
         *config.options_mut() = session_options(&request.options, &request.unset_options)?;
         // The query runs here as it does on the coordinator: a rerun after running out of
-        // memory is one here too.
-        decode_policy(request.policy.as_ref()).install(&mut config);
+        // memory is one here too. Its pool holds the grant the coordinator admitted it with here.
+        let mut policy = decode_policy(request.policy.as_ref());
+        policy.memory_grant = policy
+            .memory_grant
+            .and_then(|grant| self.grants.register(coordinator, grant));
+        policy.install(&mut config);
         // The stages of the query on this worker share the fingerprints of their nodes.
         if let Some(fingerprints) = fingerprints_for_query(config.options()) {
             config.set_extension(fingerprints);
@@ -73,7 +77,11 @@ impl Worker {
         // Built anew, the session's functions take the query's options, such as its time zone.
         let state =
             SessionStateBuilder::new_from_existing(self.state.as_ref().clone()).with_config(config);
-        let context = query_task_context(state)?;
+        let context = query_task_context(state).inspect_err(|_| {
+            if let Some(grant) = policy.memory_grant {
+                self.grants.forget(grant);
+            }
+        })?;
         let ended = CancellationToken::new();
         let running = RunningQuery {
             context: Arc::downgrade(&context),

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use datafusion::common::Result;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
-use lakeserve_common_datafusion::session::policy::QueryPolicy;
+use lakeserve_common_datafusion::session::policy::{Grant, QueryPolicy};
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_mesh::proto::{self, EndQuery, TaskRole};
 use lakeserve_mesh::{Frame, FrameKind, Mux};
@@ -24,28 +24,37 @@ pub(crate) fn encode_policy(policy: QueryPolicy) -> proto::QueryPolicy {
         memory_retry,
         background,
         analyze,
+        // A grant is the memory admitted in the process that holds it: the coordinator keeps its
+        // own, and each worker holds the grant for all workers as its own.
+        memory_grant: _,
+        worker_grant,
     } = policy;
     proto::QueryPolicy {
         memory_retry,
         background,
         analyze,
+        memory_grant: worker_grant.map(|Grant { id, bytes }| proto::MemoryGrant { id, bytes }),
     }
 }
 
-/// The policy a coordinator sent; a request without one runs a first interactive attempt.
+/// The policy a coordinator sent, with the grant it admitted the query with on this worker; a
+/// request without one runs a first interactive attempt.
 pub(crate) fn decode_policy(policy: Option<&proto::QueryPolicy>) -> QueryPolicy {
-    let Some(&proto::QueryPolicy {
+    let Some(proto::QueryPolicy {
         memory_retry,
         background,
         analyze,
+        memory_grant,
     }) = policy
     else {
         return QueryPolicy::default();
     };
     QueryPolicy {
-        memory_retry,
-        background,
-        analyze,
+        memory_retry: *memory_retry,
+        background: *background,
+        analyze: *analyze,
+        memory_grant: memory_grant.map(|proto::MemoryGrant { id, bytes }| Grant { id, bytes }),
+        worker_grant: None,
     }
 }
 
@@ -246,9 +255,25 @@ mod tests {
                 memory_retry: bits & 1 != 0,
                 background: bits & 2 != 0,
                 analyze: bits & 4 != 0,
+                memory_grant: None,
+                worker_grant: None,
             };
             assert_eq!(decode_policy(Some(&encode_policy(policy))), policy);
         }
+        // A worker holds the grant for all workers as its own, not the coordinator's.
+        let grant = |bytes| Some(Grant { id: 3, bytes });
+        let policy = QueryPolicy {
+            memory_grant: grant(1),
+            worker_grant: grant(2),
+            ..QueryPolicy::default()
+        };
+        assert_eq!(
+            decode_policy(Some(&encode_policy(policy))),
+            QueryPolicy {
+                memory_grant: grant(2),
+                ..QueryPolicy::default()
+            }
+        );
         // A request from a coordinator that sent no policy runs a first interactive attempt.
         assert_eq!(decode_policy(None), QueryPolicy::default());
         for role in [Role::WorkerWhole, Role::WorkerStage] {

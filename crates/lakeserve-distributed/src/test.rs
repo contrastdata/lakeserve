@@ -10,6 +10,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::functions::core::{file_row_index, input_file_name};
 use datafusion::logical_expr::ScalarUDF;
@@ -18,7 +19,34 @@ use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::{PhysicalExprRef, ScalarFunctionExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
+use lakeserve_execution::memory_pool::{Held, MemoryArbiter, ServerMemoryPool};
 use lakeserve_mesh::WorkerInfo;
+
+/// The memory pool of a server whose queries may hold `budget` bytes together, of which it uses
+/// what they reserve.
+pub(crate) fn server_pool(budget: usize) -> Arc<ServerMemoryPool> {
+    struct Budget(usize);
+
+    impl MemoryArbiter for Budget {
+        fn admit(&self, held: Held, additional: usize, _can_spill: bool) -> bool {
+            held.reserved + additional <= self.0
+        }
+
+        fn light_allowance(&self) -> usize {
+            0
+        }
+
+        fn room(&self, held: Held) -> Option<usize> {
+            Some(self.0.saturating_sub(held.reserved))
+        }
+    }
+
+    Arc::new(ServerMemoryPool::new(
+        Arc::new(GreedyMemoryPool::new(budget)),
+        budget / 4,
+        Some(Box::new(Budget(budget))),
+    ))
+}
 
 /// A worker of `cores` cores that serves one coordinator.
 pub(crate) fn worker(id: &str, cores: u32) -> WorkerInfo {

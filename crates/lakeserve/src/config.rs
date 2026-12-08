@@ -137,6 +137,7 @@ pub(crate) mod tests {
                 jail,
                 r#"
                 admission.background_max_running = 2
+                admission.memory = "off"
                 memory.fraction = 0.5
                 block_cache.disk.path = "/data/cache"
                 mesh.compression = "lz4"
@@ -152,6 +153,10 @@ pub(crate) mod tests {
             assert!(config.block_cache.disk.paths.is_empty());
             assert_eq!(config.mesh.compression, MeshCompression::Lz4);
             assert_eq!(config.admission.background_max_running, 2);
+            assert_eq!(
+                config.admission.memory,
+                lakeserve_execution::admission::MemoryAdmissionMode::Off
+            );
             assert_eq!(config.admission.queue_timeout_ms, None);
             assert_eq!(config.admission.max_wait_ms, 300_000);
             assert_eq!(

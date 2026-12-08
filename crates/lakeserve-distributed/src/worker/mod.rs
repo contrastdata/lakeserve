@@ -1,5 +1,6 @@
 //! The worker role: registers with the coordinators and runs the tasks they send.
 
+mod grants;
 mod routing;
 mod stage;
 pub(crate) use stage::SharedBinding;
@@ -14,7 +15,7 @@ use datafusion::common::DataFusionError;
 use datafusion::execution::{SessionState, TaskContext};
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::ProcessResources;
-use lakeserve_execution::memory_pool::query_memory;
+use lakeserve_execution::memory_pool::{ServerMemoryPool, query_memory};
 use lakeserve_memory::Tracked;
 use lakeserve_mesh::proto::{
     EndQuery, ErrorMessage, RuntimeFilterPart, ShuffleRead, StartTask, WarmFiles,
@@ -28,6 +29,7 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
+use self::grants::WorkerGrants;
 use self::task::run_task;
 use crate::error::fail_stream;
 use crate::fingerprint::build_fingerprint;
@@ -76,6 +78,8 @@ struct Worker {
     shared_builds: SharedBuildStore,
     active: Arc<WorkerLoad>,
     shared: bool,
+    /// The memory grants of the coordinators' queries.
+    grants: WorkerGrants,
 }
 
 /// A query on this worker.
@@ -143,6 +147,7 @@ pub async fn run_worker_until(
         Arc::clone(&exchanges),
         Arc::clone(&runtime_filters),
     ));
+    let grants = WorkerGrants::new(ServerMemoryPool::of(&state.runtime_env().memory_pool));
     let worker = Arc::new(Worker {
         state: Arc::new(state),
         exchanges,
@@ -158,6 +163,7 @@ pub async fn run_worker_until(
         shared_builds: SharedBuildStore::default(),
         active: Arc::default(),
         shared: info.coordinators > 1,
+        grants,
     });
     // Coordinators share nothing but their workers: each places the work of its own queries.
     let coordinators = options.coordinators.iter().map(|coordinator| {

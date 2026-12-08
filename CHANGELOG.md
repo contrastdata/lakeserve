@@ -6,6 +6,45 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ## Unreleased
 
+### Behaviour that changed
+
+- Every query, interactive as well as background, waits for the memory its plan needs before it
+  starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
+  workers alike. Most interactive plans need little and start at once. With
+  `admission.memory = "off"`, queries start without waiting for memory, background ones too.
+  - Needs are kept for a plan's structure rather than its text. A table that commits new files
+    keeps its plans' needs, and a query with other filter values uses those of the same plan
+    with any values.
+  - A plan's need still rises at once to a run's peak and falls by an eighth per smaller run. A
+    run that spilled, was refused memory or was cancelled to free memory raises a need to what it
+    held and no longer lowers one: it held less than the plan needs. Only runs whose output
+    ended, or that failed for want of memory, count: a query its client cancelled is not kept.
+    A waiting query takes its plan's need anew as each run is kept. A plan never seen that keeps state needs what planning estimates its
+    aggregates' groups or kept input, joins' build sides, sorts and windows take, at most four
+    times what its scans decode and at most the budget; one that streams its rows needs little.
+  - A query counts as holding what it needs until it held that, rather than for its first two
+    seconds, and what it holds after.
+    What is free for a new query leaves room for the memory the allocator keeps beside what it
+    counts, in the most recent proportion, which falls by half every ten seconds.
+  - The first waiting query starts while only small queries admitted on memory run, or none; a
+    background query does not wait for interactive ones. It also starts once it waited a
+    minute, whatever the memory, but at most one query starts that way every 5 seconds
+    (`lakeserve_memory_admission_overdue_starts_total`), so a query whose client stopped reading
+    holds the others back a minute only. A query that needs at most an eighth of a heavy query's
+    floor is small: it starts as soon as it fits, however long others waited. One that needs no
+    more than a light query holds, as a plan that streams its rows, starts at once.
+  - Queries waiting for memory hold no `background_max_running` place, and keep their place in
+    the memory queue while they wait for one. A query that runs again alone after running out of
+    memory waits only for those that run, granted what its plan needs with the failed run kept.
+  - Above the hard limit, the governor cancels the query that holds the most beyond what it was
+    granted, or beyond the floor if all hold within their grants, rather than the one that holds
+    the most.
+  - On a coordinator with workers, queries wait for the memory of the workers they run on too,
+    which the workers report in their heartbeats, and needs are learned from what queries held on
+    the workers. Workers charge each query the memory it was admitted with there.
+  - See [capacity](docs/capacity.md#waiting-for-memory) and the `lakeserve_memory_admission_*`
+    metrics.
+
 ### Fixed
 
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up

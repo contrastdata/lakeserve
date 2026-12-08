@@ -1,5 +1,6 @@
 //! The job runner that places each query's stages on the cluster's workers.
 
+mod admission;
 #[cfg(test)]
 mod analyze_tests;
 mod background;
@@ -14,7 +15,7 @@ mod reuse_tests;
 #[cfg(test)]
 mod write_tests;
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,14 +37,12 @@ use lakeserve_common_datafusion::session::job::{
 use lakeserve_common_datafusion::session::parallelism::{planning_state, sizing_topology};
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::{
-    Classification, ProcessResources, Role, Topology,
+    Classification, PlacementClass, ProcessResources, Role, Topology,
 };
 use lakeserve_common_datafusion::statistics::planning_statistics_registry;
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::kept_rows::reusing_rows;
-use lakeserve_execution::memory_pool::{
-    ServerMemoryPool, execute_query, query_memory, query_task_context,
-};
+use lakeserve_execution::memory_pool::{ServerMemoryPool, execute_query, query_task_context};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::pagination::paginate;
 use lakeserve_execution::reuse::query_context;
@@ -56,18 +55,20 @@ use lakeserve_session::error::SessionResult;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use tokio::sync::OwnedRwLockWriteGuard;
 
-pub use self::background::BackgroundOptions;
-use self::background::{
-    Background, QueryMemoryCell, RERUN_MEMORY_WAIT, RUNNING_QUERY, Room, plan_key, polled_on,
-    running_as,
+use self::admission::{
+    Admitted, Arrival, ClusterSites, LocalSites, MemoryAdmission, PlacementKind, PlanKeys, Query,
+    Sites, estimated_state, query_grants, take_grant, with_grant,
 };
+pub use self::admission::{MEMORY_ADMISSION, MemoryAdmissionCounters, WAIT_BUCKETS, WaitHistogram};
+pub use self::background::BackgroundOptions;
+use self::background::{Background, RERUN_MEMORY_WAIT, polled_on};
 use self::group_limits::explained_group_limits;
 pub use self::join_pruning::{JOIN_PRUNING, JoinPruningCounters};
 use self::local::{LocalQueries, LocalQuery, prepare_here};
 pub use self::repeated_parts::{REPEATED_PARTS, RepeatedPartsCounters};
 use self::rerun::{
-    RERUN_MEMBERSHIP_WAIT, Rerun, fail_when_stalled, final_error, held_while, rerun_once,
-    reset_for_rerun,
+    RERUN_MEMBERSHIP_WAIT, Rerun, fail_when_stalled, final_error, held_while, ran_out_of_memory,
+    rerun_once, reset_for_rerun,
 };
 use crate::analyze::{placed_queries, placed_stages};
 use crate::cluster::Cluster;
@@ -90,6 +91,9 @@ struct DistributedJobRunner {
     local: Arc<LocalJobRunner>,
     cluster: Option<Cluster>,
     background: Arc<Background>,
+    /// The queries that wait for memory and run with grants, unless queries start without
+    /// waiting for memory.
+    memory: Option<Arc<MemoryAdmission>>,
     local_queries: Arc<LocalQueries>,
     /// What this process has, as planning sees it.
     here: ProcessResources,
@@ -159,11 +163,15 @@ impl DistributedJobRunner {
             ));
         };
         let version = cluster.membership_version();
+        // What the query was admitted with, which a run of it again after losing a worker holds
+        // too: it runs outside the task that holds the grants.
+        let grants = query_grants();
         // How this attempt runs, on the workers as here: a rerun after running out of memory set
         // its retry in the session.
         let policy = QueryPolicy {
             background: priority == QueryPriority::Background,
             analyze: self.analysis.as_ref().is_some_and(|a| a.collect_reports),
+            worker_grant: grants.worker,
             ..QueryPolicy::of(ctx.state_ref().read().config())
         };
         let (placed, here) =
@@ -189,7 +197,7 @@ impl DistributedJobRunner {
         let stream = held_while(self.run_local(ctx, placed, progress.clone()).await?, end);
         let (runner, cluster, ctx) = (self.clone(), cluster.clone(), ctx.clone());
         let rerun = move |_| -> BoxFuture<'static, Result<SendableRecordBatchStream>> {
-            Box::pin(async move {
+            Box::pin(with_grant(grants, async move {
                 // The first run consumed the plan's state (join builds, dynamic filters,
                 // limits), and the plan holds what it built until reset.
                 let plan = reset_for_rerun(plan)?;
@@ -210,19 +218,26 @@ impl DistributedJobRunner {
                     cluster.reports().map(|reports| reports.expect(&placed)),
                     here,
                 );
+                // What the first run held here no longer counts for the plan.
+                if let (Some(admission), Some(sites), Some(grant)) =
+                    (&runner.memory, runner.sites(&ctx), grants.here)
+                {
+                    admission.again(sites.as_ref(), grant.id);
+                }
                 Ok(held_while(
                     runner.run_local(&ctx, placed, progress).await?,
                     end,
                 ))
-            })
+            }))
         };
         Ok((rerun_once(stream, Rerun::WorkerLost, rerun), kept))
     }
 
-    /// Runs a query at its priority: a background query starts on the background runtime, under
-    /// a shared hold on the gate or `exclusive`, and a task there polls its stream so that what
-    /// its operators spawn runs there too. Takes `keeps` and returns what
-    /// [`Self::execute_placed`] does.
+    /// Runs a query at its priority, once the memory has room for it (see [`admission`]): a
+    /// background query then starts on the background runtime, under a shared hold on the gate or
+    /// `exclusive`, and a task there polls its stream so that what its operators spawn runs there
+    /// too. A query that holds `exclusive` runs again alone and starts at once. Takes `keeps` and
+    /// returns what [`Self::execute_placed`] does.
     async fn execute_at_priority(
         &self,
         ctx: &SessionContext,
@@ -239,44 +254,110 @@ impl DistributedJobRunner {
                 .rerun_stall_timeout_secs,
         );
         let priority = QueryPriority::of(&plan, self.background.scan_bytes_threshold);
+        // The memory first, holding nothing else meanwhile: a query that waits for memory keeps
+        // no background query's slot, nor a rerun's exclusive hold waiting.
+        let mut admitted = self
+            .admitted(ctx, &plan, priority, exclusive.is_some(), None)
+            .await;
         if priority == QueryPriority::Interactive {
-            let (stream, kept) = self
-                .execute_placed(ctx, plan, priority, progress.clone(), keeps)
-                .await?;
-            let stream = held_while(stream, exclusive);
+            let grants = admitted.as_ref().map(Admitted::grants).unwrap_or_default();
+            let (stream, kept) = with_grant(
+                grants,
+                self.execute_placed(ctx, plan, priority, progress.clone(), keeps),
+            )
+            .await?;
+            let stream = held_while(released_at_end(stream, admitted), exclusive);
             return Ok((fail_when_stalled(stream, progress, stall_timeout), kept));
         }
-        // The memory of the query the plan runs as, which its start keeps here.
-        let running = QueryMemoryCell::default();
+        // A background query waits for its place on the gate without its grant, which others
+        // could use meanwhile, and for memory again once a place is free.
         let hold: Box<dyn Send> = match exclusive {
             Some(exclusive) => Box::new(exclusive),
-            None => {
-                // Only a node that runs its queries itself holds their memory.
-                let memory = self
-                    .cluster
-                    .is_none()
-                    .then(|| ServerMemoryPool::of(&ctx.runtime_env().memory_pool))
-                    .flatten();
-                let memory = memory.as_deref().map(|memory| memory as &dyn Room);
-                let gate = &self.background.gate;
-                Box::new(
-                    gate.admitted(memory, plan_key(&plan), Arc::clone(&running))
-                        .await?,
-                )
-            }
+            None => loop {
+                if let Some(shared) = self.background.gate.try_shared() {
+                    break Box::new(shared);
+                }
+                // It waits for memory again in the place it came to.
+                let arrival = admitted.as_ref().map(Admitted::arrival);
+                drop(admitted);
+                drop(self.background.gate.shared().await?);
+                admitted = self.admitted(ctx, &plan, priority, false, arrival).await;
+            },
         };
+        let grants = admitted.as_ref().map(Admitted::grants).unwrap_or_default();
         let (runner, ctx, counted) = (self.clone(), ctx.clone(), progress.clone());
         let runtime = &self.background.runtime;
         let (stream, kept) = runtime
-            .spawn(RUNNING_QUERY.scope(running, async move {
+            .spawn(with_grant(grants, async move {
                 runner
                     .execute_placed(&ctx, plan, priority, counted, keeps)
                     .await
             }))
             .await
             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
-        let stream = polled_on(runtime, stream, hold);
+        let stream = polled_on(runtime, released_at_end(stream, admitted), hold);
         Ok((fail_when_stalled(stream, progress, stall_timeout), kept))
+    }
+
+    /// The processes this runner's queries run in, as admission sees their memory; `None` if
+    /// the session's memory has no server's budget.
+    fn sites(&self, ctx: &SessionContext) -> Option<Arc<dyn Sites>> {
+        let pool = ServerMemoryPool::of(&ctx.runtime_env().memory_pool)?;
+        Some(match &self.cluster {
+            None => Arc::new(LocalSites(pool)),
+            Some(cluster) => Arc::new(ClusterSites::new(pool, cluster.clone())),
+        })
+    }
+
+    /// The grant of `plan`, run at `priority`, once the memory of the processes it runs in has
+    /// room for it, or at once if it runs again alone; `None` if queries start without waiting
+    /// for memory or the session's memory has no server's budget. A query that gave up the grant
+    /// it was admitted with at `arrival` waits from there.
+    async fn admitted(
+        &self,
+        ctx: &SessionContext,
+        plan: &Arc<dyn ExecutionPlan>,
+        priority: QueryPriority,
+        rerun: bool,
+        arrival: Option<Arrival>,
+    ) -> Option<Admitted> {
+        let admission = self.memory.as_ref()?;
+        let sites = self.sites(ctx)?;
+        let (placement, workers) = match &self.cluster {
+            None => (PlacementKind::Local, 0),
+            Some(_) => {
+                let state = ctx.state_ref();
+                let class = self.classify(plan, state.read().config()).map(|c| c.class);
+                match class {
+                    Ok(PlacementClass::SingleWorker) => (PlacementKind::SingleWorker, 1),
+                    Ok(PlacementClass::FanOut { workers }) => (PlacementKind::FanOut, workers),
+                    Ok(PlacementClass::Local) | Err(_) => (PlacementKind::Local, 0),
+                }
+            }
+        };
+        let keys = PlanKeys::of(plan, placement);
+        // What planning estimates the plan's state takes, for a plan never seen.
+        let estimated = || {
+            let state = ctx.state();
+            estimated_state(plan, planning_statistics_registry(&state))
+        };
+        let (need, source) =
+            admission.need(sites.as_ref(), plan, keys, placement, workers, estimated);
+        if arrival.is_none() {
+            MEMORY_ADMISSION.needs[source as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        let query = Query {
+            keys,
+            need,
+            placement,
+            priority,
+        };
+        let admitted = match (rerun, arrival) {
+            (true, _) => admission.rerun(sites, query),
+            (false, Some(arrival)) => admission.admitted_again(sites, query, arrival).await,
+            (false, None) => admission.admitted(sites, query).await,
+        };
+        Some(admitted)
     }
 
     /// Evaluates the plan's uncorrelated scalar subqueries first, each as a query of its own, and
@@ -598,6 +679,35 @@ impl DistributedJobRunner {
     }
 }
 
+/// `stream`, holding the grants it was `admitted` with until it ends, fails or is dropped,
+/// whichever comes first: the plan it ran may be dropped long after, off the client's path. What
+/// the query held counts for its plan only if its output ended or it failed for want of memory:
+/// one dropped early, or that failed otherwise, held what it happened to.
+fn released_at_end(
+    stream: SendableRecordBatchStream,
+    admitted: Option<Admitted>,
+) -> SendableRecordBatchStream {
+    let schema = stream.schema();
+    let stream = futures::stream::unfold(
+        (stream, admitted),
+        |(mut stream, mut admitted)| async move {
+            let batch = stream.next().await;
+            let counts = match &batch {
+                Some(Ok(_)) => None,
+                Some(Err(error)) => Some(ran_out_of_memory(error)),
+                None => Some(true),
+            };
+            if let Some(counts) = counts
+                && let Some(admitted) = admitted.take()
+            {
+                admitted.finished(counts);
+            }
+            Some((batch?, (stream, admitted)))
+        },
+    );
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+}
+
 /// `stream`, holding `hold` until it is dropped.
 fn held_until_done<T: Send + 'static>(
     stream: SendableRecordBatchStream,
@@ -757,6 +867,7 @@ impl JobRunner for DistributedJobRunner {
 pub struct DistributedJobRunnerFactory {
     cluster: Option<Cluster>,
     background: Arc<Background>,
+    memory: Option<Arc<MemoryAdmission>>,
     local_queries: Arc<LocalQueries>,
     here: ProcessResources,
     warm_written: bool,
@@ -781,6 +892,7 @@ impl DistributedJobRunnerFactory {
         Self {
             cluster,
             background: Arc::new(Background::new(background, max_running)),
+            memory: Some(Arc::default()),
             local_queries: Arc::default(),
             // scope: until the node says what it has, this process's cores and nothing else.
             here: ProcessResources::with_cores(
@@ -796,6 +908,13 @@ impl DistributedJobRunnerFactory {
         self
     }
 
+    /// Whether queries start once the memory has room for what their plans need (see
+    /// [`admission`]), as they do by default, or at once.
+    pub fn with_memory_admission(mut self, on: bool) -> Self {
+        self.memory = on.then(Arc::default);
+        self
+    }
+
     /// Whether the workers that own the ranges of the data files that a commit added read them
     /// into their block caches; they do by default.
     pub fn with_written_files_warmed(mut self, warm: bool) -> Self {
@@ -806,16 +925,32 @@ impl DistributedJobRunnerFactory {
 
 impl SessionJobRunnerFactory for DistributedJobRunnerFactory {
     fn create(&self, session_id: String) -> SessionResult<Box<dyn JobRunner>> {
-        Ok(Box::new(DistributedJobRunner {
+        Ok(Box::new(self.runner(session_id)))
+    }
+}
+
+impl DistributedJobRunnerFactory {
+    /// The runner of the session `session_id`.
+    fn runner(&self, session_id: String) -> DistributedJobRunner {
+        DistributedJobRunner {
             // Each query runs in a memory pool of its own within the server's, and what it
             // allocates counts toward it. Once it has run to its end, what its scans and joins
             // output is kept for planning later queries.
             local: Arc::new(LocalJobRunner::with_prepared_execution(
                 session_id,
                 |ctx, plan| {
-                    let state = SessionStateBuilder::new_from_existing(ctx.state());
+                    let mut state = SessionStateBuilder::new_from_existing(ctx.state());
+                    // The first plan a query runs here holds its grant in its memory pool.
+                    if let Some(grant) = take_grant()
+                        && let Some(config) = state.config()
+                    {
+                        QueryPolicy {
+                            memory_grant: Some(grant),
+                            ..QueryPolicy::of(config)
+                        }
+                        .install(config);
+                    }
                     let task = query_task_context(state)?;
-                    running_as(query_memory(&task));
                     let (plan, ranges) = crate::repeated_reads::share(&task, plan)?;
                     Ok(((task, ranges), plan))
                 },
@@ -830,11 +965,12 @@ impl SessionJobRunnerFactory for DistributedJobRunnerFactory {
             )),
             cluster: self.cluster.clone(),
             background: Arc::clone(&self.background),
+            memory: self.memory.clone(),
             local_queries: Arc::clone(&self.local_queries),
             here: self.here,
             warm_written: self.warm_written,
             analysis: None,
-        }))
+        }
     }
 }
 

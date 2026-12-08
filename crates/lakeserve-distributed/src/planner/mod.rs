@@ -669,8 +669,9 @@ pub(crate) fn classify(
     })
 }
 
-/// The workers that would run `plan`, before join pruning: one if it would run on a single worker,
-/// else every compatible worker.
+/// The workers that would run `plan`: one if it would run on a single worker, weighed by the bytes
+/// placement weighs ([`SingleWorkerScans::placement_bytes`]), else every compatible worker. Before
+/// join pruning, a plan whose scans pruning may still cut is not taken as few-ranged.
 fn expected_workers(
     cluster: &Cluster,
     plan: &Arc<dyn ExecutionPlan>,
@@ -683,14 +684,13 @@ fn expected_workers(
     let Some(scans) = SingleWorkerScans::of(plan, options.replicated_rows_inline_max_size)? else {
         return Ok(workers.len());
     };
-    // After pruning, placement weighs what the scans were before it and no longer takes the
-    // few ranges left for few.
+    // After pruning, placement no longer takes the few ranges left for few.
     let ranges = match options.join_pruning_placement {
         true => usize::MAX,
         false => scans.splits.len(),
     };
     let single = runs_on_single_worker(
-        scans.bytes,
+        scans.placement_bytes(options),
         ranges,
         &workers,
         options.single_worker_threshold,
@@ -1188,19 +1188,7 @@ impl<'a> StagePlanner<'a> {
             return Ok(None);
         }
         let ranges = scans.splits.len();
-        // A query whose scans join pruning cut is weighed by what its joins see, the scans as
-        // their own filters would have cut them, and the build rows it carries; and the few
-        // ranges left after pruning do not make it few-ranged.
-        let (bytes, few_ranges) = match scans.pruned && self.options.join_pruning_placement {
-            true => (scans.bytes_before + scans.build_bytes, usize::MAX),
-            false => (scans.bytes, ranges),
-        };
-        let single = runs_on_single_worker(
-            bytes,
-            few_ranges,
-            self.workers,
-            self.options.single_worker_threshold,
-        );
+        let single = scans.on_single_worker(self.workers, self.options);
         if scans.pruned {
             let counter = match single {
                 true => &JOIN_PRUNING.single_worker,
@@ -1301,6 +1289,32 @@ struct SingleWorkerScans<'a> {
 }
 
 impl<'a> SingleWorkerScans<'a> {
+    /// The bytes placement weighs these scans by: what their joins see, the scans as their own
+    /// filters would have cut them and the build rows they carry, if join pruning cut them; else
+    /// what they read.
+    fn placement_bytes(&self, options: &DistributedOptions) -> u64 {
+        match self.pruned && options.join_pruning_placement {
+            true => self.bytes_before + self.build_bytes,
+            false => self.bytes,
+        }
+    }
+
+    /// Whether the query of these scans runs on a single worker of `workers`: weighed by
+    /// [`Self::placement_bytes`], and the few ranges left after join pruning do not make it
+    /// few-ranged.
+    fn on_single_worker(&self, workers: &[WorkerInfo], options: &DistributedOptions) -> bool {
+        let ranges = match self.pruned && options.join_pruning_placement {
+            true => usize::MAX,
+            false => self.splits.len(),
+        };
+        runs_on_single_worker(
+            self.placement_bytes(options),
+            ranges,
+            workers,
+            options.single_worker_threshold,
+        )
+    }
+
     /// The scans of `plan`, or `None` if one of its leaves needs the coordinator. Rows held in
     /// memory ride in the plan up to `rows_inline_max` bytes, counted as a build's rows.
     fn of(plan: &'a Arc<dyn ExecutionPlan>, rows_inline_max: usize) -> Result<Option<Self>> {

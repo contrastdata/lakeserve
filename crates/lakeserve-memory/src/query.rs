@@ -124,7 +124,7 @@ impl fmt::Display for MemoryExceeded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the server ran out of memory and cancelled this query, which held the most: {} MiB",
+            "the server ran out of memory and cancelled this query, which held the most beyond its grant: {} MiB",
             self.held >> 20
         )
     }

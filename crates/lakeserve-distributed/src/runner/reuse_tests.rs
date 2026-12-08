@@ -775,7 +775,7 @@ async fn a_prepared_join_advertises_its_resident_table_using_the_coordinators_ke
         let ranking = [(cold.to_owned(), cold_bytes), (warm.to_owned(), 0)];
         servers
             .cluster
-            .start_single(&ranking, builds, &live)
+            .start_single(&ranking, builds, &live, None)
             .unwrap()
             .0
     };

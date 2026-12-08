@@ -555,6 +555,7 @@ fn runner() -> DistributedJobRunner {
             },
             0,
         )),
+        memory: None,
         local_queries: Arc::default(),
         here: lakeserve_common_datafusion::session::topology::ProcessResources::with_cores(4),
         warm_written: false,
