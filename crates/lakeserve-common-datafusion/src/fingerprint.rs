@@ -22,9 +22,9 @@ use datafusion_datasource::file_scan_config::FileRead;
 
 use crate::options::{MAX_STALENESS_OPTION, option_entries};
 use crate::scan::{
-    ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds, GroupsMemo,
-    JoinPruned, ParquetScanMetadata, PlannedReads, RowGroupStatistics, ScanPart, ScanTable,
-    StatisticsForBounds, ValueFrequencies,
+    ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds, FilterSample,
+    GroupsMemo, JoinPruned, ParquetScanMetadata, PlannedReads, RowGroupStatistics, ScanPart,
+    ScanTable, StatisticsForBounds, ValueFrequencies,
 };
 
 /// The version of the rules that fingerprints are made by.
@@ -181,6 +181,7 @@ fn file_extensions(
         extensions.contains::<FileFieldIds>(),
         extensions.contains::<ColumnGroupStatistics>(),
         extensions.contains::<ValueFrequencies>(),
+        extensions.contains::<FilterSample>(),
         // What placement weighs a scan that join pruning cut by: the files left are read whole.
         extensions.contains::<JoinPruned>(),
         table.is_some(),

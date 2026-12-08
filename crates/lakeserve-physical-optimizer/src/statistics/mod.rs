@@ -20,6 +20,8 @@ pub use self::filter::{
 };
 pub use self::history::HistoryStatisticsProvider;
 pub use self::join::EquiJoinStatisticsProvider;
+pub(crate) use self::join::sampled_join_selectivity;
+pub use self::sample::SampledFilterStatisticsProvider;
 pub use self::subquery::EstimateScalarSubqueries;
 
 mod aggregate;
@@ -31,13 +33,15 @@ mod filter;
 mod history;
 mod join;
 mod pattern;
+mod sample;
 mod subquery;
 mod values;
 
-/// The statistics registry of Lakeserve sessions: estimates of filter conjuncts that DataFusion
-/// cannot estimate, in filters and in the filters of scans, of equi-joins, and of the distinct
-/// values of computed columns and groups of computed keys, DataFusion's filter estimate, and each other operator's own
-/// estimate from the registry's statistics of its inputs.
+/// The statistics registry of Lakeserve sessions: estimates of the filters that planning ran on
+/// small tables from the rows they kept, of filter conjuncts that DataFusion cannot estimate, in
+/// filters and in the filters of scans, of equi-joins, and of the distinct values of computed
+/// columns and groups of computed keys, DataFusion's filter estimate, and each other operator's
+/// own estimate from the registry's statistics of its inputs.
 pub fn statistics_registry() -> StatisticsRegistry {
     StatisticsRegistry::with_providers(estimating_providers())
 }
@@ -58,6 +62,7 @@ pub fn statistics_registry_with_history(
 
 fn estimating_providers() -> Vec<Arc<dyn StatisticsProvider>> {
     vec![
+        Arc::new(SampledFilterStatisticsProvider),
         Arc::new(ConjunctStatisticsProvider),
         Arc::new(ScanStatisticsProvider),
         Arc::new(FilterStatisticsProvider),

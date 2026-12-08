@@ -8,12 +8,14 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion::physical_plan::operator_statistics::{
-    ExtendedStatistics, StatisticsProvider, StatisticsResult,
+    ExtendedStatistics, StatisticsProvider, StatisticsRegistry, StatisticsResult,
 };
-use lakeserve_common_datafusion::scan::ColumnGroupStatistics;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use lakeserve_common_datafusion::scan::{ColumnGroupStatistics, position};
 
 use super::column_groups::{GroupUse, TableColumns, leaf_group_statistics, table_column};
 use super::domain::{ColumnDomain, Origin, base_column, column_domain, column_origins};
+use super::sample::sampled_values;
 
 /// The fraction of its rows an anti join keeps at least when a key has no domain, as in Trino's
 /// `SemiJoinStatsCalculator`: distinct counts of filtered inputs tell how many values the two
@@ -25,7 +27,8 @@ const MIN_ANTI_JOIN_SELECTIVITY: f64 = 0.5;
 /// `eqjoinsel_inner` and DuckDB's join order optimizer. A semi join keeps the fraction of the
 /// domain the other side's key values cover, as in PostgreSQL's `eqjoinsel_semi`. Keys without
 /// a domain count their distinct values, as DataFusion's own estimate does, and then an anti
-/// join keeps at least [`MIN_ANTI_JOIN_SELECTIVITY`] of its rows.
+/// join keeps at least [`MIN_ANTI_JOIN_SELECTIVITY`] of its rows. A key of a filter that planning
+/// ran on its table's rows joins as [`sampled_domain`] estimates it.
 #[derive(Debug, Default)]
 pub struct EquiJoinStatisticsProvider;
 
@@ -163,6 +166,78 @@ struct JoinKey {
     rows: usize,
     /// The table column the key reads, if its table's statistics count groups of its columns.
     table: Option<KeyTable>,
+    /// Where the key's values lie, if they are integers, dates, times or decimals.
+    positions: Option<KeyPositions>,
+}
+
+/// Where the values of a join key lie, as positions on a line its type's values map to in order
+/// a step apart (see [`position`]).
+struct KeyPositions {
+    /// The least and greatest value on this side.
+    low: f64,
+    high: f64,
+    /// The least and greatest value of the column in the table the key reads.
+    table_low: f64,
+    table_high: f64,
+    /// The values on this side in a sample of its rows, in order, if planning ran its filter.
+    sampled: Option<Arc<[f64]>>,
+}
+
+impl KeyPositions {
+    /// Where the key's values lie: by the values of a filter that planning ran, if the key passes
+    /// them on, and else by the bounds of `statistics`, within the `table` bounds of the column
+    /// it reads.
+    fn try_new(
+        input: &Arc<dyn ExecutionPlan>,
+        index: usize,
+        statistics: &ColumnStatistics,
+        table: Option<(f64, f64)>,
+    ) -> Result<Option<Self>> {
+        let sampled = match sampled_values(input, index)? {
+            Some(column) => match &column.positions {
+                Some(sampled) if !sampled.is_empty() => Some(Arc::clone(sampled)),
+                _ => return Ok(None),
+            },
+            None => None,
+        };
+        let (low, high) = match &sampled {
+            Some(sampled) => (sampled[0], sampled[sampled.len() - 1]),
+            None => match (
+                statistics.min_value.get_value().and_then(position),
+                statistics.max_value.get_value().and_then(position),
+            ) {
+                (Some(low), Some(high)) => (low, high),
+                _ => return Ok(None),
+            },
+        };
+        let (table_low, table_high) = table.unwrap_or((low, high));
+        Ok(Some(Self {
+            low,
+            high,
+            table_low: table_low.min(low),
+            table_high: table_high.max(high),
+            sampled,
+        }))
+    }
+
+    /// The fraction of this side's rows whose key lies from `low` to `high`: of the sampled ones,
+    /// or else of a range of values spread evenly over its bounds.
+    fn kept(&self, low: f64, high: f64) -> f64 {
+        match &self.sampled {
+            Some(sampled) => {
+                let start = sampled.partition_point(|&value| value < low);
+                let end = sampled.partition_point(|&value| value <= high);
+                (end - start) as f64 / sampled.len() as f64
+            }
+            None => ((high - low + 1.0) / (self.high - self.low + 1.0)).min(1.0),
+        }
+    }
+
+    /// The fraction of the values of the key's table column from `low` to `high`, spread evenly
+    /// over its bounds.
+    fn held(&self, low: f64, high: f64) -> f64 {
+        ((high - low + 1.0) / (self.table_high - self.table_low + 1.0)).min(1.0)
+    }
 }
 
 /// The table column that a key reads, of a scan with counts of groups of the table's columns.
@@ -197,6 +272,15 @@ impl JoinKey {
                 column: table_column(config, index)?,
             })
         });
+        let positions = match index {
+            Some(index) => KeyPositions::try_new(
+                input,
+                index,
+                &statistics,
+                domain.and_then(|domain| domain.bounds),
+            )?,
+            None => None,
+        };
         Ok(Self {
             index,
             distinct: distinct_count(rows, &statistics),
@@ -205,6 +289,7 @@ impl JoinKey {
             origins,
             rows,
             table,
+            positions,
         })
     }
 
@@ -287,7 +372,11 @@ fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKe
         groups = others;
     }
     let domain = groups.iter().fold(1usize, |domain, group| {
-        domain.saturating_mul(correlated_domain(group))
+        let group_domain = match group.as_slice() {
+            [(l, r)] => sampled_domain(l, r),
+            _ => None,
+        };
+        domain.saturating_mul(group_domain.unwrap_or_else(|| correlated_domain(group)))
     });
     let rows = left_rows as u128 * right_rows as u128 / domain.max(1) as u128;
     usize::try_from(rows).unwrap_or(usize::MAX)
@@ -300,6 +389,67 @@ fn are_correlated((l1, r1): &(JoinKey, JoinKey), (l2, r2): &(JoinKey, JoinKey)) 
     same_column(l1, l2)
         || same_column(r1, r2)
         || (l1.may_share_origin(l2) && r1.may_share_origin(r2))
+}
+
+/// The domain that an inner join on keys `a` and `b` divides the product of their rows by, when
+/// planning ran the filter of either side: as Spark joins equi-height histograms of two keys, the
+/// rows of each side within the range both sides' values reach join as the domain of that range
+/// holds, the larger of the two sides' table domains spread evenly over their bounds. A sampled
+/// side's rows lie as its sample does, and the other side's spread evenly over its bounds. Where
+/// a filter keeps the keys of one year of a table of two hundred, the year's rows of a key that
+/// holds five of them join with them, rather than a fraction of them as wide as the table's.
+fn sampled_domain(a: &JoinKey, b: &JoinKey) -> Option<usize> {
+    let (pa, pb) = (a.positions.as_ref()?, b.positions.as_ref()?);
+    if pa.sampled.is_none() && pb.sampled.is_none() {
+        return None;
+    }
+    let (ta, tb) = (a.domain.as_ref()?, b.domain.as_ref()?);
+    let (low, high) = (pa.low.max(pb.low), pa.high.min(pb.high));
+    let kept = if low > high {
+        0.0
+    } else {
+        pa.kept(low, high) * pb.kept(low, high)
+    };
+    if kept <= 0.0 {
+        return Some(usize::MAX);
+    }
+    let held = (ta.distinct as f64 * pa.held(low, high))
+        .max(tb.distinct as f64 * pb.held(low, high))
+        .max(1.0);
+    let domain = (held / kept).round();
+    Some(if domain >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        (domain as usize).max(1)
+    })
+}
+
+/// What an inner join of `left` and `right` on their output columns `left_key` and `right_key`
+/// keeps of the product of their rows, as [`sampled_domain`] estimates it with the statistics of
+/// `registry`, if planning ran the filter of either.
+pub(crate) fn sampled_join_selectivity(
+    registry: &StatisticsRegistry,
+    left: &Arc<dyn ExecutionPlan>,
+    left_key: usize,
+    right: &Arc<dyn ExecutionPlan>,
+    right_key: usize,
+) -> Result<Option<f64>> {
+    let key = |plan: &Arc<dyn ExecutionPlan>, index: usize| -> Result<Option<JoinKey>> {
+        let statistics = StatisticsContext::new_with_registry(registry.clone())
+            .compute(plan.as_ref(), &StatisticsArgs::new())?;
+        let (Some(&rows), Some(field)) = (
+            statistics.num_rows.get_value(),
+            plan.schema().fields().get(index).cloned(),
+        ) else {
+            return Ok(None);
+        };
+        let column: PhysicalExprRef = Arc::new(Column::new(field.name(), index));
+        JoinKey::try_new(plan, &statistics, rows, &column).map(Some)
+    };
+    let (Some(left), Some(right)) = (key(left, left_key)?, key(right, right_key)?) else {
+        return Ok(None);
+    };
+    Ok(sampled_domain(&left, &right).map(|domain| 1.0 / domain as f64))
 }
 
 /// The domain of correlated keys. As DataFusion does, take the most selective key, and as many

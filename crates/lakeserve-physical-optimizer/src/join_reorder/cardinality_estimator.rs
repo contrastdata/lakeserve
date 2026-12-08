@@ -603,8 +603,11 @@ impl CardinalityEstimator {
     fn compute_edge_selectivity(&self, index: usize) -> f64 {
         let edge = &self.graph.edges[index];
         let mut selectivity = 1.0;
-        // Equi-join selectivity (TDom-based).
-        if !edge.equi_pairs.is_empty() {
+        // Equi-join selectivity: where a sampled filter tells where a side's keys lie, by them,
+        // and else TDom-based.
+        if let Some(sampled) = edge.sampled_selectivity {
+            selectivity *= sampled;
+        } else if !edge.equi_pairs.is_empty() {
             let tdom = self.get_tdom_for_edge(index);
             if tdom > 1.0 {
                 selectivity *= 1.0 / tdom;

@@ -376,13 +376,15 @@ impl Conjuncts<'_> {
 }
 
 /// The conjunction of `conjuncts`, if there are any.
-fn conjunction_of(conjuncts: Vec<Arc<dyn PhysicalExpr>>) -> Option<Arc<dyn PhysicalExpr>> {
+pub(super) fn conjunction_of(
+    conjuncts: Vec<Arc<dyn PhysicalExpr>>,
+) -> Option<Arc<dyn PhysicalExpr>> {
     (!conjuncts.is_empty()).then(|| conjunction(conjuncts))
 }
 
 /// Whether a conjunct of a scan's filter holds when the scan is planned, unlike the dynamic
 /// filters that joins fill while they run.
-fn is_static(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
+pub(super) fn is_static(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
     conjunct
         .downcast_ref::<DynamicFilterPhysicalExpr>()
         .is_none()
@@ -393,7 +395,7 @@ fn is_static(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
 
 /// `statistics` of the rows a further filter of `selectivity` keeps, its distinct counts thinned
 /// as DataFusion's [`FilterStatisticsProvider`] thins them.
-fn with_selectivity(statistics: Statistics, selectivity: f64) -> Statistics {
+pub(super) fn with_selectivity(statistics: Statistics, selectivity: f64) -> Statistics {
     let selectivity = selectivity.clamp(0.0, 1.0);
     let rows = statistics.num_rows.get_value().copied();
     let scaled = |count: Precision<usize>| {

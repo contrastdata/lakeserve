@@ -82,6 +82,7 @@ pub(crate) mod answered;
 mod column_groups;
 mod delete_manifests;
 pub(crate) mod files_relation;
+mod filter_sample;
 mod frequencies;
 pub(crate) mod list_files;
 mod listed;
@@ -1736,6 +1737,7 @@ impl IcebergScan {
             statistics,
             layout: std::sync::OnceLock::new(),
             by_path: std::sync::OnceLock::new(),
+            filter_sample: std::sync::OnceLock::new(),
         };
         planned.keep_layout(partitions, Self::create_file_groups(files, partitions));
         Some(Arc::new(planned))
@@ -1878,6 +1880,7 @@ impl IcebergScan {
             statistics,
             layout: std::sync::OnceLock::new(),
             by_path: std::sync::OnceLock::new(),
+            filter_sample: std::sync::OnceLock::new(),
         })))
     }
 
@@ -1949,6 +1952,33 @@ impl IcebergScan {
         // listed after the files were planned.
         let mut statistics = planned.statistics.clone();
         self.apply_distinct_counts(&mut statistics);
+        // Planning runs the filter of a small table for its estimates, as the scan is planned.
+        let sample_url = object_store_url.clone();
+        let sample_readers = Arc::clone(&reader_factory);
+        let sample = async {
+            if let Some(sample) = planned.filter_sample.get() {
+                return sample.clone();
+            }
+            match self
+                .filter_sample(
+                    session,
+                    planned,
+                    sample_url,
+                    sample_readers,
+                    self.expanded_projection(projection, pushdown_filters),
+                )
+                .await
+            {
+                Ok(sample) => planned
+                    .filter_sample
+                    .get_or_init(|| sample.map(Arc::new))
+                    .clone(),
+                Err(error) => {
+                    log::debug!("planning sampled no filter of {}: {error}", self.table_uri);
+                    None
+                }
+            }
+        };
         let parquet_source = self.build_parquet_source(session, planned.nan_free, reader_factory);
         let file_scan_config = FileScanConfigBuilder::new(object_store_url, parquet_source)
             .with_file_groups(file_groups)
@@ -2032,10 +2062,13 @@ impl IcebergScan {
             }
             Ok::<_, datafusion::common::DataFusionError>(plan)
         };
-        let (frequencies, plan) = futures::join!(frequencies, plan);
+        let (frequencies, plan, sample) = futures::join!(frequencies, plan, sample);
         let mut plan = plan?;
         if let Some(frequencies) = frequencies {
             plan = with_file_extension(plan, &frequencies)?;
+        }
+        if let Some(sample) = sample {
+            plan = with_file_extension(plan, &sample)?;
         }
         if let Some(predicate) = conjunction(pushdown_filters.to_vec()) {
             let schema = plan.schema().to_dfschema()?;
