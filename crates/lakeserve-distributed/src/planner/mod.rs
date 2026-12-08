@@ -423,6 +423,19 @@ pub(crate) fn distribute(
     plan: Arc<dyn ExecutionPlan>,
     session: &SessionConfig,
 ) -> Result<Distributed> {
+    let summaries = session.options().optimizer.hash_join_key_summary_pushdown;
+    distribute_summarizing(cluster, plan, session, summaries)
+}
+
+/// As [`distribute`], with runtime filters that carry summaries of their keys only if
+/// `summaries`: the session's `datafusion.optimizer.hash_join_key_summary_pushdown` as the
+/// query was planned, which the workers' own joins may do without.
+pub(crate) fn distribute_summarizing(
+    cluster: &Cluster,
+    plan: Arc<dyn ExecutionPlan>,
+    session: &SessionConfig,
+    summaries: bool,
+) -> Result<Distributed> {
     let config = session.options().as_ref();
     let workers = compatible_workers(cluster);
     if workers.is_empty() {
@@ -452,6 +465,7 @@ pub(crate) fn distribute(
                 .unwrap_or_else(|| Arc::new(query_fingerprints(config)))
         });
     let mut planner = StagePlanner::new(query, &workers, options);
+    planner.summaries = summaries;
     planner.reuse = fingerprints.as_deref();
     planner.build_session =
         (reuse.enabled && reuse.join_builds != JoinBuildReuse::Off && !reuse.verify)
@@ -791,6 +805,9 @@ struct StagePlanner<'a> {
     /// The runtime filters forwarded so far ([`StagePlanner::forward_targets`]): the exchange
     /// node whose producers wait, and the nodes under the build side of the join they wait for.
     forwarded_waits: RefCell<Vec<(usize, Arc<HashSet<usize>>)>>,
+    /// Whether runtime filters may carry summaries of their keys: the session's
+    /// `datafusion.optimizer.hash_join_key_summary_pushdown` as the query was planned.
+    summaries: bool,
 }
 
 /// A plan with its unions' branches exchanged, and that plan as cut.
@@ -823,6 +840,7 @@ impl<'a> StagePlanner<'a> {
             refusal: RefCell::new(None),
             stage_union_branches: false,
             forwarded_waits: RefCell::new(vec![]),
+            summaries: true,
         }
     }
 

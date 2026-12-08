@@ -57,6 +57,10 @@ pub(crate) struct ScanFilter {
     /// The partitions of the exchange, by which a row's keys find the owner whose part of a
     /// partitioned join's filter holds them.
     partitions: usize,
+    /// Whether a runtime filter that comes after the wait is still applied as it arrives
+    /// (`RuntimeFilterUse.apply_late`); else the scans read on without it, which the writer
+    /// applies.
+    apply_late: bool,
     /// Set once the dynamic filter is complete, filled or not.
     completed: Arc<AtomicBool>,
 }
@@ -73,20 +77,27 @@ impl ScanFilter {
             dynamic,
             wait,
             partitions,
+            apply_late: true,
             completed: Arc::default(),
         }
+    }
+
+    /// The same, applying a runtime filter that comes after the wait only if `apply_late`.
+    pub(crate) fn applied_late(self, apply_late: bool) -> Self {
+        Self { apply_late, ..self }
     }
 
     /// Waits for the runtime filter, at most for the producer's wait, and fills the dynamic filter
     /// with it if it is complete by then, or completes it unfilled if its build abandoned it. A
     /// filter still missing by then has the dynamic filter test rows against the parts as they
-    /// arrive, until [`Self::fill_late`]; returns whether it does.
+    /// arrive, until [`Self::fill_late`], if the producer waits for none of it or applies it
+    /// late; returns whether it does. Else the scans read on without it.
     pub(crate) async fn settle(&self) -> Result<bool> {
         let started = Instant::now();
         if !self.wait.is_zero() {
             self.filter.settled_within(self.wait).await;
         }
-        if self.filter.is_settled() {
+        if self.filter.is_settled() || (!self.wait.is_zero() && !self.apply_late) {
             self.fill(started)?;
             return Ok(false);
         }
@@ -540,6 +551,22 @@ mod tests {
             kept(&pending.current().unwrap(), vec![1, 3, 5, 7]),
             [false, true, false, true]
         );
+
+        // One without summaries, which the writer applies, is not applied late: the scans read
+        // on without it, as its rows' test would only repeat the writer's.
+        let (_, dynamic) = scan_with_filter();
+        let unsummarized_key = FilterKey { filter: 8, ..key() };
+        let unsummarized = ScanFilter::new(
+            filters.filter(&unsummarized_key, 1),
+            Arc::clone(&dynamic),
+            Duration::from_millis(10),
+            1,
+        )
+        .applied_late(false);
+        assert!(!unsummarized.settle().await.unwrap());
+        let read_on = dynamic.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        assert!(read_on.is_complete());
+        assert_eq!(kept(&read_on.current().unwrap(), vec![1, 3]), [true, true]);
 
         // One that its build abandons while the producer waits completes the scan's filter
         // unfilled, at once.

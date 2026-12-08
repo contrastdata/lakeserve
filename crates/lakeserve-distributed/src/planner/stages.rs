@@ -263,6 +263,8 @@ impl StagePlanner<'_> {
             partitioned_wait_ms: self.options.runtime_filter_scan_partitioned_wait_ms,
             partitioned_max_rows: self.options.runtime_filter_scan_partitioned_max_rows,
             summary_wait_ms: self.options.runtime_filter_scan_summary_wait_ms,
+            summaries: self.summaries,
+            owners: self.workers.len(),
             inject: self.options.runtime_filter_scan_inject,
         }
     }

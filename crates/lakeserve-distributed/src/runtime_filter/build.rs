@@ -43,7 +43,7 @@ const MEMORY_SHARE: usize = 16;
 const EXACT_HASHES: usize = 1 << 16;
 /// The most build rows of a worker's part of a filter whose keys are summarized for scans: past
 /// it, summing them up costs more than a scan of the few row groups their bounds rule out saves.
-const SUMMARY_ROWS: usize = 1 << 20;
+pub(crate) const SUMMARY_ROWS: usize = 1 << 20;
 /// A summary of several intervals whose gaps, beyond the narrowest gap it leaves out, hold less
 /// than this share of its range is not sent: it rules out about as little of the probe side as
 /// its least and greatest key do, which its one interval would then hold, and testing pages

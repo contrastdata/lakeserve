@@ -41,6 +41,8 @@ fn session(scan_wait_ms: u64) -> SessionContext {
 /// [`session`], with the session options `more`.
 fn session_with(scan_wait_ms: u64, more: &[(&str, &str)]) -> SessionContext {
     let mut options = default_session_options();
+    // Runtime filters summarize their keys, as the server's configuration has them do.
+    options.optimizer.hash_join_key_summary_pushdown = true;
     for (option, value) in more {
         options.set(option, value).unwrap();
     }

@@ -318,6 +318,10 @@ message RuntimeFilterUse {
   // The partitions of `exchange`, by which such a producer finds the owner of a partitioned
   // join's part that holds a row's keys; 0 for those of the producer's own exchange.
   uint32 partitions = 8;
+  // Whether the scans still apply a filter that arrives after `scan_wait_ms`, to the files and
+  // rows they have yet to read: one that carries summaries of its keys, or that no writer
+  // applies. A filter the producer waits for none of is always applied as it arrives.
+  bool apply_late = 9;
 }
 
 // One owner's part of a runtime filter: a Bloom filter of the build keys it read.

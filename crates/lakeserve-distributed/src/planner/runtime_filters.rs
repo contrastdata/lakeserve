@@ -34,7 +34,9 @@ use lakeserve_mesh::proto::{RuntimeFilterBuild, RuntimeFilterUse};
 
 use super::stages::PlannedExchange;
 use crate::partitioned_union::PartitionedUnionExec;
-use crate::runtime_filter::{BITS_PER_KEY, drops_unmatched_probe_rows, filter_id, max_filter_keys};
+use crate::runtime_filter::{
+    BITS_PER_KEY, SUMMARY_ROWS, drops_unmatched_probe_rows, filter_id, max_filter_keys,
+};
 
 /// A runtime filter: rows of exchange `probe` reach a hash join's probe side only with its keys.
 pub(super) struct PlannedFilter {
@@ -110,6 +112,11 @@ pub(super) struct ScanFilters {
     /// How long producers wait at least for a filter they wait for at all that carries summaries
     /// of its keys, by which their scans skip files, row groups and pages before reading them.
     pub(super) summary_wait_ms: u64,
+    /// Whether filters may carry summaries of their keys
+    /// (`datafusion.optimizer.hash_join_key_summary_pushdown`).
+    pub(super) summaries: bool,
+    /// The workers that own the parts of a partitioned join's filter.
+    pub(super) owners: usize,
     /// Whether the coordinator places a filter in the scans its keys come from when no dynamic
     /// filter of its join reached them.
     pub(super) inject: bool,
@@ -238,6 +245,9 @@ impl PlannedFilter {
             scan_wait_ms: self.scan_wait_ms,
             scan_exchange: None,
             partitions: 0,
+            // Late, the filter spares the scans only the files and row groups its summaries rule
+            // out: the writer tests each row by its keys either way.
+            apply_late: self.summarize,
         }
     }
 
@@ -252,6 +262,8 @@ impl PlannedFilter {
             scan_wait_ms: self.forwarded_wait_ms,
             scan_exchange: Some(exchange),
             partitions: self.probe_partitions as u32,
+            // No writer applies the filter for these scans.
+            apply_late: true,
         }
     }
 }
@@ -368,7 +380,13 @@ fn join_filters(
     // The build summarizes its keys for the scans, collected or partitioned (each owner the keys
     // of its partitions, which the producers unite), unless the physical optimizer found that no
     // scan the join's filter reaches can prune by them (`HashJoinExec::key_summaries`).
-    let summarize = wanted && join.key_summaries;
+    // Nor past the rows a worker summarizes (`SUMMARY_ROWS`), by estimate: its part then comes
+    // without summaries, after a wait as long as one with them.
+    let summary_rows = SUMMARY_ROWS.saturating_mul(if local { 1 } else { scans.owners.max(1) });
+    let summarize = wanted
+        && scans.summaries
+        && join.key_summaries
+        && rows.get_value().is_some_and(|&rows| rows <= summary_rows);
     // Summaries spare the scans whole files and row groups, not just rows they decode: such a
     // filter is worth a longer wait, which a build that gives up on it ends at once.
     let scan_wait_ms = match (wanted, local) {
@@ -1136,6 +1154,8 @@ mod tests {
             partitioned_wait_ms,
             partitioned_max_rows,
             summary_wait_ms: 1000,
+            summaries: true,
+            owners: 2,
             inject: true,
         }
     }
@@ -1201,6 +1221,49 @@ mod tests {
         // The scans still apply the filter, by each row's keys, and wait for it only as long as
         // a test of the rows they decode is worth.
         assert_eq!(filters[0].scan_filter, Some(dynamic));
+        assert!(!filters[0].summarize);
+        assert_eq!(filters[0].scan_wait_ms, 100);
+    }
+
+    #[test]
+    fn a_build_past_what_its_owners_summarize_waits_as_one_without_summaries() {
+        // Each of the two owners summarizes at most `SUMMARY_ROWS` rows: a build estimated past
+        // that sends no summaries, so neither summarizes nor is waited for longer, and the scans
+        // leave a late filter to the writer. One within it is applied late.
+        for (rows, summarized) in [(SUMMARY_ROWS * 2 + 1, false), (10, true)] {
+            let build = hashed(rows_of("a", "x", rows as i64), 0);
+            let probe = hashed(two_columns("b", "y"), 0);
+            let exchanges = [exchange(1, &build), exchange(2, &probe)];
+            let (join, _) = partitioned_join(&build, &probe, &[(0, 0)]);
+            let filters =
+                runtime_filters(&join, &exchanges, 0, partitioned_scans(100, usize::MAX)).unwrap();
+            assert_eq!(filters.len(), 1);
+            assert_eq!(filters[0].summarize, summarized, "{rows} rows");
+            let wait = if summarized { 1000 } else { 100 };
+            assert_eq!(filters[0].scan_wait_ms, wait, "{rows} rows");
+            assert_eq!(
+                filters[0].use_message(2).apply_late,
+                summarized,
+                "{rows} rows"
+            );
+            assert!(filters[0].forwarded_use_message(2, 3).apply_late);
+        }
+    }
+
+    #[test]
+    fn a_session_without_key_summaries_summarizes_no_filter() {
+        let build = hashed(rows_of("a", "x", 10), 0);
+        let probe = hashed(two_columns("b", "y"), 0);
+        let exchanges = [exchange(1, &build), exchange(2, &probe)];
+        // The physical optimizer leaves every join's summaries on when the session turns them
+        // off (`hash_join_key_summary_pushdown`): the session decides.
+        let (join, _) = partitioned_join(&build, &probe, &[(0, 0)]);
+        let scans = ScanFilters {
+            summaries: false,
+            ..partitioned_scans(100, 10)
+        };
+        let filters = runtime_filters(&join, &exchanges, 0, scans).unwrap();
+        assert_eq!(filters.len(), 1);
         assert!(!filters[0].summarize);
         assert_eq!(filters[0].scan_wait_ms, 100);
     }
