@@ -4,7 +4,8 @@ Both engines are reached over Spark Connect and read the same Iceberg tables. Re
 as multisets of rows: decimals, integers, strings and dates must match exactly, floating-point
 values within a relative tolerance. A query with ORDER BY ... LIMIT may legitimately return
 different rows when sort keys tie; such mismatches are reported as "tie?" for inspection rather
-than counted as failures.
+than counted as failures. Large answers stay in Arrow and are sorted there, then compared a slice
+of rows at a time, so that the client's memory does not grow with them.
 
 Usage: python compare.py SUITE [ARGS]
   tpch DATABASE               the 22 TPC-H queries
@@ -23,7 +24,11 @@ import re
 import sys
 import time
 
+import pyarrow as pa
+import pyarrow.compute as pc
 from pyspark.sql import SparkSession
+from pyspark.sql.conversion import ArrowTableToRowsConversion
+from pyspark.sql.pandas.types import from_arrow_schema
 
 HERE = pathlib.Path(__file__).resolve().parent
 BENCH = HERE.parent
@@ -33,6 +38,10 @@ from workloads import clickbench, tpcds, tpch  # noqa: E402
 REL_TOL = 1e-9
 # Arrow Decimal256 holds 76 digits. Python's default context rounds at 28.
 DECIMAL_CONTEXT = decimal.Context(prec=76)
+# Answers with more rows stay Arrow tables and are compared this many rows at a time. As Python
+# rows, an answer takes about 0.5 KB a row, and sorting it for compare() another 1.5 KB: two
+# answers of 6 million rows needed more than the 16 GB of a CI runner.
+PYTHON_ROWS = 100_000
 
 
 def tpch_queries(db):
@@ -86,23 +95,71 @@ def values_equal(a, b):
     return a == b
 
 
-def compare(expected, actual):
-    """Returns None when the results match, else a short reason."""
-    if len(expected) != len(actual):
-        return f"{len(actual)} rows, expected {len(expected)}"
-    e = sorted((tuple(normalize(v) for v in r) for r in expected), key=sort_key)
-    a = sorted((tuple(normalize(v) for v in r) for r in actual), key=sort_key)
-    for i, (x, y) in enumerate(zip(e, a)):
+class ArrowAnswer:
+    """An answer of more than PYTHON_ROWS rows: its Arrow table, and the schema that turns its rows
+    into Python values as DataFrame.collect() does."""
+
+    def __init__(self, table, schema):
+        self.table, self.schema = table, schema
+
+    def __len__(self):
+        return self.table.num_rows
+
+    def rows(self, start=0, length=None):
+        return ArrowTableToRowsConversion.convert(self.table.slice(start, length), self.schema,
+                                                  return_as_tuples=True)
+
+    def sorted(self):
+        """The answer in the order of sort_key for rows of the same types: floats by their value
+        rounded to six places, other values in Arrow's order, nulls last. None if a column has a
+        type Arrow cannot sort."""
+        if any(pa.types.is_nested(c.type) for c in self.table.columns):
+            return None
+        keys = {f"k{i}": pc.round(c, 6) if pa.types.is_floating(c.type) else c
+                for i, c in enumerate(self.table.columns) if not pa.types.is_null(c.type)}
+        if not keys:
+            return self
+        order = pc.sort_indices(pa.table(keys), sort_keys=[(k, "ascending") for k in keys])
+        return ArrowAnswer(self.table.take(order), self.schema)
+
+
+def answer(frame):
+    """The rows of a DataFrame as collect() makes them, or an ArrowAnswer if there are many."""
+    # What collect() reads and converts (pyspark-client 4.1).
+    table, schema = frame._to_table()
+    large = ArrowAnswer(table, schema or from_arrow_schema(table.schema, prefer_timestamp_ntz=True))
+    return large if len(large) > PYTHON_ROWS else large.rows()
+
+
+def first_difference(e, a, start=0):
+    """The first pair of normalized rows that differ, as a reason, or None."""
+    for i, (x, y) in enumerate(zip(e, a), start):
         if len(x) != len(y) or not all(values_equal(p, q) for p, q in zip(x, y)):
             return f"row {i}: {y} != expected {x}"
     return None
 
 
+def compare(expected, actual):
+    """Returns None when the results match, else a short reason."""
+    if len(expected) != len(actual):
+        return f"{len(actual)} rows, expected {len(expected)}"
+    if isinstance(expected, ArrowAnswer) and isinstance(actual, ArrowAnswer):
+        e, a = expected.sorted(), actual.sorted()
+        if e is not None and a is not None:
+            for start in range(0, len(e), PYTHON_ROWS):
+                x = (tuple(normalize(v) for v in r) for r in e.rows(start, PYTHON_ROWS))
+                y = (tuple(normalize(v) for v in r) for r in a.rows(start, PYTHON_ROWS))
+                if reason := first_difference(x, y, start):
+                    return reason
+            return None
+    expected, actual = (r.rows() if isinstance(r, ArrowAnswer) else r for r in (expected, actual))
+    e = sorted((tuple(normalize(v) for v in r) for r in expected), key=sort_key)
+    a = sorted((tuple(normalize(v) for v in r) for r in actual), key=sort_key)
+    return first_difference(e, a)
+
+
 def edge_rows(frame):
     """Read edge dates and timestamps outside Python's year range without losing precision."""
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
     columns = []
     for column in frame.toArrow().columns:
         typ = column.type
@@ -126,7 +183,7 @@ def edge_rows(frame):
 def run(spark, sql, *, edge=False):
     start = time.perf_counter()
     frame = spark.sql(sql)
-    rows = edge_rows(frame) if edge else [tuple(r) for r in frame.collect()]
+    rows = edge_rows(frame) if edge else answer(frame)
     return rows, time.perf_counter() - start
 
 
