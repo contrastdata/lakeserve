@@ -13,6 +13,7 @@ use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs, Statisti
 use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::statistics::planning_statistics_registry;
 
+pub use self::domain::base_column;
 pub use self::expression::{ExpressionStatisticsProvider, GroupStatisticsProvider};
 pub use self::filter::{
     ConjunctStatisticsProvider, FilterStatisticsProvider, ScanStatisticsProvider,

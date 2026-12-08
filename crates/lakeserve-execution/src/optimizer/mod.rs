@@ -5,5 +5,6 @@ pub mod group_limit;
 pub mod grouped_extrema;
 pub mod late_materialization;
 pub mod partition_pre_aggregation;
+pub mod pre_aggregated_probe_side;
 pub mod predicate_transfer;
 pub mod window_group_limit;

@@ -150,7 +150,7 @@ fn equated_columns(
 /// The leaf and its column that output column `index` of `plan` was read from, found as
 /// PostgreSQL's `examine_variable` finds the base relation of a variable: through the operators
 /// that pass the column on without changing its values.
-pub(super) fn base_column(
+pub fn base_column(
     plan: &Arc<dyn ExecutionPlan>,
     index: usize,
 ) -> Option<(&Arc<dyn ExecutionPlan>, usize)> {

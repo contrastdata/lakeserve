@@ -42,7 +42,9 @@ use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan};
 
 use super::cardinality::Cardinality;
 use super::fact_joins::{JoinGraph, cannot_fail, join_graph, join_inputs};
-use super::{MIN_ROWS, final_aggregate, pushable_aggregates, restore_output, table_scan};
+use super::{
+    MIN_ROWS, PARTIAL_PREFIX, final_aggregate, pushable_aggregates, restore_output, table_scan,
+};
 
 /// How many times fewer combinations of their keys there must be than fact rows.
 const MIN_KEY_REDUCTION: u64 = 4;
@@ -127,7 +129,7 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     }
 
     let partial_names = (0..pushable.len())
-        .map(|i| format!("__eager_partial_{i}"))
+        .map(|i| format!("{PARTIAL_PREFIX}{i}"))
         .collect::<Vec<_>>();
     // A plan that does not build, as for a column named like a partial, is left as it is.
     let Ok(pre_aggregated) = Aggregate::try_new(
