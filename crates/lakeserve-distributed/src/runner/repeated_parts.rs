@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DataFusionError, JoinType, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSource};
 use datafusion::datasource::source::DataSourceExec;
@@ -42,7 +42,11 @@ use datafusion::physical_expr::Partitioning;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::utils::split_conjunction;
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::fingerprint::Fingerprint;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{
@@ -180,7 +184,7 @@ impl DistributedJobRunner {
             // Whether the copies can read rows in place, and the query still runs where it
             // would, is known before the part runs: rows of the part's schema stand in for it.
             let placeholder = MemorySourceConfig::try_new(&[vec![]], chosen.part.schema(), None)?;
-            match substitute(&plan, &chosen.copies, &placeholder, &config)? {
+            match substitute(&plan, &chosen.copies, &placeholder, &config, false)? {
                 Some(substituted)
                     if classify(cluster, &substituted, &options.distributed)?.class == class => {}
                 _ => {
@@ -201,6 +205,7 @@ impl DistributedJobRunner {
                 .iter()
                 .map(RecordBatch::get_array_memory_size)
                 .sum::<usize>();
+            let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
             let schema = chosen.part.schema();
             let source = MemorySourceConfig::try_new(&[batches], schema, None)?;
             mark_evaluated_build(&source);
@@ -208,7 +213,11 @@ impl DistributedJobRunner {
                 true => Some(share_build(&source)?),
                 false => None,
             };
-            let Some(substituted) = substitute(&plan, &chosen.copies, &source, &config)? else {
+            let collectable = rows <= config.optimizer.hash_join_single_partition_threshold_rows
+                && bytes <= config.optimizer.hash_join_single_partition_threshold;
+            let Some(substituted) =
+                substitute(&plan, &chosen.copies, &source, &config, collectable)?
+            else {
                 log::debug!("repeated parts: a part's rows could not stand in for its copies");
                 continue;
             };
@@ -463,11 +472,22 @@ fn scan_bytes(plan: &Arc<dyn ExecutionPlan>) -> Result<u64> {
 
 /// `plan` with each of `copies` replaced by a scan of `source`, laid out in partitions as the copy
 /// was, if the plan's requirements still hold.
+///
+/// A copy that a partitioned join builds on, hashed by the join's keys, becomes a scan of rows
+/// held in memory under an exchange, which no stage can write: a stage that writes an exchange
+/// reads files or other exchanges. The join, the stages above it and the runtime filters they
+/// would send down then run on the coordinator over gathered rows, as TPC-DS q23 did, aggregating
+/// in full a subquery that a filter from the other side of its join would have cut to nothing.
+/// Such a join was partitioned because its build side was costly to run on every worker, which an
+/// evaluated part no longer is: if `collect`, as the part's rows fit a collected join's build, an
+/// inner or right-semi join collects them instead, as join pruning does with the builds it
+/// evaluates, and runs in a stage.
 fn substitute(
     plan: &Arc<dyn ExecutionPlan>,
     copies: &HashSet<usize>,
     source: &MemorySourceConfig,
     config: &datafusion::config::ConfigOptions,
+    collect: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     fn walk(
         node: &Arc<dyn ExecutionPlan>,
@@ -514,10 +534,189 @@ fn substitute(
     let Some(substituted) = walk(plan, copies, source)? else {
         return Ok(None);
     };
+    let substituted = match collect {
+        true => collect_part_builds(substituted, source)?,
+        false => substituted,
+    };
     // A copy whose consumer relied on its order, or on what its partitions held beyond their
     // hash, keeps running as planned.
     if check_plan_tree_sanity(&substituted, &config.optimizer).is_err() {
         return Ok(None);
     }
     Ok(Some(substituted))
+}
+
+/// Whether `node` scans the rows of `source`, which stand in for the copies of a part.
+fn scans_part(node: &Arc<dyn ExecutionPlan>, source: &MemorySourceConfig) -> bool {
+    node.downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<MemorySourceConfig>())
+        .is_some_and(|scan| Arc::ptr_eq(&scan.original_schema(), &source.original_schema()))
+}
+
+/// `plan` without its exchanges and coalesces, if it returns the rows of `source` through them,
+/// projections and filters alone: one partition of the part's rows, as they come.
+fn part_rows_unexchanged(
+    plan: &Arc<dyn ExecutionPlan>,
+    source: &MemorySourceConfig,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if scans_part(plan, source) {
+        return Ok(Some(Arc::clone(plan)));
+    }
+    let [input] = plan.children()[..] else {
+        return Ok(None);
+    };
+    if plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>() {
+        return part_rows_unexchanged(input, source);
+    }
+    if !(plan.is::<ProjectionExec>() || plan.is::<FilterExec>()) {
+        return Ok(None);
+    }
+    let Some(input) = part_rows_unexchanged(input, source)? else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::clone(plan).replace_children(
+        vec![input],
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )?))
+}
+
+/// `plan` with each partitioned inner or right-semi join whose build side returns the rows of
+/// `source` alone collecting them, its probe side and its output partitioned as before.
+fn collect_part_builds(
+    plan: Arc<dyn ExecutionPlan>,
+    source: &MemorySourceConfig,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        let Some(join) = node.downcast_ref::<HashJoinExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        if *join.partition_mode() != PartitionMode::Partitioned
+            || !matches!(join.join_type(), JoinType::Inner | JoinType::RightSemi)
+            || join.null_aware
+            || join.fetch().is_some()
+        {
+            return Ok(Transformed::no(node));
+        }
+        let Some(build) = part_rows_unexchanged(join.left(), source)? else {
+            return Ok(Transformed::no(node));
+        };
+        Ok(Transformed::yes(collected(join, build)?))
+    })
+    .map(|transformed| transformed.data)
+}
+
+/// `join` collecting `build`, one partition, with state of its own and its dynamic filter, which
+/// its probe side's scans keep; its probe side stays partitioned as it was, which its output is
+/// partitioned as.
+// DataFusion deprecates `with_dynamic_filter_expr` without a replacement: it sets a join's filter
+// only when it decodes a plan. The rebuilt join keeps its own with it.
+#[expect(deprecated)]
+fn collected(join: &HashJoinExec, build: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    #[expect(deprecated)]
+    let filter = join.dynamic_filter_expr().cloned();
+    let mut rebuilt = join
+        .builder()
+        .reset_state()
+        .recompute_properties()
+        .with_partition_mode(PartitionMode::CollectLeft)
+        .with_new_children(vec![build, Arc::clone(join.right())])?
+        .build()?;
+    if let Some(filter) = filter {
+        rebuilt = rebuilt.with_dynamic_filter_expr(filter)?;
+    }
+    Ok(Arc::new(rebuilt))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::common::JoinType;
+    use datafusion::config::ConfigOptions;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{Partitioning, PhysicalExprRef};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+    use lakeserve_common_datafusion::utils::plan::node_id;
+
+    use super::substitute;
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]))
+    }
+
+    fn key() -> PhysicalExprRef {
+        Arc::new(Column::new("k", 0))
+    }
+
+    /// Rows hashed by their key over four partitions.
+    fn hashed(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        Arc::new(RepartitionExec::try_new(input, Partitioning::Hash(vec![key()], 4)).unwrap())
+    }
+
+    /// A partitioned join of `join_type` that builds on a copy of a part, hashed by its key, and
+    /// the copy.
+    fn building_on_a_copy(join_type: JoinType) -> (Arc<dyn ExecutionPlan>, usize) {
+        let copy = hashed(Arc::new(EmptyExec::new(schema()).with_partitions(4)));
+        let probe = hashed(Arc::new(EmptyExec::new(schema()).with_partitions(4)));
+        let join =
+            HashJoinExecBuilder::new(Arc::clone(&copy), probe, vec![(key(), key())], join_type)
+                .with_partition_mode(PartitionMode::Partitioned)
+                .build()
+                .unwrap();
+        (Arc::new(join), node_id(&copy))
+    }
+
+    fn rows() -> MemorySourceConfig {
+        MemorySourceConfig::try_new(&[vec![]], schema(), None).unwrap()
+    }
+
+    #[test]
+    fn a_partitioned_join_that_builds_on_a_part_collects_its_rows() {
+        let (plan, copy) = building_on_a_copy(JoinType::RightSemi);
+        let substituted = substitute(
+            &plan,
+            &HashSet::from([copy]),
+            &rows(),
+            &ConfigOptions::default(),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let join = substituted.downcast_ref::<HashJoinExec>().unwrap();
+        assert_eq!(*join.partition_mode(), PartitionMode::CollectLeft);
+        // The join reads the rows as they are, which no exchange hashes; its probe side and its
+        // output stay partitioned as they were.
+        assert!(join.left().is::<DataSourceExec>());
+        assert!(join.right().is::<RepartitionExec>());
+        assert_eq!(
+            substituted.output_partitioning(),
+            plan.output_partitioning()
+        );
+    }
+
+    #[test]
+    fn a_join_stays_partitioned_on_rows_too_many_to_collect_or_that_it_keeps() {
+        let partitioned = |join_type, collect| {
+            let (plan, copy) = building_on_a_copy(join_type);
+            let config = ConfigOptions::default();
+            let substituted = substitute(&plan, &HashSet::from([copy]), &rows(), &config, collect)
+                .unwrap()
+                .unwrap();
+            let join = substituted.downcast_ref::<HashJoinExec>().unwrap();
+            *join.partition_mode() == PartitionMode::Partitioned
+        };
+        assert!(partitioned(JoinType::Inner, false));
+        // A left-semi join returns the rows of its build side, which a collected join would
+        // return from one partition.
+        assert!(partitioned(JoinType::LeftSemi, true));
+        assert!(!partitioned(JoinType::Inner, true));
+    }
 }

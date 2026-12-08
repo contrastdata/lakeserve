@@ -1210,6 +1210,27 @@ async fn a_part_that_a_query_computes_twice_is_evaluated_once_for_both_copies() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_joins_that_build_on_a_part_collect_its_rows_and_run_on_the_workers() {
+    let servers = Servers::new(b"repeated-parts-collected", [64 << 20; 2]).await;
+    let kept = nothing();
+    // Partitioned joins that build on the copies of the sums, hashed by their keys: other files
+    // than the tests above, so that what those evaluated or let go of this one does not skip.
+    let plan = repeated_sums(&servers.scan_of(8..16));
+    let off = servers.session(&repeated_parts_options(false, "268435456"), &kept);
+    let expected = servers.executed(&off, &plan).await;
+    let on = servers.session(&repeated_parts_options(true, "268435456"), &kept);
+    let (rows, analysis) = servers.analyzed(&on, &plan, true).await;
+    assert_eq!(rows, expected);
+    // The joins collect the rows of the part, which no stage could hash for them, and run in
+    // the workers' stages rather than on the coordinator over gathered rows.
+    let ran = analysis.plan().unwrap();
+    assert_eq!(
+        crate::planner::coordinator_residue(&ran).unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_part_whose_rows_pass_the_cap_is_let_go_and_its_copies_run_as_planned() {
     use std::sync::atomic::Ordering;
     let servers = Servers::new(b"repeated-parts-cap", [64 << 20; 2]).await;
