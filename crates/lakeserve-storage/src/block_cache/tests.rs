@@ -265,6 +265,17 @@ fn page_cache_dir() -> Option<TempDir> {
         })
 }
 
+/// A directory on a file system that refuses reads without waiting, as tmpfs does, so that every
+/// read of a file in it waits: in `/dev/shm`, or `None` without one. On a disk the kernel reads
+/// ahead of the reads it gets, and a read without waiting takes what has arrived by then.
+#[cfg(target_os = "linux")]
+fn waiting_dir() -> Option<TempDir> {
+    tempfile::tempdir_in("/dev/shm").ok().filter(|dir| {
+        let probe = dir.path().join("probe");
+        fs::write(&probe, [1]).is_ok() && held(&probe, 0) == pread::Held::Unsupported
+    })
+}
+
 /// What a read without waiting gets of the byte at `offset` of the file at `path`. Asking
 /// reads the byte's pages ahead if the page cache lacks them.
 #[cfg(target_os = "linux")]
@@ -806,12 +817,7 @@ fn a_read_goes_on_from_where_the_page_cache_stops() {
 #[test]
 fn files_that_cannot_be_read_without_waiting_are_read_on_blocking_threads() {
     run(async {
-        // tmpfs refuses reads with `RWF_NOWAIT`.
-        let dir = tempfile::tempdir_in("/dev/shm").ok().filter(|dir| {
-            let probe = dir.path().join("probe");
-            fs::write(&probe, [1]).is_ok() && held(&probe, 0) == pread::Held::Unsupported
-        });
-        let Some(dir) = dir else {
+        let Some(dir) = waiting_dir() else {
             skipped("refuses reads without waiting");
             return;
         };
@@ -2491,8 +2497,8 @@ fn recovery_keeps_the_newest_file_of_a_block_and_leaves_foreign_entries() {
 #[test]
 fn reads_from_the_disk_check_the_chunks_of_found_blocks_they_read() {
     run(async {
-        let Some(dir) = page_cache_dir() else {
-            skipped("reads the page cache without waiting");
+        let Some(dir) = waiting_dir() else {
+            skipped("refuses reads without waiting");
             return;
         };
         let config = config(&dir, 64 << 20);
@@ -2509,7 +2515,6 @@ fn reads_from_the_disk_check_the_chunks_of_found_blocks_they_read() {
             cached: cached(&store.counted, &config),
             ..store
         };
-        drop_pages(&changed);
         // A piece of the first chunk reads and checks that chunk alone.
         let (requests, blocking) = (
             restarted.requests(),
@@ -2523,7 +2528,6 @@ fn reads_from_the_disk_check_the_chunks_of_found_blocks_they_read() {
             64 << 10
         );
         // A piece of the third finds it changed, and the block is fetched again.
-        drop_pages(&changed);
         let range = 2 * (64 << 10)..2 * (64 << 10) + 100;
         let read = restarted.get_range(&path, range.clone()).await.unwrap();
         assert_eq!(&read[..], &data[range.start as usize..range.end as usize]);
@@ -2572,8 +2576,8 @@ fn recovered_chunks_are_checked_when_read_from_the_disk_not_from_the_page_cache(
 #[test]
 fn reads_from_the_disk_check_chunks_across_their_bounds_and_at_the_end_of_a_block() {
     run(async {
-        let Some(dir) = page_cache_dir() else {
-            skipped("reads the page cache without waiting");
+        let Some(dir) = waiting_dir() else {
+            skipped("refuses reads without waiting");
             return;
         };
         let config = config(&dir, 64 << 20);
@@ -2593,7 +2597,6 @@ fn reads_from_the_disk_check_chunks_across_their_bounds_and_at_the_end_of_a_bloc
             cached: cached(&store.counted, &config),
             ..store
         };
-        drop_pages(&changed);
         let requests = restarted.requests();
         // A piece across the bound of two chunks reads and checks both.
         let range = BLOCK_SIZE + chunk - 10..BLOCK_SIZE + chunk + 10;
@@ -2601,7 +2604,6 @@ fn reads_from_the_disk_check_chunks_across_their_bounds_and_at_the_end_of_a_bloc
         assert_eq!(&read[..], &data[range.start as usize..range.end as usize]);
         assert_eq!(restarted.requests(), requests);
         // A piece of the last chunk, whose checksums follow it, finds it changed.
-        drop_pages(&changed);
         let range = BLOCK_SIZE + 3 * chunk + 10..size - 10;
         let read = restarted.get_range(&path, range.clone()).await.unwrap();
         assert_eq!(&read[..], &data[range.start as usize..range.end as usize]);
@@ -2613,8 +2615,8 @@ fn reads_from_the_disk_check_chunks_across_their_bounds_and_at_the_end_of_a_bloc
 #[test]
 fn a_found_block_file_without_checksums_is_fetched_again() {
     run(async {
-        let Some(dir) = page_cache_dir() else {
-            skipped("reads the page cache without waiting");
+        let Some(dir) = waiting_dir() else {
+            skipped("refuses reads without waiting");
             return;
         };
         let config = config(&dir, 64 << 20);
@@ -2630,7 +2632,6 @@ fn a_found_block_file_without_checksums_is_fetched_again() {
             cached: cached(&store.counted, &config),
             ..store
         };
-        drop_pages(&file);
         let requests = restarted.requests();
         let read = restarted.get_range(&path, 100..200).await.unwrap();
         assert_eq!(&read[..], &data[100..200]);
