@@ -468,9 +468,10 @@ pub(crate) fn sampled_join_selectivity(
 }
 
 /// The domain of correlated keys. As DataFusion does, take the most selective key, and as many
-/// values as the keys can hold together on the side where they can hold fewer: those of the
-/// combinations of a table's columns that its statistics count, or bound, if one side's keys are
-/// columns of one table, and else the product of the keys' domains.
+/// values as the keys can hold together on the side that holds the other's (see
+/// [`composite_domain`]): those of the combinations of a table's columns that its statistics
+/// count, or bound, if the side's keys are columns of one table, and else the product of the
+/// keys' domains.
 fn correlated_domain(keys: &[&(JoinKey, JoinKey)]) -> usize {
     let mut domain = keys
         .iter()
@@ -496,9 +497,50 @@ fn correlated_domain(keys: &[&(JoinKey, JoinKey)]) -> usize {
         };
         let left = composite(&keys.iter().map(|(l, _)| l).collect::<Vec<_>>());
         let right = composite(&keys.iter().map(|(_, r)| r).collect::<Vec<_>>());
-        domain = domain.max(left.min(right));
+        let distinct = keys.iter().map(|(l, r)| {
+            (
+                l.domain.map(|domain| domain.distinct),
+                r.domain.map(|domain| domain.distinct),
+            )
+        });
+        domain = domain.max(composite_domain(left, right, distinct));
     }
     domain.max(1)
+}
+
+/// The combinations of several keys that a join matches, of the `left` and `right` its two
+/// sides' keys can take, by how many distinct values each side's table holds of each key,
+/// `distinct`, if known. As System R takes the values of the side with fewer distinct values of
+/// a key to lie among the other's (Selinger et al., "Access path selection in a relational
+/// database management system", SIGMOD 1979), a side whose tables hold no fewer values of any key
+/// can hold the other's combinations, and the join matches its own: the returns of a sale hold
+/// fewer of its tickets than the sales do, and match the sales' combinations of ticket, item and
+/// customer. Where both sides can, as the referenced table of a foreign key and the referencing
+/// table hold the same values of each key, the side with fewer combinations holds them, and where
+/// neither can, the side with more.
+pub(crate) fn composite_domain(
+    left: usize,
+    right: usize,
+    distinct: impl IntoIterator<Item = (Option<usize>, Option<usize>)>,
+) -> usize {
+    let (mut left_holds, mut right_holds) = (true, true);
+    for (l, r) in distinct {
+        if let (Some(l), Some(r)) = (l, r) {
+            left_holds &= l >= r;
+            right_holds &= r >= l;
+        }
+    }
+    match (left_holds, right_holds) {
+        (true, true) => left.min(right),
+        (true, false) => left,
+        (false, true) => right,
+        (false, false) => left.max(right),
+    }
+}
+
+/// The distinct values that the table output column `index` of `plan` was read from holds.
+pub(crate) fn table_distinct(plan: &Arc<dyn ExecutionPlan>, index: usize) -> Result<Option<usize>> {
+    Ok(column_domain(plan, index)?.map(|domain| domain.distinct))
 }
 
 /// The combinations of the values of one side's keys, of at most `rows`, if they are columns of
@@ -755,6 +797,17 @@ mod tests {
         let lineitem = table("l", 600, &[20, 10]);
         let plan = join(lineitem, partsupp, &[(0, 0), (1, 1)], JoinType::Inner)?;
         assert_eq!(estimated_rows(&plan)?, Some(60));
+        Ok(())
+    }
+
+    #[test]
+    fn keys_of_a_side_holding_more_values_match_its_combinations() -> Result<()> {
+        // 1000 sales lines of 200 tickets and 50 items; 100 returns of lines of 80 of the tickets.
+        let sales = table("ss", 1000, &[200, 50]);
+        let returns = table("sr", 100, &[80, 50]);
+        let plan = join(returns, sales, &[(0, 0), (1, 1)], JoinType::Inner)?;
+        // Each return matches the line it returns.
+        assert_eq!(estimated_rows(&plan)?, Some(100));
         Ok(())
     }
 

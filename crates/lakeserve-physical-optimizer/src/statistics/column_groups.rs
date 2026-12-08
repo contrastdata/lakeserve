@@ -476,7 +476,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod plan_tests {
+pub(crate) mod plan_tests {
     use std::sync::Arc;
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -499,7 +499,7 @@ mod plan_tests {
 
     /// A scan of a table of `rows` rows whose integer columns `{name}0`, `{name}1`... have the
     /// given distinct counts, each from 1 to its count, with `groups` counted if any.
-    fn scan(
+    pub(crate) fn scan(
         name: &str,
         rows: usize,
         distinct: &[usize],
