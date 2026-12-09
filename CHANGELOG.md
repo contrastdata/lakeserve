@@ -175,6 +175,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   build side with an array rather than a hash table. From a million build rows, that array is now
   filled on several threads, as a hash table of that size already was, instead of on one core while
   the others wait. Smaller builds are filled on one thread as before.
+- `regexp_extract_all` with a constant pattern and group 0 runs on the plain `regex` engine and
+  appends its matches straight into the result when the pattern needs no fancy-regex feature
+  (lookaround, backreferences, possessive quantifiers, `\G`) and cannot match an empty string.
+  Other patterns are unchanged.
 
 ## 0.2.1 (2026-12-08)
 
