@@ -609,7 +609,7 @@ mod tests {
             })
             .collect();
         PartitionedFile::new(name, 300).with_extension(ParquetScanMetadata {
-            offset_index: false,
+            dictionaries: None,
             row_groups,
             columns: vec!["a".to_string(), "b".to_string()].into(),
         })

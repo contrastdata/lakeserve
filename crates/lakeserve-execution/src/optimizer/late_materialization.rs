@@ -723,6 +723,9 @@ const PAGE_ROWS: u64 = 20_000;
 /// a page before compression.
 const PAGE_BYTES: u64 = 1 << 20;
 
+/// The bytes that a request to the store costs as much time as reading, beyond its own.
+const REQUEST_BYTES: u64 = 64 << 10;
+
 /// The rows a top-N keeps that are worth reading late without the sizes of their columns.
 const ROWS_WITHOUT_SIZES: usize = 100;
 
@@ -730,8 +733,9 @@ const ROWS_WITHOUT_SIZES: usize = 100;
 /// that a top-N keeps only, rather than for every row in the scan it reads.
 ///
 /// The scan reads the columns of each row group it reads; the fetch reads, for each row, the
-/// page of each column that holds it, or the column's whole chunk in a file without an offset
-/// index, at most each once. Late reading is worth it where it reads a fraction
+/// page of each column that holds it and the column's dictionary in the row group, or the
+/// column's whole chunk in a file without an offset index, at most each once, and pays a
+/// request for each ([`REQUEST_BYTES`]). Late reading is worth it where it reads a fraction
 /// ([`FETCH_SHARE`]) of the scan's bytes of the columns, and saves a round trip's worth of
 /// them at least (`min_bytes`). A scan whose files planning did not size reads its columns
 /// late for few rows ([`ROWS_WITHOUT_SIZES`]).
@@ -748,11 +752,11 @@ fn worth_fetching(
     min_bytes: u64,
 ) -> bool {
     let candidates = key.and_then(|key| candidate_files(file_scan, &key));
-    // The bytes of the columns in the row groups the scan holds, and in those that it reads,
-    // and the units of them that a read of one row reads.
-    let mut scanned = 0u64;
-    let mut read = 0u64;
-    let mut units = 0u64;
+    // The bytes of the columns in the row groups the scan holds, and in those that it reads;
+    // the row groups, the bytes of their dictionaries, and the units that a read of one row
+    // reads of each column besides: a page, or the whole chunk without an offset index.
+    let (mut scanned, mut read) = (0u64, 0u64);
+    let (mut groups, mut dictionaries, mut units) = (0u64, 0u64, 0u64);
     for group in &file_scan.file_groups {
         for (position, file) in group.iter().enumerate() {
             let Some(metadata) = file.extensions.get::<ParquetScanMetadata>() else {
@@ -777,21 +781,33 @@ fn worth_fetching(
                 if reads {
                     read += bytes;
                 }
-                units += match metadata.offset_index {
-                    true => group
-                        .num_rows
-                        .div_ceil(PAGE_ROWS)
-                        .max(bytes.div_ceil(PAGE_BYTES * names.len().max(1) as u64))
-                        .max(1),
-                    false => 1,
+                groups += 1;
+                units += match metadata.dictionary_bytes(index, names) {
+                    Some(dictionary) => {
+                        dictionaries += dictionary;
+                        let pages = bytes.saturating_sub(dictionary);
+                        group
+                            .num_rows
+                            .div_ceil(PAGE_ROWS)
+                            .max(pages.div_ceil(PAGE_BYTES * names.len().max(1) as u64))
+                            .max(1)
+                    }
+                    None => 1,
                 };
             }
         }
     }
-    // The rows kept, at worst each in a unit of its own.
-    let fetched = match units {
-        0 => 0,
-        units => scanned / units * (rows as u64).min(units),
+    // The rows kept, at worst each in a row group and a unit of its own: the dictionaries of
+    // the row groups, the units, and a request for each column of each.
+    let rows = rows as u64;
+    let fetched = match (groups, units) {
+        (0, _) | (_, 0) => 0,
+        (groups, units) => {
+            let pages = scanned - dictionaries;
+            dictionaries / groups * rows.min(groups)
+                + pages / units * rows.min(units)
+                + REQUEST_BYTES * names.len() as u64 * rows.min(units)
+        }
     };
     read >= min_bytes && fetched.saturating_mul(FETCH_SHARE) <= read
 }

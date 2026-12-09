@@ -721,7 +721,7 @@ async fn a_prepared_join_advertises_its_resident_table_using_the_coordinators_ke
     let mut file = PartitionedFile::new(file_path(0), size);
     file.object_meta.e_tag = Some("test-file-0".into());
     let file = file.with_extension(ParquetScanMetadata {
-        offset_index: false,
+        dictionaries: None,
         row_groups: vec![ParquetRowGroup {
             offset: 4,
             compressed_size: size,

@@ -271,7 +271,7 @@ fn narrow_balanced_ranges_keep_their_scan_parallelism() {
         FileGroup::new(vec![
             file("a")
                 .with_extension(ParquetScanMetadata {
-                    offset_index: false,
+                    dictionaries: None,
                     row_groups: vec![],
                     columns: vec![].into(),
                 })
