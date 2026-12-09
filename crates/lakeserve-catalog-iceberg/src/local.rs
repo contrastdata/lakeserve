@@ -187,15 +187,14 @@ impl IcebergLocalCatalogProvider {
         write: impl Future<Output = CatalogResult<T>> + Send + 'static,
     ) -> CatalogResult<T> {
         let root = self.writable_root()?;
-        let locks = root.join(".lakeserve-locks");
-        let gate = lock_file(&locks, ".warehouse", table.is_none()).await?;
+        let gate = lock_file(&root, ".lakeserve-warehouse.lock", table.is_none()).await?;
         let writer = match table {
             Some(url) => {
                 let path = file_url_to_local_path(url)?;
                 let relative = path
-                    .strip_prefix(root)
+                    .strip_prefix(&root)
                     .map_err(|e| CatalogError::Internal(e.to_string()))?;
-                Some(lock_file(&locks.join(relative), ".table", true).await?)
+                Some(lock_file(&root, &table_lock_name(relative), true).await?)
             }
             None => None,
         };
@@ -1263,6 +1262,17 @@ fn local_path(url: &Url) -> CatalogResult<Option<std::path::PathBuf>> {
     file_url_to_local_path(url)
         .map(Some)
         .map_err(|e| CatalogError::InvalidArgument(format!("{url} is not a local path: {e}")))
+}
+
+fn table_lock_name(relative: &std::path::Path) -> String {
+    let hash = relative
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        });
+    format!(".lakeserve-table-{hash:016x}.lock")
 }
 
 async fn lock_file(

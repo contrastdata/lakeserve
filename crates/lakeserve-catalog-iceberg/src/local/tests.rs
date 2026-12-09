@@ -674,6 +674,14 @@ async fn namespaces_and_tables_are_directories() {
         .create_table(&namespace(&["a"]), "t", create_options(vec![]))
         .await
         .unwrap();
+    let mut directories: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.file_name())
+        .collect();
+    directories.sort();
+    assert_eq!(directories, [".hidden", "a", "c", "spark_made"]);
     let names = |databases: Vec<DatabaseStatus>| {
         let mut names = databases
             .into_iter()
@@ -992,8 +1000,11 @@ async fn a_commit_whose_base_was_cleaned_up_after_a_later_commit_stands() {
     let updates = set_property("k", "b");
     let (committed, ()) = tokio::join!(catalog.commit(&db, "t", base, &[], &updates), async {
         barrier.wait().await;
-        let competing =
-            std::fs::File::open(dir.path().join(".lakeserve-locks/db/t/.table")).unwrap();
+        let competing = std::fs::File::open(
+            dir.path()
+                .join(table_lock_name(std::path::Path::new("db/t"))),
+        )
+        .unwrap();
         assert!(matches!(
             competing.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)

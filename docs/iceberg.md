@@ -502,7 +502,8 @@ In a REST or Glue catalog:
 
 Lakeserve writers that use the same local warehouse lock each table across processes while
 checking its UUID and version, publishing metadata and removing old versions. A drop takes
-the same lock; a process exit releases it. Leave `<warehouse>/.lakeserve-locks` in place.
+the same lock; a process exit releases it. Leave the `.lakeserve-*.lock` files in the warehouse
+root in place.
 Spark's `HadoopCatalog` can still read the table directories. Do not write directly to those
 directories or from a catalog that does not take the same locks.
 
