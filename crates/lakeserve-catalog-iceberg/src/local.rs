@@ -209,7 +209,13 @@ impl IcebergLocalCatalogProvider {
         table: Option<&Url>,
         write: impl Future<Output = CatalogResult<T>> + Send + 'static,
     ) -> CatalogResult<T> {
-        let locks = self.publication_locks(table).await?;
+        Self::run_locked(self.publication_locks(table).await?, write).await
+    }
+
+    async fn run_locked<T: Send + 'static>(
+        locks: (std::fs::File, Option<std::fs::File>),
+        write: impl Future<Output = CatalogResult<T>> + Send + 'static,
+    ) -> CatalogResult<T> {
         tokio::spawn(publication::inheriting(async move {
             let _locks = locks;
             write.await
@@ -312,28 +318,8 @@ impl IcebergLocalCatalogProvider {
             barrier.wait().await;
         }
         let table_url = self.table_url(database, table)?;
-        let catalog = self.clone();
-        let (database, table) = (database.clone(), table.to_string());
-        let (requirements, updates) = (requirements.to_vec(), updates.to_vec());
-        self.locked(Some(&table_url), async move {
-            catalog
-                .publish(&database, &table, base, &requirements, &updates, deadline)
-                .await
-        })
-        .await
-    }
-
-    async fn publish(
-        &self,
-        database: &Namespace,
-        table: &str,
-        base: Option<(String, Arc<TableMetadata>)>,
-        requirements: &[TableRequirement],
-        updates: &[TableUpdate],
-        deadline: Option<PublishDeadline>,
-    ) -> CatalogResult<r#gen::LoadTableResult> {
+        let locks = self.publication_locks(Some(&table_url)).await?;
         let display = display_table(database, table);
-        let table_url = self.table_url(database, table)?;
         let current = self.read_head(&table_url).await?;
         match (&base, &current) {
             (Some(_), None) => return Err(CatalogError::NotFound(CatalogObject::Table, display)),
@@ -390,61 +376,61 @@ impl IcebergLocalCatalogProvider {
         let file =
             MetadataFileCommit::prepare(&table_url, &metadata, next, MetadataFileStyle::Versioned)?;
         let store_context = StoreContext::new(Arc::clone(&store), &table_url)?;
-        #[cfg(test)]
-        if let Some((true, barrier)) = &self.pause_publication {
-            barrier.wait().await;
-            barrier.wait().await;
-        }
-        if let Some(deadline) = deadline {
-            deadline
-                .check()
-                .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
-            publication::submitting()?;
-        }
-        match file.write(&store_context).await {
-            Ok(MetadataWriteOutcome::Written) => {}
-            Ok(MetadataWriteOutcome::Conflict) => {
-                return Err(CatalogError::Conflict(format!(
-                    "another commit wrote version {next} of {display} first"
-                )));
+        let key = Self::table_key(database, table);
+        let catalog = self.clone();
+        Self::run_locked(locks, async move {
+            #[cfg(test)]
+            if let Some((true, barrier)) = &catalog.pause_publication {
+                barrier.wait().await;
+                barrier.wait().await;
             }
-            Err(e) => {
-                return Err(CatalogError::CommitStateUnknown(
-                    format!(
-                        "writing version {next} of {display} failed, and the commit may have succeeded: {e}. Check the table state before retrying"
-                    )
-                    .into(),
-                ));
+            if let Some(deadline) = deadline {
+                deadline
+                    .check()
+                    .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
+                publication::submitting()?;
             }
-        }
-        file.write_hint(&store_context).await;
-        delete_removed_metadata_files(&store, &metadata, &removed_metadata_log).await;
-        let location = file.location().to_string();
-        let tag = match store
-            .head(&Path::from(metadata_location_to_object_path_string(
-                &location,
-            )?))
-            .await
-        {
-            Ok(object) => Some(object_tag(&object)),
-            Err(e) => {
-                log::debug!("cannot read the version of {location}: {e}");
-                None
+            match file.write(&store_context).await {
+                Ok(MetadataWriteOutcome::Written) => {}
+                Ok(MetadataWriteOutcome::Conflict) => {
+                    return Err(CatalogError::Conflict(format!(
+                        "another commit wrote version {next} of {display} first"
+                    )));
+                }
+                Err(e) => {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "writing version {next} of {display} failed, and the commit may have succeeded: {e}. Check the table state before retrying"
+                        )
+                        .into(),
+                    ));
+                }
             }
-        };
-        let result = load_table_result(&location, &metadata)?;
-        self.files.cache.insert_table_metadata(
-            location.clone(),
-            Arc::new(metadata),
-            file.json_bytes(),
-        );
-        self.table_states.committed(
-            &Self::table_key(database, table),
-            &location,
-            &result.metadata,
-            tag,
-        );
-        Ok(result)
+            file.write_hint(&store_context).await;
+            delete_removed_metadata_files(&store, &metadata, &removed_metadata_log).await;
+            let location = file.location().to_string();
+            let tag = match store
+                .head(&Path::from(metadata_location_to_object_path_string(
+                    &location,
+                )?))
+                .await
+            {
+                Ok(object) => Some(object_tag(&object)),
+                Err(e) => {
+                    log::debug!("cannot read the version of {location}: {e}");
+                    None
+                }
+            };
+            let result = load_table_result(&location, &metadata)?;
+            catalog.files.cache.insert_table_metadata(
+                location.clone(),
+                Arc::new(metadata),
+                file.json_bytes(),
+            );
+            catalog.table_states.committed(&key, &location, &result.metadata, tag);
+            Ok(result)
+        })
+        .await
     }
 
     async fn read_head(&self, url: &Url) -> CatalogResult<Option<(String, Arc<TableMetadata>)>> {
