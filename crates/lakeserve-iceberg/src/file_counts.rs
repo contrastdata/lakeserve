@@ -255,8 +255,8 @@ fn ancestors(metadata: &TableMetadata, snapshot_id: i64) -> impl Iterator<Item =
         next = metadata
             .snapshots
             .iter()
-            .find(|snapshot| snapshot.snapshot_id() == id)
-            .and_then(|snapshot| snapshot.parent_snapshot_id());
+            .find(|snapshot| snapshot.snapshot_id() == id)?
+            .parent_snapshot_id();
         Some(id)
     })
 }

@@ -11,6 +11,12 @@ fn metadata() -> serde_json::Result<TableMetadata> {
 }
 
 #[test]
+fn expired_parent_requires_a_full_reload() -> serde_json::Result<()> {
+    assert_eq!(new_snapshots(&metadata()?, Some(1)), None);
+    Ok(())
+}
+
+#[test]
 fn records_do_not_require_optional_snapshot_totals() -> Result<(), Box<dyn std::error::Error>> {
     let mut counts = TableFileCounts::default();
     counts.partitions.insert(
