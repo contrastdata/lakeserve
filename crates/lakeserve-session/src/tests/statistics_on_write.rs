@@ -121,7 +121,6 @@ async fn maintenance_does_not_treat_missing_change_counts_as_complete_statistics
     tables.sql(COMPUTE).await?;
     tables.sql("DELETE FROM t WHERE id = 2").await?;
 
-    // Iceberg writers need not publish row counts for a delete.
     let path = metadata_path(&tables, "t")?;
     let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     let head = json["current-snapshot-id"].clone();
@@ -203,7 +202,6 @@ async fn maintenance_sketches_only_the_files_appended_since_complete_statistics(
     );
     assert_matches_full_statistics(&tables).await?;
 
-    // Keep the deleted snapshot on a branch while main forks from the original base.
     tables.sql("ALTER TABLE t CREATE BRANCH audit").await?;
     let original = base.current_snapshot_id.ok_or("no base")?;
     tables.sql(&format!(
@@ -219,6 +217,10 @@ async fn maintenance_sketches_only_the_files_appended_since_complete_statistics(
         .sql("ALTER TABLE t ALTER COLUMN p TYPE BIGINT")
         .await?;
     tables.sql("INSERT INTO t VALUES (8, 1)").await?;
+    tables.sql(COMPUTE).await?;
+    assert_matches_full_statistics(&tables).await?;
+    tables.sql("INSERT OVERWRITE t VALUES (9, 1)").await?;
+    tables.sql("INSERT INTO t VALUES (10, 2)").await?;
     tables.sql(COMPUTE).await?;
     assert_matches_full_statistics(&tables).await?;
     Ok(())
