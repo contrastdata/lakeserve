@@ -804,3 +804,24 @@ fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
         })
     });
 }
+
+#[test]
+fn ingest_requests_share_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = (*config(dir.path(), Duration::from_millis(50), 256 << 20)).clone();
+    config.spark.max_sessions = 4;
+    let config = Arc::new(config);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client.batch_execute("CREATE TABLE t (id BIGINT)").await.unwrap();
+            for id in 0..20 {
+                let body = format!("{{\"id\": {id}}}\n");
+                let (status, answer) = ingest(at.http, "t", &[NDJSON], body.as_bytes()).await;
+                assert_eq!(status, 200, "{answer}");
+                assert!(answer.get("session").is_none(), "{answer}");
+            }
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "20");
+        })
+    });
+}

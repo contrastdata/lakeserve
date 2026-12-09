@@ -3,7 +3,7 @@
 //! VALUES. The body is newline-delimited JSON objects, or an Arrow IPC stream with the content
 //! type `application/vnd.apache.arrow.stream`, either of them gzip-compressed with
 //! `Content-Encoding: gzip`. The answer comes once the rows are committed:
-//! `{"session": ..., "table": ..., "rows": N, "snapshot_id": S}`.
+//! `{"table": ..., "rows": N, "snapshot_id": S}`.
 //!
 //! Errors have the shape of `/v1/query`'s: 400 for a body or rows that do not fit the table, 404
 //! for a table that does not exist, 413 for a body over `insert.buffer_size`, 415 for a body in
@@ -29,9 +29,8 @@ use lakeserve_plan::resolve_logical_plan;
 use lakeserve_plan::resolver::PlanResolver;
 use serde_json::json;
 use tonic::Status;
-use uuid::Uuid;
 
-use super::{USER_ID, error, failed, json_response};
+use super::{error, failed, json_response};
 use crate::error::{SparkError, SparkResult};
 use crate::insert::{AsyncInserts, buffered_rows, run_as_work, table_work};
 use crate::server::SparkConnectServer;
@@ -46,6 +45,12 @@ const NDJSON: [&str; 3] = [
 ];
 const JSON_BATCH_ROWS: usize = 8192;
 
+/// The session that every request runs in, with the default settings. It belongs to a user of its
+/// own, which no client is, and all requests share it rather than each holding one of the
+/// server's sessions.
+const SESSION: &str = "00000000-0000-4000-8000-0000000016e5";
+const SESSION_USER: &str = "lakeserve-ingest";
+
 pub(super) async fn ingest(
     server: &SparkConnectServer,
     request: Request<Incoming>,
@@ -58,22 +63,20 @@ pub(super) async fn ingest(
         Ok(body) => body,
         Err(message) => return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, None, &message),
     };
-    let session = Uuid::new_v4().to_string();
-    match append(server, &session, &table, body, request.into_body()).await {
+    match append(server, &table, body, request.into_body()).await {
         Ok((rows, snapshot_id)) => json_response(
             StatusCode::OK,
             json!({
-                "session": session,
                 "table": table.join("."),
                 "rows": rows,
                 "snapshot_id": snapshot_id,
             }),
         ),
         Err(Refused::Status(status)) if is_not_found(&status) => {
-            error(StatusCode::NOT_FOUND, Some(&session), status.message())
+            error(StatusCode::NOT_FOUND, None, status.message())
         }
-        Err(Refused::Status(status)) => failed(&status, &session),
-        Err(Refused::Request(code, message)) => error(code, Some(&session), &message),
+        Err(Refused::Status(status)) => failed(&status, None),
+        Err(Refused::Request(code, message)) => error(code, None, &message),
     }
 }
 
@@ -101,15 +104,14 @@ fn bad(message: impl std::fmt::Display) -> Refused {
 
 async fn append(
     server: &SparkConnectServer,
-    session: &str,
     table: &[String],
     body: Body,
     incoming: Incoming,
 ) -> Result<(u64, Option<i64>), Refused> {
     let (ctx, _metadata, execution) = server
         .start_execution(
-            session.to_string(),
-            USER_ID.to_string(),
+            SESSION.to_string(),
+            SESSION_USER.to_string(),
             None,
             vec![],
             false,

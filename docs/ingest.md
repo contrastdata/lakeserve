@@ -48,14 +48,16 @@ after the delay it is given:
 | Cause | Spark Connect | PostgreSQL | HTTP |
 |---|---|---|---|
 | The rows waiting over all tables would exceed `insert.buffer_size` (256 MiB) | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
-| The table is [maintained](iceberg.md) and one of its partitions has more small files than `lakeserve.maintenance.reject-inserts-files` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
+| The table is [maintained](maintenance.md) and one of its partitions has more small files than `lakeserve.maintenance.reject-inserts-files` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | The server is stopping | `UNAVAILABLE` | `53300` | `503` |
 
 Before a maintained table reaches that point, from `lakeserve.maintenance.slow-inserts-files`
 small files in a partition, its commits are spaced further apart, by up to
 `lakeserve.maintenance.slow-inserts-max-delay-ms`, so that more rows go into each file. Tables
-without `lakeserve.maintenance.enabled = true` are never pushed back on. The counts come from the
-table's metadata, which the server reads before each commit to the table.
+without `lakeserve.maintenance.enabled = true` are never pushed back on; `lakeserve start` sets it
+on the tables it creates. The counts come from the table's metadata, which the server reads
+before each commit to the table, and are the same counts that
+[background maintenance](maintenance.md) plans from.
 
 ## Failures and restarts
 
@@ -87,7 +89,7 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 ```
 
 ```json
-{"session":"6c0d...","table":"default.events","rows":2,"snapshot_id":4711093384235525831}
+{"table":"default.events","rows":2,"snapshot_id":4711093384235525831}
 ```
 
 - `table` names the table as SQL does, `catalog.database.table` or shorter; a part with dots or
@@ -112,8 +114,10 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 | `415` | The body's `Content-Type` or `Content-Encoding` is not one of those above. |
 | `503` | The insert was refused (see [above](#when-an-insert-is-refused)), or admission refused the request. The response has `retry_after_ms` and `Retry-After`. |
 
-Other errors have the shape of [`POST /v1/query`](http-api.md#status-codes)'s. The request passes
-the same host, origin and password checks.
+Other errors have the shape of [`POST /v1/query`](http-api.md#status-codes)'s, with `session`
+`null`: all requests run in one session of the server's own, with the default settings, which
+counts once against `spark.max_sessions`. The request passes the same host, origin and
+password checks.
 
 ## Settings and metrics
 
