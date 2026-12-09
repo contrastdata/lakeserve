@@ -59,10 +59,15 @@ struct Server {
 
 impl Server {
     async fn new(statistics_on_write: bool) -> Self {
+        Self::with_limit(statistics_on_write, 1024).await
+    }
+
+    async fn with_limit(statistics_on_write: bool, max_sessions: usize) -> Self {
         let dir = TempDir::new().unwrap();
         let warehouse = dir.path().join("warehouse");
         std::fs::create_dir_all(warehouse.join("default")).unwrap();
         let mut config = AppConfig::load(None).unwrap();
+        config.spark.max_sessions = max_sessions;
         config.catalog.default_catalog = Some("local".to_string());
         config.catalog.list = vec![CatalogType::IcebergLocal {
             name: "local".to_string(),
@@ -358,6 +363,17 @@ async fn a_new_table_is_marked_compacted_and_reported() {
 
     service.shutdown().await;
     server.no_stray_files("t").await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_does_not_consume_the_only_client_session() {
+    let server = Server::with_limit(false, 1).await;
+    let sessions = ServerSessions::new(server.sessions.clone());
+    lakeserve_maintenance_service::Sessions::session(&sessions)
+        .await
+        .unwrap();
+    server.sql("SELECT 1").await;
     server.stop().await;
 }
 

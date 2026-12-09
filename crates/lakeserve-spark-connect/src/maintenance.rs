@@ -54,7 +54,7 @@ pub struct ServerSessions {
 impl ServerSessions {
     pub fn new(sessions: SessionManager) -> Self {
         Self {
-            sessions,
+            sessions: sessions.for_server_sessions(),
             held: Mutex::new(None),
         }
     }
