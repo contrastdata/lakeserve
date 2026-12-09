@@ -24,6 +24,7 @@ use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::insert::{AsyncInserts, buffer_options};
+use lakeserve_spark_connect::local::LocalServer;
 use lakeserve_spark_connect::server::SparkConnectServer;
 use lakeserve_spark_connect::spark::connect::execute_plan_response::{
     ResponseType, SqlCommandResult,
@@ -86,6 +87,48 @@ fn admit_all() -> AdmissionControl {
     Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) }))
 }
 
+fn services(config: &AppConfig) -> (ServerServices, Arc<AsyncInserts>) {
+    let resources = ServerResources::default();
+    let inserts = AsyncInserts::new(
+        buffer_options(&config.insert),
+        &resources.memory_pool,
+        admit_all(),
+    );
+    let services = ServerServices {
+        runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
+        resources,
+        job_runners: Box::new(LocalJobs),
+        admission: admit_all(),
+        queries: Arc::default(),
+        password: None,
+        inserts: Some(Arc::clone(&inserts)),
+        maintenance: Arc::default(),
+    };
+    (services, inserts)
+}
+
+#[test]
+fn local_sql_buffers_eligible_inserts_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 256 << 20);
+    run(&config, || async {
+        let (services, inserts) = services(&config);
+        let server = LocalServer::try_new(Arc::clone(&config), services).unwrap();
+        for sql in [
+            "CREATE TABLE t (id BIGINT)",
+            "INSERT INTO t VALUES (1), (2)",
+            "SET lakeserve.async_insert = false",
+            "INSERT INTO t VALUES (3)",
+        ] {
+            server.run(sql.to_string(), |_| Ok(())).await.unwrap();
+        }
+        server.shutdown().await.unwrap();
+        let stats = inserts.stats();
+        assert_eq!((stats.statements, stats.rows, stats.commits), (1, 2, 1));
+        assert_eq!(stats.tables, 0);
+    });
+}
+
 /// Serves Spark Connect, PostgreSQL and HTTP with a buffer of inserts, runs `test` with their
 /// addresses and returns once the server has stopped.
 async fn with_server<F, Fut>(config: Arc<AppConfig>, test: F)
@@ -103,6 +146,17 @@ where
     F: FnOnce(Addresses, Arc<FileCounts>, Arc<AsyncInserts>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    with_server_inspecting(config, |at, server, inserts| {
+        test(at, Arc::clone(server.file_counts()), inserts)
+    })
+    .await;
+}
+
+async fn with_server_inspecting<F, Fut>(config: Arc<AppConfig>, test: F)
+where
+    F: FnOnce(Addresses, Arc<SparkConnectServer>, Arc<AsyncInserts>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -111,23 +165,8 @@ where
         pg: pg_listener.local_addr().unwrap(),
         http: http_listener.local_addr().unwrap(),
     };
-    let resources = ServerResources::default();
-    let inserts = AsyncInserts::new(
-        buffer_options(&config.insert),
-        &resources.memory_pool,
-        admit_all(),
-    );
+    let (services, inserts) = services(&config);
     let stopped = Arc::downgrade(&inserts);
-    let services = ServerServices {
-        runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
-        resources,
-        job_runners: Box::new(LocalJobs),
-        admission: admit_all(),
-        queries: Arc::default(),
-        password: None,
-        inserts: Some(Arc::clone(&inserts)),
-        maintenance: Arc::default(),
-    };
     let http = HttpEndpoint {
         listener: http_listener,
         allowed_hosts: AllowedHosts::default(),
@@ -137,13 +176,13 @@ where
     let pg = endpoint(pg_listener, PgEndpoint::default());
     let pg: Endpoint = Box::new(
         move |server: Arc<SparkConnectServer>, authenticator, shutdown| {
-            let _ = server_tx.send(Arc::clone(server.file_counts()));
+            let _ = server_tx.send(Arc::clone(&server));
             pg(server, authenticator, shutdown)
         },
     );
     let test = async move {
-        let file_counts = server_rx.await.unwrap();
-        tokio::time::timeout(TIMEOUT, test(addresses, file_counts, inserts))
+        let server = server_rx.await.unwrap();
+        tokio::time::timeout(TIMEOUT, test(addresses, server, inserts))
             .await
             .expect("the test timed out");
     };
@@ -365,6 +404,52 @@ fn values(from: usize, rows: usize) -> String {
 }
 
 #[test]
+fn large_values_planning_is_charged_before_execution_on_every_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(3), 256 << 20);
+    lakeserve_execution::admission::CpuSlotsConfig::default().install(4);
+    run(&config, || {
+        with_server_inspecting(Arc::clone(&config), |at, server, _| async move {
+            let sql = format!("INSERT INTO missing VALUES ('{}", "x".repeat(128 << 10));
+            let client = connect(at.pg).await;
+            let work = server
+                .plan_request(sql.len(), async {
+                    Arc::clone(lakeserve_memory::current().unwrap().slots())
+                })
+                .await;
+            let before = work.ran();
+            assert_eq!(value(&client, "SELECT 1").await, "1");
+            assert_eq!(work.ran(), before, "small queries bypass the planning slot");
+            assert!(client.simple_query(&sql).await.is_err());
+            assert!(work.ran() > before, "PostgreSQL simple query");
+            let before = work.ran();
+            assert!(client.prepare(&sql).await.is_err());
+            assert!(work.ran() > before, "PostgreSQL extended query");
+            let before = work.ran();
+            assert!(
+                spark_sql(at.spark, &uuid::Uuid::new_v4().to_string(), &sql)
+                    .await
+                    .is_err()
+            );
+            assert!(work.ran() > before, "Spark Connect SQL command");
+            let body = serde_json::json!({"sql": sql}).to_string();
+            let mut http = TcpStream::connect(at.http).await.unwrap();
+            let request = format!(
+                "POST /v1/query HTTP/1.1\r\nhost: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                at.http,
+                body.len()
+            );
+            let before = work.ran();
+            http.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            http.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(work.ran() > before, "HTTP SQL");
+        })
+    });
+}
+
+#[test]
 fn inserts_from_every_client_land_in_one_commit() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(3), 256 << 20);
@@ -559,6 +644,70 @@ fn two_servers_append_to_one_table() {
                 }
             })
             .await;
+        })
+    });
+}
+
+#[test]
+fn two_oversized_inserts_and_a_buffered_insert_rebase_without_losing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 8 << 10);
+    run(&config, || {
+        with_server_inspecting(Arc::clone(&config), |at, server, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id INT, v TEXT) USING iceberg PARTITIONED BY (id)")
+                .await
+                .unwrap();
+            let table = dir.path().join("warehouse/default/t");
+            let url = lakeserve_iceberg::IcebergLakeSource::parse_table_url(vec![
+                table.to_str().unwrap().to_string(),
+            ])
+            .await
+            .unwrap();
+            let ctx = server
+                .session_manager()
+                .get_or_create_session_context(uuid::Uuid::new_v4().to_string(), "test".into())
+                .await
+                .unwrap();
+            let turn = lakeserve_iceberg::operations::commit_retry::commit_turn(
+                ctx.state().config(),
+                url.as_str(),
+            )
+            .await
+            .unwrap();
+            let mut writes = Vec::new();
+            for (id, size) in [(1, 10), (2, 32768), (3, 49152)] {
+                let pg = connect(at.pg).await;
+                let sql = format!("INSERT INTO t VALUES ({id}, '{}')", "v".repeat(size));
+                let write = tokio::spawn(async move { affected(&pg, &sql).await });
+                let partition = table.join(format!("data/id={id}"));
+                while !std::fs::read_dir(&partition).is_ok_and(|files| {
+                    files
+                        .flatten()
+                        .any(|f| f.path().extension().is_some_and(|e| e == "parquet"))
+                }) {
+                    if write.is_finished() {
+                        panic!("insert returned before its commit turn: {:?}", write.await);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                writes.push(write);
+            }
+            assert!(snapshots(dir.path(), "t").is_empty());
+            drop(turn);
+            for write in writes {
+                assert_eq!(write.await.unwrap().unwrap(), 1);
+            }
+            assert_eq!(inserts.stats().statements, 1);
+            assert_eq!(snapshots(dir.path(), "t").len(), 3);
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "3");
+            for (id, size) in [(1, 10), (2, 32768), (3, 49152)] {
+                assert_eq!(
+                    value(&client, &format!("SELECT length(v) FROM t WHERE id = {id}")).await,
+                    size.to_string()
+                );
+            }
         })
     });
 }

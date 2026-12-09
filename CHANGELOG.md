@@ -25,8 +25,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   answered only once its rows are committed, with its own row count, and fails alone if its own
   rows do not fit the table. A burst of small inserts makes few snapshots and files instead of one
   per statement; a lone insert after another into the same table may wait up to the interval.
-  Turn it off per session with `SET lakeserve.async_insert = false`. See
-  [inserting rows](docs/ingest.md).
+  This applies to `lakeserve local` too. Turn it off per session with
+  `SET lakeserve.async_insert = false`. See [inserting rows](docs/ingest.md).
 - Every query, interactive as well as background, waits for the memory its plan needs before it
   starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
   workers alike. Most interactive plans need little and start at once. With
@@ -66,6 +66,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
+  including compressed record and dictionary batches. An oversized stream gets HTTP 413.
+- MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
+  for operators that change which rows are returned.
+- Large SQL requests, including `INSERT ... VALUES`, now share CPU slots while being parsed and
+  planned. Small requests still bypass the planning gate.
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on while it still read its build side, as when it ran out of memory or held more keys than the
   filter may, waited until the worker read its partitions to their end: they now learn it at once.

@@ -55,7 +55,7 @@ use crate::session::SparkSession;
 const USER_ID: &str = "lakeserve-insert";
 
 /// Work below this many bytes runs where it is, as it costs less than handing it over.
-pub(crate) const SMALL_WORK: usize = 64 << 10;
+pub const SMALL_WORK: usize = 64 << 10;
 
 /// How a server of `config` buffers its inserts.
 pub fn buffer_options(config: &InsertConfig) -> BufferOptions {
@@ -168,8 +168,13 @@ pub(crate) async fn buffered(
     let output = prepared.output;
     let schema = output.schema();
     let ctx = ctx.clone();
+    let table_query = lakeserve_memory::current().map(|_| prepared.work.query());
     let answer = async move {
-        let (rows, _) = prepared.run(&ctx, execution).await?;
+        let fit = prepared.run(&ctx, execution);
+        let (rows, _) = match table_query {
+            Some(query) => Tracked::gated(fit, query).await?,
+            None => fit.await?,
+        };
         let rows = i64::try_from(rows).unwrap_or(i64::MAX);
         match output {
             CommandOutput::Empty => output.batch(&[]),

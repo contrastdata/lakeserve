@@ -191,6 +191,22 @@ async fn an_idle_table_commits_at_once_and_rows_during_a_commit_go_into_the_next
 }
 
 #[tokio::test(start_paused = true)]
+async fn consecutive_inserts_from_one_client_respect_the_minimum_interval() {
+    let fake = Fake::new();
+    let options = options();
+    let interval = options.interval;
+    let buffer = buffer(&fake, options);
+    let table = key("t");
+    for _ in 0..2 {
+        buffer.insert(&table, rows(1), 1).await.unwrap();
+    }
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].started, seen[0].ended + interval);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn commits_to_a_table_never_overlap_and_a_statement_is_never_split() {
     let fake = Fake::new();
     let buffer = buffer(&fake, options());
