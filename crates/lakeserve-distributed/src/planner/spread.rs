@@ -22,8 +22,8 @@
 //!   workers finishes with its slowest task, so it pays the longest of their waits, which exceeds
 //!   the average wait the more workers it waits on (fork-join queueing; Dean and Barroso, "The
 //!   Tail at Scale"). Each way is costed as the expected time of its slowest task, from the waits
-//!   the latest small tasks on each worker met beyond their estimated time on an idle worker,
-//!   scaled by the tasks each worker runs now over those it ran on average (Little's law over the
+//!   the latest small tasks on each worker met beyond their estimated time on an idle worker, as
+//!   far as the tasks that ran beside them explain (a task alone waited for nothing), scaled by the tasks each worker runs now over those it ran on average (Little's law over the
 //!   same task times), plus the core time it takes from the tasks running there: to first order,
 //!   processor sharing delays each of them by that much. An
 //!   idle cluster spreads work wherever that is faster; a busy one keeps small work whole, where

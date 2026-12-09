@@ -514,7 +514,7 @@ impl ExecutionPlan for GatherExec {
             )
             .ok_or_else(|| worker_lost(format!("no worker is left for {}", self.query.id)))?;
         task.record_reads(&self.query.cluster, &worker);
-        let timer = self.query.cluster.task_times().start(&worker);
+        let timer = self.query.cluster.start_task(&worker);
         let stream = TaskStream {
             query: Arc::clone(&self.query),
             tasks: Arc::clone(&self.tasks),
@@ -592,7 +592,8 @@ impl TaskStream {
         if batch.is_none()
             && let Some(timer) = self.timer.take()
         {
-            timer.finish(self.tasks.get(self.index).and_then(|task| task.expected));
+            let expected = self.tasks.get(self.index).and_then(|task| task.expected);
+            self.query.cluster.finish_task(timer, expected);
         }
         match &batch {
             Some(Ok(batch)) => {
@@ -752,7 +753,7 @@ impl TaskStream {
             output.reset();
         }
         self.running = Some(running);
-        self.timer = Some(self.query.cluster.task_times().start(&next));
+        self.timer = Some(self.query.cluster.start_task(&next));
         self.worker = next;
         self.attempt += 1;
         Ok(())

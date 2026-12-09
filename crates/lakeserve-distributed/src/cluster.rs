@@ -24,7 +24,7 @@ use crate::options::{OptionChanges, changed_options, default_entries};
 use crate::placements::Placements;
 use crate::reports::Reports;
 use crate::shedding::{Shares, Shedding};
-use crate::task_times::{Recent, TaskTimes};
+use crate::task_times::{Recent, TaskTimer, TaskTimes};
 
 /// The coordinator's handle on the cluster; cheap to clone.
 #[derive(Clone)]
@@ -172,9 +172,32 @@ impl Cluster {
         &self.0.locality
     }
 
-    /// How long the tasks of this coordinator took on each worker.
-    pub(crate) fn task_times(&self) -> &Arc<TaskTimes> {
-        &self.0.task_times
+    /// Counts a task as running on `worker` until the returned timer finishes or drops.
+    pub(crate) fn start_task(&self, worker: &str) -> TaskTimer {
+        self.0.task_times.start(worker, self.others_running(worker))
+    }
+
+    /// Records that the task of `timer` finished now, estimated to take `expected` seconds on an
+    /// idle worker, if it was.
+    pub(crate) fn finish_task(&self, timer: TaskTimer, expected: Option<f64>) {
+        let others = self.others_running(timer.worker());
+        timer.finish(expected, others);
+    }
+
+    /// The tasks that other coordinators run on `worker`, as its last report gave them; none if
+    /// it serves this coordinator alone.
+    fn others_running(&self, worker: &str) -> f64 {
+        let workers = self.workers();
+        let Some(info) = workers
+            .iter()
+            .find(|info| info.id == worker && info.coordinators > 1)
+        else {
+            return 0.0;
+        };
+        let reports = self.0.coordinator.routing();
+        reports.get(worker).map_or(0.0, |report| {
+            tasks_of_others(report.routing.other_running, info)
+        })
     }
 
     /// What the latest tasks on each of `workers` show of its load; on a worker that serves
@@ -189,11 +212,10 @@ impl Cluster {
         workers
             .iter()
             .map(|worker| {
-                let others = reports
-                    .get(&worker.id)
-                    .map_or(0, |report| report.routing.other_running as usize);
+                let others = reports.get(&worker.id).map_or(0.0, |report| {
+                    tasks_of_others(report.routing.other_running, worker)
+                });
                 let mut recent = self.0.task_times.recent(&worker.id);
-                let others = others.div_ceil(worker.cores.max(1) as usize) as f64;
                 recent.jobs += others;
                 recent.running += others;
                 recent
@@ -435,6 +457,12 @@ fn saved_build_bytes(report: &WorkerRouting, needed: &HashSet<Fingerprint>) -> u
             })
         })
         .sum()
+}
+
+/// The tasks of other coordinators on `worker` that it reports as `running`, where a task of theirs
+/// counts as all of the worker's cores and a whole query as one.
+fn tasks_of_others(running: u32, worker: &WorkerInfo) -> f64 {
+    (running as usize).div_ceil(worker.cores.max(1) as usize) as f64
 }
 
 #[cfg(test)]
