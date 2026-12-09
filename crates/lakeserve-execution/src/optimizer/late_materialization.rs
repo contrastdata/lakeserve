@@ -342,16 +342,9 @@ fn fetched_late(
         .iter()
         .map(|scan| (scan.address, Arc::clone(&scan.scan)))
         .collect();
-    let narrow_top = Arc::clone(top)
-        .transform_up(|node| {
-            let address = Arc::as_ptr(&node) as *const () as usize;
-            Ok(match replaced.get(&address) {
-                Some(scan) => Transformed::yes(Arc::clone(scan)),
-                None => Transformed::no(node),
-            })
-        })?
-        .data;
-    let mut plan = narrow_top;
+    let Some(mut plan) = rebuilt(top, &replaced)? else {
+        return Ok(None);
+    };
     for scan in narrowed {
         let Some(&row_id) = scan.demand_of(scan.slot).iter().next() else {
             return Ok(None);
@@ -392,6 +385,40 @@ fn fetched_late(
         plan = Arc::new(SortPreservingMergeExec::new(merge.expr().clone(), plan).with_fetch(merge.fetch()));
     }
     Ok(Some(plan))
+}
+
+/// `node` with the scans of `replaced` in place of those at their addresses, and each node above
+/// one rebuilt over its new inputs, whose columns may have other types; `None` if it holds none
+/// of them.
+fn rebuilt(
+    node: &Arc<dyn ExecutionPlan>,
+    replaced: &HashMap<usize, Arc<dyn ExecutionPlan>>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(scan) = replaced.get(&(Arc::as_ptr(node) as *const () as usize)) {
+        return Ok(Some(Arc::clone(scan)));
+    }
+    let mut changed = false;
+    let mut children = vec![];
+    for child in node.children() {
+        match rebuilt(child, replaced)? {
+            Some(child) => {
+                changed = true;
+                children.push(child);
+            }
+            None => children.push(Arc::clone(child)),
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    // A projection given new inputs keeps the output schema it computed of its old ones.
+    if let Some(projection) = node.downcast_ref::<ProjectionExec>()
+        && let [input] = children.as_slice()
+    {
+        let projection = ProjectionExec::try_new(projection.expr().iter().cloned(), Arc::clone(input))?;
+        return Ok(Some(Arc::new(projection)));
+    }
+    Ok(Some(Arc::clone(node).with_new_children(children)?))
 }
 
 /// A Parquet scan with the columns that no node reads left out, and how to read them.
@@ -1028,7 +1055,15 @@ mod tests {
             // `c` and `w` are left out, and both keys stay for the join.
             let plan = || {
                 let joined = join(left.scan(None), right.scan(None), "k", join_type);
-                top(joined, "b", "v", Some(7))
+                // A projection between them reorders the columns.
+                let schema = joined.schema();
+                let reordered = (0..schema.fields().len()).rev().map(|index| {
+                    let name = schema.field(index).name();
+                    ProjectionExpr::new(Arc::new(Column::new(name, index)), name.clone())
+                });
+                let reordered: Arc<dyn ExecutionPlan> =
+                    Arc::new(ProjectionExec::try_new(reordered, joined).unwrap());
+                top(reordered, "b", "v", Some(7))
             };
             let optimized = optimize(&plan(), 100);
             let names = nodes(&optimized);
@@ -1041,6 +1076,8 @@ mod tests {
                 let types: Vec<_> = scan.iter().map(|(_, data_type)| data_type.clone()).collect();
                 assert_eq!(types, [DataType::Int32, DataType::Int32, DataType::Int64]);
             }
+            // The columns of the row ids were Int32: the projection above them takes their type.
+            assert_eq!(optimized.schema(), plan().schema());
             assert_eq!(optimized.schema(), plan().schema());
             same_rows(plan, 100, &tables.context).await;
         }
