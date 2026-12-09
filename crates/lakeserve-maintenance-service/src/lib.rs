@@ -16,6 +16,8 @@
 //! later, and its written files are deleted.
 
 pub mod execute;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -301,6 +303,7 @@ impl MaintenanceService {
 
     /// Cancels the running actions at once, as a server killed during them would leave them.
     pub fn cancel_running(&self) {
+        self.shared.stopping.cancel();
         self.shared.cancel.cancel();
     }
 
@@ -353,7 +356,10 @@ async fn run(shared: Arc<Shared>) {
         }
         let now = shared.now();
         if now >= next_discovery || shared.rediscover.swap(false, Ordering::AcqRel) {
-            discover(&shared).await;
+            tokio::select! {
+                () = shared.stopping.cancelled() => break,
+                () = discover(&shared) => {}
+            }
             next_discovery = shared.now() + millis(DISCOVERY_INTERVAL);
         }
         let due: Vec<Vec<String>> = {
@@ -455,7 +461,11 @@ enum Outcome {
 /// Looks at one table and runs its next action if one is due.
 async fn check(shared: Arc<Shared>, name: Vec<String>) {
     shared.counters.checks.fetch_add(1, Ordering::Relaxed);
-    let outcome = look(&shared, &name).await;
+    let outcome = tokio::select! {
+        biased;
+        () = shared.cancel.cancelled() => Outcome::Cancelled,
+        outcome = look(&shared, &name) => outcome,
+    };
     let now = shared.now();
     let mut tables = shared.lock();
     if matches!(outcome, Outcome::Gone) {
@@ -466,7 +476,7 @@ async fn check(shared: Arc<Shared>, name: Vec<String>) {
         return;
     };
     state.busy = false;
-    state.running = None;
+    let running = state.running.take().is_some();
     let wait = match outcome {
         Outcome::Gone => return,
         Outcome::Idle { changed: true } => {
@@ -496,7 +506,9 @@ async fn check(shared: Arc<Shared>, name: Vec<String>) {
             (FAILURE_BACKOFF_MIN * 2u32.pow(doublings)).min(FAILURE_BACKOFF_MAX)
         }
         Outcome::Cancelled => {
-            shared.counters.cancelled.fetch_add(1, Ordering::Relaxed);
+            if running {
+                shared.counters.cancelled.fetch_add(1, Ordering::Relaxed);
+            }
             Duration::ZERO
         }
     };
@@ -541,6 +553,9 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     let Some(action) = planned.actions.into_iter().next() else {
         return Outcome::Idle { changed };
     };
+    if shared.stopping.is_cancelled() {
+        return Outcome::Idle { changed };
+    }
     let Ok(_slot) = shared.actions.try_acquire() else {
         return Outcome::Waiting;
     };
@@ -552,10 +567,7 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         Err(error) => return Outcome::Failed(error.to_string()),
     };
     debug!("table maintenance of {}: {sql}", name.join("."));
-    let result = tokio::select! {
-        result = execute::run(&ctx, &sql) => result,
-        () = shared.cancel.cancelled() => return Outcome::Cancelled,
-    };
+    let result = execute::run(&ctx, &sql).await;
     let finished = shared.now();
     match result {
         Ok(()) => {
