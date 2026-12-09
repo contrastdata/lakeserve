@@ -70,9 +70,8 @@ pub struct BootstrapResult {
 pub(crate) struct PreparedMetadataVersion {
     metadata_json: Vec<u8>,
     table_metadata: TableMetadata,
-    metadata_file: String,
-    version_hint: String,
     metadata_path: object_store::path::Path,
+    version_hint: String,
     metadata_bytes: Vec<u8>,
 }
 
@@ -128,14 +127,11 @@ fn prepare_metadata_version(
     };
     let metadata_bytes =
         encode_metadata_file(&metadata_file, &metadata_json).map_err(external_error)?;
-    let metadata_path = object_store::path::Path::from(metadata_file.as_str());
-
     Ok(PreparedMetadataVersion {
         metadata_json,
         table_metadata,
-        metadata_file,
         version_hint,
-        metadata_path,
+        metadata_path: metadata_file.into(),
         metadata_bytes,
     })
 }
@@ -145,15 +141,8 @@ async fn publish_metadata_version(
     prepared: PreparedMetadataVersion,
     pending: Option<&mut CommitStatement>,
 ) -> Result<BootstrapResult> {
-    let PreparedMetadataVersion {
-        metadata_json,
-        table_metadata,
-        metadata_file,
-        version_hint,
-        metadata_path,
-        metadata_bytes,
-    } = prepared;
-    let bytes = Bytes::from(metadata_bytes);
+    let metadata_path = prepared.metadata_path;
+    let bytes = Bytes::from(prepared.metadata_bytes);
     let options = object_store::PutOptions {
         mode: object_store::PutMode::Create,
         ..Default::default()
@@ -166,7 +155,7 @@ async fn publish_metadata_version(
             options,
         )
         .await?;
-        statement.created(metadata_file.clone());
+        statement.created(metadata_path.to_string());
     } else {
         if let Err(error) = store_ctx
             .prefixed
@@ -188,13 +177,13 @@ async fn publish_metadata_version(
                 ))));
             }
         }
-        write_version_hint(&store_ctx.prefixed, &version_hint).await;
+        write_version_hint(&store_ctx.prefixed, &prepared.version_hint).await;
     }
 
     Ok(BootstrapResult {
-        table_metadata,
-        metadata_file,
-        metadata_json,
+        table_metadata: prepared.table_metadata,
+        metadata_file: metadata_path.to_string(),
+        metadata_json: prepared.metadata_json,
         kept: Default::default(),
     })
 }
@@ -402,20 +391,10 @@ pub async fn bootstrap_new_table_with_style(
     add_statistics(&mut table_metadata, &prepared_snapshot);
     table_metadata.ensure_required_format_fields();
 
-    let prepared_metadata = match prepare_metadata_version(
-        table_metadata,
-        initial_metadata_version(metadata_style),
-        metadata_style,
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            prepared_snapshot.cleanup(statement).await;
-            return Err(error);
-        }
-    };
     finish_bootstrap(
         store_ctx,
-        prepared_metadata,
+        table_metadata,
+        initial_metadata_version(metadata_style),
         prepared_snapshot,
         metadata_style,
         statement,
@@ -689,17 +668,10 @@ pub async fn bootstrap_first_snapshot(
         PersistStrategy::NewVersion => NewTableMetadataStyle::Hadoop,
         PersistStrategy::NewUuidVersion => NewTableMetadataStyle::Uuid,
     };
-    let prepared_metadata = match prepare_metadata_version(table_metadata, version, metadata_style)
-    {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            prepared_snapshot.cleanup(statement).await;
-            return Err(error);
-        }
-    };
     finish_bootstrap(
         store_ctx,
-        prepared_metadata,
+        table_metadata,
+        version,
         prepared_snapshot,
         metadata_style,
         statement,
@@ -709,11 +681,19 @@ pub async fn bootstrap_first_snapshot(
 
 async fn finish_bootstrap(
     store: &StoreContext,
-    metadata: PreparedMetadataVersion,
+    metadata: TableMetadata,
+    version: i32,
     snapshot: PreparedSnapshotCommit,
     style: NewTableMetadataStyle,
     statement: &mut CommitStatement,
 ) -> Result<BootstrapResult> {
+    let metadata = match prepare_metadata_version(metadata, version, style) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            snapshot.cleanup(statement).await;
+            return Err(error);
+        }
+    };
     if style == NewTableMetadataStyle::Uuid {
         let mut result = publish_metadata_version(store, metadata, Some(statement)).await?;
         result.kept = snapshot.kept_files();
