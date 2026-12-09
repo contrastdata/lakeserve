@@ -29,7 +29,10 @@ fn a_compaction_names_exactly_its_files_and_the_strategy_of_the_sort_order() {
         score: 1.0,
     };
     let action = Action::Compact {
-        runs: vec![run(&["s3://b/a.parquet", "s3://b/it's.parquet"]), run(&["s3://b/c.parquet"])],
+        runs: vec![
+            run(&["s3://b/a.parquet", "s3://b/it's.parquet"]),
+            run(&["s3://b/c.parquet"]),
+        ],
     };
     let sql = statement(&table(), &action, &Policy::default(), false).unwrap();
     assert_eq!(
@@ -56,7 +59,9 @@ fn the_other_actions_are_their_procedures() {
     );
     plans(&sql);
     for action in [
-        Action::ExpireSnapshots { older_than_ms: None },
+        Action::ExpireSnapshots {
+            older_than_ms: None,
+        },
         Action::ComputeStats,
         Action::RemoveDeletes {
             partitions: vec!["day=1".to_string()],
@@ -72,7 +77,13 @@ fn the_other_actions_are_their_procedures() {
         false,
     )
     .unwrap();
-    assert!(deletes.contains("'delete-file-threshold', '16'"), "{deletes}");
-    assert!(deletes.contains("'remove-dangling-deletes', 'true'"), "{deletes}");
+    assert!(
+        deletes.contains("'delete-file-threshold', '16'"),
+        "{deletes}"
+    );
+    assert!(
+        deletes.contains("'remove-dangling-deletes', 'true'"),
+        "{deletes}"
+    );
     assert!(statement(&[], &Action::ComputeStats, &policy, false).is_err());
 }

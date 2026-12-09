@@ -904,11 +904,12 @@ impl MaintenanceConfig {
     }
 
     fn validate(&self, catalog: &CatalogConfig) -> CommonResult<()> {
-        if let Some(unknown) = self
-            .catalogs
-            .iter()
-            .find(|name| !catalog.list.iter().any(|entry| entry.name() == name.as_str()))
-        {
+        if let Some(unknown) = self.catalogs.iter().find(|name| {
+            !catalog
+                .list
+                .iter()
+                .any(|entry| entry.name() == name.as_str())
+        }) {
             return Err(CommonError::invalid(format!(
                 "maintenance.catalogs names {unknown}, which is not a catalog of catalog.list"
             )));
@@ -1197,7 +1198,9 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            table_defaults.get("lakeserve.maintenance.enabled").map(String::as_str),
+            table_defaults
+                .get("lakeserve.maintenance.enabled")
+                .map(String::as_str),
             Some("true")
         );
         let listed = format!("{catalogs}\nmaintenance.catalogs = [\"scratch\"]");
@@ -1205,7 +1208,10 @@ mod tests {
         assert_eq!(config.maintenance.catalogs(&config.catalog), ["scratch"]);
         let unknown = format!("{catalogs}\nmaintenance.catalogs = [\"lake\"]");
         let error = load_with_file("maintenance_unknown", &unknown).unwrap_err();
-        assert!(error.to_string().contains("maintenance.catalogs"), "{error}");
+        assert!(
+            error.to_string().contains("maintenance.catalogs"),
+            "{error}"
+        );
         let zero = format!("{catalogs}\nmaintenance.concurrency = 0");
         assert!(load_with_file("maintenance_zero", &zero).is_err());
     }

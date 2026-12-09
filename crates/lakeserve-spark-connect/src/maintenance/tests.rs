@@ -169,7 +169,13 @@ impl Server {
     /// The Parquet files under the table's data directory.
     fn stored_files(&self, table: &str) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
-        let mut pending = vec![self.dir.path().join("warehouse/default").join(table).join("data")];
+        let mut pending = vec![
+            self.dir
+                .path()
+                .join("warehouse/default")
+                .join(table)
+                .join("data"),
+        ];
         while let Some(dir) = pending.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -217,10 +223,13 @@ impl Server {
 }
 
 fn local_path(uri: &str) -> String {
-    let path = uri.trim_start_matches("file://").trim_start_matches("file:");
-    std::path::Path::new(path)
-        .canonicalize()
-        .map_or_else(|_| path.to_string(), |path| path.to_string_lossy().into_owned())
+    let path = uri
+        .trim_start_matches("file://")
+        .trim_start_matches("file:");
+    std::path::Path::new(path).canonicalize().map_or_else(
+        |_| path.to_string(),
+        |path| path.to_string_lossy().into_owned(),
+    )
 }
 
 /// Whether `check` comes true within [`PATIENCE`].
@@ -250,7 +259,10 @@ fn counter(service: &MaintenanceService, name: &str) -> u64 {
         .map_or(0, |(_, _, value)| value)
 }
 
-fn table_status<'a>(status: &'a ServiceStatus, table: &str) -> Option<&'a lakeserve_maintenance_service::TableStatus> {
+fn table_status<'a>(
+    status: &'a ServiceStatus,
+    table: &str,
+) -> Option<&'a lakeserve_maintenance_service::TableStatus> {
     status
         .tables
         .iter()
@@ -277,8 +289,10 @@ async fn a_new_table_is_marked_compacted_and_reported() {
         .sql("CREATE TABLE local.default.t (id BIGINT, v STRING) USING iceberg")
         .await;
     server
-        .sql("CREATE TABLE local.default.own (id BIGINT, v STRING) USING iceberg \
-              TBLPROPERTIES ('lakeserve.maintenance.enabled' = 'false')")
+        .sql(
+            "CREATE TABLE local.default.own (id BIGINT, v STRING) USING iceberg \
+              TBLPROPERTIES ('lakeserve.maintenance.enabled' = 'false')",
+        )
         .await;
     let properties: BTreeMap<String, String> = server
         .sql("SHOW TBLPROPERTIES local.default.t")
@@ -289,7 +303,10 @@ async fn a_new_table_is_marked_compacted_and_reported() {
             _ => None,
         })
         .collect();
-    assert_eq!(properties.get(MAINTAINED_PROPERTY).map(String::as_str), Some("true"));
+    assert_eq!(
+        properties.get(MAINTAINED_PROPERTY).map(String::as_str),
+        Some("true")
+    );
     assert_eq!(
         properties
             .get("write.metadata.delete-after-commit.enabled")
@@ -298,7 +315,9 @@ async fn a_new_table_is_marked_compacted_and_reported() {
     );
     small_appends(&server, "t").await;
     small_appends(&server, "own").await;
-    let before = server.rows("SELECT id, v FROM local.default.t ORDER BY id").await;
+    let before = server
+        .rows("SELECT id, v FROM local.default.t ORDER BY id")
+        .await;
     assert_eq!(server.data_files("t").await.len(), 9);
 
     let service = server.service();
@@ -307,9 +326,18 @@ async fn a_new_table_is_marked_compacted_and_reported() {
         "{:?}",
         service.status()
     );
-    assert_eq!(server.rows("SELECT id, v FROM local.default.t ORDER BY id").await, before);
+    assert_eq!(
+        server
+            .rows("SELECT id, v FROM local.default.t ORDER BY id")
+            .await,
+        before
+    );
     assert!(counter(&service, "compactions_total") >= 1);
-    assert_eq!(server.data_files("own").await.len(), 9, "a table that opted out is left alone");
+    assert_eq!(
+        server.data_files("own").await.len(),
+        9,
+        "a table that opted out is left alone"
+    );
 
     let status = service.status();
     assert!(table_status(&status, "t").is_some(), "{status:?}");
@@ -318,7 +346,11 @@ async fn a_new_table_is_marked_compacted_and_reported() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["enabled"], Value::Bool(true));
-    assert!(json["tables"].as_array().is_some_and(|tables| !tables.is_empty()));
+    assert!(
+        json["tables"]
+            .as_array()
+            .is_some_and(|tables| !tables.is_empty())
+    );
     let response = super::status(None);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&body).unwrap();
@@ -333,9 +365,11 @@ async fn a_new_table_is_marked_compacted_and_reported() {
 async fn statistics_are_computed_without_analyze() {
     let server = Server::new(false).await;
     server
-        .sql("CREATE TABLE local.default.s (id BIGINT, v STRING) USING iceberg \
+        .sql(
+            "CREATE TABLE local.default.s (id BIGINT, v STRING) USING iceberg \
               TBLPROPERTIES ('lakeserve.maintenance.stats-min-interval-ms' = '0', \
-              'write.delete.mode' = 'merge-on-read', 'format-version' = '2')")
+              'write.delete.mode' = 'merge-on-read', 'format-version' = '2')",
+        )
         .await;
     server
         .sql("INSERT INTO local.default.s SELECT id, concat('v', id) FROM range(0, 1000)")
@@ -352,9 +386,15 @@ async fn statistics_are_computed_without_analyze() {
     let computed = counter(&service, "statistics_total");
     assert!(computed >= 1);
 
-    server.sql("DELETE FROM local.default.s WHERE id < 300").await;
+    server
+        .sql("DELETE FROM local.default.s WHERE id < 300")
+        .await;
     let stale = server.counts("s").await;
-    assert!(stale.statistics.unreflected_rows >= 100, "{:?}", stale.statistics);
+    assert!(
+        stale.statistics.unreflected_rows >= 100,
+        "{:?}",
+        stale.statistics
+    );
     service.wake();
     assert!(
         eventually(|| async { server.counts("s").await.statistics.unreflected_rows == 0 }).await,
@@ -396,10 +436,14 @@ async fn written_as(server: &Server, path: &str) -> (String, bool, bool) {
 async fn a_compacted_file_is_written_as_an_inserted_one() {
     let server = Server::new(true).await;
     server
-        .sql("CREATE TABLE local.default.b (id BIGINT, v STRING) USING iceberg \
-              TBLPROPERTIES ('write.parquet.bloom-filter-enabled.column.v' = 'true')")
+        .sql(
+            "CREATE TABLE local.default.b (id BIGINT, v STRING) USING iceberg \
+              TBLPROPERTIES ('write.parquet.bloom-filter-enabled.column.v' = 'true')",
+        )
         .await;
-    server.sql("ALTER TABLE local.default.b WRITE ORDERED BY id").await;
+    server
+        .sql("ALTER TABLE local.default.b WRITE ORDERED BY id")
+        .await;
     small_appends(&server, "b").await;
     let inserted = server.data_files("b").await;
     let inserted = written_as(&server, &inserted[0]).await;
@@ -426,7 +470,9 @@ async fn two_services_on_one_table_are_safe() {
         .sql("CREATE TABLE local.default.d (id BIGINT, v STRING) USING iceberg")
         .await;
     small_appends(&server, "d").await;
-    let before = server.rows("SELECT id, v FROM local.default.d ORDER BY id").await;
+    let before = server
+        .rows("SELECT id, v FROM local.default.d ORDER BY id")
+        .await;
     let first = server.service();
     let second = server.service();
     assert!(
@@ -445,14 +491,18 @@ async fn two_services_on_one_table_are_safe() {
         first.status(),
         second.status()
     );
-    let after = server.rows("SELECT count(*), count(DISTINCT id) FROM local.default.d").await;
+    let after = server
+        .rows("SELECT count(*), count(DISTINCT id) FROM local.default.d")
+        .await;
     assert_eq!(after, ["36|18"]);
     let twice: Vec<String> = before
         .iter()
         .flat_map(|row| [row.clone(), row.clone()])
         .collect();
     assert_eq!(
-        server.rows("SELECT id, v FROM local.default.d ORDER BY id").await,
+        server
+            .rows("SELECT id, v FROM local.default.d ORDER BY id")
+            .await,
         twice
     );
     first.shutdown().await;
@@ -497,9 +547,15 @@ async fn a_cancelled_compaction_leaves_the_table_intact_and_a_new_service_conver
         service.status()
     );
     service.shutdown().await;
-    assert_eq!(server.data_files("k").await, files, "the cancelled compaction committed");
     assert_eq!(
-        server.rows("SELECT count(*), sum(id) FROM local.default.k").await,
+        server.data_files("k").await,
+        files,
+        "the cancelled compaction committed"
+    );
+    assert_eq!(
+        server
+            .rows("SELECT count(*), sum(id) FROM local.default.k")
+            .await,
         before
     );
     server.no_stray_files("k").await;
@@ -511,7 +567,9 @@ async fn a_cancelled_compaction_leaves_the_table_intact_and_a_new_service_conver
         fresh.status()
     );
     assert_eq!(
-        server.rows("SELECT count(*), sum(id) FROM local.default.k").await,
+        server
+            .rows("SELECT count(*), sum(id) FROM local.default.k")
+            .await,
         before
     );
     fresh.shutdown().await;
@@ -567,24 +625,33 @@ async fn a_table_of_many_partitions_of_one_small_file_has_no_backpressure() {
 async fn an_idle_partition_converges_to_few_files_without_new_inserts() {
     let server = Server::new(true).await;
     server
-        .sql("CREATE TABLE local.default.quiet (id BIGINT, p BIGINT) USING iceberg \
+        .sql(
+            "CREATE TABLE local.default.quiet (id BIGINT, p BIGINT) USING iceberg \
               PARTITIONED BY (p) TBLPROPERTIES ( \
               'lakeserve.maintenance.idle-after-ms' = '3000', \
               'lakeserve.maintenance.urgent-age-from-ms' = '3600000', \
-              'lakeserve.maintenance.urgent-age-to-ms' = '7200000')")
+              'lakeserve.maintenance.urgent-age-to-ms' = '7200000')",
+        )
         .await;
     for insert in 0..3 {
         server
-            .sql(&format!("INSERT INTO local.default.quiet VALUES ({insert}, 1)"))
+            .sql(&format!(
+                "INSERT INTO local.default.quiet VALUES ({insert}, 1)"
+            ))
             .await;
     }
-    server.sql("INSERT INTO local.default.quiet VALUES (10, 2)").await;
-    let before = server.rows("SELECT id, p FROM local.default.quiet ORDER BY id").await;
+    server
+        .sql("INSERT INTO local.default.quiet VALUES (10, 2)")
+        .await;
+    let before = server
+        .rows("SELECT id, p FROM local.default.quiet ORDER BY id")
+        .await;
     assert_eq!(server.data_files("quiet").await.len(), 4);
     let counts = server.counts("quiet").await;
     let policy = Policy::for_table(&counts.properties);
     assert!(
-        lakeserve_maintenance::compaction::select(&counts, &policy, counts.snapshot_ms.unwrap()).is_empty(),
+        lakeserve_maintenance::compaction::select(&counts, &policy, counts.snapshot_ms.unwrap())
+            .is_empty(),
         "three young small files make no balanced run"
     );
 
@@ -595,7 +662,9 @@ async fn an_idle_partition_converges_to_few_files_without_new_inserts() {
         service.status()
     );
     assert_eq!(
-        server.rows("SELECT id, p FROM local.default.quiet ORDER BY id").await,
+        server
+            .rows("SELECT id, p FROM local.default.quiet ORDER BY id")
+            .await,
         before
     );
     assert_eq!(counter(&service, "compactions_total"), 1);
