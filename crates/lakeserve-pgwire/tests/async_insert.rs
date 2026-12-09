@@ -1048,6 +1048,37 @@ fn ingest_requests_share_one_session() {
 }
 
 #[test]
+fn ingest_does_not_retarget_a_request_when_its_table_is_recreated() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 1 << 20);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            let create = "CREATE TABLE t (id BIGINT)";
+            client.batch_execute(create).await.unwrap();
+            let mut request = TcpStream::connect(at.http).await.unwrap();
+            let body = br#"{"id":1}"#;
+            let head = format!(
+                "POST /v1/ingest?table=t HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                at.http,
+                body.len()
+            );
+            request.write_all(head.as_bytes()).await.unwrap();
+            while inserts.stats().tables == 0 {
+                tokio::task::yield_now().await;
+            }
+            client.batch_execute("DROP TABLE t").await.unwrap();
+            client.batch_execute(create).await.unwrap();
+            request.write_all(body).await.unwrap();
+            let mut response = String::new();
+            request.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
+        })
+    });
+}
+
+#[test]
 fn ingest_survives_the_idle_session_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = (*config(dir.path(), Duration::ZERO, 1 << 20)).clone();

@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::json::ReaderBuilder;
@@ -23,19 +23,16 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap};
 use hyper::{Request, Response, StatusCode};
-use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use lakeserve_plan::resolve_logical_plan;
 use lakeserve_plan::resolver::PlanResolver;
 use serde_json::json;
 use tonic::Status;
 
 use super::{error, failed, json_response};
-use crate::error::{SparkError, SparkResult};
+use crate::error::SparkError;
 use crate::insert::{AsyncInserts, buffered_rows, run_as_work, table_work};
 use crate::server::SparkConnectServer;
 use crate::session::SparkSession;
-use crate::spark::connect::{Relation, Sql, relation};
 
 const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
 const NDJSON: [&str; 3] = [
@@ -119,22 +116,27 @@ async fn append(
         ));
     };
     let limit = inserts.max_size();
+    let config = ctx.extension::<SparkSession>()?.plan_config()?;
+    let ineligible = || {
+        bad(format!(
+            "{} is not an Iceberg table of a catalog, which ingest appends to",
+            table.join(".")
+        ))
+    };
+    let (resolver, schema) = PlanResolver::new(&ctx, config)
+        .bind_append_schema(table)
+        .await
+        .map_err(SparkError::from)?
+        .ok_or_else(ineligible)?;
+    let empty = resolver
+        .resolve_append(table, Arc::clone(&schema), vec![])
+        .await
+        .map_err(SparkError::from)?;
+    let work = table_work(&ctx, &empty).await?.ok_or_else(ineligible)?;
     let data = match Limited::new(incoming, limit).collect().await {
         Ok(data) => data.to_bytes(),
         Err(e) if e.is::<LengthLimitError>() => return Err(too_large(limit)),
         Err(e) => return Err(bad(e)),
-    };
-    let config = ctx.extension::<SparkSession>()?.plan_config()?;
-    let schema = table_schema(&ctx, Arc::clone(&config), table).await?;
-    let empty = PlanResolver::new(&ctx, Arc::clone(&config))
-        .resolve_append(table, Arc::clone(&schema), vec![])
-        .await
-        .map_err(SparkError::from)?;
-    let Some(work) = table_work(&ctx, &empty).await? else {
-        return Err(bad(format!(
-            "{} is not an Iceberg table of a catalog, which ingest appends to",
-            table.join(".")
-        )));
     };
     let size = (!body.gzip && body.format == Format::Ndjson).then_some(data.len());
     let decoded = run_as_work(&work, size, move || body.decode(&schema, &data, limit)).await?;
@@ -142,16 +144,13 @@ async fn append(
     let Some(schema) = batches.first().map(RecordBatch::schema) else {
         return Ok((0, None));
     };
-    let plan = PlanResolver::new(&ctx, config)
+    let plan = resolver
         .resolve_append(table, schema, batches)
         .await
         .map_err(SparkError::from)?;
     match buffered_rows(&ctx, &plan, Arc::downgrade(&execution)).await? {
         Some((rows, committed)) => Ok((rows, committed.map(|c| c.snapshot_id))),
-        None => Err(bad(format!(
-            "{} is not an Iceberg table of a catalog, which ingest appends to",
-            table.join(".")
-        ))),
+        None => Err(ineligible()),
     }
 }
 
@@ -160,44 +159,6 @@ fn too_large(limit: usize) -> Refused {
         StatusCode::PAYLOAD_TOO_LARGE,
         format!("the body is larger than the server buffers for inserts: {limit} bytes"),
     )
-}
-
-/// The columns of `table`, by the names a query of it answers, each nullable: a row that leaves
-/// one out has it null, and the insert fails it if the table requires it.
-async fn table_schema(
-    ctx: &datafusion::prelude::SessionContext,
-    config: Arc<lakeserve_plan::config::PlanConfig>,
-    table: &[String],
-) -> SparkResult<SchemaRef> {
-    let quoted = table
-        .iter()
-        .map(|part| format!("`{}`", part.replace('`', "``")))
-        .collect::<Vec<_>>()
-        .join(".");
-    let relation = Relation {
-        common: None,
-        rel_type: Some(relation::RelType::Sql(Sql {
-            query: format!("SELECT * FROM {quoted}"),
-            ..Default::default()
-        })),
-    };
-    let plan: spec::Plan = relation.try_into()?;
-    let named = resolve_logical_plan(ctx, config, plan).await?;
-    let fields = named.plan.schema().fields();
-    let names = named.fields.unwrap_or_default();
-    Ok(Arc::new(Schema::new(
-        fields
-            .iter()
-            .enumerate()
-            .map(|(i, field)| {
-                let name = names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| field.name().clone());
-                Field::new(name, field.data_type().clone(), true)
-            })
-            .collect::<Vec<_>>(),
-    )))
 }
 
 fn is_not_found(status: &Status) -> bool {
@@ -399,7 +360,7 @@ fn decode_ndjson(schema: &SchemaRef, data: &[u8]) -> Result<Vec<RecordBatch>, St
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use datafusion::arrow::datatypes::DataType;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use hyper::header::HeaderValue;
 
     use super::*;
