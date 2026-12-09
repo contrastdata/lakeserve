@@ -46,9 +46,9 @@
 //! A block's file is in one of 4096 subdirectories, by its key, and named by its key, generation
 //! and size, so that a restarted process indexes the files it finds by their names alone, reading
 //! the subdirectories on several threads, in no particular order of use. A file ends with a CRC-32
-//! of each 64 KiB chunk of its block: the first read of a chunk of a block that the process found,
-//! from the disk rather than the page cache, reads the whole chunk and checks it, and a file that
-//! does not match, or has no checksums, loses its block, which is fetched again. Each directory
+//! of each 64 KiB chunk of its block: the first read of a chunk of a block that the process found
+//! reads the whole chunk and checks it, from the page cache or the disk, and a file that does not
+//! match, or has no checksums, loses its block, which is fetched again. Each directory
 //! records the layout of its files, [`LAYOUT_VERSION`] and the sizes of blocks, slices and
 //! checksummed chunks; a process that finds another, or none, deletes the blocks there first.
 //!

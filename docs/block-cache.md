@@ -79,7 +79,7 @@ and fetches them again. It deletes only files the cache named. It does not start
 whose `layout` file is not the cache's.
 
 Each file carries a CRC-32 of each 64 KiB. A restarted server checks a chunk the first time it
-reads it from disk, and fetches the block again on a mismatch.
+reads it, and fetches the block again on a mismatch.
 
 ## Changed objects
 

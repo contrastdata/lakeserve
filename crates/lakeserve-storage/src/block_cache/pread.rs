@@ -146,15 +146,16 @@ impl PiecesRead {
         (piece.range.start + piece.done) as u64..piece.range.end as u64
     }
 
-    /// Reads the rest of piece `at` from `file` in place, waiting for the disk, together with the
-    /// bytes of `around`, a range of the file that holds it, before and after it, in one request;
-    /// then has `check` check the bytes of `around`: those before the rest, the rest's and those
-    /// after it. The rest counts as read if they pass.
-    pub(super) fn read_waiting_around(
+    /// Reads the rest of piece `at` from `file` in place with `fill`, together with the bytes of
+    /// `around`, a range of the file that holds it, before and after it, in one request; then has
+    /// `check` check the bytes of `around`: those before the rest, the rest's and those after it.
+    /// The rest counts as read if they pass.
+    pub(super) fn read_around(
         &mut self,
         at: usize,
         file: &File,
         around: Range<u64>,
+        fill: Fill,
         check: impl FnOnce(&[u8], &[u8], &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let (dest, offset) = self.rest(at);
@@ -164,7 +165,7 @@ impl PiecesRead {
             (around.end - offset) as usize - len,
         );
         let (mut before, mut after) = (Vec::with_capacity(lens.0), Vec::with_capacity(lens.1));
-        read_waiting_vectored(
+        fill(
             file,
             &mut [
                 &mut before.spare_capacity_mut()[..lens.0],
@@ -272,8 +273,47 @@ fn held(read: isize, error: impl FnOnce() -> io::Error) -> Held {
     }
 }
 
+/// How a read fills buffers laid end to end from an offset of a file: [`read_waiting_vectored`],
+/// or [`read_held_vectored`].
+pub(super) type Fill = fn(&File, &mut [&mut [MaybeUninit<u8>]], u64) -> io::Result<()>;
+
+/// Reads into `bufs`, laid end to end from `offset` of `file`, what the page cache holds of them:
+/// `WouldBlock` unless it holds them all, and `Unsupported` if the file system cannot read without
+/// waiting, or the process may not.
+#[cfg(target_os = "linux")]
+pub(super) fn read_held_vectored(
+    file: &File,
+    bufs: &mut [&mut [MaybeUninit<u8>]],
+    offset: u64,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let len = bufs.iter().map(|buf| buf.len()).sum::<usize>();
+    let iovs = (bufs.iter_mut())
+        .map(|buf| libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        })
+        .collect::<Vec<_>>();
+    // SAFETY: each of `iovs` spans a buffer of `bufs`, of which the kernel writes at most its
+    // length. Offsets in blocks fit in `off_t`.
+    let read = unsafe {
+        libc::preadv2(
+            file.as_raw_fd(),
+            iovs.as_ptr(),
+            iovs.len() as libc::c_int,
+            offset as libc::off_t,
+            libc::RWF_NOWAIT,
+        )
+    };
+    match held(read, io::Error::last_os_error) {
+        Held::Read(read) if read == len => Ok(()),
+        Held::Unsupported => Err(ErrorKind::Unsupported.into()),
+        Held::Read(_) | Held::Nothing => Err(ErrorKind::WouldBlock.into()),
+    }
+}
+
 /// Reads into `bufs`, laid end to end from `offset` of `file`, waiting for the disk.
-fn read_waiting_vectored(
+pub(super) fn read_waiting_vectored(
     file: &File,
     bufs: &mut [&mut [MaybeUninit<u8>]],
     mut offset: u64,

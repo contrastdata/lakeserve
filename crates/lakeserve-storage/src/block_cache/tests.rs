@@ -2537,14 +2537,14 @@ fn reads_from_the_disk_check_the_chunks_of_found_blocks_they_read() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn chunks_of_found_blocks_that_the_page_cache_holds_are_read_unchecked() {
+fn chunks_of_found_blocks_that_the_page_cache_holds_are_checked_on_the_calling_thread() {
     run(async {
         let Some(dir) = page_cache_dir() else {
             skipped("reads the page cache without waiting");
             return;
         };
         let config = config(&dir, 64 << 20);
-        let (store, _) = store_with(BLOCK_SIZE as usize, &config, Some(dir)).await;
+        let (store, data) = store_with(BLOCK_SIZE as usize, &config, Some(dir)).await;
         let path = Path::from("f");
         store.get_range(&path, 0..BLOCK_SIZE).await.unwrap();
         settled(&store).await;
@@ -2558,12 +2558,30 @@ fn chunks_of_found_blocks_that_the_page_cache_holds_are_read_unchecked() {
             cached: cached(&store.counted, &config),
             ..store
         };
-        restarted.get_range(&path, 0..8192).await.unwrap();
-        let requests = restarted.requests();
-        let range = start as u64..(start + 100) as u64;
-        // What the page cache holds is what this process's files hold: it is not checked.
-        restarted.get_range(&path, range).await.unwrap();
+        // A piece of the first chunk is read with the chunk and its checksum, without waiting.
+        let (requests, read, blocking) = (
+            restarted.requests(),
+            restarted.cache.disk_read_bytes(),
+            restarted.cache.disk_blocking_read_bytes(),
+        );
+        let piece = restarted.get_range(&path, 100..200).await.unwrap();
+        assert_eq!(&piece[..], &data[100..200]);
         assert_eq!(restarted.requests(), requests);
+        assert_eq!(restarted.cache.disk_read_bytes() - read, 64 << 10);
+        assert_eq!(restarted.cache.disk_blocking_read_bytes(), blocking);
+        // Checked once, the chunk is read alone.
+        restarted.get_range(&path, 300..400).await.unwrap();
+        assert_eq!(restarted.cache.disk_read_bytes() - read, (64 << 10) + 100);
+        // The last chunk is read with the checksums that follow it.
+        let range = BLOCK_SIZE - 200..BLOCK_SIZE - 100;
+        let piece = restarted.get_range(&path, range.clone()).await.unwrap();
+        assert_eq!(&piece[..], &data[range.start as usize..range.end as usize]);
+        assert_eq!(restarted.cache.disk_blocking_read_bytes(), blocking);
+        // A piece of the second finds it changed, and the block is fetched again.
+        let range = start as u64..(start + 100) as u64;
+        let piece = restarted.get_range(&path, range).await.unwrap();
+        assert_eq!(&piece[..], &data[start..start + 100]);
+        assert_eq!(restarted.requests(), requests + 1);
     })
 }
 

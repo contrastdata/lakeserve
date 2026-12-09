@@ -18,7 +18,7 @@ use quick_cache::{Lifecycle, OptionsBuilder, Weighter};
 use tokio::runtime::Handle;
 
 use super::open::OpenFiles;
-use super::pread::PiecesRead;
+use super::pread::{Fill, PiecesRead, read_waiting_vectored};
 use super::{
     BLOCK_SIZE, BlockCacheDiskConfig, LAYOUT_VERSION, METADATA_BIT, SLICE_SIZE, Unit, lock,
 };
@@ -297,7 +297,7 @@ pub(super) enum Block {
 
 /// The file of block `id`, of a generation of its own and of `size` bytes, which name it, with
 /// the chunks of it that are `checked`, by bit: all of those written here, none of those that an
-/// earlier process wrote until reads that wait for the disk check them.
+/// earlier process wrote until their first reads check them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BlockFile {
     pub(super) id: u128,
@@ -341,6 +341,12 @@ impl BlockFile {
         (self.id, self.generation)
     }
 
+    /// Whether the chunks that `range` of the block covers are all checked.
+    fn is_checked(&self, range: &Range<u64>) -> bool {
+        let chunks = Self::chunks(range);
+        self.checked & chunks == chunks
+    }
+
     /// The chunks of the block that `range` of it covers, by bit.
     fn chunks(range: &Range<u64>) -> u32 {
         let (first, last) = (range.start / CHUNK, (range.end.max(1) - 1) / CHUNK);
@@ -348,16 +354,17 @@ impl BlockFile {
     }
 
     /// Reads the rest of piece `at` of `read`, `range` of the block, in place from `file`, its
-    /// open file, with the rest of the chunks that `range` covers, and checks those of them not
-    /// checked yet against their checksums, which the disk reads meanwhile; then the bytes of the
-    /// chunks read. A file without checksums, or not the block written, fails with `UnexpectedEof`
-    /// or `InvalidData`.
+    /// open file, with `fill`, together with the rest of the chunks that `range` covers, and
+    /// checks those of them not checked yet against their checksums, which the disk reads
+    /// meanwhile; then the bytes of the chunks read. A file without checksums, or not the block
+    /// written, fails with `UnexpectedEof` or `InvalidData`.
     fn read_checked(
         &self,
         read: &mut PiecesRead,
         at: usize,
         range: &Range<u64>,
         file: &fs::File,
+        fill: Fill,
     ) -> io::Result<usize> {
         let size = u64::from(self.size);
         let (first, last) = (range.start / CHUNK, (range.end.max(1) - 1) / CHUNK);
@@ -373,16 +380,22 @@ impl BlockFile {
                 chunks.clone()
             }
         };
-        read.read_waiting_around(at, file, around, |before, piece, after| {
+        read.read_around(at, file, around, fill, |before, piece, after| {
             let (after, stored) = match along {
                 true => {
                     let (after, trailer) = after.split_at((size - range.end) as usize);
                     (after, trailer[4 * first as usize..].to_vec())
                 }
                 false => {
-                    use std::os::unix::fs::FileExt;
-                    let mut stored = vec![0; (sums.end - sums.start) as usize];
-                    file.read_exact_at(&mut stored, sums.start)?;
+                    let len = (sums.end - sums.start) as usize;
+                    let mut stored = Vec::with_capacity(len);
+                    fill(
+                        file,
+                        &mut [&mut stored.spare_capacity_mut()[..len]],
+                        sums.start,
+                    )?;
+                    // SAFETY: the read initialised all `len` bytes.
+                    unsafe { stored.set_len(len) };
                     (after, stored)
                 }
             };
@@ -1015,10 +1028,9 @@ impl BlockFiles {
 
     /// Reads what the page cache holds of the files of `read`: of those open, and of those that
     /// the kernel opens without waiting, up to [`MAX_OPENS_WITHOUT_WAITING`] of them, whose
-    /// pieces a blocking thread reads otherwise. What the page cache holds of a found block is
-    /// what its file holds, written whole before it was named, so it is read unchecked; after a
-    /// crash of the machine the page cache holds none of it, and a read that waits for the disk
-    /// checks it.
+    /// pieces a blocking thread reads otherwise. Chunks of a found block that are not checked are
+    /// checked here if the page cache holds them whole, with their checksums: it may hold what the
+    /// kernel read ahead of a file that a crash of the machine left torn.
     #[cfg(target_os = "linux")]
     fn read_held(&self, read: &mut PiecesRead) {
         let mut opens = 0;
@@ -1047,7 +1059,16 @@ impl BlockFiles {
                 }
                 None => continue,
             };
-            let (bytes, supported) = read.read_held(at, open.file());
+            let (bytes, supported) = if file.is_checked(&read.rest_of(at)) {
+                read.read_held(at, open.file())
+            } else {
+                // A chunk that fails its check is left to the read that waits, which loses it.
+                let fill = super::pread::read_held_vectored;
+                match self.read_checking(read, at, file, open.file(), fill) {
+                    Ok(bytes) => (bytes, true),
+                    Err(e) => (0, e.kind() != ErrorKind::Unsupported),
+                }
+            };
             self.read_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
             if !supported {
                 self.reads_without_waiting.store(false, Ordering::Relaxed);
@@ -1152,8 +1173,7 @@ impl BlockFiles {
     }
 
     /// Reads the rest of piece `at` of `read` from `open`, the file of its block `file`, waiting
-    /// for the disk; then the bytes read from it. Chunks of it that are not checked are checked
-    /// as it is read, as StarRocks and Foyer check what they read from their disk caches.
+    /// for the disk; then the bytes read from it.
     fn read_waiting(
         &self,
         read: &mut PiecesRead,
@@ -1161,15 +1181,29 @@ impl BlockFiles {
         file: BlockFile,
         open: &fs::File,
     ) -> io::Result<usize> {
-        let rest = read.rest_of(at);
-        let chunks = BlockFile::chunks(&rest);
-        if file.checked & chunks == chunks {
+        if file.is_checked(&read.rest_of(at)) {
             return read.read_waiting(at, open);
         }
-        let bytes = file.read_checked(read, at, &rest, open)?;
+        self.read_checking(read, at, file, open, read_waiting_vectored)
+    }
+
+    /// Reads the rest of piece `at` of `read` from `open`, the file of its block `file`, with
+    /// `fill`, and checks the chunks of it that are not checked, as StarRocks and Foyer check what
+    /// they read from their disk caches; then the bytes read from it. The chunks are checked once.
+    fn read_checking(
+        &self,
+        read: &mut PiecesRead,
+        at: usize,
+        file: BlockFile,
+        open: &fs::File,
+        fill: Fill,
+    ) -> io::Result<usize> {
+        let rest = read.rest_of(at);
+        let bytes = file.read_checked(read, at, &rest, open, fill)?;
         if let Some(entry) = self.index_of(file.id).peek(&file.id)
             && entry.generation() == file.generation
         {
+            let chunks = BlockFile::chunks(&rest);
             entry.0.checked.fetch_or(chunks, Ordering::Relaxed);
         }
         Ok(bytes)
