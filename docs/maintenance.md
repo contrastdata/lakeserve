@@ -54,7 +54,9 @@ saw, every 2 seconds for a table that changed recently and up to every 60 second
 has not changed for a while. When the snapshot moved, it reads only the manifests added since,
 and the whole table again when its counts are not cached, its size threshold changed, or the
 snapshot it saw is no longer in the table's history. The cache starts empty, keeps at most 256
-tables, and forgets tables not checked for an hour.
+tables, and forgets tables not checked for an hour. A refresh shares unchanged partitions with
+the previous count. If overlapping catalog reads return different versions, the late reader
+checks the head again before changing the cache.
 
 ## What runs
 
@@ -69,6 +71,11 @@ over all tables. Actions run as [background queries](capacity.md#background-quer
 | Statistics | The table has rows and no statistics, or row-level changes and appends since its statistics reach `stats-changed-ratio` (10%) of its rows; at most every `stats-min-interval-ms` (5 minutes). | `compute_table_stats` of the current snapshot. |
 
 A partition under pressure (below) is compacted before anything else of its table.
+
+When only appends followed complete, compatible statistics, maintenance reads the newly added
+data files and merges their distinct-value, frequent-value and column-group sketches. It scans
+the current snapshot instead if it cannot identify all the added files or reuse every required
+sketch, including after row-level changes or schema changes.
 
 ### Compaction
 
@@ -92,6 +99,10 @@ removes the most files for the bytes it rewrites, as ClickHouse's merge selector
 A table of 1,024 partitions holding one small file each has nothing to merge, and is under no
 pressure.
 
+The sequence order above is among unfinished files. A finished file between two inputs stays in
+place: the rewrite reads each input with its applicable deletes and gives the output the starting
+snapshot's data sequence number. An old equality delete is not reapplied to a later insert.
+
 ### Pressure
 
 Pressure is counted per partition, from the unfinished files that a compaction could merge:
@@ -102,7 +113,9 @@ Pressure is counted per partition, from the unfinished files that a compaction c
 | `slow` | `slow-inserts-files` (150) | Inserts should wait up to `slow-inserts-max-delay-ms` (2 seconds) longer between commits. |
 | `reject` | `reject-inserts-files` (300) | Inserts should be rejected, to be retried after `reject-retry-after-ms` (10 seconds). |
 
-The `slow` and `reject` levels are computed and reported; inserts do not act on them yet.
+Buffered inserts refresh the file counts before each commit and recheck the backlog before
+accepting rows if the last pressure is unknown or was `reject`. The insert path keeps at most
+256 last-known pressures and forgets those idle for an hour, independently of the scheduler.
 
 ## Table properties
 
