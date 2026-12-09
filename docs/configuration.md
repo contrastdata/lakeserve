@@ -267,6 +267,7 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | `iceberg.position_delete_cache.size_limit` | `0` | Most bytes of decoded position deletes and deletion vectors; `0` for 1/64 of the server's memory. Not set aside from queries. | Stable |
 | `iceberg.metadata_cache.max_entries` | `4096` | Table metadata files kept decoded. | Stable |
 | `iceberg.metadata_cache.max_idle_secs` | `3600` | Seconds a decoded metadata file is kept after its last use. | Stable |
+| `iceberg.metadata_cache.size_limit` | `0` | Most bytes of decoded table metadata files, least recently used evicted first; `0` for 1/64 of the server's memory. A table that commits every second writes a metadata file holding all its snapshots each time. Not set aside from queries. | Stable |
 | `iceberg.snapshot_cache.max_entries` | `256` | Snapshots whose manifest lists are kept decoded. | Stable |
 | `iceberg.snapshot_cache.max_idle_secs` | `3600` | Seconds a decoded snapshot is kept after its last use. | Stable |
 | `iceberg.storage_credentials.max_views_per_session` | `64` | Most views per session that read Iceberg tables with their own storage credentials (`CREATE TEMPORARY VIEW ... USING iceberg OPTIONS ('s3.access-key-id' ...)`). | Stable |

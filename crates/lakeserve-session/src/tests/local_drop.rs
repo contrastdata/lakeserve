@@ -12,7 +12,7 @@ use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions
 use super::tables::{Result, Tables, rows_of};
 
 /// A session whose default catalog is an `iceberg_local` catalog with a warehouse of its own.
-async fn local() -> Result<Tables> {
+pub(super) async fn local() -> Result<Tables> {
     local_at("").await
 }
 

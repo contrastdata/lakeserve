@@ -6,23 +6,57 @@ use async_stream::try_stream;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::ProjectionMapping;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
     PlanProperties, SendableRecordBatchStream,
 };
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::stats::Precision;
+use datafusion_common::{DataFusionError, Result, Statistics};
 use futures::stream::TryStreamExt;
 use parquet::arrow::RowNumber;
 
 use crate::row_level_metadata::{
     MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN, RowLevelMetadataColumns,
 };
+
+/// The rows of the files the scan below `input` reads in `partition`, or in every partition,
+/// from the statistics the manifests gave each file: a row-level scan declares no statistics of
+/// its own, since its projection holds the row position, which no file statistics describe.
+fn scanned_rows(input: &Arc<dyn ExecutionPlan>, partition: Option<usize>) -> Precision<usize> {
+    let mut rows = Precision::Absent;
+    let _ = input.apply(|plan| {
+        if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+            && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+        {
+            let groups = match partition {
+                Some(partition) => config.file_groups.get(partition..=partition).unwrap_or(&[]),
+                None => config.file_groups.as_slice(),
+            };
+            rows = groups
+                .iter()
+                .flat_map(|group| group.iter())
+                .try_fold(Precision::Exact(0), |sum, file| {
+                    file.statistics.as_ref().map(|file| sum.add(&file.num_rows))
+                })
+                .unwrap_or(Precision::Absent);
+            if config.file_source.filter().is_some() {
+                rows = rows.to_inexact();
+            }
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    rows
+}
 
 #[derive(Debug, Clone)]
 pub struct IcebergMergeMetadataExec {
@@ -233,7 +267,9 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
+        // With row lineage the node declares no ordering, as it changes the lineage columns:
+        // a sort that the plan above requires must then stay above it.
+        vec![self.row_lineage.is_none() && self.file_lineage.is_empty()]
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -279,6 +315,33 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    /// One row for each input row: the data columns keep their statistics unless row lineage
+    /// fills some of them, and the appended metadata columns have none.
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let input = input_stats[0].as_ref();
+        let mut statistics = Statistics::new_unknown(&self.output_schema);
+        statistics.num_rows = match input.num_rows {
+            Precision::Absent => scanned_rows(&self.input, args.partition()),
+            rows => rows,
+        };
+        if self.row_lineage.is_none() && self.file_lineage.is_empty() {
+            for (output, &index) in self.data_projection.iter().enumerate() {
+                if let Some(column) = input.column_statistics.get(index) {
+                    statistics.column_statistics[output] = column.clone();
+                }
+            }
+        }
+        Ok(Arc::new(statistics))
     }
 
     fn execute(

@@ -876,6 +876,73 @@ async fn a_drop_that_fails_partway_leaves_no_table() {
     assert!(catalog.list_tables(&db).await.unwrap().is_empty());
 }
 
+/// A commit that read the table before a drop and writes the next version after it fails
+/// instead of bringing the table back as that version alone, whose manifests the drop deleted.
+#[tokio::test]
+async fn a_commit_onto_a_table_dropped_meanwhile_does_not_bring_it_back() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    catalog
+        .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", "a")))
+        .await
+        .unwrap();
+    let base = catalog.current_metadata(&db, "t").await.unwrap();
+    let drop = DropTableOptions {
+        if_exists: false,
+        purge: false,
+    };
+    catalog.drop_table(&db, "t", drop).await.unwrap();
+    let committed = catalog
+        .commit(&db, "t", base, &[], &set_property("k", "b"))
+        .await;
+    assert!(
+        matches!(committed, Err(CatalogError::NotFound(..))),
+        "{committed:?}"
+    );
+    assert!(!dir.path().join("db/t/metadata/v3.metadata.json").exists());
+    assert!(matches!(
+        catalog.get_table_for_commit(&db, "t").await,
+        Err(CatalogError::NotFound(..))
+    ));
+    assert!(catalog.list_tables(&db).await.unwrap().is_empty());
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    catalog.get_table_for_commit(&db, "t").await.unwrap();
+}
+
+/// A commit whose base a later commit's clean-up of old metadata files deleted is not a drop.
+#[tokio::test]
+async fn a_commit_whose_base_was_cleaned_up_after_a_later_commit_stands() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let base = catalog.current_metadata(&db, "t").await.unwrap();
+    std::fs::remove_file(dir.path().join("db/t/metadata/v1.metadata.json")).unwrap();
+    let committed = catalog
+        .commit(&db, "t", base, &[], &set_property("k", "b"))
+        .await
+        .unwrap();
+    assert!(
+        committed
+            .metadata_location
+            .is_some_and(|location| location.ends_with("/v2.metadata.json"))
+    );
+    catalog.get_table_for_commit(&db, "t").await.unwrap();
+}
+
 #[tokio::test]
 async fn create_or_replace_keeps_the_table_uuid() {
     let dir = TempDir::new().unwrap();
