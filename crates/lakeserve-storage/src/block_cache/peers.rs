@@ -162,9 +162,11 @@ pub(super) struct PeerCounters {
     pub(super) hedged: AtomicU64,
     /// Of those, reads that the store answered first.
     pub(super) store_won: AtomicU64,
-    /// Reads served to peers, and their bytes.
+    /// Reads served to peers, their bytes, and the microseconds from asking the cache for them to
+    /// their last byte.
     pub(super) served: AtomicU64,
     pub(super) served_bytes: AtomicU64,
+    pub(super) served_micros: AtomicU64,
     /// Peers' reads declined: those it could serve only after the reads it serves, or fetches,
     /// make room.
     pub(super) refused: AtomicU64,
@@ -193,6 +195,7 @@ pub struct PeerReadStats {
     pub store_won: u64,
     pub served: u64,
     pub served_bytes: u64,
+    pub served_micros: u64,
     pub refused: u64,
     pub held_reads: u64,
     pub held_read_bytes: u64,
@@ -212,6 +215,7 @@ impl PeerCounters {
             store_won: get(&self.store_won),
             served: get(&self.served),
             served_bytes: get(&self.served_bytes),
+            served_micros: get(&self.served_micros),
             refused: get(&self.refused),
             held_reads: get(&self.held_reads),
             held_read_bytes: get(&self.held_read_bytes),

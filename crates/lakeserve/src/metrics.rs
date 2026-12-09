@@ -234,6 +234,11 @@ impl Metrics {
                 peers.served_bytes,
             ),
             (
+                "lakeserve_block_cache_peer_served_micros_total",
+                "Microseconds the block cache took to read what it served to other workers, from asking for it to its last byte.",
+                peers.served_micros,
+            ),
+            (
                 "lakeserve_block_cache_peer_refused_total",
                 "Reads from other workers that the block cache declined: it could not serve them without waiting for its fetches, or serves as many as it may.",
                 peers.refused,

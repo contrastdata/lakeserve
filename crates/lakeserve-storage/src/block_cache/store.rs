@@ -247,9 +247,11 @@ impl BlockCacheObjectStore {
             return Err(changed(location));
         }
         let store = self.without_peers();
+        let begun = std::time::Instant::now();
         let read = store
             .read_ranges(location, std::slice::from_ref(&range))
             .await?;
+        let took = begun.elapsed().as_micros() as u64;
         // The version the read found, which a read that learned the object learned.
         if !self
             .cache
@@ -261,6 +263,7 @@ impl BlockCacheObjectStore {
         let bytes = read.into_iter().next().unwrap_or_default();
         PeerCounters::add(&self.cache.peer.served, 1);
         PeerCounters::add(&self.cache.peer.served_bytes, bytes.len() as u64);
+        PeerCounters::add(&self.cache.peer.served_micros, took);
         Ok((bytes, serving))
     }
 
