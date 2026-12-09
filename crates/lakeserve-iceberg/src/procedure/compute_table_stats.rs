@@ -21,6 +21,7 @@
 //! The sketches are an aggregate of a scan of the snapshot, which the engine distributes like any
 //! query; the procedure writes their Puffin file and commits it to the table.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, BinaryArray, RecordBatch, StringArray};
@@ -31,8 +32,8 @@ use datafusion::execution::TaskContext;
 use datafusion_expr::{EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, lit};
 use lakeserve_common_datafusion::scan::wanted_column_groups;
 use lakeserve_function::aggregate::iceberg_column_statistics::ColumnSketch;
-use lakeserve_function::aggregate::iceberg_frequent_items::IcebergFrequentItemsFunction;
-use lakeserve_function::aggregate::iceberg_theta_sketch::IcebergThetaSketchFunction;
+use lakeserve_function::aggregate::iceberg_frequent_items::{IcebergFrequentItemsFunction, decode};
+use lakeserve_function::aggregate::iceberg_theta_sketch::{IcebergThetaSketchFunction, estimate};
 use lakeserve_source::datasource::{OptionLayer, SourceInfo};
 use lakeserve_source::lakeprocedure::LakeProcedureCall;
 use object_store::ObjectStoreExt;
@@ -42,6 +43,7 @@ use super::arguments::{optional_i64, optional_string_list};
 use super::snapshot::{PreparedSnapshotOperation, commit_prepared_operation};
 use super::table::ProcedureTable;
 use crate::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
+use crate::datasource::scan::AppendedFiles;
 use crate::lake_source::{IcebergReadPurpose, build_iceberg_scan, load_iceberg_read_table};
 use crate::logical::IcebergTableSource;
 use crate::operations::statistics_file::{
@@ -80,6 +82,8 @@ struct SketchedSnapshot {
     /// the call computes only some.
     #[serde(default)]
     carried: Option<CarriedStatistics>,
+    #[serde(default)]
+    incremental: bool,
     /// The field IDs of the groups of columns, ascending, in the order of their sketches after
     /// the columns'.
     #[serde(default)]
@@ -163,7 +167,29 @@ pub(super) async fn plan_compute_table_stats(
             kept_and_adopted_groups(metadata, snapshot, &columns, &table_uri, max_groups, !named)
         }
     };
-    let carried = carried_statistics(metadata, snapshot, &columns, &carried_groups);
+    let mut carried = carried_statistics(metadata, snapshot, &columns, &carried_groups);
+    let rows = snapshot
+        .summary()
+        .additional_properties
+        .get("total-records")
+        .and_then(|rows| rows.parse::<u64>().ok())
+        .unwrap_or(0);
+    let stride = frequent_items_stride(rows, FREQUENT_ITEMS_SAMPLE);
+    let mut scan = scan;
+    let mut incremental = false;
+    if session
+        .config()
+        .get_extension::<crate::catalog_tables::MaintenanceTarget>()
+        .is_some()
+        && !named
+        && carried.is_none()
+        && let Some((base, files)) =
+            append_delta(&table, snapshot, &columns, &groups, stride).await?
+    {
+        carried = Some(base);
+        incremental = true;
+        scan = Arc::new(Arc::unwrap_or_clone(scan).with_appended_files(files));
+    }
     let source = Arc::new(IcebergTableSource::new(scan));
     let schema = datafusion_expr::TableSource::schema(source.as_ref());
     let mut read = columns
@@ -177,13 +203,6 @@ pub(super) async fn plan_compute_table_stats(
         .iter()
         .map(|name| schema.index_of(name))
         .collect::<Result<Vec<_>, _>>()?;
-    let rows = snapshot
-        .summary()
-        .additional_properties
-        .get("total-records")
-        .and_then(|rows| rows.parse::<u64>().ok())
-        .unwrap_or(0);
-    let stride = frequent_items_stride(rows, FREQUENT_ITEMS_SAMPLE);
     let sketch = datafusion_expr::AggregateUDF::from(IcebergThetaSketchFunction::new());
     let frequent = datafusion_expr::AggregateUDF::from(IcebergFrequentItemsFunction::new());
     let sketches = columns
@@ -222,6 +241,7 @@ pub(super) async fn plan_compute_table_stats(
                 stride,
                 named,
                 carried,
+                incremental,
                 groups: groups
                     .into_iter()
                     .map(|group| group.into_iter().map(|(id, _)| id).collect())
@@ -235,6 +255,138 @@ pub(super) async fn plan_compute_table_stats(
 
 /// The field IDs and names of the columns of a group.
 type NamedGroup = Vec<(i32, String)>;
+
+async fn append_delta(
+    table: &crate::table::Table,
+    head: &Snapshot,
+    columns: &[(i32, String)],
+    groups: &[NamedGroup],
+    stride: u64,
+) -> Result<Option<(CarriedStatistics, AppendedFiles)>> {
+    use crate::io::load_manifest_list_with_version;
+    use crate::spec::snapshots::Operation;
+    use crate::spec::{ManifestContentType, ManifestStatus};
+    use crate::table::files::manifest_entries;
+
+    let meta = table.metadata();
+    if meta.statistics.is_empty() {
+        return Ok(None);
+    }
+    let parents: HashMap<_, _> = meta
+        .snapshots
+        .iter()
+        .map(|s| (s.snapshot_id(), s))
+        .collect();
+    let complete: HashMap<_, _> = meta
+        .statistics
+        .iter()
+        .filter(|f| file_unreflected_rows(f) == 0)
+        .map(|f| (f.snapshot_id, f))
+        .collect();
+    let mut added = HashSet::new();
+    let mut files = 0usize;
+    let mut snapshot = head;
+    let file = loop {
+        if !added.is_empty()
+            && let Some(&file) = complete.get(&snapshot.snapshot_id())
+        {
+            break file;
+        }
+        if snapshot.summary().operation != Operation::Append
+            || !added.insert(snapshot.snapshot_id())
+        {
+            return Ok(None);
+        }
+        let Some(count) = snapshot
+            .summary()
+            .additional_properties
+            .get("added-data-files")
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| files.checked_add(n))
+        else {
+            return Ok(None);
+        };
+        files = count;
+        let Some(&parent) = snapshot
+            .parent_snapshot_id()
+            .and_then(|id| parents.get(&id))
+        else {
+            return Ok(None);
+        };
+        if head.schema_id().is_none() || parent.schema_id() != head.schema_id() {
+            return Ok(None);
+        }
+        snapshot = parent;
+    };
+    let field_ids: Vec<_> = columns.iter().map(|(id, _)| *id).collect();
+    let groups: Vec<Vec<_>> = groups
+        .iter()
+        .map(|g| g.iter().map(|(id, _)| *id).collect())
+        .collect();
+    let store = table
+        .store_context()
+        .clone()
+        .with_manifest_schemas(meta.schemas.clone().into());
+    let Ok(base) = read_snapshot_sketches(&store, file, Some(&field_ids), Some(&groups)).await
+    else {
+        return Ok(None);
+    };
+    if base.stride != Some(stride)
+        || base.columns.len() != field_ids.len()
+        || !field_ids.iter().all(|id| {
+            base.columns
+                .iter()
+                .any(|(field, s)| field == id && s.frequent.is_some())
+        })
+        || !groups
+            .iter()
+            .all(|ids| base.groups.iter().any(|(fields, _)| fields == ids))
+        || base
+            .columns
+            .iter()
+            .map(|(_, s)| s)
+            .chain(base.groups.iter().map(|(_, s)| s))
+            .any(|s| {
+                estimate(&s.theta).is_err()
+                    || s.frequent.as_ref().is_some_and(|f| decode(f).is_err())
+            })
+    {
+        return Ok(None);
+    }
+    let list =
+        load_manifest_list_with_version(&store, head.manifest_list(), meta.format_version).await?;
+    let mut delta = Vec::new();
+    for manifest in list
+        .entries()
+        .iter()
+        .filter(|m| m.content == ManifestContentType::Data && added.contains(&m.added_snapshot_id))
+    {
+        for entry in manifest_entries(&store, manifest).await? {
+            if entry.status != ManifestStatus::Deleted
+                && entry.snapshot_id.is_some_and(|id| added.contains(&id))
+            {
+                delta.push((
+                    Arc::new(entry.data_file),
+                    entry.sequence_number.unwrap_or(manifest.sequence_number),
+                ));
+            }
+        }
+    }
+    Ok((delta.len() == files).then(|| {
+        (
+            CarriedStatistics {
+                path: file.statistics_path.clone(),
+                file_size: file.file_size_in_bytes,
+                footer_size: file.file_footer_size_in_bytes,
+                field_ids,
+                groups,
+                unreflected_rows: 0,
+                base_snapshot_id: file.snapshot_id,
+            },
+            delta,
+        )
+    }))
+}
 
 /// The columns of a group, each once, in the order of their field IDs.
 fn normalized_group(mut group: NamedGroup) -> NamedGroup {
@@ -598,20 +750,24 @@ pub(crate) async fn commit_table_stats(
             Some(&carried.field_ids),
             Some(&carried.groups),
         );
-        match read.await {
-            Ok(kept) => {
-                for (field_id, mut sketch) in kept.columns {
-                    if kept.stride != sketches.stride {
-                        sketch.frequent = None;
+        if snapshot.incremental {
+            sketches.merge(&read.await?)?;
+        } else {
+            match read.await {
+                Ok(kept) => {
+                    for (field_id, mut sketch) in kept.columns {
+                        if kept.stride != sketches.stride {
+                            sketch.frequent = None;
+                        }
+                        sketches.columns.push((field_id, sketch));
                     }
-                    sketches.columns.push((field_id, sketch));
+                    sketches.groups.extend(kept.groups);
+                    // The columns kept are as stale as before, and as old.
+                    sketches.unreflected_rows = carried.unreflected_rows;
+                    sketches.base_snapshot_id = Some(carried.base_snapshot_id);
                 }
-                sketches.groups.extend(kept.groups);
-                // The columns kept are as stale as before, and as old.
-                sketches.unreflected_rows = carried.unreflected_rows;
-                sketches.base_snapshot_id = Some(carried.base_snapshot_id);
+                Err(error) => log::warn!("cannot read {}: {error}", carried.path),
             }
-            Err(error) => log::warn!("cannot read {}: {error}", carried.path),
         }
     }
     let blobs = statistics_blobs(snapshot.snapshot_id, snapshot.sequence_number, &sketches)?;
@@ -854,6 +1010,7 @@ mod tests {
             stride: 1,
             named: false,
             carried: None,
+            incremental: false,
             groups: vec![vec![1, 2]],
             table_uri: format!("{table}/"),
             adopted,

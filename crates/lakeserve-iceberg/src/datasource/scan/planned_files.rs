@@ -365,7 +365,9 @@ impl FilesReuse {
         limit: Option<usize>,
     ) -> Option<Self> {
         let snapshot = scan.snapshot.as_ref()?;
-        if scan.is_scoped() || scan.file_sample.is_some() || scan.copy_on_write_predicate.is_some()
+        if scan.is_scoped()
+            || scan.selected_files.is_some()
+            || scan.copy_on_write_predicate.is_some()
         {
             return None;
         }

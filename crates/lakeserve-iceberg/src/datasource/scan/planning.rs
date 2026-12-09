@@ -161,7 +161,7 @@ impl IcebergScan {
             filters.is_empty()
                 && limit.is_none()
                 && self.copy_on_write_predicate.is_none()
-                && self.file_sample.is_none()
+                && self.selected_files.is_none()
                 && !snapshot_files.has_delete_manifests()
         });
         if let Some(files) = kept_top_n.and_then(|top_n| snapshot_files.top_n_files(top_n)) {
@@ -177,19 +177,24 @@ impl IcebergScan {
             limit.filter(|_| filters.is_empty() && !snapshot_files.has_delete_manifests());
         // Rows dropped after selection would make the selected files cover fewer rows.
         let selection_limit = file_limit
-            .filter(|_| self.copy_on_write_predicate.is_none() && self.file_sample.is_none());
-        let mut files = self
-            .select_data_files(
-                &pruning_filters,
-                &cache,
-                &store_ctx,
-                &snapshot_files,
-                selection_limit,
-            )
-            .await?;
-        if cache.manifest_prefetch {
-            snapshot_files.prefetch(&cache.manifests, &store_ctx);
-        }
+            .filter(|_| self.copy_on_write_predicate.is_none() && self.selected_files.is_none());
+        let mut files = if let Some(super::SelectedFiles::Appended(files)) = &self.selected_files {
+            files.as_ref().clone()
+        } else {
+            let files = self
+                .select_data_files(
+                    &pruning_filters,
+                    &cache,
+                    &store_ctx,
+                    &snapshot_files,
+                    selection_limit,
+                )
+                .await?;
+            if cache.manifest_prefetch {
+                snapshot_files.prefetch(&cache.manifests, &store_ctx);
+            }
+            files
+        };
         if let Some(predicate) = &self.copy_on_write_predicate {
             files = crate::datasource::copy_on_write::select_copy_on_write_files(
                 predicate,
@@ -199,7 +204,7 @@ impl IcebergScan {
             )
             .candidates;
         }
-        if let Some(sample) = &self.file_sample {
+        if let Some(super::SelectedFiles::Sample(sample)) = &self.selected_files {
             files.retain(|(data_file, _)| sample.keeps(data_file.file_path()));
         }
         if let Some(limit) = file_limit {
@@ -225,7 +230,7 @@ impl IcebergScan {
             .collect::<Vec<_>>();
         if let Some(top_n) = &self.top_n
             && self.copy_on_write_predicate.is_none()
-            && self.file_sample.is_none()
+            && self.selected_files.is_none()
         {
             // Only the files that the top-N takes are asked whether the scan keeps all their rows.
             let before = files.len();
