@@ -201,7 +201,7 @@ pub(super) async fn sweep(
         None => true,
     };
     let mut old = old_files(&store, &prefix, older, hadoop).await?;
-    let current = Path::from(current);
+    let current = Path::parse(current).map_err(external_error)?;
     old.remove(&current);
     let mut local_reachable = vec![current];
     if !old.is_empty() {
@@ -397,4 +397,45 @@ fn local_key(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
 #[cfg(not(unix))]
 fn local_key(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     path.canonicalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use lakeserve_source::lakeprocedure::LakeProcedureValue;
+
+    use super::*;
+    use crate::procedure::descriptor::IcebergProcedureType;
+    use crate::procedure::expire_snapshots::tests::files::{Table, with_snapshots};
+
+    #[tokio::test]
+    async fn an_escaped_current_metadata_key_is_not_an_orphan() -> Result<()> {
+        let table = Table::new();
+        let url = table.url.join("/t%23/").map_err(external_error)?;
+        let mut metadata = with_snapshots(&[]);
+        metadata.location = url.to_string();
+        let head = url
+            .join("metadata/00001-head.metadata.json")
+            .map_err(external_error)?;
+        table
+            .put(head.as_str(), metadata.to_json().map_err(external_error)?)
+            .await;
+        let target = ProcedureTable {
+            table_location: url.to_string(),
+            table_properties: vec![],
+            lakehouse_table: None,
+        };
+        let call = LakeProcedureInvocation {
+            procedure: IcebergProcedureType::RemoveOrphanFiles
+                .descriptor()
+                .ok_or_else(|| DataFusionError::Internal("missing descriptor".into()))?,
+            arguments: vec![
+                LakeProcedureValue::Utf8("t".into()),
+                LakeProcedureValue::TimestampMicros(i64::MAX),
+                LakeProcedureValue::Null,
+                LakeProcedureValue::Boolean(true),
+            ],
+        };
+        assert_eq!(sweep(&table.ctx, &url, &target, &call).await?.num_rows(), 0);
+        Ok(())
+    }
 }
