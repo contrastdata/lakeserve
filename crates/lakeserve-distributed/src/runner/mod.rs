@@ -279,16 +279,17 @@ impl DistributedJobRunner {
         // could use meanwhile, and for memory again once a place is free.
         let hold: Box<dyn Send> = match exclusive {
             Some(exclusive) => Box::new(exclusive),
-            None => loop {
-                if let Some(shared) = self.background.gate.try_shared() {
-                    break Box::new(shared);
-                }
-                // It waits for memory again in the place it came to.
+            None => {
                 let arrival = admitted.as_ref().map(Admitted::arrival);
-                drop(admitted);
-                drop(self.background.gate.shared().await?);
-                admitted = self.admitted(ctx, &plan, priority, false, arrival).await;
-            },
+                Box::new(
+                    self.background
+                        .gate
+                        .shared_with_grant(&mut admitted, || {
+                            self.admitted(ctx, &plan, priority, false, arrival)
+                        })
+                        .await?,
+                )
+            }
         };
         let grants = admitted.as_ref().map(Admitted::grants).unwrap_or_default();
         let (runner, ctx, counted) = (self.clone(), ctx.clone(), progress.clone());

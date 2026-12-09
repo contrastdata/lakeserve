@@ -10,7 +10,7 @@ use std::time::Duration;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use lakeserve_common_datafusion::error::UnavailableError;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
@@ -85,6 +85,26 @@ impl BackgroundGate {
     /// A shared hold, if one is free now.
     pub(super) fn try_shared(&self) -> Option<OwnedRwLockReadGuard<()>> {
         Arc::clone(&self.lock).try_read_owned().ok()
+    }
+
+    pub(super) async fn shared_with_grant<T, F: Future<Output = Option<T>>>(
+        &self,
+        grant: &mut Option<T>,
+        readmit: impl FnOnce() -> F,
+    ) -> Result<OwnedRwLockReadGuard<()>> {
+        if let Some(hold) = self.try_shared() {
+            return Ok(hold);
+        }
+        drop(grant.take());
+        let hold = self.shared().await?;
+        let mut readmit = std::pin::pin!(readmit());
+        if let Some(ready) = (&mut readmit).now_or_never() {
+            *grant = ready;
+            return Ok(hold);
+        }
+        drop(hold);
+        *grant = readmit.await;
+        self.shared().await
     }
 
     /// A shared hold, unless too many queries wait for one already or none comes within
@@ -247,6 +267,45 @@ mod tests {
         ));
         assert!(released.await.is_err());
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contended_background_waiters_keep_the_slot_they_are_granted() {
+        let gate = BackgroundGate::new(2, 1);
+        let first = gate.shared().await.unwrap();
+        let (mut a, mut b) = (Some(()), Some(()));
+        let mut second = Box::pin(gate.shared_with_grant(&mut a, || std::future::ready(Some(()))));
+        let mut third = Box::pin(gate.shared_with_grant(&mut b, || std::future::ready(Some(()))));
+        assert!((&mut second).now_or_never().is_none());
+        assert!((&mut third).now_or_never().is_none());
+        drop(first);
+        let held = second.now_or_never().unwrap().unwrap();
+        assert!((&mut third).now_or_never().is_none());
+        drop(held);
+        assert!(third.now_or_never().unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readmission_waits_for_memory_without_blocking_an_exclusive_rerun() {
+        let gate = BackgroundGate::new(2, 1);
+        let first = gate.shared().await.unwrap();
+        let admit = tokio::sync::Notify::new();
+        let mut grant = Some(());
+        let mut next = Box::pin(gate.shared_with_grant(&mut grant, || async {
+            admit.notified().await;
+            Some(())
+        }));
+        assert!((&mut next).now_or_never().is_none());
+        drop(first);
+        assert!((&mut next).now_or_never().is_none());
+        let exclusive = gate.exclusive(Duration::ZERO).await.unwrap();
+        admit.notify_one();
+        assert!((&mut next).now_or_never().is_none());
+        let mut later = Box::pin(gate.shared());
+        assert!((&mut later).now_or_never().is_none());
+        drop(exclusive);
+        assert!(next.now_or_never().unwrap().is_ok());
+        assert_eq!(grant, Some(()));
     }
 
     #[tokio::test(start_paused = true)]
