@@ -7,21 +7,23 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
+use datafusion::arrow::datatypes::Schema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
+use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 
-use super::aggregate::{aggregated_input, is_complete};
-use super::comparison::to_f64;
+use super::aggregate::{aggregate_of_groups, aggregated_input, expression_range, is_complete};
 use super::{SessionStatistics, session_statistics};
 use crate::PhysicalOptimizerRule;
 
@@ -93,7 +95,32 @@ pub(super) fn with_subquery_estimates(
             }
         }
     })?;
-    Ok((rewritten.transformed && !missing).then_some(rewritten.data))
+    if !rewritten.transformed || missing {
+        return Ok(None);
+    }
+    // What the estimates make constant is computed, as a literal compares as one.
+    let folded = rewritten.data.transform_up(|node| {
+        if node.is::<Literal>() || !collect_columns(&node).is_empty() {
+            return Ok(Transformed::no(node));
+        }
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(1)),
+        )?;
+        let value = match node.evaluate(&batch) {
+            Ok(ColumnarValue::Scalar(value)) => Some(value),
+            Ok(ColumnarValue::Array(array)) if array.len() == 1 => {
+                ScalarValue::try_from_array(&array, 0).ok()
+            }
+            _ => None,
+        };
+        Ok(match value {
+            Some(value) => Transformed::yes(Arc::new(Literal::new(value)) as Arc<dyn PhysicalExpr>),
+            None => Transformed::no(node),
+        })
+    })?;
+    Ok(Some(folded.data))
 }
 
 /// The estimated values of the one row that `plan` returns, if it aggregates its input into one
@@ -110,18 +137,37 @@ fn estimated_row(
             return Ok(None);
         };
         let input_statistics = statistics.compute(input.as_ref())?;
+        let rows =
+            |plan: &dyn ExecutionPlan| Ok(statistics.compute(plan)?.num_rows.get_value().copied());
         let schema = plan.schema();
-        return Ok(aggregate
-            .aggr_expr()
-            .iter()
-            .enumerate()
-            .map(|(index, function)| {
-                let name = function.fun().name();
-                let arguments = function.expressions();
-                let value = estimated_aggregate(name, &arguments, &input_statistics)?;
-                value.cast_to(schema.field(index).data_type()).ok()
-            })
-            .collect());
+        let mut row = vec![];
+        for (index, function) in aggregate.aggr_expr().iter().enumerate() {
+            let name = function.fun().name();
+            let arguments = function.expressions();
+            let value = match estimated_aggregate(name, &arguments, &input_statistics) {
+                Some(value) => Some(value),
+                // The aggregate of the aggregates of another aggregation's groups.
+                None => match arguments.as_slice() {
+                    [argument] if !function.is_distinct() => {
+                        match argument.downcast_ref::<Column>() {
+                            Some(column) => {
+                                aggregate_of_groups(name, input, column.index(), &rows)?
+                                    .map(|value| ScalarValue::Float64(Some(value)))
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                },
+            };
+            let Some(value) =
+                value.and_then(|value| value.cast_to(schema.field(index).data_type()).ok())
+            else {
+                return Ok(None);
+            };
+            row.push(value);
+        }
+        return Ok(Some(row));
     }
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
         let Some(row) = estimated_row(projection.input(), statistics)? else {
@@ -156,9 +202,10 @@ fn estimated_row(
 }
 
 /// The value that aggregate function `name` of `arguments` gives rows of `input` statistics:
-/// their count, the middle of a column's range times their count for a sum, as the column's
-/// values were spread evenly over it, the middle for an average, the ends for a minimum or a
-/// maximum.
+/// their count, the middle of the argument's range times their count for a sum, as its values
+/// were spread evenly over it, the middle for an average, the ends for a minimum or a maximum.
+/// The range of an argument that computes on columns is that interval arithmetic gives the
+/// columns' ranges.
 fn estimated_aggregate(
     name: &str,
     arguments: &[Arc<dyn PhysicalExpr>],
@@ -176,10 +223,12 @@ fn estimated_aggregate(
             .and_then(|column| column.null_count.get_value())
             .map_or(rows, |nulls| rows.saturating_sub(*nulls))
     };
+    let range = match arguments {
+        [argument] => expression_range(argument, input),
+        _ => None,
+    };
     let middle = || {
-        let column = column?;
-        let low = to_f64(column.min_value.get_value()?)?;
-        let high = to_f64(column.max_value.get_value()?)?;
+        let (low, high) = range?;
         Some((low + high) / 2.0)
     };
     match name {
@@ -195,8 +244,14 @@ fn estimated_aggregate(
             middle()? * non_null(rows) as f64,
         ))),
         "avg" => Some(ScalarValue::Float64(Some(middle()?))),
-        "min" => column?.min_value.get_value().cloned(),
-        "max" => column?.max_value.get_value().cloned(),
+        "min" => match column {
+            Some(column) => column.min_value.get_value().cloned(),
+            None => Some(ScalarValue::Float64(Some(range?.0))),
+        },
+        "max" => match column {
+            Some(column) => column.max_value.get_value().cloned(),
+            None => Some(ScalarValue::Float64(Some(range?.1))),
+        },
         _ => None,
     }
 }
@@ -205,12 +260,14 @@ fn estimated_aggregate(
 mod tests {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::functions_aggregate::average::avg_udaf;
+    use datafusion::functions_aggregate::min_max::max_udaf;
+    use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion::logical_expr::Operator;
     use datafusion::logical_expr::physical_planning_context::{
         ScalarSubqueryResults, SubqueryIndex,
     };
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
-    use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, col};
+    use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, col, lit};
     use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::filter::FilterExec;
     use datafusion::physical_plan::scalar_subquery::ScalarSubqueryLink;
@@ -270,6 +327,93 @@ mod tests {
         assert!(
             rows.get_value()
                 .is_some_and(|rows| (490..=510).contains(rows)),
+            "{rows:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn averages_of_the_sums_of_groups_are_their_mean() -> Result<()> {
+        // 100,000 sales of 1000 customers, amounts uniform over 1 to 100: sums of 100 amounts a
+        // customer, of mean 5050. The filter keeps the customers whose sum is above 5% of the
+        // average sum: nearly all of them. The greatest sum is left unknown.
+        let sales = table("s", 100_000, &[1000, 100]);
+        let total = |input: &Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+            let schema = input.schema();
+            let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("s1", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("total")
+                .build()?;
+            Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::new_single(vec![(col("s0", &schema)?, "s0".to_string())]),
+                vec![Arc::new(sum)],
+                vec![None],
+                Arc::clone(input),
+                schema,
+            )?))
+        };
+        let totals = total(&sales)?;
+        let totals_schema = totals.schema();
+        let of_totals = |function, alias: &str| -> Result<Arc<dyn ExecutionPlan>> {
+            let aggregate =
+                AggregateExprBuilder::new(function, vec![col("total", &totals_schema)?])
+                    .schema(Arc::clone(&totals_schema))
+                    .alias(alias)
+                    .build()?;
+            Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::new_single(vec![]),
+                vec![Arc::new(aggregate)],
+                vec![None],
+                Arc::clone(&totals),
+                Arc::clone(&totals_schema),
+            )?))
+        };
+        let average = of_totals(avg_udaf(), "average")?;
+        let greatest = of_totals(max_udaf(), "greatest")?;
+        let results = ScalarSubqueryResults::new(2);
+        let value = Arc::new(ScalarSubqueryExpr::new(
+            average.schema().field(0).data_type().clone(),
+            true,
+            SubqueryIndex::new(0),
+            results.clone(),
+        ));
+        let threshold = Arc::new(BinaryExpr::new(lit(0.05), Operator::Multiply, value));
+        let total_column = Arc::new(CastExpr::new(
+            col("total", &totals_schema)?,
+            DataType::Float64,
+            None,
+        ));
+        let above = Arc::new(BinaryExpr::new(total_column, Operator::Gt, threshold));
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(above, total(&sales)?)?);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(ScalarSubqueryExec::new(
+            Arc::clone(&filter),
+            vec![
+                ScalarSubqueryLink {
+                    plan: average,
+                    index: SubqueryIndex::new(0),
+                },
+                ScalarSubqueryLink {
+                    plan: greatest,
+                    index: SubqueryIndex::new(1),
+                },
+            ],
+            results.clone(),
+        ));
+        let mut config = ConfigOptions::default();
+        config.optimizer.use_statistics_registry = true;
+        EstimateScalarSubqueries.optimize(plan, &config)?;
+        assert_eq!(
+            results.estimate(SubqueryIndex::new(0)),
+            Some(ScalarValue::Float64(Some(5050.0)))
+        );
+        assert_eq!(results.estimate(SubqueryIndex::new(1)), None);
+        let rows = StatisticsContext::new_with_registry(statistics_registry())
+            .compute(filter.as_ref(), &StatisticsArgs::new())?
+            .num_rows;
+        assert!(
+            rows.get_value().is_some_and(|rows| *rows >= 990),
             "{rows:?}"
         );
         Ok(())

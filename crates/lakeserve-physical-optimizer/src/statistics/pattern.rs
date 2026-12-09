@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch};
@@ -112,12 +113,15 @@ pub(super) fn lineage_samples(
     scan_samples(config, &name)
 }
 
-/// The sampled values of the column `name` of the files of a scan.
+/// The sampled values of the column `name` of the files of a scan, once for each file: the
+/// ranges of a file that the scan reads in several partitions share its samples.
 pub(super) fn scan_samples(config: &FileScanConfig, name: &str) -> Result<Option<ArrayRef>> {
+    let mut files = HashSet::new();
     let samples = config
         .file_groups
         .iter()
         .flat_map(|group| group.iter())
+        .filter(|file| files.insert(&file.object_meta.location))
         .filter_map(|file| file.extensions.get::<ColumnSamples>()?.get(name).cloned())
         .collect::<Vec<_>>();
     if samples.is_empty() {
@@ -233,6 +237,34 @@ mod tests {
         assert_eq!(filtered_rows(scan(names(50, 25)), "%green%")?, 350);
         // Too few values to tell: the default selectivity.
         assert_eq!(filtered_rows(scan(names(5, 5)), "%green%")?, 200);
+        Ok(())
+    }
+
+    #[test]
+    fn files_read_in_ranges_count_their_samples_once() -> Result<()> {
+        let samples = || {
+            ColumnSamples(vec![(
+                "name".to_string(),
+                Arc::new(StringArray::from(names(50, 25))),
+            )])
+        };
+        let range = |start| {
+            PartitionedFile::new("a.parquet", 100)
+                .with_range(start, start + 50)
+                .with_extension(samples())
+        };
+        let schema = Schema::new(vec![Field::new("name", DataType::Utf8View, false)]);
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::new(schema))),
+        )
+        .with_file_groups(vec![
+            FileGroup::new(vec![range(0)]),
+            FileGroup::new(vec![range(50)]),
+        ])
+        .build();
+        let values = super::scan_samples(&config, "name")?.map(|values| values.len());
+        assert_eq!(values, Some(50));
         Ok(())
     }
 }

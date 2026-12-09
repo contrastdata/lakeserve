@@ -42,13 +42,15 @@ pub(super) fn comparison_selectivity(expr: &dyn PhysicalExpr, input: &Statistics
 }
 
 /// The fraction of rows that an inequality keeps against a value unknown when the plan is made,
-/// PostgreSQL's `DEFAULT_INEQ_SEL`.
-const UNKNOWN_VALUE_INEQUALITY_SELECTIVITY: f64 = 1.0 / 3.0;
+/// as Oracle estimates a range predicate on a bind variable it does not peek at: estimates of
+/// subqueries leave unknown the values that compare with few rows, the extremes of groups, and
+/// thresholds near them keep few.
+const UNKNOWN_VALUE_INEQUALITY_SELECTIVITY: f64 = 0.05;
 
 /// The fraction of rows `expr` keeps if it compares a column of `input` with a value unknown
 /// when the plan is made, such as a scalar subquery's: an equality keeps one of the column's
 /// distinct values, as in PostgreSQL's `var_eq_non_const`, and an inequality
-/// [`UNKNOWN_VALUE_INEQUALITY_SELECTIVITY`], as in its `scalarineqsel`.
+/// [`UNKNOWN_VALUE_INEQUALITY_SELECTIVITY`].
 pub(super) fn unknown_value_selectivity(
     expr: &dyn PhysicalExpr,
     input: &Statistics,

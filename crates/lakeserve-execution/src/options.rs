@@ -453,6 +453,12 @@ config_namespace! {
         /// planning wanted) instead of taking the columns as independent. Scans read the option
         /// when they are planned. Planning notes the groups it wanted either way.
         pub column_group_statistics: bool, default = true
+        /// The most rows of a table for which planning runs the filter of a scan of it on its
+        /// rows, through the scan's cache, and estimates the filter, and the joins of the rows it
+        /// keeps, from those rows: a filter on one column then estimates where the kept rows lie
+        /// in the others, as the dates of one year do among the table's keys. Tables with deletes
+        /// are not run. 0 runs none. Running a quarter million rows takes a few milliseconds.
+        pub filter_sample_max_rows: usize, default = 1 << 18
         /// How the session's queries plan with the rows that earlier queries observed: `auto`, as
         /// the server's history decides, which with `validate_plans` plans a query's runs in turn
         /// with all of it, without the joins it observed and without it; or always

@@ -26,6 +26,7 @@ use lakeserve_common_datafusion::history::CardinalityHistory;
 use crate::aggregate_result_join_keys::AggregateResultJoinKeys;
 use crate::barrier::EnforceBarrierPartitioning;
 use crate::collect_left::RewriteCollectLeftHashJoin;
+use crate::collect_small_builds::CollectSmallBuilds;
 use crate::empty_inputs::PropagateEmptyInputs;
 use crate::explicit_repartition::RewriteExplicitRepartition;
 use crate::filter_pushdown::PostFilterPushdown;
@@ -44,6 +45,7 @@ pub use crate::statistics::{statistics_registry, statistics_registry_with_histor
 mod aggregate_result_join_keys;
 mod barrier;
 mod collect_left;
+mod collect_small_builds;
 mod correlation_cast;
 mod empty_inputs;
 mod explicit_repartition;
@@ -106,6 +108,7 @@ pub fn get_physical_optimizers(
         })));
     }
     rules.push(Arc::new(JoinSelection::new()));
+    rules.push(Arc::new(CollectSmallBuilds));
     rules.push(Arc::new(SelectSemiJoinBuildSide));
     rules.push(Arc::new(AggregateResultJoinKeys));
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
