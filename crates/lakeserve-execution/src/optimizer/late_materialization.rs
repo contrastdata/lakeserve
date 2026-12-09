@@ -67,7 +67,12 @@ impl PhysicalOptimizerRule for LateMaterialization {
         let config = Arc::new(config.clone());
         plan.transform_down(|node| {
             let rewritten = match kept_rows(&node) {
-                Some(rows) if rows <= max_rows => fetched_late(&node, rows, &config)?,
+                // A plan that cannot be rewritten runs as it is.
+                Some(rows) if rows <= max_rows => fetched_late(&node, rows, &config)
+                    .unwrap_or_else(|error| {
+                        log::warn!("not reading the rows of a top-N late: {error}");
+                        None
+                    }),
                 _ => None,
             };
             Ok(match rewritten {

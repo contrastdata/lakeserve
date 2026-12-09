@@ -174,7 +174,12 @@ impl RowFetchExec {
             index < schema.fields().len() && schema.field(index).data_type() == &DataType::Int64
         };
         if !is_id(&input_schema, row_id) || !is_id(&source_schema, read) {
-            return internal_err!("a row fetch reads Int64 row ids");
+            return internal_err!(
+                "a row fetch reads Int64 row ids, not {:?} at {row_id} of its input or {:?} \
+                 at the end of its source",
+                input_schema.fields().get(row_id).map(|field| field.data_type()),
+                source_schema.fields().get(read).map(|field| field.data_type()),
+            );
         }
         if !(1..=MAX_FILE_BITS).contains(&file_bits) {
             return internal_err!("a row fetch keys files by 1 to {MAX_FILE_BITS} bits");
