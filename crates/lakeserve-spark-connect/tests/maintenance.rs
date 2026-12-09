@@ -362,6 +362,23 @@ async fn a_new_table_is_marked_compacted_and_reported() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_targets_a_namespace_named_after_a_catalog() {
+    let server = Server::new(false).await;
+    server.sql("CREATE DATABASE local.local").await;
+    server.sql("CREATE TABLE local.local.t (id BIGINT)").await;
+    server.sql("INSERT INTO local.local.t VALUES (1)").await;
+    let sql = lakeserve_maintenance_service::execute::statement(
+        &["local".into(), "local".into(), "t".into()],
+        &lakeserve_maintenance::Action::ComputeStats,
+        &Policy::default(),
+        false,
+    )
+    .unwrap();
+    server.sql(&sql).await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn statistics_are_computed_without_analyze() {
     let server = Server::new(false).await;
     server

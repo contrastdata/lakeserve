@@ -29,10 +29,10 @@ pub fn statement(
     policy: &Policy,
     sorted: bool,
 ) -> Result<String> {
-    let [catalog, path @ ..] = table else {
+    let Some(catalog) = table.first() else {
         return Err(DataFusionError::Plan("a table without a name".to_string()));
     };
-    let name = path
+    let name = table
         .iter()
         .map(|part| identifier(part))
         .collect::<Vec<_>>()

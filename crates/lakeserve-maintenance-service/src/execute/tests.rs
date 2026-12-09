@@ -39,7 +39,7 @@ fn a_compaction_names_exactly_its_files_and_the_strategy_of_the_sort_order() {
     let sql = statement(&table(), &action, &Policy::default(), false).unwrap();
     assert_eq!(
         sql,
-        "CALL `my cat`.system.rewrite_data_files(table => '`db`.`t``x`', strategy => 'binpack', \
+        "CALL `my cat`.system.rewrite_data_files(table => '`my cat`.`db`.`t``x`', strategy => 'binpack', \
          files => array('s3://b/a.parquet', 's3://b/it\\'s.parquet', 's3://b/c.parquet'))"
     );
     plans(&sql);
@@ -56,7 +56,7 @@ fn the_other_actions_are_their_procedures() {
     };
     let sql = statement(&table(), &expire, &policy, false).unwrap();
     assert!(
-        sql.ends_with("expire_snapshots(table => '`db`.`t``x`', older_than => timestamp_millis(1765000000000))"),
+        sql.ends_with("expire_snapshots(table => '`my cat`.`db`.`t``x`', older_than => timestamp_millis(1765000000000))"),
         "{sql}"
     );
     plans(&sql);
