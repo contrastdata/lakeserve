@@ -648,8 +648,7 @@ pub(crate) async fn commit_table_stats(
         table.lakehouse_table(),
         false,
         snapshot.table_uuid,
-        deadline,
-        uploads,
+        (deadline, uploads),
         |metadata| {
             let statistics = statistics.clone();
             async move {

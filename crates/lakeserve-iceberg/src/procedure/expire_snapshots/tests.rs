@@ -379,6 +379,7 @@ pub(in crate::procedure) mod files {
 
     use super::super::unreachable_files;
     use super::metadata;
+    use crate::operations::write::uncommitted::UncommittedFiles;
     use crate::procedure::reachable::FileKind;
     use crate::spec::manifest::{ManifestMetadata, ManifestWriterBuilder};
     use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};

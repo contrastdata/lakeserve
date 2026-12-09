@@ -36,8 +36,7 @@ async fn check_procedure_upload(deadline: PublishDeadline, expired: bool) -> Res
         None,
         false,
         base.table_uuid,
-        deadline,
-        uploads,
+        (deadline, uploads),
         |_| {
             std::future::ready(Ok(PreparedSnapshotOperation {
                 changed: true,

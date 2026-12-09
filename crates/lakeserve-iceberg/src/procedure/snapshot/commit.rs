@@ -58,8 +58,7 @@ pub(crate) async fn commit_snapshot_operation(
         lakehouse_table,
         false,
         None,
-        PublishDeadline::start(),
-        UncommittedFiles::default(),
+        (PublishDeadline::start(), UncommittedFiles::default()),
         |metadata| std::future::ready(operation.prepare(&metadata, output_schema.clone())),
     )
     .await?;
@@ -75,8 +74,7 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     lakehouse_table: Option<&LakehouseExecutionContext>,
     require_exact_base: bool,
     expected_uuid: Option<uuid::Uuid>,
-    deadline: PublishDeadline,
-    mut uploads: UncommittedFiles,
+    (deadline, mut uploads): (PublishDeadline, UncommittedFiles),
     mut prepare: F,
 ) -> Result<CommittedOperation<T>>
 where
@@ -226,7 +224,9 @@ where
                             })?
                     {
                         if require_exact_base {
-                            return plan_err!("Expiry may have committed on an unconfirmed predecessor; no files deleted");
+                            return plan_err!(
+                                "Expiry may have committed on an unconfirmed predecessor; no files deleted"
+                            );
                         }
                         return Ok(CommittedOperation {
                             base,

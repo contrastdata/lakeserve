@@ -93,17 +93,35 @@ impl UncommittedFiles {
     ) -> object_store::Result<PutResult> {
         let target = Arc::clone(store);
         let key = path.clone();
-        Self::upload(store, path, async move { target.put_opts(&key, bytes, options).await }).await
+        Self::upload(store, path, async move {
+            target.put_opts(&key, bytes, options).await
+        })
+        .await
     }
 
-    pub(crate) async fn copy(&mut self, store: &Arc<dyn ObjectStore>, source: Path, dest: Path) -> object_store::Result<()> {
-        self.create(store, dest.clone(), PutPayload::default()).await?;
+    pub(crate) async fn copy(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+        source: Path,
+        dest: Path,
+    ) -> object_store::Result<()> {
+        self.create(store, dest.clone(), PutPayload::default())
+            .await?;
         let target = Arc::clone(store);
         let key = dest.clone();
-        Self::upload(store, &dest, async move { target.copy(&source, &key).await }).await
+        Self::upload(
+            store,
+            &dest,
+            async move { target.copy(&source, &key).await },
+        )
+        .await
     }
 
-    async fn upload<T: Send + 'static>(store: &Arc<dyn ObjectStore>, path: &Path, write: impl Future<Output = object_store::Result<T>> + Send + 'static) -> object_store::Result<T> {
+    async fn upload<T: Send + 'static>(
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        write: impl Future<Output = object_store::Result<T>> + Send + 'static,
+    ) -> object_store::Result<T> {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return write.await;
         };
