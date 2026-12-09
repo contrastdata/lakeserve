@@ -160,15 +160,13 @@ impl MultipartUpload for AbortOnDropUpload {
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
-        self.upload()?;
-        let Some(mut upload) = self.inner.take() else {
-            return Ok(());
-        };
-        let aborted = upload.abort().await;
+        let aborted = self.upload()?.abort().await;
         if self.completing {
             remove_after_abort(&self.store, &self.path).await;
         }
-        self.cleanups.spawn(abort_again(self.cleanups, upload));
+        if let Some(upload) = self.inner.take() {
+            self.cleanups.spawn(abort_again(self.cleanups, upload));
+        }
         aborted
     }
 }
@@ -285,9 +283,26 @@ mod tests {
         }
 
         async fn abort(&mut self) -> object_store::Result<()> {
+            tokio::task::yield_now().await;
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_an_explicit_abort_still_finishes_aborting_the_upload() {
+        let aborts = Arc::new(AtomicUsize::new(0));
+        let mut upload = AbortOnDropUpload::new(
+            Box::new(Counted(Arc::clone(&aborts))),
+            Arc::new(object_store::memory::InMemory::new()),
+            Path::from("cancelled"),
+        );
+        let mut abort = upload.abort();
+        assert!(futures::poll!(&mut abort).is_pending());
+        drop(abort);
+        drop(upload);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(aborts.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test(start_paused = true)]
