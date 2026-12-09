@@ -118,6 +118,10 @@ config_namespace! {
         /// ranges when that is estimated to cost less, by where its ranges were last read and how
         /// busy the workers are. Without it, it runs whole on the worker owning the most of it.
         pub spread_by_cost: bool, default = true
+        /// Whether workers read the blocks of file ranges that other workers own from those
+        /// workers' block caches rather than from object storage, so that each range is fetched
+        /// and cached once in the cluster, on its owner.
+        pub peer_cache_reads: bool, default = true
         /// The most bytes a stage may decode in scans that every worker of it reads whole.
         pub replicated_scan_max_size: u64, default = 2 << 30
         /// Whether a coordinator with workers chooses each inner hash join's distribution by

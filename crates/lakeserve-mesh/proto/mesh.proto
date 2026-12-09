@@ -150,6 +150,35 @@ message StartTask {
   // Whether the task's own stage observes the rows its operators output for the coordinator's
   // history: one that scans tables or reads exchanges, when the coordinator keeps a history.
   bool observe = 17;
+  // The ranges of data files that the task's scans read and another worker owns, with their
+  // owners: the worker reads the blocks of each range it does not hold from its owner's cache.
+  repeated OwnedRange owned_ranges = 18;
+}
+
+// Bytes `start..end` of a data file, which the worker `owner` of the task's `peers` caches.
+message OwnedRange {
+  // The URL of the object store, such as `s3://bucket`.
+  string store = 1;
+  string location = 2;
+  uint64 start = 3;
+  uint64 end = 4;
+  string owner = 5;
+  // The key that places the range, which reads of it are recorded under.
+  uint64 placement = 6;
+}
+
+// Opens a stream of bytes of a data file that the worker owns, read through its cache, for a
+// worker that does not own them: the bytes as Data frames, then End; or an Error if the worker
+// holds the object at another version or cannot read it.
+message BlockRead {
+  // The URL of the object store, such as `s3://bucket`.
+  string store = 1;
+  string location = 2;
+  // The version of the object the reader knows: its size and entity tag.
+  uint64 size = 3;
+  string e_tag = 4;
+  uint64 start = 5;
+  uint64 end = 6;
 }
 
 // How a query runs, wherever its operators run: the coordinator's QueryPolicy.

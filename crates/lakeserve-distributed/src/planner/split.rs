@@ -5,12 +5,16 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::FileGroup;
-use lakeserve_common_datafusion::scan::ParquetScanMetadata;
+use datafusion::physical_plan::ExecutionPlan;
+use lakeserve_common_datafusion::scan::{ParquetScanMetadata, is_scoped_store_url, parquet_scan};
 use lakeserve_mesh::WorkerInfo;
+use lakeserve_mesh::proto::OwnedRange;
 use twox_hash::XxHash3_64;
 
+use super::qualify::scan_files;
 use crate::locality::RangeRead;
 
 /// The placement unit, a multiple of the block cache's blocks; coordinators sharing workers must
@@ -65,6 +69,87 @@ pub(super) fn reading(mut splits: Vec<Split>, columns: &Arc<[Arc<str>]>) -> Vec<
         split.columns = Arc::clone(columns);
     }
     splits
+}
+
+/// The worker of `workers` that owns a range: the first of [`ranked_workers`].
+pub(crate) fn owner_of(workers: &[WorkerInfo], path: &str, range: u64) -> Option<usize> {
+    let mut key = Vec::with_capacity(path.len() + 32);
+    (workers.iter().enumerate())
+        .map(|(i, w)| (score_with(&mut key, &w.id, path, range), i))
+        .max()
+        .map(|(_, i)| i)
+}
+
+/// Whether workers read the files of the store at `url` from one another's caches: those of S3,
+/// which caches serve, when every worker keeps blocks on disk to serve them from.
+pub(crate) fn peer_readable(url: &str) -> bool {
+    url.starts_with("s3://")
+}
+
+/// Whether every worker of `workers` keeps a disk block cache that serves its peers.
+pub(crate) fn serve_peers(workers: &[WorkerInfo]) -> bool {
+    (workers.iter()).all(|worker| worker.disk_cache_bytes.is_some_and(|bytes| bytes > 0))
+}
+
+/// Whether work that reads files of the stores at `stores` reads them from peers' caches, when
+/// the session reads peers' caches (`on`) and runs on `workers`.
+pub(crate) fn reads_peers<'a>(
+    on: bool,
+    workers: &[WorkerInfo],
+    mut stores: impl Iterator<Item = &'a str>,
+) -> bool {
+    on && workers.len() > 1 && serve_peers(workers) && stores.all(peer_readable)
+}
+
+/// The placement ranges of the data files that the Parquet scans of `plan` read, each with the
+/// worker of `workers` that owns it, where fanned-out stages read and cache it; those of the
+/// worker `except` left out. Files of stores that a read registered with credentials of its own
+/// have none: no cache shares them.
+pub(crate) fn owned_ranges(
+    plan: &Arc<dyn ExecutionPlan>,
+    workers: &[WorkerInfo],
+    except: Option<usize>,
+) -> Vec<OwnedRange> {
+    let mut seen = HashSet::new();
+    let mut owned = vec![];
+    let _ = plan.apply(|node| {
+        let Some((config, _)) = parquet_scan(node) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let store = config.object_store_url.as_str();
+        if is_scoped_store_url(&config.object_store_url) || !peer_readable(store) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        for split in split_files(scan_files(config)) {
+            let location = split.file.object_meta.location.as_ref();
+            let Some(bytes) = &split.file.range else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (u64::try_from(bytes.start), u64::try_from(bytes.end))
+            else {
+                continue;
+            };
+            let Some(owner) = owner_of(workers, location, split.range) else {
+                continue;
+            };
+            if Some(owner) == except
+                || start >= end
+                || !seen.insert((store, location.to_string(), start))
+            {
+                continue;
+            }
+            owned.push(OwnedRange {
+                store: store.to_string(),
+                location: location.to_string(),
+                start,
+                end,
+                owner: workers[owner].id.clone(),
+                placement: split.range,
+            });
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    owned
 }
 
 /// The workers in order of preference for a range: its owner first, then its replacements.
@@ -384,6 +469,26 @@ mod tests {
 
     use super::*;
     use crate::test::worker;
+
+    #[test]
+    fn work_reads_peers_caches_only_of_stores_they_serve_on_workers_that_cache() {
+        let cached = |id| WorkerInfo {
+            disk_cache_bytes: Some(1 << 30),
+            ..worker(id, 8)
+        };
+        let workers = [cached("a"), cached("b")];
+        let s3 = || ["s3://bucket", "s3://other"].into_iter();
+        assert!(reads_peers(true, &workers, s3()));
+        assert!(!reads_peers(false, &workers, s3()));
+        // Stores that no cache serves, and workers without a disk cache to serve from.
+        assert!(!reads_peers(
+            true,
+            &workers,
+            ["s3://bucket", "gs://bucket"].into_iter()
+        ));
+        assert!(!reads_peers(true, &[cached("a"), worker("b", 8)], s3()));
+        assert!(!reads_peers(true, &workers[..1], s3()));
+    }
 
     #[test]
     fn files_split_into_aligned_ranges_once() {

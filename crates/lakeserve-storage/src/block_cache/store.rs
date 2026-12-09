@@ -17,19 +17,35 @@ use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, Result, UploadPart,
 };
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::completion::Partial;
 use super::fetch::{FetchFor, Started};
 use super::files::{BeyondEnd, Block, BlockFiles, Piece, ReadError, Reading};
 use super::meta::{Object, decode_meta};
+use super::peers::{PeerCounters, PeerStatus};
 use super::pread::PiecesRead;
 use super::write_through::StagedUpload;
 use super::{
-    BLOCK_SIZE, BlockCache, Fetch, SLICE_SIZE, TINY_READ_BYTES, Unit, keep_meta, lock, meta_key,
+    BLOCK_SIZE, BlockCache, Fetch, PERMITS_PER_BLOCK, SLICE_SIZE, TINY_READ_BYTES, Unit, keep_meta,
+    lock, meta_key,
 };
 
 /// The slices of a block.
 const BLOCK_SLICES: u64 = BLOCK_SIZE / SLICE_SIZE;
+
+/// The serving room that a peer's read holds until its bytes are sent.
+#[derive(Debug)]
+pub struct PeerPermit {
+    _held: OwnedSemaphorePermit,
+}
+
+/// The serving permits a peer's read of `range` takes: one a slice, and all of them for a read
+/// of more slices than the cache serves at once.
+pub(super) fn serving_slices(cache: &BlockCache, range: &Range<u64>) -> u32 {
+    let slices = range.end.div_ceil(SLICE_SIZE) - range.start / SLICE_SIZE;
+    slices.min((cache.fetch_concurrency * PERMITS_PER_BLOCK) as u64) as u32
+}
 
 /// A read of data fetches a block whole if it would leave at most this many of its slices
 /// unfetched: an eighth of a block, for which a file and a piece of each later read of the block
@@ -52,6 +68,8 @@ pub struct BlockCacheObjectStore {
     /// Whether reads fill the cache: write the blocks they fetch, and count as uses of those
     /// they find.
     pub(super) fill: bool,
+    /// Whether reads may take the blocks that other servers own from them: see [`PeerReads`].
+    pub(super) peers: bool,
 }
 
 /// Whether a read through the block cache fills it, as a [`GetOptions`] extension: a read that
@@ -136,7 +154,123 @@ impl BlockCacheObjectStore {
             cache,
             scope: scope.into(),
             fill: true,
+            peers: true,
         }
+    }
+
+    /// The scheme and authority of the store, such as `s3://bucket`.
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    pub(super) fn scope_arc(&self) -> Arc<str> {
+        Arc::clone(&self.scope)
+    }
+
+    /// This store, through the same cache, with reads that take nothing from peers: those that
+    /// serve peers, which would otherwise ask one another.
+    pub(crate) fn without_peers(&self) -> Self {
+        Self {
+            peers: false,
+            ..self.clone()
+        }
+    }
+
+    /// How this cache answers a peer's read of `range` of the object under `location` at once:
+    /// with bytes it holds; by fetching them without waiting, the blocks it lacks being fetched
+    /// already or the cache having room to fetch them; by declining, if it could do neither or
+    /// serves as many peers' reads as it may; or as unable to, without a disk cache or with
+    /// nothing to read. A read it serves takes its serving room here, at once, until the returned
+    /// permit is dropped once the bytes are sent.
+    pub fn peer_status(
+        &self,
+        location: &Path,
+        range: &Range<u64>,
+    ) -> (PeerStatus, Option<PeerPermit>) {
+        let Some(files) = &self.cache.files else {
+            return (PeerStatus::Unable, None);
+        };
+        if range.is_empty() {
+            return (PeerStatus::Unable, None);
+        }
+        let slices = serving_slices(&self.cache, range);
+        let Ok(permit) = Arc::clone(&self.cache.peer_serving).try_acquire_many_owned(slices) else {
+            return (PeerStatus::Busy, None);
+        };
+        let permit = Some(PeerPermit { _held: permit });
+        if self.cached_bytes(location, std::slice::from_ref(range)) == range.end - range.start {
+            return (PeerStatus::Held, permit);
+        }
+        // The blocks of which it holds less than the read takes, and does not fetch already.
+        let object = self.cache.known(&self.location_key(location));
+        let lacking = match &object {
+            None => Unit::Block.of(range).count(),
+            Some(object) => (Unit::Block.of(range))
+                .filter(|&block| {
+                    let start = (block * BLOCK_SIZE).max(range.start);
+                    let part = start..((block + 1) * BLOCK_SIZE).min(range.end);
+                    let id = Unit::Block.key(&object.key, block);
+                    !(files.contains(id) || lock(&self.cache.fetching).contains_key(&id))
+                        && self.cached_bytes(location, std::slice::from_ref(&part))
+                            < part.end - part.start
+                })
+                .count(),
+        };
+        let permits =
+            (lacking * PERMITS_PER_BLOCK).min(self.cache.fetch_concurrency * PERMITS_PER_BLOCK);
+        match permits <= self.cache.fetches.available_permits() {
+            true => (PeerStatus::Fetching, permit),
+            false => (PeerStatus::Busy, None),
+        }
+    }
+
+    /// Bytes `range` of the object under `location` at the version of `size` bytes and entity tag
+    /// `e_tag`, for another server that does not own them: through the cache, fetching from the
+    /// store what it does not hold and filling it, as reads of this server's own ranges do. Fails
+    /// if the object is at another version, or the cache keeps no blocks.
+    pub async fn read_for_peer(
+        &self,
+        location: &Path,
+        size: u64,
+        e_tag: &str,
+        range: Range<u64>,
+        _serving: &PeerPermit,
+    ) -> Result<Bytes> {
+        if self.cache.files.is_none() || range.end > size || range.is_empty() {
+            return Err(cache_error(std::io::Error::other(
+                "no block of this range is cached here",
+            )));
+        }
+        let key = self.location_key(location);
+        let is_version = |object: &Object| {
+            object.meta.size == size && object.meta.e_tag.as_deref() == Some(e_tag)
+        };
+        if self
+            .cache
+            .known(&key)
+            .is_some_and(|object| !is_version(&object))
+        {
+            return Err(changed(location));
+        }
+        let store = self.without_peers();
+        let begun = std::time::Instant::now();
+        let read = store
+            .read_ranges(location, std::slice::from_ref(&range))
+            .await?;
+        let took = begun.elapsed().as_micros() as u64;
+        // The version the read found, which a read that learned the object learned.
+        if !self
+            .cache
+            .known(&key)
+            .is_some_and(|object| is_version(&object))
+        {
+            return Err(changed(location));
+        }
+        let bytes = read.into_iter().next().unwrap_or_default();
+        PeerCounters::add(&self.cache.peer.served, 1);
+        PeerCounters::add(&self.cache.peer.served_bytes, bytes.len() as u64);
+        PeerCounters::add(&self.cache.peer.served_micros, took);
+        Ok(bytes)
     }
 
     /// This store, through the same cache, with reads that do not fill it.

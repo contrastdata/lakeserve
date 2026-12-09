@@ -15,6 +15,8 @@ const WINDOW: Duration = Duration::from_secs(10);
 const RATE_INTERVAL: Duration = Duration::from_millis(200);
 /// The bytes in flight over the bandwidth-delay product.
 const GAIN: f64 = 2.0;
+/// The latest first-byte latencies kept for their distribution, within the window.
+const SAMPLES: usize = 256;
 
 /// The latency and rate of the reads of one process's block cache.
 #[derive(Debug, Default)]
@@ -31,6 +33,8 @@ struct State {
     completed_bytes: u64,
     /// The greatest rate of the window, in bytes per second, and when it was measured.
     rate: Option<(f64, Instant)>,
+    /// The latest latencies to a first byte, and when each was measured.
+    samples: VecDeque<(Duration, Instant)>,
 }
 
 impl IoRate {
@@ -44,6 +48,26 @@ impl IoRate {
         if state.latency.is_none_or(stale) {
             state.latency = Some((latency, now));
         }
+        if state.samples.len() == SAMPLES {
+            state.samples.pop_front();
+        }
+        state.samples.push_back((latency, now));
+    }
+
+    /// The `q` quantile of the latencies to a first byte measured lately: of the latest
+    /// [`SAMPLES`] within the window, if any.
+    pub fn first_byte_quantile(&self, q: f64) -> Option<Duration> {
+        let state = self.state.lock().ok()?;
+        let now = Instant::now();
+        let mut recent: Vec<Duration> = (state.samples.iter())
+            .filter(|&&(_, at)| now.saturating_duration_since(at) <= WINDOW)
+            .map(|&(latency, _)| latency)
+            .collect();
+        if recent.is_empty() {
+            return None;
+        }
+        let rank = ((recent.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+        Some(*recent.select_nth_unstable(rank).1)
     }
 
     /// Records that a fetch delivered `bytes` at `now`.
@@ -109,6 +133,27 @@ mod tests {
         assert_eq!(io.bytes_in_flight(32 << 20, 128 << 20), 32 << 20);
         // At most the cap.
         assert_eq!(io.bytes_in_flight(1 << 20, 8 << 20), 8 << 20);
+    }
+
+    #[test]
+    fn quantiles_of_first_byte_latency_come_from_the_latest_samples() {
+        let io = IoRate::default();
+        assert_eq!(io.first_byte_quantile(0.5), None);
+        let now = Instant::now();
+        for ms in 1..=100 {
+            io.latency(Duration::from_millis(ms), now);
+        }
+        assert_eq!(io.first_byte_quantile(0.5), Some(Duration::from_millis(51)));
+        assert_eq!(
+            io.first_byte_quantile(0.95),
+            Some(Duration::from_millis(95))
+        );
+        assert_eq!(io.first_byte_quantile(0.0), Some(Duration::from_millis(1)));
+        // Only the latest are kept.
+        for _ in 0..SAMPLES {
+            io.latency(Duration::from_millis(7), now);
+        }
+        assert_eq!(io.first_byte_quantile(0.95), Some(Duration::from_millis(7)));
     }
 
     #[test]

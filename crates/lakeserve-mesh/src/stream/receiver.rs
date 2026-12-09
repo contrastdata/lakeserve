@@ -20,6 +20,9 @@ pub struct StreamReceiver {
     unacknowledged: u64,
     waited_for_data: bool,
     was_backlogged: bool,
+    /// Whether the consumer said how much it takes ([`StreamReceiver::expect`]): its window then
+    /// grows no further.
+    expected: bool,
     /// The frames of a message so far, while it continues.
     pending: Option<BytesMut>,
     finished: bool,
@@ -51,6 +54,7 @@ impl StreamReceiver {
             unacknowledged: 0,
             waited_for_data: false,
             was_backlogged: false,
+            expected: false,
             pending: None,
             finished: false,
         }
@@ -58,6 +62,29 @@ impl StreamReceiver {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Lets the producer send `bytes` without waiting for credit, for a consumer that knows how
+    /// much it asked for: grows the window to them, as far as [`MAX_WINDOW`] and the connection's
+    /// budget allow, and grants the growth at once (as an HTTP/2 or QUIC receiver raises a
+    /// stream's window up front). Send it after the frame that starts the stream.
+    pub async fn expect(&mut self, bytes: u64) -> MeshResult<()> {
+        self.expected = true;
+        let wanted = bytes.min(MAX_WINDOW).saturating_sub(self.window);
+        let growth = self.inner.reserve(wanted);
+        if growth == 0 {
+            return Ok(());
+        }
+        self.window += growth;
+        self.allowance.fetch_add(growth as i64, Ordering::AcqRel);
+        self.inner
+            .sender
+            .send(Frame::new(
+                FrameKind::Credit,
+                self.id,
+                growth.to_le_bytes().to_vec(),
+            ))
+            .await
     }
 
     /// The next message, `None` at the end of the stream.
@@ -135,7 +162,7 @@ impl StreamReceiver {
         let mut credit = std::mem::take(&mut self.unacknowledged);
         let waited = std::mem::take(&mut self.waited_for_data);
         let backlogged = !waited && !self.frames.is_empty();
-        if waited {
+        if waited && !self.expected {
             let growth = self
                 .inner
                 .reserve(self.window.min(MAX_WINDOW - self.window));

@@ -110,7 +110,7 @@ async fn flush() {
 /// has written each block waiting to be written, or given up on it: a fetch that ends leaves the
 /// blocks being fetched only after it hands its bytes to its readers, and a read in between
 /// takes them.
-async fn settled(store: &TestStore) {
+async fn settled(store: &BlockCacheObjectStore) {
     loop {
         flush().await;
         let fetching = !store
@@ -119,7 +119,8 @@ async fn settled(store: &TestStore) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty();
-        if !fetching && store.files().queued_bytes() == 0 {
+        let files = store.cache.files.as_ref().unwrap();
+        if !fetching && files.queued_bytes() == 0 {
             return;
         }
     }
@@ -3423,5 +3424,323 @@ fn caches_size_their_queue_of_writes_from_their_fetch_window() {
                 .unwrap();
         assert_eq!(cache.fetch_concurrency, 256);
         assert_eq!(cache.files.as_ref().unwrap().queue_size(), 1 << 30);
+    })
+}
+
+/// How a test's peer answers the reads of blocks its cache owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerAnswer {
+    /// With the bytes its cache reads.
+    Serve,
+    /// With one byte fewer.
+    Short,
+    /// Not before the store would.
+    Slow,
+}
+
+/// A peer that owns every block of the test object, which `owner` caches.
+#[derive(Debug)]
+struct TestPeer {
+    owner: BlockCacheObjectStore,
+    answer: PeerAnswer,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl PeerReads for TestPeer {
+    fn read(&self, read: PeerRead) -> Option<PeerReply> {
+        use futures::FutureExt;
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let (owner, answer) = (self.owner.clone(), self.answer);
+        Some(
+            async move {
+                let (held, serving) = match owner.peer_status(&read.location, &read.range) {
+                    (super::PeerStatus::Held, Some(serving)) => (true, serving),
+                    (super::PeerStatus::Fetching, Some(serving)) => (false, serving),
+                    (super::PeerStatus::Busy, _) => {
+                        return Err(Box::new(super::PeerDeclined) as super::PeerReadError);
+                    }
+                    _ => return Err("unable to serve".into()),
+                };
+                let bytes = async move {
+                    if answer == PeerAnswer::Slow {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                    let bytes = owner
+                        .read_for_peer(&read.location, read.size, &read.e_tag, read.range, &serving)
+                        .await?;
+                    Ok(match answer {
+                        PeerAnswer::Short => bytes.slice(..bytes.len() - 1),
+                        _ => bytes,
+                    })
+                };
+                Ok(super::PeerAnswer {
+                    held,
+                    bytes: bytes.boxed(),
+                })
+            }
+            .boxed(),
+        )
+    }
+}
+
+/// A test store whose cache reads the blocks of its object from a peer answering as `answer`,
+/// with the peer's cache over the same object store and its requests counted apart.
+async fn store_with_peer(
+    size: usize,
+    answer: PeerAnswer,
+) -> (
+    TestStore,
+    Vec<u8>,
+    Arc<TestPeer>,
+    Arc<ObjectStoreCounters>,
+    TempDir,
+) {
+    let (store, data) = store(size).await;
+    let dir = tempfile::tempdir().unwrap();
+    let counters = Arc::new(ObjectStoreCounters::default());
+    let counted: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::clone(&store.objects) as Arc<dyn ObjectStore>,
+        Arc::clone(&counters),
+    ));
+    let peer = Arc::new(TestPeer {
+        owner: cached(&counted, &config(&dir, 64 << 20)),
+        answer,
+        reads: Default::default(),
+    });
+    store.cache.read_peers_through(Arc::clone(&peer) as _);
+    (store, data, peer, counters, dir)
+}
+
+/// Has the cache of `store` measure its store as an S3 bucket rather than memory, so that it waits
+/// for a peer as long as a request to such a store would take before asking the store as well.
+fn measured_like_s3(store: &TestStore) {
+    let now = std::time::Instant::now();
+    for _ in 0..1024 {
+        store
+            .cache
+            .io
+            .latency(std::time::Duration::from_secs(1), now);
+    }
+}
+
+fn gets(counters: &ObjectStoreCounters) -> u64 {
+    counters.snapshot().get_requests
+}
+
+#[test]
+fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_when_read_again() {
+    run(async {
+        let size = 3 * BLOCK_SIZE as usize;
+        let (store, data, peer, owner_requests, _dir) =
+            store_with_peer(size, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        store.learn().await;
+        measured_like_s3(&store);
+        let before = gets(&store.counters);
+        let read = || async {
+            let bytes = store
+                .get_range(&path, 100..2 * BLOCK_SIZE + 7)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], &data[100..2 * BLOCK_SIZE as usize + 7]);
+            settled(&store).await;
+            (gets(&owner_requests), peer.reads.load(Ordering::Relaxed))
+        };
+        // The owner fetches what the read takes, once; this cache keeps nothing of it.
+        let (owner_gets, first_reads) = read().await;
+        assert!(first_reads >= 1);
+        assert_eq!(store.block_file(0), None);
+        let served = peer.owner.cache.peer_read_stats();
+        let stats = store.cache.peer_read_stats();
+        assert_eq!(
+            (stats.reads, stats.failed, stats.hedged),
+            (first_reads, 0, 0)
+        );
+        assert_eq!(stats.admitted_bytes, 0);
+        assert_eq!(served.served_bytes, stats.read_bytes);
+        // Read from the owner again, it is kept: a third read takes nothing from the owner.
+        let (again, reads) = read().await;
+        assert_eq!((again, reads), (owner_gets, 2 * first_reads));
+        assert!(store.block_file(0).is_some() && store.block_file(1).is_some());
+        assert_eq!(read().await, (owner_gets, 2 * first_reads));
+        assert_eq!(gets(&store.counters), before);
+        let stats = store.cache.peer_read_stats();
+        assert_eq!(stats.admitted_bytes, stats.read_bytes / 2);
+    })
+}
+
+#[test]
+fn a_peer_answering_other_bytes_than_asked_leaves_the_read_to_the_store() {
+    run(async {
+        let size = 2 * BLOCK_SIZE as usize;
+        let (store, data, peer, _, _dir) = store_with_peer(size, PeerAnswer::Short).await;
+        let path = Path::from("f");
+        store.learn().await;
+        measured_like_s3(&store);
+        let before = gets(&store.counters);
+        let bytes = store.get_range(&path, 0..2 * BLOCK_SIZE).await.unwrap();
+        assert_eq!(&bytes[..], &data[..]);
+        // A block each.
+        assert_eq!(peer.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(gets(&store.counters), before + 2);
+        assert_eq!(store.cache.peer_read_stats().failed, 2);
+    })
+}
+
+#[test]
+fn a_peer_slower_than_the_store_is_raced_by_it() {
+    run(async {
+        let size = 2 * BLOCK_SIZE as usize;
+        let (store, data, _, _, _dir) = store_with_peer(size, PeerAnswer::Slow).await;
+        let path = Path::from("f");
+        store.learn().await;
+        let started = std::time::Instant::now();
+        let bytes = store.get_range(&path, 0..2 * BLOCK_SIZE).await.unwrap();
+        assert_eq!(&bytes[..], &data[..]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let stats = store.cache.peer_read_stats();
+        assert_eq!((stats.hedged, stats.store_won), (2, 2));
+    })
+}
+
+#[test]
+fn an_owner_without_room_to_fetch_declines_and_the_read_goes_to_the_store_at_once() {
+    run(async {
+        let size = 2 * BLOCK_SIZE as usize;
+        let (store, data, peer, owner_requests, _dir) =
+            store_with_peer(size, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        store.learn().await;
+        // The owner fetches as much as it may.
+        let owner = &peer.owner.cache;
+        let busy = owner
+            .fetches
+            .acquire_many(owner.fetches.available_permits() as u32)
+            .await
+            .unwrap();
+        let before = gets(&store.counters);
+        let started = std::time::Instant::now();
+        let bytes = store.get_range(&path, 0..2 * BLOCK_SIZE).await.unwrap();
+        assert_eq!(&bytes[..], &data[..]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let stats = store.cache.peer_read_stats();
+        let reads = peer.reads.load(Ordering::Relaxed);
+        assert!(reads >= 1);
+        assert_eq!((stats.declined, stats.failed, stats.hedged), (reads, 0, 0));
+        // This cache fetched the blocks itself, and the owner nothing.
+        assert_eq!(gets(&store.counters), before + reads);
+        assert_eq!(gets(&owner_requests), 0);
+        drop(busy);
+        settled(&store).await;
+        assert!(store.block_file(0).is_some());
+    })
+}
+
+#[test]
+fn an_owner_tells_whether_it_holds_fetches_or_declines_a_read() {
+    run(async {
+        let size = 3 * BLOCK_SIZE as usize;
+        let (store, _, peer, _, _dir) = store_with_peer(size, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        let owner = &peer.owner;
+        let first = 0..BLOCK_SIZE;
+        assert_eq!(
+            owner.peer_status(&path, &first).0,
+            super::PeerStatus::Fetching
+        );
+        owner.get_range(&path, first.clone()).await.unwrap();
+        settled(owner).await;
+        assert_eq!(owner.peer_status(&path, &first).0, super::PeerStatus::Held);
+        assert_eq!(
+            owner.peer_status(&path, &(10..100)).0,
+            super::PeerStatus::Held
+        );
+        // Of blocks it lacks, with no room to fetch them, or as many peers' reads as it may.
+        let rest = BLOCK_SIZE..3 * BLOCK_SIZE;
+        assert_eq!(
+            owner.peer_status(&path, &rest).0,
+            super::PeerStatus::Fetching
+        );
+        let fetches = &owner.cache.fetches;
+        let busy = fetches
+            .acquire_many(fetches.available_permits() as u32)
+            .await
+            .unwrap();
+        assert_eq!(owner.peer_status(&path, &rest).0, super::PeerStatus::Busy);
+        assert_eq!(owner.peer_status(&path, &first).0, super::PeerStatus::Held);
+        drop(busy);
+        let serving = &owner.cache.peer_serving;
+        let all = serving
+            .acquire_many(serving.available_permits() as u32)
+            .await
+            .unwrap();
+        assert_eq!(owner.peer_status(&path, &first).0, super::PeerStatus::Busy);
+        drop(all);
+        // A read it serves takes its room at once: with all but one read's room taken, a second
+        // read is declined until the first is sent.
+        let keep = serving.available_permits()
+            - super::store::serving_slices(&owner.cache, &first) as usize;
+        let others = serving.acquire_many(keep as u32).await.unwrap();
+        let (status, permit) = owner.peer_status(&path, &first);
+        assert!(status == super::PeerStatus::Held && permit.is_some());
+        assert_eq!(owner.peer_status(&path, &first).0, super::PeerStatus::Busy);
+        drop((permit, others));
+        // Nothing to read is no read to serve.
+        assert_eq!(
+            owner.peer_status(&path, &(5..5)).0,
+            super::PeerStatus::Unable
+        );
+        drop(store);
+    })
+}
+
+#[test]
+fn footers_and_other_small_reads_stay_in_each_cache() {
+    run(async {
+        let size = 3 * BLOCK_SIZE as usize;
+        let (store, data, peer, _, _dir) = store_with_peer(size, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        let end = 3 * BLOCK_SIZE;
+        let footer = store.get_range(&path, end - 8..end).await.unwrap();
+        assert_eq!(&footer[..], &data[end as usize - 8..]);
+        store.get_range(&path, end - 900..end - 8).await.unwrap();
+        assert_eq!(peer.reads.load(Ordering::Relaxed), 0);
+    })
+}
+
+#[test]
+fn a_peer_serves_only_the_version_of_the_object_it_is_asked_for() {
+    run(async {
+        let (store, data) = store(2 * BLOCK_SIZE as usize).await;
+        let path = Path::from("f");
+        let meta = store.objects.head(&path).await.unwrap();
+        let e_tag = meta.e_tag.clone().unwrap();
+        let size = meta.size;
+        let (_, serving) = store.peer_status(&path, &(10..BLOCK_SIZE));
+        let serving = serving.unwrap();
+        let read = store
+            .read_for_peer(&path, size, &e_tag, 10..BLOCK_SIZE, &serving)
+            .await
+            .unwrap();
+        assert_eq!(&read[..], &data[10..BLOCK_SIZE as usize]);
+        assert!(
+            store
+                .read_for_peer(&path, size, "other", 10..20, &serving)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .read_for_peer(&path, size + 1, &e_tag, 10..20, &serving)
+                .await
+                .is_err()
+        );
+        // Past the object's end.
+        assert!(
+            store
+                .read_for_peer(&path, size, &e_tag, 10..size + 1, &serving)
+                .await
+                .is_err()
+        );
     })
 }

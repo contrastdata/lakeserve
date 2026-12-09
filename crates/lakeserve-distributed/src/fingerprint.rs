@@ -16,7 +16,7 @@ use crate::shuffle::hash_partition_ids;
 
 /// The version of the frames and messages workers send one another; bump it with any change that
 /// a worker of another build would reject or misread.
-const PEER_PROTOCOL: u64 = 16;
+const PEER_PROTOCOL: u64 = 17;
 
 /// The digest of this build; workers whose digests differ must not exchange rows, since the same
 /// key would go to different partitions or fail another worker's runtime filter.

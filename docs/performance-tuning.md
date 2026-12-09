@@ -78,6 +78,26 @@ way it runs until the other, once its data is warm, would have saved as much as 
 run costs.
 `lakeserve.distributed.spread_by_cost = false` keeps every such query whole.
 
+Workers also read one another's caches (`lakeserve.distributed.peer_cache_reads`, on by default).
+With each task the coordinator sends the owners of the ranges it reads; a worker that misses a
+block of a range another worker owns asks the owner for it over the mesh, and the owner reads it
+through its own cache, fetching it from object storage once if it does not hold it. The owner
+first answers whether it holds the bytes or must fetch them. The reader keeps a block only when it
+reads the same block from a peer a second time lately, so a range read once is cached once in the
+cluster, and one that a worker reads again is also cached where it is read. Both the reader and the
+owner are recorded as readers of the range. Footers and page indexes stay in each worker's cache.
+An owner that would make a read wait, because it neither holds the bytes nor can start fetching
+them at once, or because it serves as many peers' reads as it may, declines it, and the worker
+fetches the bytes from object storage itself without waiting. Otherwise a read is due as soon as
+a typical object storage request (at the median latency measured lately) would bring the bytes,
+or, when the owner must fetch them first, as soon as all but the slowest twentieth of such
+requests would. Past that, the worker asks object storage as well and takes whichever answers first.
+An owner that fails, or loses such a race, is left alone for a while. With peer reads, the cost
+of running small work on a worker that does not hold its ranges is that of reading them from their
+owners, so a busy owner hands work to an idle worker more readily, and the owner pays for serving
+it as core time taken from its own tasks. Peer reads are costed only for files of S3 stores, when
+every worker keeps a disk cache.
+
 ## Bucketed tables and window limits
 
 - **Bucket-aware joins** (`lakeserve.optimizer.bucket_aware_joins`) read each bucket of a table

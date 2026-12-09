@@ -101,6 +101,7 @@ impl Metrics {
     fn render_counters(&self, out: &mut String) {
         let requests = self.object_stores.snapshot();
         let cache = &self.cache;
+        let peers = cache.peer_read_stats();
         for (name, help, value) in [
             (
                 "lakeserve_object_store_get_requests_total",
@@ -171,6 +172,76 @@ impl Metrics {
                 "lakeserve_block_cache_prefetch_skipped_bytes_total",
                 "Bytes of blocks the block cache did not fetch ahead of reads: its queue of writes had too little room, or enough fetches were ahead of reads.",
                 cache.prefetch_skipped_bytes(),
+            ),
+            (
+                "lakeserve_block_cache_peer_reads_total",
+                "Reads of blocks of ranges other workers own that the block cache asked of those workers' caches.",
+                peers.reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_bytes_total",
+                "Bytes that other workers' caches returned to the block cache's reads.",
+                peers.read_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_admitted_bytes_total",
+                "Bytes read from other workers' caches that the block cache kept, as blocks read from peers a second time lately.",
+                peers.admitted_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_held_reads_total",
+                "Reads from other workers' caches of blocks they held, answered before object storage was asked.",
+                peers.held_reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_held_read_bytes_total",
+                "Bytes of those reads.",
+                peers.held_read_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_held_read_micros_total",
+                "Microseconds from asking for those reads to their last byte.",
+                peers.held_read_micros,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_failures_total",
+                "Reads from other workers' caches that failed or returned other bytes than asked, and went to object storage.",
+                peers.failed,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_declines_total",
+                "Reads from other workers' caches that the owner declined, as it could not serve them without waiting, and that went to object storage at once.",
+                peers.declined,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_hedges_total",
+                "Reads from other workers' caches not answered within an object store request's time, which asked object storage as well.",
+                peers.hedged,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_store_wins_total",
+                "Hedged reads that object storage answered before the other worker's cache.",
+                peers.store_won,
+            ),
+            (
+                "lakeserve_block_cache_peer_served_total",
+                "Reads of blocks this worker owns that the block cache served to other workers.",
+                peers.served,
+            ),
+            (
+                "lakeserve_block_cache_peer_served_bytes_total",
+                "Bytes the block cache served to other workers.",
+                peers.served_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_served_micros_total",
+                "Microseconds the block cache took to read what it served to other workers, from asking for it to its last byte.",
+                peers.served_micros,
+            ),
+            (
+                "lakeserve_block_cache_peer_refused_total",
+                "Reads from other workers that the block cache declined: it could not serve them without waiting for its fetches, or serves as many as it may.",
+                peers.refused,
             ),
             (
                 "lakeserve_memory_reclaims_total",

@@ -18,6 +18,7 @@ mod options;
 mod orderings;
 mod partitioned_union;
 mod parts;
+mod peer_blocks;
 mod peers;
 mod placements;
 mod planner;
