@@ -59,7 +59,9 @@ S3 Tables manages its tables' files and drops a table only together with them, s
 
 ## Storage
 
-Tables live on object storage, such as S3, or on local disk for an `iceberg_local` warehouse.
+Use a local directory for a writable `iceberg_local` warehouse. Lakeserve can read a Hadoop
+warehouse on object storage, such as S3, through `iceberg_local`, but to write on object storage
+use a Glue or Iceberg REST catalog.
 Reads from object storage go through each node's [block cache](block-cache.md), so a warm query
 sends no requests to the store. A killed server can leave incomplete multipart uploads: add a
 bucket lifecycle rule that aborts them (see
