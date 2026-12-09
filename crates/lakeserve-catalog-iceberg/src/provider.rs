@@ -397,17 +397,6 @@ impl IcebergRestCatalogProvider {
 
     /// Runs one request that changes the catalog, with the time limit of writes, retrying it once
     /// on `401 Unauthorized` (see [`Endpoint::with_auth_retry`]).
-    async fn with_write_auth_retry<T, E, F, Fut>(
-        &self,
-        call: F,
-    ) -> CatalogResult<Result<T, ApiError<E>>>
-    where
-        F: Fn(ApiClient) -> Fut,
-        Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
-    {
-        self.with_publication_auth_retry(None, call).await
-    }
-
     async fn with_publication_auth_retry<T, E, F, Fut>(
         &self,
         publish_deadline: Option<PublishDeadline>,
@@ -1247,7 +1236,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let prefix = catalog_config.prefix();
 
         let result = self
-            .with_write_auth_retry(|client| {
+            .with_publication_auth_retry(None, |client| {
                 let prefix = prefix.clone();
                 let request = request.clone();
                 async move { client.create_namespace(prefix, request).await }
@@ -1378,7 +1367,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let ns_string = catalog_config.namespace_string(database)?;
         let drop_namespace = || async {
             match self
-                .with_write_auth_retry(|client| {
+                .with_publication_auth_retry(None, |client| {
                     let prefix = prefix.clone();
                     let ns_string = ns_string.clone();
                     async move { client.drop_namespace(prefix, ns_string).await }
@@ -1452,7 +1441,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 Ok(views) => {
                     for identifier in views {
                         match self
-                            .with_write_auth_retry(|client| {
+                            .with_publication_auth_retry(None, |client| {
                                 let prefix = prefix.clone();
                                 let ns_string = ns_string.clone();
                                 let name = identifier.name.clone();
@@ -1693,7 +1682,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let namespace = catalog_config.namespace_string(database)?;
         let table_name = table.to_string();
         match self
-            .with_write_auth_retry(|client| {
+            .with_publication_auth_retry(None, |client| {
                 let prefix = prefix.clone();
                 let namespace = namespace.clone();
                 let table_name = table_name.clone();
@@ -1734,7 +1723,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 namespace: Box::new(crate::r#gen::Namespace(destination_database.clone().into())),
             }),
         };
-        self.with_write_auth_retry(|client| {
+        self.with_publication_auth_retry(None, |client| {
             let prefix = prefix.clone();
             let body = body.clone();
             async move { client.rename_table(prefix, body).await }
@@ -2247,7 +2236,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let result = self
-            .with_write_auth_retry(|client| {
+            .with_publication_auth_retry(None, |client| {
                 let prefix = prefix.clone();
                 let namespace = namespace.clone();
                 let request = request.clone();
@@ -2378,7 +2367,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let namespace = catalog_config.namespace_string(database)?;
         let view_name = view.to_string();
         match self
-            .with_write_auth_retry(|client| {
+            .with_publication_auth_retry(None, |client| {
                 let prefix = prefix.clone();
                 let namespace = namespace.clone();
                 let view_name = view_name.clone();
