@@ -5,12 +5,16 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::FileGroup;
-use lakeserve_common_datafusion::scan::ParquetScanMetadata;
+use datafusion::physical_plan::ExecutionPlan;
+use lakeserve_common_datafusion::scan::{ParquetScanMetadata, is_scoped_store_url, parquet_scan};
 use lakeserve_mesh::WorkerInfo;
+use lakeserve_mesh::proto::OwnedRange;
 use twox_hash::XxHash3_64;
 
+use super::qualify::scan_files;
 use crate::locality::RangeRead;
 
 /// The placement unit, a multiple of the block cache's blocks; coordinators sharing workers must
@@ -65,6 +69,65 @@ pub(super) fn reading(mut splits: Vec<Split>, columns: &Arc<[Arc<str>]>) -> Vec<
         split.columns = Arc::clone(columns);
     }
     splits
+}
+
+/// The worker of `workers` that owns a range: the first of [`ranked_workers`].
+pub(crate) fn owner_of(workers: &[WorkerInfo], path: &str, range: u64) -> Option<usize> {
+    let mut key = Vec::with_capacity(path.len() + 32);
+    (workers.iter().enumerate())
+        .map(|(i, w)| (score_with(&mut key, &w.id, path, range), i))
+        .max()
+        .map(|(_, i)| i)
+}
+
+/// The placement ranges of the data files that the Parquet scans of `plan` read, each with the
+/// worker of `workers` that owns it, where fanned-out stages read and cache it; those of the
+/// worker `except` left out. Files of stores that a read registered with credentials of its own
+/// have none: no cache shares them.
+pub(crate) fn owned_ranges(
+    plan: &Arc<dyn ExecutionPlan>,
+    workers: &[WorkerInfo],
+    except: Option<usize>,
+) -> Vec<OwnedRange> {
+    let mut seen = HashSet::new();
+    let mut owned = vec![];
+    let _ = plan.apply(|node| {
+        let Some((config, _)) = parquet_scan(node) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        if is_scoped_store_url(&config.object_store_url) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        let store = config.object_store_url.as_str();
+        for split in split_files(scan_files(config)) {
+            let location = split.file.object_meta.location.as_ref();
+            let Some(bytes) = &split.file.range else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (u64::try_from(bytes.start), u64::try_from(bytes.end))
+            else {
+                continue;
+            };
+            let Some(owner) = owner_of(workers, location, split.range) else {
+                continue;
+            };
+            if Some(owner) == except
+                || start >= end
+                || !seen.insert((store, location.to_string(), start))
+            {
+                continue;
+            }
+            owned.push(OwnedRange {
+                store: store.to_string(),
+                location: location.to_string(),
+                start,
+                end,
+                owner: workers[owner].id.clone(),
+            });
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    owned
 }
 
 /// The workers in order of preference for a range: its owner first, then its replacements.

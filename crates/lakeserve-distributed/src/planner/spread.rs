@@ -44,7 +44,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use lakeserve_mesh::WorkerInfo;
 
 use super::placement::spread_owners;
-use super::split::{OWNER_SCORE_BUDGET, Split, ranked_workers};
+use super::split::{OWNER_SCORE_BUDGET, Split, owner_of, ranked_workers};
 use crate::locality::{ReadLocality, worker_bit};
 use crate::task_times::Recent;
 #[cfg(doc)]
@@ -62,6 +62,18 @@ const FETCH_BYTES_PER_SECOND: f64 = 200e6;
 /// The first byte of a worker's cold reads from object storage: a round trip to S3 takes 20 to
 /// 30 ms, and a worker's reads of its ranges and their files' metadata go out together.
 const FETCH_LATENCY_SECONDS: f64 = 0.025;
+
+/// Decoded bytes a worker reads per second of ranges that another worker's cache holds, through
+/// that worker, when workers read one another's caches (`peer_cache_reads`).
+const PEER_BYTES_PER_SECOND: f64 = 2e9;
+
+/// The first byte of a worker's reads from another worker's cache: a round trip within the
+/// cluster and a read of the owner's disk.
+const PEER_LATENCY_SECONDS: f64 = 0.001;
+
+/// Decoded bytes a worker serves to others per second of a core from its cache: reading its
+/// files and sending them, which takes the cores of the tasks running there.
+const SERVE_BYTES_PER_CORE_SECOND: f64 = 8e9;
 
 /// What each task beyond the first adds to a query's time: its start, plan decoding and the
 /// gathering of its partial results.
@@ -87,10 +99,15 @@ pub(super) enum Choice {
 struct Share {
     /// Of ranges it holds.
     warm: f64,
-    /// Of ranges only other workers hold.
+    /// Of ranges it reads from the cache of their owner, which holds them.
+    peer: f64,
+    /// Of ranges only other workers hold, which it fetches from object storage, or has their
+    /// owner fetch.
     elsewhere: f64,
     /// Of ranges no worker is known to have read.
     nowhere: f64,
+    /// Of ranges it owns and serves to the workers that read them from its cache.
+    served: f64,
     /// Whether the worker runs a task of it.
     tasked: bool,
 }
@@ -98,7 +115,9 @@ struct Share {
 /// Chooses whether `splits`, which decode `decoded` bytes, run whole on one of `workers` or
 /// spread over the owners of their ranges, where spreading runs `stages` tasks on each worker
 /// and places ranges within `bound` of each worker's share. `recent` gives how busy each worker
-/// is, and `locality` the readers of each range.
+/// is, and `locality` the readers of each range; with `peer_reads`, workers read the ranges they
+/// do not own from their owners' caches.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn choose(
     splits: &[&Split],
     decoded: u64,
@@ -108,6 +127,7 @@ pub(super) fn choose(
     recent: &[Recent],
     locality: &ReadLocality,
     memory: Option<Memory>,
+    peer_reads: bool,
 ) -> (Choice, Vec<f64>, Memory) {
     // As `by_owned_bytes` bounds the rendezvous scores of a task: past the budget, the largest
     // splits stand for the rest.
@@ -172,25 +192,44 @@ pub(super) fn choose(
         }
     }
     let decoded_of = |split: &Split| decoded as f64 * split.bytes as f64 / total as f64;
+    // With peer reads, the owner of each range, whose cache a worker reads it from.
+    let owner: Vec<Option<usize>> = weighed
+        .iter()
+        .map(|split| match peer_reads {
+            true => owner_of(workers, location(&split.file), split.range),
+            false => None,
+        })
+        .collect();
     // What each worker would do, its ranges where they are held now or, `warmed`, once it read
     // them: of each range, the columns it read are warm, those that only another worker read are
     // elsewhere, and those that none read nowhere, the most read by one worker standing for all
-    // that any read.
+    // that any read. With peer reads, a worker reads what the range's owner holds from it, and
+    // the rest through it; only the owner keeps what it reads, so the range warms there.
     let shares = |runner: &dyn Fn(usize) -> usize, warmed: bool| {
         let mut shares = vec![Share::default(); workers.len()];
         for (i, split) in weighed.iter().enumerate() {
             let worker = runner(i);
-            let share = &mut shares[worker];
-            share.tasked = true;
+            shares[worker].tasked = true;
             let bytes = decoded_of(split);
-            if warmed {
-                share.warm += bytes;
-                continue;
-            }
             let own = read[i][worker];
-            share.warm += bytes * own;
-            share.elsewhere += bytes * (most[i] - own);
-            share.nowhere += bytes * (1.0 - most[i]);
+            let owner = owner[i].filter(|&owner| owner != worker);
+            let (warm, peer, elsewhere) = match (owner, warmed) {
+                (None, true) => (1.0, 0.0, 0.0),
+                (None, false) => (own, 0.0, most[i] - own),
+                (Some(_), true) => (own, 1.0 - own, 0.0),
+                (Some(owner), false) => {
+                    let peer = (read[i][owner] - own).max(0.0);
+                    (own, peer, (most[i] - own - peer).max(0.0))
+                }
+            };
+            let share = &mut shares[worker];
+            share.warm += bytes * warm;
+            share.peer += bytes * peer;
+            share.elsewhere += bytes * elsewhere;
+            share.nowhere += bytes * (1.0 - warm - peer - elsewhere).max(0.0);
+            if let Some(owner) = owner {
+                shares[owner].served += bytes * peer;
+            }
         }
         shares
     };
@@ -258,11 +297,12 @@ pub(super) fn choose(
     };
     let read = whole_shares[ranking[0]];
     log::debug!(
-        "{}: whole on {} would read {:.0} bytes warm, {:.0} that other workers hold, {:.0} that none \
-         read",
+        "{}: whole on {} would read {:.0} bytes warm, {:.0} from their owners' caches, {:.0} that \
+         other workers hold, {:.0} that none read",
         if spreads { "spread" } else { "whole" },
         workers[ranking[0]].id,
         read.warm,
+        read.peer,
         read.elsewhere,
         read.nowhere,
     );
@@ -378,21 +418,27 @@ fn cost(
     let mut taken = 0.0;
     let mut tasks = 0usize;
     for (worker, ((share, info), recent)) in shares.iter().zip(workers).zip(recent).enumerate() {
+        let cores = f64::from(info.cores.max(1));
+        // Serving its ranges to the workers that read them takes the cores of the jobs running
+        // on the owner.
+        taken += share.served / SERVE_BYTES_PER_CORE_SECOND / cores * recent.running;
         if !share.tasked {
             continue;
         }
         tasks += stages;
-        let cores = f64::from(info.cores.max(1));
-        let core_seconds = (share.warm + share.elsewhere + share.nowhere)
+        let core_seconds = (share.warm + share.peer + share.elsewhere + share.nowhere)
             / DECODE_BYTES_PER_CORE_SECOND
             + TASK_CORE_SECONDS * stages as f64;
         let time = TaskTime {
             first: if share.elsewhere + share.nowhere > 0.0 {
                 FETCH_LATENCY_SECONDS
+            } else if share.peer > 0.0 {
+                PEER_LATENCY_SECONDS
             } else {
                 0.0
             },
-            fetch: share.elsewhere / FETCH_BYTES_PER_SECOND
+            fetch: share.peer / PEER_BYTES_PER_SECOND
+                + share.elsewhere / FETCH_BYTES_PER_SECOND
                 + if share.nowhere > 0.0 { nowhere } else { 0.0 },
             cpu: core_seconds / cores,
         };
@@ -445,7 +491,7 @@ mod tests {
     ) -> Choice {
         let recent: Vec<Recent> = jobs.iter().map(|&jobs| loaded(jobs)).collect();
         choose(
-            splits, decoded, stages, workers, BOUND, &recent, locality, previous,
+            splits, decoded, stages, workers, BOUND, &recent, locality, previous, false,
         )
         .0
     }
@@ -646,6 +692,7 @@ mod tests {
             &recent,
             &locality,
             None,
+            false,
         );
         assert!(idle[1] > idle[3] + 0.1, "{idle:?}");
         assert_eq!(idle[0], idle[3]);
@@ -662,7 +709,18 @@ mod tests {
         // Both waited alike lately, but four tasks have since started on the first.
         let mut recent: Vec<Recent> = [2.0; 4].map(loaded).to_vec();
         let choice = |recent: &[Recent]| {
-            order(&choose(&refs, 32 << 20, 1, &workers, BOUND, recent, &locality, None).0)
+            let chosen = choose(
+                &refs,
+                32 << 20,
+                1,
+                &workers,
+                BOUND,
+                recent,
+                &locality,
+                None,
+                false,
+            );
+            order(&chosen.0)
         };
         let first = choice(&recent)[0];
         assert!([0, 3].contains(&first));
@@ -738,6 +796,7 @@ mod tests {
                 &idle,
                 &locality,
                 memory,
+                false,
             );
             runs += 1;
             if choice == Choice::Spread {
@@ -761,6 +820,93 @@ mod tests {
         assert_eq!(
             pick(&refs, 100 << 20, 1, &workers, &[0.0; 4], &locality, None),
             Choice::Spread
+        );
+    }
+
+    #[test]
+    fn a_busy_owner_gives_small_work_to_an_idle_worker_that_reads_its_cache() {
+        let workers = workers();
+        let splits = splits(1, 16 << 20);
+        let refs: Vec<&Split> = splits.iter().collect();
+        let owner = owner_of(&workers, "t/0.parquet", 0).unwrap_or(usize::MAX);
+        let locality = read_by_owners(&workers, &[&splits]);
+        let mut jobs = [0.0; 4];
+        jobs[owner] = 6.0;
+        let recent: Vec<Recent> = jobs.map(loaded).to_vec();
+        let first = |peer_reads| {
+            let chosen = choose(
+                &refs,
+                64 << 20,
+                1,
+                &workers,
+                BOUND,
+                &recent,
+                &locality,
+                None,
+                peer_reads,
+            );
+            order(&chosen.0).first().copied()
+        };
+        // Fetched from object storage, the range costs another worker more than the owner's wait.
+        assert_eq!(first(false), Some(owner));
+        // From the owner's cache, it costs less.
+        assert!(first(true).is_some_and(|worker| worker != owner));
+    }
+
+    #[test]
+    fn a_worker_that_reads_its_owners_cache_is_expected_to_finish_sooner_than_one_that_fetches() {
+        let workers = workers();
+        let splits = splits(1, 16 << 20);
+        let refs: Vec<&Split> = splits.iter().collect();
+        let owner = owner_of(&workers, "t/0.parquet", 0).unwrap_or(usize::MAX);
+        let locality = read_by_owners(&workers, &[&splits]);
+        let idle = vec![Recent::default(); 4];
+        let times = |peer_reads| {
+            let (choice, times, _) = choose(
+                &refs,
+                64 << 20,
+                1,
+                &workers,
+                BOUND,
+                &idle,
+                &locality,
+                None,
+                peer_reads,
+            );
+            assert_eq!(order(&choice).first(), Some(&owner));
+            times
+        };
+        let (fetching, reading) = (times(false), times(true));
+        for (worker, (fetching, reading)) in fetching.iter().zip(&reading).enumerate() {
+            match worker == owner {
+                true => assert_eq!(reading, fetching),
+                false => assert!(reading < fetching, "{reading} {fetching}"),
+            }
+        }
+    }
+
+    #[test]
+    fn serving_a_range_delays_the_jobs_on_its_owner() {
+        let workers = workers();
+        let share = Share {
+            served: 8e9,
+            ..Share::default()
+        };
+        let mut shares = vec![Share::default(); 4];
+        shares[0] = share;
+        shares[1] = Share {
+            warm: 1e6,
+            tasked: true,
+            ..Share::default()
+        };
+        let busy: Vec<Recent> = [4.0, 0.0, 0.0, 0.0].map(loaded).to_vec();
+        let idle = vec![Recent::default(); 4];
+        let (loaded_cost, _) = cost(&shares, 1, &workers, &busy);
+        let (idle_cost, _) = cost(&shares, 1, &workers, &idle);
+        // A second of a core of one of its eight, for each of the four jobs running there.
+        assert!(
+            (loaded_cost - idle_cost - 4.0 / 8.0).abs() < 1e-9,
+            "{loaded_cost} {idle_cost}"
         );
     }
 }

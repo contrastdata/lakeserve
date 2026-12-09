@@ -101,6 +101,7 @@ impl Metrics {
     fn render_counters(&self, out: &mut String) {
         let requests = self.object_stores.snapshot();
         let cache = &self.cache;
+        let peers = cache.peer_read_stats();
         for (name, help, value) in [
             (
                 "lakeserve_object_store_get_requests_total",
@@ -171,6 +172,46 @@ impl Metrics {
                 "lakeserve_block_cache_prefetch_skipped_bytes_total",
                 "Bytes of blocks the block cache did not fetch ahead of reads: its queue of writes had too little room, or enough fetches were ahead of reads.",
                 cache.prefetch_skipped_bytes(),
+            ),
+            (
+                "lakeserve_block_cache_peer_reads_total",
+                "Reads of blocks of ranges other workers own that the block cache asked of those workers' caches.",
+                peers.reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_bytes_total",
+                "Bytes that other workers' caches returned to the block cache's reads.",
+                peers.read_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_failures_total",
+                "Reads from other workers' caches that failed or returned other bytes than asked, and went to object storage.",
+                peers.failed,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_hedges_total",
+                "Reads from other workers' caches not answered within an object store request's time, which asked object storage as well.",
+                peers.hedged,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_store_wins_total",
+                "Hedged reads that object storage answered before the other worker's cache.",
+                peers.store_won,
+            ),
+            (
+                "lakeserve_block_cache_peer_served_total",
+                "Reads of blocks this worker owns that the block cache served to other workers.",
+                peers.served,
+            ),
+            (
+                "lakeserve_block_cache_peer_served_bytes_total",
+                "Bytes the block cache served to other workers.",
+                peers.served_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_refused_total",
+                "Reads from other workers that the block cache refused while serving as many as it may.",
+                peers.refused,
             ),
             (
                 "lakeserve_memory_reclaims_total",

@@ -78,6 +78,18 @@ way it runs until the other, once its data is warm, would have saved as much as 
 run costs.
 `lakeserve.distributed.spread_by_cost = false` keeps every such query whole.
 
+Workers also read one another's caches (`lakeserve.distributed.peer_cache_reads`, on by default).
+With each task the coordinator sends the owners of the ranges it reads; a worker that misses a
+block of a range another worker owns asks the owner for it over the mesh, and the owner reads it
+through its own cache, fetching it from object storage once if it does not hold it. The reader
+keeps no copy, so each range is fetched and cached once in the cluster, and its readers are
+recorded as its owner. Footers and page indexes stay in each worker's cache. A read the owner does
+not answer within the time an object storage request would take also asks object storage, and an
+owner that fails is left alone for a while. With peer reads, the cost of running small work on a
+worker that does not hold its ranges is that of reading them from their owners, so a busy owner
+hands work to an idle worker more readily, and the owner pays for serving it as core time taken
+from its own tasks.
+
 ## Bucketed tables and window limits
 
 - **Bucket-aware joins** (`lakeserve.optimizer.bucket_aware_joins`) read each bucket of a table

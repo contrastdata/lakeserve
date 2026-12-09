@@ -871,6 +871,7 @@ fn whole_or_spread<'a>(
         &recent,
         cluster.locality(),
         previous,
+        options.peer_cache_reads,
     );
     if weighing == Weighing::Place {
         cluster.remember_choice(work, memory);
@@ -1470,6 +1471,7 @@ impl<'a> StagePlanner<'a> {
             .collect();
         let root = GatherMode::Union { fetch: None }.on_worker(Arc::clone(plan));
         let file_tables = self.file_tables(&root);
+        let owned_ranges = self.owned_ranges(&root, None);
         let Some(encoded) = encode_stage(Arc::clone(&root), self.build_session)? else {
             return Ok(None);
         };
@@ -1487,7 +1489,12 @@ impl<'a> StagePlanner<'a> {
             routing_builds: encoded.routing_builds,
             reads: split::reads(&scans.splits),
             expected,
+            owned_ranges: owned_ranges.into(),
             ..StageTask::new(Role::WorkerWhole, placement, encoded.plan)
+        };
+        let peers = match task.owned_ranges.is_empty() {
+            true => vec![],
+            false => self.peers(),
         };
         let gather = GatherExec::try_new(
             Arc::clone(&self.query),
@@ -1495,6 +1502,7 @@ impl<'a> StagePlanner<'a> {
             GatherMode::Union { fetch: None },
             vec![task],
         )?
+        .with_peers(peers)
         .with_fingerprint(self.fingerprint_of(plan)?);
         Ok(Some(Arc::new(gather)))
     }

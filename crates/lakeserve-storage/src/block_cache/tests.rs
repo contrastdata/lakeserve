@@ -3425,3 +3425,197 @@ fn caches_size_their_queue_of_writes_from_their_fetch_window() {
         assert_eq!(cache.files.as_ref().unwrap().queue_size(), 1 << 30);
     })
 }
+
+/// How a test's peer answers the reads of blocks its cache owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerAnswer {
+    /// With the bytes its cache reads.
+    Serve,
+    /// With one byte fewer.
+    Short,
+    /// Not before the store would.
+    Slow,
+}
+
+/// A peer that owns every block of the test object, which `owner` caches.
+#[derive(Debug)]
+struct TestPeer {
+    owner: BlockCacheObjectStore,
+    answer: PeerAnswer,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl PeerReads for TestPeer {
+    fn read(&self, read: PeerRead) -> Option<BoxFuture<'static, Result<Bytes, PeerReadError>>> {
+        use futures::FutureExt;
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let (owner, answer) = (self.owner.clone(), self.answer);
+        Some(
+            async move {
+                if answer == PeerAnswer::Slow {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+                let bytes = owner
+                    .read_for_peer(&read.location, read.size, &read.e_tag, read.range)
+                    .await?;
+                Ok(match answer {
+                    PeerAnswer::Short => bytes.slice(..bytes.len() - 1),
+                    _ => bytes,
+                })
+            }
+            .boxed(),
+        )
+    }
+}
+
+/// A test store whose cache reads the blocks of its object from a peer answering as `answer`,
+/// with the peer's cache over the same object store and its requests counted apart.
+async fn store_with_peer(
+    size: usize,
+    answer: PeerAnswer,
+) -> (
+    TestStore,
+    Vec<u8>,
+    Arc<TestPeer>,
+    Arc<ObjectStoreCounters>,
+    TempDir,
+) {
+    let (store, data) = store(size).await;
+    let dir = tempfile::tempdir().unwrap();
+    let counters = Arc::new(ObjectStoreCounters::default());
+    let counted: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore::new(
+        Arc::clone(&store.objects) as Arc<dyn ObjectStore>,
+        Arc::clone(&counters),
+    ));
+    let peer = Arc::new(TestPeer {
+        owner: cached(&counted, &config(&dir, 64 << 20)),
+        answer,
+        reads: Default::default(),
+    });
+    store.cache.read_peers_through(Arc::clone(&peer) as _);
+    (store, data, peer, counters, dir)
+}
+
+fn gets(counters: &ObjectStoreCounters) -> u64 {
+    counters.snapshot().get_requests
+}
+
+#[test]
+fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_there_alone() {
+    run(async {
+        let size = 3 * BLOCK_SIZE as usize;
+        let (store, data, peer, owner_requests, _dir) =
+            store_with_peer(size, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        store.learn().await;
+        let before = gets(&store.counters);
+        let mut owner_gets = vec![];
+        for _ in 0..2 {
+            let bytes = store
+                .get_range(&path, 100..2 * BLOCK_SIZE + 7)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], &data[100..2 * BLOCK_SIZE as usize + 7]);
+            settled(&store).await;
+            owner_gets.push(gets(&owner_requests));
+        }
+        // The owner fetched what the reads took once; this cache fetched nothing, and keeps
+        // nothing: each read asked the owner again.
+        assert_eq!(gets(&store.counters), before);
+        assert_eq!(owner_gets[0], owner_gets[1]);
+        let reads = peer.reads.load(Ordering::Relaxed);
+        assert!(reads >= 2, "{reads}");
+        assert_eq!(store.block_file(0), None);
+        assert_eq!(store.block_file(1), None);
+        let stats = store.cache.peer_read_stats();
+        let served = peer.owner.cache.peer_read_stats();
+        assert_eq!((stats.reads, stats.failed, stats.hedged), (reads, 0, 0));
+        assert_eq!(
+            (served.served, served.served_bytes),
+            (reads, stats.read_bytes)
+        );
+        assert!(stats.read_bytes >= 2 * (2 * BLOCK_SIZE + 7 - 100));
+    })
+}
+
+#[test]
+fn a_peer_answering_other_bytes_than_asked_leaves_the_read_to_the_store() {
+    run(async {
+        let size = 2 * BLOCK_SIZE as usize;
+        let (store, data, peer, _, _dir) = store_with_peer(size, PeerAnswer::Short).await;
+        let path = Path::from("f");
+        store.learn().await;
+        let before = gets(&store.counters);
+        let bytes = store.get_range(&path, 0..2 * BLOCK_SIZE).await.unwrap();
+        assert_eq!(&bytes[..], &data[..]);
+        // A block each.
+        assert_eq!(peer.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(gets(&store.counters), before + 2);
+        assert_eq!(store.cache.peer_read_stats().failed, 2);
+    })
+}
+
+#[test]
+fn a_peer_slower_than_the_store_is_raced_by_it() {
+    run(async {
+        let size = 2 * BLOCK_SIZE as usize;
+        let (store, data, _, _, _dir) = store_with_peer(size, PeerAnswer::Slow).await;
+        let path = Path::from("f");
+        store.learn().await;
+        let started = std::time::Instant::now();
+        let bytes = store.get_range(&path, 0..2 * BLOCK_SIZE).await.unwrap();
+        assert_eq!(&bytes[..], &data[..]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let stats = store.cache.peer_read_stats();
+        assert_eq!((stats.hedged, stats.store_won), (2, 2));
+    })
+}
+
+#[test]
+fn footers_and_other_small_reads_stay_in_each_cache() {
+    run(async {
+        let size = 3 * BLOCK_SIZE as usize;
+        let (store, data, peer, _, _dir) = store_with_peer(size, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        let end = 3 * BLOCK_SIZE;
+        let footer = store.get_range(&path, end - 8..end).await.unwrap();
+        assert_eq!(&footer[..], &data[end as usize - 8..]);
+        store.get_range(&path, end - 900..end - 8).await.unwrap();
+        assert_eq!(peer.reads.load(Ordering::Relaxed), 0);
+    })
+}
+
+#[test]
+fn a_peer_serves_only_the_version_of_the_object_it_is_asked_for() {
+    run(async {
+        let (store, data) = store(2 * BLOCK_SIZE as usize).await;
+        let path = Path::from("f");
+        let meta = store.objects.head(&path).await.unwrap();
+        let e_tag = meta.e_tag.clone().unwrap();
+        let size = meta.size;
+        let read = store
+            .read_for_peer(&path, size, &e_tag, 10..BLOCK_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(&read[..], &data[10..BLOCK_SIZE as usize]);
+        assert!(
+            store
+                .read_for_peer(&path, size, "other", 10..20)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .read_for_peer(&path, size + 1, &e_tag, 10..20)
+                .await
+                .is_err()
+        );
+        // Past the object's end.
+        assert!(
+            store
+                .read_for_peer(&path, size, &e_tag, 10..size + 1)
+                .await
+                .is_err()
+        );
+    })
+}

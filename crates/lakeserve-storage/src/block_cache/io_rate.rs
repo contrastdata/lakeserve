@@ -74,6 +74,12 @@ impl IoRate {
         }
     }
 
+    /// The least latency to a first byte of the window, if one was measured.
+    pub fn first_byte(&self) -> Option<Duration> {
+        let state = self.state.lock().ok()?;
+        state.latency.map(|(latency, _)| latency)
+    }
+
     /// The bytes that scans keep in flight: twice the greatest rate times the least latency,
     /// at least `floor`, which also stands before anything was measured, and at most `cap`.
     pub fn bytes_in_flight(&self, floor: u64, cap: u64) -> u64 {

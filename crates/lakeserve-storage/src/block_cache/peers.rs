@@ -1,0 +1,136 @@
+//! Reads of data blocks from the caches of the other servers of a cluster.
+//!
+//! The servers of a cluster place each range of a data file on one owner, whose cache holds it.
+//! A server that misses a block of a range that another server owns asks that server for it before
+//! it asks the object store: the owner reads it through its own cache, fetching it from the store
+//! once if it does not hold it yet, and the asking server uses the bytes without caching them, so
+//! that the cluster keeps one copy of each block and fetches it from the store once, as
+//! cooperative caches do (Dahlin et al., "Cooperative Caching", OSDI 1994; WarpStream's
+//! distributed mmap, Alluxio's worker reads).
+//!
+//! The store stays the source of truth: a server reads only the version of the object it knows,
+//! named by its size and entity tag, from a peer that holds that version, and reads from the store
+//! when no peer is known to own the block, the owner fails or answers with other bytes than
+//! asked, or answers later than the store would. A slow owner then costs a request to the store,
+//! made alongside the one to the owner (a hedged request; Dean and Barroso, "The Tail at Scale",
+//! 2013), not a wait. Footers, page indexes and other small reads stay in each server's own cache:
+//! every server reads them.
+
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use object_store::path::Path;
+
+/// Why a read from a peer did not return its bytes.
+pub type PeerReadError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A read of a range of a version of an object from the server that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRead {
+    /// The scheme and authority of the object's store, such as `s3://bucket`.
+    pub scope: Arc<str>,
+    pub location: Path,
+    /// The version of the object that the reader knows, which the peer must hold: its size and
+    /// entity tag.
+    pub size: u64,
+    pub e_tag: String,
+    /// The bytes to read, within the object.
+    pub range: Range<u64>,
+}
+
+/// Where a cache reads the blocks of ranges that other servers own: the cluster's directory of
+/// owners and its transport.
+pub trait PeerReads: Send + Sync + fmt::Debug {
+    /// The bytes of `read` from the server that owns them, if a server other than this one is
+    /// known to; `None` if none is, for the cache to read them from the store.
+    fn read(&self, read: PeerRead) -> Option<BoxFuture<'static, Result<Bytes, PeerReadError>>>;
+}
+
+/// The time to first byte that a store's requests are taken to need before the cache measured
+/// its own: an S3 GET's, 20 to 30 ms.
+const STORE_FIRST_BYTE: Duration = Duration::from_millis(30);
+
+/// The bytes per second that one request to a store delivers: AWS measures 85 to 90 MB/s of an
+/// S3 connection ("Performance guidelines for Amazon S3").
+const STORE_REQUEST_BYTES_PER_SECOND: f64 = 90e6;
+
+/// How long a request to the store takes for `bytes`, after a first byte of `first_byte` if the
+/// cache measured it: how long a read waits for a peer before it asks the store as well.
+pub(super) fn store_time(first_byte: Option<Duration>, bytes: u64) -> Duration {
+    first_byte.unwrap_or(STORE_FIRST_BYTE)
+        + Duration::from_secs_f64(bytes as f64 / STORE_REQUEST_BYTES_PER_SECOND)
+}
+
+/// What the cache's reads from peers, and its serving of theirs, did.
+#[derive(Debug, Default)]
+pub(super) struct PeerCounters {
+    /// Reads asked of peers.
+    pub(super) reads: AtomicU64,
+    /// Bytes that peers returned and reads used.
+    pub(super) read_bytes: AtomicU64,
+    /// Reads that failed, or returned other bytes than asked, and went to the store.
+    pub(super) failed: AtomicU64,
+    /// Reads that a peer had not answered within a store request's time, and that asked the
+    /// store as well.
+    pub(super) hedged: AtomicU64,
+    /// Of those, reads that the store answered first.
+    pub(super) store_won: AtomicU64,
+    /// Reads served to peers, and their bytes.
+    pub(super) served: AtomicU64,
+    pub(super) served_bytes: AtomicU64,
+    /// Peers' reads refused while serving as many as it may.
+    pub(super) refused: AtomicU64,
+}
+
+impl PeerCounters {
+    pub(super) fn add(counter: &AtomicU64, value: u64) {
+        counter.fetch_add(value, Ordering::Relaxed);
+    }
+}
+
+/// What the cache's reads from peers, and its serving of theirs, did since it started.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PeerReadStats {
+    pub reads: u64,
+    pub read_bytes: u64,
+    pub failed: u64,
+    pub hedged: u64,
+    pub store_won: u64,
+    pub served: u64,
+    pub served_bytes: u64,
+    pub refused: u64,
+}
+
+impl PeerCounters {
+    pub(super) fn stats(&self) -> PeerReadStats {
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        PeerReadStats {
+            reads: get(&self.reads),
+            read_bytes: get(&self.read_bytes),
+            failed: get(&self.failed),
+            hedged: get(&self.hedged),
+            store_won: get(&self.store_won),
+            served: get(&self.served),
+            served_bytes: get(&self.served_bytes),
+            refused: get(&self.refused),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_request_takes_its_first_byte_then_its_bytes_at_one_connections_rate() {
+        assert_eq!(store_time(None, 0), STORE_FIRST_BYTE);
+        let measured = Duration::from_millis(12);
+        let time = store_time(Some(measured), 9_000_000);
+        assert_eq!(time, measured + Duration::from_millis(100));
+    }
+}

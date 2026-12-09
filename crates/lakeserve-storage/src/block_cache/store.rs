@@ -22,6 +22,7 @@ use super::completion::Partial;
 use super::fetch::{FetchFor, Started};
 use super::files::{BeyondEnd, Block, BlockFiles, Piece, ReadError, Reading};
 use super::meta::{Object, decode_meta};
+use super::peers::PeerCounters;
 use super::pread::PiecesRead;
 use super::write_through::StagedUpload;
 use super::{
@@ -52,6 +53,8 @@ pub struct BlockCacheObjectStore {
     /// Whether reads fill the cache: write the blocks they fetch, and count as uses of those
     /// they find.
     pub(super) fill: bool,
+    /// Whether reads may take the blocks that other servers own from them: see [`PeerReads`].
+    pub(super) peers: bool,
 }
 
 /// Whether a read through the block cache fills it, as a [`GetOptions`] extension: a read that
@@ -136,7 +139,82 @@ impl BlockCacheObjectStore {
             cache,
             scope: scope.into(),
             fill: true,
+            peers: true,
         }
+    }
+
+    /// The scheme and authority of the store, such as `s3://bucket`.
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    pub(super) fn scope_arc(&self) -> Arc<str> {
+        Arc::clone(&self.scope)
+    }
+
+    /// This store, through the same cache, with reads that take nothing from peers: those that
+    /// serve peers, which would otherwise ask one another.
+    pub(crate) fn without_peers(&self) -> Self {
+        Self {
+            peers: false,
+            ..self.clone()
+        }
+    }
+
+    /// Bytes `range` of the object under `location` at the version of `size` bytes and entity tag
+    /// `e_tag`, for another server that does not own them: through the cache, fetching from the
+    /// store what it does not hold and filling it, as reads of this server's own ranges do. Fails
+    /// if the object is at another version, or the cache keeps no blocks.
+    pub async fn read_for_peer(
+        &self,
+        location: &Path,
+        size: u64,
+        e_tag: &str,
+        range: Range<u64>,
+    ) -> Result<Bytes> {
+        if self.cache.files.is_none() || range.end > size || range.is_empty() {
+            return Err(cache_error(std::io::Error::other(
+                "no block of this range is cached here",
+            )));
+        }
+        let slices = range.end.div_ceil(SLICE_SIZE) - range.start / SLICE_SIZE;
+        let Ok(_serving) = u32::try_from(slices)
+            .ok()
+            .and_then(|slices| self.cache.peer_serving.try_acquire_many(slices).ok())
+            .ok_or(())
+        else {
+            PeerCounters::add(&self.cache.peer.refused, 1);
+            return Err(cache_error(std::io::Error::other(
+                "serving as many peers' reads as it may",
+            )));
+        };
+        let key = self.location_key(location);
+        let is_version = |object: &Object| {
+            object.meta.size == size && object.meta.e_tag.as_deref() == Some(e_tag)
+        };
+        if self
+            .cache
+            .known(&key)
+            .is_some_and(|object| !is_version(&object))
+        {
+            return Err(changed(location));
+        }
+        let store = self.without_peers();
+        let read = store
+            .read_ranges(location, std::slice::from_ref(&range))
+            .await?;
+        // The version the read found, which a read that learned the object learned.
+        if !self
+            .cache
+            .known(&key)
+            .is_some_and(|object| is_version(&object))
+        {
+            return Err(changed(location));
+        }
+        let bytes = read.into_iter().next().unwrap_or_default();
+        PeerCounters::add(&self.cache.peer.served, 1);
+        PeerCounters::add(&self.cache.peer.served_bytes, bytes.len() as u64);
+        Ok(bytes)
     }
 
     /// This store, through the same cache, with reads that do not fill it.

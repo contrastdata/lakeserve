@@ -22,7 +22,7 @@ use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_mesh::proto::{
-    HistoryRead, Peer, RuntimeFilterBuild, RuntimeFilterUse, ShuffleInput, ShuffleStage,
+    HistoryRead, OwnedRange, Peer, RuntimeFilterBuild, RuntimeFilterUse, ShuffleInput, ShuffleStage,
 };
 
 use super::placement::planned_files;
@@ -30,6 +30,7 @@ use super::qualify::PartitionedScan;
 use super::runtime_filters::{
     PlannedFilter, ScanFilters, keyed_scans, rows_read, runtime_filters, scan_tables, size_filters,
 };
+use super::split::owned_ranges;
 use super::write::{resize_leaf_writer, size_writer_assignments, writer_partitions};
 use super::{Reason, StagePlanner, WhyNot};
 use crate::codec::StageCodec;
@@ -79,6 +80,8 @@ struct Producers {
     by_exchange: BTreeMap<u32, Vec<usize>>,
     /// What the stages each worker runs read of file ranges.
     reads_by_worker: Vec<Vec<RangeRead>>,
+    /// The ranges those stages read that other workers own, with their owners.
+    owned_by_worker: Vec<Vec<OwnedRange>>,
     partition_counts: BTreeMap<u32, usize>,
 }
 
@@ -90,6 +93,7 @@ impl Producers {
             builds_by_worker: vec![vec![]; workers],
             by_exchange: BTreeMap::new(),
             reads_by_worker: vec![vec![]; workers],
+            owned_by_worker: vec![vec![]; workers],
             partition_counts: BTreeMap::new(),
         }
     }
@@ -130,7 +134,9 @@ impl StagePlanner<'_> {
                 worker: self.workers[assignment.worker].id.clone(),
                 fallbacks: self.worker_ids(&assignment.fallbacks),
             };
+            let worker = assignment.worker;
             let stage = self.with_splits(plan, partitioned, assignment)?;
+            let owned_ranges = self.owned_ranges(&stage, Some(worker));
             let stage = match writers {
                 Some(writers) => resize_leaf_writer(stage, writers)?,
                 None => stage,
@@ -151,6 +157,7 @@ impl StagePlanner<'_> {
                 routing_builds: encoded.routing_builds,
                 reads,
                 expected,
+                owned_ranges: owned_ranges.into(),
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
             });
         }
@@ -165,9 +172,29 @@ impl StagePlanner<'_> {
                 })
                 .collect::<Vec<_>>()
         );
+        // Where to reach the owners of the ranges the tasks read from their caches.
+        let peers = match tasks.iter().any(|task| !task.owned_ranges.is_empty()) {
+            true => self.peers(),
+            false => vec![],
+        };
         let gather = GatherExec::try_new(Arc::clone(&self.query), Arc::clone(plan), gather, tasks)?
+            .with_peers(peers)
             .with_fingerprint(self.fingerprint_of(plan)?.map(of_node));
         Ok(Some(Arc::new(gather)))
+    }
+
+    /// The ranges that the scans of `plan` read, with the workers that own them, those of the
+    /// worker `except` left out, for the worker that runs it to read the rest from their owners'
+    /// caches; none unless the session reads peers' caches.
+    pub(super) fn owned_ranges(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        except: Option<usize>,
+    ) -> Vec<OwnedRange> {
+        match self.options.peer_cache_reads && self.workers.len() > 1 {
+            true => owned_ranges(plan, self.workers, except),
+            false => vec![],
+        }
     }
 
     /// The [`stage_fingerprint`] of `plan` with those of the nodes under it, for a session that
@@ -205,6 +232,7 @@ impl StagePlanner<'_> {
             builds_by_worker,
             by_exchange,
             reads_by_worker,
+            owned_by_worker,
             partition_counts,
         } = producers;
         let max_bytes = self.options.runtime_filter_max_size;
@@ -237,13 +265,15 @@ impl StagePlanner<'_> {
             histories: &histories,
         };
         let mut tasks = vec![];
-        for (index, ((stages, mut builds), reads)) in by_worker
+        for (index, (((stages, mut builds), reads), mut owned)) in by_worker
             .into_iter()
             .zip(builds_by_worker)
             .zip(reads_by_worker)
+            .zip(owned_by_worker)
             .enumerate()
         {
             let stage = gather.on_worker(self.bind_stage_inputs(plan, inputs, index, partitions)?);
+            owned.extend(self.owned_ranges(&stage, Some(index)));
             // The table versions of the stage's own scans, as a build side's, for what it
             // observes; not their identities, which reuse would read (see `file_tables`).
             let file_tables = match self.query.cluster.reports() {
@@ -283,6 +313,7 @@ impl StagePlanner<'_> {
                 filter_uses,
                 routing_builds: encoded.routing_builds,
                 reads: reads.into(),
+                owned_ranges: owned.into(),
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
             });
         }
@@ -306,7 +337,7 @@ impl StagePlanner<'_> {
         }
     }
 
-    fn peers(&self) -> Vec<Peer> {
+    pub(super) fn peers(&self) -> Vec<Peer> {
         self.workers
             .iter()
             .map(|w| Peer {
@@ -428,6 +459,7 @@ impl StagePlanner<'_> {
             } in self.producer_plans(&exchange.input)?
             {
                 producers.reads_by_worker[worker].extend(reads.iter().cloned());
+                producers.owned_by_worker[worker].extend(self.owned_ranges(&plan, Some(worker)));
                 let plan = inject_scan_filters(plan, &injected)?;
                 let file_tables = self.file_tables(&plan);
                 let Some(encoded) = encode_stage_keeping(plan, self.build_session, &filled)? else {

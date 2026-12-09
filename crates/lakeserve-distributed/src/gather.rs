@@ -1,6 +1,7 @@
 //! [`GatherExec`]: the coordinator's end of a stage, one output partition per task, streamed
 //! from its worker over the mesh.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,8 +34,8 @@ use futures::StreamExt;
 use lakeserve_common_datafusion::session::policy::Grant;
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_mesh::proto::{
-    FileTable, Peer, PlannedFile, RuntimeFilterBuild, RuntimeFilterUse, SharedBuild, ShuffleInput,
-    ShuffleStage, StartTask,
+    FileTable, OwnedRange, Peer, PlannedFile, RuntimeFilterBuild, RuntimeFilterUse, SharedBuild,
+    ShuffleInput, ShuffleStage, StartTask,
 };
 use lakeserve_mesh::{Frame, FrameKind, MeshError, MeshResult, StreamReceiver, WorkerInfo};
 use prost::Message;
@@ -44,6 +45,7 @@ use crate::error::{without_kind_prefix, worker_lost};
 use crate::ipc::BatchDecoder;
 use crate::load::Running;
 use crate::locality::RangeRead;
+use crate::planner::RANGE_BYTES;
 use crate::query::{Query, encode_policy, encode_role};
 use crate::runner::{JOIN_PRUNING, JoinPruningCounters};
 use crate::shared_build::SharedRows;
@@ -219,6 +221,9 @@ pub(crate) struct StageTask {
     pub(crate) reads: Arc<[RangeRead]>,
     /// The seconds the task is estimated to take on an idle worker, if placement weighed it.
     pub(crate) expected: Option<f64>,
+    /// The ranges of data files the task's stages read, with the workers that own them: the
+    /// worker that runs the task reads those it does not own from their owners' caches.
+    pub(crate) owned_ranges: Arc<[OwnedRange]>,
 }
 
 impl StageTask {
@@ -244,13 +249,33 @@ impl StageTask {
             shared_builds: vec![],
             reads: Arc::new([]),
             expected: None,
+            owned_ranges: Arc::new([]),
         }
     }
 
-    /// Records the worker that runs the task as the reader of the ranges it reads.
+    /// Records the worker that runs the task as the reader of the ranges it reads, and the owner
+    /// of each range it reads from its owner's cache as that range's: only the owner caches it.
     fn record_reads(&self, cluster: &Cluster, worker: &str) {
-        if !self.reads.is_empty() {
-            cluster.locality().record(worker, self.reads.iter());
+        if self.reads.is_empty() {
+            return;
+        }
+        let owners: HashMap<(&str, u64), &str> = (self.owned_ranges.iter())
+            .filter(|owned| owned.owner != worker)
+            .map(|owned| {
+                let range = owned.start / RANGE_BYTES;
+                ((owned.location.as_str(), range), owned.owner.as_str())
+            })
+            .collect();
+        let mut by_reader: BTreeMap<&str, Vec<&RangeRead>> = BTreeMap::new();
+        for read in self.reads.iter() {
+            let reader = owners
+                .get(&(read.location.as_str(), read.range))
+                .copied()
+                .unwrap_or(worker);
+            by_reader.entry(reader).or_default().push(read);
+        }
+        for (reader, reads) in by_reader {
+            cluster.locality().record(reader, reads);
         }
     }
 }
@@ -716,6 +741,10 @@ impl TaskStream {
             policy: Some(encode_policy(self.query.policy)),
             role: encode_role(task.role) as i32,
             observe: task.observe,
+            owned_ranges: (task.owned_ranges.iter())
+                .filter(|range| range.owner != self.worker)
+                .cloned()
+                .collect(),
         };
         mux.send(Frame::new(
             FrameKind::StartTask,
