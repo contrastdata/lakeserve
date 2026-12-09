@@ -3341,6 +3341,74 @@ async fn begin_table_access_carries_the_credentials_the_catalog_vended() {
 }
 
 #[tokio::test]
+async fn appends_to_a_table_with_vended_credentials_do_not_enter_the_shared_buffer() {
+    use datafusion::logical_expr::LogicalPlanBuilder;
+    use datafusion::prelude::SessionContext;
+    use lakeserve_iceberg::IcebergLakeSource;
+    use lakeserve_iceberg::buffered_append::bufferable_append;
+    use lakeserve_source::datasource::{DataSource, OptionLayer, SinkInfo, SinkMode};
+
+    for in_config in [true, false] {
+        let ctx = TestContext::new(Some("test")).await;
+        let credentials = serde_json::json!({
+            "s3.access-key-id": "mock",
+            "s3.secret-access-key": "mock",
+        });
+        let mut response = vended_load_table_response(credentials.clone());
+        if in_config {
+            response["config"] = credentials;
+            response
+                .as_object_mut()
+                .unwrap()
+                .remove("storage-credentials");
+        }
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/table1")))
+            .and(header(
+                "X-Iceberg-Access-Delegation",
+                REST_ACCESS_DELEGATION_VENDED_CREDENTIALS,
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        let mut target = begin_read_access(&ctx)
+            .await
+            .context
+            .for_operation(LakehouseOperation::Write);
+        assert!(
+            target
+                .rest_session
+                .as_ref()
+                .unwrap()
+                .vended_credentials
+                .get()
+                .is_some()
+        );
+        target.iceberg_schema_version = Some((uuid::Uuid::new_v4(), 0));
+        let plan = IcebergLakeSource
+            .create_writer(
+                &SessionContext::new().state(),
+                SinkInfo {
+                    input: LogicalPlanBuilder::empty(true).build().unwrap(),
+                    sql_insert: true,
+                    mode: SinkMode::Append,
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![OptionLayer::OptionList {
+                        items: vec![("path".into(), "s3://bucket/table".into())],
+                    }],
+                    lakehouse_table: Some(target),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(bufferable_append(&plan).is_none());
+    }
+}
+
+#[tokio::test]
 async fn begin_table_access_leaves_vended_credentials_unused_when_turned_off() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.options.vended_credentials = false;

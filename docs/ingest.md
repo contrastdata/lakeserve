@@ -13,7 +13,7 @@ An insert is buffered when all of these hold:
 - it appends to an Iceberg table of a catalog that exists when the statement runs;
 - its rows come with the statement: `VALUES`, or a Spark Connect client's local relation
   (`spark.createDataFrame(...).writeTo(...).append()`), not a query over tables;
-- it has no write options of its own;
+- it has no write options of its own and its table does not use session-scoped storage credentials;
 - the session has `lakeserve.async_insert = true`, the default (see
   [session settings](sql-settings.md#inserts)).
 
