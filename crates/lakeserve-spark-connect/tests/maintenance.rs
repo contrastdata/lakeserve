@@ -40,6 +40,81 @@ static TELEMETRY: Once = Once::new();
 /// The longest the service may take to do what a test waits for.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+async fn pending_expiry(
+    server: &Server,
+) -> (Arc<MaintenanceService>, tokio::sync::OwnedMutexGuard<()>) {
+    server.sql("CREATE TABLE local.default.t (id INT) USING iceberg TBLPROPERTIES ('lakeserve.maintenance.max-snapshots'='1')").await;
+    server.sql("INSERT INTO local.default.t VALUES(1)").await;
+    server.sql("INSERT INTO local.default.t VALUES(2)").await;
+
+    let ctx = server
+        .sessions
+        .get_or_create_session_context("gate".into(), "test".into())
+        .await
+        .unwrap();
+    let path = server.dir.path().join("warehouse/default/t");
+    let url = lakeserve_iceberg::lake_source::IcebergLakeSource::parse_table_url(vec![
+        path.to_str().unwrap().into(),
+    ])
+    .await
+    .unwrap();
+    let gate = lakeserve_iceberg::operations::commit_retry::commit_turn(
+        ctx.state().config(),
+        url.as_str(),
+    )
+    .await
+    .unwrap();
+    let service = server.service();
+    assert!(
+        eventually(|| async {
+            table_status(&service.status(), "t")
+                .is_some_and(|s| s.running == Some("expire_snapshots"))
+        })
+        .await
+    );
+    (service, gate)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_in_flight_expiry_skips_an_opted_out_table() {
+    let first = Server::new(true).await;
+    let second = Server::in_warehouse(true, 1024, Some(first.dir.path())).await;
+    let (service, gate) = pending_expiry(&first).await;
+    second.sql("ALTER TABLE local.default.t SET TBLPROPERTIES ('lakeserve.maintenance.enabled'='false')").await;
+    drop(gate);
+    assert!(eventually(|| async { table_status(&service.status(), "t").is_none() }).await);
+    service.shutdown().await;
+    assert_eq!(first.counts("t").await.snapshots.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_in_flight_expiry_skips_a_replacement_table() {
+    let first = Server::new(true).await;
+    let second = Server::in_warehouse(true, 1024, Some(first.dir.path())).await;
+    second
+        .sql("CREATE TABLE local.default.t (id INT) USING iceberg")
+        .await;
+    second.sql("INSERT INTO local.default.t VALUES(10)").await;
+    second.sql("INSERT INTO local.default.t VALUES(20)").await;
+    let replacement = second.counts("t").await;
+    let table_path = first.dir.path().join("warehouse/default/t");
+    let archive = first.dir.path().join("archive");
+    std::fs::rename(&table_path, &archive).unwrap();
+    let (service, gate) = pending_expiry(&first).await;
+    second.sql("DROP TABLE local.default.t").await;
+    std::fs::rename(&archive, &table_path).unwrap();
+    drop(gate);
+    assert!(
+        eventually(|| async {
+            table_status(&service.status(), "t")
+                .is_some_and(|s| s.snapshot_id == replacement.snapshot_id)
+        })
+        .await
+    );
+    service.shutdown().await;
+    assert_eq!(first.counts("t").await.snapshots.len(), 2);
+}
+
 struct LocalJobs;
 
 impl SessionJobRunnerFactory for LocalJobs {
@@ -63,8 +138,15 @@ impl Server {
     }
 
     async fn with_limit(statistics_on_write: bool, max_sessions: usize) -> Self {
+        Self::in_warehouse(statistics_on_write, max_sessions, None).await
+    }
+    async fn in_warehouse(
+        statistics_on_write: bool,
+        max_sessions: usize,
+        path: Option<&std::path::Path>,
+    ) -> Self {
         let dir = TempDir::new().unwrap();
-        let warehouse = dir.path().join("warehouse");
+        let warehouse = path.unwrap_or(dir.path()).join("warehouse");
         std::fs::create_dir_all(warehouse.join("default")).unwrap();
         let mut config = AppConfig::load(None).unwrap();
         config.spark.max_sessions = max_sessions;

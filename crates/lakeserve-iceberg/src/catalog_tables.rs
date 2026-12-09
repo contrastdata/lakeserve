@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use datafusion::catalog::Session;
+use datafusion::execution::TaskContext;
 use datafusion::prelude::SessionContext;
 use datafusion_common::Result;
 use lakeserve_catalog::error::CatalogError;
@@ -12,12 +13,30 @@ use lakeserve_catalog::lakehouse::{
 };
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::catalog::{LakehouseFormat, LakehouseOperation, TableKind};
+use lakeserve_common_datafusion::error::CommitValidationError;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_maintenance::is_maintained;
 use lakeserve_source::datasource::{OptionLayer, SourceInfo};
+use uuid::Uuid;
 
 use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table};
+use crate::spec::TableMetadata;
 use crate::table::Table;
 use crate::utils::external_error;
+
+pub struct MaintenanceTarget(pub Uuid);
+
+pub(crate) fn check_base(ctx: &TaskContext, meta: &TableMetadata, id: Option<Uuid>) -> Result<()> {
+    let automatic = ctx.session_config().get_extension::<MaintenanceTarget>();
+    if id.is_some_and(|id| meta.table_uuid != Some(id))
+        || automatic
+            .is_some_and(|t| meta.table_uuid != Some(t.0) || !is_maintained(&meta.properties))
+    {
+        let error = CommitValidationError("procedure target changed".into());
+        return Err(external_error(error));
+    }
+    Ok(())
+}
 
 /// The deepest database that [`list_iceberg_tables`] looks into.
 const MAX_DATABASE_DEPTH: usize = 8;
@@ -138,4 +157,15 @@ pub async fn load_iceberg_table(ctx: &SessionContext, table: &[String]) -> Resul
     let session: &dyn Session = &state;
     let (table, _) = load_iceberg_read_table(session, info, IcebergReadPurpose::DataScan).await?;
     Ok(Some(table))
+}
+
+impl MaintenanceTarget {
+    pub async fn load(ctx: &SessionContext, name: &[String]) -> Result<Option<Self>> {
+        let manager = ctx.extension::<CatalogManager>()?;
+        manager.refresh_table(name).await.map_err(external_error)?;
+        Ok(load_iceberg_table(ctx, name).await?.and_then(|table| {
+            let meta = table.metadata();
+            is_maintained(&meta.properties).then_some(Self(meta.table_uuid?))
+        }))
+    }
 }

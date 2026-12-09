@@ -71,9 +71,17 @@ async fn a_large_catalog_does_not_start_every_metadata_read_at_once() {
 async fn action_sessions_do_not_accumulate_other_actions_snapshot_ids() {
     let base = SessionContext::new();
     let ids = Arc::new(GeneratedSnapshotIds::default());
-    let first = action_session(&base, Arc::clone(&ids));
+    let first = action_session(
+        &base,
+        Arc::clone(&ids),
+        MaintenanceTarget(Default::default()),
+    );
     let next_ids = Arc::new(GeneratedSnapshotIds::default());
-    let _next = action_session(&base, Arc::clone(&next_ids));
+    let _next = action_session(
+        &base,
+        Arc::clone(&next_ids),
+        MaintenanceTarget(Default::default()),
+    );
     let id =
         lakeserve_iceberg::utils::snapshot_id::generate_session_snapshot_id(first.state().config());
     assert!(ids.contains(id));

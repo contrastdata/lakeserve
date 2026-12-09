@@ -79,7 +79,7 @@ impl LakeProcedureProvider for IcebergLakeSource {
                 node: Arc::new(IcebergProcedureNode::try_new_with_input(
                     call.clone(),
                     input,
-                    ProcedureInput::ComputeTableStats(plan),
+                    ProcedureInput::ComputeTableStats(Box::new(plan)),
                 )?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));

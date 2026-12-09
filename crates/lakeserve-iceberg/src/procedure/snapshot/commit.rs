@@ -52,6 +52,7 @@ pub(crate) async fn commit_snapshot_operation(
         table_url,
         table_properties,
         lakehouse_table,
+        None,
         |metadata| std::future::ready(operation.prepare(&metadata, output_schema.clone())),
     )
     .await?;
@@ -65,6 +66,7 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     table_url: &url::Url,
     table_properties: &[(String, String)],
     lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
+    expected_uuid: Option<uuid::Uuid>,
     mut prepare: F,
 ) -> Result<CommittedOperation<T>>
 where
@@ -116,6 +118,7 @@ where
             Err(error) => return Err(error),
         };
         let base = TableMetadata::from_json(&bytes).map_err(external_error)?;
+        crate::catalog_tables::check_base(ctx, &base, expected_uuid)?;
         let prepared = prepare(base.clone()).await?;
         if !prepared.changed {
             return Ok(CommittedOperation {

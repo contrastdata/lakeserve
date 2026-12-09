@@ -15,7 +15,7 @@ use super::table::ProcedureTable;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
 pub(crate) enum ProcedureInput {
     /// Writes and commits the statistics file of the sketches its input computed.
-    ComputeTableStats(ComputeTableStatsPlan),
+    ComputeTableStats(Box<ComputeTableStatsPlan>),
     /// Reports the rewrite of data files that its input wrote and committed.
     RewriteDataFiles(RewriteDataFilesOutput),
 }

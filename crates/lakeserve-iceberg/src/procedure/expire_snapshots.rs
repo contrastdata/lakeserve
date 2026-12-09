@@ -477,11 +477,15 @@ async fn execute_expire(
     lakehouse_table: Option<&LakehouseExecutionContext>,
     call: &ExpireSnapshots,
 ) -> Result<(usize, Vec<FileKind>)> {
+    let uuid = load_current_metadata(ctx, table_url, table_properties, lakehouse_table)
+        .await?
+        .table_uuid;
     let committed = commit_prepared_operation(
         ctx,
         table_url,
         table_properties,
         lakehouse_table,
+        uuid,
         |metadata| async move { call.prepare(ctx, table_url, &metadata).await },
     )
     .await?;

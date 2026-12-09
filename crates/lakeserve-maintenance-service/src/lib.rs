@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use datafusion::common::Result;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
-use lakeserve_iceberg::catalog_tables::list_iceberg_tables;
+use lakeserve_iceberg::catalog_tables::{MaintenanceTarget, list_iceberg_tables};
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_iceberg::utils::snapshot_id::GeneratedSnapshotIds;
 use lakeserve_maintenance::{Action, Backlog, LastRuns, Policy, plan};
@@ -529,6 +529,11 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     let Some(action) = planned.actions.into_iter().next() else {
         return Outcome::Idle { changed };
     };
+    let target = match MaintenanceTarget::load(&ctx, name).await {
+        Ok(Some(t)) if counts.uuid == Some(t.0.to_string()) => t,
+        Ok(_) => return Outcome::Gone,
+        Err(error) => return Outcome::Failed(error.to_string()),
+    };
     if shared.stopping.is_cancelled() {
         return Outcome::Idle { changed };
     }
@@ -542,7 +547,7 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         Err(error) => return Outcome::Failed(error.to_string()),
     };
     debug!("table maintenance of {}: {sql}", name.join("."));
-    let result = execute::run(&action_session(&ctx, ids), &sql).await;
+    let result = execute::run(&action_session(&ctx, ids, target), &sql).await;
     let finished = shared.now();
     match result {
         Ok(()) => {
@@ -601,7 +606,11 @@ fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-fn action_session(ctx: &SessionContext, ids: Arc<GeneratedSnapshotIds>) -> SessionContext {
+fn action_session(
+    ctx: &SessionContext,
+    ids: Arc<GeneratedSnapshotIds>,
+    target: MaintenanceTarget,
+) -> SessionContext {
     let mut state = ctx.state();
     let config = state.config_mut();
     QueryPolicy {
@@ -610,5 +619,6 @@ fn action_session(ctx: &SessionContext, ids: Arc<GeneratedSnapshotIds>) -> Sessi
     }
     .install(config);
     config.set_extension(ids);
+    config.set_extension(Arc::new(target));
     SessionContext::new_with_state(state)
 }

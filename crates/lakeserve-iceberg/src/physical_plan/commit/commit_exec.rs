@@ -1275,7 +1275,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     // the cache holds it. Its file may be gone, when later commits replaced it
                     // and their clean-up deleted it: the attempt then reads the table as it is
                     // now, as a retry does, and validates against what was committed since.
-                    let mut planned = first_attempt;
+                    let mut planned = first_attempt && context.session_config().get_extension::<crate::catalog_tables::MaintenanceTarget>().is_none();
                     let mut gone = 0;
                     loop {
                         let catalog_metadata_location = if planned {
@@ -1353,6 +1353,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     ),
                 };
                 check_requirements(Some(&table_meta), &commit_info.requirements)?;
+                crate::catalog_tables::check_base(&context, &table_meta, None)?;
                 if dynamic_partition_overwrite {
                     let default_spec = table_meta.default_partition_spec().ok_or_else(|| {
                         DataFusionError::Plan(
