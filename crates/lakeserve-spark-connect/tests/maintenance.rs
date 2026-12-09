@@ -314,16 +314,8 @@ async fn a_destructive_sweep_keeps_every_file_if_a_historical_manifest_list_is_u
         .await
         .err()
         .unwrap();
-    assert!(
-        error.to_string().contains(
-            Path::new(&historical)
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-        ),
-        "{error}"
-    );
+    let missing = std::fs::File::open(&historical).unwrap_err().to_string();
+    assert!(error.to_string().contains(&missing), "{error}");
     assert_eq!(server.stored_files("t"), before);
     std::fs::rename(saved, &historical).unwrap();
     let removed = fresh.rows(call).await;
