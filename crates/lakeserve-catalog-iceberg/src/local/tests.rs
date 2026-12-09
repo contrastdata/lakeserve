@@ -992,6 +992,12 @@ async fn a_commit_whose_base_was_cleaned_up_after_a_later_commit_stands() {
     let updates = set_property("k", "b");
     let (committed, ()) = tokio::join!(catalog.commit(&db, "t", base, &[], &updates), async {
         barrier.wait().await;
+        let competing =
+            std::fs::File::open(dir.path().join(".lakeserve-locks/db/t/.table")).unwrap();
+        assert!(matches!(
+            competing.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         std::fs::remove_file(dir.path().join("db/t/metadata/v1.metadata.json")).unwrap();
         barrier.wait().await;
     });
