@@ -15,6 +15,8 @@ use lakeserve_common::config::{AppConfig, ENV_VAR_PREFIX};
 use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager};
 use lakeserve_common_datafusion::session::job::JobRunner;
 use lakeserve_execution::job_runner::LocalJobRunner;
+use lakeserve_iceberg::file_counts::FileCounts;
+use lakeserve_maintenance::{InsertPressure, Policy, insert_pressure};
 use lakeserve_pgwire::{PgEndpoint, endpoint};
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::runtime::ServerResources;
@@ -90,6 +92,15 @@ where
     F: FnOnce(Addresses) -> Fut,
     Fut: Future<Output = ()>,
 {
+    with_server_counting(config, Arc::default(), test).await;
+}
+
+/// Serves as [`with_server`] does, with the server's counts of table files in `file_counts`.
+async fn with_server_counting<F, Fut>(config: Arc<AppConfig>, file_counts: Arc<FileCounts>, test: F)
+where
+    F: FnOnce(Addresses) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -98,7 +109,10 @@ where
         pg: pg_listener.local_addr().unwrap(),
         http: http_listener.local_addr().unwrap(),
     };
-    let resources = ServerResources::default();
+    let resources = ServerResources {
+        file_counts,
+        ..ServerResources::default()
+    };
     let inserts = AsyncInserts::new(
         buffer_options(&config.insert),
         &resources.memory_pool,
@@ -737,6 +751,57 @@ fn ingest_refuses_requests_it_cannot_take() {
                 value(&connect(at.pg).await, "SELECT count(*) FROM t").await,
                 "2"
             );
+        })
+    });
+}
+
+#[test]
+fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_millis(100), 256 << 20);
+    let file_counts = Arc::new(FileCounts::new());
+    let counts = Arc::clone(&file_counts);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), file_counts, |at| async move {
+            spark_sql(
+                at.spark,
+                "6a7c1e0d-5d2b-4c8e-9f3a-0b1c2d3e4f50",
+                "CREATE TABLE p (k INT, v BIGINT) PARTITIONED BY (k) \
+                 TBLPROPERTIES ('lakeserve.maintenance.enabled' = 'true')",
+            )
+            .await
+            .unwrap();
+            let client = connect(at.pg).await;
+            for round in 0..4 {
+                let values = (0..1024)
+                    .map(|k| format!("({k}, {round})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let started = Instant::now();
+                let sql = format!("INSERT INTO p VALUES {values}");
+                assert_eq!(affected(&client, &sql).await.unwrap(), 1024);
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "{:?}",
+                    started.elapsed()
+                );
+            }
+            let table = counts
+                .all()
+                .into_iter()
+                .find(|table| table.name.last().map(String::as_str) == Some("p"))
+                .expect("the server counted no files of the table");
+            assert!(table.maintained);
+            assert_eq!(table.partitions.len(), 1024);
+            assert!(
+                table.unfinished_files() >= 3 * 1024,
+                "{}",
+                table.unfinished_files()
+            );
+            let policy = Policy::for_table(&table.properties);
+            assert!(table.unfinished_files() > policy.slow_files);
+            assert_eq!(insert_pressure(&table, &policy), InsertPressure::None);
+            assert_eq!(value(&client, "SELECT count(*) FROM p").await, "4096");
         })
     });
 }
