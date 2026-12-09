@@ -724,18 +724,17 @@ fn listed_file_groups<'a>(
         .iter()
         .filter(|file| paths.contains(file.path.as_str()))
         .collect::<Vec<_>>();
-    if candidates.iter().any(|file| !file.parquet) {
+    let mut groups = rewrite_groups(&candidates, options.max_file_group_size)?;
+    groups.retain(|group| {
+        group.len() > 1
+            || group
+                .iter()
+                .any(|file| options.too_many_deletes(file) || options.too_high_delete_ratio(file))
+    });
+    if groups.iter().flatten().any(|file| !file.parquet) {
         return not_impl_err!("rewrite_data_files supports only Parquet data files");
     }
-    Ok(rewrite_groups(&candidates, options.max_file_group_size)?
-        .into_iter()
-        .filter(|group| {
-            group.len() > 1
-                || group.iter().any(|file| {
-                    options.too_many_deletes(file) || options.too_high_delete_ratio(file)
-                })
-        })
-        .collect())
+    Ok(groups)
 }
 
 /// The files of each partition packed into groups of at most `max_group_size` bytes, a larger
