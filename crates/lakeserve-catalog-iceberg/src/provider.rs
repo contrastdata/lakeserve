@@ -440,7 +440,11 @@ impl IcebergRestCatalogProvider {
 
     fn commit_state_is_unknown<E>(error: &ApiError<E>) -> bool {
         match error.status() {
-            Some(status) => matches!(status.as_u16(), 500 | 502 | 503 | 504) || status.is_success(),
+            Some(status) => {
+                status.is_success()
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || (status.is_server_error() && status != reqwest::StatusCode::NOT_IMPLEMENTED)
+            }
             // A malformed success response or a lost response may follow a successful commit.
             // Builder and connection failures happen before the request reaches the server.
             None => match error {

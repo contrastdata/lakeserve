@@ -4109,6 +4109,25 @@ async fn review_commit_does_not_follow_a_write_redirect_without_a_deadline() {
 }
 
 #[tokio::test]
+async fn review_gateway_timeout_and_unrecognized_server_errors_are_unknown() {
+    for status in [408, 507, 599] {
+        let ctx = TestContext::new(Some("test")).await;
+        Mock::given(method("POST"))
+            .and(path(ctx.path("/namespaces/db1/tables/table1")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&ctx.server)
+            .await;
+        assert!(
+            matches!(
+                ctx.commit_table().await,
+                Ok(LakehouseCommitOutcome::StateUnknown { .. })
+            ),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn commit_reports_unknown_state_without_retrying() {
     for status in [200, 500, 502, 503, 504] {
         for json_body in [false, true] {
