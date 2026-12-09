@@ -72,27 +72,6 @@ async fn count(tables: &Tables, sql: &str) -> Result<Vec<String>> {
     rows_of(&tables.sql(sql).await?)
 }
 
-#[tokio::test]
-async fn a_rewrite_whose_base_metadata_was_deleted_commits_over_the_later_appends() -> Result<()> {
-    let tables = local().await?;
-    table(&tables).await?;
-    let outcome = run_after_cleanup(
-        &tables,
-        "CALL spark_catalog.system.rewrite_data_files(table => 't', options => map('min-input-files', '2'))",
-    )
-    .await?;
-    let rows = outcome.map_err(|error| format!("the rewrite failed: {error}"))?;
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(rows[0].starts_with("6|2|"), "{rows:?}");
-    assert_eq!(
-        count(&tables, "SELECT count(*), count(DISTINCT id) FROM t").await?,
-        ["600|600"]
-    );
-    // The two files it wrote, and the three that the appends added after it was planned.
-    assert_eq!(count(&tables, "SELECT count(*) FROM t.files").await?, ["5"]);
-    Ok(())
-}
-
 /// Fails unless `outcome` is a success or a commit conflict.
 fn retried_or_conflicted(outcome: &std::result::Result<Vec<String>, String>) {
     if let Err(error) = outcome {

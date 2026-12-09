@@ -184,9 +184,6 @@ pub enum SnapshotUpdateKind {
     CopyOnWrite,
     /// Row-level COW actions classified from files added and removed at runtime.
     RowLevelRewrite,
-    /// `rewrite_data_files`: replaces data files with files of the same rows, which keep the
-    /// data sequence number of the snapshot the rewrite read.
-    RewriteDataFiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +226,6 @@ impl SnapshotUpdateKind {
     ) -> Operation {
         match self {
             Self::Truncate => Operation::Delete,
-            Self::RewriteDataFiles => Operation::Replace,
             Self::FastAppend => Operation::Append,
             Self::FullOverwrite => Operation::Overwrite,
             Self::RowDelta if changes.adds_data_files() && !changes.adds_delete_files() => {
@@ -269,7 +265,7 @@ impl SnapshotUpdateKind {
     pub(crate) fn is_targeted_rewrite(self) -> bool {
         matches!(
             self,
-            Self::Truncate | Self::CopyOnWrite | Self::RowLevelRewrite | Self::RewriteDataFiles
+            Self::Truncate | Self::CopyOnWrite | Self::RowLevelRewrite
         )
     }
 }
@@ -290,9 +286,6 @@ pub struct SnapshotProducer<'a> {
     pub is_bootstrap: bool,
     pub row_lineage_start_row_id: Option<i64>,
     pub dynamic_partition_overwrite: bool,
-    /// The data sequence number of the added data files, if not the new snapshot's: that of
-    /// the snapshot a rewrite read, so that deletes committed since still apply to its rows.
-    added_data_sequence_number: Option<i64>,
     manifest_merge: super::manifest_merge::ManifestMergeConfig,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
     /// The sketches of the snapshot's columns, for its statistics file.
@@ -427,7 +420,6 @@ impl<'a> SnapshotProducer<'a> {
             is_bootstrap: false,
             row_lineage_start_row_id: None,
             dynamic_partition_overwrite: false,
-            added_data_sequence_number: None,
             manifest_merge: Default::default(),
             action_summary_properties: Default::default(),
             statistics: None,
@@ -485,17 +477,6 @@ impl<'a> SnapshotProducer<'a> {
     pub fn with_row_lineage_start_row_id(mut self, start_row_id: Option<i64>) -> Self {
         self.row_lineage_start_row_id = start_row_id;
         self
-    }
-
-    /// Gives the added data files the data sequence number `sequence_number` rather than the
-    /// new snapshot's, as Iceberg's `RewriteFiles` does for the files of a compaction.
-    pub fn with_added_data_sequence_number(mut self, sequence_number: Option<i64>) -> Self {
-        self.added_data_sequence_number = sequence_number;
-        self
-    }
-
-    pub(super) fn added_data_sequence_number(&self) -> Option<i64> {
-        self.added_data_sequence_number
     }
 
     pub fn with_added_delete_files(mut self, delete_files: Vec<DataFile>) -> Self {

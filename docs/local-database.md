@@ -30,9 +30,8 @@ The configuration file and `LAKESERVE_` variables override these, for example to
 catalog. `catalog.list` replaces the whole list, so name `local` in it too (see
 [how settings combine](configuration.md#how-settings-combine)).
 
-A local database does not maintain its tables by itself. Call `rewrite_data_files` to merge
-small files and `expire_snapshots` to drop old snapshots and the files only they reach (see
-[maintenance](iceberg.md#maintenance-and-file-deletion)). A table that sets `write.metadata.delete-after-commit.enabled` keeps at most
+A local database does not maintain its tables. Spark can, through a Hadoop catalog on the
+warehouse directory. A table that sets `write.metadata.delete-after-commit.enabled` keeps at most
 `write.metadata.previous-versions-max` (100) old metadata files.
 
 ## HTTP endpoint and web UI

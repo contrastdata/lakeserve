@@ -850,7 +850,6 @@ impl RemoteExecutionCodec {
                 validation_json,
                 snapshot_id,
                 staged_table_json,
-                remove_dangling_deletes,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -877,7 +876,6 @@ impl RemoteExecutionCodec {
                         .with_snapshot_id(snapshot_id)
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
                         .with_removed_data_file_paths(removed_data_file_paths)
-                        .with_remove_dangling_deletes(remove_dangling_deletes)
                         .with_staged_table(staged_table);
                 use r#gen::iceberg_commit_exec_node::Output;
                 let commit = match output {

@@ -90,7 +90,6 @@ mod listing;
 mod planned_files;
 mod planning;
 pub(crate) mod read_files;
-mod rewrite;
 pub(crate) mod snapshot_files;
 mod statistics;
 mod value_index;
@@ -101,7 +100,7 @@ use frequencies::{FrequencyStatistics, FrequentColumns};
 use lakeserve_common_datafusion::statistics::decoded_size_estimate;
 pub use planned_files::PlannedFiles;
 use planned_files::{FileDeletes, FilesReuse, ScannedFiles};
-pub use planning::IcebergFileScanTask;
+use planning::IcebergFileScanTask;
 pub(crate) use planning::{IcebergScanPlan, TopNFiles};
 use statistics::{StatisticsColumns, snapshot_column_ndv};
 

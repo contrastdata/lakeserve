@@ -52,7 +52,6 @@ pub(crate) async fn commit_snapshot_operation(
         table_url,
         table_properties,
         lakehouse_table,
-        false,
         |metadata| std::future::ready(operation.prepare(&metadata, output_schema.clone())),
     )
     .await?;
@@ -66,7 +65,6 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     table_url: &url::Url,
     table_properties: &[(String, String)],
     lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
-    require_exact_local_base: bool,
     mut prepare: F,
 ) -> Result<CommittedOperation<T>>
 where
@@ -154,14 +152,7 @@ where
                 )
             })?;
             match IcebergCatalogCommitCoordinator::new(ctx, table)
-                .commit(
-                    context,
-                    requirements,
-                    updates,
-                    metadata_location
-                        .clone()
-                        .filter(|_| require_exact_local_base),
-                )
+                .commit(context, requirements, updates)
                 .await?
             {
                 CatalogCommitOutcome::Committed(_) => {

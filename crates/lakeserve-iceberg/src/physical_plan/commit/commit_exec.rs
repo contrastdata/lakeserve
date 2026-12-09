@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use async_trait::async_trait;
-use datafusion::arrow::array::{Int32Array, Int64Array};
+use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -54,7 +54,6 @@ use crate::operations::bootstrap::{
     bootstrap_new_table_with_style, prepare_bootstrap_snapshot, publish_staged_snapshot,
 };
 use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy, commit_turn};
-use crate::operations::dangling_deletes::dangling_delete_files;
 use crate::operations::helpers::{SchemaFor, check_schema_format_version};
 use crate::operations::metadata_commit::{
     MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
@@ -71,7 +70,7 @@ use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Literal, MAIN_BRANCH, PartitionKey, PartitionSpec,
-    Schema as IcebergSchema, Snapshot, StructType, TableMetadata, TableRequirement, Type,
+    Schema as IcebergSchema, StructType, TableMetadata, TableRequirement, Type,
 };
 use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
@@ -92,21 +91,6 @@ fn commit_count_batch(schema: SchemaRef, row_count: u64) -> Result<RecordBatch> 
     let array = Arc::new(Int64Array::from(vec![row_count]));
     RecordBatch::try_new(schema, vec![array])
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-}
-
-pub(crate) fn rewrite_commit_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("added_data_files_count", DataType::Int32, false),
-        Field::new("removed_delete_files_count", DataType::Int32, false),
-    ]))
-}
-
-fn commit_schema(kind: SnapshotUpdateKind, output: CommandOutput) -> SchemaRef {
-    if kind == SnapshotUpdateKind::RewriteDataFiles {
-        rewrite_commit_schema()
-    } else {
-        output.schema()
-    }
 }
 
 fn commit_output_batch(
@@ -135,34 +119,7 @@ fn empty_rewrite_is_noop(
     snapshot_update_kind: SnapshotUpdateKind,
     dynamic_partition_overwrite: bool,
 ) -> bool {
-    (snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite)
-        || snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles
-}
-
-/// The data sequence number of the files a rewrite of data files adds: that of the snapshot it
-/// read, which the table must still have.
-fn rewrite_sequence_number(
-    metadata: &TableMetadata,
-    validation: Option<&CommitValidation>,
-) -> Result<i64> {
-    let starting = validation
-        .and_then(|validation| validation.starting_snapshot_id)
-        .ok_or_else(|| {
-            DataFusionError::Internal(
-                "a rewrite of Iceberg data files requires the snapshot it read".to_string(),
-            )
-        })?;
-    metadata
-        .snapshots
-        .iter()
-        .find(|snapshot| snapshot.snapshot_id() == starting)
-        .map(|snapshot| snapshot.sequence_number())
-        .ok_or_else(|| {
-            DataFusionError::Execution(format!(
-                "Cannot commit the rewrite: snapshot {starting}, which it read, is no longer in \
-                 the table"
-            ))
-        })
+    snapshot_update_kind.is_targeted_rewrite() && dynamic_partition_overwrite
 }
 
 /// Exactly one of the first attempt's commit and its runner's retry can claim this permit.
@@ -211,9 +168,6 @@ pub struct IcebergCommitExec {
     snapshot_id: i64,
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
-    /// Whether a rewrite of data files also removes the delete files that apply to no data
-    /// file once it commits.
-    remove_dangling_deletes: bool,
     staged_table: Option<Box<StagedTable>>,
     output: CommandOutput,
     metrics: ExecutionPlanMetricsSet,
@@ -227,7 +181,11 @@ impl IcebergCommitExec {
         lakehouse_table: Option<LakehouseExecutionContext>,
         snapshot_update_kind: SnapshotUpdateKind,
     ) -> Self {
-        let schema = commit_schema(snapshot_update_kind, CommandOutput::Count);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            true,
+        )]));
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(1),
@@ -245,7 +203,6 @@ impl IcebergCommitExec {
             snapshot_id: crate::utils::snapshot_id::generate_snapshot_id(),
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
-            remove_dangling_deletes: false,
             staged_table: None,
             output: CommandOutput::Count,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -261,7 +218,7 @@ impl IcebergCommitExec {
     pub fn with_output(mut self, output: CommandOutput) -> Self {
         self.output = output;
         self.cache = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(commit_schema(self.snapshot_update_kind, output)),
+            EquivalenceProperties::new(output.schema()),
             Partitioning::UnknownPartitioning(1),
             EmissionType::Final,
             Boundedness::Bounded,
@@ -311,17 +268,6 @@ impl IcebergCommitExec {
 
     pub fn dynamic_partition_overwrite(&self) -> bool {
         self.dynamic_partition_overwrite
-    }
-
-    /// Has a rewrite of data files remove the delete files that apply to no data file once it
-    /// commits, as the `remove-dangling-deletes` option of `rewrite_data_files` asks.
-    pub fn with_remove_dangling_deletes(mut self, enabled: bool) -> Self {
-        self.remove_dangling_deletes = enabled;
-        self
-    }
-
-    pub fn remove_dangling_deletes(&self) -> bool {
-        self.remove_dangling_deletes
     }
 
     pub fn table_url(&self) -> &Url {
@@ -490,7 +436,7 @@ impl IcebergCommitExec {
         updates: Vec<TableUpdate>,
     ) -> Result<CatalogCommitOutcome> {
         IcebergCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
-            .commit(lakehouse_table, requirements, updates, None)
+            .commit(lakehouse_table, requirements, updates)
             .await
     }
 
@@ -995,7 +941,6 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_snapshot_id(self.snapshot_id)
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
-        .with_remove_dangling_deletes(self.remove_dangling_deletes)
         .with_staged_table(self.staged_table.as_deref().cloned())
         .with_output(self.output);
         Ok(Arc::new(commit))
@@ -1035,7 +980,6 @@ impl ExecutionPlan for IcebergCommitExec {
         let validation = self.validation.clone();
         let planned_removed_data_file_paths = self.removed_data_file_paths.clone();
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
-        let remove_dangling_deletes = self.remove_dangling_deletes;
         let staged_table = self.staged_table.clone();
         let output = self.output;
         let schema = self.schema();
@@ -1043,26 +987,6 @@ impl ExecutionPlan for IcebergCommitExec {
         let snapshot_id = self.snapshot_id;
         let permit = self.permit.clone();
         let future = async move {
-            let output_batch = |rows, snapshot: Option<&Snapshot>| {
-                if snapshot_update_kind != SnapshotUpdateKind::RewriteDataFiles {
-                    return commit_output_batch(Arc::clone(&schema), &output, rows);
-                }
-                let count = |key: &str| -> Result<_> {
-                    let value = snapshot
-                        .and_then(|s| s.summary().additional_properties.get(key))
-                        .map_or("0", String::as_str);
-                    let n = value.parse::<i32>().map_err(|error| {
-                        DataFusionError::Execution(format!(
-                            "Invalid rewrite count {key}={value}: {error}"
-                        ))
-                    })?;
-                    Ok(Arc::new(Int32Array::from(vec![n])) as datafusion::arrow::array::ArrayRef)
-                };
-                Ok(RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![count("added-data-files")?, count("removed-delete-files")?],
-                )?)
-            };
             let mut statement = CommitStatement::new(snapshot_id)
                 .with_metadata_cache(IcebergMetadataCache::of(context.session_config()).ok());
             let mut written = Vec::new();
@@ -1103,7 +1027,7 @@ impl ExecutionPlan for IcebergCommitExec {
             // No-op path (e.g. IgnoreIfExists on existing table): no rows, no meta.
             if commit_meta.is_none() && added_data_files.is_empty() && added_delete_files.is_empty()
             {
-                return output_batch(0, None);
+                return commit_output_batch(schema, &output, 0);
             }
 
             let commit_meta = commit_meta.ok_or_else(|| {
@@ -1140,7 +1064,7 @@ impl ExecutionPlan for IcebergCommitExec {
             if let Some(staged) = staged_table {
                 Self::commit_staged_table(&context, &table_url, &store_ctx, &commit_info, *staged, &mut statement)
                     .await?;
-                return output_batch(commit_info.row_count, None);
+                return commit_output_batch(schema, &output, commit_info.row_count);
             }
             if !snapshot_update_kind.is_targeted_rewrite()
                 && (dynamic_partition_overwrite || !removed_data_file_paths.is_empty())
@@ -1290,7 +1214,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                 }
 
-                return output_batch(commit_info.row_count, None);
+                return commit_output_batch(schema, &output, commit_info.row_count);
             };
 
             let mut attempts: Option<CommitAttempts> = None;
@@ -1370,10 +1294,10 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                     Err(error) => return Err(error),
                 };
-                if let Some(snapshot) = table_meta.snapshots.iter().find(|s| s.snapshot_id() == snapshot_id) {
+                if has_snapshot(&table_meta, snapshot_id) {
                     // An attempt whose outcome was lost, or an earlier run of this plan, committed.
                     statement.keep_all();
-                    return output_batch(commit_info.row_count, Some(snapshot));
+                    return commit_output_batch(schema, &output, commit_info.row_count);
                 }
                 let attempts = match &mut attempts {
                     Some(attempts) => attempts,
@@ -1430,34 +1354,13 @@ impl ExecutionPlan for IcebergCommitExec {
                         .validate(&store_ctx, &table_meta, &pending)
                         .await?;
                 }
-                // The files a rewrite adds keep the data sequence number of the snapshot it
-                // read, whatever was committed since.
-                let added_data_sequence_number =
-                    if snapshot_update_kind == SnapshotUpdateKind::RewriteDataFiles {
-                        Some(rewrite_sequence_number(&table_meta, validation.as_ref())?)
-                    } else {
-                        None
-                    };
-                if let Some(sequence_number) = added_data_sequence_number
-                    && remove_dangling_deletes
-                {
-                    removed_delete_files = dangling_delete_files(
-                        &store_ctx,
-                        &table_meta,
-                        &removed_data_file_paths,
-                        &commit_info.data_files,
-                        sequence_number,
-                    )
-                    .await?;
-                }
                 if (skip_empty_commit
                     || empty_rewrite_is_noop(snapshot_update_kind, dynamic_partition_overwrite))
                     && commit_info.data_files.is_empty()
                     && commit_info.delete_files.is_empty()
                     && removed_data_file_paths.is_empty()
-                    && removed_delete_files.is_empty()
                 {
-                    return output_batch(commit_info.row_count, None);
+                    return commit_output_batch(schema, &output, commit_info.row_count);
                 }
                 let mut metadata_updates = Vec::new();
                 if let Some(new_schema) = commit_info.schema.clone() {
@@ -1566,7 +1469,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                     .await
                                 {
                                     statement.keep_all();
-                                    return output_batch(commit_info.row_count, None);
+                                    return commit_output_batch(schema, &output, commit_info.row_count);
                                 }
                                 return Err(error);
                             }
@@ -1583,7 +1486,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                     log::trace!("Iceberg catalog commit returned a payload");
                                 }
                                 prepared_snapshot.commit_succeeded(&mut statement).await;
-                                return output_batch(commit_info.row_count, None);
+                                return commit_output_batch(schema, &output, commit_info.row_count);
                             }
                             CatalogCommitOutcome::NotSupported => {
                                 statement.publication_did_not_happen();
@@ -1615,7 +1518,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                 {
                                     Some(true) => {
                                         statement.keep_all();
-                                        return output_batch(commit_info.row_count, None);
+                                        return commit_output_batch(schema, &output, commit_info.row_count);
                                     }
                                     Some(false) => {
                                         statement.publication_did_not_happen();
@@ -1713,7 +1616,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         .await;
                     }
 
-                    return output_batch(commit_info.row_count, None);
+                    return commit_output_batch(schema, &output, commit_info.row_count);
                 }
 
                 let snapshot = maybe_snapshot.ok_or_else(|| {
@@ -1798,7 +1701,6 @@ impl ExecutionPlan for IcebergCommitExec {
                 .with_replaced_delete_file_paths(replaced_delete_file_paths.clone())
                 .with_partition_specs(table_meta.partition_specs.clone())
                 .with_row_lineage_start_row_id(row_lineage_start_row_id)
-                .with_added_data_sequence_number(added_data_sequence_number)
                 .mark_dynamic_partition_overwrite(dynamic_partition_overwrite)
                 .with_base_main_reference(table_meta.refs.get(MAIN_BRANCH))
                 .with_table_properties(&table_meta.properties)
@@ -1816,12 +1718,6 @@ impl ExecutionPlan for IcebergCommitExec {
                     return Err(error);
                 }
                 let action_updates = prepared_snapshot.action_commit().updates().to_vec();
-                let result_batch = output_batch(commit_info.row_count, action_updates.iter().find_map(|update| {
-                    match update {
-                        TableUpdate::AddSnapshot { snapshot } => Some(snapshot),
-                        _ => None,
-                    }
-                }))?;
                 if let Some(catalog_table) = catalog_commit_table {
                     let requirements = catalog_requirements(
                         &table_meta,
@@ -1855,7 +1751,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                 .await
                             {
                                 statement.keep_all();
-                                return Ok(result_batch);
+                                return commit_output_batch(schema, &output, commit_info.row_count);
                             }
                             return Err(error);
                         }
@@ -1872,7 +1768,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                 log::trace!("Iceberg catalog commit returned a payload");
                             }
                             prepared_snapshot.commit_succeeded(&mut statement).await;
-                            return Ok(result_batch);
+                            return commit_output_batch(schema, &output, commit_info.row_count);
                         }
                         CatalogCommitOutcome::NotSupported
                             if matches!(
@@ -1903,7 +1799,7 @@ impl ExecutionPlan for IcebergCommitExec {
                             {
                                 Some(true) => {
                                     statement.keep_all();
-                                    return Ok(result_batch);
+                                    return commit_output_batch(schema, &output, commit_info.row_count);
                                 }
                                 Some(false) => {
                                     statement.publication_did_not_happen();
@@ -2048,7 +1944,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 delete_removed_metadata_files(&store_ctx.base, &table_meta, &removed_metadata_log)
                     .await;
 
-                return Ok(result_batch);
+                return commit_output_batch(schema, &output, commit_info.row_count);
             }
             }
             .await;

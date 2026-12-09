@@ -982,7 +982,6 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         let LakehouseCommitRequest {
             context,
             format,
-            expected_local_metadata_location,
             requirements,
             updates,
             payload,
@@ -1007,14 +1006,6 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
                 CatalogError::External(format!("Failed to parse Iceberg commit updates: {e}"))
             })?;
         let base = self.current_metadata(database, table).await?;
-        if let Some(expected) = &expected_local_metadata_location
-            && base.as_ref().map(|(location, _)| location) != Some(expected)
-        {
-            return Err(CatalogError::Conflict(format!(
-                "metadata of {} changed since expiry was prepared at {expected}",
-                display_table(database, table)
-            )));
-        }
         let result = self
             .commit(database, table, base, &requirements, &updates)
             .await?;

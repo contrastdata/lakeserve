@@ -140,7 +140,6 @@ impl TestContext {
                     format: "iceberg".to_string(),
                     requirements: vec![],
                     updates: vec![],
-                    expected_local_metadata_location: None,
                     payload: None,
                 },
             )
@@ -2199,7 +2198,6 @@ async fn commit(catalog: &IcebergRestCatalogProvider) -> CatalogResult<Lakehouse
                 format: "iceberg".to_string(),
                 requirements: vec![],
                 updates: vec![],
-                expected_local_metadata_location: None,
                 payload: None,
             },
         )
@@ -2612,7 +2610,6 @@ impl TestContext {
                     format: "iceberg".to_string(),
                     requirements: vec![serde_json::json!({"type": "assert-create"})],
                     updates: create_transaction_updates(),
-                    expected_local_metadata_location: None,
                     payload: None,
                 },
             )

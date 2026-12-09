@@ -14,10 +14,9 @@ use lakeserve_physical_plan::merge_cardinality_check::MergeCardinalityCheckExec;
 
 use crate::lake_source::{IcebergWriteNode, plan_iceberg_write};
 use crate::logical::IcebergTableSource;
-use crate::physical::rewrite_planner::plan_rewrite_data_files;
 use crate::physical::row_level_planner::plan_iceberg_row_level_write;
 use crate::physical_plan::IcebergProcedureExec;
-use crate::procedure::{IcebergProcedureNode, RewriteDataFilesNode};
+use crate::procedure::IcebergProcedureNode;
 
 pub struct IcebergPhysicalPlanner;
 
@@ -53,10 +52,6 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
                 IcebergProcedureExec::try_new(node.call().clone(), node.planned_table().cloned())?
             };
             return Ok(Some(Arc::new(procedure)));
-        }
-
-        if let Some(node) = node.as_any().downcast_ref::<RewriteDataFilesNode>() {
-            return plan_rewrite_data_files(session, node).await.map(Some);
         }
 
         if let Some(node) = node.as_any().downcast_ref::<IcebergWriteNode>() {

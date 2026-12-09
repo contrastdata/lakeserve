@@ -345,9 +345,6 @@ impl RemoteExecutionCodec {
                 Ok(SnapshotUpdateKind::RowLevelRewrite)
             }
             r#gen::IcebergSnapshotUpdateKind::Truncate => Ok(SnapshotUpdateKind::Truncate),
-            r#gen::IcebergSnapshotUpdateKind::RewriteDataFiles => {
-                Ok(SnapshotUpdateKind::RewriteDataFiles)
-            }
             r#gen::IcebergSnapshotUpdateKind::Unspecified => {
                 plan_err!("Iceberg snapshot update kind is unspecified")
             }
@@ -357,9 +354,6 @@ impl RemoteExecutionCodec {
     pub(super) fn try_encode_iceberg_snapshot_update_kind(kind: SnapshotUpdateKind) -> i32 {
         (match kind {
             SnapshotUpdateKind::Truncate => r#gen::IcebergSnapshotUpdateKind::Truncate,
-            SnapshotUpdateKind::RewriteDataFiles => {
-                r#gen::IcebergSnapshotUpdateKind::RewriteDataFiles
-            }
             SnapshotUpdateKind::FastAppend => r#gen::IcebergSnapshotUpdateKind::FastAppend,
             SnapshotUpdateKind::FullOverwrite => r#gen::IcebergSnapshotUpdateKind::FullOverwrite,
             SnapshotUpdateKind::RowDelta => r#gen::IcebergSnapshotUpdateKind::RowDelta,

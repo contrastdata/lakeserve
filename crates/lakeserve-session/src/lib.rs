@@ -38,7 +38,6 @@ mod tests {
     mod column_groups;
     mod date_arithmetic;
     mod empty_inputs;
-    mod expire_snapshots;
     mod files_relation;
     mod fingerprint;
     mod functions;
@@ -48,8 +47,6 @@ mod tests {
     mod merge_on_read;
     mod metadata_cleanup;
     mod reuse;
-    mod rewrite_data_files;
-    mod rewrite_memory;
     mod statistics_on_write;
     mod storage_credentials;
     mod tables;

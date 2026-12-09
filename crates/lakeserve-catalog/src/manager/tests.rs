@@ -544,7 +544,6 @@ async fn a_state_is_not_read_once_a_procedure_may_have_deleted_its_files() {
         format: "iceberg".to_string(),
         requirements: vec![],
         updates: vec![],
-        expected_local_metadata_location: None,
         payload: None,
     };
     assert_eq!(read(&reader, "t").await, Some(1));

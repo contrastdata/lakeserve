@@ -1327,7 +1327,7 @@
       parser: crate::options::parsers::parse_string
 
 - key: gc_enabled
-  description: Iceberg table property controlling garbage collection behavior. Read by operations/purge.rs, procedure/reachable.rs and the catalogs.
+  description: Iceberg table property controlling garbage collection behavior. Read by operations/purge.rs and the catalogs.
   supported: false
   rust_type: bool
   scopes: [write]
@@ -1338,7 +1338,7 @@
       parser: crate::options::parsers::parse_bool
 
 - key: history_expire_properties
-  description: Iceberg table properties controlling snapshot and ref retention. Read by procedure/expire_snapshots.rs.
+  description: Iceberg table properties controlling snapshot and ref retention. No effect in Lakeserve.
   supported: false
   rust_type: String
   scopes: [write]
