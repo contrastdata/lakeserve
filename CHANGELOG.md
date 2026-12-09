@@ -179,6 +179,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   appends its matches straight into the result when the pattern needs no fancy-regex feature
   (lookaround, backreferences, possessive quantifiers, `\G`) and cannot match an empty string.
   Other patterns are unchanged.
+- On a cluster whose workers all keep a disk cache over S3, a worker reads the blocks of a file
+  range that another worker owns from that worker's cache, over the mesh, rather than from object
+  storage (`lakeserve.distributed.peer_cache_reads`, on by default). The owner fetches a block it
+  lacks once, so the cluster fetches each range once and keeps one copy of it; a worker caches a
+  block it reads from a peer only the second time it reads it. An owner that cannot serve a read
+  at once declines it, and a read that takes longer than the store would is also sent to the
+  store. The `lakeserve_block_cache_peer_*` metrics count both sides. On four workers, first passes
+  over TPC-DS and TPC-H at SF10 made 30-42% fewer requests to the store and took 1-6% less time,
+  and warm passes at SF100 made almost none (3 instead of 583 over TPC-DS).
 
 ## 0.2.1 (2026-12-08)
 
