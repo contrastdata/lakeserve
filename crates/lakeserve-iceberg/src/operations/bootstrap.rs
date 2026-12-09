@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result};
-use lakeserve_common_datafusion::error::CommitStateUnknownError;
+use lakeserve_common_datafusion::error::{CommitStateUnknownError, CommitValidationError};
 use object_store::ObjectStoreExt;
 use url::Url;
 
@@ -173,14 +173,19 @@ async fn publish_metadata_version(
             .put_opts(&metadata_path, bytes.clone().into(), options)
             .await
         {
-            match async { store_ctx.prefixed.get(&metadata_path).await?.bytes().await }.await {
-                Ok(found) if found == bytes => {}
-                Ok(_) => return Err(error.into()),
-                Err(_) => {
-                    return Err(external_error(CommitStateUnknownError(format!(
-                        "cannot confirm publication of {metadata_path} after {error}"
+            if matches!(error, object_store::Error::AlreadyExists { .. })
+                && let Ok(found) =
+                    async { store_ctx.prefixed.get(&metadata_path).await?.bytes().await }.await
+            {
+                if found != bytes {
+                    return Err(external_error(CommitValidationError(format!(
+                        "another writer published {metadata_path}: {error}"
                     ))));
                 }
+            } else {
+                return Err(external_error(CommitStateUnknownError(format!(
+                    "cannot confirm publication of {metadata_path} after {error}"
+                ))));
             }
         }
         write_version_hint(&store_ctx.prefixed, &version_hint).await;
@@ -716,7 +721,14 @@ async fn finish_bootstrap(
         Ok(result)
     } else {
         statement.begin_publication()?;
-        let result = publish_metadata_version(store, metadata, None).await?;
+        let result = publish_metadata_version(store, metadata, None)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, DataFusionError::External(e) if e.is::<CommitValidationError>())
+                {
+                    statement.publication_did_not_happen();
+                }
+            })?;
         snapshot.commit_succeeded(statement).await;
         Ok(result)
     }
@@ -1063,7 +1075,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hadoop_bootstrap_recognizes_its_metadata_after_a_lost_reply() -> Result<()> {
+    async fn a_lost_hadoop_bootstrap_reply_reports_an_unknown_commit() -> Result<()> {
         let url = Url::parse("memory:///t/").expect("url");
         let store = StoreContext::new(
             Arc::new(TestStore {
@@ -1072,7 +1084,7 @@ mod tests {
             }),
             &url,
         )?;
-        bootstrap_empty_table_metadata(
+        let result = bootstrap_empty_table_metadata(
             &url,
             &store,
             IcebergSchema::builder().build().expect("schema"),
@@ -1080,7 +1092,14 @@ mod tests {
             &[],
             NewTableMetadataStyle::Hadoop,
         )
-        .await?;
+        .await;
+        assert!(
+            matches!(result, Err(DataFusionError::External(e)) if e.is::<CommitStateUnknownError>())
+        );
+        store
+            .prefixed
+            .head(&Path::from("metadata/v1.metadata.json"))
+            .await?;
         Ok(())
     }
 
@@ -1243,11 +1262,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abandoning_a_staged_first_snapshot_removes_metadata_and_manifests() {
+    async fn a_conflicting_hadoop_bootstrap_does_not_leak_snapshot_artifacts() -> Result<()> {
         let url = Url::parse("memory:///table/").expect("table URL");
-        let ctx = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)
-            .expect("store");
-        let info = IcebergCommitInfo {
+        let ctx = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)?;
+        let head = Path::from("metadata/v1.metadata.json");
+        ctx.prefixed
+            .put(&head, PutPayload::from_static(b"other writer"))
+            .await?;
+        let mut statement = CommitStatement::new(1);
+        assert!(
+            bootstrap_new_table_with_style(
+                &url,
+                &ctx,
+                &empty_commit(&url),
+                NewTableMetadataStyle::Hadoop,
+                &mut statement,
+            )
+            .await
+            .is_err()
+        );
+        statement.abandon().await;
+        assert_eq!(
+            ctx.prefixed.list(None).try_collect::<Vec<_>>().await?.len(),
+            1
+        );
+        assert_eq!(
+            ctx.prefixed.get(&head).await?.bytes().await?,
+            b"other writer"[..]
+        );
+        Ok(())
+    }
+
+    fn empty_commit(url: &Url) -> IcebergCommitInfo {
+        IcebergCommitInfo {
             table_uri: url.to_string(),
             row_count: 0,
             data_files: vec![],
@@ -1263,7 +1310,15 @@ mod tests {
             schema: Some(IcebergSchema::builder().build().expect("schema")),
             partition_spec: None,
             statistics: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoning_a_staged_first_snapshot_removes_metadata_and_manifests() {
+        let url = Url::parse("memory:///table/").expect("table URL");
+        let ctx = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)
+            .expect("store");
+        let info = empty_commit(&url);
         let mut statement = CommitStatement::new(1);
         bootstrap_new_table_with_style(
             &url,
