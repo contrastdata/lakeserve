@@ -105,7 +105,11 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
         partitions: counts.partitions.len(),
         data_files: counts.data_files().0,
         unfinished_files: counts.unfinished_files(),
-        mergeable_files: counts.partitions.values().map(|p| p.mergeable()).sum(),
+        mergeable_files: counts
+            .partitions
+            .values()
+            .map(|p| p.mergeable(policy))
+            .sum(),
         unfinished_bytes: counts
             .partitions
             .values()
@@ -114,7 +118,7 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
         peak_mergeable_files: counts
             .partitions
             .values()
-            .map(|p| p.mergeable())
+            .map(|p| p.mergeable(policy))
             .max()
             .unwrap_or(0),
         pressure,

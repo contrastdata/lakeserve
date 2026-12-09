@@ -74,6 +74,26 @@ fn table_properties_override_the_policy() {
 }
 
 #[test]
+fn pressure_excludes_files_that_no_capped_run_can_reduce() {
+    let policy = Policy {
+        target_file_size: 100,
+        min_file_size: 75,
+        max_files_per_run: 2,
+        max_bytes_per_run: 100,
+        reject_files: 3,
+        slow_files: 2,
+        ..Policy::default()
+    };
+    let mut counts = table(&policy);
+    append(&mut counts, 0, &[60, 60, 60], 0);
+    assert_eq!(insert_pressure(&counts, &policy), InsertPressure::None);
+    append(&mut counts, 0, &[30], 0);
+    let backlog = plan(&counts, &policy, HOUR_MS, &LastRuns::default()).backlog;
+    assert_eq!(backlog.mergeable_files, 2);
+    assert_eq!(backlog.pressure, Some(PressureLevel::Slow));
+}
+
+#[test]
 fn urgency_lowers_the_base_with_files_and_age() {
     let policy = Policy::default();
     let young = Duration::from_secs(1);

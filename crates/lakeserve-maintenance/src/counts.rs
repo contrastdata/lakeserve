@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 
+use crate::Policy;
+
 /// A partition of a table: the ID of its partition spec and an encoding of its values that is
 /// equal for equal values.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -54,12 +56,36 @@ impl PartitionFiles {
         self.unfinished.iter().map(|file| file.size).sum()
     }
 
-    /// The unfinished files that a compaction could merge: none if there is only one.
-    pub fn mergeable(&self) -> usize {
-        match self.unfinished.len() {
-            0 | 1 => 0,
-            count => count,
+    /// Files in at least one capped run that could remove a file once idle.
+    pub fn mergeable(&self, policy: &Policy) -> usize {
+        let files = &self.unfinished;
+        if files.len() < 2 {
+            return 0;
         }
+        let group = files.len().min(policy.max_files_per_run).min(4);
+        let bound = u128::from(policy.min_file_size.saturating_sub(1)) * group as u128;
+        let target = u128::from(policy.target_file_size);
+        if group >= 2
+            && bound <= u128::from(policy.max_bytes_per_run)
+            && bound <= target * (group - 1) as u128
+        {
+            return files.len();
+        }
+        let (mut start, mut bytes, mut covered, mut count) = (0, 0u128, 0, 0);
+        for (i, file) in files.iter().enumerate() {
+            let end = i + 1;
+            bytes += u128::from(file.size);
+            while end - start > policy.max_files_per_run || bytes > policy.max_bytes_per_run.into()
+            {
+                bytes -= u128::from(files[start].size);
+                start += 1;
+            }
+            if end - start >= 2 && bytes <= target * (end - start - 1) as u128 {
+                count += end - covered.max(start);
+                covered = end;
+            }
+        }
+        count
     }
 }
 
