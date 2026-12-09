@@ -156,6 +156,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Run whole, it goes to the worker where it is expected to finish first, rather than always to the
   one that holds the most of its data: a busy holder hands small queries to a less busy worker,
   and a query whose data several workers hold runs on the least busy of them.
+- A collected hash join whose build keys are dense integers, such as a customer id, indexes its
+  build side with an array rather than a hash table. From a million build rows, that array is now
+  filled on several threads, as a hash table of that size already was, instead of on one core while
+  the others wait. Smaller builds are filled on one thread as before.
 
 ## 0.2.1 (2026-12-08)
 
