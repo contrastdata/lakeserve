@@ -738,6 +738,19 @@ fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
 
             let unmaintained = connect(at.pg).await;
             unmaintained
+                .batch_execute(
+                    "ALTER TABLE t SET TBLPROPERTIES ('lakeserve.maintenance.enabled' = 'false')",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                affected(&client, "INSERT INTO t VALUES (99)")
+                    .await
+                    .unwrap(),
+                1
+            );
+            unmaintained
                 .batch_execute("CREATE TABLE u (id BIGINT)")
                 .await
                 .unwrap();

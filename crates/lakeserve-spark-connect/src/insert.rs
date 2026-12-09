@@ -266,14 +266,13 @@ impl Prepared {
             return Ok((0, None));
         }
         let bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-        if bytes > inserts.max_size()
-            && !matches!(
-                inserts.pressure.refresh(&key).await,
-                InsertPressure::Reject { .. }
-            )
-        {
-            let snapshot_id = commit_rows(&with_work(ctx, &work), &key, batches).await?;
-            return Ok((rows, Some(Committed { snapshot_id })));
+        let oversized = bytes > inserts.max_size();
+        if oversized || inserts.pressure.retry_due(&key) {
+            let pressure = inserts.pressure.refresh(&key).await;
+            if oversized && !matches!(pressure, InsertPressure::Reject { .. }) {
+                let snapshot_id = commit_rows(&with_work(ctx, &work), &key, batches).await?;
+                return Ok((rows, Some(Committed { snapshot_id })));
+            }
         }
         if let Some(execution) = execution.upgrade() {
             execution.release_admission();
@@ -492,7 +491,7 @@ impl Reserve for PoolReserve {
 struct FilePressure {
     sessions: Arc<Mutex<Option<Started>>>,
     /// The pressure of each table as last read.
-    known: Arc<Mutex<std::collections::HashMap<Uuid, InsertPressure>>>,
+    known: Arc<Mutex<std::collections::HashMap<Uuid, (InsertPressure, tokio::time::Instant)>>>,
 }
 
 #[async_trait]
@@ -502,7 +501,7 @@ impl Pressure for FilePressure {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&table.uuid)
-            .copied()
+            .map(|(pressure, _)| *pressure)
             .unwrap_or(InsertPressure::None)
     }
 
@@ -514,13 +513,24 @@ impl Pressure for FilePressure {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         match pressure {
             InsertPressure::None => known.remove(&table.uuid),
-            pressure => known.insert(table.uuid, pressure),
+            pressure => known.insert(table.uuid, (pressure, tokio::time::Instant::now())),
         };
         pressure
     }
 }
 
 impl FilePressure {
+    fn retry_due(&self, table: &TableKey) -> bool {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((InsertPressure::Reject { retry_after }, checked)) = known.get_mut(&table.uuid)
+            && checked.elapsed() >= *retry_after
+        {
+            *checked = tokio::time::Instant::now();
+            return true;
+        }
+        false
+    }
+
     async fn read(&self, table: &TableKey) -> Result<InsertPressure> {
         let Some(Started {
             sessions,
