@@ -191,6 +191,7 @@ struct TableState {
     /// The wait before the next look while the table does not change.
     idle_wait: Duration,
     last_seen: Option<i64>,
+    own: Arc<GeneratedSnapshotIds>,
     counts: Option<Arc<TableFileCounts>>,
     backlog: Option<Backlog>,
     next: Option<&'static str>,
@@ -204,7 +205,6 @@ struct Shared {
     sessions: Arc<dyn Sessions>,
     counts: Arc<FileCounts>,
     clock: Arc<dyn Clock>,
-    own: Arc<GeneratedSnapshotIds>,
     tables: Mutex<HashMap<Vec<String>, TableState>>,
     counters: Counters,
     wake: Notify,
@@ -217,24 +217,6 @@ struct Shared {
 impl Shared {
     fn now(&self) -> i64 {
         self.clock.now_ms()
-    }
-
-    /// The service's session: its statements run at background priority, and the snapshots
-    /// they plan are recorded as its own.
-    async fn session(&self) -> Result<SessionContext> {
-        let ctx = self.sessions.session().await?;
-        {
-            let state = ctx.state_ref();
-            let mut state = state.write();
-            let config = state.config_mut();
-            QueryPolicy {
-                background: true,
-                ..QueryPolicy::of(config)
-            }
-            .install(config);
-            config.set_extension(Arc::clone(&self.own));
-        }
-        Ok(ctx)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Vec<String>, TableState>> {
@@ -262,7 +244,6 @@ impl MaintenanceService {
             sessions,
             counts,
             clock,
-            own: Arc::default(),
             tables: Mutex::default(),
             counters: Counters::default(),
             wake: Notify::new(),
@@ -398,7 +379,7 @@ async fn run(shared: Arc<Shared>) {
 
 /// Lists the allowed catalogs for maintained tables, and forgets the tables no longer there.
 async fn discover(shared: &Shared) {
-    let ctx = match shared.session().await {
+    let ctx = match shared.sessions.session().await {
         Ok(ctx) => ctx,
         Err(error) => {
             warn!("table maintenance cannot open its session: {error}");
@@ -504,7 +485,7 @@ async fn check(shared: Arc<Shared>, name: Vec<String>) {
 }
 
 async fn look(shared: &Shared, name: &[String]) -> Outcome {
-    let ctx = match shared.session().await {
+    let ctx = match shared.sessions.session().await {
         Ok(ctx) => ctx,
         Err(error) => return Outcome::Failed(error.to_string()),
     };
@@ -515,19 +496,19 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     };
     let policy = Policy::for_table(&counts.properties);
     let now = shared.now();
-    let (last_seen, last_runs) = {
+    let (last_seen, last_runs, own) = {
         let tables = shared.lock();
         let Some(state) = tables.get(name) else {
             return Outcome::Gone;
         };
-        (state.last_seen, state.last_runs)
+        (state.last_seen, state.last_runs, Arc::clone(&state.own))
     };
     let changed = counts.snapshot_id != last_seen
         && counts
             .history()
             .iter()
             .take_while(|snapshot| Some(snapshot.id) != last_seen)
-            .any(|snapshot| !shared.own.contains(snapshot.id));
+            .any(|snapshot| !own.contains(snapshot.id));
     let planned = plan(&counts, &policy, now, &last_runs);
     {
         let mut tables = shared.lock();
@@ -544,15 +525,17 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     if shared.stopping.is_cancelled() {
         return Outcome::Idle { changed };
     }
+    let ids = Arc::new(GeneratedSnapshotIds::default());
     if let Some(state) = shared.lock().get_mut(name) {
         state.running = Some(action.kind());
+        state.own = Arc::clone(&ids);
     }
     let sql = match execute::statement(name, &action, &policy, counts.sorted) {
         Ok(sql) => sql,
         Err(error) => return Outcome::Failed(error.to_string()),
     };
     debug!("table maintenance of {}: {sql}", name.join("."));
-    let result = execute::run(&ctx, &sql).await;
+    let result = execute::run(&action_session(&ctx, ids), &sql).await;
     let finished = shared.now();
     match result {
         Ok(()) => {
@@ -609,4 +592,16 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
 
 fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn action_session(ctx: &SessionContext, ids: Arc<GeneratedSnapshotIds>) -> SessionContext {
+    let mut state = ctx.state();
+    let config = state.config_mut();
+    QueryPolicy {
+        background: true,
+        ..QueryPolicy::of(config)
+    }
+    .install(config);
+    config.set_extension(ids);
+    SessionContext::new_with_state(state)
 }
