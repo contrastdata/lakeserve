@@ -1,6 +1,6 @@
 //! Publish cache, load and memory hints without making a coordinator wait for a worker to place a
 //! query: the builds a worker keeps, the work other coordinators run on it, its query memory and
-//! how busy its host is ([`CpuSampler`]), at least once a second.
+//! how busy its host is ([`CpuWatch`](super::cpu::CpuWatch)), at least once a second.
 use std::time::Duration;
 
 use lakeserve_execution::reuse::ArtifactCache;
@@ -10,7 +10,6 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::Worker;
-use super::cpu::CpuSampler;
 use super::grants::moved;
 use crate::load::REPORT_GAP;
 
@@ -24,7 +23,6 @@ pub(super) async fn report(worker: &Worker, coordinator: &str, mux: &Mux) {
     let cache = worker.state.config().get_extension::<ArtifactCache>();
     let mut builds = cache.as_ref().map(|cache| cache.watch_builds());
     let mut tasks = worker.shared.then(|| worker.active.watch());
-    let mut cpu = CpuSampler::default();
     loop {
         // Consume notifications before reading their values so a concurrent change wakes the
         // loop.
@@ -51,7 +49,7 @@ pub(super) async fn report(worker: &Worker, coordinator: &str, mux: &Mux) {
                 .collect()
         });
         let memory = worker.grants.report(coordinator);
-        let busy = cpu.sample();
+        let busy = worker.cpu.latest();
         let heartbeat = Heartbeat {
             routing: Some(WorkerRouting {
                 other_running,
@@ -59,6 +57,7 @@ pub(super) async fn report(worker: &Worker, coordinator: &str, mux: &Mux) {
                 memory: memory.clone(),
                 cpu_busy_permille: busy.map(|b| b.busy_permille),
                 process_busy_permille: busy.map(|b| b.process_permille),
+                cpu_demand_permille: busy.and_then(|b| b.demand_permille),
             }),
         };
         if mux
