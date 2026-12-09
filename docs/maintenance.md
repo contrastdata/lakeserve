@@ -82,6 +82,14 @@ Snapshot expiry collects files named by expired snapshots, not all past versions
 metadata. A superseded Puffin no longer listed by any snapshot is a candidate for
 `remove_orphan_files` after its `older_than` cutoff, subject to the catalog's deletion policy.
 
+A first `CREATE TABLE` can be killed after writing its initial metadata JSON but before
+the catalog records the table. A successful retry at the same location puts that file
+within the table's orphan sweep: it can be reclaimed after the age cutoff under the
+[usual catalog deletion policy](iceberg.md#remove_orphan_files). CREATE itself doesn't
+delete old metadata just because a table name is absent; another table could use the
+same location. If no table is ever created there again, one small metadata file remains
+per interrupted attempt. It affects storage use, not table correctness.
+
 ### Compaction
 
 A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of
