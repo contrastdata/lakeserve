@@ -406,8 +406,11 @@ impl IcebergLocalCatalogProvider {
                     ));
                 }
             }
-            file.write_hint(&store_context).await;
-            delete_removed_metadata_files(&store, &metadata, &removed_metadata_log).await;
+            let hint = Path::from("metadata").join(VERSION_HINT);
+            match store_context.prefixed.put(&hint, next.to_string().into()).await {
+                Ok(_) => delete_removed_metadata_files(&store, &metadata, &removed_metadata_log).await,
+                Err(e) => log::warn!("cannot advance the hint for {display}; retaining earlier metadata: {e}"),
+            }
             let location = file.location().to_string();
             let tag = match store
                 .head(&Path::from(metadata_location_to_object_path_string(

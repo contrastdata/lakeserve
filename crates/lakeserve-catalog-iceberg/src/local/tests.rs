@@ -369,6 +369,55 @@ async fn tables_are_written_in_the_hadoop_layout() {
 }
 
 #[tokio::test]
+async fn review_a_failed_hint_update_must_not_disconnect_the_published_head() {
+    let dir = TempDir::new().unwrap();
+    let mut writer = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&writer, &["db"]).await;
+    writer
+        .create_table(
+            &db,
+            "t",
+            create_options(vec![(
+                "write.metadata.previous-versions-max".into(),
+                "1".into(),
+            )]),
+        )
+        .await
+        .unwrap();
+    for value in ["v2", "v3"] {
+        writer
+            .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", value)))
+            .await
+            .unwrap();
+    }
+    let hint = dir.path().join("db/t/metadata/version-hint.text");
+    std::fs::write(&hint, "1").unwrap();
+    let original = dir.path().join("original-hint");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    writer.pause_publication = Some((true, Arc::clone(&barrier)));
+    let request = commit_request(
+        vec![],
+        set_property("write.metadata.delete-after-commit.enabled", "true"),
+    );
+    let (result, ()) = tokio::join!(writer.commit_lakehouse_table(&db, "t", request), async {
+        barrier.wait().await;
+        std::fs::rename(&hint, &original).unwrap();
+        std::fs::create_dir(&hint).unwrap();
+        barrier.wait().await;
+    });
+    result.unwrap();
+    std::fs::remove_dir(&hint).unwrap();
+    std::fs::rename(&original, &hint).unwrap();
+    let (head, _) = catalog(&dir)
+        .current_metadata(&db, "t")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.ends_with("/v4.metadata.json"), "{head}");
+}
+
+#[tokio::test]
 async fn commits_keep_previous_metadata_files_as_the_table_properties_say() {
     let dir = TempDir::new().unwrap();
     let catalog = catalog(&dir);
