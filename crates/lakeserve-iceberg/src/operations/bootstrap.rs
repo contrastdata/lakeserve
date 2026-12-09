@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result};
+use lakeserve_common_datafusion::error::CommitStateUnknownError;
+use object_store::ObjectStoreExt;
 use url::Url;
 
 use crate::io::StoreContext;
@@ -151,7 +153,7 @@ async fn publish_metadata_version(
         metadata_path,
         metadata_bytes,
     } = prepared;
-    let payload = Bytes::from(metadata_bytes).into();
+    let bytes = Bytes::from(metadata_bytes);
     let options = object_store::PutOptions {
         mode: object_store::PutMode::Create,
         ..Default::default()
@@ -160,16 +162,27 @@ async fn publish_metadata_version(
         crate::operations::write::uncommitted::UncommittedFiles::put(
             &store_ctx.prefixed,
             &metadata_path,
-            payload,
+            bytes.into(),
             options,
         )
         .await?;
         statement.created(metadata_file.clone());
     } else {
-        store_ctx
+        if let Err(error) = store_ctx
             .prefixed
-            .put_opts(&metadata_path, payload, options)
-            .await?;
+            .put_opts(&metadata_path, bytes.clone().into(), options)
+            .await
+        {
+            match async { store_ctx.prefixed.get(&metadata_path).await?.bytes().await }.await {
+                Ok(found) if found == bytes => {}
+                Ok(_) => return Err(error.into()),
+                Err(_) => {
+                    return Err(external_error(CommitStateUnknownError(format!(
+                        "cannot confirm publication of {metadata_path} after {error}"
+                    ))));
+                }
+            }
+        }
         write_version_hint(&store_ctx.prefixed, &version_hint).await;
     }
 
@@ -821,6 +834,7 @@ mod tests {
     #[derive(Debug)]
     enum PutFault {
         Reject(&'static str),
+        LoseMetadataReply,
         Delayed {
             started: tokio::sync::mpsc::UnboundedSender<Path>,
             release: Arc<tokio::sync::Notify>,
@@ -849,6 +863,13 @@ mod tests {
                         source: Box::new(std::io::Error::other("injected put failure")),
                     });
                 }
+                PutFault::LoseMetadataReply if location.as_ref().ends_with(".metadata.json") => {
+                    self.memory_store.put_opts(location, payload, opts).await?;
+                    return Err(object_store::Error::Generic {
+                        store: "lost-reply",
+                        source: "reply lost after PUT".into(),
+                    });
+                }
                 PutFault::Delayed {
                     started,
                     release,
@@ -867,7 +888,7 @@ mod tests {
                     })
                     .await?;
                 }
-                PutFault::Reject(_) => {}
+                PutFault::Reject(_) | PutFault::LoseMetadataReply => {}
             }
             self.memory_store.put_opts(location, payload, opts).await
         }
@@ -1042,6 +1063,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hadoop_bootstrap_recognizes_its_metadata_after_a_lost_reply() -> Result<()> {
+        let url = Url::parse("memory:///t/").expect("url");
+        let store = StoreContext::new(
+            Arc::new(TestStore {
+                memory_store: Arc::new(object_store::memory::InMemory::new()),
+                put: PutFault::LoseMetadataReply,
+            }),
+            &url,
+        )?;
+        bootstrap_empty_table_metadata(
+            &url,
+            &store,
+            IcebergSchema::builder().build().expect("schema"),
+            PartitionSpec::unpartitioned_spec(),
+            &[],
+            NewTableMetadataStyle::Hadoop,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn bootstrap_cannot_overwrite_an_existing_metadata_version() {
         let table_url = Url::parse("file:///tmp/bootstrap-conflict/").expect("table URL");
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -1182,7 +1225,9 @@ mod tests {
             .await;
             statement.abandon().await;
 
-            assert!(result.is_err());
+            assert!(
+                matches!(result, Err(DataFusionError::External(ref e)) if e.is::<lakeserve_common_datafusion::error::CommitStateUnknownError>())
+            );
             let remaining = memory_store
                 .list(None)
                 .try_collect::<Vec<_>>()
