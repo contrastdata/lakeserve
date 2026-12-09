@@ -18,8 +18,8 @@ An insert is buffered when all of these hold:
   [session settings](sql-settings.md#inserts)).
 
 Spark Connect, PostgreSQL and `POST /v1/query` statements go through the same buffer, so their
-rows into one table share commits. Every other write, and every insert into a path table, commits
-on its own as before. `lakeserve local` does not buffer.
+rows into one table share commits. `lakeserve local` uses the same buffer in its own process.
+Every other write, and every insert into a path table, commits on its own as before.
 
 ## How a buffered insert runs
 

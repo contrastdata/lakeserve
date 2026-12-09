@@ -16,6 +16,7 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::entrypoint::ServerServices;
+use crate::insert::AsyncInserts;
 use crate::server::SparkConnectServer;
 use crate::session_manager::create_spark_session_manager;
 use crate::spark::connect::execute_plan_response::{ResponseType, SqlCommandResult};
@@ -29,6 +30,7 @@ const USER_ID: &str = "local";
 pub struct LocalServer {
     server: SparkConnectServer,
     sessions: SessionManager,
+    inserts: Option<Arc<AsyncInserts>>,
     system: ActorSystem,
     session: String,
 }
@@ -46,7 +48,7 @@ impl LocalServer {
             admission,
             queries,
             password: _,
-            inserts: _,
+            inserts,
             maintenance: _,
         } = services;
         let mut system = ActorSystem::new();
@@ -55,13 +57,17 @@ impl LocalServer {
             runtime,
             resources,
             job_runners,
-            None,
+            inserts.clone(),
             &mut system,
         )?;
         let server = SparkConnectServer::new(sessions.clone(), admission, queries);
+        if let Some(inserts) = &inserts {
+            inserts.start(sessions.clone(), Arc::clone(server.file_counts()));
+        }
         Ok(Self {
             server,
             sessions,
+            inserts,
             system,
             session: Uuid::new_v4().to_string(),
         })
@@ -112,6 +118,9 @@ impl LocalServer {
 
     /// Ends the session, and waits for what the server runs in the background to stop.
     pub async fn shutdown(mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(inserts) = self.inserts.take() {
+            inserts.close().await;
+        }
         self.sessions.shutdown().await?;
         self.system.join().await;
         Ok(())

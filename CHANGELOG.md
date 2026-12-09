@@ -14,8 +14,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   answered only once its rows are committed, with its own row count, and fails alone if its own
   rows do not fit the table. A burst of small inserts makes few snapshots and files instead of one
   per statement; a lone insert after another into the same table may wait up to the interval.
-  Turn it off per session with `SET lakeserve.async_insert = false`. See
-  [inserting rows](docs/ingest.md).
+  This applies to `lakeserve local` too. Turn it off per session with
+  `SET lakeserve.async_insert = false`. See [inserting rows](docs/ingest.md).
 - Every query, interactive as well as background, waits for the memory its plan needs before it
   starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
   workers alike. Most interactive plans need little and start at once. With

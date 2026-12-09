@@ -24,6 +24,7 @@ use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::insert::{AsyncInserts, buffer_options};
+use lakeserve_spark_connect::local::LocalServer;
 use lakeserve_spark_connect::server::SparkConnectServer;
 use lakeserve_spark_connect::spark::connect::execute_plan_response::{
     ResponseType, SqlCommandResult,
@@ -86,6 +87,48 @@ fn admit_all() -> AdmissionControl {
     Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) }))
 }
 
+fn services(config: &AppConfig) -> (ServerServices, Arc<AsyncInserts>) {
+    let resources = ServerResources::default();
+    let inserts = AsyncInserts::new(
+        buffer_options(&config.insert),
+        &resources.memory_pool,
+        admit_all(),
+    );
+    let services = ServerServices {
+        runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
+        resources,
+        job_runners: Box::new(LocalJobs),
+        admission: admit_all(),
+        queries: Arc::default(),
+        password: None,
+        inserts: Some(Arc::clone(&inserts)),
+        maintenance: Arc::default(),
+    };
+    (services, inserts)
+}
+
+#[test]
+fn local_sql_buffers_eligible_inserts_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 256 << 20);
+    run(&config, || async {
+        let (services, inserts) = services(&config);
+        let server = LocalServer::try_new(Arc::clone(&config), services).unwrap();
+        for sql in [
+            "CREATE TABLE t (id BIGINT)",
+            "INSERT INTO t VALUES (1), (2)",
+            "SET lakeserve.async_insert = false",
+            "INSERT INTO t VALUES (3)",
+        ] {
+            server.run(sql.to_string(), |_| Ok(())).await.unwrap();
+        }
+        server.shutdown().await.unwrap();
+        let stats = inserts.stats();
+        assert_eq!((stats.statements, stats.rows, stats.commits), (1, 2, 1));
+        assert_eq!(stats.tables, 0);
+    });
+}
+
 /// Serves Spark Connect, PostgreSQL and HTTP with a buffer of inserts, runs `test` with their
 /// addresses and returns once the server has stopped.
 async fn with_server<F, Fut>(config: Arc<AppConfig>, test: F)
@@ -122,23 +165,8 @@ where
         pg: pg_listener.local_addr().unwrap(),
         http: http_listener.local_addr().unwrap(),
     };
-    let resources = ServerResources::default();
-    let inserts = AsyncInserts::new(
-        buffer_options(&config.insert),
-        &resources.memory_pool,
-        admit_all(),
-    );
+    let (services, inserts) = services(&config);
     let stopped = Arc::downgrade(&inserts);
-    let services = ServerServices {
-        runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
-        resources,
-        job_runners: Box::new(LocalJobs),
-        admission: admit_all(),
-        queries: Arc::default(),
-        password: None,
-        inserts: Some(Arc::clone(&inserts)),
-        maintenance: Arc::default(),
-    };
     let http = HttpEndpoint {
         listener: http_listener,
         allowed_hosts: AllowedHosts::default(),
