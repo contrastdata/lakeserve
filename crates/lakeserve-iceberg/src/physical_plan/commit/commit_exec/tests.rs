@@ -125,6 +125,7 @@ async fn commit_version_3_column(format_version: &str) -> Result<TableMetadata> 
         writer_partitions: 1,
         writer_id: "test".into(),
         writer_partition: 0,
+        publish_deadline: None,
         statistics: None,
     })
     .expect("commit metadata action");
@@ -716,6 +717,7 @@ fn empty_predicate_overwrite_validates_expected_snapshot() {
                 writer_partitions: 1,
                 writer_id: "test".into(),
                 writer_partition: 0,
+                publish_deadline: None,
                 statistics: None,
             })
             .expect("commit metadata action");
@@ -1033,6 +1035,7 @@ async fn metadata_conflict_refreshes_listing_and_commits_the_next_version() {
                     writer_partitions: 1,
                     writer_id: "test".into(),
                     writer_partition: 0,
+                    publish_deadline: None,
                     statistics: None,
                 })
                 .expect("commit metadata action"),
