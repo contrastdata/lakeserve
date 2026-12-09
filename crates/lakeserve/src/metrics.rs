@@ -189,6 +189,21 @@ impl Metrics {
                 peers.admitted_bytes,
             ),
             (
+                "lakeserve_block_cache_peer_held_reads_total",
+                "Reads from other workers' caches of blocks they held, answered before object storage was asked.",
+                peers.held_reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_held_read_bytes_total",
+                "Bytes of those reads.",
+                peers.held_read_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_held_read_micros_total",
+                "Microseconds from asking for those reads to their last byte.",
+                peers.held_read_micros,
+            ),
+            (
                 "lakeserve_block_cache_peer_read_failures_total",
                 "Reads from other workers' caches that failed or returned other bytes than asked, and went to object storage.",
                 peers.failed,

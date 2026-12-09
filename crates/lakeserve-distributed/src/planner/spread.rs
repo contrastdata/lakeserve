@@ -226,8 +226,10 @@ pub(super) fn choose(
             share.peer += bytes * peer;
             share.elsewhere += bytes * elsewhere;
             share.nowhere += bytes * (1.0 - warm - peer - elsewhere).max(0.0);
+            // The owner sends the runner all that the runner does not hold, fetching first what
+            // the owner does not hold itself.
             if let Some(owner) = owner {
-                shares[owner].served += bytes * peer;
+                shares[owner].served += bytes * (1.0 - warm);
             }
         }
         shares

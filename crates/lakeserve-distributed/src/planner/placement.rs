@@ -163,6 +163,11 @@ impl StagePlanner<'_> {
         // A stage small enough for one worker runs whole on one, or spread over the owners of its
         // ranges, whichever is estimated to cost less.
         let small = bytes <= self.options.single_worker_threshold;
+        let stores = partitioned
+            .iter()
+            .map(|scan| scan.config.object_store_url.as_str());
+        let peer_reads =
+            super::split::reads_peers(self.options.peer_cache_reads, self.workers, stores);
         let (ranking, idle) = match small {
             true => whole_or_spread(
                 &self.query.cluster,
@@ -174,6 +179,7 @@ impl StagePlanner<'_> {
                 self.workers,
                 self.options,
                 Weighing::Place,
+                peer_reads,
             ),
             false => (None, vec![]),
         };

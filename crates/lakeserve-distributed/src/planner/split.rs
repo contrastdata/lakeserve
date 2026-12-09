@@ -80,6 +80,27 @@ pub(crate) fn owner_of(workers: &[WorkerInfo], path: &str, range: u64) -> Option
         .map(|(_, i)| i)
 }
 
+/// Whether workers read the files of the store at `url` from one another's caches: those of S3,
+/// which caches serve, when every worker keeps blocks on disk to serve them from.
+pub(crate) fn peer_readable(url: &str) -> bool {
+    url.starts_with("s3://")
+}
+
+/// Whether every worker of `workers` keeps a disk block cache that serves its peers.
+pub(crate) fn serve_peers(workers: &[WorkerInfo]) -> bool {
+    (workers.iter()).all(|worker| worker.disk_cache_bytes.is_some_and(|bytes| bytes > 0))
+}
+
+/// Whether work that reads files of the stores at `stores` reads them from peers' caches, when
+/// the session reads peers' caches (`on`) and runs on `workers`.
+pub(crate) fn reads_peers<'a>(
+    on: bool,
+    workers: &[WorkerInfo],
+    mut stores: impl Iterator<Item = &'a str>,
+) -> bool {
+    on && workers.len() > 1 && serve_peers(workers) && stores.all(peer_readable)
+}
+
 /// The placement ranges of the data files that the Parquet scans of `plan` read, each with the
 /// worker of `workers` that owns it, where fanned-out stages read and cache it; those of the
 /// worker `except` left out. Files of stores that a read registered with credentials of its own
@@ -95,9 +116,8 @@ pub(crate) fn owned_ranges(
         let Some((config, _)) = parquet_scan(node) else {
             return Ok(TreeNodeRecursion::Continue);
         };
-        // Only the stores that a cache serves: those of S3, read without credentials of their own.
         let store = config.object_store_url.as_str();
-        if is_scoped_store_url(&config.object_store_url) || !store.starts_with("s3://") {
+        if is_scoped_store_url(&config.object_store_url) || !peer_readable(store) {
             return Ok(TreeNodeRecursion::Continue);
         }
         for split in split_files(scan_files(config)) {
@@ -449,6 +469,26 @@ mod tests {
 
     use super::*;
     use crate::test::worker;
+
+    #[test]
+    fn work_reads_peers_caches_only_of_stores_they_serve_on_workers_that_cache() {
+        let cached = |id| WorkerInfo {
+            disk_cache_bytes: Some(1 << 30),
+            ..worker(id, 8)
+        };
+        let workers = [cached("a"), cached("b")];
+        let s3 = || ["s3://bucket", "s3://other"].into_iter();
+        assert!(reads_peers(true, &workers, s3()));
+        assert!(!reads_peers(false, &workers, s3()));
+        // Stores that no cache serves, and workers without a disk cache to serve from.
+        assert!(!reads_peers(
+            true,
+            &workers,
+            ["s3://bucket", "gs://bucket"].into_iter()
+        ));
+        assert!(!reads_peers(true, &[cached("a"), worker("b", 8)], s3()));
+        assert!(!reads_peers(true, &workers[..1], s3()));
+    }
 
     #[test]
     fn files_split_into_aligned_ranges_once() {

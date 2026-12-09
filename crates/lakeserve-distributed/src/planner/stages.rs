@@ -191,7 +191,10 @@ impl StagePlanner<'_> {
         plan: &Arc<dyn ExecutionPlan>,
         except: Option<usize>,
     ) -> Vec<OwnedRange> {
-        match self.options.peer_cache_reads && self.workers.len() > 1 {
+        match self.options.peer_cache_reads
+            && self.workers.len() > 1
+            && super::split::serve_peers(self.workers)
+        {
             true => owned_ranges(plan, self.workers, except),
             false => vec![],
         }

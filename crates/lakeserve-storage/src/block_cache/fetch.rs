@@ -368,21 +368,31 @@ impl BlockCacheObjectStore {
         let store_time = peers::store_time(first_byte, bytes);
         // The owner is due to answer as the store would: what it holds as soon as a request to
         // the store would bring it, and what it fetches first in two such requests' time.
-        let (mut body, wait) =
+        let (mut body, wait, held) =
             match tokio::time::timeout(peers::store_first_byte(first_byte), &mut read).await {
                 Ok(Ok(answer)) => match answer.held {
-                    true => (answer.bytes, store_time),
-                    false => (answer.bytes, 2 * store_time),
+                    true => (answer.bytes, store_time, true),
+                    false => (answer.bytes, 2 * store_time, false),
                 },
                 Ok(Err(e)) => return answered(Err(e)),
                 Err(_) => {
                     let body = async move { read.await?.bytes.await };
-                    (body.boxed(), Duration::ZERO)
+                    (body.boxed(), Duration::ZERO, false)
                 }
             };
         let deadline = begun + wait;
         if let Ok(result) = tokio::time::timeout_at(deadline, &mut body).await {
-            return answered(result);
+            let fetched = answered(result);
+            // The time of reads the owner held, which a peer read takes from its cache alone.
+            if held && fetched.is_some() {
+                PeerCounters::add(&counters.held_reads, 1);
+                PeerCounters::add(&counters.held_read_bytes, expected);
+                PeerCounters::add(
+                    &counters.held_read_micros,
+                    begun.elapsed().as_micros() as u64,
+                );
+            }
+            return fetched;
         }
         PeerCounters::add(&counters.hedged, 1);
         let mut store = std::pin::pin!(self.fetch_whole(location, object, start, bytes));

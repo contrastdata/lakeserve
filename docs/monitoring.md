@@ -126,6 +126,9 @@ Object store counters count requests to remote (S3) stores.
 | `lakeserve_block_cache_peer_reads_total` | counter | | Reads of blocks of ranges other workers own, asked of those workers' caches (`peer_cache_reads`). | Stable |
 | `lakeserve_block_cache_peer_read_bytes_total` | counter | | Bytes other workers' caches returned to those reads. | Stable |
 | `lakeserve_block_cache_peer_admitted_bytes_total` | counter | | Of those, bytes the block cache kept, as blocks read from peers a second time lately. | Stable |
+| `lakeserve_block_cache_peer_held_reads_total` | counter | | Reads from other workers' caches of blocks they held, answered before object storage was asked. | Stable |
+| `lakeserve_block_cache_peer_held_read_bytes_total` | counter | | Bytes of those reads. | Stable |
+| `lakeserve_block_cache_peer_held_read_micros_total` | counter | | Microseconds from asking for those reads to their last byte; with the reads and bytes, the latency and rate of reads from peers' caches. | Stable |
 | `lakeserve_block_cache_peer_read_failures_total` | counter | | Reads from other workers' caches that failed, or returned other bytes than asked, and went to object storage. | Stable |
 | `lakeserve_block_cache_peer_read_hedges_total` | counter | | Reads from other workers' caches not answered within an object store request's time, which then asked object storage as well. | Stable |
 | `lakeserve_block_cache_peer_read_store_wins_total` | counter | | Of those, reads that object storage answered first. | Stable |

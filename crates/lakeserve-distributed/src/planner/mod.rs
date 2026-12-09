@@ -786,6 +786,9 @@ fn single_worker_ranking(
     if !small {
         return None;
     }
+    // Peer reads where they happen: of files of stores the caches serve, on workers that serve.
+    let stores = scans.files.iter().map(|&(store, _)| store);
+    let peer_reads = split::reads_peers(options.peer_cache_reads, workers, stores);
     let (ranking, idle) = whole_or_spread(
         cluster,
         scans.splits.iter(),
@@ -794,6 +797,7 @@ fn single_worker_ranking(
         workers,
         options,
         weighing,
+        peer_reads,
     );
     ranking.map(|ranking| {
         let expected = ranking
@@ -854,6 +858,7 @@ fn whole_or_spread<'a>(
     workers: &[WorkerInfo],
     options: &DistributedOptions,
     weighing: Weighing,
+    peer_reads: bool,
 ) -> (Option<Vec<(usize, u64)>>, Vec<f64>) {
     if workers.len() < 2 || !options.spread_by_cost {
         return (Some(split::by_owned_bytes(workers, splits)), vec![]);
@@ -871,7 +876,7 @@ fn whole_or_spread<'a>(
         &recent,
         cluster.locality(),
         previous,
-        options.peer_cache_reads,
+        peer_reads,
     );
     if weighing == Weighing::Place {
         cluster.remember_choice(work, memory);

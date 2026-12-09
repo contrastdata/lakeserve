@@ -1068,6 +1068,7 @@ async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does(
             &workers,
             &options,
             weighing,
+            false,
         )
         .0
     };

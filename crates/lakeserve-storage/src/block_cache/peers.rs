@@ -140,6 +140,11 @@ pub(super) struct PeerCounters {
     pub(super) served_bytes: AtomicU64,
     /// Peers' reads refused while serving as many as it may.
     pub(super) refused: AtomicU64,
+    /// Reads of blocks their peer held, answered in time: their bytes, and the microseconds from
+    /// asking to the last byte.
+    pub(super) held_reads: AtomicU64,
+    pub(super) held_read_bytes: AtomicU64,
+    pub(super) held_read_micros: AtomicU64,
 }
 
 impl PeerCounters {
@@ -160,6 +165,9 @@ pub struct PeerReadStats {
     pub served: u64,
     pub served_bytes: u64,
     pub refused: u64,
+    pub held_reads: u64,
+    pub held_read_bytes: u64,
+    pub held_read_micros: u64,
 }
 
 impl PeerCounters {
@@ -175,6 +183,9 @@ impl PeerCounters {
             served: get(&self.served),
             served_bytes: get(&self.served_bytes),
             refused: get(&self.refused),
+            held_reads: get(&self.held_reads),
+            held_read_bytes: get(&self.held_read_bytes),
+            held_read_micros: get(&self.held_read_micros),
         }
     }
 }
