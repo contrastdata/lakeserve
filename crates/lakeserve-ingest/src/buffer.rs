@@ -132,6 +132,22 @@ impl<A: Append> Buffer<A> {
         Some(Arc::clone(&table.work))
     }
 
+    /// Checks whether an insert committing on its own may proceed.
+    pub async fn check_direct_insert(&self, table: &TableKey) -> Result<(), InsertError<A::Error>> {
+        let inner = &self.inner;
+        if inner.closing.is_cancelled() {
+            return Err(InsertError::Closed);
+        }
+        if let InsertPressure::Reject { retry_after } = inner.pressure.refresh(table).await {
+            inner.counters.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(InsertError::Busy {
+                retry_after,
+                reason: Busy::Backlog,
+            });
+        }
+        Ok(())
+    }
+
     /// Buffers `batches`, `rows` rows that fit `table`, and waits for the commit that holds
     /// them.
     pub async fn insert(
@@ -144,14 +160,8 @@ impl<A: Append> Buffer<A> {
         if inner.closing.is_cancelled() {
             return Err(InsertError::Closed);
         }
-        if matches!(inner.pressure.current(table), InsertPressure::Reject { .. })
-            && let InsertPressure::Reject { retry_after } = inner.pressure.refresh(table).await
-        {
-            inner.counters.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(InsertError::Busy {
-                retry_after,
-                reason: Busy::Backlog,
-            });
+        if matches!(inner.pressure.current(table), InsertPressure::Reject { .. }) {
+            self.check_direct_insert(table).await?;
         }
         let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
         if !inner.reserve(bytes) {

@@ -742,6 +742,25 @@ fn a_partition_specific_insert_does_not_use_the_buffer() {
 }
 
 #[test]
+fn oversized_inserts_respect_partition_backpressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 1);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client.batch_execute("CREATE TABLE t (id BIGINT) TBLPROPERTIES ('lakeserve.maintenance.enabled'='true', 'lakeserve.maintenance.slow-inserts-files'='2', 'lakeserve.maintenance.reject-inserts-files'='3')").await.unwrap();
+            for _ in 0..4 {
+                if let Err(error) = affected(&client, "INSERT INTO t VALUES (1)").await {
+                    assert_eq!(code(&error), SqlState::INSUFFICIENT_RESOURCES);
+                    return;
+                }
+            }
+            panic!("oversized inserts were never backpressured");
+        })
+    });
+}
+
+#[test]
 fn a_session_may_turn_async_insert_off() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(60), 256 << 20);

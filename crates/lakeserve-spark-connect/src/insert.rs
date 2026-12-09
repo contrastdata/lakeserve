@@ -257,6 +257,11 @@ impl Prepared {
         }
         let bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
         if bytes > inserts.max_size() {
+            inserts
+                .buffer
+                .check_direct_insert(&key)
+                .await
+                .map_err(insert_error)?;
             let snapshot_id = commit_rows(&with_work(ctx, &work), &key, batches).await?;
             return Ok((rows, Some(Committed { snapshot_id })));
         }
