@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_stream;
@@ -9,8 +9,6 @@ use lakeserve_common::storage_credentials::redact_storage_options;
 use lakeserve_common::unsupported::{self, UserCodeKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::activity::{ActivityTracker, RunningOperation};
-use lakeserve_iceberg::file_counts::FileCounts;
-use lakeserve_maintenance_service::MaintenanceService;
 use lakeserve_session::session_manager::SessionManager;
 use log::{Level, debug, log_enabled};
 use tokio::time::Instant;
@@ -47,11 +45,6 @@ pub struct SparkConnectServer {
     /// The executions that cannot be reattached, each tracked until it ends, so that a stopping
     /// server lets them finish within its grace period whatever endpoint started them.
     executions: TaskTracker,
-    /// The per-partition file counts of the Iceberg tables the server has looked at, which table
-    /// maintenance keeps and inserts are pushed back with.
-    file_counts: Arc<FileCounts>,
-    /// Table maintenance, once the server has started it.
-    maintenance: OnceLock<Arc<MaintenanceService>>,
 }
 
 impl SparkConnectServer {
@@ -65,24 +58,7 @@ impl SparkConnectServer {
             admission,
             queries,
             executions: TaskTracker::new(),
-            file_counts: Arc::default(),
-            maintenance: OnceLock::new(),
         }
-    }
-
-    /// The per-partition file counts of the server's Iceberg tables.
-    pub fn file_counts(&self) -> &Arc<FileCounts> {
-        &self.file_counts
-    }
-
-    /// Table maintenance, if the server runs it.
-    pub fn maintenance(&self) -> Option<&Arc<MaintenanceService>> {
-        self.maintenance.get()
-    }
-
-    /// Makes the server's table maintenance known. Only the first call has an effect.
-    pub(crate) fn set_maintenance(&self, maintenance: Arc<MaintenanceService>) {
-        let _ = self.maintenance.set(maintenance);
     }
 
     /// The executions that cannot be reattached and have not ended.

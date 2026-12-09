@@ -184,7 +184,6 @@ impl IcebergProcedureType {
                     LakeProcedureParameter::optional("sort_order", string),
                     LakeProcedureParameter::optional("options", LakeProcedureDataType::StringMap),
                     LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
-                    LakeProcedureParameter::optional("files", LakeProcedureDataType::Utf8List),
                 ],
                 vec![
                     LakeProcedureField::new("rewritten_data_files_count", int, false),

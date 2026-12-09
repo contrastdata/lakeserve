@@ -180,7 +180,6 @@ async fn both_endpoints_ask_for_the_password() {
         queries: Arc::default(),
         // Few iterations keep the test quick; the stored form is the same.
         password: Some(Password::with_iterations(PASSWORD, 1_000).unwrap()),
-        maintenance: Default::default(),
     };
     let http = HttpEndpoint {
         listener: http_listener,

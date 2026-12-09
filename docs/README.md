@@ -13,7 +13,6 @@ SQL over HTTP. To try it, follow the quickstart in the [README](../README.md), o
 | [Catalogs and storage](catalogs.md) | Glue, Iceberg REST and local catalogs, credentials, table freshness. |
 | [Block cache and spill files](block-cache.md) | Where table data is cached and queries spill, and how much disk they take. |
 | [Capacity and overload](capacity.md) | Memory, admission, queueing and CPU sharing. |
-| [Background table maintenance](maintenance.md) | Compaction, snapshot expiry and statistics that a coordinator runs on its own, and how tables tune them. |
 | [Consistency and durability](consistency.md) | What a statement can rely on, and what to do when a write fails. |
 | [Performance tuning](performance-tuning.md) | Parallelism, join distribution and reuse of computed results. |
 | [Command line](cli.md) | The `lakeserve` command and its flags. |

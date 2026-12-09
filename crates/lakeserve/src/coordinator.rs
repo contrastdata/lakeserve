@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use lakeserve_common::config::AppConfig;
 use lakeserve_common_datafusion::history::CardinalityHistory;
@@ -227,8 +227,6 @@ pub(crate) fn run_engine(
     let _telemetry = runtimes.block_on(async { TelemetryGuard::try_new(&app) })?;
     runtimes.block_on(async {
         let queries = Arc::new(QueryCounters::default());
-        // Where the server puts its table maintenance once it starts it, for the metrics.
-        let maintenance = Arc::<OnceLock<_>>::default();
         let local_cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         admission_config.install_cpu_slots(local_cores);
         let admission = admission_options(&admission_config, local_cores);
@@ -247,7 +245,6 @@ pub(crate) fn run_engine(
                 queries: Arc::clone(&queries),
                 admission: Arc::clone(&admission),
                 placements: placements.clone(),
-                maintenance: Arc::clone(&maintenance),
             }),
         )?;
         let node = if clustered {
@@ -295,7 +292,6 @@ pub(crate) fn run_engine(
                 admission: admission_control(Arc::clone(&admission)),
                 queries,
                 password: None,
-                maintenance,
             },
             admission,
         };

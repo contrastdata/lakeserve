@@ -4441,8 +4441,6 @@ dependencies = [
  "lakeserve-distributed",
  "lakeserve-execution",
  "lakeserve-iceberg",
- "lakeserve-maintenance",
- "lakeserve-maintenance-service",
  "lakeserve-memory",
  "lakeserve-mesh",
  "lakeserve-object-store",
@@ -4503,7 +4501,6 @@ dependencies = [
  "datafusion-expr",
  "lakeserve-common",
  "lakeserve-common-datafusion",
- "lakeserve-maintenance",
  "lakeserve-source",
  "lazy_static",
  "log",
@@ -4852,7 +4849,6 @@ dependencies = [
  "lakeserve-data-source",
  "lakeserve-function",
  "lakeserve-logical-plan",
- "lakeserve-maintenance",
  "lakeserve-memory",
  "lakeserve-object-store",
  "lakeserve-physical-optimizer",
@@ -4914,31 +4910,6 @@ dependencies = [
  "lakeserve-function",
  "lakeserve-source",
  "log",
-]
-
-[[package]]
-name = "lakeserve-maintenance"
-version = "0.2.1"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "lakeserve-maintenance-service"
-version = "0.2.1"
-dependencies = [
- "async-trait",
- "datafusion",
- "futures",
- "lakeserve-common-datafusion",
- "lakeserve-iceberg",
- "lakeserve-maintenance",
- "lakeserve-plan",
- "lakeserve-sql-analyzer",
- "log",
- "serde",
- "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -5158,7 +5129,6 @@ dependencies = [
  "lakeserve-iceberg",
  "lakeserve-logical-optimizer",
  "lakeserve-logical-plan",
- "lakeserve-maintenance",
  "lakeserve-object-store",
  "lakeserve-physical-optimizer",
  "lakeserve-physical-plan",
@@ -5207,7 +5177,6 @@ version = "0.2.1"
 dependencies = [
  "arrow-schema",
  "async-stream",
- "async-trait",
  "axum",
  "base64 0.23.1",
  "datafusion",
@@ -5220,9 +5189,6 @@ dependencies = [
  "lakeserve-common-datafusion",
  "lakeserve-data-source",
  "lakeserve-execution",
- "lakeserve-iceberg",
- "lakeserve-maintenance",
- "lakeserve-maintenance-service",
  "lakeserve-memory",
  "lakeserve-plan",
  "lakeserve-session",
@@ -5233,7 +5199,6 @@ dependencies = [
  "libc",
  "log",
  "monostate",
- "parquet",
  "pbjson",
  "pbjson-build",
  "pbjson-types",

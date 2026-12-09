@@ -29,7 +29,6 @@ log = { workspace = true }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
 lakeserve-source = { path = "../lakeserve-source" }
 lakeserve-common = { path = "../lakeserve-common" }
-lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

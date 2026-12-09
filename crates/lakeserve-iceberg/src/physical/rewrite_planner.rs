@@ -29,7 +29,7 @@ use crate::physical_plan::{
     prepare_iceberg_write_context,
 };
 use crate::procedure::RewriteDataFilesNode;
-use crate::spec::{FormatVersion, SortOrder, TableRequirement, Transform};
+use crate::spec::{FormatVersion, SortOrder, Transform};
 use crate::table::Table;
 use crate::table::files::balance_by_size;
 use crate::table::metadata_loader::metadata_location_to_object_path_string;
@@ -92,11 +92,6 @@ pub(crate) async fn plan_rewrite_data_files(
         &PhysicalSinkMode::Append,
         scan.schema().as_ref(),
     )?;
-    if let Some(uuid) = metadata.table_uuid {
-        write_context
-            .requirements
-            .push(TableRequirement::UuidMatch { uuid });
-    }
     options.requirements = match &write.sort_order {
         Some(order) => {
             // An order the table does not have still sorts the rows; the files then name no

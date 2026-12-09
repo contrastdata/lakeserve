@@ -49,7 +49,6 @@ chrono = { workspace = true }
 indexmap = { workspace = true }
 
 [dev-dependencies]
-lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 opentelemetry = { workspace = true }

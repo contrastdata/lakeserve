@@ -23,10 +23,6 @@ const LOCAL_MEMORY_FRACTION: &str = "0.5";
 /// The catalog of a local database: Iceberg tables in `warehouse` under the data directory.
 const CATALOG: &str = "local";
 
-/// The table property that new tables of the local catalog set, so that the server maintains
-/// them.
-const MAINTAINED: &str = lakeserve_maintenance::MAINTAINED_PROPERTY;
-
 /// The database that sessions start in, which exists from the first start.
 const DEFAULT_DATABASE: &str = "default";
 
@@ -46,7 +42,6 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
         ("block_cache.disk.path", path_string(&cache)?),
         ("block_cache.disk.size", LOCAL_BLOCK_CACHE_BYTES.to_string()),
         ("memory.fraction", LOCAL_MEMORY_FRACTION.to_string()),
-        ("maintenance.enabled", true.to_string()),
         list,
         default,
         ("runtime.read_http_urls", local_only.to_string()),
@@ -91,8 +86,7 @@ pub(crate) fn local_catalog(
         (
             "catalog.list",
             format!(
-                "[{{name={CATALOG:?}, type=\"iceberg_local\", warehouse={:?}, \
-                 table_defaults={{{MAINTAINED:?}=\"true\"}}}}]",
+                "[{{name={CATALOG:?}, type=\"iceberg_local\", warehouse={:?}}}]",
                 path_string(warehouse)?
             ),
         ),

@@ -225,7 +225,8 @@ impl CatalogManagerState {
                 Ok((catalog, None))
             }
             x => {
-                let (catalog, database) = self.resolve_database_reference(x)?;
+                let catalog = self.default_catalog.clone();
+                let database = x.try_into()?;
                 Ok((catalog, Some(database)))
             }
         }

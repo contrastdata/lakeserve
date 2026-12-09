@@ -3,8 +3,8 @@
 use std::convert::Infallible;
 use std::fmt::{Display, Write};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use datafusion::execution::cache::Cache as _;
@@ -20,7 +20,6 @@ use lakeserve_distributed::{
 use lakeserve_execution::admission::Admission;
 use lakeserve_execution::memory_pool::ServerMemoryPool;
 use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
-use lakeserve_maintenance_service::MaintenanceService;
 use lakeserve_memory::{SERVER, ScanGate};
 use lakeserve_spark_connect::http::http1_builder;
 use lakeserve_spark_connect::query_events::QueryCounters;
@@ -68,8 +67,6 @@ pub(crate) struct Served {
     pub queries: Arc<QueryCounters>,
     pub admission: Arc<Admission>,
     pub placements: Option<Arc<Placements>>,
-    /// Table maintenance, once the server has started it.
-    pub maintenance: Arc<OnceLock<Arc<MaintenanceService>>>,
 }
 
 impl Metrics {
@@ -84,9 +81,6 @@ impl Metrics {
             render_memory_admission(&mut out, &MEMORY_ADMISSION);
             if let Some(placements) = &served.placements {
                 render_placements(&mut out, placements);
-            }
-            if let Some(maintenance) = served.maintenance.get() {
-                render_maintenance(&mut out, maintenance);
             }
         }
         out
@@ -774,65 +768,6 @@ fn reuse_gauges(
             stats.map(|stats| stats.limit_bytes),
         ),
     ]
-}
-
-/// What table maintenance did, and the backlog of the tables it maintains.
-fn render_maintenance(out: &mut String, maintenance: &MaintenanceService) {
-    for (name, help, value) in maintenance.counters().described() {
-        write_metric(
-            out,
-            "counter",
-            &format!("lakeserve_maintenance_{name}"),
-            help,
-            value,
-        );
-    }
-    let status = maintenance.status();
-    let backlogs: Vec<_> = status
-        .tables
-        .iter()
-        .filter_map(|table| table.backlog.as_ref())
-        .collect();
-    let gauges: [(&str, &str, u64); 5] = [
-        (
-            "tables",
-            "Tables that maintenance looks after.",
-            status.tables.len() as u64,
-        ),
-        (
-            "running",
-            "Maintenance actions running now.",
-            status.running as u64,
-        ),
-        (
-            "unfinished_files",
-            "Data files below the size at which a file is done, over the maintained tables.",
-            backlogs.iter().map(|b| b.unfinished_files as u64).sum(),
-        ),
-        (
-            "peak_mergeable_files",
-            "The most unfinished files that compaction could merge in one partition of a maintained table.",
-            backlogs
-                .iter()
-                .map(|b| b.peak_mergeable_files as u64)
-                .max()
-                .unwrap_or(0),
-        ),
-        (
-            "snapshots",
-            "Snapshots of the maintained tables.",
-            backlogs.iter().map(|b| b.snapshots as u64).sum(),
-        ),
-    ];
-    for (name, help, value) in gauges {
-        write_metric(
-            out,
-            "gauge",
-            &format!("lakeserve_maintenance_{name}"),
-            help,
-            value,
-        );
-    }
 }
 
 /// Writes one metric of `kind` (counter or gauge) with its help text.

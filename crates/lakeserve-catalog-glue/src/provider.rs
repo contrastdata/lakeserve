@@ -636,7 +636,6 @@ impl CatalogProvider for GlueCatalogProvider {
         TableCreationDefaults {
             format: Some("iceberg".to_string()),
             assigns_location: true,
-            properties: vec![],
         }
     }
 

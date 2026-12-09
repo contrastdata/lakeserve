@@ -224,7 +224,6 @@ fn catalog_provider(
         CatalogType::IcebergLocal {
             name,
             warehouse,
-            table_defaults,
             cache,
         } => {
             let files = shared.metadata_files.clone().ok_or_else(|| {
@@ -239,17 +238,7 @@ fn catalog_provider(
             };
             let provider = shared_catalog_provider(
                 name,
-                || {
-                    Ok(
-                        IcebergLocalCatalogProvider::try_new(name.to_string(), options)?
-                            .with_table_defaults(
-                                table_defaults
-                                    .iter()
-                                    .map(|(key, value)| (key.clone(), value.clone()))
-                                    .collect(),
-                            ),
-                    )
-                },
+                || IcebergLocalCatalogProvider::try_new(name.to_string(), options),
                 cache,
                 runtime,
                 cache_manager,

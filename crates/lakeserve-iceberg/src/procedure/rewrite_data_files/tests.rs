@@ -57,20 +57,6 @@ fn paths(groups: Vec<Vec<&RewriteFile>>) -> Vec<Vec<&str>> {
 }
 
 #[test]
-fn listed_files_ignore_unsupported_files_in_skipped_groups() -> Result<()> {
-    let mut files = [
-        data_file("a", 10, 0),
-        data_file("b", 10, 0),
-        data_file("c", 10, 1),
-    ];
-    files[2].parquet = false;
-    let listed = ["a", "b", "c", "gone", "a"].map(str::to_owned);
-    let groups = listed_file_groups(&files, &listed, &sized(15, 20, 30, 2))?;
-    assert_eq!(paths(groups), vec![vec!["a", "b"]]);
-    Ok(())
-}
-
-#[test]
 fn binpack_selection_applies_thresholds_per_partition() -> Result<()> {
     let mut files = vec![
         data_file("p1-a", 10, 1),

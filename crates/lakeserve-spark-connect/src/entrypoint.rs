@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -10,7 +10,6 @@ use lakeserve_common::actor::ActorSystem;
 use lakeserve_common::config::{AppConfig, GRPC_MAX_MESSAGE_LENGTH_DEFAULT};
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use lakeserve_maintenance_service::MaintenanceService;
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use lakeserve_session::session_manager::SessionManager;
@@ -52,9 +51,6 @@ pub struct ServerServices {
     pub queries: Arc<QueryCounters>,
     /// The password clients must present, if any.
     pub password: Option<Password>,
-    /// Where the server puts its table maintenance once it starts it, which it does when
-    /// `maintenance.enabled` is set, for the metrics.
-    pub maintenance: Arc<OnceLock<Arc<MaintenanceService>>>,
 }
 
 /// An endpoint served beside Spark Connect, such as the PostgreSQL endpoint: given the server
@@ -116,7 +112,6 @@ where
         admission,
         queries,
         password,
-        maintenance: maintenance_slot,
     } = services;
     // Both endpoints share one authenticator, so that they share its accepted password and its
     // count of attempts.
@@ -124,34 +119,13 @@ where
     let grace = Duration::from_secs(config.spark.shutdown_grace_secs);
     let shutdown = EndpointShutdown::default();
     let mut system = ActorSystem::new();
-    let session_manager = create_spark_session_manager(
-        Arc::clone(&config),
-        runtime,
-        resources,
-        job_runners,
-        &mut system,
-    )?;
+    let session_manager =
+        create_spark_session_manager(config, runtime, resources, job_runners, &mut system)?;
     let server = Arc::new(SparkConnectServer::new(
         session_manager.clone(),
         admission,
         queries,
     ));
-    // Table maintenance works through a session of the server's own, and stops with the
-    // server's signal, its running actions getting their grace from then.
-    let maintenance = crate::maintenance::start(
-        &config,
-        session_manager.clone(),
-        Arc::clone(server.file_counts()),
-    );
-    let maintenance_stopped = maintenance.clone().map(|service| {
-        server.set_maintenance(Arc::clone(&service));
-        let _ = maintenance_slot.set(Arc::clone(&service));
-        let stopping = shutdown.stopping.clone();
-        tokio::spawn(async move {
-            stopping.cancelled().await;
-            service.shutdown().await;
-        })
-    });
     // The executions that run while the server stops, whatever endpoint started them.
     let executions = server.executions().clone();
     // Told to stop, the HTTP endpoint closes its listener; the requests it is serving go on, and
@@ -260,9 +234,6 @@ where
             endpoint.abort();
         }
         futures::future::join_all(endpoints).await;
-    }
-    if let Some(stopped) = maintenance_stopped {
-        let _ = stopped.await;
     }
     session_manager.shutdown().await?;
     system.join().await;

@@ -39,7 +39,6 @@ mod tests {
     mod date_arithmetic;
     mod empty_inputs;
     mod expire_snapshots;
-    mod file_counts;
     mod files_relation;
     mod fingerprint;
     mod functions;

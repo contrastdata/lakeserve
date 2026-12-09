@@ -24,7 +24,6 @@ publish = { workspace = true }
 twox-hash.workspace = true
 lakeserve-memory = { path = "../lakeserve-memory" }
 lakeserve-catalog = { path = "../lakeserve-catalog" }
-lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 lakeserve-common = { path = "../lakeserve-common" }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
 lakeserve-source = { path = "../lakeserve-source" }

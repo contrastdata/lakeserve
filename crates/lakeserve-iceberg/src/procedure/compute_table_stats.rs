@@ -63,8 +63,6 @@ pub struct ComputeTableStatsPlan {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 struct SketchedSnapshot {
-    #[serde(default)]
-    table_uuid: Option<uuid::Uuid>,
     snapshot_id: i64,
     sequence_number: i64,
     /// The field IDs of the columns, in the order of the input's sketches: a theta sketch and a
@@ -215,7 +213,6 @@ pub(super) async fn plan_compute_table_stats(
         input,
         ComputeTableStatsPlan {
             snapshot: Some(SketchedSnapshot {
-                table_uuid: metadata.table_uuid,
                 snapshot_id: snapshot.snapshot_id(),
                 sequence_number: snapshot.sequence_number(),
                 field_ids: columns.into_iter().map(|(id, _)| id).collect(),
@@ -644,7 +641,6 @@ pub(crate) async fn commit_table_stats(
         &table.table_properties,
         table.lakehouse_table(),
         false,
-        snapshot.table_uuid,
         |metadata| {
             let statistics = statistics.clone();
             async move {
@@ -847,7 +843,6 @@ mod tests {
         );
         // The commit forgets it.
         forget_adopted_groups(&SketchedSnapshot {
-            table_uuid: metadata.table_uuid,
             snapshot_id: snapshot.snapshot_id(),
             sequence_number: snapshot.sequence_number(),
             field_ids: vec![1, 2],

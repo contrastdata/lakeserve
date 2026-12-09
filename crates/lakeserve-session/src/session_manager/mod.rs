@@ -31,7 +31,6 @@ pub struct SessionManager {
     handle: ActorHandle<SessionManagerActor>,
     sessions: Sessions,
     max_sessions: usize,
-    server_owned: bool,
     session_factory: Arc<dyn SessionFactory<ServerSessionInfo>>,
     job_runner_factory: Arc<dyn SessionJobRunnerFactory>,
 }
@@ -61,15 +60,9 @@ impl SessionManager {
             handle,
             sessions,
             max_sessions,
-            server_owned: false,
             session_factory: Arc::from(session_factory),
             job_runner_factory: Arc::from(job_runner_factory),
         })
-    }
-
-    pub fn for_server_sessions(mut self) -> Self {
-        self.server_owned = true;
-        self
     }
 
     /// The context of the session, created if there is none. Requests that race to create the
@@ -122,9 +115,7 @@ impl SessionManager {
             if let Some(context) = sessions.use_context(&session_id) {
                 return context.map(leased);
             }
-            if !self.server_owned {
-                sessions.check_room(self.max_sessions)?;
-            }
+            sessions.check_room(self.max_sessions)?;
         }
         // TODO: The session ID is used in various storage paths, so it is assumed to be unique
         //   across all session managers, and it should contain only valid characters for a
@@ -148,12 +139,8 @@ impl SessionManager {
             if let Some(context) = sessions.use_context(&session_id) {
                 return context.map(leased);
             }
-            let evicted = if self.server_owned {
-                None
-            } else {
-                sessions.make_room(self.max_sessions)?
-            };
-            sessions.insert(session_id.clone(), context.clone(), self.server_owned);
+            let evicted = sessions.make_room(self.max_sessions)?;
+            sessions.insert(session_id.clone(), context.clone());
             let active_at = context
                 .extension::<ActivityTracker>()
                 .and_then(|tracker| tracker.track_activity())

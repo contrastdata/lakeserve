@@ -77,13 +77,10 @@ impl PlanResolver<'_> {
         let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
         let properties = with_default_owner(
             &format,
-            defaults.table_properties(
-                &format,
-                properties
-                    .into_iter()
-                    .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
-                    .collect(),
-            ),
+            properties
+                .into_iter()
+                .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
+                .collect(),
         );
 
         let command = CatalogCommand::CreateTable {

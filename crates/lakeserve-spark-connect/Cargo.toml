@@ -19,8 +19,6 @@ lakeserve-data-source = { path = "../lakeserve-data-source" }
 lakeserve-plan = { path = "../lakeserve-plan" }
 lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 lakeserve-session = { path = "../lakeserve-session" }
-lakeserve-iceberg = { path = "../lakeserve-iceberg" }
-lakeserve-maintenance-service = { path = "../lakeserve-maintenance-service" }
 
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -36,7 +34,6 @@ prost = { workspace = true }
 pbjson = { workspace = true }
 pbjson-types = { workspace = true }
 uuid = { workspace = true }
-async-trait = { workspace = true }
 datafusion = { workspace = true }
 async-stream = { workspace = true }
 lazy_static = { workspace = true }
@@ -57,8 +54,6 @@ hyper-util = { workspace = true, features = ["server", "tokio"] }
 
 [dev-dependencies]
 lakeserve-execution = { path = "../lakeserve-execution" }
-lakeserve-maintenance = { path = "../lakeserve-maintenance" }
-parquet = { workspace = true }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 lakeserve-source = { path = "../lakeserve-source" }
 arrow-schema = { workspace = true }

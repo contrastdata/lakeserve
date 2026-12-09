@@ -99,18 +99,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
-- Background table maintenance (Experimental). A coordinator with `maintenance.enabled` maintains
-  the Iceberg tables that set `lakeserve.maintenance.enabled`: it merges their small data files,
-  partition by partition, with a merge selector after ClickHouse's that bounds how often a byte
-  is rewritten; rewrites files with many deletes; expires snapshots past their age or a cap on
-  their count; and computes statistics that are missing or stale, so maintained tables need no
-  `ANALYZE`. Each action is the SQL procedure that does the same, run at background priority;
-  compacted files are written as inserted ones are. `lakeserve start` turns it on, and the new
-  tables of its catalog `local` are maintained, through the new `table_defaults` of
-  `iceberg_local` catalogs. Table properties `lakeserve.maintenance.*` override the policy.
-  `GET /v1/maintenance` and `lakeserve_maintenance_*` metrics report it. See
-  [background table maintenance](docs/maintenance.md).
-- `rewrite_data_files` takes `files`, a list of data file paths to rewrite exactly.
 - The Iceberg procedure `rewrite_data_files` (Experimental) compacts data files as Iceberg's
   Spark procedure selects and groups them: `binpack` or `sort`, a `where` filter on partition
   values and column bounds, and Iceberg's options. The new files keep the data sequence number

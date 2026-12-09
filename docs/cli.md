@@ -68,7 +68,6 @@ environment override:
 | `memory.fraction` | `0.5`: half of the machine's memory, where a server takes `0.8` |
 | `catalog.list` | one catalog `local` of type `iceberg_local` with its warehouse in `DIR/warehouse` |
 | `catalog.default_catalog` | `local` |
-| `maintenance.enabled` | `true`, with `table_defaults` of `local` marking its new tables as maintained (see [maintenance](maintenance.md)) |
 
 ### What `start` creates
 

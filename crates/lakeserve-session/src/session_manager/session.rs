@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,7 +35,6 @@ pub(crate) struct Evicted {
 #[derive(Default)]
 pub struct ServerSessions {
     running: HashMap<String, SessionContext>,
-    server_owned: HashSet<String>,
     closed: IndexSet<String>,
 }
 
@@ -70,8 +69,7 @@ impl ServerSessions {
 
     /// Refuses a new session when `max_sessions` are running and none of them may be evicted.
     pub(crate) fn check_room(&self, max_sessions: usize) -> SessionResult<()> {
-        if self.running.len() - self.server_owned.len() < max_sessions || self.evictable().is_some()
-        {
+        if self.running.len() < max_sessions || self.evictable().is_some() {
             return Ok(());
         }
         Err(full(max_sessions))
@@ -81,7 +79,7 @@ impl ServerSessions {
     /// been idle the longest, if it has been idle for [`EVICTABLE_AFTER_IDLE`] with no operation
     /// running. The session closed, if any; an error if there is no room to make.
     pub(crate) fn make_room(&mut self, max_sessions: usize) -> SessionResult<Option<Evicted>> {
-        if self.running.len() - self.server_owned.len() < max_sessions {
+        if self.running.len() < max_sessions {
             return Ok(None);
         }
         let session_id = self
@@ -103,7 +101,6 @@ impl ServerSessions {
     fn evictable(&self) -> Option<&str> {
         self.running
             .iter()
-            .filter(|(id, _)| !self.server_owned.contains(*id))
             .filter_map(|(session_id, context)| {
                 let tracker = context.extension::<ActivityTracker>().ok()?;
                 // The count before the time: an operation that ends marks its session active
@@ -119,15 +116,7 @@ impl ServerSessions {
             .map(|(_, session_id)| session_id)
     }
 
-    pub(crate) fn insert(
-        &mut self,
-        session_id: String,
-        context: SessionContext,
-        server_owned: bool,
-    ) {
-        if server_owned {
-            self.server_owned.insert(session_id.clone());
-        }
+    pub(crate) fn insert(&mut self, session_id: String, context: SessionContext) {
         self.running.insert(session_id, context);
     }
 
@@ -136,7 +125,6 @@ impl ServerSessions {
     /// ID of the one forgotten, or `None` if the session is not running.
     pub(crate) fn close(&mut self, session_id: &str) -> Option<(SessionContext, Option<String>)> {
         let context = self.running.remove(session_id)?;
-        self.server_owned.remove(session_id);
         if let Ok(tracker) = context.extension::<ActivityTracker>() {
             tracker.mark_closed();
         }

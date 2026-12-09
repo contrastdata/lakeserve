@@ -1012,39 +1012,6 @@
     memory to grow into, and the OS page cache gives way to what it holds.
   experimental: false
 
-- key: maintenance.enabled
-  type: boolean
-  default: "false"
-  description: |
-    Whether the coordinator maintains the Iceberg tables that set the table property
-    `lakeserve.maintenance.enabled` to `true`: it compacts their small data files, rewrites
-    files with many deletes, expires old snapshots and keeps their statistics current.
-    `lakeserve start` turns it on. Workers never maintain tables.
-  experimental: true
-
-- key: maintenance.catalogs
-  type: array
-  default: "[]"
-  description: |
-    The catalogs whose maintained tables are maintained. Empty means every `iceberg_local`
-    catalog.
-  experimental: true
-
-- key: maintenance.concurrency
-  type: number
-  default: "2"
-  description: |
-    The maintenance actions that run at once over all tables. A table runs one at a time.
-  experimental: true
-
-- key: maintenance.shutdown_grace_secs
-  type: number
-  default: "5"
-  description: |
-    How long a stopping server waits for running maintenance actions, in seconds, counted
-    from the signal. An action still running then is cancelled.
-  experimental: true
-
 - key: catalog.system.store
   type: string
   default: "memory"
