@@ -388,9 +388,12 @@ with the table's write properties. It reads Parquet data files only, and the cur
 | `rewrite-all` | `false` | Makes every file a candidate and rewrites every group. |
 | `max-file-group-size-bytes` | `100 GiB` | Largest group of one partition's candidates. |
 | `max-concurrent-file-group-rewrites` | `5` | Number of writers, at most one per group. In a partitioned table the rows of a partition go to one writer, so the groups of a partition share output files. |
-| `delete-file-threshold` | unlimited | A file with this many delete files is a candidate. |
+| `delete-file-threshold` | unlimited | A file with at least this many delete files is a candidate. Must be positive. Use `rewrite-all=true` to include files with no deletes. |
 | `delete-ratio-threshold` | `0.3` | A file is a candidate if position deletes or a deletion vector that name it remove this share of its rows. |
 | `remove-dangling-deletes` | `false` | Also removes the delete files that can apply to no data file after the rewrite: those older than every data file of their partition. It runs even when no data file is rewritten. |
+
+Parallel rewrite inputs share half the query pool for their scans and sorts, leaving the
+other half available to the Parquet writers.
 
 Any other option is an error. That includes Iceberg's `partial-progress.enabled`,
 `partial-progress.max-commits`, `use-starting-sequence-number`, `rewrite-job-order`,
@@ -446,10 +449,17 @@ What expires follows Iceberg's rules:
 - `snapshot_ids` expires the snapshots it lists as well, whatever their age. Listing the
   snapshot of a branch or tag, or the current snapshot, is an error.
 - The current snapshot never expires.
-- `iceberg_local` retries expiry if the table metadata changed while it was selecting
-  snapshots. Standard Iceberg REST commits cannot assert that no new ref was created:
-  coordinate ref creation with expiry on REST catalogs, or a new branch or tag pointing
-  to a selected snapshot can be removed.
+- `iceberg_local` retries if the base metadata changed. On REST, expiry asserts the table
+  UUID and each ref it read. The [REST commit requirements](../crates/lakeserve-catalog-iceberg/spec/iceberg-rest-catalog.yaml)
+  include `assert-ref-snapshot-id` for one named ref, not an assertion on the entire ref
+  set or metadata location. A catalog can therefore accept a new tag on a selected snapshot
+  and then [remove both](https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/core/src/main/java/org/apache/iceberg/TableMetadata.java#L1429-L1469).
+  After committing, Lakeserve checks the last
+  `metadata-log` entry in the **commit response**, not a later table load. If it cannot
+  establish that the selected base was the immediate predecessor, it reports that expiry
+  committed but deletes **no files**. If the predecessor is readable, the error names any
+  unexpectedly lost refs and their snapshot IDs. Coordinate ref creation with expiry on
+  REST to prevent losing the ref itself.
 - A branch keeps its table statistics. When the snapshot that holds a branch's newest statistics
   expires, its statistics entry moves to the oldest snapshot the branch keeps, counting the rows
   that the snapshots in between changed as rows the statistics do not reflect. So a table whose
@@ -469,10 +479,15 @@ The procedure commits the new metadata first, and deletes files only after that:
 - It deletes data files, position and equality delete files, deletion vector files, manifests,
   manifest lists and statistics files that no remaining snapshot reaches. A file that an expired
   snapshot shares with a remaining snapshot, branch or tag stays.
-- It decides what to delete from the table's metadata as it is after the commit, so a snapshot
-  that another writer committed in between keeps its files. As in Iceberg's Spark procedure,
-  the reachability scan and the object deletes are not atomic. Do not reimport an expired
-  file path (for example with Spark's `add_files`) while expiry is running.
+- It takes the table's commit turn, reloads metadata, and holds the turn through the last
+  delete. A snapshot committed since expiry keeps its files; writers sharing the server's
+  turn cannot commit between that read and a delete. Other processes do not share the turn.
+  Write new files at fresh paths: Iceberg [discourages but does not forbid adding deleted
+  files back](https://iceberg.apache.org/spec/#deleting-files). Reimporting a path with
+  another engine is not atomic with object deletion. Disable GC before sharing files or
+  reimporting old paths. This includes catalog aliases: set `gc.enabled=false` on **every**
+  table that shares the files, including the source. A catalog entry registered over existing
+  metadata does not copy or independently own its files.
 - It reads the manifest list of every remaining snapshot, and the manifests that only expired
   snapshots named. If those manifests name files, it reads every remaining manifest too.
 - If it cannot read what the remaining snapshots reach, or the server stops between the commit

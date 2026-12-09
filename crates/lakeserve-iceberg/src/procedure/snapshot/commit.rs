@@ -3,6 +3,8 @@ use std::future::Future;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use object_store::ObjectStoreExt;
 
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
@@ -21,7 +23,7 @@ use crate::operations::metadata_commit::{
     apply_snapshot_updates, delete_removed_metadata_files,
 };
 use crate::operations::purge::is_not_found;
-use crate::spec::TableMetadata;
+use crate::spec::{TableMetadata, TableUpdate};
 use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
@@ -67,7 +69,7 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     table_url: &url::Url,
     table_properties: &[(String, String)],
     lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
-    require_exact_local_base: bool,
+    require_exact_base: bool,
     expected_uuid: Option<uuid::Uuid>,
     mut prepare: F,
 ) -> Result<CommittedOperation<T>>
@@ -130,7 +132,6 @@ where
         }
 
         let requirements = catalog_requirements(&base, &prepared.requirements, &[]);
-        let updates = prepared.updates.clone();
         for (path, bytes) in &prepared.manifests {
             store_context
                 .prefixed
@@ -156,18 +157,44 @@ where
                     "missing lakehouse context for Iceberg procedure commit".to_string(),
                 )
             })?;
+            let mut updates = prepared.updates.clone();
+            if require_exact_base
+                && updates
+                    .iter()
+                    .any(|update| matches!(update, TableUpdate::SetStatistics { .. }))
+                && !ctx
+                    .extension::<CatalogManager>()?
+                    .supports_exact_iceberg_commit_base(table)
+                    .map_err(external_error)?
+            {
+                crate::procedure::expire_snapshots::copy_carried_statistics(
+                    &store_context,
+                    table_url,
+                    &mut updates,
+                )
+                .await?
+                .hand_on();
+            }
             match IcebergCatalogCommitCoordinator::new(ctx, table)
                 .commit(
                     context,
                     requirements,
                     updates,
-                    metadata_location
-                        .clone()
-                        .filter(|_| require_exact_local_base),
+                    metadata_location.clone().filter(|_| require_exact_base),
                 )
                 .await?
             {
-                CatalogCommitOutcome::Committed(_) => {
+                CatalogCommitOutcome::Committed(committed) => {
+                    if require_exact_base {
+                        crate::procedure::expire_snapshots::verify_expiry_predecessor(
+                            ctx,
+                            table_url,
+                            metadata_location.as_deref(),
+                            committed.payload(),
+                            &prepared.updates,
+                        )
+                        .await?;
+                    }
                     return Ok(CommittedOperation {
                         base,
                         output: prepared.output,
