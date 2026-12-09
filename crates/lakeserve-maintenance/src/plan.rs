@@ -99,8 +99,9 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
         .max();
     let stale_statistics = counts.records > 0
         && (!counts.statistics.present
-            || counts.statistics.unreflected_rows as f64
-                >= policy.stats_changed_ratio * counts.records as f64);
+            || counts.statistics.unreflected_rows > 0
+                && counts.statistics.unreflected_rows as f64
+                    >= policy.stats_changed_ratio * counts.records as f64);
     let backlog = Backlog {
         partitions: counts.partitions.len(),
         data_files: counts.data_files().0,

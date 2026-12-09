@@ -108,6 +108,27 @@ fn invalid_float_properties_keep_the_default_policy() {
 }
 
 #[test]
+fn zero_stats_threshold_only_recomputes_after_a_change() {
+    let policy = Policy {
+        stats_changed_ratio: 0.0,
+        ..Policy::default()
+    };
+    let mut counts = table(&policy);
+    counts.records = 10;
+    counts.statistics.present = true;
+    assert!(
+        plan(&counts, &policy, 0, &LastRuns::default())
+            .actions
+            .is_empty()
+    );
+    counts.statistics.unreflected_rows = 1;
+    assert_eq!(
+        plan(&counts, &policy, 0, &LastRuns::default()).next(),
+        Some(&Action::ComputeStats)
+    );
+}
+
+#[test]
 fn largest_snapshot_cap_never_expires_young_snapshots() {
     let policy = Policy {
         max_snapshots: usize::MAX,
