@@ -11,7 +11,7 @@ use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
 
-use crate::statistics::column_groups::{repeated_groups, table_combinations};
+use crate::statistics::column_groups::{grouped_columns_estimate, repeated_groups};
 use crate::statistics::{SessionStatistics, session_statistics, source_column};
 
 /// The bytes a hash table takes for each build row beyond the row's own, as join selection counts
@@ -75,7 +75,7 @@ impl PhysicalOptimizerRule for CollectSmallBuilds {
             return Ok(plan);
         }
         let statistics = session_statistics(context);
-        collect(plan, &Grouping::default(), partitions, &statistics)
+        collect(plan, None, partitions, &statistics)
     }
 
     fn name(&self) -> &str {
@@ -87,81 +87,92 @@ impl PhysicalOptimizerRule for CollectSmallBuilds {
     }
 }
 
-/// What an aggregation above a plan groups the plan's rows by: output columns of the plan, and
-/// the aggregation, whose estimate tells its groups.
-#[derive(Debug, Clone, Default)]
+/// What an aggregation above a plan groups the plan's rows by.
+#[derive(Debug, Clone)]
 struct Grouping {
-    columns: Vec<usize>,
-    /// Whether `columns` are all the aggregation groups by.
-    complete: bool,
-    aggregate: Option<Arc<dyn ExecutionPlan>>,
+    /// For each expression the aggregation groups by, the output column of the plan whose values
+    /// it takes, where it is a column that the plan passes on.
+    columns: Vec<Option<usize>>,
+    /// The aggregation.
+    aggregate: Arc<dyn ExecutionPlan>,
+}
+
+impl Grouping {
+    /// `self` for the input `child` of `plan`, to which `self` belongs.
+    fn below(&self, plan: &dyn ExecutionPlan, child: &Arc<dyn ExecutionPlan>) -> Self {
+        let columns = self
+            .columns
+            .iter()
+            .map(|index| {
+                source_column(plan, (*index)?)
+                    .filter(|(input, _)| Arc::ptr_eq(input, child))
+                    .map(|(_, column)| column)
+            })
+            .collect();
+        Self {
+            columns,
+            aggregate: Arc::clone(&self.aggregate),
+        }
+    }
 }
 
 /// `plan` with its small builds collected. `grouping` tells what an aggregation above `plan`
 /// groups its rows by.
 fn collect(
     plan: Arc<dyn ExecutionPlan>,
-    grouping: &Grouping,
+    grouping: Option<&Grouping>,
     partitions: usize,
     statistics: &SessionStatistics<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let own = match plan.downcast_ref::<AggregateExec>() {
-        Some(aggregate) => {
-            let exprs = aggregate.group_expr().expr();
-            let columns: Vec<usize> = exprs
+    let own = plan
+        .downcast_ref::<AggregateExec>()
+        .map(|aggregate| Grouping {
+            columns: aggregate
+                .group_expr()
+                .expr()
                 .iter()
-                .filter_map(|(expr, _)| expr.downcast_ref::<Column>().map(Column::index))
-                .collect();
-            Some(Grouping {
-                complete: columns.len() == exprs.len(),
-                columns,
-                aggregate: Some(Arc::clone(&plan)),
-            })
-        }
-        None => None,
-    };
+                .map(|(expr, _)| expr.downcast_ref::<Column>().map(Column::index))
+                .collect(),
+            aggregate: Arc::clone(&plan),
+        });
     let children = plan.children();
     let mut collected = Vec::with_capacity(children.len());
-    let mut build_grouping = Grouping::default();
+    let mut build_grouping = None;
     for (position, child) in children.iter().enumerate() {
         // The nearest aggregation decides: below one, its own columns; else those above.
-        let below = match &own {
-            Some(own) if position == 0 => own.clone(),
-            Some(_) => Grouping::default(),
-            None => {
-                let columns: Vec<usize> = grouping
-                    .columns
-                    .iter()
-                    .filter_map(|&index| {
-                        source_column(plan.as_ref(), index)
-                            .filter(|(input, _)| Arc::ptr_eq(input, child))
-                            .map(|(_, column)| column)
-                    })
-                    .collect();
-                Grouping {
-                    complete: grouping.complete && columns.len() == grouping.columns.len(),
-                    columns,
-                    aggregate: grouping.aggregate.clone(),
-                }
-            }
+        let below = match (&own, grouping) {
+            (Some(own), _) => (position == 0).then(|| own.clone()),
+            (None, Some(grouping)) => Some(grouping.below(plan.as_ref(), child)),
+            (None, None) => None,
         };
         if position == 0 {
-            build_grouping = below.clone();
-        } else if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+            build_grouping.clone_from(&below);
+        } else if let (Some(join), Some(build), Some(probe)) = (
+            plan.downcast_ref::<HashJoinExec>(),
+            build_grouping.as_mut(),
+            below.as_ref(),
+        ) {
             // A probe column the join equates with a build key groups like the key.
             for (build_key, probe_key) in join.on() {
-                if let (Some(build_key), Some(probe_key)) = (
+                let (Some(build_key), Some(probe_key)) = (
                     build_key.downcast_ref::<Column>(),
                     probe_key.downcast_ref::<Column>(),
-                ) && below.columns.contains(&probe_key.index())
-                {
-                    build_grouping.columns.push(build_key.index());
-                    build_grouping.aggregate = below.aggregate.clone();
+                ) else {
+                    continue;
+                };
+                for (column, probe_column) in build.columns.iter_mut().zip(&probe.columns) {
+                    if *probe_column == Some(probe_key.index()) {
+                        *column = Some(build_key.index());
+                    }
                 }
             }
-            build_grouping.complete = build_grouping.complete && below.columns.is_empty();
         }
-        collected.push(collect(Arc::clone(child), &below, partitions, statistics)?);
+        collected.push(collect(
+            Arc::clone(child),
+            below.as_ref(),
+            partitions,
+            statistics,
+        )?);
     }
     let plan = replace_children_if_necessary(plan, collected)?;
     let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
@@ -192,7 +203,9 @@ fn collect(
     };
     if build_rows.saturating_mul(partitions) > probe_rows
         || bytes > MAX_SHARED_TABLE_BYTES
-        || clusters_groups(join, &build_grouping, build_rows, partitions, statistics)?
+        || build_grouping.as_ref().map_or(Ok(false), |grouping| {
+            clusters_groups(join, grouping, &build, partitions, statistics)
+        })?
     {
         return Ok(plan);
     }
@@ -204,32 +217,33 @@ fn collect(
 }
 
 /// Whether the partitions of `join`, by its keys, would hold the groups that an aggregation
-/// above it makes of its rows by `grouping`'s columns of its build side in fewer partitions each
-/// than the query has, so much that its partial aggregation then keeps at most half the rows it
-/// keeps of the probe's partitions, where every group may reach every partition.
+/// above it makes of its rows in fewer partitions each than the query has, so much that its
+/// partial aggregation then keeps at most half the rows it keeps of the probe's partitions, where
+/// every group may reach every partition.
 ///
-/// A group holds one key where its columns hold the keys. Otherwise, where the columns and the
-/// keys are all of one table, the join's rows reach the keys that as many rows of the table
-/// would (Cardenas), each with as many groups as the table holds for each key, and a group holds
-/// its share of those pairs: a join on an item's key clusters the groups of item names, not the
-/// groups of item categories, nor those of the items of the sales of a customer, which hold a
-/// key for each row.
+/// Each grouping set of the aggregation is taken by itself, as a rollup keeps the rows of each.
+/// Its groups are the combinations of its columns of the build side that the join's rows reach
+/// (Cardenas), times the distinct values of its other expressions, and at most the rows. A group
+/// holds the keys of its combination of the build's columns: one where those columns hold the
+/// keys, and otherwise its share of the combinations of those columns and the keys among the
+/// build's rows, whose statistics are `build`, after the build's filters, which can leave few
+/// combinations of the columns they test, each with many keys. A join on an item's key clusters
+/// the groups of item names, not the groups of item categories, nor those of the items of the
+/// sales of a customer, which hold a key for each row. Sets whose groups are unknown, or no
+/// fewer than the rows, gain nothing.
 fn clusters_groups(
     join: &HashJoinExec,
     grouping: &Grouping,
-    build_rows: usize,
+    build: &Statistics,
     partitions: usize,
     statistics: &SessionStatistics<'_>,
 ) -> Result<bool> {
-    let mut columns = grouping.columns.clone();
-    columns.sort_unstable();
-    columns.dedup();
-    let (Some(aggregate), false) = (&grouping.aggregate, columns.is_empty()) else {
+    let Some(aggregate) = grouping.aggregate.downcast_ref::<AggregateExec>() else {
         return Ok(false);
     };
-    let Some(&groups) = statistics.compute(aggregate.as_ref())?.num_rows.get_value() else {
+    if grouping.columns.iter().all(Option::is_none) {
         return Ok(false);
-    };
+    }
     let Some(keys) = join
         .on()
         .iter()
@@ -245,42 +259,103 @@ fn clusters_groups(
     else {
         return Ok(false);
     };
-    // The combinations of the build's grouped columns that the join's rows reach, which their
-    // table counts, are the aggregation's groups where it groups by them alone, and the fewest it
-    // makes where it groups by other columns too.
-    let reached = table_combinations(join.left(), &columns)?
-        .map(|combinations| repeated_groups(combinations.max(1), rows));
-    let holds_keys = keys.iter().all(|key| columns.contains(key));
-    let groups = match reached {
-        Some(reached) if grouping.complete => reached.min(groups),
-        Some(reached) => reached,
-        // Without the combinations its table counts, only the aggregation's estimate tells the
-        // groups, which is no bound on the keys each holds.
-        None if holds_keys => groups,
-        None => return Ok(false),
-    }
-    .clamp(1, rows.max(1));
-    let keys_per_group = if holds_keys {
-        1
-    } else {
-        let mut both = columns.clone();
-        both.extend(&keys);
-        both.sort_unstable();
-        both.dedup();
-        let (Some(table_keys), Some(table_pairs)) = (
-            table_combinations(join.left(), &keys)?,
-            table_combinations(join.left(), &both)?,
-        ) else {
-            return Ok(false);
+    let rows = rows.max(1);
+    let build_rows = build.num_rows.get_value().copied().unwrap_or(rows).max(1);
+    let input = statistics.compute(aggregate.input().as_ref())?;
+    let group_by = aggregate.group_expr();
+    // The distinct values of each expression that is not a column of the build side.
+    let distinct = group_by
+        .expr()
+        .iter()
+        .map(|(expr, _)| {
+            let column = expr.downcast_ref::<Column>()?;
+            input
+                .column_statistics
+                .get(column.index())?
+                .distinct_count
+                .get_value()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    let build_keys = combinations(join.left(), build, &keys)?.map(|keys| keys.clamp(1, build_rows));
+    let (mut shared, mut partitioned) = (0usize, 0usize);
+    for set in group_by.groups() {
+        let mut columns = vec![];
+        let mut others = Some(1usize);
+        for (index, null) in set.iter().enumerate() {
+            if *null {
+                continue;
+            }
+            match grouping.columns[index] {
+                Some(column) => columns.push(column),
+                None => {
+                    others = others
+                        .zip(distinct[index])
+                        .map(|(others, distinct)| others.saturating_mul(distinct.max(1)));
+                }
+            }
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        let estimate = match (columns.is_empty(), others) {
+            (false, Some(others)) => {
+                combinations(join.left(), build, &columns)?.map(|combinations| {
+                    let reached = repeated_groups(combinations.clamp(1, build_rows), rows);
+                    (reached, others)
+                })
+            }
+            _ => None,
         };
-        // The join's rows reach no more keys than its build side has rows.
-        let reached = repeated_groups(table_keys.max(1), rows).min(build_rows.max(1)) as f64;
-        let pairs = (reached * table_pairs as f64 / table_keys.max(1) as f64).min(rows as f64);
-        (pairs / groups as f64).ceil().max(1.0) as usize
-    };
-    let shared = rows.min(groups.saturating_mul(partitions));
-    let partitioned = rows.min(groups.saturating_mul(keys_per_group.min(partitions)));
+        let Some((reached, others)) = estimate else {
+            // The set's groups take as many rows either way.
+            let kept = others.map_or(rows, |others| rows.min(others.saturating_mul(partitions)));
+            shared = shared.saturating_add(kept);
+            partitioned = partitioned.saturating_add(kept);
+            continue;
+        };
+        let groups = reached.saturating_mul(others).clamp(1, rows);
+        let keys_per_combination = if keys.iter().all(|key| columns.contains(key)) {
+            Some(1)
+        } else {
+            let mut both = columns.clone();
+            both.extend(&keys);
+            both.sort_unstable();
+            both.dedup();
+            match (build_keys, combinations(join.left(), build, &both)?) {
+                (Some(build_keys), Some(pairs)) => {
+                    let reached_keys = repeated_groups(build_keys, rows) as f64;
+                    let pairs = reached_keys * pairs.max(build_keys) as f64 / build_keys as f64;
+                    Some((pairs / reached as f64).ceil().max(1.0) as usize)
+                }
+                _ => None,
+            }
+        };
+        // A group holds no more keys than rows.
+        let keys_per_group = keys_per_combination
+            .unwrap_or(partitions)
+            .min(rows.div_ceil(groups));
+        shared = shared.saturating_add(rows.min(groups.saturating_mul(partitions)));
+        partitioned = partitioned
+            .saturating_add(rows.min(groups.saturating_mul(keys_per_group.min(partitions))));
+    }
     Ok(shared >= partitioned.saturating_mul(2))
+}
+
+/// The distinct combinations of output columns `columns` of `plan`, whose rows have
+/// `statistics`: a single column's distinct values, and the estimate of an aggregation's groups
+/// of several.
+fn combinations(
+    plan: &Arc<dyn ExecutionPlan>,
+    statistics: &Statistics,
+    columns: &[usize],
+) -> Result<Option<usize>> {
+    match columns {
+        [index] => Ok(statistics
+            .column_statistics
+            .get(*index)
+            .and_then(|column| column.distinct_count.get_value().copied())),
+        _ => grouped_columns_estimate(plan, statistics, columns, false),
+    }
 }
 
 /// The bytes of the hash table of `rows` rows of `plan`: its rows' bytes, or those of its
@@ -373,11 +448,18 @@ mod tests {
     /// of the 20,000 groups in one partition, where each of 16 probe partitions would hold them all.
     #[test]
     fn builds_whose_keys_cluster_the_groups_above_stay_partitioned() {
-        let aggregated = |plan: Arc<dyn ExecutionPlan>, column: &str, index: usize| {
-            let group = PhysicalGroupBy::new_single(vec![(
-                Arc::new(Column::new(column, index)) as _,
-                column.to_string(),
-            )]);
+        let aggregated = |plan: Arc<dyn ExecutionPlan>, columns: Vec<(&str, usize)>| {
+            let group = PhysicalGroupBy::new_single(
+                columns
+                    .into_iter()
+                    .map(|(column, index)| {
+                        (
+                            Arc::new(Column::new(column, index)) as _,
+                            column.to_string(),
+                        )
+                    })
+                    .collect(),
+            );
             let schema = plan.schema();
             Arc::new(
                 AggregateExec::try_new(AggregateMode::Single, group, vec![], vec![], plan, schema)
@@ -396,16 +478,24 @@ mod tests {
         };
         // Grouped by the build's key, or by the probe's column equal to it.
         assert_eq!(
-            mode_below(aggregated(join(20_000, 10_000_000), "d0", 0)),
+            mode_below(aggregated(join(20_000, 10_000_000), vec![("d0", 0)])),
             PartitionMode::Partitioned
         );
         assert_eq!(
-            mode_below(aggregated(join(20_000, 10_000_000), "f0", 2)),
+            mode_below(aggregated(join(20_000, 10_000_000), vec![("f0", 2)])),
             PartitionMode::Partitioned
         );
         // Grouped by a probe column of its own.
         assert_eq!(
-            mode_below(aggregated(join(20_000, 10_000_000), "f1", 3)),
+            mode_below(aggregated(join(20_000, 10_000_000), vec![("f1", 3)])),
+            PartitionMode::CollectLeft
+        );
+        // Grouped by the key and by a probe column whose values make as many groups as rows.
+        assert_eq!(
+            mode_below(aggregated(
+                join(20_000, 10_000_000),
+                vec![("d0", 0), ("f1", 3)]
+            )),
             PartitionMode::CollectLeft
         );
     }
