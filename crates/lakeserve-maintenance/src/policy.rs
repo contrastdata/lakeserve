@@ -211,7 +211,10 @@ impl Policy {
             self.stats_min_interval = interval;
         }
         set(&mut self.delete_files, own("delete-files"));
-        self.delete_ratio = number("delete-ratio", self.delete_ratio);
+        let ratio = number("delete-ratio", self.delete_ratio);
+        if ratio > 0.0 && ratio <= 1.0 {
+            self.delete_ratio = ratio;
+        }
         if let Some(interval) = ms("delete-min-interval-ms") {
             self.delete_min_interval = interval;
         }

@@ -83,6 +83,16 @@ fn done_threshold_uses_the_writers_target() {
 }
 
 #[test]
+fn delete_ratio_can_be_passed_to_rewrite_data_files() {
+    for value in ["0", "1.01"] {
+        let policy = Policy::for_table(
+            &[("lakeserve.maintenance.delete-ratio".into(), value.into())].into(),
+        );
+        assert_eq!(policy.delete_ratio, Policy::default().delete_ratio);
+    }
+}
+
+#[test]
 fn invalid_float_properties_keep_the_default_policy() {
     let defaults = Policy::default();
     for value in ["NaN", "-inf", "inf", "-1"] {
