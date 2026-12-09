@@ -227,61 +227,38 @@ pub async fn find_latest_metadata_file(
     object_store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,
 ) -> Result<String> {
-    use futures::TryStreamExt;
-
-    log::trace!("Finding latest metadata file");
     let base_path = crate::utils::url_to_object_path(table_url)?;
-
-    log::trace!("Listing metadata directory");
     let metadata_prefix = base_path.join("metadata");
+    list_metadata_versions(object_store.as_ref(), &metadata_prefix)
+        .await?
+        .into_iter()
+        .map(|(version, object)| (version, object.last_modified, object.location))
+        .max()
+        .map(|(_, _, path)| path.to_string())
+        .ok_or_else(|| external_error(
+            lakeserve_catalog::error::CatalogError::NotFound(
+                lakeserve_catalog::error::CatalogObject::Table,
+                format!("[TABLE_OR_VIEW_NOT_FOUND] No metadata files found in table location: {table_url}"),
+            ),
+        ))
+}
 
-    let objects = object_store.list(Some(&metadata_prefix));
-
-    let metadata_files: Result<Vec<_>, _> = objects
-        .try_filter_map(|obj| async move {
-            let path_str = obj.location.to_string();
-            if let Some(filename) = path_str.split('/').next_back()
-                && let Some(metadata_file) = parse_metadata_file_name(filename)
-            {
-                return Ok(Some((metadata_file.version, path_str, obj.last_modified)));
-            }
-            Ok(None)
+pub(crate) async fn list_metadata_versions(
+    store: &dyn object_store::ObjectStore,
+    metadata: &ObjectPath,
+) -> Result<Vec<(i32, object_store::ObjectMeta)>> {
+    let objects = match store.list_with_delimiter(Some(metadata)).await {
+        Ok(list) => list.objects,
+        Err(object_store::Error::NotFound { .. }) => vec![],
+        Err(error) => return plan_err!("Failed to list metadata directory: {error}"),
+    };
+    Ok(objects
+        .into_iter()
+        .filter_map(|object| {
+            let version = parse_metadata_file_name(object.location.filename()?)?.version;
+            Some((version, object))
         })
-        .try_collect()
-        .await;
-
-    match metadata_files {
-        Ok(mut files) => {
-            log::trace!("find_latest_metadata_file: found files: {:?}", files);
-            files.sort_by(|left, right| {
-                left.0
-                    .cmp(&right.0)
-                    .then_with(|| left.2.cmp(&right.2))
-                    .then_with(|| left.1.cmp(&right.1))
-            });
-
-            if let Some((version, latest_file, _)) = files.last() {
-                log::trace!(
-                    "find_latest_metadata_file: selected version {} path={}",
-                    version,
-                    latest_file
-                );
-                Ok(latest_file.clone())
-            } else {
-                Err(external_error(
-                    lakeserve_catalog::error::CatalogError::NotFound(
-                        lakeserve_catalog::error::CatalogObject::Table,
-                        format!(
-                            "[TABLE_OR_VIEW_NOT_FOUND] No metadata files found in table location: {table_url}"
-                        ),
-                    ),
-                ))
-            }
-        }
-        Err(e) => {
-            plan_err!("Failed to list metadata directory: {}", e)
-        }
-    }
+        .collect())
 }
 
 #[cfg(test)]

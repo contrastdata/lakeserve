@@ -65,13 +65,39 @@ pub struct BootstrapResult {
     pub(crate) kept: std::collections::HashSet<String>,
 }
 
-struct PreparedMetadataVersion {
+pub(crate) struct PreparedMetadataVersion {
     metadata_json: Vec<u8>,
     table_metadata: TableMetadata,
     metadata_file: String,
     version_hint: String,
     metadata_path: object_store::path::Path,
     metadata_bytes: Vec<u8>,
+}
+
+impl PreparedMetadataVersion {
+    pub(crate) async fn publish(self, store: &StoreContext) -> Result<BootstrapResult> {
+        publish_metadata_version(store, self, None).await
+    }
+
+    pub(crate) async fn stage(
+        self,
+        store: &StoreContext,
+        uploads: &mut crate::operations::write::uncommitted::UncommittedFiles,
+    ) -> Result<(String, Vec<u8>)> {
+        let name = self.metadata_path.filename().ok_or_else(|| {
+            DataFusionError::Internal("missing staged Iceberg metadata file name".into())
+        })?;
+        let path = object_store::path::Path::from("metadata/lakeserve-create").join(name);
+        let file = path.to_string();
+        uploads
+            .create(
+                &store.prefixed,
+                path,
+                Bytes::from(self.metadata_bytes).into(),
+            )
+            .await?;
+        Ok((file, self.metadata_json))
+    }
 }
 
 fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
@@ -156,16 +182,6 @@ async fn publish_metadata_version(
         metadata_json,
         kept: Default::default(),
     })
-}
-
-async fn write_metadata_version(
-    store_ctx: &StoreContext,
-    table_metadata: TableMetadata,
-    version: i32,
-    metadata_style: NewTableMetadataStyle,
-) -> Result<BootstrapResult> {
-    let prepared = prepare_metadata_version(table_metadata, version, metadata_style)?;
-    publish_metadata_version(store_ctx, prepared, None).await
 }
 
 pub(crate) async fn prepare_bootstrap_snapshot(
@@ -400,6 +416,23 @@ pub async fn bootstrap_empty_table_metadata(
     table_properties: &[(String, String)],
     metadata_style: NewTableMetadataStyle,
 ) -> Result<BootstrapResult> {
+    let prepared = prepare_empty_table_metadata(
+        table_url,
+        iceberg_schema,
+        partition_spec,
+        table_properties,
+        metadata_style,
+    )?;
+    publish_metadata_version(store_ctx, prepared, None).await
+}
+
+pub(crate) fn prepare_empty_table_metadata(
+    table_url: &Url,
+    iceberg_schema: IcebergSchema,
+    partition_spec: PartitionSpec,
+    table_properties: &[(String, String)],
+    metadata_style: NewTableMetadataStyle,
+) -> Result<PreparedMetadataVersion> {
     let (format_version, table_properties) =
         crate::properties::metadata_properties_from_table_properties(table_properties)?;
     check_schema_format_version(&iceberg_schema, format_version, SchemaFor::NewTable)?;
@@ -432,13 +465,11 @@ pub async fn bootstrap_empty_table_metadata(
     };
     table_metadata.ensure_required_format_fields();
 
-    write_metadata_version(
-        store_ctx,
+    prepare_metadata_version(
         table_metadata,
         initial_metadata_version(metadata_style),
         metadata_style,
     )
-    .await
 }
 
 pub async fn replace_empty_table_metadata(
@@ -451,6 +482,27 @@ pub async fn replace_empty_table_metadata(
     latest_meta_path: &str,
     metadata_style: NewTableMetadataStyle,
 ) -> Result<BootstrapResult> {
+    let prepared = prepare_empty_table_replacement(
+        table_url,
+        iceberg_schema,
+        partition_spec,
+        table_properties,
+        previous_metadata,
+        latest_meta_path,
+        metadata_style,
+    )?;
+    publish_metadata_version(store_ctx, prepared, None).await
+}
+
+pub(crate) fn prepare_empty_table_replacement(
+    table_url: &Url,
+    iceberg_schema: IcebergSchema,
+    partition_spec: PartitionSpec,
+    table_properties: &[(String, String)],
+    previous_metadata: &TableMetadata,
+    latest_meta_path: &str,
+    metadata_style: NewTableMetadataStyle,
+) -> Result<PreparedMetadataVersion> {
     let previous_entry = previous_metadata_log_entry(
         table_url,
         PreviousMetadataFile::ObjectPath(latest_meta_path),
@@ -535,7 +587,7 @@ pub async fn replace_empty_table_metadata(
     let version = metadata_file_version_from_path(latest_meta_path)
         .map(|version| version + 1)
         .unwrap_or_else(|| replacement_metadata.metadata_log.len() as i32 + 1);
-    write_metadata_version(store_ctx, replacement_metadata, version, metadata_style).await
+    prepare_metadata_version(replacement_metadata, version, metadata_style)
 }
 
 /// Bootstrap the first snapshot for an existing table that has no current snapshot
@@ -764,30 +816,61 @@ mod tests {
     };
 
     #[derive(Debug)]
-    struct SuffixRejectingStore {
+    struct TestStore {
         memory_store: Arc<object_store::memory::InMemory>,
-        rejected_suffix: &'static str,
+        put: PutFault,
     }
 
-    impl std::fmt::Display for SuffixRejectingStore {
+    #[derive(Debug)]
+    enum PutFault {
+        Reject(&'static str),
+        Delayed {
+            started: tokio::sync::mpsc::UnboundedSender<Path>,
+            release: Arc<tokio::sync::Notify>,
+            finished: tokio::sync::mpsc::UnboundedSender<bool>,
+        },
+    }
+
+    impl std::fmt::Display for TestStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "SuffixRejectingStore")
+            write!(f, "bootstrap test store")
         }
     }
 
     #[async_trait::async_trait]
-    impl ObjectStore for SuffixRejectingStore {
+    impl ObjectStore for TestStore {
         async fn put_opts(
             &self,
             location: &Path,
             payload: PutPayload,
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
-            if location.as_ref().ends_with(self.rejected_suffix) {
-                return Err(object_store::Error::Generic {
-                    store: "fail-put",
-                    source: Box::new(std::io::Error::other("injected put failure")),
-                });
+            match &self.put {
+                PutFault::Reject(suffix) if location.as_ref().ends_with(suffix) => {
+                    return Err(object_store::Error::Generic {
+                        store: "fail-put",
+                        source: Box::new(std::io::Error::other("injected put failure")),
+                    });
+                }
+                PutFault::Delayed {
+                    started,
+                    release,
+                    finished,
+                } => {
+                    let key = location.clone();
+                    let _ = started.send(key.clone());
+                    let store = Arc::clone(&self.memory_store);
+                    let release = Arc::clone(release);
+                    let finished = finished.clone();
+                    return tokio::spawn(async move {
+                        release.notified().await;
+                        let result = store.put_opts(&key, payload, opts).await;
+                        let _ = finished.send(result.is_ok());
+                        result
+                    })
+                    .await?;
+                }
+                PutFault::Reject(_) => {}
             }
             self.memory_store.put_opts(location, payload, opts).await
         }
@@ -845,6 +928,97 @@ mod tests {
         ) -> object_store::Result<()> {
             self.memory_store.copy_opts(from, to, options).await
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standalone_create_cancellation_reclaims_a_metadata_put_that_finishes_late()
+    -> Result<()> {
+        use std::time::Duration;
+
+        use datafusion::prelude::SessionContext;
+        use lakeserve_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+            LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+            MetadataPointerAuthority, ScanAuthority, TableLifecycle,
+        };
+        use lakeserve_source::lakesource::{
+            LakeSource, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
+        };
+
+        let url = Url::parse("s3://bucket/t/").expect("URL");
+        let session = SessionContext::new();
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let (started, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (finished, mut put) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        session.runtime_env().register_object_store(
+            &url,
+            Arc::new(TestStore {
+                memory_store: Arc::clone(&memory),
+                put: PutFault::Delayed {
+                    started,
+                    release: Arc::clone(&release),
+                    finished,
+                },
+            }),
+        );
+        let context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("c".into()),
+            vec!["c".into(), "db".into(), "t".into()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(url.to_string()),
+            },
+            LakehouseOperation::Create,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::CatalogPropertyCas,
+                commit: CommitAuthority::IcebergMetadataLocationCas,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        let info = LakeSourceCreateTableInfo {
+            path: url.to_string(),
+            columns: vec![LakeSourceCreateTableColumn {
+                name: "id".into(),
+                data_type: datafusion::arrow::datatypes::DataType::Int64,
+                nullable: true,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: None,
+            partition_by: vec![],
+            properties: vec![],
+            replace: false,
+            lakehouse_table: Some(context),
+        };
+        let state = session.state();
+        let mut create = Box::pin(crate::lake_source::IcebergLakeSource.create_table_metadata(
+            session.runtime_env(),
+            state.config(),
+            info,
+        ));
+        let file = tokio::select! {
+            result = &mut create => { result?; return datafusion_common::exec_err!("CREATE completed before its PUT"); }
+            key = seen.recv() => key.expect("PUT started"),
+        };
+        assert!(file.as_ref().ends_with(".metadata.json"), "{file}");
+        drop(create);
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+        release.notify_one();
+        assert_eq!(put.recv().await, Some(true));
+        let deleted = tokio::time::timeout(Duration::from_secs(10), async {
+            while memory.head(&file).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(deleted, "cancelled CREATE leaked {file}");
+        Ok(())
     }
 
     #[tokio::test]
@@ -905,9 +1079,9 @@ mod tests {
         futures::executor::block_on(async {
             let table_url = Url::parse("file:///tmp/version-hint-failure/").expect("table URL");
             let memory_store = Arc::new(object_store::memory::InMemory::new());
-            let store: Arc<dyn ObjectStore> = Arc::new(SuffixRejectingStore {
+            let store: Arc<dyn ObjectStore> = Arc::new(TestStore {
                 memory_store,
-                rejected_suffix: "metadata/version-hint.text",
+                put: PutFault::Reject("metadata/version-hint.text"),
             });
             let store_ctx = StoreContext::new(store, &table_url).expect("store context");
             let schema = IcebergSchema::builder()
@@ -945,9 +1119,9 @@ mod tests {
             let table_url =
                 Url::parse("file:///tmp/bootstrap-metadata-failure/").expect("table URL");
             let memory_store = Arc::new(object_store::memory::InMemory::new());
-            let store: Arc<dyn ObjectStore> = Arc::new(SuffixRejectingStore {
+            let store: Arc<dyn ObjectStore> = Arc::new(TestStore {
                 memory_store: Arc::clone(&memory_store),
-                rejected_suffix: ".metadata.json",
+                put: PutFault::Reject(".metadata.json"),
             });
             let store_ctx = StoreContext::new(store, &table_url).expect("store context");
             let schema = IcebergSchema::builder()

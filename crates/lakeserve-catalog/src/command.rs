@@ -8,7 +8,7 @@ use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_source::datasource::{DataSourceRegistry, is_lakehouse_format};
 use lakeserve_source::lakesource::{
     LakeSourceCreateTableColumn, LakeSourceCreateTableInfo, LakeSourceCreateTableResult,
-    LakeSourcePurgeTableInfo, delete_files,
+    LakeSourcePurgeTableInfo, StagedTableMetadata, delete_files,
 };
 use serde::{Deserialize, Serialize};
 
@@ -360,36 +360,33 @@ impl CatalogCommand {
                 } else {
                     false
                 };
-                let Some((options, create_plan, staged_metadata)) =
-                    prepare_create_table_storage_metadata(ctx, manager, &table, options).await?
+                let Some(PreparedCreateTable {
+                    options,
+                    plan,
+                    staged_metadata,
+                }) = prepare_create_table_storage_metadata(ctx, manager, &table, options).await?
                 else {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
-                let submission = async {
-                    if let Some(deadline) = options.publish_deadline {
-                        deadline
-                            .check()
-                            .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
+                if let Some(deadline) = options.publish_deadline {
+                    deadline
+                        .check()
+                        .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
+                }
+                let create = manager.create_table(&table, options);
+                let status = if let Some(mut staged) = staged_metadata {
+                    let submitted = staged.submitted();
+                    let result = crate::publication::track(submitted, create).await;
+                    if matches!(result, Err(CatalogError::CommitRejected(_))) {
+                        *submitted = false;
                     }
-                    manager.create_table(&table, options).await
-                }
-                .await;
-                if matches!(submission, Err(CatalogError::CommitRejected(_)))
-                    && let Some(file) = staged_metadata
-                {
-                    delete_files(ctx.runtime_env().object_store_registry.as_ref(), vec![file])
-                        .await;
-                }
-                let status = submission?;
+                    result?
+                } else {
+                    create.await?
+                };
                 if !existed_before {
-                    prepare_created_table_storage_metadata(
-                        ctx,
-                        manager,
-                        &table,
-                        &status,
-                        &create_plan,
-                    )
-                    .await?;
+                    prepare_created_table_storage_metadata(ctx, manager, &table, &status, &plan)
+                        .await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -1097,12 +1094,18 @@ fn gc_disabled(properties: &[(String, String)]) -> bool {
     })
 }
 
+struct PreparedCreateTable {
+    options: CreateTableOptions,
+    plan: LakehouseCreatePlan,
+    staged_metadata: Option<Box<dyn StagedTableMetadata>>,
+}
+
 async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
     ctx: &C,
     manager: &CatalogManager,
     table: &[String],
     mut options: CreateTableOptions,
-) -> CatalogResult<Option<(CreateTableOptions, LakehouseCreatePlan, Option<String>)>> {
+) -> CatalogResult<Option<PreparedCreateTable>> {
     match manager.get_table_or_view(table).await {
         Ok(_) if options.mode.ignore_if_exists() => return Ok(None),
         Ok(_) if !options.mode.is_replace() => {
@@ -1139,7 +1142,11 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
     let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, .. } =
         &create_plan.materialization
     else {
-        return Ok(Some((options, create_plan, None)));
+        return Ok(Some(PreparedCreateTable {
+            options,
+            plan: create_plan,
+            staged_metadata: None,
+        }));
     };
 
     let location = options.location.clone().ok_or_else(|| {
@@ -1191,15 +1198,19 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
         }
     }
     options.properties.extend(metadata.properties);
-    let staged = metadata.staged_metadata.map(|(file, deadline)| {
+    let staged_metadata = metadata.staged_metadata.map(|(guard, deadline)| {
         options.publish_deadline = Some(
             options
                 .publish_deadline
                 .map_or(deadline, |d| d.min(deadline)),
         );
-        file
+        guard
     });
-    Ok(Some((options, create_plan, staged)))
+    Ok(Some(PreparedCreateTable {
+        options,
+        plan: create_plan,
+        staged_metadata,
+    }))
 }
 
 async fn prepare_created_table_storage_metadata<C: SessionExtensionAccessor>(

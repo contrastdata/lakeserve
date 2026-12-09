@@ -195,8 +195,12 @@ impl Fixture {
     }
 
     async fn head(&self) -> Result<Option<Path>> {
+        self.table_head("t").await
+    }
+
+    async fn table_head(&self, name: &str) -> Result<Option<Path>> {
         let catalog = &self.tables.catalog;
-        match catalog.get_table(&catalog.default_namespace(), "t").await {
+        match catalog.get_table(&catalog.default_namespace(), name).await {
             Ok(TableStatus {
                 kind: TableKind::Table { properties, .. },
                 ..
@@ -282,17 +286,21 @@ async fn if_not_exists_race_discards_only_the_loser() -> Result<()> {
 }
 
 #[tokio::test]
-async fn if_not_exists_preserves_metadata_registered_by_a_schema_less_competitor() -> Result<()> {
+async fn a_schema_less_competitor_cannot_adopt_prepared_catalog_metadata() -> Result<()> {
     let (f, prepared) = Fixture::new(false)?;
     let mut create = Box::pin(f.tables.sql(IF_ABSENT));
     let file = staged(prepared, &mut create).await?;
     let id = f.metadata(&file).await?.table_uuid;
     assert_eq!(f.head().await?, None);
 
-    f.tables
+    let error = f
+        .tables
         .sql("CREATE TABLE t USING iceberg LOCATION 's3://bucket/t'")
-        .await?;
-    assert_eq!(f.head().await?, Some(file.clone()));
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("requires at least one column"), "{error}");
+    assert_eq!(f.head().await?, None);
     f.gate.release.notify_one();
     create.await?;
 
@@ -300,6 +308,53 @@ async fn if_not_exists_preserves_metadata_registered_by_a_schema_less_competitor
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(f.head().await?, Some(file.clone()));
     assert_eq!(f.metadata(&file).await?.table_uuid, id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_less_registration_still_accepts_hadoop_and_uuid_metadata() -> Result<()> {
+    let (f, prepared) = Fixture::new(false)?;
+    let mut create = Box::pin(f.tables.sql(CREATE));
+    let seed = staged(prepared, &mut create).await?;
+    f.gate.release.notify_one();
+    create.await?;
+    for (alias, name) in [
+        ("hadoop", "v1.metadata.json"),
+        (
+            "uuid",
+            "00002-d478181c-bdab-4769-81ed-f19a44ad18df.metadata.json",
+        ),
+    ] {
+        let direct = Path::from(format!("t/metadata/{name}"));
+        f.store.copy(&seed, &direct).await?;
+        f.tables
+            .sql(&format!(
+                "CREATE TABLE {alias} USING iceberg LOCATION 's3://bucket/t'"
+            ))
+            .await?;
+        assert_eq!(f.table_head(alias).await?, Some(direct));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_creation_keeps_the_version_and_codec_of_its_explicit_metadata() -> Result<()> {
+    use lakeserve_iceberg::table::metadata_loader::{
+        load_metadata_file_bytes, metadata_file_version_from_path,
+    };
+
+    let (f, prepared) = Fixture::new(false)?;
+    let sql = format!("{CREATE} TBLPROPERTIES ('write.metadata.compression-codec'='gzip')");
+    let mut create = Box::pin(f.tables.sql(&sql));
+    let file = staged(prepared, &mut create).await?;
+    f.gate.release.notify_one();
+    create.await?;
+    assert_eq!(f.head().await?, Some(file.clone()));
+    assert_eq!(metadata_file_version_from_path(file.as_ref()), Some(0));
+    assert!(file.as_ref().ends_with(".gz.metadata.json"));
+    let store: Arc<dyn object_store::ObjectStore> = f.store;
+    let bytes = load_metadata_file_bytes(&store, file.as_ref()).await?;
+    assert!(TableMetadata::from_json(&bytes)?.table_uuid.is_some());
     Ok(())
 }
 
