@@ -4651,6 +4651,7 @@ dependencies = [
  "datafusion-datasource",
  "datafusion-expr",
  "datafusion-pruning",
+ "educe",
  "either",
  "futures",
  "lakeserve-common",

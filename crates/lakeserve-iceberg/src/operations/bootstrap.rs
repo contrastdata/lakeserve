@@ -653,7 +653,7 @@ async fn finish_bootstrap(
         result.kept.insert(result.metadata_file.clone());
         Ok(result)
     } else {
-        statement.publication_started();
+        statement.begin_publication()?;
         let result = publish_metadata_version(store, metadata, None).await?;
         snapshot.commit_succeeded(statement).await;
         Ok(result)

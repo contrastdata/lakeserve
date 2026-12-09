@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
+use lakeserve_common_datafusion::catalog::PublishDeadline;
 use object_store::path::Path as ObjectPath;
 
 use crate::cache::IcebergMetadataCache;
@@ -69,6 +70,7 @@ impl PendingManifest {
 /// The state of one statement's commit across its attempts.
 pub struct CommitStatement {
     snapshot_id: i64,
+    publish_deadline: Option<PublishDeadline>,
     attempts: u32,
     store: Option<StoreContext>,
     /// Manifests written by this statement, by manifest location.
@@ -105,6 +107,7 @@ impl CommitStatement {
     pub fn new(snapshot_id: i64) -> Self {
         Self {
             snapshot_id,
+            publish_deadline: None,
             attempts: 0,
             store: None,
             pending: HashMap::new(),
@@ -133,8 +136,21 @@ impl CommitStatement {
         self.snapshot_id
     }
 
+    pub(crate) fn inherit_publish_deadline(&mut self, deadline: Option<PublishDeadline>) {
+        if let Some(deadline) = deadline {
+            self.publish_deadline = Some(self.publish_deadline().min(deadline));
+        }
+    }
+
+    pub(crate) fn publish_deadline(&mut self) -> PublishDeadline {
+        *self
+            .publish_deadline
+            .get_or_insert_with(PublishDeadline::start)
+    }
+
     /// Starts an attempt and returns its number, from 1.
     pub(crate) fn next_attempt(&mut self, store: &StoreContext) -> u32 {
+        self.publish_deadline();
         self.store.get_or_insert_with(|| store.clone());
         self.attempts += 1;
         self.attempts
@@ -217,6 +233,12 @@ impl CommitStatement {
     }
 
     /// Marks that an attempt's outcome may be unknown from now on: nothing is deleted.
+    pub(crate) fn begin_publication(&mut self) -> datafusion_common::Result<()> {
+        self.publish_deadline().check()?;
+        self.publication_started();
+        Ok(())
+    }
+
     pub(crate) fn publication_started(&mut self) {
         self.publishing = true;
     }

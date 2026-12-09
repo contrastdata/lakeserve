@@ -83,6 +83,9 @@ where
     F: FnMut(TableMetadata) -> Fut,
     Fut: Future<Output = Result<PreparedSnapshotOperation<T>>>,
 {
+    let deadline = lakehouse_table
+        .and_then(|table| table.publish_deadline)
+        .map_or(deadline, |existing| existing.min(deadline));
     let object_store = ctx
         .runtime_env()
         .object_store_registry
@@ -243,9 +246,11 @@ where
                         IcebergCatalogCommitMode::CompatibilityCatalogCommit
                     ) =>
                 {
+                    uploads.submitted = false;
                     use_metadata_location_fallback = true;
                 }
                 CatalogCommitOutcome::NotSupported => {
+                    uploads.submitted = false;
                     return plan_err!(
                         "Iceberg catalog commit is not supported by the resolved catalog authority"
                     );
@@ -307,18 +312,15 @@ where
             && (use_metadata_location_fallback
                 || matches!(commit_mode, IcebergCatalogCommitMode::Filesystem))
         {
-            let recorded = async {
-                deadline.check()?;
-                uploads.submitted = true;
-                IcebergCatalogCommitCoordinator::new(ctx, table)
-                    .update_metadata_location(
-                        table_properties,
-                        recorded_metadata_location.as_deref(),
-                        prepared_metadata.location(),
-                    )
-                    .await
-            }
-            .await;
+            let recorded = IcebergCatalogCommitCoordinator::new(ctx, table)
+                .update_metadata_location(
+                    table_properties,
+                    recorded_metadata_location.as_deref(),
+                    prepared_metadata.location(),
+                    deadline,
+                    || uploads.submitted = true,
+                )
+                .await;
             match recorded {
                 Ok(()) => {}
                 // A path table's metadata directory made the commit current already: the
@@ -329,7 +331,12 @@ where
                     prepared_metadata.location(),
                     table.join(".")
                 ),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if crate::catalog_support::commit::definitely_rejected(&error) {
+                        uploads.submitted = false;
+                    }
+                    return Err(error);
+                }
             }
         }
         prepared_metadata.write_hint(&store_context).await;

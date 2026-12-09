@@ -187,6 +187,11 @@ impl LakeSourceCreateTableInfo {
 /// Storage metadata created by a lake source before catalog registration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LakeSourceCreateTableResult {
+    /// A new metadata file the catalog must publish, never one read from an existing table.
+    pub staged_metadata: Option<(
+        String,
+        lakeserve_common_datafusion::catalog::PublishDeadline,
+    )>,
     pub properties: Vec<(String, String)>,
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,

@@ -437,6 +437,30 @@ impl ObjectStore for FaultInjectingMetadataStore {
 }
 
 #[test]
+fn oldest_writer_deadline_wins_in_any_arrival_order() -> Result<()> {
+    let early = Some(PublishDeadline::from_unix_millis(1));
+    let late = Some(PublishDeadline::from_unix_millis(2));
+    for inputs in [
+        [early, None, late],
+        [None, late, early],
+        [late, early, None],
+    ] {
+        let mut accumulated = None;
+        for publish_deadline in inputs {
+            IcebergCommitExec::merge_writer_commit_meta(
+                &mut accumulated,
+                CommitMeta {
+                    publish_deadline,
+                    ..Default::default()
+                },
+            )?;
+        }
+        assert_eq!(accumulated.and_then(|meta| meta.publish_deadline), early);
+    }
+    Ok(())
+}
+
+#[test]
 fn copy_on_write_commit_accumulates_partition_removals() {
     let mut accumulated = None;
     let first = CommitMeta {

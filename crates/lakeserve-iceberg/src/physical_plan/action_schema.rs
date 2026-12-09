@@ -83,8 +83,13 @@ pub struct CommitMetaAction {
     /// The writer's [`WrittenStatistics`] as JSON.
     #[serde(default)]
     pub statistics_json: Option<String>,
-    #[serde(default)]
+    #[serde(default = "legacy_publish_deadline")]
     pub publish_deadline: Option<PublishDeadline>,
+}
+
+fn legacy_publish_deadline() -> Option<PublishDeadline> {
+    // An older writer did not time its uploads. They cannot start a fresh window on arrival.
+    Some(PublishDeadline::from_unix_millis(0))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -693,6 +698,26 @@ mod tests {
     use datafusion::arrow::compute::concat_batches;
 
     use super::*;
+
+    #[test]
+    fn missing_writer_deadline_is_not_an_empty_writers_fresh_window() -> Result<()> {
+        let batch = encode_commit_meta(CommitMeta::default())?;
+        let rows: Vec<ActionRow> =
+            serde_arrow::from_record_batch(&batch).map_err(external_error)?;
+        let mut row = serde_json::to_value(&rows[0]).map_err(external_error)?;
+        let Some(fields) = row["action"]["commit_meta"].as_object_mut() else {
+            return datafusion_common::internal_err!("missing commit metadata");
+        };
+        fields.remove("publish_deadline");
+        let ActionRow {
+            action: ExecAction::CommitMeta(meta),
+        } = serde_json::from_value(row).map_err(external_error)?
+        else {
+            return datafusion_common::internal_err!("missing legacy commit metadata");
+        };
+        assert!(meta.publish_deadline.is_some_and(|d| d.check().is_err()));
+        Ok(())
+    }
 
     #[test]
     fn commit_meta_transports_publish_deadline() -> Result<()> {
