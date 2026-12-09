@@ -54,6 +54,9 @@ pub struct JoinReorderOptions {
     pub fact_anchor_penalty_multiplier: f64,
     pub build_side_weight: f64,
     pub probe_side_weight: f64,
+    /// The weight of the rows a dynamic filter looks up in a scan: a hash of their keys and a
+    /// membership test, without the probe's output or a move of the rows.
+    pub filter_lookup_weight: f64,
     pub output_weight: f64,
     /// The weight of rows against bytes in the size of a join's inputs and output, as Spark's
     /// `spark.sql.cbo.joinReorder.card.weight`: 1 counts rows only.
@@ -82,6 +85,7 @@ impl Default for JoinReorderOptions {
             fact_anchor_penalty_multiplier: 8.0,
             build_side_weight: 1.0,
             probe_side_weight: 0.1,
+            filter_lookup_weight: 0.02,
             output_weight: 1.0,
             row_count_weight: 0.7,
             network_weight: 1.0,

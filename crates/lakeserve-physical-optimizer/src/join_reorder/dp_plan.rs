@@ -16,6 +16,19 @@ pub struct DPPlan {
     pub width: f64,
     /// How this plan was constructed.
     pub plan_type: PlanType,
+    /// The relations whose rows stream through its joins, as their probe sides.
+    pub streams: Vec<Stream>,
+}
+
+/// A relation whose rows stream through the joins of a plan, as their probe sides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stream {
+    pub relation: usize,
+    /// The part of the plan's cost that its joins spend on rows of the relation: the terms of
+    /// the intermediate results that stream them, which fewer of its rows shrink in proportion.
+    pub share: f64,
+    /// The fraction of the relation's rows that the dynamic filters of the plan's joins keep.
+    pub kept: f64,
 }
 
 impl DPPlan {
@@ -27,6 +40,7 @@ impl DPPlan {
             cardinality,
             width: 1.0,
             plan_type: PlanType::Leaf { relation_id },
+            streams: vec![],
         })
     }
 
@@ -48,7 +62,29 @@ impl DPPlan {
                 right_set,
                 edge_indices,
             },
+            streams: vec![],
         }
+    }
+
+    pub fn with_streams(mut self, streams: Vec<Stream>) -> Self {
+        self.streams = streams;
+        self
+    }
+
+    fn stream(&self, relation: usize) -> Option<&Stream> {
+        self.streams
+            .iter()
+            .find(|stream| stream.relation == relation)
+    }
+
+    /// The part of the cost spent on rows of `relation` (see [`Stream::share`]).
+    pub fn share(&self, relation: usize) -> f64 {
+        self.stream(relation).map_or(0.0, |stream| stream.share)
+    }
+
+    /// The fraction of the rows of `relation` that the plan's dynamic filters keep.
+    pub fn kept(&self, relation: usize) -> f64 {
+        self.stream(relation).map_or(1.0, |stream| stream.kept)
     }
 
     pub fn with_width(mut self, width: f64) -> Self {
