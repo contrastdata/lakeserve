@@ -222,7 +222,7 @@ async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prep
         name,
     };
     let Some(work) = inserts.work(&key) else {
-        return Ok(None);
+        return Err(insert_error(InsertError::Closed));
     };
     Ok(Some(Prepared {
         inserts,

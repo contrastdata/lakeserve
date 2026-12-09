@@ -103,6 +103,14 @@ where
     F: FnOnce(Addresses, Arc<FileCounts>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    with_buffer(config, |at, counts, _| test(at, counts)).await;
+}
+
+async fn with_buffer<F, Fut>(config: Arc<AppConfig>, test: F)
+where
+    F: FnOnce(Addresses, Arc<FileCounts>, Arc<AsyncInserts>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -124,7 +132,7 @@ where
         admission: admit_all(),
         queries: Arc::default(),
         password: None,
-        inserts: Some(inserts),
+        inserts: Some(Arc::clone(&inserts)),
         maintenance: Arc::default(),
     };
     let http = HttpEndpoint {
@@ -142,7 +150,7 @@ where
     );
     let test = async move {
         let file_counts = server_rx.await.unwrap();
-        tokio::time::timeout(TIMEOUT, test(addresses, file_counts))
+        tokio::time::timeout(TIMEOUT, test(addresses, file_counts, inserts))
             .await
             .expect("the test timed out");
     };
@@ -586,6 +594,27 @@ fn a_buffered_insert_does_not_write_a_replacement_column() {
                 .unwrap();
             assert!(waiting.await.unwrap().is_err());
             assert_eq!(value(&client, "SELECT count(x) FROM t").await, "0");
+        })
+    });
+}
+
+#[test]
+fn a_stopped_buffer_does_not_fall_back_to_a_direct_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 256 << 20);
+    run(&config, || {
+        with_buffer(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            inserts.close().await;
+            let error = affected(&client, "INSERT INTO t VALUES (1)")
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::INSUFFICIENT_RESOURCES);
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
         })
     });
 }
