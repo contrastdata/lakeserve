@@ -634,9 +634,7 @@ impl<'a> SnapshotProducer<'a> {
                     self.added_delete_files.clone(),
                 )
                 .await?;
-                for location in written {
-                    statement.created(location);
-                }
+                statement.merged_vectors(&self.added_delete_files, &files, written);
                 statement.added_delete_files = Some(files.clone());
                 files
             }

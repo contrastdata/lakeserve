@@ -167,6 +167,28 @@ impl CommitStatement {
             .extend(files.iter().map(|file| file.file_path().to_string()));
     }
 
+    pub(crate) fn merged_vectors(
+        &mut self,
+        inputs: &[DataFile],
+        files: &[DataFile],
+        new: Vec<String>,
+    ) {
+        if new.is_empty() {
+            return;
+        }
+        let kept: HashSet<_> = files.iter().map(DataFile::file_path).collect();
+        let unused: HashSet<_> = inputs
+            .iter()
+            .map(DataFile::file_path)
+            .filter(|path| !kept.contains(path))
+            .collect();
+        self.created.extend(
+            self.written
+                .extract_if(.., |path| unused.contains(path.as_str())),
+        );
+        self.written.extend(new);
+    }
+
     /// Uploads the pending manifests among `manifests` that are not uploaded yet, together with
     /// `extra` objects, concurrently.
     pub(crate) async fn upload(
