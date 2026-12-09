@@ -30,6 +30,9 @@ use crate::spec::snapshots::Operation;
 use crate::spec::{ManifestContentType, ManifestFile, TableMetadata};
 use crate::table::Table;
 
+#[cfg(test)]
+mod tests;
+
 /// The file counts of the Iceberg tables that a server has looked at, by table UUID.
 #[derive(Default)]
 pub struct FileCounts {
@@ -221,7 +224,7 @@ fn describe(
                 .parse()
                 .ok()
         })
-        .unwrap_or(0);
+        .unwrap_or_else(|| counts.partitions.values().map(|p| p.records).sum());
     counts.statistics = match current {
         Some(snapshot) => {
             let id = snapshot.snapshot_id();
