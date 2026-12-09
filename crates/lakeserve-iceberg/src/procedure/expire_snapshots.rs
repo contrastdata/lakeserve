@@ -19,11 +19,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{DataFusionError, Result, plan_err};
+use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
 use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use object_store::path::Path;
+use object_store::{ObjectStoreExt, PutMode};
 use url::Url;
 
 use super::reachable::{
@@ -32,12 +33,16 @@ use super::reachable::{
 };
 use super::snapshot::{PreparedSnapshotOperation, commit_prepared_operation};
 use super::table::load_current_metadata;
+use crate::io::{StoreContext, absolute_location};
+use crate::operations::commit_retry::commit_turn;
 use crate::operations::statistics_file::{
     BASE_SNAPSHOT_ID, THETA_SKETCH_BLOB, UNREFLECTED_ROWS, file_base_snapshot_id,
     file_unreflected_rows, listed_column_groups, statistics_entry,
 };
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::snapshots::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use crate::spec::{Snapshot, StatisticsFile, TableMetadata, TableRequirement, TableUpdate};
+use crate::table::metadata_loader::load_metadata_file_bytes;
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
@@ -488,6 +493,87 @@ pub(super) async fn expire_snapshots(
     output(invocation.procedure.schema(), &deleted)
 }
 
+pub(super) async fn verify_expiry_predecessor(
+    ctx: &TaskContext,
+    table_url: &Url,
+    base_location: Option<&str>,
+    response: Option<&serde_json::Value>,
+    updates: &[TableUpdate],
+) -> Result<()> {
+    let metadata = response.map_or(&serde_json::Value::Null, |response| &response["metadata"]);
+    let Some(previous) = metadata["metadata-log"]
+        .as_array()
+        .and_then(|entries| entries.last())
+        .and_then(|entry| entry["metadata-file"].as_str())
+        .filter(|location| !location.is_empty())
+    else {
+        return exec_err!("Expiry committed but its predecessor is unknown; no files deleted");
+    };
+    if Some(previous) == base_location {
+        return Ok(());
+    }
+    if let Ok(url) = Url::parse(previous)
+        && (url.scheme(), url.authority()) == (table_url.scheme(), table_url.authority())
+        && let Ok(store) = ctx.runtime_env().object_store_registry.get_store(table_url)
+        && let Ok(bytes) = load_metadata_file_bytes(&store, previous).await
+        && let Ok(before) = TableMetadata::from_json(&bytes)
+    {
+        let mut lost = vec![];
+        for (name, reference) in before.refs {
+            let removed = updates.iter().any(|update| {
+                matches!(update, TableUpdate::RemoveSnapshotRef { ref_name } if ref_name == &name)
+            });
+            if !removed && metadata["refs"].get(&name).is_none() {
+                lost.push(format!("{name} (snapshot {})", reference.snapshot_id));
+            }
+        }
+        if !lost.is_empty() {
+            lost.sort_unstable();
+            return exec_err!(
+                "Expiry committed over a concurrent catalog change and removed {}; no files deleted",
+                lost.join(", ")
+            );
+        }
+    }
+    exec_err!("Expiry committed on an unexpected predecessor {previous}; no files deleted")
+}
+
+pub(super) async fn copy_carried_statistics(
+    store: &StoreContext,
+    table_url: &Url,
+    updates: &mut [TableUpdate],
+) -> Result<UncommittedFiles> {
+    let store = store.clone().restrict_to_store(
+        lakeserve_common::storage_credentials::store_scope(
+            table_url.scheme(),
+            table_url.authority(),
+        )
+        .into(),
+    );
+    let mut copies = UncommittedFiles::default();
+    for update in updates {
+        let TableUpdate::SetStatistics { statistics } = update else {
+            continue;
+        };
+        let source = store.resolve_to_absolute_path(&statistics.statistics_path)?;
+        let name = format!(
+            "metadata/{}-{}.stats",
+            statistics.snapshot_id,
+            uuid::Uuid::new_v4()
+        );
+        let location = absolute_location(table_url, &name);
+        let dest = store.resolve_to_absolute_path(&location)?;
+        store
+            .base
+            .put_opts(&dest, Default::default(), PutMode::Create.into())
+            .await?;
+        copies.push(&store.base, dest.clone());
+        store.base.copy(&source, &dest).await?;
+        statistics.statistics_path = location;
+    }
+    Ok(copies)
+}
+
 async fn execute_expire(
     ctx: &TaskContext,
     table_url: &Url,
@@ -514,6 +600,7 @@ async fn execute_expire(
         return Ok((0, vec![]));
     }
     let expired_count = expired.len();
+    let _turn = commit_turn(ctx.session_config(), table_url.as_str()).await;
     // From here on the snapshots are gone from the table. Whatever goes wrong only leaves
     // files behind, so it is logged and the call reports what it did delete.
     let current = load_current_metadata(ctx, table_url, table_properties, lakehouse_table).await;
@@ -536,6 +623,8 @@ async fn execute_expire(
         .object_store_registry
         .get_store(table_url)
         .map_err(crate::utils::external_error)?;
+    #[cfg(test)]
+    tests::pause_before_delete(ctx).await;
     // Content files go first and manifest lists last, so that if the deletion stops halfway,
     // the files it leaves can still be found from the manifest lists that earlier metadata
     // versions name, as `DROP TABLE ... PURGE` finds them.

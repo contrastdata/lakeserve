@@ -142,14 +142,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Spark procedure selects and groups them: `binpack` or `sort`, a `where` filter on partition
   values and column bounds, and Iceberg's options. The new files keep the data sequence number
   of the snapshot it read, so deletes committed meanwhile still apply, and are written with the
-  table's write properties and sort order. It commits one `replace` snapshot, and deletes the
-  files it wrote if the commit fails. See [`rewrite_data_files`](docs/iceberg.md#rewrite_data_files).
+  table's write properties and sort order. Parallel rewrite inputs now share one memory
+  allowance, leaving room for Parquet encoding. The procedure commits one `replace` snapshot
+  and deletes the files it wrote if the commit fails. See [`rewrite_data_files`](docs/iceberg.md#rewrite_data_files).
 - The Iceberg procedure `expire_snapshots` (Experimental) removes snapshots by Iceberg's retention
   rules (`older_than`, `retain_last`, `snapshot_ids`, the `history.expire.*` properties and the
   retention of each branch and tag), commits, and then deletes the data, delete, manifest,
   manifest list and statistics files that no remaining snapshot reaches. A branch keeps its
-  newest table statistics when the snapshot that holds them expires. Refuses tables with
-  `gc.enabled=false`. See [snapshot expiry](docs/iceberg.md#snapshot-expiry).
+  newest table statistics when the snapshot that holds them expires. The final reachability read
+  and file deletes share a commit turn with writers on this server. On REST, an expiry
+  that cannot verify its exact predecessor reports the metadata commit and deletes no files.
+  Refuses tables with `gc.enabled=false`. See [snapshot expiry](docs/iceberg.md#snapshot-expiry).
+- A statistics refresh leaves superseded Puffin files for orphan cleanup. When a REST expiry
+  carries statistics to a kept snapshot, it uses a fresh file so a delayed commit cannot
+  reattach a path that has since been garbage-collected.
 
 ### Faster
 

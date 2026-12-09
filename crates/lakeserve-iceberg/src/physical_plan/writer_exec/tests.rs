@@ -17,6 +17,34 @@ use crate::row_level_metadata::{MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC
 use crate::spec::types::{NestedField, PrimitiveType, Type};
 use crate::spec::{PartitionSpec, Transform};
 
+#[test]
+fn parallel_rewrite_inputs_leave_the_encoder_its_half_of_the_query_pool() -> Result<()> {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(100)))
+        .build_arc()?;
+    let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+    let pools = InputPools::default();
+    let first = input_context(&ctx, None, Some(&pools))?;
+    let second = input_context(&ctx, None, Some(&pools))?;
+    let a = MemoryConsumer::new("sort A").register(first.memory_pool());
+    let b = MemoryConsumer::new("sort B").register(second.memory_pool());
+    a.try_grow(30)?;
+    if b.try_grow(30).is_err() {
+        b.try_grow(20)?;
+    }
+    let mut parquet = WriterMemory::new(
+        "IcebergWriter[0]",
+        ctx.memory_pool(),
+        Arc::clone(&ctx.runtime_env().disk_manager),
+        None,
+    );
+    parquet.reserve_writer_floor(40, 10)?;
+    assert_eq!(ctx.memory_pool().reserved(), 100);
+    Ok(())
+}
+
 fn merge_input_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, true),

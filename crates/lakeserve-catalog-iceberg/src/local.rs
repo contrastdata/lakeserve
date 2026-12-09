@@ -778,7 +778,10 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
     /// Commits are requirements and updates, as for Iceberg REST catalogs, which this catalog
     /// applies itself.
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        vec![LakehouseCapability::IcebergRestCommit]
+        vec![
+            LakehouseCapability::IcebergRestCommit,
+            LakehouseCapability::ExactIcebergCommitBase,
+        ]
     }
 
     fn table_creation_defaults(&self) -> TableCreationDefaults {

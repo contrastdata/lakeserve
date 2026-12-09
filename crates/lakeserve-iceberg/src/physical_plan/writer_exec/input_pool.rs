@@ -3,8 +3,8 @@
 //! as many of them open as the pool admits when it runs on one partition, and so would hold the
 //! pool until the writer it feeds could not buffer a page.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, human_readable_size,
@@ -14,30 +14,44 @@ use datafusion_common::{Result, resources_datafusion_err};
 /// A pool that grows in `inner` what the reservations made in it hold, refusing growth past
 /// `share` bytes: an operator that can spill spills, and a sort's merge opens fewer runs.
 #[derive(Debug)]
-pub(super) struct InputPool {
+struct InputPool {
     inner: Arc<dyn MemoryPool>,
     share: usize,
     used: AtomicUsize,
 }
 
-impl InputPool {
+#[derive(Debug, Default)]
+pub(super) struct InputPools(Mutex<Vec<Weak<InputPool>>>);
+
+impl InputPools {
     /// Half of `inner`, if its size is known.
-    pub(super) fn half_of(inner: &Arc<dyn MemoryPool>) -> Option<Arc<dyn MemoryPool>> {
+    pub(super) fn half_of(&self, inner: &Arc<dyn MemoryPool>) -> Option<Arc<dyn MemoryPool>> {
         #[expect(
             clippy::disallowed_methods,
             reason = "the share is a part of the query's pool"
         )]
         let limit = inner.memory_limit();
-        match limit {
-            MemoryLimit::Finite(bytes) => Some(Arc::new(Self {
-                inner: Arc::clone(inner),
-                share: bytes / 2,
-                used: AtomicUsize::new(0),
-            })),
-            MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+        let MemoryLimit::Finite(bytes) = limit else {
+            return None;
+        };
+        let mut pools = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pools.retain(|pool| pool.strong_count() != 0);
+        for pool in pools.iter().filter_map(Weak::upgrade) {
+            if Arc::ptr_eq(&pool.inner, inner) {
+                return Some(pool);
+            }
         }
+        let pool = Arc::new(InputPool {
+            inner: Arc::clone(inner),
+            share: bytes / 2,
+            used: AtomicUsize::new(0),
+        });
+        pools.push(Arc::downgrade(&pool));
+        Some(pool)
     }
+}
 
+impl InputPool {
     /// Takes `additional` bytes of the share, then grows `inner` by them with `grow`.
     fn try_grow_with(
         &self,

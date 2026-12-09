@@ -4,6 +4,8 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use lakeserve_catalog::error::CatalogError;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
 use crate::catalog_support::commit::{
@@ -22,8 +24,7 @@ use crate::operations::metadata_commit::{
 };
 use crate::operations::purge::is_not_found;
 use crate::operations::write::uncommitted::UncommittedFiles;
-use crate::spec::TableMetadata;
-use crate::spec::catalog::TableUpdate;
+use crate::spec::{TableMetadata, TableUpdate};
 use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
@@ -70,7 +71,7 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     table_url: &url::Url,
     table_properties: &[(String, String)],
     lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
-    require_exact_local_base: bool,
+    require_exact_base: bool,
     expected_uuid: Option<uuid::Uuid>,
     mut uploads: UncommittedFiles,
     mut prepare: F,
@@ -125,7 +126,7 @@ where
         };
         let base = TableMetadata::from_json(&bytes).map_err(external_error)?;
         crate::catalog_tables::check_base(ctx, &base, expected_uuid)?;
-        let prepared = prepare(base.clone()).await?;
+        let mut prepared = prepare(base.clone()).await?;
         if !prepared.changed {
             return Ok(CommittedOperation {
                 base,
@@ -134,7 +135,6 @@ where
         }
 
         let requirements = catalog_requirements(&base, &prepared.requirements, &[]);
-        let updates = prepared.updates.clone();
         let checkpoint = uploads.checkpoint();
         for (path, bytes) in &prepared.manifests {
             let path = object_store::path::Path::from(path.as_str());
@@ -154,14 +154,30 @@ where
                     "missing lakehouse context for Iceberg procedure commit".to_string(),
                 )
             })?;
+            if require_exact_base
+                && prepared
+                    .updates
+                    .iter()
+                    .any(|update| matches!(update, TableUpdate::SetStatistics { .. }))
+                && !ctx
+                    .extension::<CatalogManager>()?
+                    .supports_exact_iceberg_commit_base(table)
+                    .map_err(external_error)?
+            {
+                crate::procedure::expire_snapshots::copy_carried_statistics(
+                    &store_context,
+                    table_url,
+                    &mut prepared.updates,
+                )
+                .await?
+                .hand_on();
+            }
             let result = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .commit(
                     context,
                     requirements,
-                    updates,
-                    metadata_location
-                        .clone()
-                        .filter(|_| require_exact_local_base),
+                    prepared.updates.clone(),
+                    metadata_location.clone().filter(|_| require_exact_base),
                     || uploads.submitted = true,
                 )
                 .await;
@@ -173,7 +189,17 @@ where
                 uploads.submitted = false;
             }
             match result? {
-                CatalogCommitOutcome::Committed(_) => {
+                CatalogCommitOutcome::Committed(committed) => {
+                    if require_exact_base {
+                        crate::procedure::expire_snapshots::verify_expiry_predecessor(
+                            ctx,
+                            table_url,
+                            metadata_location.as_deref(),
+                            committed.payload(),
+                            &prepared.updates,
+                        )
+                        .await?;
+                    }
                     return Ok(CommittedOperation {
                         base,
                         output: prepared.output,
