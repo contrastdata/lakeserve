@@ -39,6 +39,10 @@ write's files and reports the unknown state: read the table before writing again
 deletes the files of a write that may have committed. A retried request that an object store or
 Glue refuses because the first attempt took effect counts as committed.
 
+Before publication, cancelling a write also cancels its claim on uploaded files. This includes
+buffered inserts, compactions, row-level writes and statistics. Writing a uniquely named
+metadata file for a catalog is not publication: the catalog still has to accept its pointer.
+
 ## Sessions and operations
 
 - **Each operation runs once.** A Spark Connect `ExecutePlan` with the ID of an operation the

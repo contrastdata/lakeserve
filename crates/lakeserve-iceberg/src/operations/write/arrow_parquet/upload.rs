@@ -21,6 +21,8 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 
+use crate::operations::write::uncommitted::UncommittedFiles;
+
 /// A part in flight when its upload is aborted may still land, and S3 then keeps the upload with
 /// the parts that landed: an aborted upload is aborted again after each of these.
 const ABORT_AGAIN_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(60)];
@@ -42,7 +44,7 @@ impl ObjectStore for AbortOnDropStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.0.put_opts(path, payload, options).await
+        UncommittedFiles::put(&self.0, path, payload, options).await
     }
 
     /// Starts an upload on a task of its own. A writer dropped while the store creates the upload
@@ -56,24 +58,25 @@ impl ObjectStore for AbortOnDropStore {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return Ok(Box::new(AbortOnDropUpload::new(
                 self.0.put_multipart_opts(path, options).await?,
+                Arc::clone(&self.0),
+                path.clone(),
             )));
         };
         let (created, receiver) = tokio::sync::oneshot::channel();
         let store = Arc::clone(&self.0);
         let path = path.clone();
         cleanup::process().spawn_on(&runtime, async move {
-            let upload = store.put_multipart_opts(&path, options).await;
-            if let Err(Ok(mut upload)) = created.send(upload)
-                && let Err(error) = upload.abort().await
-            {
-                log::warn!("Failed to abort Iceberg Parquet upload: {error}");
-            }
+            let upload = store
+                .put_multipart_opts(&path, options)
+                .await
+                .map(|upload| AbortOnDropUpload::new(upload, store, path));
+            let _ = created.send(upload);
         });
         let upload = receiver.await.map_err(|_| object_store::Error::Generic {
             store: "Iceberg Parquet upload",
             source: std::io::Error::other("the upload's creation was cancelled").into(),
         })??;
-        Ok(Box::new(AbortOnDropUpload::new(upload)))
+        Ok(Box::new(upload))
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
@@ -108,11 +111,16 @@ impl ObjectStore for AbortOnDropStore {
 /// An upload that is aborted once dropped, unless it completed. Its aborts run as the cleanups it
 /// holds, the process's unless a test gives others, which a server that stops waits for.
 #[derive(Debug)]
-struct AbortOnDropUpload(Option<Box<dyn MultipartUpload>>, &'static Cleanups);
+struct AbortOnDropUpload(
+    Option<Box<dyn MultipartUpload>>,
+    &'static Cleanups,
+    Arc<dyn ObjectStore>,
+    Path,
+);
 
 impl AbortOnDropUpload {
-    fn new(upload: Box<dyn MultipartUpload>) -> Self {
-        Self(Some(upload), cleanup::process())
+    fn new(upload: Box<dyn MultipartUpload>, store: Arc<dyn ObjectStore>, path: Path) -> Self {
+        Self(Some(upload), cleanup::process(), store, path)
     }
 
     fn upload(&mut self) -> object_store::Result<&mut Box<dyn MultipartUpload>> {
@@ -133,9 +141,13 @@ impl MultipartUpload for AbortOnDropUpload {
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        let result = self.upload()?.complete().await?;
-        self.0 = None;
-        Ok(result)
+        let mut pending = Self(self.0.take(), self.1, self.2.clone(), self.3.clone());
+        UncommittedFiles::finish_upload(&self.2, &self.3, async move {
+            let result = pending.upload()?.complete().await?;
+            drop(pending.0.take());
+            Ok(result)
+        })
+        .await
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
@@ -186,6 +198,45 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    #[expect(clippy::unwrap_used)]
+    async fn cancelling_a_put_cleans_the_file_even_if_the_io_runtime_finishes_it_later() {
+        use datafusion::execution::object_store::ObjectStoreRegistry;
+        use lakeserve_common::runtime::RuntimeHandle;
+        use lakeserve_common::storage_credentials::scoped_scheme;
+        use lakeserve_object_store::DynamicObjectStoreRegistry;
+        use object_store::ObjectStoreExt;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let runtime = tokio::runtime::Handle::current();
+        let registry = DynamicObjectStoreRegistry::new(
+            RuntimeHandle::new(runtime.clone(), runtime),
+            Default::default(),
+        );
+        let url = url::Url::parse(&format!("{}://bucket/", scoped_scheme("s3", 7))).unwrap();
+        registry.register_store(
+            &url,
+            Arc::new(ThrottledStore::new(
+                Arc::clone(&memory),
+                ThrottleConfig {
+                    wait_put_per_call: Duration::from_secs(120),
+                    ..Default::default()
+                },
+            )),
+        );
+        let output = AbortOnDropStore(registry.get_store(&url).unwrap());
+        let path = Path::from("data/slow.parquet");
+        let mut write = Box::pin(output.put(&path, PutPayload::from_static(b"data")));
+        assert!(futures::poll!(&mut write).is_pending());
+        drop(write);
+        tokio::time::sleep(Duration::from_secs(121)).await;
+        assert!(matches!(
+            memory.head(&path).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+    }
+
     /// An upload that counts its aborts.
     #[derive(Debug)]
     struct Counted(Arc<AtomicUsize>);
@@ -213,11 +264,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_aborted_upload_is_aborted_again_for_parts_that_land_late() {
         let dropped = Arc::new(AtomicUsize::new(0));
-        drop(AbortOnDropUpload::new(Box::new(Counted(Arc::clone(
-            &dropped,
-        )))));
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        drop(AbortOnDropUpload::new(
+            Box::new(Counted(Arc::clone(&dropped))),
+            Arc::clone(&store),
+            Path::from("dropped"),
+        ));
         let aborts = Arc::new(AtomicUsize::new(0));
-        let mut aborted = AbortOnDropUpload::new(Box::new(Counted(Arc::clone(&aborts))));
+        let mut aborted = AbortOnDropUpload::new(
+            Box::new(Counted(Arc::clone(&aborts))),
+            store,
+            Path::from("aborted"),
+        );
         assert!(aborted.abort().await.is_ok());
         assert_eq!(aborts.load(Ordering::Relaxed), 1);
         tokio::time::sleep(ABORT_AGAIN_AFTER[0] + Duration::from_millis(1)).await;
@@ -236,6 +294,8 @@ mod tests {
         drop(AbortOnDropUpload(
             Some(Box::new(Counted(Arc::clone(&aborts)))),
             cleanups,
+            Arc::new(object_store::memory::InMemory::new()),
+            Path::from("dropped"),
         ));
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(aborts.load(Ordering::Relaxed), 1);

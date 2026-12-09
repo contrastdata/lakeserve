@@ -414,7 +414,7 @@ Lakeserve deletes files only in these cases, and when it drops a table in an
 - With `write.metadata.delete-after-commit.enabled`, a commit deletes the metadata files it drops
   from the metadata log.
 - `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` delete superseded statistics files.
-  If the new file's commit fails, it stays as an orphan.
+  Cancellation before publication removes the new file; an unknown commit outcome keeps it.
 - `DROP TABLE ... PURGE` drops the table from the catalog, then deletes every file its metadata
   versions reach (data, delete, manifest, manifest list, statistics and metadata files). A table
   with `gc.enabled=false` is not dropped.

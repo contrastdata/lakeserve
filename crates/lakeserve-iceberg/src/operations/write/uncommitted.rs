@@ -18,8 +18,8 @@ use std::time::Duration;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::StreamExt;
 use lakeserve_object_store::cleanup::{self, Cleanups};
-use object_store::ObjectStore;
 use object_store::path::Path;
+use object_store::{ObjectStore, PutOptions, PutPayload, PutResult};
 
 use crate::io::StoreContext;
 use crate::spec::DataFile;
@@ -34,6 +34,7 @@ const DELETE_AGAIN_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::fro
 /// tasks of a failed write. A file that was never completed is not there to delete.
 pub struct UncommittedFiles {
     files: Vec<(Arc<dyn ObjectStore>, Path)>,
+    pub(crate) submitted: bool,
     /// Where the deletes run: the process's, which a server that stops waits for.
     cleanups: &'static Cleanups,
 }
@@ -42,12 +43,96 @@ impl Default for UncommittedFiles {
     fn default() -> Self {
         Self {
             files: Vec::new(),
+            submitted: false,
             cleanups: cleanup::process(),
         }
     }
 }
 
 impl UncommittedFiles {
+    pub(crate) fn checkpoint(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) async fn discard_after(&mut self, checkpoint: usize) {
+        Self {
+            files: self.files.split_off(checkpoint),
+            ..Default::default()
+        }
+        .delete()
+        .await;
+    }
+
+    pub(crate) async fn put(
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        bytes: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let target = Arc::clone(store);
+        let key = path.clone();
+        Self::finish_upload(store, path, async move {
+            target.put_opts(&key, bytes, options).await
+        })
+        .await
+    }
+
+    pub(crate) async fn create(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+        path: Path,
+        bytes: PutPayload,
+    ) -> object_store::Result<()> {
+        let result = Self::put(
+            store,
+            &path,
+            bytes,
+            PutOptions {
+                mode: object_store::PutMode::Create,
+                ..Default::default()
+            },
+        )
+        .await;
+        if !matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
+            self.push(store, path);
+        }
+        result.map(|_| ())
+    }
+
+    pub(crate) async fn finish_upload(
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        write: impl Future<Output = object_store::Result<PutResult>> + Send + 'static,
+    ) -> object_store::Result<PutResult> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return write.await;
+        };
+        let mut ownership = Self::default();
+        ownership.push(store, path.clone());
+        let (sent, received) = tokio::sync::oneshot::channel();
+        cleanup::process().spawn_on(&runtime, async move {
+            let result = write.await;
+            if matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
+                ownership.hand_on();
+            }
+            let _ = sent.send((result, ownership));
+        });
+        let (result, mut ownership) =
+            received
+                .await
+                .map_err(|error| object_store::Error::Generic {
+                    store: "Iceberg upload",
+                    source: Box::new(error),
+                })?;
+        ownership.hand_on();
+        result
+    }
+
+    pub(crate) async fn delete(mut self) {
+        delete(&self.files).await;
+        self.hand_on();
+    }
+
     pub(crate) fn push(&mut self, store: &Arc<dyn ObjectStore>, path: Path) {
         self.files.push((Arc::clone(store), path));
     }
@@ -94,7 +179,7 @@ impl UncommittedFiles {
 
 impl Drop for UncommittedFiles {
     fn drop(&mut self) {
-        if self.files.is_empty() {
+        if self.submitted || self.files.is_empty() {
             return;
         }
         let files = std::mem::take(&mut self.files);
@@ -220,6 +305,7 @@ mod tests {
         let mut files = UncommittedFiles {
             files: Vec::new(),
             cleanups,
+            submitted: false,
         };
         files.push(&store, late.clone());
         let dropped = tokio::time::Instant::now();

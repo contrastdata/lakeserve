@@ -26,6 +26,10 @@ pub(crate) enum CatalogCommitOutcome {
     Conflict,
 }
 
+pub(crate) fn definitely_rejected(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(cause) if matches!(cause.downcast_ref::<CatalogError>(), Some(CatalogError::CommitRejected(_))))
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct CatalogCommittedTable {
     metadata_location: Option<String>,
@@ -188,6 +192,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         requirements: Vec<TableRequirement>,
         updates: Vec<TableUpdate>,
         expected_local_metadata_location: Option<String>,
+        submitting: impl FnOnce(),
     ) -> Result<CatalogCommitOutcome> {
         let manager = self.context.extension::<CatalogManager>()?;
         let requirements = requirements
@@ -200,6 +205,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             .map(serde_json::to_value)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(external_error)?;
+        submitting();
         match manager
             .commit_lakehouse_table(
                 self.catalog_table,

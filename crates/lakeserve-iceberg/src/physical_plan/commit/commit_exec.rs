@@ -519,10 +519,20 @@ impl IcebergCommitExec {
         lakehouse_table: &LakehouseExecutionContext,
         requirements: Vec<TableRequirement>,
         updates: Vec<TableUpdate>,
+        statement: &mut CommitStatement,
     ) -> Result<CatalogCommitOutcome> {
-        IcebergCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
-            .commit(lakehouse_table, requirements, updates, None)
-            .await
+        let result = IcebergCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
+            .commit(lakehouse_table, requirements, updates, None, || {
+                statement.publication_started()
+            })
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(crate::catalog_support::commit::definitely_rejected)
+        {
+            statement.publication_did_not_happen();
+        }
+        result
     }
 
     async fn update_catalog_metadata_location(
@@ -616,13 +626,13 @@ impl IcebergCommitExec {
         } = staged;
         let creates_table = requirements.contains(&TableRequirement::NotExist);
         updates.extend(prepared.action_commit().updates().iter().cloned());
-        statement.publication_started();
         let outcome = Self::try_commit_to_catalog(
             context,
             lakehouse_table.catalog_table(),
             lakehouse_table,
             requirements,
             updates,
+            statement,
         )
         .await;
         let outcome = match outcome {
@@ -736,6 +746,7 @@ impl IcebergCommitExec {
         };
         let new_location = Self::table_metadata_location(table_url, &published.metadata_file)?;
         Self::remember_metadata(context, &new_location, &published.metadata_json);
+        statement.publication_started();
         let outcome = Self::update_catalog_metadata_location(
             context,
             catalog_table,
@@ -746,6 +757,7 @@ impl IcebergCommitExec {
         .await;
         match outcome {
             Ok(()) => {
+                statement.published(&published.metadata_file);
                 prepared.commit_succeeded(statement).await;
                 Ok(())
             }
@@ -1288,6 +1300,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         &new_metadata_location,
                         &bootstrap_result.metadata_json,
                     );
+                    statement.publication_started();
                     Self::update_catalog_metadata_location(
                         &context,
                         catalog_table,
@@ -1296,6 +1309,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         &new_metadata_location,
                     )
                     .await?;
+                    statement.committed(&bootstrap_result.kept).await;
                 } else if catalog_commit_mode.uses_catalog_commit() {
                     return Err(DataFusionError::Plan(
                         "missing Iceberg metadata for catalog-authoritative table".to_string(),
@@ -1597,13 +1611,13 @@ impl ExecutionPlan for IcebergCommitExec {
                                 ));
                             }
                         };
-                        statement.publication_started();
                         let catalog_outcome = match Self::try_commit_to_catalog(
                             &context,
                             catalog_table,
                             lakehouse_table,
                             requirements,
                             updates,
+                            &mut statement,
                         )
                         .await
                         {
@@ -1720,6 +1734,7 @@ impl ExecutionPlan for IcebergCommitExec {
                             &new_metadata_location,
                             &bootstrap_result.metadata_json,
                         );
+                        statement.publication_started();
                         match Self::update_catalog_metadata_location(
                             &context,
                             catalog_table,
@@ -1729,8 +1744,16 @@ impl ExecutionPlan for IcebergCommitExec {
                         )
                         .await
                         {
-                            Ok(()) => {}
+                            Ok(()) => statement.committed(&bootstrap_result.kept).await,
                             Err(error) if is_catalog_conflict(&error) => {
+                                match Self::commit_outcome(&context, catalog_table, &object_store, snapshot_id).await {
+                                    Some(true) => {
+                                        statement.keep_all();
+                                        return output_batch(commit_info.row_count, true, None);
+                                    }
+                                    None => return Err(commit_state_unknown_error("the metadata location update failed", Some(&error))),
+                                    Some(false) => statement.publication_did_not_happen(),
+                                }
                                 log::warn!("Iceberg metadata location update conflict: {error}");
                                 drop(turn);
                                 if !attempts.retry().await {
@@ -1886,13 +1909,13 @@ impl ExecutionPlan for IcebergCommitExec {
                             ));
                         }
                     };
-                    statement.publication_started();
                     let catalog_outcome = match Self::try_commit_to_catalog(
                         &context,
                         catalog_table,
                         lakehouse_table,
                         requirements,
                         updates,
+                        &mut statement,
                     )
                     .await
                     {
@@ -2001,7 +2024,9 @@ impl ExecutionPlan for IcebergCommitExec {
                         return Err(error);
                     }
                 };
-                statement.publication_started();
+                if catalog_metadata_update_table.is_none() {
+                    statement.publication_started();
+                }
                 match prepared_metadata.write(&store_ctx).await? {
                     MetadataWriteOutcome::Written => {}
                     MetadataWriteOutcome::Conflict => {
@@ -2019,6 +2044,8 @@ impl ExecutionPlan for IcebergCommitExec {
                     prepared_metadata.remember(&cache);
                 }
                 if let Some(catalog_table) = catalog_metadata_update_table {
+                    statement.created(metadata_location.to_owned());
+                    statement.publication_started();
                     match Self::update_catalog_metadata_location(
                         &context,
                         catalog_table,
@@ -2078,6 +2105,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         }
                         Err(error) => return Err(error),
                     }
+                    statement.published(metadata_location);
                 }
                 prepared_snapshot.commit_succeeded(&mut statement).await;
                 prepared_metadata.write_hint(&store_ctx).await;

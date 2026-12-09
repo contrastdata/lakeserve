@@ -505,6 +505,7 @@ async fn execute_expire(
         lakehouse_table,
         true,
         uuid,
+        Default::default(),
         |metadata| async move { call.prepare(ctx, table_url, &metadata).await },
     )
     .await?;

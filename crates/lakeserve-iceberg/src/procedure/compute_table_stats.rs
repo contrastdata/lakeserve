@@ -50,6 +50,7 @@ use crate::operations::statistics_file::{
     read_snapshot_sketches, snapshot_statistics_file, statistics_blobs, statistics_entry,
     statistics_file,
 };
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::catalog::TableUpdate;
 use crate::spec::{BlobMetadata, PrimitiveType, Snapshot, StatisticsFile, TableMetadata, Type};
 use crate::utils::external_error;
@@ -625,8 +626,9 @@ pub(crate) async fn commit_table_stats(
     let path =
         crate::utils::url_to_object_path(&url::Url::parse(&location).map_err(external_error)?)?;
     let file_size = puffin.len();
-    store
-        .put(&path, puffin.into())
+    let mut uploads = UncommittedFiles::default();
+    uploads
+        .create(&store, path, puffin.into())
         .await
         .map_err(external_error)?;
     let statistics = statistics_file(
@@ -645,6 +647,7 @@ pub(crate) async fn commit_table_stats(
         table.lakehouse_table(),
         false,
         snapshot.table_uuid,
+        uploads,
         |metadata| {
             let statistics = statistics.clone();
             async move {
@@ -680,10 +683,6 @@ pub(crate) async fn commit_table_stats(
         },
     )
     .await;
-    // The file stays when the commit fails: the error does not tell a commit that failed from
-    // one whose outcome is unknown and that may have landed, and deleting the file of a commit
-    // that landed would leave the table naming a file that is gone. An uncommitted file is an
-    // orphan, which Iceberg's `remove_orphan_files` deletes.
     let committed = committed?;
     forget_adopted_groups(snapshot);
     // The files of superseded statistics that no remaining entry lists.

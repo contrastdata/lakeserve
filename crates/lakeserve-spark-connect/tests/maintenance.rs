@@ -40,6 +40,50 @@ static TELEMETRY: Once = Once::new();
 /// The longest the service may take to do what a test waits for.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+async fn commit_gate(server: &Server) -> tokio::sync::OwnedMutexGuard<()> {
+    table_gate(server, server.dir.path()).await
+}
+
+async fn table_gate(server: &Server, root: &std::path::Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let ctx = server
+        .sessions
+        .get_or_create_session_context("gate".into(), "test".into())
+        .await
+        .unwrap();
+    let path = root.join("warehouse/default/t");
+    let url = lakeserve_iceberg::lake_source::IcebergLakeSource::parse_table_url(vec![
+        path.to_str().unwrap().into(),
+    ])
+    .await
+    .unwrap();
+    lakeserve_iceberg::operations::commit_retry::commit_turn(ctx.state().config(), url.as_str())
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repro_cancelled_stats_leaves_no_precommit_upload() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let gate = commit_gate(&server).await;
+    let service = server.service();
+    let count = || {
+        std::fs::read_dir(server.dir.path().join("warehouse/default/t/metadata"))
+            .unwrap()
+            .flatten()
+            .filter(|item| item.path().extension().is_some_and(|e| e == "stats"))
+            .count()
+    };
+    assert!(eventually(|| async { count() > 0 }).await);
+    service.cancel_running();
+    service.shutdown().await;
+    drop(gate);
+    assert!(!server.counts("t").await.statistics.present);
+    assert_eq!(count(), 0);
+}
+
 async fn pending_expiry(
     server: &Server,
 ) -> (Arc<MaintenanceService>, tokio::sync::OwnedMutexGuard<()>) {
