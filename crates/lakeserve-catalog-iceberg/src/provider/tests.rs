@@ -2242,6 +2242,33 @@ async fn staged_register_if_not_exists_tracks_the_register_response() {
 }
 
 #[tokio::test]
+async fn review_register_reports_an_ambiguous_response_as_unknown() {
+    let ctx = TestContext::new(None).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/namespaces/db1/register"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&ctx.server)
+        .await;
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    let mut options = simple_create_table_options();
+    options.properties.push((
+        METADATA_LOCATION_KEY.into(),
+        "s3://bucket/table/metadata/staged.metadata.json".into(),
+    ));
+    options.is_write_precondition = false;
+    options.publish_deadline = Some(PublishDeadline::start());
+    let error = ctx
+        .catalog
+        .create_table(&namespace, "table1", options)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CatalogError::CommitStateUnknown(_)),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn staged_register_can_be_cancelled_during_catalog_bootstrap() {
     let ctx = TestContext::new(None).await;
     let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();

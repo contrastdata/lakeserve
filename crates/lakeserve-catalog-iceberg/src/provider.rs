@@ -1551,9 +1551,15 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             let result = match result {
                 Ok(response) => response,
                 Err(error) => {
+                    if Self::commit_state_is_unknown(&error) {
+                        return Err(CatalogError::CommitStateUnknown(
+                            format!("registration of {table} may have succeeded: {error}").into(),
+                        ));
+                    }
                     let status = error.status().map(|status| status.as_u16());
                     if options.publish_deadline.is_some()
-                        && matches!(status, Some(400 | 401 | 403 | 404 | 409 | 419 | 422 | 429))
+                        && (Self::commit_definitely_rejected(&error)
+                            || matches!(status, Some(409 | 419)))
                     {
                         lakeserve_catalog::publication::preparing_retry();
                     }
