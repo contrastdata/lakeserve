@@ -36,6 +36,7 @@ use lakeserve_catalog::provider::{
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
     Namespace, TableCreationDefaults, TableGcGuard,
 };
+use lakeserve_catalog::publication;
 use lakeserve_catalog::utils::{quote_name_if_needed, quote_namespace_if_needed};
 use lakeserve_common_datafusion::catalog::managed::metadata_location_value;
 use lakeserve_common_datafusion::catalog::{
@@ -206,10 +207,10 @@ impl IcebergLocalCatalogProvider {
         write: impl Future<Output = CatalogResult<T>> + Send + 'static,
     ) -> CatalogResult<T> {
         let locks = self.publication_locks(table).await?;
-        tokio::spawn(async move {
+        tokio::spawn(publication::inheriting(async move {
             let _locks = locks;
             write.await
-        })
+        }))
         .await
         .map_err(|e| CatalogError::External(format!("warehouse write task failed: {e}")))?
     }
@@ -395,6 +396,7 @@ impl IcebergLocalCatalogProvider {
             deadline
                 .check()
                 .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
+            publication::submitting()?;
         }
         match file.write(&store_context).await {
             Ok(MetadataWriteOutcome::Written) => {}
@@ -923,6 +925,9 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         table: &str,
         mut options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        if options.publish_deadline.is_some() && !options.is_write_precondition {
+            publication::preparing();
+        }
         self.create_table_metadata_requirement(&options)?;
         let display = display_table(database, table);
         let table_url = self.table_url(database, table)?;
@@ -1132,6 +1137,9 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         table: &str,
         request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
+        if request.context.publish_deadline.is_some() {
+            publication::preparing();
+        }
         let LakehouseCommitRequest {
             context,
             format,

@@ -40,7 +40,7 @@ pub async fn track<T>(submitted: &mut bool, operation: impl Future<Output = T>) 
     ATTEMPT.scope(attempt, operation).await
 }
 
-pub(crate) fn inheriting<F: Future>(operation: F) -> impl Future<Output = F::Output> {
+pub fn inheriting<F: Future>(operation: F) -> impl Future<Output = F::Output> {
     let attempt = ATTEMPT.try_with(Arc::clone).ok();
     async move {
         match attempt {

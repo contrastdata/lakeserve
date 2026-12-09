@@ -526,6 +526,36 @@ fn catalog_with_shared_files(
 }
 
 #[tokio::test]
+async fn review_cancelled_local_commit_cannot_publish_after_its_uploads_are_reclaimed() {
+    let dir = TempDir::new().unwrap();
+    let mut writer = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&writer, &["db"]).await;
+    writer
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    writer.pause_publication = Some((true, Arc::clone(&barrier)));
+    let mut request = commit_request(vec![], set_property("k", "cancelled"));
+    request.context.publish_deadline = Some(PublishDeadline::start());
+    let mut submitted = false;
+    let mut write = Box::pin(lakeserve_catalog::publication::track(
+        &mut submitted,
+        writer.commit_lakehouse_table(&db, "t", request),
+    ));
+    tokio::select! {
+        _ = &mut write => unreachable!(),
+        _ = barrier.wait() => {}
+    }
+    drop(write);
+    barrier.wait().await;
+    let _lock = writer.lock_table_for_gc(&db, "t").await.unwrap();
+    assert!(!dir.path().join("db/t/metadata/v2.metadata.json").exists());
+    assert!(!submitted);
+}
+
+#[tokio::test]
 async fn gc_guard_stale_publication_paused_before_the_lock_is_refused() {
     use std::time::{SystemTime, UNIX_EPOCH};
 
