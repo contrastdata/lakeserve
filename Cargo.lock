@@ -4754,6 +4754,7 @@ version = "0.2.1"
 dependencies = [
  "async-trait",
  "datafusion",
+ "datafusion-spark",
  "futures",
  "hashbrown 0.17.1",
  "lakeserve-common",
