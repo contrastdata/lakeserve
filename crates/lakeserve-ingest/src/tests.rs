@@ -381,6 +381,41 @@ async fn rows_the_server_has_no_memory_for_are_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pressure_refresh_holds_and_releases_the_waiting_rows_reservation() {
+    struct Waiting;
+    #[async_trait]
+    impl Pressure for Waiting {
+        fn current(&self, _: &TableKey) -> InsertPressure {
+            InsertPressure::Reject {
+                retry_after: Duration::from_secs(1),
+            }
+        }
+        async fn refresh(&self, _: &TableKey) -> InsertPressure {
+            std::future::pending().await
+        }
+    }
+    let buffer = Buffer::new(
+        Fake::new(),
+        Box::new(Waiting),
+        Box::new(Unreserved),
+        options(),
+    );
+    let waiting = tokio::spawn({
+        let buffer = buffer.clone();
+        async move { buffer.insert(&key("t"), rows(100), 100).await }
+    });
+    settle().await;
+    assert_eq!(
+        buffer.stats().buffered_bytes,
+        rows(100)[0].get_array_memory_size()
+    );
+    waiting.abort();
+    let _ = waiting.await;
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn inserts_resume_after_an_external_compaction_relaxes_pressure() {
     struct Compacted;
     #[async_trait]

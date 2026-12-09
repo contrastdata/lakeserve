@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use arrow::array::RecordBatch;
 use tokio::sync::{Notify, oneshot};
@@ -58,8 +58,22 @@ struct Table<A: Append> {
 struct Statement<A: Append> {
     key: TableKey,
     batches: Vec<RecordBatch>,
-    bytes: usize,
+    reservation: Reservation<A>,
     answer: oneshot::Sender<Result<i64, Arc<A::Error>>>,
+}
+
+struct Reservation<A: Append> {
+    inner: Weak<Inner<A>>,
+    bytes: usize,
+}
+
+impl<A: Append> Drop for Reservation<A> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.memory.shrink(self.bytes);
+            inner.buffered.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -160,29 +174,27 @@ impl<A: Append> Buffer<A> {
         if inner.closing.is_cancelled() {
             return Err(InsertError::Closed);
         }
-        if matches!(inner.pressure.current(table), InsertPressure::Reject { .. }) {
-            self.check_direct_insert(table).await?;
-        }
         let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-        if !inner.reserve(bytes) {
+        let Some(reservation) = inner.reserve(bytes) else {
             inner.counters.refused.fetch_add(1, Ordering::Relaxed);
             return Err(InsertError::Busy {
                 retry_after: inner.options.retry_after,
                 reason: Busy::Memory,
             });
+        };
+        if matches!(inner.pressure.current(table), InsertPressure::Reject { .. }) {
+            self.check_direct_insert(table).await?;
         }
         let (answer, answered) = oneshot::channel();
         {
             let mut tables = lock(&inner.tables);
             let Some(buffer) = inner.table(&mut tables, table) else {
-                drop(tables);
-                inner.release(bytes);
                 return Err(InsertError::Closed);
             };
             lock(&buffer.pending).push(Statement {
                 key: table.clone(),
                 batches,
-                bytes,
+                reservation,
                 answer,
             });
             buffer.arrived.notify_one();
@@ -250,7 +262,7 @@ impl<A: Append> Inner<A> {
         Some(table)
     }
 
-    fn reserve(&self, bytes: usize) -> bool {
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<Reservation<A>> {
         let max = self.options.max_size;
         let fits = self
             .buffered
@@ -260,14 +272,12 @@ impl<A: Append> Inner<A> {
             .is_ok();
         if fits && !self.memory.try_grow(bytes) {
             self.buffered.fetch_sub(bytes, Ordering::AcqRel);
-            return false;
+            return None;
         }
-        fits
-    }
-
-    fn release(&self, bytes: usize) {
-        self.memory.shrink(bytes);
-        self.buffered.fetch_sub(bytes, Ordering::AcqRel);
+        fits.then(|| Reservation {
+            inner: Arc::downgrade(self),
+            bytes,
+        })
     }
 
     /// Commits the rows of `table` as they arrive, one commit at a time, until the table has
@@ -312,7 +322,10 @@ impl<A: Append> Inner<A> {
     }
 
     fn waiting_bytes(&self, table: &Table<A>) -> usize {
-        lock(&table.pending).iter().map(|s| s.bytes).sum()
+        lock(&table.pending)
+            .iter()
+            .map(|s| s.reservation.bytes)
+            .sum()
     }
 
     /// Waits until `table` has rows: `None` once it is to stop, having been idle or with the
@@ -344,33 +357,30 @@ impl<A: Append> Inner<A> {
         }
     }
 
-    async fn commit(&self, key: &TableKey, work: &Arc<Work>, statements: Vec<Statement<A>>) {
-        let bytes: usize = statements.iter().map(|s| s.bytes).sum();
+    async fn commit(&self, key: &TableKey, work: &Arc<Work>, mut statements: Vec<Statement<A>>) {
         let mut batches = Vec::new();
-        let mut answers = Vec::with_capacity(statements.len());
-        for statement in statements {
-            batches.extend(statement.batches);
-            answers.push(statement.answer);
+        for statement in &mut statements {
+            batches.append(&mut statement.batches);
         }
         let result = self
             .append
             .append(key, work, batches)
             .await
             .map_err(Arc::new);
-        self.release(bytes);
         match &result {
             Ok(_) => self.counters.commits.fetch_add(1, Ordering::Relaxed),
             Err(e) => {
                 log::warn!(
                     "a commit of {} buffered inserts into {} failed: {e}",
-                    answers.len(),
+                    statements.len(),
                     key
                 );
                 self.counters.failed_commits.fetch_add(1, Ordering::Relaxed)
             }
         };
-        for answer in answers {
-            let _ = answer.send(result.clone());
+        for statement in statements {
+            drop(statement.reservation);
+            let _ = statement.answer.send(result.clone());
         }
     }
 }
