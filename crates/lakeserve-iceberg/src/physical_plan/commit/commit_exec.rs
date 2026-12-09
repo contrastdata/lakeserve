@@ -734,7 +734,7 @@ impl IcebergCommitExec {
             statement,
         )
         .await?;
-        let published = match publish_staged_snapshot(
+        let published = publish_staged_snapshot(
             table_url,
             store_ctx,
             staged.metadata,
@@ -742,15 +742,7 @@ impl IcebergCommitExec {
             base.as_deref(),
             statement,
         )
-        .await
-        {
-            Ok(published) => published,
-            Err(error) => {
-                statement.publication_did_not_happen();
-                prepared.cleanup(statement).await;
-                return Err(error);
-            }
-        };
+        .await?;
         let new_location = Self::table_metadata_location(table_url, &published.metadata_file)?;
         Self::remember_metadata(context, &new_location, &published.metadata_json);
         let outcome = Self::update_catalog_metadata_location(
@@ -794,13 +786,6 @@ impl IcebergCommitExec {
                     }
                 }
                 statement.publication_did_not_happen();
-                let path = object_store::path::Path::from(published.metadata_file.as_str());
-                if let Err(delete) =
-                    object_store::ObjectStoreExt::delete(&store_ctx.prefixed, &path).await
-                {
-                    log::warn!("cannot remove unpublished metadata {path}: {delete}");
-                }
-                prepared.cleanup(statement).await;
                 if creates_table {
                     plan_err!("Iceberg table was created concurrently: {table_url}")
                 } else {
