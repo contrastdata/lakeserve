@@ -25,7 +25,9 @@ use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{ColumnarValue, Operator, ScalarFunctionArgs, ScalarUDF};
+use datafusion::logical_expr::{
+    ColumnarValue, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::parquet::file::metadata::PageIndexPolicy;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
@@ -51,8 +53,8 @@ use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
 /// the others, at least 24.
 pub const MAX_FILE_BITS: u32 = 40;
 
-/// The id of each row of a scan: the top `file_bits` bits of the Spark `xxhash64` of its file's
-/// name, then the row's index in the file.
+/// The id of each row of a scan: the top `file_bits` bits of its file's [`FileKey`], then the
+/// row's index in the file.
 ///
 /// The parts of a scan of the file each name it, and the index of a row is its position in the
 /// whole file, so that all of them compute the same id.
@@ -66,10 +68,10 @@ pub fn row_id_expr(file_bits: u32, config: &Arc<ConfigOptions>) -> Arc<dyn Physi
         Arc::clone(config),
     ));
     let hash = Arc::new(ScalarFunctionExpr::new(
-        "xxhash64",
-        Arc::new(ScalarUDF::from(SparkXxhash64::new())),
+        FileKey::NAME,
+        Arc::new(ScalarUDF::from(FileKey::new())),
         vec![file],
-        Arc::new(Field::new("xxhash64", DataType::Int64, false)),
+        Arc::new(Field::new(FileKey::NAME, DataType::Int64, false)),
         Arc::clone(config),
     ));
     let row = Arc::new(ScalarFunctionExpr::new(
@@ -85,6 +87,57 @@ pub fn row_id_expr(file_bits: u32, config: &Arc<ConfigOptions>) -> Arc<dyn Physi
         lit(file_mask(file_bits)),
     ));
     Arc::new(BinaryExpr::new(key, Operator::BitwiseOr, row))
+}
+
+/// The Spark `xxhash64` of a file's name, of which the top bits of a row id are its file's key.
+///
+/// A scan reads the name of its file as one value for all the rows of a batch, which it hashes
+/// once; Spark's function hashes only arrays of names.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct FileKey {
+    signature: Signature,
+}
+
+impl FileKey {
+    pub const NAME: &str = "lakeserve_file_key";
+
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+        }
+    }
+}
+
+impl Default for FileKey {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScalarUDFImpl for FileKey {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let hash = ScalarUDF::from(SparkXxhash64::new());
+        match args.args.as_slice() {
+            // Of one row, Spark's function returns one value.
+            [ColumnarValue::Scalar(_)] => hash.invoke_with_args(ScalarFunctionArgs {
+                number_rows: 1,
+                ..args
+            }),
+            _ => hash.invoke_with_args(args),
+        }
+    }
 }
 
 /// The bits of a row id that hold its file's key.
@@ -607,4 +660,40 @@ fn selection(mut indexes: Vec<i64>, count: u64) -> Result<RowSelection> {
         selectors.push(RowSelector::skip(count - next));
     }
     Ok(RowSelection::from(selectors))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use datafusion::common::ScalarValue;
+
+    use super::*;
+
+    #[test]
+    fn a_file_key_hashes_the_name_a_scan_reads_once_for_a_batch() {
+        let name = "s3://bucket/table/data/part-0.parquet";
+        let args = |value: ColumnarValue| ScalarFunctionArgs {
+            args: vec![value],
+            arg_fields: vec![Arc::new(Field::new("name", DataType::Utf8, true))],
+            number_rows: 3,
+            return_field: Arc::new(Field::new(FileKey::NAME, DataType::Int64, false)),
+            config_options: Arc::new(ConfigOptions::default()),
+        };
+        let key = ScalarUDF::from(FileKey::new());
+        let expected = file_hashes([name].into_iter()).unwrap()[0];
+        let scalar = key
+            .invoke_with_args(args(ColumnarValue::Scalar(ScalarValue::from(name))))
+            .unwrap()
+            .into_array(3)
+            .unwrap();
+        let names: ArrayRef = Arc::new(StringArray::from(vec![name; 3]));
+        let array = key
+            .invoke_with_args(args(ColumnarValue::Array(names)))
+            .unwrap()
+            .into_array(3)
+            .unwrap();
+        for keys in [scalar, array] {
+            assert_eq!(keys.as_primitive::<Int64Type>().values(), &[expected; 3]);
+        }
+    }
 }
