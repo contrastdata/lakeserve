@@ -30,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
+use self::cpu::CpuWatch;
 use self::grants::WorkerGrants;
 use self::task::run_task;
 use crate::error::fail_stream;
@@ -81,6 +82,8 @@ struct Worker {
     shared: bool,
     /// The memory grants of the coordinators' queries.
     grants: WorkerGrants,
+    /// How busy the CPU is, which every coordinator's reports read.
+    cpu: CpuWatch,
 }
 
 /// A query on this worker.
@@ -165,6 +168,7 @@ pub async fn run_worker_until(
         active: Arc::default(),
         shared: info.coordinators > 1,
         grants,
+        cpu: CpuWatch::start(),
     });
     // Coordinators share nothing but their workers: each places the work of its own queries.
     let coordinators = options.coordinators.iter().map(|coordinator| {

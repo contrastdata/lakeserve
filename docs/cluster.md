@@ -27,7 +27,15 @@ A stage whose scans are split between workers is placed when its query starts: e
 range goes to the worker that rendezvous hashing prefers for it, which caches it, within
 `lakeserve.distributed.fanout_load_bound` of the worker's share of the stage. Every worker reports
 to its coordinators, about once a second, how busy its CPU has been over the last two seconds or so,
-the host's or, under a cgroup quota, the quota's (`worker/cpu.rs`). With
+the host's or, under a cgroup quota, the quota's (`worker/cpu.rs`). Where the kernel counts how
+long runnable tasks wait for a CPU (`/proc/schedstat`), a worker also reports its CPU's demand: the
+busy share plus the tasks that waited, per core, as the load average counts them (under a quota,
+its own threads' waits, throttled ones too, per core of the quota). It is about the busy share until the CPU saturates
+and goes on beyond it, so that under load, with the median worker near saturation, a worker that
+another program keeps busy still leads it: Lakeserve's threads wait behind that program's. Other
+processes' waits count only as far as Lakeserve's threads wait alike, so that a niced or
+low-weight job, which yields to them, does not. Leads are of the demand when every worker reports
+one, and of the busy share otherwise. With
 `lakeserve.distributed.fanout_load_aware`, a worker whose CPU has stayed much busier than the
 workers' median sheds (`shedding.rs`): whatever keeps it busy, it takes three quarters, half or a
 quarter of its share, until its lead has stayed well below that for 10 seconds, longer if it sheds
