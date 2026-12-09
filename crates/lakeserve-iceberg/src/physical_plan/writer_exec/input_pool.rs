@@ -61,7 +61,7 @@ impl InputPool {
         &self,
         reservation: &MemoryReservation,
         additional: usize,
-        grow: impl FnOnce(&dyn MemoryPool) -> Result<()>,
+        grow: impl FnOnce(&dyn MemoryPool, &MemoryReservation, usize) -> Result<()>,
     ) -> Result<()> {
         let share = match input_limit(self.inner.as_ref()) {
             MemoryLimit::Finite(bytes) => bytes,
@@ -81,7 +81,7 @@ impl InputPool {
                     human_readable_size(share.saturating_sub(used))
                 )
             })?;
-        grow(self.inner.as_ref()).inspect_err(|_| {
+        grow(self.inner.as_ref(), reservation, additional).inspect_err(|_| {
             self.used.fetch_sub(additional, Ordering::Relaxed);
         })
     }
@@ -117,21 +117,15 @@ impl MemoryPool for InputPool {
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
-        self.try_grow_with(reservation, additional, |inner| {
-            inner.try_grow(reservation, additional)
-        })
+        self.try_grow_with(reservation, additional, MemoryPool::try_grow)
     }
 
     fn try_grow_ahead(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
-        self.try_grow_with(reservation, additional, |inner| {
-            inner.try_grow_ahead(reservation, additional)
-        })
+        self.try_grow_with(reservation, additional, MemoryPool::try_grow_ahead)
     }
 
     fn try_grow_optional(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
-        self.try_grow_with(reservation, additional, |inner| {
-            inner.try_grow_optional(reservation, additional)
-        })
+        self.try_grow_with(reservation, additional, MemoryPool::try_grow_optional)
     }
 
     fn backed(&self, reservation: &MemoryReservation, bytes: usize) {
