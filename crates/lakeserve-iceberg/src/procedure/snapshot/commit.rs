@@ -168,9 +168,9 @@ where
                     &store_context,
                     table_url,
                     &mut prepared.updates,
+                    &mut uploads,
                 )
-                .await?
-                .hand_on();
+                .await?;
             }
             let result = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .commit(
@@ -218,6 +218,9 @@ where
                                 ))
                             })?
                     {
+                        if require_exact_base {
+                            return plan_err!("Expiry may have committed on an unconfirmed predecessor; no files deleted");
+                        }
                         return Ok(CommittedOperation {
                             base,
                             output: prepared.output,
