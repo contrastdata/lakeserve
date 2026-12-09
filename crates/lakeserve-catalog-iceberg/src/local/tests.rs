@@ -501,11 +501,16 @@ async fn gc_guard_stale_publication_paused_before_the_lock_is_refused() {
 #[tokio::test]
 async fn gc_guard_waits_for_a_publication_even_if_its_caller_is_cancelled() {
     use lakeserve_catalog::manager::{CatalogManager, CatalogManagerOptions};
-    use lakeserve_catalog::provider::CachingCatalogProvider;
+    use lakeserve_catalog::provider::{CachingCatalogProvider, RuntimeAwareCatalogProvider};
 
     let dir = TempDir::new().unwrap();
     let mut writer = catalog(&dir);
-    let reader = CachingCatalogProvider::new(Arc::new(catalog(&dir)), Default::default(), None);
+    let reader = RuntimeAwareCatalogProvider::try_new(
+        || Ok(catalog(&dir)),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let reader = CachingCatalogProvider::new(Arc::new(reader), Default::default(), None);
     let manager = CatalogManager::try_new(CatalogManagerOptions {
         catalogs: HashMap::from([("local".into(), Arc::new(reader) as Arc<dyn CatalogProvider>)]),
         default_catalog: "local".into(),

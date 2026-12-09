@@ -9,7 +9,7 @@ use tokio::runtime::Handle;
 use super::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, TableCreationDefaults,
+    Namespace, TableCreationDefaults, TableGcGuard,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -157,6 +157,20 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
 
     fn purges_dropped_tables(&self) -> bool {
         self.inner.purges_dropped_tables()
+    }
+
+    async fn lock_table_for_gc(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Option<TableGcGuard>> {
+        let inner = self.inner.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        self.run("lock_table_for_gc", async move {
+            inner.lock_table_for_gc(&database, &table).await
+        })
+        .await
     }
 
     async fn resolve_lakehouse_table(
