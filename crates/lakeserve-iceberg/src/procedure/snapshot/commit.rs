@@ -147,7 +147,7 @@ where
                 .create(&store_context.prefixed, path, bytes.clone().into())
                 .await?;
         }
-        let mut use_metadata_location_fallback = commit_mode.uses_metadata_location_update();
+        let use_metadata_location_fallback = commit_mode.uses_metadata_location_update();
         if commit_mode.uses_catalog_commit() {
             let table = catalog_table.as_ref().ok_or_else(|| {
                 DataFusionError::Internal(
@@ -187,10 +187,9 @@ where
                     &mut uploads.submitted,
                 )
                 .await;
-            if matches!(result, Ok(CatalogCommitOutcome::NotSupported))
-                || result
-                    .as_ref()
-                    .is_err_and(crate::catalog_support::commit::definitely_rejected)
+            if result
+                .as_ref()
+                .is_err_and(crate::catalog_support::commit::definitely_rejected)
             {
                 uploads.submitted = false;
             }
@@ -241,20 +240,13 @@ where
                     }
                     return Err(procedure_commit_conflict());
                 }
-                CatalogCommitOutcome::NotSupported
-                    if matches!(
-                        commit_mode,
-                        IcebergCatalogCommitMode::CompatibilityCatalogCommit
-                    ) =>
-                {
-                    uploads.submitted = false;
-                    use_metadata_location_fallback = true;
-                }
                 CatalogCommitOutcome::NotSupported => {
                     uploads.submitted = false;
-                    return plan_err!(
-                        "Iceberg catalog commit is not supported by the resolved catalog authority"
-                    );
+                    if commit_mode != IcebergCatalogCommitMode::CompatibilityCatalogCommit {
+                        return plan_err!(
+                            "Iceberg catalog commit is not supported by the resolved catalog authority"
+                        );
+                    }
                 }
             }
         }
