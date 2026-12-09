@@ -662,6 +662,10 @@ async fn requirements_are_checked_against_the_current_version() {
 
 #[tokio::test]
 async fn namespaces_and_tables_are_directories() {
+    assert_eq!(
+        table_lock_name(std::path::Path::new("A/T")),
+        table_lock_name(std::path::Path::new("a/t"))
+    );
     let dir = TempDir::new().unwrap();
     let catalog = catalog(&dir);
     assert!(catalog.list_databases(None).await.unwrap().is_empty());

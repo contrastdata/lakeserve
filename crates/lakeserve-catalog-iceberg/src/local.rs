@@ -1270,7 +1270,7 @@ fn table_lock_name(relative: &std::path::Path) -> String {
         .as_encoded_bytes()
         .iter()
         .fold(0xcbf29ce484222325u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+            (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x100000001b3)
         });
     format!(".lakeserve-table-{hash:016x}.lock")
 }
