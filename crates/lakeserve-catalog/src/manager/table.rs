@@ -17,7 +17,7 @@ use crate::manager::CatalogManager;
 use crate::manager::pins::PinnedTable;
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
-    DropTableOptions, Namespace, TableCreationDefaults,
+    DropTableOptions, Namespace, TableCreationDefaults, TableGcGuard,
 };
 use crate::utils::match_pattern;
 
@@ -213,6 +213,15 @@ impl CatalogManager {
         Ok(provider.table_creation_defaults())
     }
 
+    pub fn has_lakehouse_capability<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        capability: crate::lakehouse::LakehouseCapability,
+    ) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.lakehouse_capabilities().contains(&capability))
+    }
+
     pub fn purges_dropped_tables<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<bool> {
         let (provider, _, _) = self.resolve_object(table)?;
         Ok(provider.purges_dropped_tables())
@@ -230,6 +239,11 @@ impl CatalogManager {
     ) -> CatalogResult<TableStatus> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider.get_table_for_commit(&database, &table).await
+    }
+
+    pub async fn lock_table_for_gc(&self, table: &[String]) -> CatalogResult<Option<TableGcGuard>> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider.lock_table_for_gc(&database, &table).await
     }
 
     /// Resolves a table reference using `catalog` when no registered catalog is named.

@@ -115,18 +115,31 @@ impl MetadataFileCommit {
     /// therefore this commit's own when it holds this commit's bytes, and another writer's
     /// otherwise.
     pub async fn write(&self, store: &StoreContext) -> Result<MetadataWriteOutcome> {
-        match store
-            .prefixed
-            .put_opts(
-                &self.path,
-                self.bytes.clone().into(),
-                object_store::PutOptions {
-                    mode: object_store::PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
+        use crate::operations::write::uncommitted::UncommittedFiles;
+        let mut upload = UncommittedFiles::default();
+        let result = if matches!(self.style, MetadataFileStyle::Unique) {
+            upload
+                .create(
+                    &store.prefixed,
+                    self.path.clone(),
+                    self.bytes.clone().into(),
+                )
+                .await
+        } else {
+            store
+                .prefixed
+                .put_opts(
+                    &self.path,
+                    self.bytes.clone().into(),
+                    object_store::PutOptions {
+                        mode: object_store::PutMode::Create,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+        };
+        match result {
             Ok(_) => {}
             Err(object_store::Error::AlreadyExists { .. }) => match self.found(store).await {
                 Ok(Found::Ours) => log::warn!(
@@ -145,7 +158,10 @@ impl MetadataFileCommit {
                     "Iceberg metadata file {} was written although writing it failed: {error}",
                     self.path
                 ),
-                Ok(Found::Others) => return Ok(MetadataWriteOutcome::Conflict),
+                Ok(Found::Others) => {
+                    upload.hand_on();
+                    return Ok(MetadataWriteOutcome::Conflict);
+                }
                 Ok(Found::Absent) | Err(_) => return Err(self.failed(error.to_string())),
             },
         }
@@ -165,6 +181,7 @@ impl MetadataFileCommit {
                 return Ok(MetadataWriteOutcome::Conflict);
             }
         }
+        upload.hand_on();
         Ok(MetadataWriteOutcome::Written)
     }
 

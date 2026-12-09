@@ -6,7 +6,7 @@ pub use lakeserve_common::spec::{ColumnChange, CreateTableMode};
 pub use lakeserve_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use lakeserve_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    TemporaryViewSource,
+    PublishDeadline, TemporaryViewSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +87,8 @@ pub struct CreateTableOptions {
     pub is_external: bool,
     #[serde(default)]
     pub is_write_precondition: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_deadline: Option<PublishDeadline>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -217,6 +219,10 @@ pub enum AlterTableOptions {
     SetTableProperties {
         properties: Vec<(String, String)>,
     },
+    PublishMetadataLocation {
+        properties: Vec<(String, String)>,
+        publish_deadline: PublishDeadline,
+    },
     UnsetTableProperties {
         keys: Vec<String>,
         if_exists: bool,
@@ -231,6 +237,17 @@ pub enum AlterTableOptions {
         name: Vec<String>,
         default: Option<String>,
     },
+}
+
+impl AlterTableOptions {
+    pub fn publish_deadline(&self) -> Option<PublishDeadline> {
+        match self {
+            Self::PublishMetadataLocation {
+                publish_deadline, ..
+            } => Some(*publish_deadline),
+            _ => None,
+        }
+    }
 }
 
 impl From<&AlterTableOptions> for lakeserve_source::lakesource::LakeSourceAlterTableOperation {
@@ -289,7 +306,8 @@ impl From<&AlterTableOptions> for lakeserve_source::lakesource::LakeSourceAlterT
                 changes: changes.clone(),
                 case_sensitive: *case_sensitive,
             },
-            AlterTableOptions::SetTableProperties { properties } => {
+            AlterTableOptions::SetTableProperties { properties }
+            | AlterTableOptions::PublishMetadataLocation { properties, .. } => {
                 LakeSourceAlterTableOperation::SetTableProperties {
                     changes: properties
                         .iter()

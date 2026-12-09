@@ -1,4 +1,3 @@
-use datafusion::execution::context::TaskContext;
 use datafusion_common::{DataFusionError, Result};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
@@ -11,15 +10,6 @@ use crate::physical_plan::write_location;
 use crate::spec::DataFile;
 use crate::spec::types::values::Literal;
 use crate::utils::external_error;
-
-pub(crate) fn store_context(context: &TaskContext, location_url: &Url) -> Result<StoreContext> {
-    let object_store = context
-        .runtime_env()
-        .object_store_registry
-        .get_store(location_url)
-        .map_err(external_error)?;
-    StoreContext::new(object_store, location_url)
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct IcebergDeleteWriterConfig {

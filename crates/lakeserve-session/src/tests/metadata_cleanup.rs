@@ -3,6 +3,8 @@
 //! planning and their commit: the metadata file a statement started from is gone by then, and
 //! the statement retries or conflicts as it would without the clean-up.
 
+mod standalone_create;
+
 use datafusion::prelude::DataFrame;
 use lakeserve_plan::config::PlanConfig;
 

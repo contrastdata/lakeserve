@@ -199,12 +199,7 @@ impl TableFiles {
             return plan_err!("An Iceberg file has an empty location");
         }
         let scanned = self.store.resolve_to_absolute_path(raw)?;
-        let (store, path) = self.store.resolve(raw)?;
-        let read = if Arc::ptr_eq(store, &self.store.prefixed) {
-            Path::from(format!("{}/{path}", self.store.prefix_path))
-        } else {
-            path
-        };
+        let read = self.store.metadata_object_path(raw)?;
         Ok(if read == scanned {
             vec![read]
         } else {
@@ -219,13 +214,23 @@ impl TableFiles {
         snapshots: &[&Snapshot],
         missing: Missing,
     ) -> Result<Vec<SnapshotManifests>> {
+        self.snapshot_manifests_at(snapshots, missing, str::to_owned)
+            .await
+    }
+
+    pub(super) async fn snapshot_manifests_at(
+        &self,
+        snapshots: &[&Snapshot],
+        missing: Missing,
+        at: impl Fn(&str) -> String,
+    ) -> Result<Vec<SnapshotManifests>> {
         let mut seen = HashSet::new();
         let snapshots = snapshots
             .iter()
             .filter(|snapshot| seen.insert((snapshot.manifest_list(), snapshot.manifests())))
             .map(|snapshot| {
                 let inline = snapshot.manifests().unwrap_or_default().to_vec();
-                (snapshot.manifest_list().to_string(), inline)
+                (at(snapshot.manifest_list()), inline)
             })
             .collect::<Vec<_>>();
         futures::stream::iter(snapshots)

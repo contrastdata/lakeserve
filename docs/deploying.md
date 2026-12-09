@@ -156,14 +156,16 @@ server. systemd's default of 90 is enough. Docker's 10 is not: use `docker stop 
 ### Table maintenance and leftover files
 
 Lakeserve compacts data files and expires snapshots when the `rewrite_data_files` and
-`expire_snapshots` procedures are called. It does not run them by itself, and answers
-`rewrite_manifests`, `rewrite_position_delete_files` and `remove_orphan_files` with an error: run
-those with Spark or the catalog's table optimizers, such as AWS Glue's and S3 Tables'. See
+`expire_snapshots` procedures are called, or as [background maintenance](maintenance.md).
+Run `rewrite_manifests` and `rewrite_position_delete_files` with Spark or the catalog's
+table optimizers, such as AWS Glue's and S3 Tables'. See
 [maintenance](iceberg.md#maintenance-and-file-deletion).
 
 A write that fails, is interrupted or is stopped by SIGTERM deletes its files and aborts its
-uploads. A server that is killed or runs out of memory leaves them. Orphan-file removal deletes
-the files. For the uploads, add a bucket lifecycle rule that aborts incomplete multipart uploads
+uploads. A server that is killed or runs out of memory may leave them. Use
+[`remove_orphan_files`](iceberg.md#remove_orphan_files) to reclaim old uploads in a local
+warehouse or list candidates on Glue and REST. Remote deletion requires explicit opt-in and
+a catalog-enforced bound on publication. For the uploads, add a bucket lifecycle rule that aborts incomplete multipart uploads
 (`AbortIncompleteMultipartUpload`) after more days than any write takes, 7 for example. Azure
 discards uncommitted blocks after 7 days on its own.
 

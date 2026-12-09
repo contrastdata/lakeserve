@@ -195,6 +195,29 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RemoveOrphanFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("older_than", timestamp),
+                    LakeProcedureParameter::optional("location", string),
+                    LakeProcedureParameter::optional("dry_run", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional(
+                        "equal_schemes",
+                        LakeProcedureDataType::StringMap,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "equal_authorities",
+                        LakeProcedureDataType::StringMap,
+                    ),
+                    LakeProcedureParameter::optional("prefix_mismatch_mode", string),
+                ],
+                vec![LakeProcedureField::new(
+                    "orphan_file_location",
+                    string,
+                    false,
+                )],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::ExpireSnapshots => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -246,7 +269,7 @@ impl IcebergProcedureType {
     const fn maintains_tables(self) -> bool {
         matches!(
             self,
-            Self::RewriteManifests | Self::RemoveOrphanFiles | Self::RewritePositionDeleteFiles
+            Self::RewriteManifests | Self::RewritePositionDeleteFiles
         )
     }
 

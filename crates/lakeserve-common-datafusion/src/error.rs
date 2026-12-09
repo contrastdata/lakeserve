@@ -59,7 +59,7 @@ impl UnavailableError {
 
     /// The [`UnavailableError`] that caused `error`, if one did.
     pub fn of(error: &DataFusionError) -> Option<&Self> {
-        match error.find_root() {
+        match CommonErrorCause::retryable_root(error)? {
             DataFusionError::External(e) => e.downcast_ref::<UnavailableError>(),
             _ => None,
         }
@@ -141,6 +141,10 @@ impl CommonErrorCause {
         !matches!(self, Self::CommitStateUnknown(_))
     }
 
+    pub fn retryable_root(error: &DataFusionError) -> Option<&DataFusionError> {
+        Self::new(error).is_retryable().then(|| error.find_root())
+    }
+
     fn build(
         error: &(dyn std::error::Error + 'static),
         seen: &mut HashSet<*const dyn std::error::Error>,
@@ -196,7 +200,7 @@ impl CommonErrorCause {
                 DataFusionError::ExecutionJoin(e) => Self::Execution(e.to_string()),
                 DataFusionError::ResourcesExhausted(x) => Self::Execution(x.clone()),
                 DataFusionError::External(e) => Self::build(e.as_ref(), seen),
-                DataFusionError::Context(_, e) => Self::build(e, seen),
+                DataFusionError::Context(_, e) => Self::build(e.as_ref(), seen),
                 DataFusionError::Substrait(x) => Self::Unknown(x.clone()),
                 DataFusionError::Diagnostic(_, e) => Self::build(e.as_ref(), seen),
                 DataFusionError::Collection(errors) => {
@@ -245,6 +249,25 @@ impl CommonErrorCause {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_preserves_a_nonretryable_commit_in_a_collection() {
+        let conflict =
+            DataFusionError::External(Box::new(CommitValidationError("conflict".into())));
+        let unknown =
+            DataFusionError::External(Box::new(CommitStateUnknownError("timeout".into())));
+        let collection = DataFusionError::Collection(vec![conflict, unknown]);
+        for cause in [
+            CommonErrorCause::new(&collection),
+            CommonErrorCause::new(&collection.context("procedure")),
+        ] {
+            assert!(
+                matches!(cause, CommonErrorCause::CommitStateUnknown(_)),
+                "{cause:?}"
+            );
+            assert!(!cause.is_retryable());
+        }
+    }
 
     #[test]
     fn arrow_errors_in_datafusion_errors_keep_their_cause() {

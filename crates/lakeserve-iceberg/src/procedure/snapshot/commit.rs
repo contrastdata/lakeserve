@@ -3,7 +3,11 @@ use std::future::Future;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
-use object_store::ObjectStoreExt;
+use lakeserve_catalog::error::CatalogError;
+use lakeserve_catalog::lakehouse::LakehouseCapability;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, PublishDeadline};
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
 use crate::catalog_support::commit::{
@@ -21,7 +25,8 @@ use crate::operations::metadata_commit::{
     apply_snapshot_updates, delete_removed_metadata_files,
 };
 use crate::operations::purge::is_not_found;
-use crate::spec::TableMetadata;
+use crate::operations::write::uncommitted::UncommittedFiles;
+use crate::spec::{TableMetadata, TableUpdate};
 use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
@@ -43,7 +48,7 @@ pub(crate) async fn commit_snapshot_operation(
     ctx: &TaskContext,
     table_url: &url::Url,
     table_properties: &[(String, String)],
-    lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
     operation: SnapshotOperation,
     output_schema: datafusion::arrow::datatypes::SchemaRef,
 ) -> Result<RecordBatch> {
@@ -54,6 +59,7 @@ pub(crate) async fn commit_snapshot_operation(
         lakehouse_table,
         false,
         None,
+        (PublishDeadline::start(), UncommittedFiles::default()),
         |metadata| std::future::ready(operation.prepare(&metadata, output_schema.clone())),
     )
     .await?;
@@ -66,15 +72,19 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     ctx: &TaskContext,
     table_url: &url::Url,
     table_properties: &[(String, String)],
-    lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
-    require_exact_local_base: bool,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    require_exact_base: bool,
     expected_uuid: Option<uuid::Uuid>,
+    (deadline, mut uploads): (PublishDeadline, UncommittedFiles),
     mut prepare: F,
 ) -> Result<CommittedOperation<T>>
 where
     F: FnMut(TableMetadata) -> Fut,
     Fut: Future<Output = Result<PreparedSnapshotOperation<T>>>,
 {
+    let deadline = lakehouse_table
+        .and_then(|table| table.publish_deadline)
+        .map_or(deadline, |existing| existing.min(deadline));
     let object_store = ctx
         .runtime_env()
         .object_store_registry
@@ -121,7 +131,7 @@ where
         };
         let base = TableMetadata::from_json(&bytes).map_err(external_error)?;
         crate::catalog_tables::check_base(ctx, &base, expected_uuid)?;
-        let prepared = prepare(base.clone()).await?;
+        let mut prepared = prepare(base.clone()).await?;
         if !prepared.changed {
             return Ok(CommittedOperation {
                 base,
@@ -130,21 +140,14 @@ where
         }
 
         let requirements = catalog_requirements(&base, &prepared.requirements, &[]);
-        let updates = prepared.updates.clone();
+        let checkpoint = uploads.checkpoint();
         for (path, bytes) in &prepared.manifests {
-            store_context
-                .prefixed
-                .put_opts(
-                    &object_store::path::Path::from(path.as_str()),
-                    bytes.clone().into(),
-                    object_store::PutOptions {
-                        mode: object_store::PutMode::Create,
-                        ..Default::default()
-                    },
-                )
+            let path = object_store::path::Path::from(path.as_str());
+            uploads
+                .create(&store_context.prefixed, path, bytes.clone().into())
                 .await?;
         }
-        let mut use_metadata_location_fallback = commit_mode.uses_metadata_location_update();
+        let use_metadata_location_fallback = commit_mode.uses_metadata_location_update();
         if commit_mode.uses_catalog_commit() {
             let table = catalog_table.as_ref().ok_or_else(|| {
                 DataFusionError::Internal(
@@ -156,43 +159,94 @@ where
                     "missing lakehouse context for Iceberg procedure commit".to_string(),
                 )
             })?;
-            match IcebergCatalogCommitCoordinator::new(ctx, table)
+            if require_exact_base
+                && prepared
+                    .updates
+                    .iter()
+                    .any(|update| matches!(update, TableUpdate::SetStatistics { .. }))
+                && !ctx
+                    .extension::<CatalogManager>()?
+                    .has_lakehouse_capability(table, LakehouseCapability::ExactIcebergCommitBase)
+                    .map_err(external_error)?
+            {
+                crate::procedure::expire_snapshots::copy_carried_statistics(
+                    &store_context,
+                    table_url,
+                    &mut prepared.updates,
+                    &mut uploads,
+                )
+                .await?;
+            }
+            let result = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .commit(
                     context,
                     requirements,
-                    updates,
-                    metadata_location
-                        .clone()
-                        .filter(|_| require_exact_local_base),
+                    prepared.updates.clone(),
+                    metadata_location.clone().filter(|_| require_exact_base),
+                    deadline,
+                    &mut uploads.submitted,
                 )
-                .await?
+                .await;
+            if result
+                .as_ref()
+                .is_err_and(crate::catalog_support::commit::definitely_rejected)
             {
-                CatalogCommitOutcome::Committed(_) => {
+                uploads.submitted = false;
+            }
+            match result? {
+                CatalogCommitOutcome::Committed(committed) => {
+                    if require_exact_base {
+                        crate::procedure::expire_snapshots::verify_expiry_predecessor(
+                            ctx,
+                            table_url,
+                            metadata_location.as_deref(),
+                            committed.payload(),
+                            &prepared.updates,
+                        )
+                        .await?;
+                    }
                     return Ok(CommittedOperation {
                         base,
                         output: prepared.output,
                     });
                 }
                 CatalogCommitOutcome::Conflict => {
-                    remove_uncommitted_manifests(&store_context, &prepared.manifests).await?;
+                    if uploads.checkpoint() != 0
+                        && upload_published(ctx, table, &store_context, &prepared.updates)
+                            .await
+                            .map_err(|error| {
+                                external_error(CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "cannot confirm a refused Iceberg procedure commit: {error}"
+                                    )
+                                    .into(),
+                                ))
+                            })?
+                    {
+                        if require_exact_base {
+                            return plan_err!(
+                                "Expiry may have committed on an unconfirmed predecessor; no files deleted"
+                            );
+                        }
+                        return Ok(CommittedOperation {
+                            base,
+                            output: prepared.output,
+                        });
+                    }
+                    uploads.submitted = false;
+                    uploads.discard_after(checkpoint).await;
                     if attempt < MAX_PROCEDURE_COMMIT_RETRIES {
                         continue;
                     }
                     return Err(procedure_commit_conflict());
                 }
-                CatalogCommitOutcome::NotSupported
-                    if matches!(
-                        commit_mode,
-                        IcebergCatalogCommitMode::CompatibilityCatalogCommit
-                    ) =>
-                {
-                    use_metadata_location_fallback = true;
-                }
                 CatalogCommitOutcome::NotSupported => {
-                    remove_uncommitted_manifests(&store_context, &prepared.manifests).await?;
-                    return plan_err!(
-                        "Iceberg catalog commit is not supported by the resolved catalog authority"
-                    );
+                    uploads.submitted = false;
+                    if commit_mode != IcebergCatalogCommitMode::CompatibilityCatalogCommit {
+                        return plan_err!(
+                            "Iceberg catalog commit is not supported by the resolved catalog authority"
+                        );
+                    }
                 }
             }
         }
@@ -202,7 +256,7 @@ where
         if !use_metadata_location_fallback {
             let existing = metadata_files_for_version(&store_context, next_version).await?;
             if !existing.is_empty() {
-                remove_uncommitted_manifests(&store_context, &prepared.manifests).await?;
+                uploads.discard_after(checkpoint).await;
                 if attempt < MAX_PROCEDURE_COMMIT_RETRIES {
                     continue;
                 }
@@ -226,14 +280,21 @@ where
         };
         let prepared_metadata =
             MetadataFileCommit::prepare(table_url, &metadata, next_version, style)?;
+        deadline.check()?;
+        uploads.submitted = !use_metadata_location_fallback;
         match prepared_metadata.write(&store_context).await? {
             MetadataWriteOutcome::Written => {
+                if use_metadata_location_fallback {
+                    let (store, path) = store_context.resolve(prepared_metadata.location())?;
+                    uploads.push(store, path);
+                }
                 if let Ok(cache) = crate::cache::IcebergMetadataCache::of(ctx.session_config()) {
                     prepared_metadata.remember(&cache);
                 }
             }
             MetadataWriteOutcome::Conflict => {
-                remove_uncommitted_manifests(&store_context, &prepared.manifests).await?;
+                uploads.submitted = false;
+                uploads.discard_after(checkpoint).await;
                 if attempt < MAX_PROCEDURE_COMMIT_RETRIES {
                     continue;
                 }
@@ -249,6 +310,8 @@ where
                     table_properties,
                     recorded_metadata_location.as_deref(),
                     prepared_metadata.location(),
+                    deadline,
+                    &mut uploads.submitted,
                 )
                 .await;
             match recorded {
@@ -261,7 +324,12 @@ where
                     prepared_metadata.location(),
                     table.join(".")
                 ),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if crate::catalog_support::commit::definitely_rejected(&error) {
+                        uploads.submitted = false;
+                    }
+                    return Err(error);
+                }
             }
         }
         prepared_metadata.write_hint(&store_context).await;
@@ -280,19 +348,32 @@ fn procedure_commit_conflict() -> DataFusionError {
     ))
 }
 
-async fn remove_uncommitted_manifests(
+async fn upload_published(
+    ctx: &TaskContext,
+    table: &[String],
     store: &StoreContext,
-    manifests: &[(String, Vec<u8>)],
-) -> Result<()> {
-    for (path, _) in manifests {
-        match store
-            .prefixed
-            .delete(&object_store::path::Path::from(path.as_str()))
-            .await
-        {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
+    updates: &[TableUpdate],
+) -> Result<bool> {
+    let Some(location) =
+        IcebergCatalogCommitCoordinator::load_current_metadata_location(ctx, table).await?
+    else {
+        return Ok(false);
+    };
+    let path = metadata_location_to_object_path_string(&location)?;
+    let bytes = load_metadata_file_bytes(&store.base, &path).await?;
+    let current = TableMetadata::from_json(&bytes).map_err(external_error)?;
+    Ok(updates.iter().any(|update| match update {
+        TableUpdate::SetStatistics { statistics } => current
+            .statistics
+            .iter()
+            .any(|s| s.statistics_path == statistics.statistics_path),
+        TableUpdate::AddSnapshot { snapshot } => current
+            .snapshots
+            .iter()
+            .any(|s| s.snapshot_id() == snapshot.snapshot_id()),
+        _ => false,
+    }))
 }
+
+#[cfg(test)]
+mod tests;

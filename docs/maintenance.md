@@ -10,7 +10,8 @@ maintain tables. The feature is Experimental; the Status column is defined in
 
 Each action is the SQL procedure that does the same by hand, run in a session of the server's
 own: [`rewrite_data_files`](iceberg.md#rewrite_data_files),
-[`expire_snapshots`](iceberg.md#snapshot-expiry) and `compute_table_stats`. Tables stay
+[`expire_snapshots`](iceberg.md#snapshot-expiry), [`remove_orphan_files`](iceberg.md#remove_orphan_files)
+and `compute_table_stats`. Tables stay
 ordinary Iceberg tables that other engines read and write as before, and a compacted file is
 written as an insert writes one: with the table's write properties, sort order, column bounds and
 Bloom filters.
@@ -54,7 +55,10 @@ saw, every 2 seconds for a table that changed recently and up to every 60 second
 has not changed for a while. When the snapshot moved, it reads only the manifests added since,
 and the whole table again when its counts are not cached, its size threshold changed, or the
 snapshot it saw is no longer in the table's history. The cache starts empty, keeps at most 256
-tables, and forgets tables not checked for an hour.
+tables, and forgets tables not checked for an hour. A refresh shares the partition index with
+the previous count and copies only the changed partitions and their paths through the index.
+If overlapping catalog reads return different versions, the late reader
+checks the head again before changing the cache.
 
 ## What runs
 
@@ -67,8 +71,39 @@ over all tables. Actions run as [background queries](capacity.md#background-quer
 | Delete clean-up | A partition has `delete-files` (16) delete files, or they delete `delete-ratio` (30%) of its rows; at most every `delete-min-interval-ms` (10 minutes). | `rewrite_data_files` with Iceberg's delete thresholds and `remove-dangling-deletes`. |
 | Snapshot expiry | The table holds a tenth more snapshots than `max-snapshots` (500), or a snapshot is older than `history.expire.max-snapshot-age-ms` (5 days, checked hourly). Never with `gc.enabled=false`. | `expire_snapshots`, down to `max-snapshots` snapshots when the count asks. Iceberg's retention rules, branches and tags hold. |
 | Statistics | The table has rows and no statistics, or row-level changes and appends since its statistics reach `stats-changed-ratio` (10%) of its rows; at most every `stats-min-interval-ms` (5 minutes). | `compute_table_stats` of the current snapshot. |
+| Orphan check | Once per day per table, including idle tables, unless `gc.enabled=false`. Override with `lakeserve.maintenance.orphan-interval-ms`. | `remove_orphan_files` reclaims files older than three days in local warehouses and reports candidates on Glue or REST by default. `lakeserve_maintenance_orphan_candidates_total` counts results, not necessarily deletes. Failed checks also wait for the interval. |
 
 A partition under pressure (below) is compacted before anything else of its table.
+
+Refreshing statistics replaces entries in metadata without deleting the superseded Puffin
+files. An expiry being prepared by another server may still carry a file to a kept snapshot.
+On REST, expiry makes a fresh copy before submitting the metadata update; garbage collection
+of the old path cannot invalidate a delayed commit. If the source is unavailable in the
+table's store, expiry fails before committing. Catalogs that can require the exact base
+metadata file carry the original path without a copy.
+Snapshot expiry collects files named by expired snapshots, not all past versions of table
+metadata. A superseded Puffin no longer listed by any snapshot is a candidate for
+`remove_orphan_files` after its `older_than` cutoff, subject to the catalog's deletion policy.
+
+When only appends followed complete, compatible statistics, maintenance reads the newly added
+data files and merges their distinct-value, frequent-value and column-group sketches. It scans
+the current snapshot instead if it cannot identify all the added files or reuse every required
+sketch, including after row-level changes or schema changes.
+An append planned before a column group was adopted counts its rows as unreflected if it
+could not update that group's sketch.
+
+A standalone `CREATE TABLE` that has to upload metadata before registering the table
+writes it under `metadata/lakeserve-create/`. The catalog uses the exact file URI;
+schema-less registration by directory only considers immediate children of `metadata/`,
+so it cannot adopt another creator's pending file.
+
+A first `CREATE TABLE` can be killed after writing that JSON but before the catalog
+records the table. A successful retry at the same location puts that file
+within the table's orphan sweep: it can be reclaimed after the age cutoff under the
+[usual catalog deletion policy](iceberg.md#remove_orphan_files). CREATE itself doesn't
+delete old metadata just because a table name is absent; another table could use the
+same location. If no table is ever created there again, one small metadata file remains
+per interrupted attempt. It affects storage use, not table correctness.
 
 ### Compaction
 
@@ -77,7 +112,7 @@ A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of
 Within a partition, the service picks the run of consecutive unfinished files, oldest first, that
 removes the most files for the bytes it rewrites, as ClickHouse's merge selector does:
 
-- A run is weighed as its bytes plus `file-cost-bytes` (4 MiB) per file, so that tiny files are
+- A run is weighed as its bytes plus `file-cost-bytes` (1 MiB) per file, so that tiny files are
   neither free to keep nor free to merge.
 - It may be merged only if that weight is at least `base` (8) times its largest file's, so that
   each byte is rewritten few times. Many unfinished files (`urgent-files-from` 16 to
@@ -92,6 +127,10 @@ removes the most files for the bytes it rewrites, as ClickHouse's merge selector
 A table of 1,024 partitions holding one small file each has nothing to merge, and is under no
 pressure.
 
+The sequence order above is among unfinished files. A finished file between two inputs stays in
+place: the rewrite reads each input with its applicable deletes and gives the output the starting
+snapshot's data sequence number. An old equality delete is not reapplied to a later insert.
+
 ### Pressure
 
 Pressure is counted per partition, from the unfinished files that a compaction could merge:
@@ -102,7 +141,9 @@ Pressure is counted per partition, from the unfinished files that a compaction c
 | `slow` | `slow-inserts-files` (150) | Inserts should wait up to `slow-inserts-max-delay-ms` (2 seconds) longer between commits. |
 | `reject` | `reject-inserts-files` (300) | Inserts should be rejected, to be retried after `reject-retry-after-ms` (10 seconds). |
 
-The `slow` and `reject` levels are computed and reported; inserts do not act on them yet.
+Buffered inserts refresh the file counts before each commit and recheck the backlog before
+accepting rows if the last pressure is unknown or was `reject`. The insert path keeps at most
+256 last-known pressures and forgets those idle for an hour, independently of the scheduler.
 
 ## Table properties
 
@@ -118,7 +159,7 @@ default.
 | `lakeserve.maintenance.max-bytes-per-compaction` | `4294967296` | Most bytes one compaction reads. |
 | `lakeserve.maintenance.base` | `8` | How much larger than its largest file a run must be to merge. |
 | `lakeserve.maintenance.min-base` | `2` | The base that urgency lowers it to. |
-| `lakeserve.maintenance.file-cost-bytes` | `4194304` | Bytes added to each file when runs are weighed. |
+| `lakeserve.maintenance.file-cost-bytes` | `1048576` | Bytes added to each file when runs are weighed. |
 | `lakeserve.maintenance.urgent-files-from`, `-to` | `16`, `64` | Unfinished files of a partition over which the base falls. |
 | `lakeserve.maintenance.urgent-age-from-ms`, `-to-ms` | `10000`, `3600000` | Ages of a run's youngest file over which the base falls. |
 | `lakeserve.maintenance.idle-after-ms` | `3600000` | Time without an append after which any run of a partition may merge. |
@@ -128,6 +169,8 @@ default.
 | `lakeserve.maintenance.reject-retry-after-ms` | `10000` | Retry hint of a rejected insert. |
 | `lakeserve.maintenance.max-snapshots` | `500` | Snapshots kept however young they are. |
 | `lakeserve.maintenance.expire-interval-ms` | `3600000` | Least time between expiries by age. |
+| `lakeserve.maintenance.orphan-interval-ms` | `86400000` | Least time between checks for orphan files. |
+| `lakeserve.maintenance.orphan-delete-without-lock` | `false` | Opt in to deleting orphan candidates on Glue/REST **only** under the [bounded-publication conditions](iceberg.md#remove_orphan_files). |
 | `lakeserve.maintenance.stats-changed-ratio` | `0.1` | Share of rows changed since the statistics that has them computed again. |
 | `lakeserve.maintenance.stats-min-interval-ms` | `300000` | Least time between two computations of statistics. |
 | `lakeserve.maintenance.delete-files` | `16` | Delete files of a partition that have its files rewritten. |
@@ -158,12 +201,12 @@ from `lakeserve_maintenance_service`.
   afresh. Other failures wait 5 seconds, doubling up to 5 minutes, and show in `last_error`.
 - Cancellation does not roll back a commit that already reached the catalog. See
   [commit state unknown](consistency.md) for commits whose outcome cannot be confirmed.
-  Cancelling a statistics computation after it uploads its statistics file can leave that
-  file unreferenced.
+  Cancelling a statistics computation before publication removes its uploaded statistics file.
 - A stopping server starts no new action and gives running ones up to
   `maintenance.shutdown_grace_secs` (5) to finish, counted from the signal, then cancels them.
 - The service keeps nothing that a restart needs: it rebuilds what it knows from table metadata.
   A server killed during a compaction leaves the table at its last commit, plus the files that
-  compaction had written, which nothing references.
+  compaction had written. A local sweep removes abandoned uploads after the retention period;
+  an ordinary remote sweep reports them without deleting them.
 
 Every setting is listed under [Maintenance](configuration.md#maintenance).

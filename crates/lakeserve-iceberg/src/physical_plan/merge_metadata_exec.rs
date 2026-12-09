@@ -6,13 +6,17 @@ use async_stream::try_stream;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::datasource::physical_plan::parquet::{
+    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection, RowGroupAccess,
+};
+use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::ProjectionMapping;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -28,34 +32,58 @@ use crate::row_level_metadata::{
     MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN, RowLevelMetadataColumns,
 };
 
-/// The rows of the files the scan below `input` reads in `partition`, or in every partition,
-/// from the statistics the manifests gave each file: a row-level scan declares no statistics of
-/// its own, since its projection holds the row position, which no file statistics describe.
-fn scanned_rows(input: &Arc<dyn ExecutionPlan>, partition: Option<usize>) -> Precision<usize> {
-    let mut rows = Precision::Absent;
-    let _ = input.apply(|plan| {
-        if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
-            && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+/// Manifest counts for a whole-file Parquet scan, optionally behind schema projections.
+fn scanned_rows(
+    mut input: &Arc<dyn ExecutionPlan>,
+    partition: Option<usize>,
+) -> Option<Precision<usize>> {
+    while let Some(projection) = input.downcast_ref::<ProjectionExec>() {
+        input = projection.input();
+    }
+    let config = input
+        .downcast_ref::<DataSourceExec>()?
+        .data_source()
+        .downcast_ref::<FileScanConfig>()?;
+    if !config.file_source.is::<ParquetSource>() || config.limit.is_some() {
+        return None;
+    }
+    let groups = match partition {
+        Some(_)
+            if config.file_groups.len() > 1
+                && !config.preserves_file_order()
+                && config.output_partitioning.is_none() =>
         {
-            let groups = match partition {
-                Some(partition) => config.file_groups.get(partition..=partition).unwrap_or(&[]),
-                None => config.file_groups.as_slice(),
-            };
-            rows = groups
-                .iter()
-                .flat_map(|group| group.iter())
-                .try_fold(Precision::Exact(0), |sum, file| {
-                    file.statistics.as_ref().map(|file| sum.add(&file.num_rows))
-                })
-                .unwrap_or(Precision::Absent);
-            if config.file_source.filter().is_some() {
-                rows = rows.to_inexact();
-            }
-            return Ok(TreeNodeRecursion::Stop);
+            return None;
         }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    rows
+        Some(index) => std::slice::from_ref(config.file_groups.get(index)?),
+        None => config.file_groups.as_slice(),
+    };
+    let rows = groups.iter().flat_map(|group| group.iter()).try_fold(
+        Precision::Exact(0),
+        |sum, file| {
+            if file.range.as_ref().is_some_and(|r| {
+                r.start != 0 || u64::try_from(r.end).ok() != Some(file.object_meta.size)
+            }) || file
+                .extensions
+                .get::<ParquetAccessPlan>()
+                .is_some_and(|plan| {
+                    plan.inner()
+                        .iter()
+                        .any(|group| !matches!(group, RowGroupAccess::Scan))
+                })
+                || file.extensions.contains::<ParquetRowSelection>()
+                || file.extensions.contains::<DeferredParquetRowSelection>()
+            {
+                return None;
+            }
+            Some(sum.add(&file.statistics.as_ref()?.num_rows))
+        },
+    )?;
+    Some(if config.file_source.filter().is_some() {
+        rows.to_inexact()
+    } else {
+        rows
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -331,7 +359,7 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
         let input = input_stats[0].as_ref();
         let mut statistics = Statistics::new_unknown(&self.output_schema);
         statistics.num_rows = match input.num_rows {
-            Precision::Absent => scanned_rows(&self.input, args.partition()),
+            Precision::Absent => scanned_rows(&self.input, args.partition()).unwrap_or_default(),
             rows => rows,
         };
         if self.row_lineage.is_none() && self.file_lineage.is_empty() {
@@ -458,12 +486,134 @@ impl DisplayAs for IcebergMergeMetadataExec {
 mod tests {
     use datafusion::arrow::compute::concat_batches;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::datasource::table_schema::TableSchema;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::physical_expr::projection::ProjectionExprs;
     use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::statistics::StatisticsContext;
+    use datafusion::physical_plan::union::UnionExec;
     use lakeserve_source::datasource::{MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN};
 
     use super::*;
     use crate::row_lineage::{LINEAGE_COLUMNS, RowLineage, lineage_fields};
+
+    fn manifest_file(path: &str, rows: usize) -> PartitionedFile {
+        PartitionedFile::new(path, 100)
+            .with_partition_values(vec![path.into(), 0_i32.into(), "{}".into()])
+            .with_statistics(Arc::new(
+                Statistics::new_unknown(&Schema::empty()).with_num_rows(Precision::Exact(rows)),
+            ))
+    }
+
+    fn row_level_scan(files: Vec<PartitionedFile>, limit: Option<usize>) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::empty());
+        let position = crate::row_level_metadata::parquet_row_position_field(&schema);
+        let table = TableSchema::builder(schema)
+            .with_table_partition_cols(vec![
+                Arc::new(Field::new(MERGE_FILE_COLUMN, DataType::Utf8, false)),
+                Arc::new(Field::new(
+                    MERGE_PARTITION_SPEC_ID_COLUMN,
+                    DataType::Int32,
+                    false,
+                )),
+                Arc::new(Field::new(
+                    MERGE_FILE_METADATA_COLUMN,
+                    DataType::Utf8,
+                    false,
+                )),
+            ])
+            .with_virtual_columns(vec![position])
+            .build();
+        DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(table)),
+            )
+            .with_file_groups(
+                files
+                    .into_iter()
+                    .map(|file| FileGroup::new(vec![file]))
+                    .collect(),
+            )
+            .with_limit(limit)
+            .build(),
+        )
+    }
+
+    fn metadata_rows(
+        input: Arc<dyn ExecutionPlan>,
+        partition: Option<usize>,
+    ) -> Result<Precision<usize>> {
+        let plan = IcebergMergeMetadataExec::try_new_partitioned_files(
+            input,
+            MERGE_FILE_COLUMN.into(),
+            None,
+            HashMap::new(),
+        )?;
+        Ok(StatisticsContext::new()
+            .compute(&plan, &StatisticsArgs::new().with_partition(partition))?
+            .num_rows)
+    }
+
+    #[test]
+    fn manifest_rows_do_not_cross_union_branches() -> Result<()> {
+        let scan = row_level_scan(vec![manifest_file("a", 7)], None);
+        let expressions = ProjectionExprs::from_indices(&[0, 1, 2, 3], &scan.schema());
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(expressions.iter().cloned(), scan)?);
+        assert_eq!(metadata_rows(Arc::clone(&scan), None)?, Precision::Exact(7));
+        let union = UnionExec::try_new(vec![
+            scan,
+            row_level_scan(vec![manifest_file("b", 13)], None),
+        ])?;
+        assert_eq!(metadata_rows(Arc::clone(&union), None)?, Precision::Absent);
+        assert_eq!(metadata_rows(union, Some(1))?, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rows_do_not_count_split_files_twice() -> Result<()> {
+        let file = manifest_file("a", 7);
+        let scan = row_level_scan(
+            vec![file.clone().with_range(0, 50), file.with_range(50, 100)],
+            None,
+        );
+        assert_eq!(metadata_rows(Arc::clone(&scan), None)?, Precision::Absent);
+        assert_eq!(metadata_rows(scan, Some(0))?, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rows_do_not_override_pushed_scan_limit() -> Result<()> {
+        let scan = row_level_scan(vec![manifest_file("a", 7)], Some(2));
+        assert_eq!(metadata_rows(scan, None)?, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rows_do_not_include_skipped_row_groups() -> Result<()> {
+        let scan = row_level_scan(
+            vec![manifest_file("a", 7).with_extension(ParquetAccessPlan::new_none(1))],
+            None,
+        );
+        assert_eq!(metadata_rows(scan, None)?, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rows_remain_exact_for_explicit_whole_file_scans() -> Result<()> {
+        for file in [
+            manifest_file("a", 7).with_range(0, 100),
+            manifest_file("b", 7).with_extension(ParquetAccessPlan::new_all(3)),
+        ] {
+            let scan = row_level_scan(vec![file], None);
+            assert_eq!(metadata_rows(scan, None)?, Precision::Exact(7));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn partitioned_lineage_uses_reader_positions_across_batches() -> Result<()> {

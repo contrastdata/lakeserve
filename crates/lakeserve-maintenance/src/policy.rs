@@ -90,6 +90,7 @@ pub struct Policy {
     /// How often snapshots are expired by age when the count is under `max_snapshots`
     /// (`expire-interval-ms`).
     pub expire_interval: Duration,
+    pub orphan_interval: Duration,
     /// The share of the table's rows that its statistics may not reflect before they are
     /// computed again (`stats-changed-ratio`).
     pub stats_changed_ratio: f64,
@@ -114,7 +115,7 @@ impl Default for Policy {
             max_bytes_per_run: 4 << 30,
             base: 8.0,
             min_base: 2.0,
-            file_cost: 4 * MIB,
+            file_cost: MIB,
             urgent_files: (16, 64),
             urgent_age: (Duration::from_secs(10), Duration::from_secs(60 * 60)),
             idle_after: Duration::from_secs(60 * 60),
@@ -126,6 +127,7 @@ impl Default for Policy {
             max_snapshot_age: DEFAULT_MAX_SNAPSHOT_AGE,
             gc_enabled: true,
             expire_interval: Duration::from_secs(60 * 60),
+            orphan_interval: Duration::from_secs(24 * 60 * 60),
             stats_changed_ratio: 0.1,
             stats_min_interval: Duration::from_secs(5 * 60),
             delete_files: 16,
@@ -201,10 +203,13 @@ impl Policy {
             self.max_snapshot_age = Duration::from_millis(age);
         }
         if let Some(enabled) = get(GC_ENABLED) {
-            self.gc_enabled = !enabled.eq_ignore_ascii_case("false");
+            self.gc_enabled = enabled.eq_ignore_ascii_case("true");
         }
         if let Some(interval) = ms("expire-interval-ms") {
             self.expire_interval = interval;
+        }
+        if let Some(interval) = ms("orphan-interval-ms").filter(|interval| !interval.is_zero()) {
+            self.orphan_interval = interval;
         }
         self.stats_changed_ratio = number("stats-changed-ratio", self.stats_changed_ratio);
         if let Some(interval) = ms("stats-min-interval-ms") {

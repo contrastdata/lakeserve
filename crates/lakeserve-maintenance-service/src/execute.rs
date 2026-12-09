@@ -6,10 +6,11 @@
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result};
-use datafusion::physical_plan::collect;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
-use lakeserve_common_datafusion::error::CommitValidationError;
+use lakeserve_common_datafusion::error::CommonErrorCause;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_maintenance::{Action, Policy};
@@ -76,12 +77,13 @@ pub fn statement(
                 .unwrap_or_default(),
         ),
         Action::ComputeStats => call("compute_table_stats", String::new()),
+        Action::RemoveOrphanFiles => call("remove_orphan_files", String::new()),
     })
 }
 
 /// Runs `sql` in `ctx` through the session's job runner, or the session itself if it has
-/// none.
-pub async fn run(ctx: &SessionContext, sql: &str) -> Result<()> {
+/// none. Returns the number of rows the statement produced.
+pub async fn run(ctx: &SessionContext, sql: &str) -> Result<u64> {
     let external =
         |error: Box<dyn std::error::Error + Send + Sync>| DataFusionError::External(error);
     let statement = parse_one_statement(sql).map_err(|e| external(Box::new(e)))?;
@@ -89,34 +91,35 @@ pub async fn run(ctx: &SessionContext, sql: &str) -> Result<()> {
     let plan = resolve_and_execute_plan(ctx, Arc::new(PlanConfig::default()), plan)
         .await
         .map_err(|e| external(Box::new(e)))?;
-    match ctx.extension::<JobService>() {
-        Ok(service) => {
-            let stream = service.runner().execute(ctx, plan).await?;
-            stream.try_collect::<Vec<_>>().await?;
-        }
-        Err(_) => {
-            collect(plan, ctx.task_ctx()).await?;
-        }
+    let stream = match ctx.extension::<JobService>() {
+        Ok(service) => service.runner().execute(ctx, plan).await?,
+        Err(_) => execute_stream(plan, ctx.task_ctx())?,
+    };
+    count_rows(stream).await
+}
+
+async fn count_rows(mut stream: SendableRecordBatchStream) -> Result<u64> {
+    let mut rows = 0;
+    while let Some(batch) = stream.try_next().await? {
+        rows += batch.num_rows() as u64;
     }
-    Ok(())
+    Ok(rows)
 }
 
 /// Whether `error` is a commit that lost to another one, which is retried after a while.
 pub fn is_conflict(error: &DataFusionError) -> bool {
     let mut current: &(dyn std::error::Error + 'static) = error;
     loop {
-        if current.is::<CommitValidationError>() {
-            return true;
+        if let Some(DataFusionError::Collection(errors)) = current.downcast_ref() {
+            return !errors.is_empty() && errors.iter().all(is_conflict);
         }
-        if let Some(DataFusionError::External(inner)) = current.downcast_ref::<DataFusionError>()
-            && inner.is::<CommitValidationError>()
-        {
-            return true;
-        }
-        match current.source() {
-            Some(source) => current = source,
-            None => return false,
-        }
+        let Some(source) = current.source() else {
+            return matches!(
+                CommonErrorCause::new(current),
+                CommonErrorCause::CommitValidation(_)
+            );
+        };
+        current = source;
     }
 }
 

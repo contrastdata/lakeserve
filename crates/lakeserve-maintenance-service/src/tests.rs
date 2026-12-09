@@ -11,6 +11,61 @@ impl Sessions for Stalled {
 }
 
 #[tokio::test]
+async fn a_slow_orphan_sweep_leaves_time_for_other_actions_after_it_finishes() {
+    struct Finished;
+    impl Clock for Finished {
+        fn now_ms(&self) -> i64 {
+            100
+        }
+    }
+    let service = MaintenanceService::start(
+        MaintenanceOptions {
+            catalogs: vec![],
+            concurrency: 1,
+            shutdown_grace: Duration::ZERO,
+        },
+        Arc::new(Stalled(Notify::new())),
+        Arc::default(),
+        Arc::new(Finished),
+    );
+    let name = vec!["t".to_string()];
+    let policy = Policy {
+        orphan_interval: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let counts = lakeserve_maintenance::TableFileCounts {
+        maintained: true,
+        records: 10,
+        ..Default::default()
+    };
+    for result in [
+        Ok(1),
+        Err(datafusion::common::DataFusionError::Execution(
+            "failed".into(),
+        )),
+    ] {
+        service
+            .shared
+            .lock()
+            .entry(name.clone())
+            .or_default()
+            .last_runs
+            .orphan_ms = Some(50);
+        finish(&service.shared, &name, Action::RemoveOrphanFiles, result);
+        let last = service.shared.lock()[&name].last_runs;
+        assert_eq!(
+            plan(&counts, &policy, 100, &last).next(),
+            Some(&Action::ComputeStats)
+        );
+        assert_eq!(
+            plan(&counts, &policy, 120, &last).next(),
+            Some(&Action::RemoveOrphanFiles)
+        );
+    }
+    service.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_interrupts_stalled_discovery() {
     let sessions = Arc::new(Stalled(Notify::new()));
     let service = MaintenanceService::start(

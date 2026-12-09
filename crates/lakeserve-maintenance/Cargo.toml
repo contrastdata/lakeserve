@@ -15,4 +15,5 @@ workspace = true
 # compaction simulator can use it cheaply.
 
 [dependencies]
+rpds = { workspace = true }
 serde = { workspace = true }

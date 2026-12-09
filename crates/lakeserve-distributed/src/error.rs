@@ -1,7 +1,7 @@
 //! Errors of the work that workers do for one another.
 
 use datafusion::common::DataFusionError;
-use lakeserve_common_datafusion::error::UnavailableError;
+use lakeserve_common_datafusion::error::{CommonErrorCause, UnavailableError};
 use lakeserve_mesh::proto::{ErrorKind, ErrorMessage};
 use lakeserve_mesh::{MeshResult, StreamSender};
 
@@ -22,8 +22,8 @@ pub(crate) fn without_kind_prefix(message: &str) -> &str {
 /// Fails a mesh stream with `error`, telling its reader whether the work may run elsewhere or ran
 /// out of memory.
 pub(crate) async fn fail_stream(stream: StreamSender, error: &DataFusionError) -> MeshResult<()> {
-    let kind = match error.find_root() {
-        DataFusionError::ResourcesExhausted(_) => ErrorKind::ResourcesExhausted,
+    let kind = match CommonErrorCause::retryable_root(error) {
+        Some(DataFusionError::ResourcesExhausted(_)) => ErrorKind::ResourcesExhausted,
         _ => ErrorKind::Unspecified,
     };
     stream

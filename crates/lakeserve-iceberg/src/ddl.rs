@@ -5,10 +5,11 @@ use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::AlterTableOptions;
-use lakeserve_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
+use lakeserve_common_datafusion::catalog::{
+    CommitAuthority, LakehouseExecutionContext, PublishDeadline, TableKind,
+};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_source::lakesource::LakeSourceAlterTableOperation;
-use object_store::{ObjectStoreExt, PutMode, PutOptions};
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_type_to_iceberg;
@@ -18,6 +19,7 @@ use crate::operations::metadata_commit::{
     PreviousMetadataFile, delete_removed_metadata_files, previous_metadata_log_entry,
     push_metadata_log,
 };
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::schema_evolution::{promote_field_defaults, validate_type_promotion};
 use crate::spec::{MetadataLog, NestedField, PrimitiveType, Schema, TableMetadata, Type};
 use crate::table::metadata_loader::{
@@ -43,6 +45,7 @@ pub(crate) async fn alter_catalog_table(
         .object_store_registry
         .get_store(&table_url)?;
     let mut attempts: Option<CommitAttempts> = None;
+    let mut deadline = context.publish_deadline;
     loop {
         let (previous, properties, metadata) =
             committed_metadata(ctx, context.catalog_table(), &store).await?;
@@ -51,17 +54,29 @@ pub(crate) async fn alter_catalog_table(
                 .unwrap_or_default()
                 .start()
         });
-        let (next, written, removed_metadata_log) =
-            write_altered_metadata(&table_url, &store, &previous, metadata, operation).await?;
+        let deadline = *deadline.get_or_insert_with(PublishDeadline::start);
+        let mut uploads = UncommittedFiles::default();
+        let (next, written, removed_metadata_log) = write_altered_metadata(
+            &table_url,
+            &store,
+            &previous,
+            metadata,
+            operation,
+            &mut uploads,
+        )
+        .await?;
         if let Ok(cache) = crate::cache::IcebergMetadataCache::of(ctx.session_config()) {
             cache.insert_written_metadata(&next, &written.json);
         }
+        let changes = catalog_alter_options(operation)?;
         let outcome = IcebergCatalogCommitCoordinator::new(ctx, context.catalog_table())
             .update_metadata_location_with_alter(
                 &properties,
                 &previous,
                 &next,
-                catalog_alter_options(operation)?,
+                changes,
+                deadline,
+                &mut uploads.submitted,
             )
             .await;
         match outcome {
@@ -71,16 +86,15 @@ pub(crate) async fn alter_catalog_table(
                 return Ok(());
             }
             Err(error) if is_conflict(&error) => {
-                // The pointer moved: this file was never published.
-                let path =
-                    object_store::path::Path::from(metadata_location_to_object_path_string(&next)?);
-                if let Err(delete) = store.delete(&path).await {
-                    log::warn!("cannot remove unpublished metadata {next}: {delete}");
-                }
+                uploads.delete().await;
                 if !attempts.retry().await {
                     return Err(error);
                 }
                 log::debug!("retrying ALTER TABLE after a commit conflict: {error}");
+            }
+            Err(error) if crate::catalog_support::commit::definitely_rejected(&error) => {
+                uploads.delete().await;
+                return Err(error);
             }
             // Leave the file on any other failure: the catalog may have published it.
             Err(error) => return Err(error),
@@ -124,6 +138,7 @@ async fn write_altered_metadata(
     previous: &str,
     mut metadata: TableMetadata,
     operation: &LakeSourceAlterTableOperation,
+    uploads: &mut UncommittedFiles,
 ) -> Result<(String, WrittenMetadata, Vec<MetadataLog>)> {
     let previous_entry = previous_metadata_log_entry(
         table_url,
@@ -144,14 +159,11 @@ async fn write_altered_metadata(
         .to_string();
     let json = metadata.to_json().map_err(external_error)?;
     let bytes = encode_metadata_file(&next, &json).map_err(external_error)?;
-    store
-        .put_opts(
-            &object_store::path::Path::from(metadata_location_to_object_path_string(&next)?),
+    uploads
+        .create(
+            store,
+            object_store::path::Path::from(metadata_location_to_object_path_string(&next)?),
             bytes.into(),
-            PutOptions {
-                mode: PutMode::Create,
-                ..Default::default()
-            },
         )
         .await?;
     let written = WrittenMetadata { metadata, json };

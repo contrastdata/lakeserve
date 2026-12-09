@@ -28,16 +28,20 @@ use futures::{StreamExt, TryStreamExt};
 use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::lakehouse::{
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
-    LakehouseCreateRequest, plan_lakehouse_create_from_requirement,
+    LakehouseCreateRequest, LakehouseResolvedTable, ResolveLakehouseTableRequest,
+    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
 use lakeserve_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, TableCreationDefaults,
+    Namespace, TableCreationDefaults, TableGcGuard,
 };
+use lakeserve_catalog::publication;
 use lakeserve_catalog::utils::{quote_name_if_needed, quote_namespace_if_needed};
 use lakeserve_common_datafusion::catalog::managed::metadata_location_value;
-use lakeserve_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
+use lakeserve_common_datafusion::catalog::{
+    DatabaseStatus, LakehouseOperation, PublishDeadline, TableKind, TableStatus,
+};
 use lakeserve_common_datafusion::utils::object_path::{
     check_local_directory_url, file_url_to_local_path, local_directory_url,
 };
@@ -97,6 +101,7 @@ pub struct IcebergLocalCatalogOptions {
 }
 
 /// Provider for Iceberg tables kept in a warehouse in the layout of Iceberg's Hadoop catalog.
+#[derive(Clone)]
 pub struct IcebergLocalCatalogProvider {
     name: String,
     /// The warehouse URL, which ends with a slash.
@@ -106,6 +111,8 @@ pub struct IcebergLocalCatalogProvider {
     table_statuses: TableStatuses,
     /// The properties of new tables that their statements do not set.
     table_defaults: Vec<(String, String)>,
+    #[cfg(test)]
+    pause_publication: Option<(bool, Arc<tokio::sync::Barrier>)>,
 }
 
 impl IcebergLocalCatalogProvider {
@@ -123,6 +130,8 @@ impl IcebergLocalCatalogProvider {
             files,
             table_statuses: TableStatuses::new(table_state.max_tables),
             table_defaults: vec![],
+            #[cfg(test)]
+            pause_publication: None,
         })
     }
 
@@ -165,6 +174,54 @@ impl IcebergLocalCatalogProvider {
             table: table.to_string(),
             data_access: None,
         }
+    }
+
+    fn writable_root(&self) -> CatalogResult<std::path::PathBuf> {
+        local_path(&self.warehouse)?.ok_or_else(|| {
+            CatalogError::ReadOnly("object-storage iceberg_local warehouse; use an Iceberg REST or Glue catalog for writes".into())
+        })
+    }
+
+    async fn publication_locks(
+        &self,
+        table: Option<&Url>,
+    ) -> CatalogResult<(std::fs::File, Option<std::fs::File>)> {
+        let root = self.writable_root()?;
+        tokio::fs::create_dir_all(&root).await.map_err(|e| {
+            CatalogError::External(format!("cannot open warehouse {}: {e}", root.display()))
+        })?;
+        let gate = lock_file(&root.join(".lakeserve-warehouse.lock"), table.is_none()).await?;
+        let writer = match table {
+            Some(url) => {
+                let path = file_url_to_local_path(url)?;
+                let relative = path
+                    .strip_prefix(&root)
+                    .map_err(|e| CatalogError::Internal(e.to_string()))?;
+                Some(lock_file(&root.join(table_lock_name(relative)), true).await?)
+            }
+            None => None,
+        };
+        Ok((gate, writer))
+    }
+
+    async fn locked<T: Send + 'static>(
+        &self,
+        table: Option<&Url>,
+        write: impl Future<Output = CatalogResult<T>> + Send + 'static,
+    ) -> CatalogResult<T> {
+        Self::run_locked(self.publication_locks(table).await?, write).await
+    }
+
+    async fn run_locked<T: Send + 'static>(
+        locks: (std::fs::File, Option<std::fs::File>),
+        write: impl Future<Output = CatalogResult<T>> + Send + 'static,
+    ) -> CatalogResult<T> {
+        tokio::spawn(publication::inheriting(async move {
+            let _locks = locks;
+            write.await
+        }))
+        .await
+        .map_err(|e| CatalogError::External(format!("warehouse write task failed: {e}")))?
     }
 
     /// Loads a table through the held table state (see [`TableStates`]), so that queries within
@@ -253,9 +310,28 @@ impl IcebergLocalCatalogProvider {
         base: Option<(String, Arc<TableMetadata>)>,
         requirements: &[TableRequirement],
         updates: &[TableUpdate],
+        deadline: Option<PublishDeadline>,
     ) -> CatalogResult<r#gen::LoadTableResult> {
-        let display = display_table(database, table);
+        #[cfg(test)]
+        if let Some((false, barrier)) = &self.pause_publication {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         let table_url = self.table_url(database, table)?;
+        let locks = self.publication_locks(Some(&table_url)).await?;
+        let display = display_table(database, table);
+        let current = self.read_head(&table_url).await?;
+        match (&base, &current) {
+            (Some(_), None) => return Err(CatalogError::NotFound(CatalogObject::Table, display)),
+            (Some((old, metadata)), Some((new, head)))
+                if old == new && metadata.table_uuid == head.table_uuid => {}
+            (None, None) => {}
+            _ => {
+                return Err(CatalogError::Conflict(format!(
+                    "the head of {display} changed before publication"
+                )));
+            }
+        }
         check_requirements(
             base.as_ref().map(|(_, metadata)| metadata.as_ref()),
             requirements,
@@ -294,77 +370,219 @@ impl IcebergLocalCatalogProvider {
             )));
         }
         let store = self.store()?;
-        let file = MetadataFileCommit::prepare(
-            &table_url,
-            &metadata,
-            version + 1,
-            MetadataFileStyle::Versioned,
-        )?;
+        let next = version.checked_add(1).ok_or_else(|| {
+            CatalogError::CommitRejected(format!("metadata versions of {display} are exhausted"))
+        })?;
+        let file =
+            MetadataFileCommit::prepare(&table_url, &metadata, next, MetadataFileStyle::Versioned)?;
         let store_context = StoreContext::new(Arc::clone(&store), &table_url)?;
-        if let Some((location, _)) = &base {
-            let path = Path::from(metadata_location_to_object_path_string(location)?);
-            store.head(&path).await.map_err(|error| match error {
-                object_store::Error::NotFound { .. } => {
-                    CatalogError::Conflict(metadata_file_gone(location).to_string())
+        let key = Self::table_key(database, table);
+        let catalog = self.clone();
+        Self::run_locked(locks, async move {
+            #[cfg(test)]
+            if let Some((true, barrier)) = &catalog.pause_publication {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
+            if let Some(deadline) = deadline {
+                deadline
+                    .check()
+                    .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
+                publication::submitting()?;
+            }
+            match file.write(&store_context).await {
+                Ok(MetadataWriteOutcome::Written) => {}
+                Ok(MetadataWriteOutcome::Conflict) => {
+                    return Err(CatalogError::Conflict(format!(
+                        "another commit wrote version {next} of {display} first"
+                    )));
                 }
-                error => CatalogError::External(format!("cannot read {location}: {error}")),
-            })?;
+                Err(e) => {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "writing version {next} of {display} failed, and the commit may have succeeded: {e}. Check the table state before retrying"
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            let hint = Path::from("metadata").join(VERSION_HINT);
+            match store_context.prefixed.put(&hint, next.to_string().into()).await {
+                Ok(_) => delete_removed_metadata_files(&store, &metadata, &removed_metadata_log).await,
+                Err(e) => log::warn!("cannot advance the hint for {display}; retaining earlier metadata: {e}"),
+            }
+            let location = file.location().to_string();
+            let tag = match store
+                .head(&Path::from(metadata_location_to_object_path_string(
+                    &location,
+                )?))
+                .await
+            {
+                Ok(object) => Some(object_tag(&object)),
+                Err(e) => {
+                    log::debug!("cannot read the version of {location}: {e}");
+                    None
+                }
+            };
+            let result = load_table_result(&location, &metadata)?;
+            catalog.files.cache.insert_table_metadata(
+                location.clone(),
+                Arc::new(metadata),
+                file.json_bytes(),
+            );
+            catalog.table_states.committed(&key, &location, &result.metadata, tag);
+            Ok(result)
+        })
+        .await
+    }
+
+    async fn read_head(&self, url: &Url) -> CatalogResult<Option<(String, Arc<TableMetadata>)>> {
+        let store = self.store()?;
+        let Some(head) = current_metadata_file(store.as_ref(), &url_to_object_path(url)?)
+            .await
+            .map_err(|e| CatalogError::External(format!("cannot read the head of {url}: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let location = table_metadata_location(url, head.location.as_ref())?;
+        let bytes = load_metadata_file_bytes(&store, head.location.as_ref()).await?;
+        let metadata = self.files.cache.decode_table_metadata(&location, &bytes)?;
+        Ok(Some((location, metadata)))
+    }
+
+    async fn create_database_locked(
+        &self,
+        database: &Namespace,
+        options: CreateDatabaseOptions,
+    ) -> CatalogResult<DatabaseStatus> {
+        let CreateDatabaseOptions {
+            if_not_exists,
+            comment,
+            location,
+            properties,
+        } = options;
+        let url = self.namespace_url(database)?;
+        if comment.is_some()
+            || !properties.is_empty()
+            || location.is_some_and(|location| !same_location(&location, &url))
+        {
+            return Err(CatalogError::NotSupported(format!(
+                "comments, properties and locations of namespaces in an iceberg_local catalog, which keeps {} at {}",
+                quote_namespace_if_needed(database),
+                table_location(&url)
+            )));
         }
-        match file.write(&store_context).await {
-            Ok(MetadataWriteOutcome::Written) => {}
-            Ok(MetadataWriteOutcome::Conflict) => {
-                return Err(CatalogError::Conflict(format!(
-                    "another commit wrote version {} of {display} first",
-                    version + 1
+        if self.namespace_exists(database).await? {
+            return if if_not_exists {
+                self.database_status(database)
+            } else {
+                Err(CatalogError::AlreadyExists(
+                    CatalogObject::Namespace,
+                    quote_namespace_if_needed(database),
+                ))
+            };
+        }
+        if self.is_table(&url).await? {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::Table,
+                quote_namespace_if_needed(database),
+            ));
+        }
+        tokio::fs::create_dir_all(file_url_to_local_path(&url)?)
+            .await
+            .map_err(|e| CatalogError::External(format!("cannot create {url}: {e}")))?;
+        self.database_status(database)
+    }
+
+    async fn drop_database_locked(
+        &self,
+        database: &Namespace,
+        options: DropDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let DropDatabaseOptions { if_exists, cascade } = options;
+        if !self.namespace_exists(database).await? {
+            return if if_exists {
+                Ok(())
+            } else {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Namespace,
+                    quote_namespace_if_needed(database),
+                ))
+            };
+        }
+        let url = self.namespace_url(database)?;
+        if cascade {
+            // Each table is dropped as `DROP TABLE` drops it: its directory is deleted, and with
+            // it everything in the namespace's directory.
+            for table in self.list_tables(database).await? {
+                let options = DropTableOptions {
+                    if_exists: true,
+                    purge: false,
+                };
+                self.drop_table_locked(database, &table.name, options)
+                    .await?;
+            }
+            for child in self.list_databases(Some(database)).await? {
+                let options = DropDatabaseOptions {
+                    if_exists: true,
+                    cascade: true,
+                };
+                Box::pin(self.drop_database_locked(&child.database.try_into()?, options)).await?;
+            }
+        } else {
+            let listed = self
+                .store()?
+                .list_with_delimiter(Some(&url_to_object_path(&url)?))
+                .await
+                .map_err(|e| CatalogError::External(format!("cannot list {url}: {e}")))?;
+            if !listed.common_prefixes.is_empty()
+                || listed
+                    .objects
+                    .iter()
+                    .any(|object| object.location.filename() != Some(NAMESPACE_MARKER))
+            {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Cannot drop non-empty namespace '{}', use CASCADE",
+                    quote_namespace_if_needed(database)
                 )));
             }
-            Err(e) => {
-                return Err(CatalogError::CommitStateUnknown(
-                    format!(
-                        "writing version {} of {display} failed, and the commit may have succeeded: {e}. Check the table state before retrying",
-                        version + 1
-                    )
-                    .into(),
-                ));
-            }
         }
-        if let Some((location, _)) = &base
-            && dropped_under(store.as_ref(), &table_url, location, version).await
-        {
-            let written = Path::from(metadata_location_to_object_path_string(file.location())?);
-            if let Err(e) = store.delete(&written).await {
-                log::warn!("cannot delete {written}, written after {display} was dropped: {e}");
-            }
-            return Err(CatalogError::NotFound(CatalogObject::Table, display));
-        }
-        file.write_hint(&store_context).await;
-        delete_removed_metadata_files(&store, &metadata, &removed_metadata_log).await;
-        let location = file.location().to_string();
-        let tag = match store
-            .head(&Path::from(metadata_location_to_object_path_string(
-                &location,
-            )?))
-            .await
-        {
-            Ok(object) => Some(object_tag(&object)),
-            Err(e) => {
-                log::debug!("cannot read the version of {location}: {e}");
-                None
-            }
+        self.remove_directory(&url).await
+    }
+
+    async fn drop_table_locked(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+    ) -> CatalogResult<()> {
+        let DropTableOptions { if_exists, purge } = options;
+        let table_url = self.table_url(database, table)?;
+        let Some((location, metadata)) = self.read_head(&table_url).await? else {
+            return if if_exists {
+                Ok(())
+            } else {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    display_table(database, table),
+                ))
+            };
         };
-        let result = load_table_result(&location, &metadata)?;
-        self.files.cache.insert_table_metadata(
-            location.clone(),
-            Arc::new(metadata),
-            file.json_bytes(),
-        );
-        self.table_states.committed(
-            &Self::table_key(database, table),
-            &location,
-            &result.metadata,
-            tag,
-        );
-        Ok(result)
+        let purged = match purge {
+            true => self.purged_files(&table_url, &location, &metadata).await?,
+            false => Vec::new(),
+        };
+        let result = self.remove_table_directory(&table_url).await;
+        self.table_states
+            .invalidate(&Self::table_key(database, table));
+        // A deletion that failed before the table's metadata was gone leaves the table, and its
+        // files with it. Once the metadata is gone the table is dropped, and the files listed
+        // for the purge can only be deleted now.
+        if result.is_err() && !matches!(self.read_head(&table_url).await, Ok(None)) {
+            return result;
+        }
+        self.delete_purged_files(&table_url, purged).await;
+        result
     }
 
     /// The names of the directories in `url`, a directory of the warehouse, that can name a
@@ -436,58 +654,27 @@ impl IcebergLocalCatalogProvider {
         })
     }
 
-    /// Creates a directory of the warehouse: a directory of a local warehouse, or a marker
-    /// object in an object store.
-    async fn create_directory(&self, url: &Url) -> CatalogResult<()> {
-        if let Some(path) = local_path(url)? {
-            return tokio::fs::create_dir_all(&path).await.map_err(|e| {
-                CatalogError::External(format!("cannot create {}: {e}", path.display()))
-            });
-        }
-        self.store()?
-            .put(
-                &url_to_object_path(url)?.join(NAMESPACE_MARKER),
-                object_store::PutPayload::new(),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|e| CatalogError::External(format!("cannot create {url}: {e}")))
-    }
-
-    /// Deletes a directory of the warehouse and everything in it.
     async fn remove_directory(&self, url: &Url) -> CatalogResult<()> {
-        if let Some(path) = local_path(url)? {
-            let mut attempts = 0;
-            return loop {
-                match tokio::fs::remove_dir_all(&path).await {
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                            && attempts < REMOVE_ATTEMPTS =>
-                    {
-                        attempts += 1;
-                        tokio::time::sleep(REMOVE_RETRY_DELAY).await;
-                    }
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        break Err(CatalogError::External(format!(
-                            "cannot delete {}: {e}",
-                            path.display()
-                        )));
-                    }
-                    _ => break Ok(()),
+        let path = file_url_to_local_path(url)?;
+        let mut attempts = 0;
+        loop {
+            match tokio::fs::remove_dir_all(&path).await {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        && attempts < REMOVE_ATTEMPTS =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(REMOVE_RETRY_DELAY).await;
                 }
-            };
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(CatalogError::External(format!(
+                        "cannot delete {}: {e}",
+                        path.display()
+                    )));
+                }
+                _ => return Ok(()),
+            }
         }
-        let store = self.store()?;
-        let locations = store
-            .list(Some(&url_to_object_path(url)?))
-            .map_ok(|object| object.location)
-            .boxed();
-        store
-            .delete_stream(locations)
-            .try_collect::<Vec<_>>()
-            .await
-            .map(|_| ())
-            .map_err(|e| CatalogError::External(format!("cannot delete {url}: {e}")))
     }
 
     /// Deletes the directory of a table: its version hint first, then its earlier metadata
@@ -582,7 +769,11 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
     /// Commits are requirements and updates, as for Iceberg REST catalogs, which this catalog
     /// applies itself.
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        vec![LakehouseCapability::IcebergRestCommit]
+        vec![
+            LakehouseCapability::IcebergRestCommit,
+            LakehouseCapability::ExactIcebergCommitBase,
+            LakehouseCapability::HadoopMetadataHistory,
+        ]
     }
 
     fn table_creation_defaults(&self) -> TableCreationDefaults {
@@ -597,6 +788,34 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
     /// the table's directory, which holds its metadata (see `drop_table`).
     fn purges_dropped_tables(&self) -> bool {
         true
+    }
+
+    async fn lock_table_for_gc(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Option<TableGcGuard>> {
+        let url = self.table_url(database, table)?;
+        Ok(Some(Box::new(self.publication_locks(Some(&url)).await?)))
+    }
+
+    async fn resolve_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        if request.operation != LakehouseOperation::Read {
+            self.writable_root()?;
+        }
+        let status = self.get_table(database, table).await?;
+        Ok(resolve_lakehouse_table_status(
+            self.get_name(),
+            request.catalog_table,
+            &status,
+            request.operation,
+            &self.lakehouse_capabilities(),
+        ))
     }
 
     async fn plan_lakehouse_create(
@@ -622,6 +841,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         &self,
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
+        self.writable_root()?;
         if !options.format.eq_ignore_ascii_case("iceberg") {
             return Err(CatalogError::NotSupported(format!(
                 "Iceberg local catalog cannot create '{}' tables",
@@ -636,41 +856,12 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         database: &Namespace,
         options: CreateDatabaseOptions,
     ) -> CatalogResult<DatabaseStatus> {
-        let CreateDatabaseOptions {
-            if_not_exists,
-            comment,
-            location,
-            properties,
-        } = options;
-        let url = self.namespace_url(database)?;
-        if comment.is_some()
-            || !properties.is_empty()
-            || location.is_some_and(|location| !same_location(&location, &url))
-        {
-            return Err(CatalogError::NotSupported(format!(
-                "comments, properties and locations of namespaces in an iceberg_local catalog, which keeps {} at {}",
-                quote_namespace_if_needed(database),
-                table_location(&url)
-            )));
-        }
-        if self.namespace_exists(database).await? {
-            return if if_not_exists {
-                self.database_status(database)
-            } else {
-                Err(CatalogError::AlreadyExists(
-                    CatalogObject::Namespace,
-                    quote_namespace_if_needed(database),
-                ))
-            };
-        }
-        if self.is_table(&url).await? {
-            return Err(CatalogError::AlreadyExists(
-                CatalogObject::Table,
-                quote_namespace_if_needed(database),
-            ));
-        }
-        self.create_directory(&url).await?;
-        self.database_status(database)
+        let catalog = self.clone();
+        let database = database.clone();
+        self.locked(None, async move {
+            catalog.create_database_locked(&database, options).await
+        })
+        .await
     }
 
     async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
@@ -712,55 +903,12 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         database: &Namespace,
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
-        let DropDatabaseOptions { if_exists, cascade } = options;
-        if !self.namespace_exists(database).await? {
-            return if if_exists {
-                Ok(())
-            } else {
-                Err(CatalogError::NotFound(
-                    CatalogObject::Namespace,
-                    quote_namespace_if_needed(database),
-                ))
-            };
-        }
-        let url = self.namespace_url(database)?;
-        if cascade {
-            // Each table is dropped as `DROP TABLE` drops it: its directory is deleted, and with
-            // it everything in the namespace's directory.
-            for table in self.list_tables(database).await? {
-                let options = DropTableOptions {
-                    if_exists: true,
-                    purge: false,
-                };
-                self.drop_table(database, &table.name, options).await?;
-            }
-            for child in self.list_databases(Some(database)).await? {
-                let options = DropDatabaseOptions {
-                    if_exists: true,
-                    cascade: true,
-                };
-                self.drop_database(&child.database.try_into()?, options)
-                    .await?;
-            }
-        } else {
-            let listed = self
-                .store()?
-                .list_with_delimiter(Some(&url_to_object_path(&url)?))
-                .await
-                .map_err(|e| CatalogError::External(format!("cannot list {url}: {e}")))?;
-            if !listed.common_prefixes.is_empty()
-                || listed
-                    .objects
-                    .iter()
-                    .any(|object| object.location.filename() != Some(NAMESPACE_MARKER))
-            {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "Cannot drop non-empty namespace '{}', use CASCADE",
-                    quote_namespace_if_needed(database)
-                )));
-            }
-        }
-        self.remove_directory(&url).await
+        let catalog = self.clone();
+        let database = database.clone();
+        self.locked(None, async move {
+            catalog.drop_database_locked(&database, options).await
+        })
+        .await
     }
 
     async fn create_table(
@@ -769,6 +917,9 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         table: &str,
         mut options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        if options.publish_deadline.is_some() && !options.is_write_precondition {
+            publication::preparing();
+        }
         self.create_table_metadata_requirement(&options)?;
         let display = display_table(database, table);
         let table_url = self.table_url(database, table)?;
@@ -815,10 +966,20 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         }
         .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
         let result = match self
-            .commit(database, table, base, &staged.requirements, &staged.updates)
+            .commit(
+                database,
+                table,
+                base,
+                &staged.requirements,
+                &staged.updates,
+                options.publish_deadline,
+            )
             .await
         {
             Err(CatalogError::Conflict(_)) if staged.creates_table() => {
+                if options.mode.ignore_if_exists() {
+                    return self.get_table_for_commit(database, table).await;
+                }
                 return Err(CatalogError::AlreadyExists(CatalogObject::Table, display));
             }
             result => result?,
@@ -891,33 +1052,14 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()> {
-        let DropTableOptions { if_exists, purge } = options;
-        let Some((location, metadata)) = self.current_metadata(database, table).await? else {
-            return if if_exists {
-                Ok(())
-            } else {
-                Err(CatalogError::NotFound(
-                    CatalogObject::Table,
-                    display_table(database, table),
-                ))
-            };
-        };
-        let table_url = self.table_url(database, table)?;
-        let purged = match purge {
-            true => self.purged_files(&table_url, &location, &metadata).await?,
-            false => Vec::new(),
-        };
-        let result = self.remove_table_directory(&table_url).await;
-        self.table_states
-            .invalidate(&Self::table_key(database, table));
-        // A deletion that failed before the table's metadata was gone leaves the table, and its
-        // files with it. Once the metadata is gone the table is dropped, and the files listed
-        // for the purge can only be deleted now.
-        if result.is_err() && !matches!(self.current_metadata(database, table).await, Ok(None)) {
-            return result;
-        }
-        self.delete_purged_files(&table_url, purged).await;
-        result
+        let catalog = self.clone();
+        let database = database.clone();
+        let url = self.table_url(&database, table)?;
+        let table = table.to_string();
+        self.locked(Some(&url), async move {
+            catalog.drop_table_locked(&database, &table, options).await
+        })
+        .await
     }
 
     /// Tables cannot be renamed, as in Iceberg's Hadoop catalog: a table is the directory that
@@ -967,7 +1109,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
             }
             let base = Some((location, metadata));
             let conflict = match self
-                .commit(database, table, base, &requirements, &updates)
+                .commit(database, table, base, &requirements, &updates, None)
                 .await
             {
                 Ok(_) => return Ok(()),
@@ -990,6 +1132,9 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         table: &str,
         request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
+        if request.context.publish_deadline.is_some() {
+            publication::preparing();
+        }
         let LakehouseCommitRequest {
             context,
             format,
@@ -1027,7 +1172,14 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
             )));
         }
         let result = self
-            .commit(database, table, base, &requirements, &updates)
+            .commit(
+                database,
+                table,
+                base,
+                &requirements,
+                &updates,
+                context.publish_deadline,
+            )
             .await?;
         let payload = match payload {
             Some(payload) => payload,
@@ -1143,15 +1295,51 @@ fn same_location(location: &str, url: &Url) -> bool {
         .is_some_and(|location| table_location(&location) == table_location(url))
 }
 
-/// The path of a directory of a local warehouse: where the local object store keeps the
-/// directory's objects, so that the directory and its objects are the same.
 fn local_path(url: &Url) -> CatalogResult<Option<std::path::PathBuf>> {
-    if url.scheme() != "file" {
-        return Ok(None);
-    }
-    file_url_to_local_path(url)
-        .map(Some)
+    (url.scheme() == "file")
+        .then(|| file_url_to_local_path(url))
+        .transpose()
         .map_err(|e| CatalogError::InvalidArgument(format!("{url} is not a local path: {e}")))
+}
+
+fn table_lock_name(relative: &std::path::Path) -> String {
+    let hash = relative
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x100000001b3)
+        });
+    format!(".lakeserve-table-{:02x}.lock", hash as u8)
+}
+
+async fn lock_file(path: &std::path::Path, exclusive: bool) -> CatalogResult<std::fs::File> {
+    let failed =
+        |e: std::io::Error| CatalogError::External(format!("cannot lock {}: {e}", path.display()));
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .await
+        .map_err(failed)?
+        .into_std()
+        .await;
+    loop {
+        let lock = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match lock {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
+        }
+    }
 }
 
 fn display_table(database: &Namespace, table: &str) -> String {
@@ -1199,32 +1387,6 @@ async fn metadata_file(
         }
     }
     Ok(None)
-}
-
-/// Whether the table in `table_url` was dropped while a commit onto its metadata file at
-/// `location`, of `version`, wrote the next version: a drop deletes the version hint first and
-/// the metadata files after it, whereas the clean-up of old metadata files after a later commit
-/// keeps the hint and leaves a version after the next. A version written into a dropped table's
-/// directory would make the table appear again, with files that the drop deleted.
-async fn dropped_under(
-    store: &dyn ObjectStore,
-    table_url: &Url,
-    location: &str,
-    version: i32,
-) -> bool {
-    let gone = |result: object_store::Result<ObjectMeta>| {
-        matches!(result, Err(object_store::Error::NotFound { .. }))
-    };
-    let Ok(table) = url_to_object_path(table_url) else {
-        return false;
-    };
-    let metadata = table.join("metadata");
-    let Ok(base) = metadata_location_to_object_path_string(location) else {
-        return false;
-    };
-    gone(store.head(&Path::from(base)).await)
-        && gone(store.head(&metadata.clone().join(VERSION_HINT)).await)
-        && matches!(metadata_file(store, &metadata, version + 2).await, Ok(None))
 }
 
 /// The listed metadata file of the highest version in `metadata`, the metadata directory of a
@@ -1278,7 +1440,9 @@ async fn current_metadata_file(
     let Some((mut version, mut current)) = current else {
         return Ok(None);
     };
-    while let Some(next) = metadata_file(store, &metadata, version + 1).await? {
+    while version < i32::MAX
+        && let Some(next) = metadata_file(store, &metadata, version + 1).await?
+    {
         version += 1;
         current = next;
     }

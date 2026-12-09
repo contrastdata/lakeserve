@@ -11,11 +11,11 @@ use datafusion::arrow::ipc::reader::StreamReader;
 use futures::StreamExt;
 use lakeserve_common::actor::ActorSystem;
 use lakeserve_common::config::AppConfig;
-use lakeserve_session::session_manager::SessionManager;
 use tonic::Status;
 use uuid::Uuid;
 
 use crate::entrypoint::ServerServices;
+use crate::insert::AsyncInserts;
 use crate::server::SparkConnectServer;
 use crate::session_manager::create_spark_session_manager;
 use crate::spark::connect::execute_plan_response::{ResponseType, SqlCommandResult};
@@ -28,7 +28,7 @@ const USER_ID: &str = "local";
 /// that `USE`, `SET` and temporary views carry over from one to the next.
 pub struct LocalServer {
     server: SparkConnectServer,
-    sessions: SessionManager,
+    inserts: Option<Arc<AsyncInserts>>,
     system: ActorSystem,
     session: String,
 }
@@ -45,9 +45,8 @@ impl LocalServer {
             job_runners,
             admission,
             queries,
-            password: _,
-            inserts: _,
-            maintenance: _,
+            inserts,
+            ..
         } = services;
         let mut system = ActorSystem::new();
         let sessions = create_spark_session_manager(
@@ -55,13 +54,19 @@ impl LocalServer {
             runtime,
             resources,
             job_runners,
-            None,
+            inserts.clone(),
             &mut system,
         )?;
-        let server = SparkConnectServer::new(sessions.clone(), admission, queries);
+        let server = SparkConnectServer::new(sessions, admission, queries);
+        if let Some(inserts) = &inserts {
+            inserts.start(
+                server.session_manager().clone(),
+                Arc::clone(server.file_counts()),
+            );
+        }
         Ok(Self {
             server,
-            sessions,
+            inserts,
             system,
             session: Uuid::new_v4().to_string(),
         })
@@ -112,7 +117,10 @@ impl LocalServer {
 
     /// Ends the session, and waits for what the server runs in the background to stop.
     pub async fn shutdown(mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.sessions.shutdown().await?;
+        if let Some(inserts) = self.inserts {
+            inserts.close().await;
+        }
+        self.server.session_manager().shutdown().await?;
         self.system.join().await;
         Ok(())
     }

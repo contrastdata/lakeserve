@@ -46,6 +46,73 @@ fn append(counts: &mut TableFileCounts, index: u32, sizes: &[u64], added_ms: i64
 }
 
 #[test]
+fn refreshing_counts_reuses_unchanged_partition_keys() -> Result<(), &'static str> {
+    let mut before = table(&Policy::default());
+    append(&mut before, 0, &[10], 0);
+    append(&mut before, 1, &[10], 0);
+    let mut after = before.clone();
+    append(&mut after, 1, &[10], 10);
+    let (key, _) = before
+        .partitions
+        .get_key_value(&partition(0))
+        .ok_or("no p=0")?;
+    let (after_key, _) = after.partitions.get_key_value(key).ok_or("lost p=0")?;
+    assert!(std::ptr::eq(key, after_key));
+    Ok(())
+}
+
+#[test]
+fn a_maintained_table_is_checked_for_orphan_files_even_if_its_snapshot_never_changes() {
+    let policy = Policy::default();
+    assert!(
+        plan(&table(&policy), &policy, 48 * HOUR_MS, &LastRuns::default())
+            .actions
+            .iter()
+            .any(|action| action.kind() == "remove_orphan_files")
+    );
+    let last = LastRuns {
+        orphan_ms: Some(HOUR_MS),
+        ..Default::default()
+    };
+    let due = |policy: &Policy, now| {
+        plan(&table(policy), policy, now, &last)
+            .actions
+            .contains(&Action::RemoveOrphanFiles)
+    };
+    assert!(!due(&policy, 25 * HOUR_MS - 1));
+    assert!(due(&policy, 25 * HOUR_MS));
+    let fast = Policy::for_table(
+        &[(
+            "lakeserve.maintenance.orphan-interval-ms".into(),
+            "50".into(),
+        )]
+        .into(),
+    );
+    assert!(!due(&fast, HOUR_MS + 49));
+    assert!(due(&fast, HOUR_MS + 50));
+    assert!(!due(
+        &Policy {
+            gc_enabled: false,
+            ..fast
+        },
+        HOUR_MS + 50
+    ));
+}
+
+#[test]
+fn maintenance_only_schedules_gc_when_the_procedure_allows_it() {
+    for (property, enabled) in [(" FALSE ", false), ("bad", false), (" TrUe ", true)] {
+        let policy = Policy::for_table(&[("gc.enabled".into(), property.into())].into());
+        let actions = plan(&table(&policy), &policy, 48 * HOUR_MS, &LastRuns::default()).actions;
+        assert_eq!(
+            actions.contains(&Action::RemoveOrphanFiles),
+            enabled,
+            "{property}"
+        );
+    }
+}
+
+#[test]
 fn table_properties_override_the_policy() {
     let properties: HashMap<String, String> = [
         ("write.target-file-size-bytes", "1000"),
@@ -303,6 +370,26 @@ fn backpressure_grows_with_the_mergeable_files_of_one_partition() {
     );
     counts.maintained = false;
     assert_eq!(insert_pressure(&counts, &policy), InsertPressure::None);
+}
+
+#[test]
+fn compaction_relaxes_insert_pressure_before_spending_the_byte_budget_elsewhere() {
+    let policy = Policy {
+        slow_files: 4,
+        reject_files: 4,
+        max_bytes_per_run: 40 * MIB,
+        ..Policy::default()
+    };
+    let mut counts = table(&policy);
+    append(&mut counts, 0, &[MIB; 2], 0);
+    append(&mut counts, 1, &[10 * MIB; 4], 0);
+    assert!(matches!(
+        insert_pressure(&counts, &policy),
+        InsertPressure::Reject { .. }
+    ));
+    let runs = select(&counts, &policy, HOUR_MS);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].partition, partition(1));
 }
 
 #[test]

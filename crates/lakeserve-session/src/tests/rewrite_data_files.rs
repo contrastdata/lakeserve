@@ -1040,6 +1040,59 @@ async fn a_concurrent_delete_of_an_input_fails_the_rewrite() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_finished_file_between_inputs_is_not_an_equality_delete_barrier() -> Result<()> {
+    let tables = Shape {
+        version: 2,
+        partitioned: false,
+        deletes: Deletes::Equality,
+    }
+    .table_with(", 'lakeserve.maintenance.min-file-size-bytes'='8192'")
+    .await?;
+    tables
+        .sql("INSERT INTO t VALUES (7, 0, 'v'), (8, 0, 'v')")
+        .await?;
+    tables
+        .sql("INSERT INTO t SELECT id, id % 2, concat('v', id) FROM range(1000, 11000, 1, 1)")
+        .await?;
+    equality_delete(&tables, "id = 7").await?;
+    tables
+        .sql("INSERT INTO t VALUES (7, 0, 'v'), (9, 0, 'v')")
+        .await?;
+    let counts = lakeserve_iceberg::file_counts::FileCounts::new()
+        .refresh(
+            &tables.session,
+            &["spark_catalog".into(), "default".into(), "t".into()],
+        )
+        .await?
+        .ok_or("no table")?;
+    let policy = lakeserve_maintenance::Policy::for_table(&counts.properties);
+    let runs = lakeserve_maintenance::compaction::select(&counts, &policy, i64::MAX);
+    let [run] = runs.as_slice() else {
+        return Err("expected a single run".into());
+    };
+    assert_eq!(run.paths.len(), 2);
+    let done = data_files(&tables)
+        .await?
+        .into_iter()
+        .find(|file| file.records == 10000)
+        .ok_or("no done file")?;
+    assert!(!run.paths.contains(&done.path));
+    let paths = run
+        .paths
+        .iter()
+        .map(|p| format!("'{p}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = "SELECT id FROM t WHERE id < 10";
+    assert_eq!(sorted(&tables, sql).await?, ["7", "8", "9"]);
+    let rewritten = rewrite(&tables, &format!(", files => array({paths})")).await?;
+    assert_eq!(rewritten.rewritten_files, 2);
+    assert_eq!(sorted(&tables, sql).await?, ["7", "8", "9"]);
+    assert!(data_files(&tables).await?.contains(&done));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_concurrent_equality_delete_applies_to_the_rewritten_rows() -> Result<()> {
     for version in [2, 3] {
         let shape = Shape {

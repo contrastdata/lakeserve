@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use crate::counts::{PartitionFiles, PartitionId, TableFileCounts};
 use crate::policy::Policy;
+use crate::pressure::partition_pressure;
 
 /// A run of files of one partition to merge into files of the target size.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -144,15 +145,18 @@ pub fn select_in_partition(
 /// one, best first, as many as fit in [`Policy::max_bytes_per_run`] together. One action then
 /// keeps up with a table whose commits each write to many partitions.
 pub fn select(counts: &TableFileCounts, policy: &Policy, now_ms: i64) -> Vec<Run> {
-    let mut runs: Vec<Run> = counts
+    let mut runs: Vec<_> = counts
         .partitions
         .iter()
-        .filter_map(|(id, partition)| select_in_partition(id, partition, policy, now_ms))
+        .filter_map(|(id, partition)| {
+            let run = select_in_partition(id, partition, policy, now_ms)?;
+            Some((partition_pressure(partition, policy), run))
+        })
         .collect();
-    runs.sort_by(|a, b| a.score.total_cmp(&b.score));
+    runs.sort_by(|(pa, a), (pb, b)| pb.cmp(pa).then_with(|| a.score.total_cmp(&b.score)));
     let mut bytes = 0u64;
     let mut chosen = vec![];
-    for run in runs {
+    for (_, run) in runs {
         if !chosen.is_empty() && bytes.saturating_add(run.bytes) > policy.max_bytes_per_run {
             continue;
         }

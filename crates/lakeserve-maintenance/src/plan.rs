@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::compaction::{Run, select};
 use crate::counts::TableFileCounts;
 use crate::policy::Policy;
-use crate::pressure::{PressureLevel, partition_pressure};
+use crate::pressure::{PressureLevel, pressure_level};
 
 /// The least time between two expiries that the count of snapshots asks for.
 const EXPIRE_FOR_COUNT_INTERVAL: Duration = Duration::from_secs(60);
@@ -19,15 +19,22 @@ const EXPIRE_FOR_COUNT_INTERVAL: Duration = Duration::from_secs(60);
 pub enum Action {
     /// `rewrite_data_files` over exactly the files of these runs, into files of the target
     /// size, sorted in the table's sort order when it has one.
-    Compact { runs: Vec<Run> },
+    Compact {
+        runs: Vec<Run>,
+    },
     /// `rewrite_data_files` of the data files with too many deletes, in the named partitions,
     /// and the removal of the delete files that no longer apply.
-    RemoveDeletes { partitions: Vec<String> },
+    RemoveDeletes {
+        partitions: Vec<String>,
+    },
     /// `expire_snapshots` by the table's retention, and of the snapshots older than
     /// `older_than_ms` if set, as the cap on their count asks.
-    ExpireSnapshots { older_than_ms: Option<i64> },
+    ExpireSnapshots {
+        older_than_ms: Option<i64>,
+    },
     /// `compute_table_stats` of the current snapshot.
     ComputeStats,
+    RemoveOrphanFiles,
 }
 
 impl Action {
@@ -38,6 +45,7 @@ impl Action {
             Action::RemoveDeletes { .. } => "remove_deletes",
             Action::ExpireSnapshots { .. } => "expire_snapshots",
             Action::ComputeStats => "compute_stats",
+            Action::RemoveOrphanFiles => "remove_orphan_files",
         }
     }
 }
@@ -49,6 +57,7 @@ pub struct LastRuns {
     pub expire_ms: Option<i64>,
     pub stats_ms: Option<i64>,
     pub deletes_ms: Option<i64>,
+    pub orphan_ms: Option<i64>,
 }
 
 /// The maintenance a table is behind on.
@@ -92,59 +101,53 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
                 >= u64::try_from(interval.as_millis()).unwrap_or(u64::MAX)
         })
     };
-    let pressure = counts
-        .partitions
-        .values()
-        .map(|partition| partition_pressure(partition, policy))
-        .max();
     let stale_statistics = counts.records > 0
         && (!counts.statistics.present
             || counts.statistics.unreflected_rows > 0
                 && counts.statistics.unreflected_rows as f64
                     >= policy.stats_changed_ratio * counts.records as f64);
-    let backlog = Backlog {
-        partitions: counts.partitions.len(),
-        data_files: counts.data_files().0,
-        unfinished_files: counts.unfinished_files(),
-        mergeable_files: counts
-            .partitions
-            .values()
-            .map(|p| p.mergeable(policy))
-            .sum(),
-        unfinished_bytes: counts
-            .partitions
-            .values()
-            .map(|p| p.unfinished_bytes())
-            .sum(),
-        peak_mergeable_files: counts
-            .partitions
-            .values()
-            .map(|p| p.mergeable(policy))
-            .max()
-            .unwrap_or(0),
-        pressure,
+    let mut backlog = Backlog {
+        partitions: counts.partitions.size(),
         snapshots: counts.snapshots.len(),
-        delete_files: counts.delete_files(),
         stale_statistics,
+        ..Default::default()
     };
-    let mut actions = vec![];
-    let runs = select(counts, policy, now_ms);
-    let compaction = (!runs.is_empty()).then_some(Action::Compact { runs });
-    if pressure >= Some(PressureLevel::Compact)
-        && let Some(compaction) = &compaction
-    {
-        actions.push(compaction.clone());
+    for p in counts.partitions.values() {
+        let mergeable = p.mergeable(policy);
+        backlog.data_files += p.files;
+        backlog.delete_files += p.delete_files;
+        backlog.unfinished_files += p.unfinished.len();
+        backlog.unfinished_bytes += p.unfinished_bytes();
+        backlog.mergeable_files += mergeable;
+        backlog.peak_mergeable_files = backlog.peak_mergeable_files.max(mergeable);
     }
+    if backlog.partitions != 0 {
+        backlog.pressure = Some(pressure_level(backlog.peak_mergeable_files, policy));
+    }
+    let mut actions = vec![];
     if let Some(expiry) = expiry(counts, policy, now_ms, last) {
         actions.push(expiry);
+    }
+    if counts.maintained
+        && policy.gc_enabled
+        && elapsed(
+            Some(last.orphan_ms.unwrap_or_default()),
+            policy.orphan_interval,
+        )
+    {
+        actions.push(Action::RemoveOrphanFiles);
     }
     if stale_statistics && elapsed(last.stats_ms, policy.stats_min_interval) {
         actions.push(Action::ComputeStats);
     }
-    if let Some(compaction) = compaction
-        && !actions.contains(&compaction)
-    {
-        actions.push(compaction);
+    let runs = select(counts, policy, now_ms);
+    if !runs.is_empty() {
+        let at = if backlog.pressure >= Some(PressureLevel::Compact) {
+            0
+        } else {
+            actions.len()
+        };
+        actions.insert(at, Action::Compact { runs });
     }
     let deletes: Vec<String> = counts
         .partitions

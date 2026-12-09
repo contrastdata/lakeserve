@@ -239,7 +239,7 @@ fn patterns() -> [Pattern; 3] {
             bytes_per_partition: 16 << 10,
             writes_until: 30 * MINUTE,
             ends: 2 * HOUR,
-            max_write_amplification: 8.0,
+            max_write_amplification: 6.0,
         },
     ]
 }

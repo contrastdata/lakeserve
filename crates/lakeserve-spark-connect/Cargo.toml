@@ -12,6 +12,7 @@ publish = { workspace = true }
 workspace = true
 
 [dependencies]
+moka = { workspace = true }
 lakeserve-memory = { path = "../lakeserve-memory" }
 lakeserve-common = { path = "../lakeserve-common" }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }

@@ -28,6 +28,7 @@ url = { workspace = true }
 arrow-schema = { workspace = true }
 thiserror = { workspace = true }
 either = { workspace = true }
+educe = { workspace = true }
 num-bigint = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

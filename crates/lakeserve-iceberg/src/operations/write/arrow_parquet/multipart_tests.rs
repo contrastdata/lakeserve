@@ -35,6 +35,7 @@ enum Fault {
     PendingCreate,
     PendingPart,
     PendingCompletion,
+    GatedCompletion,
     PartError,
     CompletionError,
     LostAcknowledgement,
@@ -51,6 +52,8 @@ struct Events {
     create_release: Notify,
     part_started: Notify,
     completion_started: Notify,
+    complete_release: Notify,
+    complete_finished: Notify,
     abort_started: Notify,
     abort_release: Notify,
     abort_finished: Notify,
@@ -190,10 +193,14 @@ impl MultipartUpload for Upload {
         if self.fault == Fault::PendingCompletion {
             futures::future::pending::<()>().await;
         }
+        if self.fault == Fault::GatedCompletion {
+            self.events.complete_release.notified().await;
+        }
         if self.fault == Fault::CompletionError {
             return Err(injected_error());
         }
         let result = self.inner()?.complete().await?;
+        self.events.complete_finished.notify_one();
         if self.fault == Fault::LostAcknowledgement {
             return Err(injected_error());
         }
@@ -291,6 +298,46 @@ async fn cancellation_aborts(fault: Fault) {
 #[tokio::test]
 async fn cancellation_during_multipart_completion_aborts_owned_upload() {
     cancellation_aborts(Fault::PendingCompletion).await;
+}
+
+#[tokio::test]
+#[expect(clippy::unwrap_used)]
+async fn a_multipart_completion_that_outlives_its_writer_removes_its_object() {
+    use datafusion::execution::object_store::ObjectStoreRegistry;
+    use lakeserve_common::runtime::RuntimeHandle;
+    use lakeserve_common::storage_credentials::scoped_scheme;
+    use lakeserve_object_store::DynamicObjectStoreRegistry;
+
+    let (_unused, memory, _pool, store) = fixture(Fault::GatedCompletion);
+    let handle = tokio::runtime::Handle::current();
+    let registry = DynamicObjectStoreRegistry::new(
+        RuntimeHandle::new(handle.clone(), handle),
+        Default::default(),
+    );
+    let url = url::Url::parse(&format!("{}://bucket/", scoped_scheme("s3", 1))).unwrap();
+    registry.register_store(&url, store.clone());
+    let path = Path::from("late");
+    let mut sink = ParquetObjectSink::new(
+        registry.get_store(&url).unwrap(),
+        path.clone(),
+        memory.output(),
+    );
+    sink.write(Bytes::from(vec![7; UPLOAD_PART_SIZE]))
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move { sink.complete().await });
+    notified(&store.events.completion_started).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    store.events.complete_release.notify_one();
+    notified(&store.events.complete_finished).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.head(&path).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

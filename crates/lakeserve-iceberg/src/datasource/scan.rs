@@ -132,6 +132,14 @@ fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory> {
     ))
 }
 
+pub(crate) type AppendedFiles = Vec<(Arc<DataFile>, i64)>;
+
+#[derive(Clone, Debug)]
+enum SelectedFiles {
+    Sample(FileSample),
+    Appended(Arc<AppendedFiles>),
+}
+
 /// A fixed Iceberg read snapshot and its scan refinements.
 #[derive(Debug, Clone)]
 pub struct IcebergScan {
@@ -176,8 +184,8 @@ pub struct IcebergScan {
     /// learns of its scans; its location until then.
     table_id: Arc<str>,
     bloom_workload_table: Option<uuid::Uuid>,
-    /// `TABLESAMPLE SYSTEM`: the data files the scan reads, with their deletes.
-    file_sample: Option<FileSample>,
+    /// The subset of data files the scan reads, with their deletes.
+    selected_files: Option<SelectedFiles>,
     /// The first rows in an order that a top-N above the scan keeps, which only some files may
     /// hold.
     top_n: Option<TopNFiles>,
@@ -206,7 +214,12 @@ impl IcebergScan {
     /// snapshot's, so it answers no count from the snapshot's summary and its files name no table
     /// version for the optimizer's history.
     pub(crate) fn with_file_sample(mut self, sample: FileSample) -> Self {
-        self.file_sample = Some(sample);
+        self.selected_files = Some(SelectedFiles::Sample(sample));
+        self
+    }
+
+    pub(crate) fn with_appended_files(mut self, files: AppendedFiles) -> Self {
+        self.selected_files = Some(SelectedFiles::Appended(Arc::new(files)));
         self
     }
 
@@ -248,7 +261,7 @@ impl IcebergScan {
     /// The rows of the snapshot as its summary counts them, when no delete file can remove any:
     /// what an unfiltered `COUNT(*)` returns, without reading the manifests.
     pub(crate) fn summary_row_count(&self) -> Option<usize> {
-        if self.file_sample.is_some() {
+        if self.selected_files.is_some() {
             return None;
         }
         let summary = &self.snapshot.as_ref()?.summary.additional_properties;
@@ -262,7 +275,7 @@ impl IcebergScan {
     fn scan_table(&self) -> Option<ScanTable> {
         // A sample, and a read with storage credentials of its own, neither record nor read the
         // history that reads of other sessions share.
-        if self.file_sample.is_some() || self.is_scoped() {
+        if self.selected_files.is_some() || self.is_scoped() {
             return None;
         }
         let snapshot = self.snapshot.as_ref()?;
@@ -360,7 +373,7 @@ impl IcebergScan {
             frequent_items: None,
             table_id,
             bloom_workload_table: None,
-            file_sample: None,
+            selected_files: None,
             top_n: None,
             unanswered: None,
             streamed: None,
@@ -418,7 +431,7 @@ impl IcebergScan {
             frequent_items: None,
             table_id,
             bloom_workload_table: None,
-            file_sample: None,
+            selected_files: None,
             top_n: None,
             unanswered: None,
             streamed: None,

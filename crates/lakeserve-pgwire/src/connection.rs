@@ -1384,6 +1384,7 @@ fn value_bytes(value: &Value) -> usize {
 /// A bound statement, and its rows once it runs.
 struct Portal {
     statement: Arc<Prepared>,
+    planning_bytes: usize,
     /// When it was bound, in the order of the connection's portals, which tells the portals that
     /// a rollback to a savepoint closes.
     seq: u64,
@@ -1401,6 +1402,7 @@ struct Portal {
 impl Portal {
     fn new(statement: Arc<Prepared>, params: Vec<Value>, formats: Vec<i16>) -> Self {
         Self {
+            planning_bytes: statement.sql.len(),
             statement,
             seq: 0,
             _retained: None,
@@ -2156,6 +2158,7 @@ impl Connection {
     ) -> Result<(), PgError> {
         // After an error in the extended protocol, messages are skipped until `Sync`.
         let mut skipping = false;
+        let server = Arc::clone(&self.shared.server);
         loop {
             let (timeout, idle_error) = match self.idle_timeout() {
                 Some((timeout, error)) => (Some(timeout), Some(error)),
@@ -2183,7 +2186,12 @@ impl Connection {
                 return Err(session_closed());
             }
             let incoming = incoming?;
-            let message = parse_frontend(incoming.tag, incoming.body.clone())?;
+            let size = incoming.body.len();
+            let message = server
+                .plan_request(size, async {
+                    parse_frontend(incoming.tag, incoming.body.clone())
+                })
+                .await?;
             // A stopping server starts no more statements; what a connection runs already, as
             // the rows of a portal, goes on.
             if self.shared.stopping.is_cancelled()
@@ -2212,7 +2220,9 @@ impl Connection {
                 _ if skipping => {}
                 Frontend::Flush => self.flush().await?,
                 Frontend::Query(sql) => {
-                    self.simple_query(&sql).await?;
+                    server
+                        .plan_request(sql.len(), self.simple_query(&sql))
+                        .await?;
                     self.out.ready_for_query(self.transaction.status());
                     self.flush().await?;
                 }
@@ -2229,7 +2239,24 @@ impl Connection {
                 }
                 Frontend::CopyData | Frontend::CopyDone | Frontend::CopyFail => {}
                 message => {
-                    if let Err(error) = self.extended(message).await {
+                    let retained = match &message {
+                        Frontend::Bind {
+                            statement: name, ..
+                        }
+                        | Frontend::Describe {
+                            portal: false,
+                            name,
+                        } => self.statements.get(name).map_or(0, |s| s.sql.len()),
+                        Frontend::Describe { portal: true, name }
+                        | Frontend::Execute { portal: name, .. } => {
+                            self.portals.get(name).map_or(0, |p| p.planning_bytes)
+                        }
+                        _ => 0,
+                    };
+                    if let Err(error) = server
+                        .plan_request(size.saturating_add(retained), self.extended(message))
+                        .await
+                    {
                         if error.severity == Severity::Fatal {
                             return Err(error);
                         }
@@ -2504,12 +2531,32 @@ impl Connection {
                 if self.transaction == Transaction::Failed && !is_transaction_end(&prepared.kind) {
                     return Err(aborted());
                 }
+                let (parameter_bytes, largest) = values
+                    .iter()
+                    .map(value_bytes)
+                    .fold((0usize, 0usize), |(sum, max), bytes| {
+                        (sum + bytes, max.max(bytes))
+                    });
                 let bytes = RETAINED_COST
                     + portal.len()
-                    + values.iter().map(value_bytes).sum::<usize>()
+                    + parameter_bytes
                     + result_formats.len() * size_of::<i16>();
                 let retained = self.retain(bytes)?;
                 let mut bound = Portal::new(prepared, values, result_formats);
+                let sql = &bound.statement.sql;
+                let small = lakeserve_spark_connect::insert::SMALL_WORK;
+                bound.planning_bytes = sql.len().saturating_add(parameter_bytes);
+                if bound.planning_bytes < small
+                    && largest.saturating_mul(sql.len()) >= small - sql.len()
+                {
+                    let references = significant(sql)?
+                        .iter()
+                        .filter(|t| t.param().is_some())
+                        .count();
+                    let expanded = largest.saturating_mul(2).saturating_mul(references);
+                    bound.planning_bytes =
+                        bound.planning_bytes.max(sql.len().saturating_add(expanded));
+                }
                 bound.seq = self.next_portal;
                 bound._retained = Some(retained);
                 self.next_portal += 1;

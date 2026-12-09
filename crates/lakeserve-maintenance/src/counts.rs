@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use rpds::RedBlackTreeMapSync;
 use serde::Serialize;
 
 use crate::Policy;
@@ -130,7 +131,7 @@ pub struct TableFileCounts {
     pub min_file_size: u64,
     /// Whether the table has a sort order, which a compaction sorts the rows it writes by.
     pub sorted: bool,
-    pub partitions: BTreeMap<PartitionId, PartitionFiles>,
+    pub partitions: RedBlackTreeMapSync<PartitionId, PartitionFiles>,
     /// All snapshots of the table, its references' and those no reference reaches.
     pub snapshots: Vec<SnapshotInfo>,
     /// The manifests of the current snapshot and their bytes.
@@ -142,6 +143,24 @@ pub struct TableFileCounts {
 }
 
 impl TableFileCounts {
+    fn change_partition(
+        &mut self,
+        id: PartitionId,
+        name: impl FnOnce() -> String,
+        change: impl FnOnce(&mut PartitionFiles),
+    ) {
+        if let Some(partition) = self.partitions.get_mut(&id) {
+            change(partition);
+        } else {
+            let mut partition = PartitionFiles {
+                name: name(),
+                ..Default::default()
+            };
+            change(&mut partition);
+            self.partitions.insert_mut(id, partition);
+        }
+    }
+
     /// Counts a data file that a snapshot added; `appended` when the commit was not a
     /// compaction.
     pub fn add_data_file(
@@ -152,29 +171,24 @@ impl TableFileCounts {
         appended: bool,
     ) {
         let unfinished = file.size < self.min_file_size;
-        let entry = self
-            .partitions
-            .entry(partition)
-            .or_insert_with(|| PartitionFiles {
-                name: name(),
-                ..PartitionFiles::default()
-            });
-        entry.files += 1;
-        entry.bytes = entry.bytes.saturating_add(file.size);
-        entry.records = entry.records.saturating_add(file.records);
-        if appended {
-            entry.last_append_ms = Some(
-                entry
-                    .last_append_ms
-                    .map_or(file.added_ms, |ms| ms.max(file.added_ms)),
-            );
-        }
-        if unfinished {
-            let at = entry.unfinished.partition_point(|other| {
-                (other.data_sequence, &other.path) < (file.data_sequence, &file.path)
-            });
-            entry.unfinished.insert(at, file);
-        }
+        self.change_partition(partition, name, |entry| {
+            entry.files += 1;
+            entry.bytes = entry.bytes.saturating_add(file.size);
+            entry.records = entry.records.saturating_add(file.records);
+            if appended {
+                entry.last_append_ms = Some(
+                    entry
+                        .last_append_ms
+                        .map_or(file.added_ms, |ms| ms.max(file.added_ms)),
+                );
+            }
+            if unfinished {
+                let at = entry.unfinished.partition_point(|other| {
+                    (other.data_sequence, &other.path) < (file.data_sequence, &file.path)
+                });
+                entry.unfinished.insert(at, file);
+            }
+        });
     }
 
     /// Forgets a data file that a snapshot deleted.
@@ -195,7 +209,7 @@ impl TableFileCounts {
             entry.unfinished.retain(|file| file.path != path);
         }
         if entry.files == 0 && entry.delete_files == 0 {
-            self.partitions.remove(partition);
+            self.partitions.remove_mut(partition);
         }
     }
 
@@ -209,20 +223,15 @@ impl TableFileCounts {
         added: bool,
     ) {
         if added {
-            let entry = self
-                .partitions
-                .entry(partition)
-                .or_insert_with(|| PartitionFiles {
-                    name: name(),
-                    ..PartitionFiles::default()
-                });
-            entry.delete_files += 1;
-            entry.deleted_records = entry.deleted_records.saturating_add(records);
+            self.change_partition(partition, name, |entry| {
+                entry.delete_files += 1;
+                entry.deleted_records = entry.deleted_records.saturating_add(records);
+            });
         } else if let Some(entry) = self.partitions.get_mut(&partition) {
             entry.delete_files = entry.delete_files.saturating_sub(1);
             entry.deleted_records = entry.deleted_records.saturating_sub(records);
             if entry.files == 0 && entry.delete_files == 0 {
-                self.partitions.remove(&partition);
+                self.partitions.remove_mut(&partition);
             }
         }
     }

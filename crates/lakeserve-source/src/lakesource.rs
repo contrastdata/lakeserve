@@ -185,12 +185,22 @@ impl LakeSourceCreateTableInfo {
 }
 
 /// Storage metadata created by a lake source before catalog registration.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Default)]
 pub struct LakeSourceCreateTableResult {
+    /// Ownership of a new metadata file, never one read from an existing table.
+    pub staged_metadata: Option<(
+        Box<dyn StagedTableMetadata>,
+        lakeserve_common_datafusion::catalog::PublishDeadline,
+    )>,
     pub properties: Vec<(String, String)>,
     /// Authoritative schema and partitioning when registering an existing table.
     pub schema: Option<SchemaRef>,
     pub partition_by: Option<Vec<CatalogPartitionField>>,
+}
+
+/// Deletes the staged metadata on drop unless a catalog request may have published it.
+pub trait StagedTableMetadata: Send + Sync {
+    fn submitted(&mut self) -> &mut bool;
 }
 
 #[derive(Debug, Default)]

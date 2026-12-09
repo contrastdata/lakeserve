@@ -17,7 +17,7 @@ use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::provider::{CatalogProvider, CreateTableOptions, Namespace};
 use lakeserve_catalog::utils::{quote_name_if_needed, quote_namespace_if_needed};
 use lakeserve_common_datafusion::catalog::{
-    CatalogTableConstraint, TableColumnStatus, TableKind, TableStatus,
+    CatalogTableConstraint, PublishDeadline, TableColumnStatus, TableKind, TableStatus,
 };
 use lakeserve_iceberg::StructType;
 use lakeserve_iceberg::operations::helpers::{SchemaFor, check_schema_format_version};
@@ -49,6 +49,7 @@ pub(crate) fn planned_table_status(
         properties,
         is_external,
         is_write_precondition: _,
+        publish_deadline: _,
     } = options;
     let columns = columns
         .into_iter()
@@ -118,7 +119,7 @@ impl IcebergRestCatalogProvider {
         }
         let mut request = create_table_request(table, options.clone())?;
         request.stage_create = Some(true);
-        let staged = self.send_create_table(database, &request).await;
+        let staged = self.send_create_table(database, &request, None).await;
         match staged.map(|result| result.metadata.location) {
             Ok(Some(location)) => Ok(location),
             Ok(None) => Err(CatalogError::External(format!(
@@ -138,12 +139,13 @@ impl IcebergRestCatalogProvider {
         &self,
         database: &Namespace,
         request: &r#gen::CreateTableRequest,
+        publish_deadline: Option<PublishDeadline>,
     ) -> CatalogResult<r#gen::LoadTableResult> {
         self.validate_glue_schema(&request.schema)?;
         let catalog_config = self.resolved_catalog_config().await?;
         let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
-        self.with_write_auth_retry(|client| {
+        self.with_publication_auth_retry(publish_deadline, |client| {
             let prefix = prefix.clone();
             let namespace = namespace.clone();
             let request = request.clone();
@@ -152,6 +154,11 @@ impl IcebergRestCatalogProvider {
         .await?
         .map(|response| response.inner)
         .map_err(|e| match e.status() {
+            _ if request.stage_create != Some(true) && Self::commit_state_is_unknown(&e) => {
+                CatalogError::CommitStateUnknown(
+                    format!("creation of {} may have succeeded: {e}", request.name).into(),
+                )
+            }
             Some(reqwest::StatusCode::CONFLICT) => CatalogError::AlreadyExists(
                 CatalogObject::Table,
                 format!(
@@ -196,7 +203,13 @@ impl IcebergRestCatalogProvider {
             .map(to_rest)
             .collect::<CatalogResult<Vec<r#gen::TableUpdate>>>()?;
         let response = self
-            .update_table(database, table, requirements, updates)
+            .update_table(
+                database,
+                table,
+                requirements,
+                updates,
+                options.publish_deadline,
+            )
             .await?
             .map_err(|e| commit_error(database, table, e))?;
         self.forget_table_state(database, table).await?;
@@ -215,6 +228,7 @@ impl IcebergRestCatalogProvider {
         table: &str,
         requirements: Vec<r#gen::TableRequirement>,
         updates: Vec<r#gen::TableUpdate>,
+        publish_deadline: Option<PublishDeadline>,
     ) -> CatalogResult<Result<r#gen::CommitTableResponse, CommitError>> {
         let catalog_config = self.resolved_catalog_config().await?;
         let prefix = catalog_config.prefix();
@@ -230,7 +244,7 @@ impl IcebergRestCatalogProvider {
         self.validate_glue_commit(database, table, &mut request)
             .await?;
         let table_name = table.to_string();
-        self.with_write_auth_retry(|client| {
+        self.with_publication_auth_retry(publish_deadline, |client| {
             let prefix = prefix.clone();
             let namespace = namespace.clone();
             let table_name = table_name.clone();
@@ -266,6 +280,7 @@ pub(super) fn create_table_request(
         properties,
         is_external: _,
         is_write_precondition: _,
+        publish_deadline: _,
     } = options;
     let format_version = requested_iceberg_format_version(&properties)?;
     let fields = columns_to_nested_fields(&columns, format_version)?;
@@ -349,6 +364,11 @@ fn commit_error(database: &Namespace, table: &str, error: CommitError) -> Catalo
         quote_name_if_needed(table)
     );
     match error.status() {
+        _ if IcebergRestCatalogProvider::commit_state_is_unknown(&error) => {
+            CatalogError::CommitStateUnknown(
+                format!("commit to {name} may have succeeded: {error}").into(),
+            )
+        }
         Some(reqwest::StatusCode::NOT_FOUND) => CatalogError::NotFound(CatalogObject::Table, name),
         Some(reqwest::StatusCode::CONFLICT) => CatalogError::Conflict(format!(
             "Iceberg REST catalog commit conflict for {name}: {error}"

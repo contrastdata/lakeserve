@@ -24,7 +24,7 @@ use lakeserve_catalog::provider::{
 use lakeserve_common_datafusion::catalog::{
     CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus, LakehouseAuthority,
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
-    ScanAuthority, TableKind, TableStatus,
+    PublishDeadline, ScanAuthority, TableKind, TableStatus,
 };
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -62,6 +62,8 @@ enum AfterRefusal {
     NotSupported,
     /// That it has no such table.
     NotFound,
+    RenamedAfterUnknown,
+    LostPointerResponse,
     /// Not at all.
     Fails,
 }
@@ -76,6 +78,7 @@ impl AfterRefusal {
 /// A catalog of table `c.d.t`, which refuses every commit to it as a conflict, and then answers
 /// about the table as `after_refusal` says.
 struct RefusingCatalog {
+    writer_deadline: PublishDeadline,
     metadata_location: String,
     after_refusal: AfterRefusal,
     refused: AtomicBool,
@@ -89,7 +92,7 @@ impl RefusingCatalog {
             AfterRefusal::Answers
         };
         let properties = match answer {
-            AfterRefusal::Answers => vec![(
+            AfterRefusal::Answers | AfterRefusal::LostPointerResponse => vec![(
                 "metadata_location".to_string(),
                 self.metadata_location.clone(),
             )],
@@ -99,7 +102,7 @@ impl RefusingCatalog {
                     "loading a table for a commit".to_string(),
                 ));
             }
-            AfterRefusal::NotFound => {
+            AfterRefusal::NotFound | AfterRefusal::RenamedAfterUnknown => {
                 return Err(CatalogError::NotFound(
                     CatalogObject::Table,
                     table.to_string(),
@@ -195,9 +198,18 @@ impl CatalogProvider for RefusingCatalog {
         &self,
         _database: &Namespace,
         _table: &str,
-        _options: AlterTableOptions,
+        options: AlterTableOptions,
     ) -> CatalogResult<()> {
+        assert_eq!(options.publish_deadline(), Some(self.writer_deadline));
         self.refused.store(true, Ordering::SeqCst);
+        if self.after_refusal == AfterRefusal::LostPointerResponse {
+            return Err(CatalogError::External("pointer request interrupted".into()));
+        }
+        if self.after_refusal == AfterRefusal::RenamedAfterUnknown {
+            return Err(CatalogError::CommitStateUnknown(
+                "lost pointer update answer".to_string().into(),
+            ));
+        }
         Err(CatalogError::Conflict(
             "the metadata location moved".to_string(),
         ))
@@ -207,9 +219,15 @@ impl CatalogProvider for RefusingCatalog {
         &self,
         _database: &Namespace,
         _table: &str,
-        _request: LakehouseCommitRequest,
+        request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
+        assert_eq!(request.context.publish_deadline, Some(self.writer_deadline));
         self.refused.store(true, Ordering::SeqCst);
+        if self.after_refusal == AfterRefusal::RenamedAfterUnknown {
+            return Ok(LakehouseCommitOutcome::StateUnknown {
+                message: "lost commit answer".into(),
+            });
+        }
         Ok(LakehouseCommitOutcome::RetryableConflict {
             message: "the table changed".to_string(),
         })
@@ -397,10 +415,14 @@ fn lakehouse_table(
 async fn refused_write(
     fixture: Fixture,
     after_refusal: AfterRefusal,
-    lakehouse_table: LakehouseExecutionContext,
+    mut lakehouse_table: LakehouseExecutionContext,
     staged: bool,
 ) -> (bool, String) {
+    let writer_deadline = lakehouse_table.publish_deadline.take().unwrap_or_else(|| {
+        PublishDeadline::from_unix_millis(PublishDeadline::start().as_unix_millis() - 10_000)
+    });
     let catalog: Arc<dyn CatalogProvider> = Arc::new(RefusingCatalog {
+        writer_deadline,
         metadata_location: fixture.metadata_location,
         after_refusal,
         refused: AtomicBool::new(false),
@@ -427,6 +449,7 @@ async fn refused_write(
             encode_add_data_files(vec![data_file()]).expect("data file action"),
             encode_commit_meta(CommitMeta {
                 table_uri: TABLE.to_string(),
+                publish_deadline: Some(writer_deadline),
                 row_count: 1,
                 table_properties: fixture.properties,
                 writer_partitions: 1,
@@ -479,6 +502,97 @@ const AFTER_REFUSAL: [AfterRefusal; 5] = [
     AfterRefusal::NotFound,
     AfterRefusal::Fails,
 ];
+
+#[tokio::test]
+async fn expired_publication_abandons_staged_and_ordinary_writer_files() {
+    for (pointer, authority) in [
+        (
+            MetadataPointerAuthority::IcebergRest,
+            CommitAuthority::IcebergRestCommit,
+        ),
+        (
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+    ] {
+        for staged in [false, true] {
+            let mut context =
+                serde_json::to_value(lakehouse_table(pointer, authority)).expect("context");
+            context["publish_deadline"] = 0.into();
+            let fixture = table(!staged, 1).await;
+            let (kept, error) = refused_write(
+                fixture,
+                AfterRefusal::Fails,
+                serde_json::from_value(context).expect("expired context"),
+                staged,
+            )
+            .await;
+            assert!(
+                error.contains("publish deadline") && !kept,
+                "{authority:?}, staged={staged}: {error}; kept={kept}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unclassified_submitted_pointer_error_does_not_delete_staged_files() {
+    let (kept, error) = refused_write(
+        table(false, 1).await,
+        AfterRefusal::LostPointerResponse,
+        lakehouse_table(
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+        true,
+    )
+    .await;
+    assert!(kept, "{error}");
+    assert!(error.contains("commit state unknown"), "{error}");
+}
+
+#[tokio::test]
+async fn a_commit_state_unknown_followed_by_rename_keeps_the_writers_files() {
+    for (pointer, commit) in [
+        (
+            MetadataPointerAuthority::IcebergRest,
+            CommitAuthority::IcebergRestCommit,
+        ),
+        (
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+    ] {
+        for staged in [false, true] {
+            let fixture = table(!staged, 1).await;
+            let store = Arc::clone(&fixture.store);
+            let (kept, error) = refused_write(
+                fixture,
+                AfterRefusal::RenamedAfterUnknown,
+                lakehouse_table(pointer, commit),
+                staged,
+            )
+            .await;
+            assert!(
+                kept && error.contains("lost"),
+                "{commit:?}, staged={staged}: {error}"
+            );
+            let files = store
+                .list(Some(&Path::from("table/metadata")))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("metadata files");
+            assert!(
+                files
+                    .iter()
+                    .filter(|file| file.location.as_ref().ends_with(".avro"))
+                    .count()
+                    >= 2,
+                "{files:?}"
+            );
+        }
+    }
+}
 
 #[tokio::test]
 async fn a_refused_catalog_commit_deletes_its_files_only_when_the_table_lacks_its_snapshot() {

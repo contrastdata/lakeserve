@@ -1,11 +1,56 @@
 #![expect(clippy::unwrap_used, clippy::panic)]
 
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Int32Array, RecordBatch};
+use datafusion::common::DataFusionError;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::stream;
+use lakeserve_common_datafusion::error::{CommitStateUnknownError, CommitValidationError};
 use lakeserve_maintenance::compaction::Run;
 use lakeserve_maintenance::{Action, PartitionId, Policy};
 use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 
-use super::statement;
+use super::{count_rows, statement};
+
+#[test]
+fn an_ambiguous_commit_is_not_a_conflict_even_after_a_validation_error() {
+    let conflict = || DataFusionError::External(Box::new(CommitValidationError("conflict".into())));
+    assert!(super::is_conflict(&conflict()));
+    let unknown = DataFusionError::External(Box::new(CommitStateUnknownError("timeout".into())));
+    assert!(super::is_conflict(&DataFusionError::Collection(vec![
+        conflict(),
+        conflict()
+    ])));
+    let mixed = DataFusionError::Collection(vec![conflict(), unknown]);
+    assert!(!super::is_conflict(&mixed));
+    assert!(!super::is_conflict(&mixed.context("maintenance")));
+}
+
+#[tokio::test]
+async fn counts_result_rows_across_batches_only_if_the_stream_finishes() {
+    let batch = RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(vec![1, 2, 3])) as _)])
+        .unwrap();
+    let stream = |batches| {
+        Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(batches),
+        )) as _
+    };
+    let batches = vec![
+        Ok(batch.slice(0, 1)),
+        Ok(batch.slice(0, 0)),
+        Ok(batch.clone()),
+    ];
+    assert_eq!(count_rows(stream(batches)).await.unwrap(), 4);
+    assert_eq!(count_rows(stream(vec![])).await.unwrap(), 0);
+    let failed = vec![
+        Ok(batch.clone()),
+        Err(DataFusionError::Execution("late failure".into())),
+    ];
+    assert!(count_rows(stream(failed)).await.is_err());
+}
 
 fn table() -> Vec<String> {
     ["my cat", "db", "t`x"].map(String::from).to_vec()

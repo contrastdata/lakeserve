@@ -7,6 +7,7 @@ use roaring::{RoaringBitmap, RoaringTreemap};
 use url::Url;
 
 use super::StoreContext;
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::{DataContentType, DataFile, DataFileFormat, Literal};
 use crate::utils::external_error;
 
@@ -107,6 +108,7 @@ pub(crate) async fn write_deletion_vectors(
     let mut blobs = Vec::new();
     let mut entries = Vec::new();
     let mut files = Vec::new();
+    let mut uploads = UncommittedFiles::default();
     let mut footer_size = 0;
     for mut vector in vectors {
         let blob = encode_blob(&mut vector.positions)?;
@@ -130,7 +132,9 @@ pub(crate) async fn write_deletion_vectors(
         if !entries.is_empty()
             && bytes.len() + blob.len() + footer_size + descriptor_size + 32 > target_size
         {
-            files.extend(publish_puffin(store_ctx, data_url, bytes, blobs, entries).await?);
+            files.extend(
+                publish_puffin(store_ctx, data_url, bytes, blobs, entries, &mut uploads).await?,
+            );
             bytes = PUFFIN_MAGIC.to_vec();
             blobs = Vec::new();
             entries = Vec::new();
@@ -167,8 +171,11 @@ pub(crate) async fn write_deletion_vectors(
         });
     }
     if !entries.is_empty() {
-        files.extend(publish_puffin(store_ctx, data_url, bytes, blobs, entries).await?);
+        files.extend(
+            publish_puffin(store_ctx, data_url, bytes, blobs, entries, &mut uploads).await?,
+        );
     }
+    uploads.hand_on();
     Ok(files)
 }
 
@@ -178,6 +185,7 @@ async fn publish_puffin(
     mut bytes: Vec<u8>,
     blobs: Vec<serde_json::Value>,
     mut entries: Vec<DataFile>,
+    uploads: &mut UncommittedFiles,
 ) -> Result<Vec<DataFile>> {
     let footer =
         serde_json::to_vec(&serde_json::json!({ "blobs": blobs })).map_err(external_error)?;
@@ -192,12 +200,9 @@ async fn publish_puffin(
     let file_size_in_bytes = bytes.len() as u64;
     let name = format!("deletion-vector-{}.puffin", uuid::Uuid::new_v4());
     let file_path = data_url.join(&name).map_err(external_error)?.to_string();
-    store_ctx
-        .prefixed
-        .put(
-            &object_store::path::Path::from(name.as_str()),
-            Bytes::from(bytes).into(),
-        )
+    let path = object_store::path::Path::from(name);
+    uploads
+        .create(&store_ctx.prefixed, path, Bytes::from(bytes).into())
         .await?;
     for entry in &mut entries {
         entry.file_path = file_path.clone();
@@ -211,6 +216,48 @@ async fn publish_puffin(
 mod tests {
     use super::*;
     use crate::spec::PrimitiveLiteral;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_rolled_deletion_vector_write_removes_earlier_puffins() -> Result<()> {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use futures::{StreamExt, poll};
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+        let url = Url::parse("memory:///table/data/").unwrap();
+        let store = StoreContext::new(
+            Arc::new(ThrottledStore::new(
+                InMemory::new(),
+                ThrottleConfig {
+                    wait_put_per_call: Duration::from_secs(1),
+                    ..Default::default()
+                },
+            )),
+            &url,
+        )?;
+        let vectors = (0..2)
+            .map(|i| DeletionVector {
+                referenced_data_file: format!("{url}{i}.parquet"),
+                partition_spec_id: 0,
+                partition: vec![],
+                positions: RoaringTreemap::from_iter([0]),
+            })
+            .collect();
+        let mut write = Box::pin(write_deletion_vectors(&store, &url, vectors, 1));
+        assert!(poll!(&mut write).is_pending());
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(poll!(&mut write).is_pending());
+        assert_eq!(store.base.list(None).count().await, 1);
+        drop(write);
+        tokio::task::yield_now().await;
+        assert_eq!(store.base.list(None).count().await, 0);
+        Ok(())
+    }
 
     #[test]
     fn shared_puffin_preserves_each_blob_and_can_roll_between_blobs() -> Result<()> {
