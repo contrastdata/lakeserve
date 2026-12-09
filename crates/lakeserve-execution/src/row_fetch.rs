@@ -178,7 +178,7 @@ impl RowFetchExec {
                 "a row fetch reads Int64 row ids, not {:?} at {row_id} of its input or {:?} \
                  at the end of its source",
                 input_schema.fields().get(row_id).map(|field| field.data_type()),
-                source_schema.fields().get(read).map(|field| field.data_type()),
+                source_schema.fields().get(read).map(|field| field.data_type())
             );
         }
         if !(1..=MAX_FILE_BITS).contains(&file_bits) {
