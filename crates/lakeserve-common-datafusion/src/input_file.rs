@@ -581,8 +581,6 @@ impl Morsel for InputFileMetadataMorsel {
     }
 }
 
-#[cfg(test)]
-#[expect(clippy::unwrap_used)]
 /// Whether `expr` may return other values each time it is evaluated over the same rows, as
 /// DataFusion's `is_volatile`, but for the name of the file that a scan reads a row from and
 /// the row's index there (`input_file_name()`, `file_row_index()`): the scan reads them alike
@@ -599,6 +597,8 @@ pub fn is_volatile_node(expr: &dyn PhysicalExpr) -> bool {
         && ScalarFunctionExpr::try_downcast_func::<FileRowIndexFunc>(expr).is_none()
 }
 
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion_datasource::{FileRange, PartitionedFile};
 

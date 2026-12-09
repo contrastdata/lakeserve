@@ -171,6 +171,9 @@ pub fn file_hashes<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Result<
 /// The fewest bits, of at least 16 and at most [`MAX_FILE_BITS`], whose keys tell apart the files
 /// of `hashes`, which hold at most `max_rows` rows each if known; `None` if there are none.
 pub fn file_bits(hashes: &[i64], max_rows: Option<u64>) -> Option<u32> {
+    if hashes.is_empty() {
+        return None;
+    }
     // A file of unknown rows has fewer than 2^32.
     let index_bits = max_rows
         .map_or(32, |rows| 64 - rows.leading_zeros())

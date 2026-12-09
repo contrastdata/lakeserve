@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinSide, Result, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
@@ -555,9 +556,14 @@ impl NarrowedScan {
             .flat_map(collect_columns)
             .filter_map(|column| read.iter().position(|&table| table == column.index()))
             .collect();
+        // The orderings are of the table's columns.
         for ordering in &file_scan.output_ordering {
             for sort in ordering.iter() {
-                kept.extend(collect_columns(&sort.expr).iter().map(Column::index));
+                kept.extend(
+                    collect_columns(&sort.expr).iter().filter_map(|column| {
+                        read.iter().position(|&table| table == column.index())
+                    }),
+                );
             }
         }
         let left_out: Vec<usize> = (0..read.len())
@@ -579,10 +585,13 @@ impl NarrowedScan {
             .iter()
             .map(|&column| table_schema.field(read[column]).name().as_str())
             .collect();
-        let key = key.map(|key| OrderKey {
-            column: read[key.column],
-            ..key
-        });
+        // A filter of the scan drops rows that its statistics count.
+        let key = key
+            .filter(|_| parquet.filter().is_none())
+            .map(|key| OrderKey {
+                column: read[key.column],
+                ..key
+            });
         if min_bytes > 0 && !worth_fetching(file_scan, &names, key, rows, min_bytes) {
             log::debug!(
                 "not fetching a scan's rows late: reading {names:?} for {rows} rows is not worth it"
@@ -606,10 +615,13 @@ impl NarrowedScan {
                     .get::<ParquetScanMetadata>()
                     .map(|metadata| metadata.row_groups.iter().map(|group| group.num_rows).sum())
                     .or_else(|| {
-                        file.statistics
-                            .as_ref()
-                            .and_then(|statistics| statistics.num_rows.get_value().copied())
-                            .and_then(|rows| u64::try_from(rows).ok())
+                        // The exact rows of a whole file: a part of one may name its own.
+                        let statistics =
+                            file.statistics.as_ref().filter(|_| file.range.is_none())?;
+                        match statistics.num_rows {
+                            Precision::Exact(rows) => u64::try_from(rows).ok(),
+                            _ => None,
+                        }
                     })
             })
             .try_fold(0, |most: u64, rows| rows.map(|rows| most.max(rows)));
@@ -830,8 +842,8 @@ fn first(file: &FileBounds, descending: bool) -> &ScalarValue {
 /// as many rows wholly before it. `None` if a file has no bounds or rows of the column, or if
 /// the files hold fewer rows.
 fn candidate_files<'a>(file_scan: &'a FileScanConfig, key: &OrderKey) -> Option<HashSet<&'a str>> {
-    // The bounds and the fewest rows of each file, which the parts of a file planning splits it
-    // into may each name with their own rows.
+    // The bounds and the rows of each file, at least: the parts of a file that planning splits
+    // it into may each name their own.
     let mut files = HashMap::<&str, FileBounds>::new();
     for file in file_scan.file_groups.iter().flat_map(FileGroup::iter) {
         let statistics = match &file.statistics {
@@ -839,14 +851,16 @@ fn candidate_files<'a>(file_scan: &'a FileScanConfig, key: &OrderKey) -> Option<
             None => Arc::clone(&file.extensions.get::<RowGroupStatistics>()?.0),
         };
         let column = statistics.column_statistics.get(key.column)?;
-        if key.options.nulls_first && column.null_count.get_value() != Some(&0) {
+        // NULLs come first or last, and do not count as rows of the bounds.
+        let nulls = *column.null_count.get_value()?;
+        if key.options.nulls_first && nulls > 0 {
             return None;
         }
         let (min, max) = (
             column.min_value.get_value()?.clone(),
             column.max_value.get_value()?.clone(),
         );
-        let rows = u64::try_from(*statistics.num_rows.get_value()?).ok()?;
+        let rows = u64::try_from(statistics.num_rows.get_value()?.saturating_sub(nulls)).ok()?;
         if min.is_null() || max.is_null() {
             return None;
         }
@@ -1400,7 +1414,6 @@ mod tests {
     #[test]
     fn a_top_n_reads_the_files_its_rows_may_be_in_by_the_bounds_of_its_key() {
         use datafusion::common::ColumnStatistics;
-        use datafusion::common::stats::Precision;
         let schema = Arc::new(Schema::new(vec![Field::new("t", DataType::Int32, true)]));
         let file = |name: &str, (min, max): (i32, i32), nulls: usize| {
             let mut statistics = Statistics::new_unknown(&schema);
