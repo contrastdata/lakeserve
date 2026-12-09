@@ -192,12 +192,10 @@ impl CommitStatement {
         if new.is_empty() {
             return;
         }
-        let kept: HashSet<_> = files.iter().map(DataFile::file_path).collect();
-        let unused: HashSet<_> = inputs
-            .iter()
-            .map(DataFile::file_path)
-            .filter(|path| !kept.contains(path))
-            .collect();
+        let mut unused: HashSet<_> = inputs.iter().map(DataFile::file_path).collect();
+        for file in files {
+            unused.remove(file.file_path());
+        }
         self.created.extend(
             self.written
                 .extract_if(.., |path| unused.contains(path.as_str())),
