@@ -21,7 +21,7 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
-use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
+use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, PublishDeadline};
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use object_store::path::Path;
 use url::Url;
@@ -585,6 +585,7 @@ async fn execute_expire(
         lakehouse_table,
         true,
         uuid,
+        PublishDeadline::start(),
         Default::default(),
         |metadata| async move { call.prepare(ctx, table_url, &metadata).await },
     )
