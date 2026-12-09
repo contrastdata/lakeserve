@@ -380,12 +380,11 @@ impl IcebergLocalCatalogProvider {
             )));
         }
         let store = self.store()?;
-        let file = MetadataFileCommit::prepare(
-            &table_url,
-            &metadata,
-            version + 1,
-            MetadataFileStyle::Versioned,
-        )?;
+        let next = version.checked_add(1).ok_or_else(|| {
+            CatalogError::CommitRejected(format!("metadata versions of {display} are exhausted"))
+        })?;
+        let file =
+            MetadataFileCommit::prepare(&table_url, &metadata, next, MetadataFileStyle::Versioned)?;
         let store_context = StoreContext::new(Arc::clone(&store), &table_url)?;
         #[cfg(test)]
         if let Some((true, barrier)) = &self.pause_publication {
@@ -401,15 +400,13 @@ impl IcebergLocalCatalogProvider {
             Ok(MetadataWriteOutcome::Written) => {}
             Ok(MetadataWriteOutcome::Conflict) => {
                 return Err(CatalogError::Conflict(format!(
-                    "another commit wrote version {} of {display} first",
-                    version + 1
+                    "another commit wrote version {next} of {display} first"
                 )));
             }
             Err(e) => {
                 return Err(CatalogError::CommitStateUnknown(
                     format!(
-                        "writing version {} of {display} failed, and the commit may have succeeded: {e}. Check the table state before retrying",
-                        version + 1
+                        "writing version {next} of {display} failed, and the commit may have succeeded: {e}. Check the table state before retrying"
                     )
                     .into(),
                 ));
@@ -1450,7 +1447,9 @@ async fn current_metadata_file(
     let Some((mut version, mut current)) = current else {
         return Ok(None);
     };
-    while let Some(next) = metadata_file(store, &metadata, version + 1).await? {
+    while version < i32::MAX
+        && let Some(next) = metadata_file(store, &metadata, version + 1).await?
+    {
         version += 1;
         current = next;
     }

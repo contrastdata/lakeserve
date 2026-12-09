@@ -248,6 +248,41 @@ async fn review_a_local_create_checks_its_publication_deadline() {
 }
 
 #[tokio::test]
+async fn review_last_hadoop_metadata_version_is_readable_but_cannot_advance() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let meta = dir.path().join("db/t/metadata");
+    std::fs::rename(
+        meta.join("v1.metadata.json"),
+        meta.join("v2147483647.metadata.json"),
+    )
+    .unwrap();
+    std::fs::write(meta.join("version-hint.text"), "2147483647").unwrap();
+    assert!(
+        catalog
+            .current_metadata(&db, "t")
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .ends_with("v2147483647.metadata.json")
+    );
+    let result = catalog
+        .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", "v")))
+        .await;
+    assert!(
+        matches!(result, Err(CatalogError::CommitRejected(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn the_current_version_follows_the_hint_to_the_last_version() {
     let dir = TempDir::new().unwrap();
     let metadata = dir.path().join("metadata");
