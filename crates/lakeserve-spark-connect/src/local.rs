@@ -46,6 +46,7 @@ impl LocalServer {
             admission,
             queries,
             password: _,
+            maintenance: _,
         } = services;
         let mut system = ActorSystem::new();
         let sessions =
