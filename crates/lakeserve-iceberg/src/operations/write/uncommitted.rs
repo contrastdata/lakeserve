@@ -114,12 +114,9 @@ impl UncommittedFiles {
             .await?;
         let target = Arc::clone(store);
         let key = dest.clone();
-        Self::upload(
-            store,
-            &dest,
-            false,
-            async move { target.copy(&source, &key).await },
-        )
+        Self::upload(store, &dest, false, async move {
+            target.copy(&source, &key).await
+        })
         .await
     }
 
@@ -129,29 +126,16 @@ impl UncommittedFiles {
         conditional: bool,
         write: impl Future<Output = object_store::Result<T>> + Send + 'static,
     ) -> object_store::Result<T> {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return write.await;
-        };
         let file = (Arc::clone(store), path.clone());
-        let (sent, received) = tokio::sync::oneshot::channel();
-        cleanup::process().spawn_on(
-            &runtime,
-            lakeserve_memory::Tracked::inheriting(async move {
-                let result = write.await;
-                let mut ownership = Self::default();
-                if !conditional || result.is_ok() {
-                    ownership.files.push(file);
-                }
-                let _ = sent.send((result, ownership));
-            }),
-        );
-        let (result, mut ownership) =
-            received
-                .await
-                .map_err(|error| object_store::Error::Generic {
-                    store: "Iceberg upload",
-                    source: Box::new(error),
-                })?;
+        let (result, mut ownership) = finish_upload(async move {
+            let result = write.await;
+            let mut ownership = Self::default();
+            if !conditional || result.is_ok() {
+                ownership.files.push(file);
+            }
+            (result, ownership)
+        })
+        .await?;
         ownership.hand_on();
         result
     }
@@ -203,6 +187,25 @@ impl UncommittedFiles {
     pub fn hand_on(&mut self) {
         self.files.clear();
     }
+}
+
+pub(crate) async fn finish_upload<T: Send + 'static>(
+    write: impl Future<Output = T> + Send + 'static,
+) -> object_store::Result<T> {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return Ok(write.await);
+    };
+    let (send, receive) = tokio::sync::oneshot::channel();
+    cleanup::process().spawn_on(
+        &runtime,
+        lakeserve_memory::Tracked::inheriting(async move {
+            let _ = send.send(write.await);
+        }),
+    );
+    receive.await.map_err(|error| object_store::Error::Generic {
+        store: "Iceberg upload",
+        source: Box::new(error),
+    })
 }
 
 impl Drop for UncommittedFiles {

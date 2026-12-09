@@ -21,7 +21,7 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 
-use crate::operations::write::uncommitted::UncommittedFiles;
+use crate::operations::write::uncommitted::{UncommittedFiles, finish_upload};
 
 /// A part in flight when its upload is aborted may still land, and S3 then keeps the upload with
 /// the parts that landed: an aborted upload is aborted again after each of these.
@@ -55,27 +55,15 @@ impl ObjectStore for AbortOnDropStore {
         path: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Ok(Box::new(AbortOnDropUpload::new(
-                self.0.put_multipart_opts(path, options).await?,
-                Arc::clone(&self.0),
-                path.clone(),
-            )));
-        };
-        let (created, receiver) = tokio::sync::oneshot::channel();
         let store = Arc::clone(&self.0);
         let path = path.clone();
-        cleanup::process().spawn_on(&runtime, async move {
-            let upload = store
+        let upload = finish_upload(async move {
+            store
                 .put_multipart_opts(&path, options)
                 .await
-                .map(|upload| AbortOnDropUpload::new(upload, store, path));
-            let _ = created.send(upload);
-        });
-        let upload = receiver.await.map_err(|_| object_store::Error::Generic {
-            store: "Iceberg Parquet upload",
-            source: std::io::Error::other("the upload's creation was cancelled").into(),
-        })??;
+                .map(|upload| AbortOnDropUpload::new(upload, store, path))
+        })
+        .await??;
         Ok(Box::new(upload))
     }
 
