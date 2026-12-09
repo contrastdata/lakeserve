@@ -36,8 +36,9 @@ store that did not answer may have applied it:
 
 Lakeserve first looks for the write's snapshot in the table. If it cannot tell, it keeps the
 write's files and reports the unknown state: read the table before writing again. Lakeserve never
-deletes the files of a write that may have committed. A retried request that an object store or
-Glue refuses because the first attempt took effect counts as committed.
+deletes the files of a write that may have committed. A retried request that an object store
+refuses because the first attempt took effect counts as committed. Lakeserve does not resend a
+Glue table commit after an ambiguous answer; it checks the metadata pointer instead.
 
 If a table is renamed after an ambiguous response, its absence under the old name does not
 prove the commit failed. The files stay in storage. Check the table under its new name before

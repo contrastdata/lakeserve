@@ -426,6 +426,42 @@ async fn a_lost_update_of_a_renamed_table_does_not_make_its_files_deletable() {
 }
 
 #[tokio::test]
+async fn glue_does_not_replay_a_lost_write_against_a_reused_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(target("GetTable"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(glue_table("s3://bucket/new/metadata/7.json", "7")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateTable"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateTable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let outcome = provider(&server)
+        .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+        .await;
+    assert!(
+        matches!(outcome, Err(CatalogError::CommitStateUnknown(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(requests(&server, "UpdateTable").await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_retry_refused_because_of_its_own_lost_attempt_commits() {
     // The first UpdateTable applied but its answer was lost; Glue refuses the retry, whose
     // version is now stale. That refusal is the commit's own doing, not another writer's.
@@ -454,7 +490,7 @@ async fn a_retry_refused_because_of_its_own_lost_attempt_commits() {
         .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
         .await
         .unwrap();
-    assert_eq!(requests(&server, "UpdateTable").await.len(), 2);
+    assert_eq!(requests(&server, "UpdateTable").await.len(), 1);
 }
 
 #[tokio::test]
