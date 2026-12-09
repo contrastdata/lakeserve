@@ -194,6 +194,7 @@ fn describe(
     let current = metadata.current_snapshot();
     counts.name = name.to_vec();
     counts.uuid = Some(uuid.to_string());
+    counts.properties = metadata.properties.clone();
     counts.maintained = is_maintained(&metadata.properties);
     counts.min_file_size = policy.min_file_size;
     counts.snapshot_id = current.map(|snapshot| snapshot.snapshot_id());
