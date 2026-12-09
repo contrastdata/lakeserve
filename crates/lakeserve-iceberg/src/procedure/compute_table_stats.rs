@@ -177,6 +177,11 @@ pub(super) async fn plan_compute_table_stats(
         .and_then(|rows| rows.parse::<u64>().ok())
         .unwrap_or(0);
     let stride = frequent_items_stride(rows, FREQUENT_ITEMS_SAMPLE);
+    let field_ids: Vec<_> = columns.iter().map(|(id, _)| *id).collect();
+    let group_ids: Vec<Vec<_>> = groups
+        .iter()
+        .map(|g| g.iter().map(|(id, _)| *id).collect())
+        .collect();
     let mut incremental = false;
     if session
         .config()
@@ -185,7 +190,7 @@ pub(super) async fn plan_compute_table_stats(
         && !named
         && carried.is_none()
         && let Some((base, files)) =
-            append_delta(&table, snapshot, &columns, &groups, stride).await?
+            append_delta(&table, snapshot, &field_ids, &group_ids, stride).await?
     {
         carried = Some(base);
         incremental = true;
@@ -238,15 +243,12 @@ pub(super) async fn plan_compute_table_stats(
                 table_uuid: metadata.table_uuid,
                 snapshot_id: snapshot.snapshot_id(),
                 sequence_number: snapshot.sequence_number(),
-                field_ids: columns.into_iter().map(|(id, _)| id).collect(),
+                field_ids,
                 stride,
                 named,
                 carried,
                 incremental,
-                groups: groups
-                    .into_iter()
-                    .map(|group| group.into_iter().map(|(id, _)| id).collect())
-                    .collect(),
+                groups: group_ids,
                 table_uri,
                 adopted,
             }),
@@ -257,22 +259,16 @@ pub(super) async fn plan_compute_table_stats(
 /// The field IDs and names of the columns of a group.
 type NamedGroup = Vec<(i32, String)>;
 
-async fn append_delta(
-    table: &crate::table::Table,
-    head: &Snapshot,
-    columns: &[(i32, String)],
-    groups: &[NamedGroup],
-    stride: u64,
-) -> Result<Option<(CarriedStatistics, AppendedFiles)>> {
-    use crate::io::load_manifest_list_with_version;
+fn append_base<'a>(
+    meta: &'a TableMetadata,
+    mut snapshot: &'a Snapshot,
+) -> Option<(&'a StatisticsFile, HashSet<i64>, usize)> {
     use crate::spec::snapshots::Operation;
-    use crate::spec::{ManifestContentType, ManifestStatus};
-    use crate::table::files::manifest_entries;
 
-    let meta = table.metadata();
     if meta.statistics.is_empty() {
-        return Ok(None);
+        return None;
     }
+    let schema_id = snapshot.schema_id()?;
     let parents: HashMap<_, _> = meta
         .snapshots
         .iter()
@@ -286,50 +282,50 @@ async fn append_delta(
         .collect();
     let mut added = HashSet::new();
     let mut files = 0usize;
-    let mut snapshot = head;
-    let file = loop {
-        if !added.is_empty()
-            && let Some(&file) = complete.get(&snapshot.snapshot_id())
-        {
-            break file;
-        }
+    loop {
         if snapshot.summary().operation != Operation::Append
             || !added.insert(snapshot.snapshot_id())
         {
-            return Ok(None);
+            return None;
         }
-        let Some(count) = snapshot
-            .summary()
-            .additional_properties
-            .get("added-data-files")
-            .and_then(|n| n.parse::<usize>().ok())
-            .and_then(|n| files.checked_add(n))
-        else {
-            return Ok(None);
-        };
-        files = count;
-        let Some(&parent) = snapshot
-            .parent_snapshot_id()
-            .and_then(|id| parents.get(&id))
-        else {
-            return Ok(None);
-        };
-        if head.schema_id().is_none() || parent.schema_id() != head.schema_id() {
-            return Ok(None);
+        files = files.checked_add(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-data-files")?
+                .parse()
+                .ok()?,
+        )?;
+        snapshot = parents.get(&snapshot.parent_snapshot_id()?)?;
+        if snapshot.schema_id()? != schema_id {
+            return None;
         }
-        snapshot = parent;
+        if let Some(&file) = complete.get(&snapshot.snapshot_id()) {
+            return Some((file, added, files));
+        }
+    }
+}
+
+async fn append_delta(
+    table: &crate::table::Table,
+    head: &Snapshot,
+    field_ids: &[i32],
+    groups: &[Vec<i32>],
+    stride: u64,
+) -> Result<Option<(CarriedStatistics, AppendedFiles)>> {
+    use crate::io::load_manifest_list_with_version;
+    use crate::spec::{ManifestContentType, ManifestStatus};
+    use crate::table::files::manifest_entries;
+
+    let meta = table.metadata();
+    let Some((file, added, files)) = append_base(meta, head) else {
+        return Ok(None);
     };
-    let field_ids: Vec<_> = columns.iter().map(|(id, _)| *id).collect();
-    let groups: Vec<Vec<_>> = groups
-        .iter()
-        .map(|g| g.iter().map(|(id, _)| *id).collect())
-        .collect();
     let store = table
         .store_context()
         .clone()
         .with_manifest_schemas(meta.schemas.clone().into());
-    let Ok(base) = read_snapshot_sketches(&store, file, Some(&field_ids), Some(&groups)).await
-    else {
+    let Ok(base) = read_snapshot_sketches(&store, file, Some(field_ids), Some(groups)).await else {
         return Ok(None);
     };
     if base.stride != Some(stride)
@@ -379,8 +375,8 @@ async fn append_delta(
                 path: file.statistics_path.clone(),
                 file_size: file.file_size_in_bytes,
                 footer_size: file.file_footer_size_in_bytes,
-                field_ids,
-                groups,
+                field_ids: field_ids.to_vec(),
+                groups: groups.to_vec(),
                 unreflected_rows: 0,
                 base_snapshot_id: file.snapshot_id,
             },
