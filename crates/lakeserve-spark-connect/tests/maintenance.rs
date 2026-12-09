@@ -183,6 +183,90 @@ fn backdate(path: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_writer_handoff_discards_its_parquet_upload() {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions, collect};
+    use lakeserve_common_datafusion::catalog::PublishDeadline;
+    use lakeserve_iceberg::physical_plan::IcebergCommitExec;
+    use lakeserve_iceberg::physical_plan::action_schema::{
+        decode_actions_and_meta_from_batch, encode_add_data_files, encode_commit_meta,
+        iceberg_action_schema,
+    };
+    use lakeserve_plan::resolver::PlanResolver;
+    use lakeserve_sql_analyzer::parser::parse_one_statement;
+    use lakeserve_sql_analyzer::statement::from_ast_statement;
+
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let before = server.stored_files("t");
+    let ctx = server
+        .sessions
+        .get_or_create_session_context("handoff".into(), "test".into())
+        .await
+        .unwrap();
+    let resolver = PlanResolver::new(&ctx, Arc::default());
+    let statement = parse_one_statement("INSERT INTO local.default.t VALUES (2)").unwrap();
+    let logical = resolver
+        .resolve_named_plan(from_ast_statement(statement).unwrap())
+        .await
+        .unwrap();
+    let mut plan = ctx
+        .state()
+        .create_physical_plan(&logical.plan)
+        .await
+        .unwrap();
+    while !plan.is::<IcebergCommitExec>() {
+        let children = plan.children();
+        assert_eq!(children.len(), 1, "no commit beneath {}", plan.name());
+        plan = Arc::clone(children[0]);
+    }
+    let commit = plan.downcast_ref::<IcebergCommitExec>().unwrap();
+    let uploads = collect(Arc::clone(commit.input()), ctx.task_ctx())
+        .await
+        .unwrap();
+    let stored = server.stored_files("t");
+    let pending: Vec<_> = stored.difference(&before).collect();
+    assert_eq!(pending.len(), 1);
+    let reader = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    assert!(
+        reader
+            .rows("CALL local.system.remove_orphan_files(table => 'default.t')")
+            .await
+            .is_empty()
+    );
+    assert!(Path::new(pending[0]).is_file());
+
+    let mut expired = vec![];
+    for batch in uploads {
+        let (added, deleted, metas) = decode_actions_and_meta_from_batch(&batch).unwrap();
+        assert!(deleted.is_empty());
+        expired.push(encode_add_data_files(added).unwrap());
+        for mut meta in metas {
+            if let Some(deadline) = meta.publish_deadline {
+                deadline.check().unwrap();
+                meta.publish_deadline = Some(PublishDeadline::from_unix_millis(0));
+            }
+            expired.push(encode_commit_meta(meta).unwrap());
+        }
+    }
+    let input =
+        MemorySourceConfig::try_new_exec(&[expired], iceberg_action_schema().unwrap(), None)
+            .unwrap();
+    let replay = plan
+        .replace_children(
+            vec![input],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .unwrap();
+    let error = collect(replay, ctx.task_ctx()).await.unwrap_err();
+    assert!(error.to_string().contains("publish deadline"), "{error}");
+    assert!(eventually(|| async { server.stored_files("t") == before }).await);
+    assert_eq!(reader.rows("SELECT id FROM local.default.t").await, ["1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_destructive_sweep_lists_candidates_under_the_publication_lock() {
     let server = Server::new(false).await;
     server
