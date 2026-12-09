@@ -1042,8 +1042,7 @@
   default: "5"
   description: |
     How long a stopping server waits for running maintenance actions, in seconds, counted
-    from the signal. An action still running then is cancelled: it commits nothing and
-    deletes the files it wrote.
+    from the signal. An action still running then is cancelled.
   experimental: true
 
 - key: catalog.system.store

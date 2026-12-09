@@ -155,7 +155,10 @@ from `lakeserve_maintenance_service`.
 
 - A commit that loses to another commit of the table is tried again 2 seconds later, planned
   afresh. Other failures wait 5 seconds, doubling up to 5 minutes, and show in `last_error`.
-- An action that fails or is cancelled commits nothing and deletes the files it wrote.
+- Cancellation does not roll back a commit that already reached the catalog. See
+  [commit state unknown](consistency.md) for commits whose outcome cannot be confirmed.
+  Cancelling a statistics computation after it uploads its statistics file can leave that
+  file unreferenced.
 - A stopping server starts no new action and gives running ones up to
   `maintenance.shutdown_grace_secs` (5) to finish, counted from the signal, then cancels them.
 - The service keeps nothing that a restart needs: it rebuilds what it knows from table metadata.

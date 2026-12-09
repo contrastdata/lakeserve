@@ -263,7 +263,7 @@ impl MaintenanceService {
     }
 
     /// Stops looking at tables, waits up to the shutdown grace for running actions, then cancels
-    /// those still running: a cancelled action commits nothing and deletes the files it wrote.
+    /// those still running.
     pub async fn shutdown(&self) {
         self.shared.stopping.cancel();
         self.shared.wake.notify_one();
