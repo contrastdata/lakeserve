@@ -54,23 +54,39 @@ impl PhysicalExtensionCodec for StageCodec {
             Some(Kind::Remote(node)) => {
                 RemoteExecutionCodec.try_decode(&node, inputs, ctx, proto_converter)
             }
-            Some(Kind::RowFetch(RowFetchNode { source, kept })) => {
+            Some(Kind::RowFetch(RowFetchNode {
+                source,
+                row_id,
+                file_bits,
+                fill_positions,
+                fill_columns,
+                schema,
+            })) => {
                 let [input] = inputs else {
                     return Err(plan_datafusion_err!("a row fetch has one input"));
                 };
                 let source = decode_remote_physical_plan(ctx, self, &source)?;
-                let kept = kept
-                    .into_iter()
-                    .map(|position| {
-                        usize::try_from(position).map_err(|_| {
-                            plan_datafusion_err!("row fetch position {position} is too large")
-                        })
+                let index = |value: u64| {
+                    usize::try_from(value).map_err(|_| {
+                        plan_datafusion_err!("row fetch position {value} is too large")
                     })
+                };
+                if fill_positions.len() != fill_columns.len() {
+                    return Err(plan_datafusion_err!("a row fetch fills positions in pairs"));
+                }
+                let fills = fill_positions
+                    .into_iter()
+                    .zip(fill_columns)
+                    .map(|(position, column)| Ok((index(position)?, index(column)?)))
                     .collect::<Result<Vec<_>>>()?;
+                let schema = StreamReader::try_new(schema.as_slice(), None)?.schema();
                 Ok(Arc::new(RowFetchExec::try_new(
                     Arc::clone(input),
                     source,
-                    kept,
+                    index(row_id)?,
+                    file_bits,
+                    fills,
+                    schema,
                 )?))
             }
             Some(Kind::WindowGroupLimit(node)) => {
@@ -112,13 +128,23 @@ impl PhysicalExtensionCodec for StageCodec {
                 .map_err(|e| internal_datafusion_err!("failed to encode a stage node: {e}"));
         }
         let kind = if let Some(fetch) = node.downcast_ref::<RowFetchExec>() {
+            let mut schema = vec![];
+            StreamWriter::try_new(&mut schema, &fetch.schema())?.finish()?;
             Kind::RowFetch(RowFetchNode {
                 source: encode_remote_physical_plan(self, Arc::clone(fetch.source()))?,
-                kept: fetch
-                    .kept()
+                row_id: fetch.row_id() as u64,
+                file_bits: fetch.file_bits(),
+                fill_positions: fetch
+                    .fills()
                     .iter()
-                    .map(|&position| position as u64)
+                    .map(|&(position, _)| position as u64)
                     .collect(),
+                fill_columns: fetch
+                    .fills()
+                    .iter()
+                    .map(|&(_, column)| column as u64)
+                    .collect(),
+                schema,
             })
         } else if let Some(limit) = node.downcast_ref::<WindowGroupLimitExec>() {
             Kind::WindowGroupLimit(self.encode_window_group_limit(limit, proto_converter)?)
@@ -347,7 +373,7 @@ mod tests {
     use lakeserve_common_datafusion::scan::parquet_scan;
 
     use super::*;
-    use crate::test::{files, parquet_scan_of, scan_with_row_identity};
+    use crate::test::{fetched_schema, files, parquet_scan_of, scan_with_row_id};
 
     #[test]
     fn window_group_limits_round_trip() {
@@ -482,9 +508,12 @@ mod tests {
         // A scan is a node of the remote codec; the fetch's source travels as a plan of its own.
         let fetch: Arc<dyn ExecutionPlan> = Arc::new(
             RowFetchExec::try_new(
-                scan_with_row_identity("a"),
-                scan_with_row_identity("b"),
-                vec![1],
+                scan_with_row_id("a"),
+                scan_with_row_id("b"),
+                1,
+                24,
+                vec![(1, 0)],
+                fetched_schema(),
             )
             .unwrap(),
         );
@@ -493,7 +522,8 @@ mod tests {
             decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &bytes).unwrap();
         let decoded = decoded.downcast_ref::<RowFetchExec>().unwrap();
         assert_eq!(decoded.schema(), fetch.schema());
-        assert_eq!(decoded.kept(), [1]);
+        assert_eq!(decoded.fills(), [(1, 0)]);
+        assert_eq!((decoded.row_id(), decoded.file_bits()), (1, 24));
         let source = fetch.downcast_ref::<RowFetchExec>().unwrap().source();
         assert_eq!(decoded.source().schema(), source.schema());
         let (config, _) = parquet_scan(decoded.source()).unwrap();

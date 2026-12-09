@@ -276,6 +276,9 @@ pub fn without_statistics_bounds(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dy
 #[derive(Debug)]
 pub struct ParquetScanMetadata {
     pub row_groups: Vec<ParquetRowGroup>,
+    /// Whether every column chunk of the file has an offset index, by which a read of a few
+    /// rows reads the pages that hold them rather than the chunks.
+    pub offset_index: bool,
     /// The scan's top-level column names, in the order of [`ParquetRowGroup::column_sizes`],
     /// which the files of a scan share.
     pub columns: Arc<[String]>,
@@ -614,8 +617,15 @@ fn scan_metadata(
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let offset_index = metadata.row_groups().iter().all(|group| {
+        group
+            .columns()
+            .iter()
+            .all(|chunk| chunk.offset_index_offset().is_some())
+    });
     Some(ParquetScanMetadata {
         row_groups,
+        offset_index,
         columns,
     })
 }

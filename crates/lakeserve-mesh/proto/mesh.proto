@@ -326,10 +326,18 @@ message SharedBuildNode {
 
 // Reads the columns its input left out of the rows of its input.
 message RowFetchNode {
-  // The Parquet scan of the columns to read, as a stage's plan.
+  // The Parquet scan of the columns to read, then the row id, as a stage's plan.
   bytes source = 1;
-  // The positions in the output of the input's columns.
-  repeated uint64 kept = 2;
+  reserved 2;
+  // The input column of the row ids.
+  uint64 row_id = 3;
+  // The bits of a row id that hold its file's key.
+  uint32 file_bits = 4;
+  // The output positions that columns of the source fill, and those columns, in pairs.
+  repeated uint64 fill_positions = 5;
+  repeated uint64 fill_columns = 6;
+  // The output schema, as an Arrow IPC schema message.
+  bytes schema = 7;
 }
 
 // A file planning read: its object, its Parquet metadata and byte ranges.

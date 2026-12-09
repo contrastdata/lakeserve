@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::JoinType;
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
@@ -12,14 +12,13 @@ use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource, P
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::functions::core::{file_row_index, input_file_name};
-use datafusion::logical_expr::ScalarUDF;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-use datafusion::physical_expr::{PhysicalExprRef, ScalarFunctionExpr};
+use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
 use lakeserve_execution::memory_pool::{Held, MemoryArbiter, ServerMemoryPool};
+use lakeserve_execution::row_fetch::row_id_expr;
 use lakeserve_mesh::WorkerInfo;
 
 /// The memory pool of a server whose queries may hold `budget` bytes together, of which it uses
@@ -96,24 +95,20 @@ pub(crate) fn parquet_scan_of(
     DataSourceExec::from_data_source(config)
 }
 
-/// A Parquet scan of `column` of a file of columns `a` and `b`, then the file name and row index
-/// of each row.
-pub(crate) fn scan_with_row_identity(column: &str) -> Arc<dyn ExecutionPlan> {
+/// A Parquet scan of `column` of a file of columns `a` and `b`, then the id of each row, whose
+/// top 24 bits key its file.
+pub(crate) fn scan_with_row_id(column: &str) -> Arc<dyn ExecutionPlan> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int64, true),
         Field::new("b", DataType::Int64, true),
     ]));
-    let function = |function: Arc<ScalarUDF>| -> PhysicalExprRef {
-        let config = Arc::new(ConfigOptions::default());
-        Arc::new(ScalarFunctionExpr::try_new(function, vec![], &schema, config).unwrap())
-    };
+    let config = Arc::new(ConfigOptions::default());
     let projection = ProjectionExprs::new([
         ProjectionExpr::new(
             Arc::new(Column::new(column, schema.index_of(column).unwrap())),
             column,
         ),
-        ProjectionExpr::new(function(input_file_name()), "file"),
-        ProjectionExpr::new(function(file_row_index()), "row"),
+        ProjectionExpr::new(row_id_expr(24, &config), "row"),
     ]);
     let source = ParquetSource::new(Arc::clone(&schema))
         .try_pushdown_projection(&projection)
@@ -123,6 +118,14 @@ pub(crate) fn scan_with_row_identity(column: &str) -> Arc<dyn ExecutionPlan> {
         .with_file_group(files(&["t.parquet"]).into_iter().collect())
         .build();
     DataSourceExec::from_data_source(config)
+}
+
+/// The rows of `scan_with_row_id("a")` with `b` in place of their ids.
+pub(crate) fn fetched_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, true),
+    ]))
 }
 
 /// A hash join of `left` and `right` on their first columns.

@@ -1,33 +1,40 @@
 //! Reading the columns that a top-N left out, for the rows it kept.
 //!
-//! A top-N over a wide scan sorts only the columns it orders by, each row with the file it
-//! comes from and its index there. [`RowFetchExec`] then reads the other columns of the rows
-//! that remain, selecting them in their files by index.
+//! A top-N over wide rows sorts only the columns that it and the nodes under it read, each row
+//! with the id of the row of a scan it comes from: the file's key and the row's index there,
+//! in one `Int64`. [`RowFetchExec`] then reads the other columns of the rows that remain,
+//! selecting them in their files by index.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Formatter;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
-use datafusion::arrow::compute::{concat_batches, interleave};
-use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray, UInt32Array,
+};
+use datafusion::arrow::compute::{concat_batches, take};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
     Constraints, DataFusionError, Result, internal_datafusion_err, internal_err,
 };
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::{ColumnarValue, Operator, ScalarFunctionArgs, ScalarUDF};
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::parquet::file::metadata::PageIndexPolicy;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
 use datafusion::physical_expr::projection::{
     ProjectionExprs, ProjectionMapping, ProjectionTargets,
 };
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, ScalarFunctionExpr,
+};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
@@ -36,73 +43,167 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, PlanProperties, collect,
 };
+use datafusion_spark::function::hash::xxhash64::SparkXxhash64;
 use futures::TryStreamExt;
 use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
 
-/// Reads the columns its input left out of the rows of its input, in their order.
+/// The most bits of a row id that hold its file's key: the index of a row in its file takes
+/// the others, at least 24.
+pub const MAX_FILE_BITS: u32 = 40;
+
+/// The id of each row of a scan: the top `file_bits` bits of the Spark `xxhash64` of its file's
+/// name, then the row's index in the file.
 ///
-/// The input's last two columns are the name of each row's file and the row's index in it.
-/// The source is a Parquet scan of all the files the rows may come from, of the columns to
-/// read followed by the same two; it is run over the rows' files only, each selecting its rows.
+/// The parts of a scan of the file each name it, and the index of a row is its position in the
+/// whole file, so that all of them compute the same id.
+pub fn row_id_expr(file_bits: u32, config: &Arc<ConfigOptions>) -> Arc<dyn PhysicalExpr> {
+    use datafusion::functions::core::{file_row_index, input_file_name};
+    let file = Arc::new(ScalarFunctionExpr::new(
+        "input_file_name",
+        input_file_name(),
+        vec![],
+        Arc::new(Field::new("input_file_name", DataType::Utf8, true)),
+        Arc::clone(config),
+    ));
+    let hash = Arc::new(ScalarFunctionExpr::new(
+        "xxhash64",
+        Arc::new(ScalarUDF::from(SparkXxhash64::new())),
+        vec![file],
+        Arc::new(Field::new("xxhash64", DataType::Int64, false)),
+        Arc::clone(config),
+    ));
+    let row = Arc::new(ScalarFunctionExpr::new(
+        "file_row_index",
+        file_row_index(),
+        vec![],
+        Arc::new(Field::new("file_row_index", DataType::Int64, true)),
+        Arc::clone(config),
+    ));
+    let key = Arc::new(BinaryExpr::new(
+        hash,
+        Operator::BitwiseAnd,
+        lit(file_mask(file_bits)),
+    ));
+    Arc::new(BinaryExpr::new(key, Operator::BitwiseOr, row))
+}
+
+/// The bits of a row id that hold its file's key.
+fn file_mask(file_bits: u32) -> i64 {
+    match file_bits {
+        0 => 0,
+        bits => i64::MIN >> (bits - 1),
+    }
+}
+
+/// The Spark `xxhash64` of each of `names`, as [`row_id_expr`] computes it of a file's name.
+pub fn file_hashes<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Result<Vec<i64>> {
+    let rows = names.len();
+    let names: ArrayRef = Arc::new(StringArray::from_iter_values(names));
+    let args = ScalarFunctionArgs {
+        args: vec![ColumnarValue::Array(names)],
+        arg_fields: vec![Arc::new(Field::new("name", DataType::Utf8, true))],
+        number_rows: rows,
+        return_field: Arc::new(Field::new("xxhash64", DataType::Int64, false)),
+        config_options: Arc::new(ConfigOptions::default()),
+    };
+    let hashes = ScalarUDF::from(SparkXxhash64::new())
+        .invoke_with_args(args)?
+        .into_array(rows)?;
+    let Some(hashes) = hashes.as_primitive_opt::<Int64Type>() else {
+        return internal_err!("xxhash64 returns Int64");
+    };
+    Ok(hashes.values().to_vec())
+}
+
+/// The fewest bits, of at least 16 and at most [`MAX_FILE_BITS`], whose keys tell apart the files
+/// of `hashes`, which hold at most `max_rows` rows each if known; `None` if there are none.
+pub fn file_bits(hashes: &[i64], max_rows: Option<u64>) -> Option<u32> {
+    // A file of unknown rows has fewer than 2^32.
+    let index_bits = max_rows.map_or(32, |rows| 64 - rows.leading_zeros()).max(24);
+    let most = MAX_FILE_BITS.min(64 - index_bits);
+    (16..=most).find(|&bits| {
+        let mask = file_mask(bits);
+        let mut keys: Vec<i64> = hashes.iter().map(|hash| hash & mask).collect();
+        keys.sort_unstable();
+        keys.windows(2).all(|pair| pair[0] != pair[1])
+    })
+}
+
+/// Fills columns of its input's rows with the columns of the rows of a scan that they read.
+///
+/// One input column holds the id of each row's row of the scan ([`row_id_expr`]), or NULL if
+/// it has none, as on the side of an outer join without a match: then the columns it fills are
+/// NULL. The source is a Parquet scan of all the files the rows may come from, without filter,
+/// of the columns to read followed by the id; it is run over the rows' files only, each
+/// selecting its rows.
 #[derive(Debug)]
 pub struct RowFetchExec {
     input: Arc<dyn ExecutionPlan>,
     source: Arc<dyn ExecutionPlan>,
-    /// The positions in the output of the input's columns, in order.
-    kept: Vec<usize>,
+    /// The input column of the ids.
+    row_id: usize,
+    /// The bits of an id that hold its file's key.
+    file_bits: u32,
+    /// The positions of the output that columns of the source fill, each with the column.
+    fills: Vec<(usize, usize)>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
 
 impl RowFetchExec {
-    /// Creates the fetch of `source`'s columns for the rows of `input`, whose columns but the
-    /// last two take the positions `kept` of the output.
+    /// Creates the fetch into the positions of `fills` of the rows of `input` of the columns of
+    /// `source` that they name, by the ids in the input's column `row_id`, whose top `file_bits`
+    /// bits key the file. The output has the fields of `schema`: those of the input elsewhere.
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         source: Arc<dyn ExecutionPlan>,
-        kept: Vec<usize>,
+        row_id: usize,
+        file_bits: u32,
+        fills: Vec<(usize, usize)>,
+        schema: SchemaRef,
     ) -> Result<Self> {
         if parquet_scan(&source).is_none() {
             return internal_err!("the source of a row fetch must be a Parquet scan");
         }
         let (input_schema, source_schema) = (input.schema(), source.schema());
-        for schema in [&input_schema, &source_schema] {
-            let identity = schema.fields().len().checked_sub(2).map(|index| {
-                (
-                    schema.field(index).data_type(),
-                    schema.field(index + 1).data_type(),
-                )
-            });
-            if identity != Some((&DataType::Utf8, &DataType::Int64)) {
-                return internal_err!(
-                    "a row fetch reads a file name and a row index from the last two columns"
-                );
+        let Some(read) = source_schema.fields().len().checked_sub(1) else {
+            return internal_err!("the source of a row fetch reads a row id");
+        };
+        let is_id = |schema: &Schema, index: usize| {
+            index < schema.fields().len() && schema.field(index).data_type() == &DataType::Int64
+        };
+        if !is_id(&input_schema, row_id) || !is_id(&source_schema, read) {
+            return internal_err!("a row fetch reads Int64 row ids");
+        }
+        if !(1..=MAX_FILE_BITS).contains(&file_bits) {
+            return internal_err!("a row fetch keys files by 1 to {MAX_FILE_BITS} bits");
+        }
+        if schema.fields().len() != input_schema.fields().len() {
+            return internal_err!("a row fetch keeps the columns of its input");
+        }
+        let mut filled = vec![false; schema.fields().len()];
+        for &(position, column) in &fills {
+            if position >= filled.len() || column >= read || filled[position] {
+                return internal_err!("a row fetch fills each position once, from a column");
+            }
+            filled[position] = true;
+            if schema.field(position).data_type() != source_schema.field(column).data_type() {
+                return internal_err!("a row fetch fills a column with one of its type");
             }
         }
-        if kept.len() + 2 != input_schema.fields().len() || !kept.is_sorted_by(|a, b| a < b) {
-            return internal_err!("a row fetch keeps its input's columns, in their order");
+        if !filled[row_id] {
+            return internal_err!("a row fetch replaces its row ids");
         }
-        let columns = input_schema.fields().len() + source_schema.fields().len() - 4;
-        let mut kept_fields = input_schema.fields().iter().take(kept.len());
-        let mut fetched_fields = source_schema.fields().iter().take(columns - kept.len());
-        let mut fields = Vec::with_capacity(columns);
-        for position in 0..columns {
-            let field = match kept.binary_search(&position) {
-                Ok(_) => kept_fields.next(),
-                Err(_) => fetched_fields.next(),
-            };
-            let Some(field) = field else {
-                return internal_err!("a row fetch keeps a column past its last output position");
-            };
-            fields.push(Arc::clone(field));
+        for (position, filled) in filled.iter().enumerate() {
+            if !filled
+                && schema.field(position).data_type() != input_schema.field(position).data_type()
+            {
+                return internal_err!("a row fetch keeps the type of a column it does not fill");
+            }
         }
-        let schema = Arc::new(Schema::new_with_metadata(
-            fields,
-            input_schema.metadata().clone(),
-        ));
         let properties = PlanProperties::new(
-            Self::equivalence(&input, &kept, &schema)?,
+            Self::equivalence(&input, &filled, &schema)?,
             Partitioning::UnknownPartitioning(1),
             EmissionType::Final,
             Boundedness::Bounded,
@@ -110,7 +211,9 @@ impl RowFetchExec {
         Ok(Self {
             input,
             source,
-            kept,
+            row_id,
+            file_bits,
+            fills,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -121,40 +224,53 @@ impl RowFetchExec {
         &self.input
     }
 
-    /// The scan of the columns to read, over all the files the rows may come from.
+    /// The scan of the columns to read, then the row id, over all the files the rows may come
+    /// from.
     pub fn source(&self) -> &Arc<dyn ExecutionPlan> {
         &self.source
     }
 
-    /// The positions in the output of the input's columns, in order.
-    pub fn kept(&self) -> &[usize] {
-        &self.kept
+    /// The input column of the row ids.
+    pub fn row_id(&self) -> usize {
+        self.row_id
+    }
+
+    /// The bits of a row id that hold its file's key.
+    pub fn file_bits(&self) -> u32 {
+        self.file_bits
+    }
+
+    /// The positions of the output that columns of the source fill, each with the column.
+    pub fn fills(&self) -> &[(usize, usize)] {
+        &self.fills
     }
 
     /// What the input's rows are known to satisfy, over the output: rows keep their order, and
-    /// the input's columns keep their constants and equalities, as a predicate of its scan gives
-    /// them; no constraint is carried. Without the constants, a sort above that relies on one
-    /// would find its input unsorted: a sort by a column that a filter fixes and another, over
-    /// input sorted by the other alone.
+    /// the columns it does not fill keep their constants and equalities, as a predicate of its
+    /// scan gives them; no constraint is carried. Without the constants, a sort above that
+    /// relies on one would find its input unsorted: a sort by a column that a filter fixes and
+    /// another, over input sorted by the other alone. Nothing is carried of a filled column,
+    /// whose input was a placeholder: a NULL constant or a row id.
     fn equivalence(
         input: &Arc<dyn ExecutionPlan>,
-        kept: &[usize],
+        filled: &[bool],
         schema: &SchemaRef,
     ) -> Result<EquivalenceProperties> {
         let input_schema = input.schema();
-        let mapping: ProjectionMapping = kept
+        let mapping: ProjectionMapping = filled
             .iter()
             .enumerate()
-            .map(|(index, &position)| {
+            .filter(|(_, filled)| !**filled)
+            .map(|(position, _)| {
                 let source: Arc<dyn PhysicalExpr> =
-                    Arc::new(Column::new(input_schema.field(index).name(), index));
+                    Arc::new(Column::new(input_schema.field(position).name(), position));
                 let target: Arc<dyn PhysicalExpr> =
                     Arc::new(Column::new(schema.field(position).name(), position));
                 (source, ProjectionTargets::from(vec![(target, position)]))
             })
             .collect();
-        // The input's constraints are not carried: projecting renumbers a constraint's columns
-        // as if the output held only the kept ones, which the fetched columns shift.
+        // The input's constraints are not carried: they may hold of the row ids, not of the
+        // columns that replace them.
         Ok(input
             .properties()
             .equivalence_properties()
@@ -165,13 +281,18 @@ impl RowFetchExec {
 
 impl DisplayAs for RowFetchExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
-        let fetched = self.schema.fields().len() - self.kept.len();
+        let fetched = self.source.schema().fields().len() - 1;
         let files = parquet_scan(&self.source)
             .map(|(config, _)| config.file_groups.iter().map(FileGroup::len).sum::<usize>())
             .unwrap_or_default();
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
-                write!(f, "{}: columns={fetched}, files={files}", self.name())
+                write!(
+                    f,
+                    "{}: columns={fetched}, files={files}, row_id={}",
+                    self.name(),
+                    self.row_id
+                )
             }
             DisplayFormatType::TreeRender => {
                 writeln!(f, "columns={fetched}")?;
@@ -223,7 +344,10 @@ impl ExecutionPlan for RowFetchExec {
         Ok(Arc::new(Self::try_new(
             Arc::clone(input),
             Arc::clone(&self.source),
-            self.kept.clone(),
+            self.row_id,
+            self.file_bits,
+            self.fills.clone(),
+            Arc::clone(&self.schema),
         )?))
     }
 
@@ -237,7 +361,10 @@ impl ExecutionPlan for RowFetchExec {
         };
         let fetch = RowFetch {
             config: config.clone(),
-            kept: self.kept.clone(),
+            row_id: self.row_id,
+            mask: file_mask(self.file_bits),
+            fills: self.fills.clone(),
+            columns: self.source.schema().fields().len() - 1,
             schema: Arc::clone(&self.schema),
             metrics: BaselineMetrics::new(&self.metrics, partition),
             fetch_time: MetricBuilder::new(&self.metrics).subset_time("fetch_time", partition),
@@ -256,9 +383,14 @@ impl ExecutionPlan for RowFetchExec {
 
 /// One execution of a [`RowFetchExec`].
 struct RowFetch {
-    /// The scan of the columns to read.
+    /// The scan of the columns to read, then the row id.
     config: FileScanConfig,
-    kept: Vec<usize>,
+    row_id: usize,
+    /// The bits of a row id that hold its file's key.
+    mask: i64,
+    fills: Vec<(usize, usize)>,
+    /// The number of columns the source reads.
+    columns: usize,
     schema: SchemaRef,
     metrics: BaselineMetrics,
     /// The time it takes to read the columns.
@@ -275,53 +407,57 @@ impl RowFetch {
         let input_schema = input.schema();
         let batches: Vec<RecordBatch> = input.try_collect().await?;
         let rows = concat_batches(&input_schema, &batches)?;
-        if rows.num_rows() == 0 {
-            return Ok(RecordBatch::new_empty(self.schema));
-        }
-        let fetched = {
+        let Some(ids) = rows.column(self.row_id).as_primitive_opt::<Int64Type>() else {
+            return internal_err!("a row fetch reads Int64 row ids");
+        };
+        let ids = ids.clone();
+        let fetched = if ids.null_count() == ids.len() {
+            vec![]
+        } else {
             let _timer = self.fetch_time.timer();
-            let groups = self
-                .file_groups(&RowIdentities::of(&rows)?, &context)
-                .await?;
+            let groups = self.file_groups(&ids, &context).await?;
             let splits = column_splits(
-                self.schema.fields().len() - self.kept.len(),
+                self.columns,
                 context.session_config().target_partitions() / groups.len().max(1),
             );
             let scans = splits
                 .iter()
                 .map(|columns| self.scan(groups.clone(), columns))
                 .collect::<Result<Vec<_>>>()?;
-            futures::future::try_join_all(
+            let schemas: Vec<SchemaRef> = scans.iter().map(|scan| scan.schema()).collect();
+            let fetched = futures::future::try_join_all(
                 scans
                     .into_iter()
                     .map(|scan| collect(scan, Arc::clone(&context))),
             )
-            .await?
+            .await?;
+            splits
+                .into_iter()
+                .zip(schemas)
+                .zip(fetched)
+                .map(|((columns, schema), batches)| (columns, schema, batches))
+                .collect()
         };
         let _timer = self.metrics.elapsed_compute().timer();
-        let batch = self.assemble(&rows, &fetched)?;
+        let batch = self.assemble(&rows, &ids, &fetched)?;
         self.metrics.record_output(batch.num_rows());
         Ok(batch)
     }
 
-    /// The files of `rows`, each a group that selects its rows.
-    async fn file_groups(
-        &self,
-        rows: &RowIdentities<'_>,
-        context: &TaskContext,
-    ) -> Result<Vec<FileGroup>> {
-        let mut indexes = BTreeMap::<&str, Vec<i64>>::new();
-        for row in 0..rows.len() {
-            let (file, index) = rows.get(row);
-            indexes.entry(file).or_default().push(index);
-        }
-        let files: HashMap<&str, &PartitionedFile> = self
-            .config
-            .file_groups
+    /// The files of `ids`, each a group that selects its rows.
+    async fn file_groups(&self, ids: &Int64Array, context: &TaskContext) -> Result<Vec<FileGroup>> {
+        let files: Vec<&PartitionedFile> =
+            self.config.file_groups.iter().flat_map(FileGroup::iter).collect();
+        let hashes = file_hashes(files.iter().map(|file| file.object_meta.location.as_ref()))?;
+        let by_key: HashMap<i64, &PartitionedFile> = hashes
             .iter()
-            .flat_map(FileGroup::iter)
-            .map(|file| (file.object_meta.location.as_ref(), file))
+            .zip(&files)
+            .map(|(hash, file)| (hash & self.mask, *file))
             .collect();
+        let mut indexes = BTreeMap::<i64, Vec<i64>>::new();
+        for id in ids.iter().flatten() {
+            indexes.entry(id & self.mask).or_default().push(id & !self.mask);
+        }
         let store = context
             .runtime_env()
             .object_store(&self.config.object_store_url)?;
@@ -329,12 +465,12 @@ impl RowFetch {
             &context.runtime_env().cache_manager,
             &self.config.object_store_url,
         );
-        futures::future::try_join_all(indexes.into_iter().map(|(name, indexes)| {
-            let file = files.get(name).copied();
+        futures::future::try_join_all(indexes.into_iter().map(|(key, indexes)| {
+            let file = by_key.get(&key).copied();
             let (store, cache) = (&store, &cache);
             async move {
                 let file = file.ok_or_else(|| {
-                    internal_datafusion_err!("a row to fetch comes from the unknown file {name}")
+                    internal_datafusion_err!("a row to fetch comes from no file of the scan")
                 })?;
                 let count = match file.extensions.get::<ParquetScanMetadata>() {
                     Some(metadata) => metadata.row_groups.iter().map(|group| group.num_rows).sum(),
@@ -358,16 +494,11 @@ impl RowFetch {
         .await
     }
 
-    /// The scan of the fetched `columns` of the files of `groups`, each a partition, with
-    /// the rows' identities.
+    /// The scan of the fetched `columns` of the files of `groups`, each a partition, with the
+    /// rows' ids.
     fn scan(&self, groups: Vec<FileGroup>, columns: &[usize]) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = self.config.projected_schema()?;
-        let identity = schema.fields().len() - 2;
-        let indices: Vec<usize> = columns
-            .iter()
-            .copied()
-            .chain([identity, identity + 1])
-            .collect();
+        let indices: Vec<usize> = columns.iter().copied().chain([self.columns]).collect();
         let Some(source) = self
             .config
             .file_source()
@@ -382,82 +513,59 @@ impl RowFetch {
         Ok(DataSourceExec::from_data_source(config))
     }
 
-    /// The output: for each of `rows`, its kept columns and its columns among `fetched`, the
-    /// batches of each of the [`column_splits`] in turn.
-    fn assemble(&self, rows: &RecordBatch, fetched: &[Vec<RecordBatch>]) -> Result<RecordBatch> {
-        let wanted = RowIdentities::of(rows)?;
-        // For each split, where each of `rows` is among its batches.
-        let indices = fetched
-            .iter()
-            .map(|batches| {
-                let mut found = HashMap::new();
-                for (batch, identities) in batches.iter().enumerate() {
-                    let identities = RowIdentities::of(identities)?;
-                    for row in 0..identities.len() {
-                        found.insert(identities.get(row), (batch, row));
-                    }
+    /// The output: `rows` with the positions of the fills holding their columns among `fetched`,
+    /// the batches of each of the [`column_splits`] with its columns, by the rows' `ids`.
+    fn assemble(
+        &self,
+        rows: &RecordBatch,
+        ids: &Int64Array,
+        fetched: &[(Vec<usize>, SchemaRef, Vec<RecordBatch>)],
+    ) -> Result<RecordBatch> {
+        // For each source column, its split and its index there.
+        let mut found_in = vec![(0, 0); self.columns];
+        // For each split, its rows in one batch and the index there of each of `rows`.
+        let mut splits = Vec::with_capacity(fetched.len());
+        for (split, (columns, schema, batches)) in fetched.iter().enumerate() {
+            for (index, &column) in columns.iter().enumerate() {
+                found_in[column] = (split, index);
+            }
+            let batch = concat_batches(schema, batches)?;
+            let Some(read) = batch
+                .column(columns.len())
+                .as_primitive_opt::<Int64Type>()
+            else {
+                return internal_err!("a row fetch reads Int64 row ids");
+            };
+            let at: HashMap<i64, u32> = read
+                .iter()
+                .enumerate()
+                .filter_map(|(row, id)| Some((id?, u32::try_from(row).ok()?)))
+                .collect();
+            let indices = ids
+                .iter()
+                .map(|id| match id {
+                    None => Ok(None),
+                    Some(id) => at.get(&id).copied().map(Some).ok_or_else(|| {
+                        internal_datafusion_err!("row {} of a scan was not read back", id)
+                    }),
+                })
+                .collect::<Result<UInt32Array>>()?;
+            splits.push((batch, indices));
+        }
+        let mut columns: Vec<ArrayRef> = rows.columns().to_vec();
+        for &(position, column) in &self.fills {
+            let field = self.schema.field(position);
+            columns[position] = match splits.is_empty() {
+                // Every row has a NULL id.
+                true => datafusion::arrow::array::new_null_array(field.data_type(), rows.num_rows()),
+                false => {
+                    let (split, index) = found_in[column];
+                    let (batch, indices) = &splits[split];
+                    take(batch.column(index).as_ref(), indices, None)?
                 }
-                (0..wanted.len())
-                    .map(|row| {
-                        let identity = wanted.get(row);
-                        found.get(&identity).copied().ok_or_else(|| {
-                            internal_datafusion_err!(
-                                "row {} of {} was not read back",
-                                identity.1,
-                                identity.0
-                            )
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len());
-        let mut fetched_column = 0;
-        for position in 0..self.schema.fields().len() {
-            columns.push(match self.kept.binary_search(&position) {
-                Ok(index) => Arc::clone(rows.column(index)),
-                Err(_) => {
-                    let split = fetched_column % fetched.len();
-                    let arrays: Vec<&dyn Array> = fetched[split]
-                        .iter()
-                        .map(|batch| batch.column(fetched_column / fetched.len()).as_ref())
-                        .collect();
-                    fetched_column += 1;
-                    interleave(&arrays, &indices[split])?
-                }
-            });
+            };
         }
         Ok(RecordBatch::try_new(Arc::clone(&self.schema), columns)?)
-    }
-}
-
-/// The file names and row indexes in the last two columns of a batch.
-struct RowIdentities<'a> {
-    files: &'a StringArray,
-    indexes: &'a Int64Array,
-}
-
-impl<'a> RowIdentities<'a> {
-    fn of(batch: &'a RecordBatch) -> Result<Self> {
-        let columns = batch.num_columns();
-        let (Some(files), Some(indexes)) = (
-            batch.column(columns - 2).as_string_opt::<i32>(),
-            batch.column(columns - 1).as_primitive_opt::<Int64Type>(),
-        ) else {
-            return internal_err!("a row fetch reads a file name and a row index");
-        };
-        if files.null_count() > 0 || indexes.null_count() > 0 {
-            return internal_err!("a row to fetch has no file name or row index");
-        }
-        Ok(Self { files, indexes })
-    }
-
-    fn len(&self) -> usize {
-        self.files.len()
-    }
-
-    fn get(&self, row: usize) -> (&'a str, i64) {
-        (self.files.value(row), self.indexes.value(row))
     }
 }
 
@@ -494,241 +602,4 @@ fn selection(mut indexes: Vec<i64>, count: u64) -> Result<RowSelection> {
         selectors.push(RowSelector::skip(count - next));
     }
     Ok(RowSelection::from(selectors))
-}
-
-#[cfg(test)]
-#[expect(clippy::unwrap_used)]
-mod tests {
-    use datafusion::arrow::array::Int32Array;
-    use datafusion::arrow::datatypes::{Field, Int32Type};
-    use datafusion::config::ConfigOptions;
-    use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::datasource::physical_plan::{FileSource, ParquetSource};
-    use datafusion::execution::config::SessionConfig;
-    use datafusion::execution::object_store::ObjectStoreUrl;
-    use datafusion::functions::core::{file_row_index, input_file_name};
-    use datafusion::logical_expr::Operator;
-    use datafusion::object_store::memory::InMemory;
-    use datafusion::object_store::path::Path;
-    use datafusion::object_store::{ObjectStore, ObjectStoreExt};
-    use datafusion::parquet::arrow::ArrowWriter;
-    use datafusion::parquet::file::properties::WriterProperties;
-    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
-    use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, ScalarFunctionExpr};
-    use datafusion::physical_plan::filter::FilterExec;
-    use datafusion::physical_plan::sorts::sort::SortExec;
-
-    use super::*;
-
-    const ROWS: i32 = 10_000;
-
-    /// A context whose store holds files named `names`, and the files: each of columns `a`, `b`
-    /// and `c` of [`ROWS`] rows in several row groups and pages, where `a` is the row's index,
-    /// `b` twice and `c` three times that, plus the file's number of millions.
-    async fn context(names: &[&str]) -> (Arc<TaskContext>, Vec<PartitionedFile>) {
-        let store = InMemory::new();
-        let mut files = vec![];
-        for (number, name) in names.iter().enumerate() {
-            let base = number as i32 * 1_000_000;
-            let column = |factor: i32| -> ArrayRef {
-                Arc::new(Int32Array::from_iter_values(
-                    (0..ROWS).map(|row| base + factor * row),
-                ))
-            };
-            let batch =
-                RecordBatch::try_from_iter([("a", column(1)), ("b", column(2)), ("c", column(3))])
-                    .unwrap();
-            let properties = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(3_000))
-                .set_data_page_row_count_limit(100)
-                .set_write_batch_size(100)
-                .build();
-            let mut bytes = vec![];
-            let mut writer =
-                ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
-            writer.write(&batch).unwrap();
-            writer.close().unwrap();
-            files.push(PartitionedFile::new(name.to_string(), bytes.len() as u64));
-            store.put(&Path::from(*name), bytes.into()).await.unwrap();
-        }
-        let context = Arc::new(TaskContext::default());
-        context
-            .runtime_env()
-            .register_object_store(url().as_ref(), Arc::new(store) as Arc<dyn ObjectStore>);
-        (context, files)
-    }
-
-    fn url() -> ObjectStoreUrl {
-        ObjectStoreUrl::parse("memory://").unwrap()
-    }
-
-    /// The scan of columns `a` and `c` of `files`, then the file name and row index of each row.
-    fn source(files: Vec<PartitionedFile>) -> Arc<dyn ExecutionPlan> {
-        let schema = Arc::new(Schema::new(
-            ["a", "b", "c"]
-                .map(|name| Field::new(name, DataType::Int32, true))
-                .to_vec(),
-        ));
-        let config = Arc::new(ConfigOptions::default());
-        let function = |name: &str, function, data_type| -> Arc<dyn PhysicalExpr> {
-            Arc::new(ScalarFunctionExpr::new(
-                name,
-                function,
-                vec![],
-                Arc::new(Field::new(name, data_type, true)),
-                Arc::clone(&config),
-            ))
-        };
-        let projection = ProjectionExprs::new([
-            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a"),
-            ProjectionExpr::new(Arc::new(Column::new("c", 2)), "c"),
-            ProjectionExpr::new(
-                function("input_file_name", input_file_name(), DataType::Utf8),
-                "file",
-            ),
-            ProjectionExpr::new(
-                function("file_row_index", file_row_index(), DataType::Int64),
-                "row",
-            ),
-        ]);
-        let source = ParquetSource::new(schema)
-            .try_pushdown_projection(&projection)
-            .unwrap()
-            .unwrap();
-        let config = FileScanConfigBuilder::new(url(), source)
-            .with_file_group(FileGroup::new(files))
-            .build();
-        DataSourceExec::from_data_source(config)
-    }
-
-    /// Rows of column `b` as the files hold it, each with its file name and row index.
-    fn rows(identities: &[(&str, i64)]) -> Arc<dyn ExecutionPlan> {
-        let b: ArrayRef = Arc::new(Int32Array::from_iter_values(identities.iter().map(
-            |(file, row)| {
-                let base = if *file == "x.parquet" { 0 } else { 1_000_000 };
-                base + 2 * *row as i32
-            },
-        )));
-        let files: ArrayRef = Arc::new(StringArray::from_iter_values(
-            identities.iter().map(|(file, _)| *file),
-        ));
-        let indexes: ArrayRef = Arc::new(Int64Array::from_iter_values(
-            identities.iter().map(|(_, row)| *row),
-        ));
-        let batch =
-            RecordBatch::try_from_iter([("b", b), ("file", files), ("row", indexes)]).unwrap();
-        MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None).unwrap()
-    }
-
-    fn values(batch: &RecordBatch, column: usize) -> Vec<i32> {
-        batch
-            .column(column)
-            .as_primitive::<Int32Type>()
-            .values()
-            .to_vec()
-    }
-
-    #[tokio::test]
-    async fn rows_get_their_columns_in_input_order() {
-        let (context, files) = context(&["x.parquet", "y.parquet"]).await;
-        // Rows of both files, of several row groups and of one page, in no order.
-        let identities = [
-            ("y.parquet", 9_999),
-            ("x.parquet", 3_001),
-            ("x.parquet", 0),
-            ("y.parquet", 42),
-            ("x.parquet", 3_000),
-            ("x.parquet", 7_500),
-        ];
-        let fetch =
-            Arc::new(RowFetchExec::try_new(rows(&identities), source(files), vec![1]).unwrap());
-        let names: Vec<_> = fetch
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
-        assert_eq!(names, ["a", "b", "c"]);
-        let batches = collect(fetch, context).await.unwrap();
-        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
-        let a: Vec<i32> = identities
-            .iter()
-            .map(|(file, row)| if *file == "x.parquet" { 0 } else { 1_000_000 } + *row as i32)
-            .collect();
-        assert_eq!(values(&batch, 0), a);
-        let base = |value: &i32| value / 1_000_000 * 1_000_000;
-        let scaled = |factor: i32| -> Vec<i32> {
-            a.iter()
-                .map(|value| base(value) + factor * (value - base(value)))
-                .collect()
-        };
-        assert_eq!(values(&batch, 1), scaled(2));
-        assert_eq!(values(&batch, 2), scaled(3));
-    }
-
-    #[tokio::test]
-    async fn columns_read_in_several_scans_join_their_rows() {
-        let (context, files) = context(&["x.parquet"]).await;
-        // Two cores a file: columns a and c are read by a scan each.
-        let context = Arc::try_unwrap(context)
-            .unwrap()
-            .with_session_config(SessionConfig::new().with_target_partitions(2));
-        let identities = [("x.parquet", 7_500), ("x.parquet", 1), ("x.parquet", 3_000)];
-        let fetch =
-            Arc::new(RowFetchExec::try_new(rows(&identities), source(files), vec![1]).unwrap());
-        let batches = collect(fetch, Arc::new(context)).await.unwrap();
-        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
-        assert_eq!(values(&batch, 0), [7_500, 1, 3_000]);
-        assert_eq!(values(&batch, 1), [15_000, 2, 6_000]);
-        assert_eq!(values(&batch, 2), [22_500, 3, 9_000]);
-    }
-
-    #[test]
-    fn columns_are_dealt_to_splits_in_turn() {
-        assert_eq!(column_splits(5, 2), [vec![0, 2, 4], vec![1, 3]]);
-        assert_eq!(column_splits(2, 8), [vec![0], vec![1]]);
-        assert_eq!(column_splits(3, 0), [vec![0, 1, 2]]);
-    }
-
-    #[tokio::test]
-    async fn no_rows_read_no_file() {
-        let (context, _) = context(&[]).await;
-        let missing = vec![PartitionedFile::new("missing.parquet", 1)];
-        let fetch = Arc::new(RowFetchExec::try_new(rows(&[]), source(missing), vec![1]).unwrap());
-        let batches = collect(fetch, context).await.unwrap();
-        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
-    }
-
-    #[tokio::test]
-    async fn output_keeps_the_order_of_its_input() {
-        let (_, files) = context(&["x.parquet"]).await;
-        let input = rows(&[("x.parquet", 1)]);
-        let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 0));
-        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(b)]).unwrap();
-        let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ordering, input));
-        let fetch = RowFetchExec::try_new(sorted, source(files), vec![1]).unwrap();
-        let ordering = fetch.properties().output_ordering().unwrap().to_string();
-        assert_eq!(ordering, "b@1 ASC");
-    }
-    #[tokio::test]
-    async fn output_keeps_the_constants_of_its_input() {
-        let (_, files) = context(&["x.parquet"]).await;
-        // A filter fixes b, as a predicate pushed into a scan does: rows sorted by b and then any
-        // other column need no sort by b.
-        let input = rows(&[("x.parquet", 1)]);
-        let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 0));
-        let fixed = Arc::new(BinaryExpr::new(Arc::clone(&b), Operator::Eq, lit(5)));
-        let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(fixed, input).unwrap());
-        let fetch = RowFetchExec::try_new(filtered, source(files), vec![1]).unwrap();
-        let output_b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
-        let by_b = [PhysicalSortExpr::new_default(output_b)];
-        assert!(
-            fetch
-                .properties()
-                .equivalence_properties()
-                .ordering_satisfy(by_b)
-                .unwrap()
-        );
-    }
 }

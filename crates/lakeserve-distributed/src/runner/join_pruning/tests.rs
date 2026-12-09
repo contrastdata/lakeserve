@@ -1892,6 +1892,7 @@ async fn row_group_units_of(
     assert_eq!(groups.len(), 4);
     let offsets: Vec<i64> = groups.iter().map(|g| g.offset).collect();
     let metadata = Arc::new(ParquetScanMetadata {
+        offset_index: false,
         row_groups: groups,
         columns: batch
             .schema()

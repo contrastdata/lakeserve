@@ -879,6 +879,7 @@ mod tests {
             PartitionedFile::new("units.parquet", 300)
                 .with_range(start, end)
                 .with_extension(ParquetScanMetadata {
+                    offset_index: false,
                     row_groups: vec![group(4, 10), group(104, 20)],
                     columns: vec![].into(),
                 })
