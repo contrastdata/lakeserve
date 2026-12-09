@@ -12,6 +12,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   deletion vector stays available to readers after its commit. Maintained tables check for
   old, unreferenced files daily. [`remove_orphan_files`](docs/iceberg.md#remove_orphan_files)
   can list the candidates; a catalog without a writer fence cannot safely unlink them.
+- `iceberg_local` serializes publication and drops across Lakeserve processes using the same
+  warehouse directory. A stale writer cannot restore a deleted metadata version or a dropped
+  table. Object-storage warehouses in this catalog are now read-only; use Glue or Iceberg REST
+  to write tables on object storage.
+- If Glue loses the answer to a write and the table is then renamed, the write reports an
+  unknown outcome and keeps its files instead of treating the missing old name as a failure.
+
 - `INSERT ... VALUES` into an Iceberg table, and inserts of a Spark Connect client's local
   relation, are buffered by the server and committed with the other inserts into the same table
   that arrive within `insert.interval_ms` (500 ms), as one snapshot. Each statement is still
