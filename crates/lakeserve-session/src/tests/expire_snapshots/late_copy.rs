@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::stream::BoxStream;
-use lakeserve_catalog::credentials::EmptyCatalogCredentials;
+use lakeserve_catalog::credentials::{
+    CatalogCredentials, EmptyCatalogCredentials, FileCatalogCredentials,
+};
 use lakeserve_catalog_iceberg::{IcebergRestCatalogOptions, IcebergRestCatalogProvider};
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -101,7 +103,7 @@ struct RestTable {
     call: String,
 }
 
-async fn rest_table() -> Result<RestTable> {
+async fn rest_table(credentials: Arc<dyn CatalogCredentials>) -> Result<RestTable> {
     let seed = local().await?;
     seed.sql("CREATE TABLE t (id BIGINT) USING iceberg TBLPROPERTIES ('write.delete.mode' = 'copy-on-write')").await?;
     seed.sql("INSERT INTO t VALUES (1), (2)").await?;
@@ -134,7 +136,7 @@ async fn rest_table() -> Result<RestTable> {
     let catalog = IcebergRestCatalogProvider::try_new(
         "spark_catalog".into(),
         IcebergRestCatalogOptions {
-            credentials: Arc::new(EmptyCatalogCredentials),
+            credentials,
             properties: [("uri".into(), rest.uri())].into(),
             sigv4: None,
             table_state: Default::default(),
@@ -170,6 +172,22 @@ async fn rest_table() -> Result<RestTable> {
 
 #[tokio::test]
 async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> Result<()> {
+    check_unsubmitted_copy(None).await
+}
+
+#[tokio::test]
+async fn a_rest_expiry_that_cannot_read_its_submit_credentials_discards_its_copy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let token = dir.path().join("token");
+    std::fs::write(&token, b"fixture")?;
+    check_unsubmitted_copy(Some(&token)).await
+}
+
+async fn check_unsubmitted_copy(token: Option<&std::path::Path>) -> Result<()> {
+    let credentials: Arc<dyn CatalogCredentials> = match token {
+        Some(token) => Arc::new(FileCatalogCredentials::new(token)),
+        None => Arc::new(EmptyCatalogCredentials),
+    };
     let RestTable {
         tables,
         rest,
@@ -177,7 +195,7 @@ async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> R
         original,
         puffin,
         call,
-    } = rest_table().await?;
+    } = rest_table(credentials).await?;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
@@ -202,11 +220,24 @@ async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> R
     };
     assert_eq!(source, original);
     assert_ne!(source, dest);
-    tokio::time::pause();
-    drop(expiry);
-    tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
-    store.release.notify_one();
+    if let Some(token) = token {
+        std::fs::remove_file(token)?;
+        store.release.notify_one();
+        let error = expiry
+            .await
+            .err()
+            .ok_or("unexpected publication")?
+            .to_string();
+        assert!(error.contains("failed to read token file"), "{error}");
+        tokio::time::pause();
+    } else {
+        tokio::time::pause();
+        drop(expiry);
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+        store.release.notify_one();
+    }
     assert_eq!(finished.recv().await, Some(true));
+    rest.verify().await;
     let removed = tokio::time::timeout(Duration::from_secs(10), async {
         while memory.head(&dest).await.is_ok() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -214,7 +245,7 @@ async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> R
     })
     .await
     .is_ok();
-    assert!(removed, "cancelled REST expiry leaked {dest}");
+    assert!(removed, "unsubmitted REST expiry leaked {dest}");
     assert_eq!(memory.get(&original).await?.bytes().await?.as_ref(), puffin);
     Ok(())
 }
@@ -230,7 +261,7 @@ async fn a_rest_expiry_with_an_unknown_outcome_keeps_its_submitted_puffin_copy()
 }
 
 async fn check_submitted_copies(status: u16) -> Result<()> {
-    let fixture = rest_table().await?;
+    let fixture = rest_table(Arc::new(EmptyCatalogCredentials)).await?;
     Mock::given(method("POST"))
         .and(path("/v1/namespaces/default/tables/t"))
         .respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({
