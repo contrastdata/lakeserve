@@ -36,7 +36,6 @@ use lakeserve_function::aggregate::iceberg_frequent_items::{IcebergFrequentItems
 use lakeserve_function::aggregate::iceberg_theta_sketch::{IcebergThetaSketchFunction, estimate};
 use lakeserve_source::datasource::{OptionLayer, SourceInfo};
 use lakeserve_source::lakeprocedure::LakeProcedureCall;
-use object_store::ObjectStoreExt;
 use serde::{Deserialize, Serialize};
 
 use super::arguments::{optional_i64, optional_string_list};
