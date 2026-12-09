@@ -145,6 +145,12 @@ impl Policy {
     pub fn with_properties(mut self, properties: &HashMap<String, String>) -> Self {
         let get = |name: &str| properties.get(name).map(|value| value.trim());
         let own = |name: &str| get(&format!("{PREFIX}{name}"));
+        let number = |name: &str, default| {
+            own(name)
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or(default)
+        };
         let ms = |name: &str| {
             own(name)
                 .and_then(|value| value.parse::<u64>().ok())
@@ -162,8 +168,8 @@ impl Policy {
         set(&mut self.max_files_per_run, own("max-files-per-compaction"));
         self.max_files_per_run = self.max_files_per_run.max(2);
         set(&mut self.max_bytes_per_run, own("max-bytes-per-compaction"));
-        set(&mut self.base, own("base"));
-        set(&mut self.min_base, own("min-base"));
+        self.base = number("base", self.base);
+        self.min_base = number("min-base", self.min_base);
         self.base = self.base.max(1.0);
         self.min_base = self.min_base.clamp(1.0, self.base);
         set(&mut self.file_cost, own("file-cost-bytes"));
@@ -200,12 +206,12 @@ impl Policy {
         if let Some(interval) = ms("expire-interval-ms") {
             self.expire_interval = interval;
         }
-        set(&mut self.stats_changed_ratio, own("stats-changed-ratio"));
+        self.stats_changed_ratio = number("stats-changed-ratio", self.stats_changed_ratio);
         if let Some(interval) = ms("stats-min-interval-ms") {
             self.stats_min_interval = interval;
         }
         set(&mut self.delete_files, own("delete-files"));
-        set(&mut self.delete_ratio, own("delete-ratio"));
+        self.delete_ratio = number("delete-ratio", self.delete_ratio);
         if let Some(interval) = ms("delete-min-interval-ms") {
             self.delete_min_interval = interval;
         }

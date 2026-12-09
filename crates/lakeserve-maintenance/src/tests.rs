@@ -74,6 +74,21 @@ fn table_properties_override_the_policy() {
 }
 
 #[test]
+fn invalid_float_properties_keep_the_default_policy() {
+    let defaults = Policy::default();
+    for value in ["NaN", "-inf", "inf", "-1"] {
+        let properties = ["base", "min-base", "delete-ratio", "stats-changed-ratio"]
+            .map(|name| (format!("lakeserve.maintenance.{name}"), value.to_owned()))
+            .into();
+        let policy = Policy::for_table(&properties);
+        assert_eq!(policy.base, defaults.base);
+        assert_eq!(policy.min_base, defaults.min_base);
+        assert_eq!(policy.delete_ratio, defaults.delete_ratio);
+        assert_eq!(policy.stats_changed_ratio, defaults.stats_changed_ratio);
+    }
+}
+
+#[test]
 fn pressure_excludes_files_that_no_capped_run_can_reduce() {
     let policy = Policy {
         target_file_size: 100,
