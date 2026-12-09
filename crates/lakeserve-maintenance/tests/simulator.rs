@@ -44,6 +44,7 @@ struct Pattern {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Report {
+    inserted: u64,
     write_amplification: f64,
     average_files: f64,
     peak_files: usize,
@@ -71,7 +72,6 @@ fn simulate(pattern: &Pattern, policy: &Policy) -> Report {
     let mut now = 0i64;
     let mut sequence = 0i64;
     let mut next_file = 0u64;
-    let mut inserted = 0u64;
     let mut rewritten = 0u64;
     let mut pending: BTreeMap<u32, u64> = BTreeMap::new();
     let mut next_commit = 0i64;
@@ -120,10 +120,12 @@ fn simulate(pattern: &Pattern, policy: &Policy) -> Report {
             sequence += 1;
             running = None;
         }
-        if now < pattern.writes_until && now >= next_commit {
+        if now < pattern.writes_until && now % COMMIT_INTERVAL == 0 {
             for index in 0..pattern.partitions {
                 *pending.entry(index).or_default() += pattern.bytes_per_partition;
             }
+        }
+        if !pending.is_empty() && now >= next_commit {
             match insert_pressure(&counts, policy) {
                 InsertPressure::Reject { retry_after } => {
                     report.rejected_commits += 1;
@@ -133,7 +135,7 @@ fn simulate(pattern: &Pattern, policy: &Policy) -> Report {
                     sequence += 1;
                     for (index, bytes) in std::mem::take(&mut pending) {
                         next_file += 1;
-                        inserted += bytes;
+                        report.inserted += bytes;
                         counts.add_data_file(
                             partition(index),
                             String::new,
@@ -208,7 +210,8 @@ fn simulate(pattern: &Pattern, policy: &Policy) -> Report {
         .collect();
     report.final_unfinished =
         unfinished.iter().sum::<usize>() as f64 / unfinished.len().max(1) as f64;
-    report.write_amplification = (inserted + rewritten) as f64 / inserted.max(1) as f64;
+    report.write_amplification =
+        (report.inserted + rewritten) as f64 / report.inserted.max(1) as f64;
     report
 }
 
@@ -239,6 +242,21 @@ fn patterns() -> [Pattern; 3] {
             max_write_amplification: 8.0,
         },
     ]
+}
+
+#[test]
+fn slow_commits_preserve_the_insert_stream() {
+    let [mut pattern, ..] = patterns();
+    pattern.writes_until = 3 * SECOND;
+    pattern.ends = 30 * SECOND;
+    let policy = Policy {
+        slow_files: 2,
+        reject_files: 8,
+        ..Policy::default()
+    };
+    let report = simulate(&pattern, &policy);
+    assert!(report.slowed_commits > 0);
+    assert_eq!(report.inserted, 6 * pattern.bytes_per_partition);
 }
 
 fn print(pattern: &Pattern, label: &str, report: &Report) {
