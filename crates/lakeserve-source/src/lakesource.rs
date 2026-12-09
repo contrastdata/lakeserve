@@ -22,6 +22,7 @@ use crate::lakerelation::LakeRelationProvider;
 #[derive(Debug, Clone)]
 pub struct LakeSourceMetadata {
     pub schema: SchemaRef,
+    pub iceberg_schema_version: Option<lakeserve_common_datafusion::catalog::IcebergSchemaVersion>,
     pub properties: Vec<(String, String)>,
     /// Authoritative partitioning when available, including `Some(vec![])` for unpartitioned tables.
     pub partition_by: Option<Vec<CatalogPartitionField>>,
@@ -293,6 +294,7 @@ pub trait LakeSource: DataSource {
     ) -> Result<LakeSourceMetadata> {
         Ok(LakeSourceMetadata {
             schema: self.infer_schema(ctx, info).await?,
+            iceberg_schema_version: None,
             properties: vec![],
             partition_by: None,
         })

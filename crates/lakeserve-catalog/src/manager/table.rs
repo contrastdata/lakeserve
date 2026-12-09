@@ -84,6 +84,14 @@ impl CatalogManager {
             .note(&table, now, &self.table_pins);
     }
 
+    /// Notes that a write of the session to `table`, made elsewhere on its behalf, ended,
+    /// committed or not: the session reads what it wrote from now on.
+    pub fn table_written<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<()> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        self.table_changed(&provider, &database, &table, TableChange::Written);
+        Ok(())
+    }
+
     /// The status of a table as a query of a session that allows `max_staleness` reads it:
     /// with none, as [`Self::get_table`] returns it. With a staleness of zero, as the catalog
     /// has it now. Otherwise the state that the sessions of the server which allow that

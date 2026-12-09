@@ -23,6 +23,7 @@ use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
 use lakeserve_maintenance_service::MaintenanceService;
 use lakeserve_memory::{SERVER, ScanGate};
 use lakeserve_spark_connect::http::http1_builder;
+use lakeserve_spark_connect::insert::{AsyncInserts, BufferStats};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use lakeserve_storage::{BlockCache, ObjectStoreCounters};
 use log::{info, warn};
@@ -68,6 +69,8 @@ pub(crate) struct Served {
     pub queries: Arc<QueryCounters>,
     pub admission: Arc<Admission>,
     pub placements: Option<Arc<Placements>>,
+    /// The buffer of inserts, once the coordinator has made it.
+    pub inserts: Arc<OnceLock<Arc<AsyncInserts>>>,
     /// Table maintenance, once the server has started it.
     pub maintenance: Arc<OnceLock<Arc<MaintenanceService>>>,
 }
@@ -84,6 +87,9 @@ impl Metrics {
             render_memory_admission(&mut out, &MEMORY_ADMISSION);
             if let Some(placements) = &served.placements {
                 render_placements(&mut out, placements);
+            }
+            if let Some(inserts) = served.inserts.get() {
+                render_inserts(&mut out, &inserts.stats());
             }
             if let Some(maintenance) = served.maintenance.get() {
                 render_maintenance(&mut out, maintenance);
@@ -841,6 +847,40 @@ fn write_metric(out: &mut String, kind: &str, name: &str, help: &str, value: imp
     let _ = writeln!(
         out,
         "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+    );
+}
+
+/// What the buffer of inserts did: the statements and rows it took, the commits that held them
+/// and the statements it refused, and what it holds now.
+fn render_inserts(out: &mut String, stats: &BufferStats) {
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_insert_statements_total Inserts whose rows were buffered to be committed together.\n\
+         # TYPE lakeserve_insert_statements_total counter\n\
+         lakeserve_insert_statements_total {}\n\
+         # HELP lakeserve_insert_rows_total Rows of the inserts that were buffered.\n\
+         # TYPE lakeserve_insert_rows_total counter\n\
+         lakeserve_insert_rows_total {}\n\
+         # HELP lakeserve_insert_commits_total Commits of buffered inserts, by how they ended.\n\
+         # TYPE lakeserve_insert_commits_total counter\n\
+         lakeserve_insert_commits_total{{outcome=\"committed\"}} {}\n\
+         lakeserve_insert_commits_total{{outcome=\"failed\"}} {}\n\
+         # HELP lakeserve_insert_refused_total Inserts refused with a retryable error, as the buffer or the table's backlog was full.\n\
+         # TYPE lakeserve_insert_refused_total counter\n\
+         lakeserve_insert_refused_total {}\n\
+         # HELP lakeserve_insert_buffered_bytes Bytes of inserted rows waiting for their commit.\n\
+         # TYPE lakeserve_insert_buffered_bytes gauge\n\
+         lakeserve_insert_buffered_bytes {}\n\
+         # HELP lakeserve_insert_tables Tables whose inserts the server buffers.\n\
+         # TYPE lakeserve_insert_tables gauge\n\
+         lakeserve_insert_tables {}",
+        stats.statements,
+        stats.rows,
+        stats.commits,
+        stats.failed_commits,
+        stats.refused,
+        stats.buffered_bytes,
+        stats.tables,
     );
 }
 

@@ -318,6 +318,7 @@ impl RemoteExecutionCodec {
             r#gen::CommandOutput::Count => Ok(CommandOutput::Count),
             r#gen::CommandOutput::AffectedRows => Ok(CommandOutput::AffectedRows),
             r#gen::CommandOutput::MergeRows => Ok(CommandOutput::MergeRows),
+            r#gen::CommandOutput::Appended => Ok(CommandOutput::Appended),
             r#gen::CommandOutput::Unspecified => plan_err!("command output is unspecified"),
         }
     }
@@ -328,6 +329,7 @@ impl RemoteExecutionCodec {
             CommandOutput::Count => r#gen::CommandOutput::Count,
             CommandOutput::AffectedRows => r#gen::CommandOutput::AffectedRows,
             CommandOutput::MergeRows => r#gen::CommandOutput::MergeRows,
+            CommandOutput::Appended => r#gen::CommandOutput::Appended,
         }) as i32
     }
 

@@ -1,8 +1,12 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::datasource::MemTable;
 use datafusion_common::{Column, DFSchema};
-use datafusion_expr::{BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator, col, lit};
+use datafusion_expr::{
+    BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator, UNNAMED_TABLE, col, lit,
+};
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
@@ -11,6 +15,7 @@ use lakeserve_common_datafusion::catalog::{
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
+use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -137,6 +142,67 @@ impl PlanResolver<'_> {
                 column_match,
             });
         self.resolve_write_with_builder(input, builder, state).await
+    }
+
+    /// Pins the Iceberg table that supplied the schema for decoding a request's rows.
+    pub async fn bind_append_schema(
+        self,
+        table: &[String],
+    ) -> PlanResult<Option<(Self, SchemaRef)>> {
+        let table = spec::ObjectName::from(table.iter().map(String::as_str));
+        let Some(info) = self.resolve_table_info(&table).await? else {
+            return Err(PlanError::analysis(format!(
+                "[TABLE_OR_VIEW_NOT_FOUND] The table {} cannot be found",
+                quote_table_name(&table)
+            )));
+        };
+        let Some(version) = info
+            .lakehouse_table
+            .and_then(|context| context.iceberg_schema_version)
+        else {
+            return Ok(None);
+        };
+        let fields = info
+            .columns
+            .iter()
+            .map(|c| c.field().with_nullable(true))
+            .collect::<Vec<_>>();
+        Ok(Some((
+            self.with_buffered_target(version),
+            Arc::new(Schema::new(fields)),
+        )))
+    }
+
+    /// The plan that appends `batches`, rows of `schema`, to `table`, matching the table's
+    /// columns by name and casting to their types as `INSERT BY NAME` does.
+    pub async fn resolve_append(
+        &self,
+        table: &[String],
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> PlanResult<LogicalPlan> {
+        let mut state = PlanResolverState::new();
+        let provider = Arc::new(MemTable::try_new(schema, vec![batches])?);
+        let input = self.resolve_table_provider_with_rename(
+            provider,
+            UNNAMED_TABLE,
+            None,
+            vec![],
+            None,
+            &mut state,
+        )?;
+        let fields = Self::get_field_names(input.schema(), &state)?;
+        let input = rename_logical_plan(input, &fields)?;
+        let builder = WritePlanBuilder::new()
+            .with_mode(WriteMode::Append {
+                error_if_absent: true,
+            })
+            .with_target(WriteTarget::Table {
+                table: spec::ObjectName::from(table.iter().map(String::as_str)),
+                column_match: WriteColumnMatch::ByName,
+            });
+        self.resolve_write_with_builder(input, builder, &mut state)
+            .await
     }
 
     pub(super) async fn rewrite_insert_partition(

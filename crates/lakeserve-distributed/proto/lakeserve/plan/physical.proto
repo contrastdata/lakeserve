@@ -744,6 +744,7 @@ enum CommandOutput {
   COMMAND_OUTPUT_COUNT = 2;
   COMMAND_OUTPUT_AFFECTED_ROWS = 3;
   COMMAND_OUTPUT_MERGE_ROWS = 4;
+  COMMAND_OUTPUT_APPENDED = 5;
 }
 
 message NoopSinkExecNode {
@@ -893,6 +894,8 @@ message IcebergCommitExecNode {
   optional string staged_table_json = 12;
   // Whether a rewrite of data files also removes the delete files left without a data file.
   bool remove_dangling_deletes = 13;
+  // The UUID the table must have for the commit to go ahead, if any.
+  optional string expected_table_uuid = 14;
 }
 
 message IcebergMetadataScanExecNode {

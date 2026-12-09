@@ -4460,6 +4460,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-postgres",
  "tonic",
  "uuid",
 ]
@@ -4882,6 +4883,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakeserve-ingest"
+version = "0.2.1"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "lakeserve-maintenance",
+ "lakeserve-memory",
+ "log",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "lakeserve-logical-optimizer"
 version = "0.2.1"
 dependencies = [
@@ -5011,12 +5026,15 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "datafusion",
+ "flate2",
  "futures",
  "lakeserve-catalog",
  "lakeserve-common",
  "lakeserve-common-datafusion",
  "lakeserve-distributed",
  "lakeserve-execution",
+ "lakeserve-iceberg",
+ "lakeserve-maintenance",
  "lakeserve-mesh",
  "lakeserve-session",
  "lakeserve-spark-connect",
@@ -5212,15 +5230,18 @@ dependencies = [
  "base64 0.23.1",
  "datafusion",
  "fastrace",
+ "flate2",
  "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lakeserve-catalog",
  "lakeserve-common",
  "lakeserve-common-datafusion",
  "lakeserve-data-source",
  "lakeserve-execution",
  "lakeserve-iceberg",
+ "lakeserve-ingest",
  "lakeserve-maintenance",
  "lakeserve-maintenance-service",
  "lakeserve-memory",
@@ -5258,6 +5279,7 @@ dependencies = [
  "tonic-reflection",
  "tonic-types",
  "tower",
+ "url",
  "uuid",
 ]
 
