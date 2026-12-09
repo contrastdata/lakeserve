@@ -48,7 +48,7 @@ after the delay it is given:
 | Cause | Spark Connect | PostgreSQL | HTTP |
 |---|---|---|---|
 | The rows waiting over all tables would exceed `insert.buffer_size` (256 MiB) | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
-| The table is [maintained](maintenance.md) and one of its partitions has more small files than `lakeserve.maintenance.reject-inserts-files` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
+| The table is [maintained](maintenance.md) and a partition's mergeable file count reaches `lakeserve.maintenance.reject-inserts-files` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | The server is stopping | `UNAVAILABLE` | `53300` | `503` |
 
 Before a maintained table reaches that point, from `lakeserve.maintenance.slow-inserts-files`
@@ -61,8 +61,8 @@ before each commit to the table, and are the same counts that
 
 ## Failures and restarts
 
-The rows of a buffered insert are in memory only until their commit. Nothing is written for a
-statement before it is answered, and an insert that was not answered may not have been committed:
+The server does not journal waiting rows. If the connection is lost before the answer arrives,
+the statement may already have committed, or may still commit. Retrying can duplicate its rows.
 
 - **A failed commit** fails every statement in it with the same error, and none of their rows are
   in the table. A commit whose state is unknown fails them all with `commit state unknown` (see
@@ -72,8 +72,8 @@ statement before it is answered, and an insert that was not answered may not hav
   only to the table, by its UUID, that the statement saw.
 - **A server that stops** (SIGINT or SIGTERM) first stops taking inserts, then commits every row
   it holds and answers those statements before it exits.
-- **A server that crashes** loses the rows it held, whose statements were never answered. Data
-  files written by a commit that did not finish are not part of the table.
+- **A server that crashes** loses uncommitted rows. A statement whose snapshot was published
+  remains in the table, whether or not the client received its answer.
 
 Several servers can insert into one table: each buffers its own clients' rows, and their commits
 retry against each other as any concurrent appends do.
@@ -112,7 +112,7 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 | `404` | The table does not exist, or was dropped or replaced before the rows committed. |
 | `413` | The body is larger than `insert.buffer_size`. |
 | `415` | The body's `Content-Type` or `Content-Encoding` is not one of those above. |
-| `503` | The insert was refused (see [above](#when-an-insert-is-refused)), or admission refused the request. The response has `retry_after_ms` and `Retry-After`. |
+| `503` | The insert was refused (see [above](#when-an-insert-is-refused)), or admission refused the request. When the server names a delay, the response has `retry_after_ms` and `Retry-After`. |
 
 Other errors have the shape of [`POST /v1/query`](http-api.md#status-codes)'s, with `session`
 `null`: all requests run in one session of the server's own, with the default settings, which

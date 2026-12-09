@@ -93,20 +93,12 @@ where
     F: FnOnce(Addresses) -> Fut,
     Fut: Future<Output = ()>,
 {
-    with_server_counting(config, |at, _| test(at)).await;
+    with_server_counting(config, |at, _, _| test(at)).await;
 }
 
 /// Serves as [`with_server`] does, and runs `test` with the addresses and the server's counts of
 /// table files.
 async fn with_server_counting<F, Fut>(config: Arc<AppConfig>, test: F)
-where
-    F: FnOnce(Addresses, Arc<FileCounts>) -> Fut,
-    Fut: Future<Output = ()>,
-{
-    with_buffer(config, |at, counts, _| test(at, counts)).await;
-}
-
-async fn with_buffer<F, Fut>(config: Arc<AppConfig>, test: F)
 where
     F: FnOnce(Addresses, Arc<FileCounts>, Arc<AsyncInserts>) -> Fut,
     Fut: Future<Output = ()>,
@@ -125,6 +117,7 @@ where
         &resources.memory_pool,
         admit_all(),
     );
+    let stopped = Arc::downgrade(&inserts);
     let services = ServerServices {
         runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
         resources,
@@ -157,6 +150,10 @@ where
     serve_with(listener, Some(http), vec![pg], test, config, services)
         .await
         .unwrap();
+    assert!(
+        stopped.upgrade().is_none(),
+        "a stopped server still holds its insert buffer"
+    );
 }
 
 /// Runs the future that `test` makes on a thread with room for its deep futures, on runtimes
@@ -447,6 +444,41 @@ fn a_session_reads_its_insert_at_once() {
 }
 
 #[test]
+fn a_shared_commit_preserves_column_names_after_a_reorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(4), 256 << 20);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (a BIGINT, b BIGINT)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t VALUES (0, 0)")
+                .await
+                .unwrap();
+            let waiting = connect(at.pg).await;
+            let pending = tokio::spawn(async move {
+                affected(&waiting, "INSERT INTO t (a,b) VALUES (1,10)").await
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            client
+                .batch_execute("ALTER TABLE t ALTER COLUMN b FIRST")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t (a,b) VALUES (2,20)")
+                .await
+                .unwrap();
+            pending.await.unwrap().unwrap();
+            assert_eq!(
+                value(&client, "SELECT count(*) FROM t WHERE b = 10 * a").await,
+                "3"
+            );
+        })
+    });
+}
+
+#[test]
 fn a_bad_row_fails_its_statement_alone() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(2), 256 << 20);
@@ -571,7 +603,7 @@ fn a_replacement_with_different_columns_still_reports_the_missing_table() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(4), 256 << 20);
     run(&config, || {
-        with_buffer(Arc::clone(&config), |at, _, inserts| async move {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
             let client = connect(at.pg).await;
             client
                 .batch_execute("CREATE TABLE t (id BIGINT)")
@@ -633,7 +665,7 @@ fn a_stopped_buffer_does_not_fall_back_to_a_direct_insert() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::ZERO, 256 << 20);
     run(&config, || {
-        with_buffer(Arc::clone(&config), |at, _, inserts| async move {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
             let client = connect(at.pg).await;
             client
                 .batch_execute("CREATE TABLE t (id BIGINT)")
@@ -643,7 +675,7 @@ fn a_stopped_buffer_does_not_fall_back_to_a_direct_insert() {
             let error = affected(&client, "INSERT INTO t VALUES (1)")
                 .await
                 .unwrap_err();
-            assert_eq!(code(&error), SqlState::INSUFFICIENT_RESOURCES);
+            assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS);
             assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
         })
     });
@@ -709,10 +741,11 @@ fn a_full_buffer_answers_retry_and_a_large_insert_commits_alone() {
             .unwrap_err();
             assert_eq!(
                 code(&refused),
-                SqlState::INSUFFICIENT_RESOURCES,
+                SqlState::TOO_MANY_CONNECTIONS,
                 "{refused:?}"
             );
             assert!(format!("{refused:?}").contains("retry"), "{refused:?}");
+            assert!(refused.as_db_error().unwrap().hint().is_some());
 
             let large = format!("INSERT INTO t VALUES {}", values(6000, 6000));
             assert_eq!(affected(&client, &large).await.unwrap(), 6000);
@@ -726,7 +759,7 @@ fn a_full_buffer_answers_retry_and_a_large_insert_commits_alone() {
 #[test]
 fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path(), Duration::from_millis(100), 256 << 20);
+    let config = config(dir.path(), Duration::from_millis(100), 8 << 10);
     run(&config, || {
         with_server(Arc::clone(&config), |at| async move {
             spark_sql(
@@ -755,7 +788,7 @@ fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
             assert!(id >= 3, "{id}");
             assert_eq!(
                 code(&refused),
-                SqlState::INSUFFICIENT_RESOURCES,
+                SqlState::TOO_MANY_CONNECTIONS,
                 "{refused:?}"
             );
             assert!(
@@ -763,11 +796,43 @@ fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
                 "{refused:?}"
             );
             assert_eq!(
+                refused.as_db_error().unwrap().hint(),
+                Some("Retry after 200 ms.")
+            );
+            let rows = (0..2048)
+                .map(|i| format!("({i})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let oversized = affected(&client, &format!("INSERT INTO t VALUES {rows}"))
+                .await
+                .unwrap_err();
+            assert_eq!(code(&oversized), SqlState::TOO_MANY_CONNECTIONS);
+            assert!(
+                oversized
+                    .as_db_error()
+                    .unwrap()
+                    .message()
+                    .contains("small files")
+            );
+            assert_eq!(
                 value(&client, "SELECT count(*) FROM t").await,
                 id.to_string()
             );
 
             let unmaintained = connect(at.pg).await;
+            unmaintained
+                .batch_execute(
+                    "ALTER TABLE t SET TBLPROPERTIES ('lakeserve.maintenance.enabled' = 'false')",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                affected(&client, "INSERT INTO t VALUES (99)")
+                    .await
+                    .unwrap(),
+                1
+            );
             unmaintained
                 .batch_execute("CREATE TABLE u (id BIGINT)")
                 .await
@@ -785,7 +850,7 @@ fn a_partition_specific_insert_does_not_use_the_buffer() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::ZERO, 256 << 20);
     run(&config, || {
-        with_server_counting(Arc::clone(&config), |at, counts| async move {
+        with_server_counting(Arc::clone(&config), |at, counts, _| async move {
             let client = connect(at.pg).await;
             client
                 .batch_execute("CREATE TABLE t (id BIGINT, p INT) USING iceberg PARTITIONED BY (p)")
@@ -810,7 +875,7 @@ fn oversized_inserts_respect_partition_backpressure() {
             client.batch_execute("CREATE TABLE t (id BIGINT) TBLPROPERTIES ('lakeserve.maintenance.enabled'='true', 'lakeserve.maintenance.slow-inserts-files'='2', 'lakeserve.maintenance.reject-inserts-files'='3')").await.unwrap();
             for _ in 0..4 {
                 if let Err(error) = affected(&client, "INSERT INTO t VALUES (1)").await {
-                    assert_eq!(code(&error), SqlState::INSUFFICIENT_RESOURCES);
+                    assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS);
                     return;
                 }
             }
@@ -891,7 +956,7 @@ fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_millis(100), 256 << 20);
     run(&config, || {
-        with_server_counting(Arc::clone(&config), |at, counts| async move {
+        with_server_counting(Arc::clone(&config), |at, counts, _| async move {
             spark_sql(
                 at.spark,
                 "6a7c1e0d-5d2b-4c8e-9f3a-0b1c2d3e4f50",
@@ -936,6 +1001,29 @@ fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
 }
 
 #[test]
+fn a_closed_buffer_does_not_fall_back_to_an_ordinary_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 1 << 20);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            inserts.close().await;
+            let error = affected(&client, "INSERT INTO t VALUES (1)")
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS);
+            let (status, _) = ingest(at.http, "t", &[NDJSON], br#"{"id":2}"#).await;
+            assert_eq!(status, 503);
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
+        })
+    });
+}
+
+#[test]
 fn ingest_requests_share_one_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = (*config(dir.path(), Duration::from_millis(50), 256 << 20)).clone();
@@ -955,6 +1043,28 @@ fn ingest_requests_share_one_session() {
                 assert!(answer.get("session").is_none(), "{answer}");
             }
             assert_eq!(value(&client, "SELECT count(*) FROM t").await, "20");
+        })
+    });
+}
+
+#[test]
+fn ingest_survives_the_idle_session_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = (*config(dir.path(), Duration::ZERO, 1 << 20)).clone();
+    config.spark.session_timeout_secs = 1;
+    let config = Arc::new(config);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let (status, answer) = ingest(at.http, "t", &[NDJSON], br#"{"id":1}"#).await;
+                assert_eq!(status, 200, "{answer}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         })
     });
 }

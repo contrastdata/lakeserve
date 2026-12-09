@@ -1151,11 +1151,23 @@ pub(crate) async fn plan_iceberg_write(
         && let Some((_, schema_id)) = lakehouse_table
             .as_ref()
             .and_then(|t| t.iceberg_schema_version)
-        && table
-            .as_ref()
-            .is_none_or(|t| t.metadata().current_schema_id != schema_id)
+        && let Some(metadata) = table.as_ref().map(|t| t.metadata())
+        && metadata.current_schema_id != schema_id
     {
-        return plan_err!("table schema changed before the buffered insert committed");
+        let prior = metadata.schemas.iter().find(|s| s.schema_id() == schema_id);
+        let same_fields = prior
+            .zip(metadata.current_schema())
+            .is_some_and(|(before, now)| {
+                before.fields().len() == now.fields().len()
+                    && before
+                        .fields()
+                        .iter()
+                        .all(|f| now.as_struct().field_by_id(f.id) == Some(f))
+                    && before.identifier_field_ids().eq(now.identifier_field_ids())
+            });
+        if !same_fields {
+            return plan_err!("table schema changed before the buffered insert committed");
+        }
     }
     let staged_table = if defer_commit || pointer_catalog_table.is_none() {
         None

@@ -10,7 +10,7 @@
 //! a form the endpoint does not read, and 503 with `Retry-After` while the server buffers as
 //! much as it may or the table's backlog of small files is full.
 
-use std::io::{Cursor, Read};
+use std::io::{self, Read};
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
@@ -18,10 +18,10 @@ use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::json::ReaderBuilder;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
+use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap};
 use hyper::{Request, Response, StatusCode};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -44,12 +44,6 @@ const NDJSON: [&str; 3] = [
     "application/json",
 ];
 const JSON_BATCH_ROWS: usize = 8192;
-
-/// The session that every request runs in, with the default settings. It belongs to a user of its
-/// own, which no client is, and all requests share it rather than each holding one of the
-/// server's sessions.
-const SESSION: &str = "00000000-0000-4000-8000-0000000016e5";
-const SESSION_USER: &str = "lakeserve-ingest";
 
 pub(super) async fn ingest(
     server: &SparkConnectServer,
@@ -110,8 +104,7 @@ async fn append(
 ) -> Result<(u64, Option<i64>), Refused> {
     let (ctx, _metadata, execution) = server
         .start_execution(
-            SESSION.to_string(),
-            SESSION_USER.to_string(),
+            server.ingest_session.context(),
             None,
             vec![],
             false,
@@ -143,7 +136,7 @@ async fn append(
             table.join(".")
         )));
     };
-    let size = data.len();
+    let size = (!body.gzip && body.format == Format::Ndjson).then_some(data.len());
     let decoded = run_as_work(&work, size, move || body.decode(&schema, &data, limit)).await?;
     let batches = decoded?;
     let Some(schema) = batches.first().map(RecordBatch::schema) else {
@@ -282,13 +275,9 @@ enum Format {
 impl Body {
     /// The encoding that the headers name, or the refusal of a body the endpoint does not read.
     fn of(headers: &HeaderMap) -> Result<Self, String> {
-        let header = |name| {
-            headers
-                .get(name)
-                .and_then(|value: &HeaderValue| value.to_str().ok())
-                .map(|value| value.trim().to_ascii_lowercase())
-        };
-        let gzip = match header(CONTENT_ENCODING).as_deref() {
+        let header =
+            |name| super::header(headers, name).map(|value| value.trim().to_ascii_lowercase());
+        let gzip = match header(&CONTENT_ENCODING).as_deref() {
             None | Some("identity") => false,
             Some("gzip") => true,
             Some(encoding) => {
@@ -298,7 +287,7 @@ impl Body {
                 ));
             }
         };
-        let format = match header(CONTENT_TYPE) {
+        let format = match header(&CONTENT_TYPE) {
             None => Format::Ndjson,
             Some(content_type) => {
                 let essence = content_type.split(';').next().unwrap_or_default().trim();
@@ -328,8 +317,8 @@ impl Body {
         let inflated;
         let data = if self.gzip {
             let mut out = Vec::new();
-            GzDecoder::new(data)
-                .take(limit as u64 + 1)
+            MultiGzDecoder::new(data)
+                .take((limit as u64).saturating_add(1))
                 .read_to_end(&mut out)
                 .map_err(|e| bad(format!("gzip: {e}")))?;
             if out.len() > limit {
@@ -350,11 +339,31 @@ impl Body {
 
 /// Decodes an Arrow IPC stream.
 fn decode_ipc_stream(data: &[u8]) -> Result<Vec<RecordBatch>, String> {
+    struct Input<'a>(&'a [u8]);
+    impl Read for Input<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+        fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            if !self.0.is_empty() && self.0.len() < buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated Arrow stream",
+                ));
+            }
+            self.0.read_exact(buf)
+        }
+    }
     let invalid = |error: ArrowError| format!("Arrow IPC stream: {error}");
-    StreamReader::try_new(Cursor::new(data), None)
-        .map_err(invalid)?
+    let mut reader = StreamReader::try_new(Input(data), None).map_err(invalid)?;
+    let batches = reader
+        .by_ref()
         .collect::<Result<Vec<_>, _>>()
-        .map_err(invalid)
+        .map_err(invalid)?;
+    if !reader.get_ref().0.is_empty() {
+        return Err("Arrow IPC stream: bytes after the end of the stream".into());
+    }
+    Ok(batches)
 }
 
 /// Decodes newline-delimited JSON objects into batches of `schema`. A key that names no column
@@ -391,6 +400,7 @@ fn decode_ndjson(schema: &SchemaRef, data: &[u8]) -> Result<Vec<RecordBatch>, St
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::arrow::datatypes::DataType;
+    use hyper::header::HeaderValue;
 
     use super::*;
 
@@ -437,6 +447,31 @@ mod tests {
     }
 
     #[test]
+    fn invalid_or_ambiguous_encodings_are_not_defaults() {
+        for (name, first) in [(CONTENT_TYPE, NDJSON[0]), (CONTENT_ENCODING, "identity")] {
+            let mut headers = HeaderMap::new();
+            headers.insert(&name, HeaderValue::from_bytes(&[0xff]).unwrap());
+            assert!(Body::of(&headers).is_err());
+            headers.insert(&name, HeaderValue::from_static(first));
+            headers.append(&name, HeaderValue::from_static(first));
+            assert!(Body::of(&headers).is_err());
+        }
+    }
+
+    #[test]
+    fn an_arrow_body_must_be_one_complete_stream() {
+        use datafusion::arrow::ipc::writer::StreamWriter;
+        let mut data = vec![];
+        let mut writer = StreamWriter::try_new(&mut data, &Schema::empty()).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        assert!(decode_ipc_stream(&data).is_ok());
+        assert!(decode_ipc_stream(&data.repeat(2)).is_err());
+        data.truncate(data.len() - 7);
+        assert!(decode_ipc_stream(&data).is_err());
+    }
+
+    #[test]
     fn json_rows_decode_as_the_table_s_columns() {
         let schema: SchemaRef = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, true),
@@ -471,6 +506,15 @@ mod tests {
         );
         assert!(matches!(
             gzip.decode(&schema, &gzipped, 4),
+            Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
+        ));
+        let members = gzipped.repeat(2);
+        assert_eq!(
+            gzip.decode(&schema, &members, usize::MAX).ok().unwrap()[0].num_rows(),
+            2
+        );
+        assert!(matches!(
+            gzip.decode(&schema, &members, 12),
             Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
         ));
     }

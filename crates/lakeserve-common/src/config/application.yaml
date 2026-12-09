@@ -911,8 +911,9 @@
   default: "268435456"
   description: |
     The most bytes of rows, in memory, that inserts waiting for their commit hold over all
-    tables, reserved from the query memory. An insert that does not fit, and a
-    `POST /v1/ingest` body larger than this, is refused with a retryable error.
+    tables, reserved from the query memory. A full buffer refuses inserts with a retry hint;
+    a single statement larger than the buffer commits on its own. A `POST /v1/ingest` body
+    over the limit, before or after gzip decompression, is refused with HTTP 413.
   experimental: false
 
 - key: iceberg.manifest_prefetch

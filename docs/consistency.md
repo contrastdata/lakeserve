@@ -20,9 +20,9 @@ What a statement can rely on, and what a client must do when one fails.
 - **Buffered inserts.** An `INSERT ... VALUES` into an Iceberg table, and a `POST /v1/ingest`,
   may commit in one snapshot with other statements' rows into the same table (see
   [inserting rows](ingest.md)). The statement is answered once that snapshot is committed, and
-  fails if it is not; its rows commit only to the table, by its UUID, that it saw. Until it is
-  answered its rows are held in the server's memory: a crash loses them, and a server that stops
-  commits them first.
+  its rows commit only to the table, by its UUID, that it saw. A lost answer does not say
+  whether the insert committed. A server that stops drains its buffer; a crash loses
+  uncommitted rows.
 
 ## Failed writes
 

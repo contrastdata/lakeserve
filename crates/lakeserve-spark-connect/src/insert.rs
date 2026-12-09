@@ -10,7 +10,7 @@
 //! commit has ended. Spark Connect, PostgreSQL and HTTP statements all come here, through
 //! [`buffered`], and `POST /v1/ingest` through [`buffered_rows`].
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,6 +39,7 @@ use lakeserve_ingest::{
     TableKey, Work,
 };
 use lakeserve_maintenance::{Policy, insert_pressure};
+use lakeserve_maintenance_service::Sessions;
 use lakeserve_memory::Tracked;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::{NamedPlan, plan_replannable};
@@ -46,6 +47,7 @@ use lakeserve_session::session_manager::SessionManager;
 use uuid::Uuid;
 
 use crate::entrypoint::AdmissionControl;
+use crate::maintenance::ServerSessions;
 use crate::query_events::Execution;
 use crate::session::SparkSession;
 
@@ -67,8 +69,9 @@ pub fn buffer_options(config: &InsertConfig) -> BufferOptions {
 }
 
 /// What the buffer works through once the server has started.
+#[derive(Clone)]
 struct Started {
-    sessions: SessionManager,
+    sessions: Arc<ServerSessions>,
     file_counts: Arc<FileCounts>,
 }
 
@@ -76,7 +79,7 @@ struct Started {
 pub struct AsyncInserts {
     buffer: Buffer<SessionAppend>,
     /// The commits' session, once the server's sessions exist.
-    sessions: Arc<OnceLock<Started>>,
+    sessions: Arc<Mutex<Option<Started>>>,
 }
 
 impl SessionExtension for AsyncInserts {
@@ -93,21 +96,20 @@ impl AsyncInserts {
         memory_pool: &Arc<dyn MemoryPool>,
         admission: AdmissionControl,
     ) -> Arc<Self> {
-        let sessions = Arc::new(OnceLock::new());
+        let sessions = Arc::default();
         let append = SessionAppend {
             sessions: Arc::clone(&sessions),
-            session_id: Mutex::new(Uuid::new_v4().to_string()),
             admission,
         };
-        let pressure: Box<dyn Pressure> = Box::new(FilePressure {
+        let pressure = FilePressure {
             sessions: Arc::clone(&sessions),
             known: Mutex::default(),
-        });
+        };
         let memory = Box::new(PoolReserve(
             MemoryConsumer::new("buffered inserts").register(memory_pool),
         ));
         Arc::new(Self {
-            buffer: Buffer::new(append, pressure, memory, options),
+            buffer: Buffer::new(append, Box::new(pressure), memory, options),
             sessions,
         })
     }
@@ -115,15 +117,22 @@ impl AsyncInserts {
     /// Lets the buffer commit through `sessions`, the server's, and push back on inserts into
     /// tables that Lakeserve maintains as their backlog of small files in `file_counts` grows.
     pub fn start(&self, sessions: SessionManager, file_counts: Arc<FileCounts>) {
-        let _ = self.sessions.set(Started {
-            sessions,
-            file_counts,
-        });
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(Started {
+                sessions: Arc::new(ServerSessions::for_user(sessions, USER_ID)),
+                file_counts,
+            });
     }
 
     /// Stops taking rows, commits what is buffered and returns once every statement is answered.
     pub async fn close(&self) {
         self.buffer.close().await;
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 
     pub fn stats(&self) -> BufferStats {
@@ -281,15 +290,16 @@ impl Prepared {
 
 /// The error a statement fails with when its rows were not committed.
 fn insert_error(error: InsertError<DataFusionError>) -> DataFusionError {
-    match error {
-        InsertError::Commit(e) => DataFusionError::Shared(e),
-        InsertError::Busy { retry_after, .. } => DataFusionError::External(Box::new(
-            UnavailableError::with_retry_after(error.to_string(), retry_after),
-        )),
-        InsertError::Closed => {
-            DataFusionError::External(Box::new(UnavailableError::new(error.to_string())))
-        }
-    }
+    let retry_after = match error {
+        InsertError::Commit(e) => return DataFusionError::Shared(e),
+        InsertError::Busy { retry_after, .. } => Some(retry_after),
+        InsertError::Closed => None,
+    };
+    DataFusionError::External(Box::new(UnavailableError {
+        message: error.to_string(),
+        retry_after,
+        admission_reason: Some("INSERT_REFUSED"),
+    }))
 }
 
 /// The session of `ctx`, with its queries run as queries of `work`.
@@ -319,14 +329,13 @@ fn plan_error(error: lakeserve_plan::error::PlanError) -> DataFusionError {
     }
 }
 
-/// Runs `f`, CPU-heavy work of `size` bytes for `work`, as work that the CPU slots limit, unless
-/// it is small: on the runtime's threads, never on its blocking pool.
+/// Runs `f` under the CPU slots unless its known size is small.
 pub(crate) async fn run_as_work<R: Send + 'static>(
     work: &Arc<Work>,
-    size: usize,
+    size: Option<usize>,
     f: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R> {
-    if size < SMALL_WORK {
+    if size.is_some_and(|n| n < SMALL_WORK) {
         return Ok(f());
     }
     let query = work.query();
@@ -338,43 +347,22 @@ pub(crate) async fn run_as_work<R: Send + 'static>(
 /// Commits buffered rows with an ordinary insert plan, in a session the server owns, through its
 /// job runner.
 struct SessionAppend {
-    sessions: Arc<OnceLock<Started>>,
-    session_id: Mutex<String>,
+    sessions: Arc<Mutex<Option<Started>>>,
     admission: AdmissionControl,
 }
 
 impl SessionAppend {
     /// The server's session for commits, created again if it was closed.
     async fn session(&self) -> Result<SessionContext> {
-        let Some(Started { sessions, .. }) = self.sessions.get() else {
+        let Some(Started { sessions, .. }) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
             return internal_err!("the server's sessions have not started");
         };
-        let current = || {
-            self.session_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-        };
-        let id = current();
-        if let Ok(ctx) = sessions
-            .get_or_create_session_context(id.clone(), USER_ID.to_string())
-            .await
-        {
-            return Ok(ctx);
-        }
-        {
-            let mut held = self
-                .session_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if *held == id {
-                *held = Uuid::new_v4().to_string();
-            }
-        }
-        sessions
-            .get_or_create_session_context(current(), USER_ID.to_string())
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))
+        sessions.session().await
     }
 }
 
@@ -507,7 +495,7 @@ impl Reserve for PoolReserve {
 
 /// Insert pressure from the file counts of each table, read again before each commit to it.
 struct FilePressure {
-    sessions: Arc<OnceLock<Started>>,
+    sessions: Arc<Mutex<Option<Started>>>,
     /// The pressure of each table as last read.
     known: Mutex<std::collections::HashMap<Uuid, InsertPressure>>,
 }
@@ -542,14 +530,15 @@ impl FilePressure {
         let Some(Started {
             sessions,
             file_counts,
-        }) = self.sessions.get()
+        }) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
         else {
             return Ok(InsertPressure::None);
         };
-        let ctx = sessions
-            .get_or_create_session_context(PRESSURE_SESSION.to_string(), USER_ID.to_string())
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let ctx = sessions.session().await?;
         let Some(counts) = file_counts.refresh(&ctx, &table.name).await? else {
             return Ok(InsertPressure::None);
         };
@@ -562,9 +551,6 @@ impl FilePressure {
         ))
     }
 }
-
-/// The server's session for reading file counts.
-const PRESSURE_SESSION: &str = "00000000-0000-4000-8000-00000000f11e";
 
 #[cfg(test)]
 mod tests {
@@ -581,6 +567,13 @@ mod tests {
         let widened = RecordBatch::try_from_iter([("a", b), ("b", a)])?;
         assert!(one_schema(vec![first.clone(), renamed]).is_err());
         assert!(one_schema(vec![first, widened]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decode_work_of_unknown_size_runs_for_the_table() -> Result<()> {
+        let work = Work::new();
+        assert!(run_as_work(&work, None, || lakeserve_memory::current().is_some()).await?);
         Ok(())
     }
 }
