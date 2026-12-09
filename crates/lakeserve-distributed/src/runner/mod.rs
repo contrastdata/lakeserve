@@ -29,7 +29,7 @@ use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Either};
 use futures::{StreamExt, TryStreamExt};
 use lakeserve_common_datafusion::session::job::{
     Analyzed, JobAnalysis, JobRunner, Replan, WrittenFile,
@@ -275,18 +275,15 @@ impl DistributedJobRunner {
             let stream = held_while(released_at_end(stream, admitted), exclusive);
             return Ok((fail_when_stalled(stream, progress, stall_timeout), kept));
         }
-        // A background query waits for its place on the gate without its grant, which others
-        // could use meanwhile, and for memory again once a place is free.
-        let hold: Box<dyn Send> = match exclusive {
-            Some(exclusive) => Box::new(exclusive),
+        let hold = match exclusive {
+            Some(exclusive) => Either::Left(exclusive),
             None => {
                 let arrival = admitted.as_ref().map(Admitted::arrival);
-                Box::new(
+                let readmit = || self.admitted(ctx, &plan, priority, false, arrival);
+                Either::Right(
                     self.background
                         .gate
-                        .shared_with_grant(&mut admitted, || {
-                            self.admitted(ctx, &plan, priority, false, arrival)
-                        })
+                        .shared_with_grant(&mut admitted, readmit)
                         .await?,
                 )
             }

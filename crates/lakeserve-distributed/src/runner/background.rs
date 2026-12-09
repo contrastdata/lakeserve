@@ -83,7 +83,7 @@ impl BackgroundGate {
     }
 
     /// A shared hold, if one is free now.
-    pub(super) fn try_shared(&self) -> Option<OwnedRwLockReadGuard<()>> {
+    fn try_shared(&self) -> Option<OwnedRwLockReadGuard<()>> {
         Arc::clone(&self.lock).try_read_owned().ok()
     }
 
@@ -110,7 +110,7 @@ impl BackgroundGate {
     /// A shared hold, unless too many queries wait for one already or none comes within
     /// [`RERUN_MEMORY_WAIT`]; either way the query fails with an error that clients retry.
     pub(super) async fn shared(&self) -> Result<OwnedRwLockReadGuard<()>> {
-        if let Ok(hold) = Arc::clone(&self.lock).try_read_owned() {
+        if let Some(hold) = self.try_shared() {
             return Ok(hold);
         }
         struct Waiting<'a>(&'a AtomicUsize);
