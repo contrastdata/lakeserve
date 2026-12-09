@@ -364,142 +364,6 @@ fn checked_session(ctx: &SessionContext, observed: Option<&str>) -> SparkResult<
     Ok(spark)
 }
 
-impl SparkConnectServer {
-    async fn execute_request(
-        &self,
-        request: Request<ExecutePlanRequest>,
-    ) -> Result<Response<ExecutePlanResponseStream>, Status> {
-        let timeout = grpc_timeout(request.metadata());
-        let request = request.into_inner();
-        debug_redacted(&request);
-        let reattachable = is_reattachable(&request.request_options);
-        // A client that may reattach sets a deadline for each stream of responses, not for the
-        // execution, which goes on when a stream ends (Spark's `RpcDeadlines`): only a request
-        // that cannot be reattached waits for a place no longer than its deadline.
-        let deadline = timeout
-            .filter(|_| !reattachable)
-            .map(|timeout| Instant::now() + timeout);
-        let (ctx, metadata, execution) = self
-            .start_execution(
-                self.session_manager.get_or_create_session_context(
-                    request.session_id,
-                    request.user_context.map(|u| u.user_id).unwrap_or_default(),
-                ),
-                request.operation_id,
-                request.tags,
-                reattachable,
-                deadline,
-                request.client_observed_server_side_session_id,
-            )
-            .await?;
-        let Plan { op_type: op } = request.plan.required("plan")?;
-        let op = op.required("plan op")?;
-        let stream = match op {
-            plan::OpType::Root(relation) => {
-                service::handle_execute_relation(&ctx, relation, metadata).await?
-            }
-            plan::OpType::Command(Command {
-                command_type: command,
-            }) => {
-                let command = command.required("command")?;
-                handle_command(&ctx, command, metadata).await?
-            }
-            plan::OpType::CompressedOperation(_) => {
-                return Err(Status::unimplemented("compressed operation plan"));
-            }
-        };
-        Ok(Response::new(stream.with_execution(Some(execution))))
-    }
-
-    async fn analyze_request(
-        &self,
-        request: Request<AnalyzePlanRequest>,
-    ) -> Result<Response<AnalyzePlanResponse>, Status> {
-        use crate::spark::connect::analyze_plan_response;
-
-        let request = request.into_inner();
-        debug_redacted(&request);
-        let session_id = request.session_id.clone();
-        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id, user_id)
-            .await
-            .map_err(SparkError::from)?;
-        let spark = checked_session(
-            &ctx,
-            request.client_observed_server_side_session_id.as_deref(),
-        )?;
-        let _operation = running_operation(&ctx);
-        let analyze = request.analyze.required("analyze")?;
-        let result = match analyze {
-            Analyze::Schema(schema) => {
-                let schema = service::handle_analyze_schema(&ctx, schema).await?;
-                Some(analyze_plan_response::Result::Schema(schema))
-            }
-            Analyze::Explain(explain) => {
-                let explain = service::handle_analyze_explain(&ctx, explain).await?;
-                Some(analyze_plan_response::Result::Explain(explain))
-            }
-            Analyze::TreeString(tree) => {
-                let tree = service::handle_analyze_tree_string(&ctx, tree).await?;
-                Some(analyze_plan_response::Result::TreeString(tree))
-            }
-            Analyze::IsLocal(local) => {
-                let local = service::handle_analyze_is_local(&ctx, local).await?;
-                Some(analyze_plan_response::Result::IsLocal(local))
-            }
-            Analyze::IsStreaming(streaming) => {
-                let streaming = service::handle_analyze_is_streaming(&ctx, streaming).await?;
-                Some(analyze_plan_response::Result::IsStreaming(streaming))
-            }
-            Analyze::InputFiles(input) => {
-                let input = service::handle_analyze_input_files(&ctx, input).await?;
-                Some(analyze_plan_response::Result::InputFiles(input))
-            }
-            Analyze::SparkVersion(version) => {
-                let version = service::handle_analyze_spark_version(&ctx, version).await?;
-                Some(analyze_plan_response::Result::SparkVersion(version))
-            }
-            Analyze::DdlParse(ddl) => {
-                let ddl = service::handle_analyze_ddl_parse(&ctx, ddl).await?;
-                Some(analyze_plan_response::Result::DdlParse(ddl))
-            }
-            Analyze::SameSemantics(same) => {
-                let same = service::handle_analyze_same_semantics(&ctx, same).await?;
-                Some(analyze_plan_response::Result::SameSemantics(same))
-            }
-            Analyze::SemanticHash(hash) => {
-                let hash = service::handle_analyze_semantic_hash(&ctx, hash).await?;
-                Some(analyze_plan_response::Result::SemanticHash(hash))
-            }
-            Analyze::Persist(persist) => {
-                let persist = service::handle_analyze_persist(&ctx, persist).await?;
-                Some(analyze_plan_response::Result::Persist(persist))
-            }
-            Analyze::Unpersist(unpersist) => {
-                let unpersist = service::handle_analyze_unpersist(&ctx, unpersist).await?;
-                Some(analyze_plan_response::Result::Unpersist(unpersist))
-            }
-            Analyze::GetStorageLevel(level) => {
-                let level = service::handle_analyze_get_storage_level(&ctx, level).await?;
-                Some(analyze_plan_response::Result::GetStorageLevel(level))
-            }
-            Analyze::JsonToDdl(json) => {
-                let json = service::handle_analyze_json_to_ddl(&ctx, json).await?;
-                Some(analyze_plan_response::Result::JsonToDdl(json))
-            }
-        };
-        let response = AnalyzePlanResponse {
-            session_id: request.session_id.clone(),
-            server_side_session_id: spark.server_side_session_id().to_string(),
-            result,
-        };
-        debug_redacted(&response);
-        Ok(Response::new(response))
-    }
-}
-
 #[tonic::async_trait]
 impl SparkConnectService for SparkConnectServer {
     type ExecutePlanStream = ExecutePlanResponseStream;
@@ -508,10 +372,48 @@ impl SparkConnectService for SparkConnectServer {
         &self,
         request: Request<ExecutePlanRequest>,
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
-        self.plan_request(
-            request.get_ref().encoded_len(),
-            self.execute_request(request),
-        )
+        self.plan_request(request.get_ref().encoded_len(), async {
+            let timeout = grpc_timeout(request.metadata());
+            let request = request.into_inner();
+            debug_redacted(&request);
+            let reattachable = is_reattachable(&request.request_options);
+            // A client that may reattach sets a deadline for each stream of responses, not for the
+            // execution, which goes on when a stream ends (Spark's `RpcDeadlines`): only a request
+            // that cannot be reattached waits for a place no longer than its deadline.
+            let deadline = timeout
+                .filter(|_| !reattachable)
+                .map(|timeout| Instant::now() + timeout);
+            let (ctx, metadata, execution) = self
+                .start_execution(
+                    self.session_manager.get_or_create_session_context(
+                        request.session_id,
+                        request.user_context.map(|u| u.user_id).unwrap_or_default(),
+                    ),
+                    request.operation_id,
+                    request.tags,
+                    reattachable,
+                    deadline,
+                    request.client_observed_server_side_session_id,
+                )
+                .await?;
+            let Plan { op_type: op } = request.plan.required("plan")?;
+            let op = op.required("plan op")?;
+            let stream = match op {
+                plan::OpType::Root(relation) => {
+                    service::handle_execute_relation(&ctx, relation, metadata).await?
+                }
+                plan::OpType::Command(Command {
+                    command_type: command,
+                }) => {
+                    let command = command.required("command")?;
+                    handle_command(&ctx, command, metadata).await?
+                }
+                plan::OpType::CompressedOperation(_) => {
+                    return Err(Status::unimplemented("compressed operation plan"));
+                }
+            };
+            Ok(Response::new(stream.with_execution(Some(execution))))
+        })
         .await
     }
 
@@ -519,10 +421,90 @@ impl SparkConnectService for SparkConnectServer {
         &self,
         request: Request<AnalyzePlanRequest>,
     ) -> Result<Response<AnalyzePlanResponse>, Status> {
-        self.plan_request(
-            request.get_ref().encoded_len(),
-            self.analyze_request(request),
-        )
+        use crate::spark::connect::analyze_plan_response;
+
+        self.plan_request(request.get_ref().encoded_len(), async {
+            let request = request.into_inner();
+            debug_redacted(&request);
+            let session_id = request.session_id.clone();
+            let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
+            let ctx = self
+                .session_manager
+                .get_or_create_session_context(session_id, user_id)
+                .await
+                .map_err(SparkError::from)?;
+            let spark = checked_session(
+                &ctx,
+                request.client_observed_server_side_session_id.as_deref(),
+            )?;
+            let _operation = running_operation(&ctx);
+            let analyze = request.analyze.required("analyze")?;
+            let result = match analyze {
+                Analyze::Schema(schema) => {
+                    let schema = service::handle_analyze_schema(&ctx, schema).await?;
+                    Some(analyze_plan_response::Result::Schema(schema))
+                }
+                Analyze::Explain(explain) => {
+                    let explain = service::handle_analyze_explain(&ctx, explain).await?;
+                    Some(analyze_plan_response::Result::Explain(explain))
+                }
+                Analyze::TreeString(tree) => {
+                    let tree = service::handle_analyze_tree_string(&ctx, tree).await?;
+                    Some(analyze_plan_response::Result::TreeString(tree))
+                }
+                Analyze::IsLocal(local) => {
+                    let local = service::handle_analyze_is_local(&ctx, local).await?;
+                    Some(analyze_plan_response::Result::IsLocal(local))
+                }
+                Analyze::IsStreaming(streaming) => {
+                    let streaming = service::handle_analyze_is_streaming(&ctx, streaming).await?;
+                    Some(analyze_plan_response::Result::IsStreaming(streaming))
+                }
+                Analyze::InputFiles(input) => {
+                    let input = service::handle_analyze_input_files(&ctx, input).await?;
+                    Some(analyze_plan_response::Result::InputFiles(input))
+                }
+                Analyze::SparkVersion(version) => {
+                    let version = service::handle_analyze_spark_version(&ctx, version).await?;
+                    Some(analyze_plan_response::Result::SparkVersion(version))
+                }
+                Analyze::DdlParse(ddl) => {
+                    let ddl = service::handle_analyze_ddl_parse(&ctx, ddl).await?;
+                    Some(analyze_plan_response::Result::DdlParse(ddl))
+                }
+                Analyze::SameSemantics(same) => {
+                    let same = service::handle_analyze_same_semantics(&ctx, same).await?;
+                    Some(analyze_plan_response::Result::SameSemantics(same))
+                }
+                Analyze::SemanticHash(hash) => {
+                    let hash = service::handle_analyze_semantic_hash(&ctx, hash).await?;
+                    Some(analyze_plan_response::Result::SemanticHash(hash))
+                }
+                Analyze::Persist(persist) => {
+                    let persist = service::handle_analyze_persist(&ctx, persist).await?;
+                    Some(analyze_plan_response::Result::Persist(persist))
+                }
+                Analyze::Unpersist(unpersist) => {
+                    let unpersist = service::handle_analyze_unpersist(&ctx, unpersist).await?;
+                    Some(analyze_plan_response::Result::Unpersist(unpersist))
+                }
+                Analyze::GetStorageLevel(level) => {
+                    let level = service::handle_analyze_get_storage_level(&ctx, level).await?;
+                    Some(analyze_plan_response::Result::GetStorageLevel(level))
+                }
+                Analyze::JsonToDdl(json) => {
+                    let json = service::handle_analyze_json_to_ddl(&ctx, json).await?;
+                    Some(analyze_plan_response::Result::JsonToDdl(json))
+                }
+            };
+            let response = AnalyzePlanResponse {
+                session_id: request.session_id.clone(),
+                server_side_session_id: spark.server_side_session_id().to_string(),
+                result,
+            };
+            debug_redacted(&response);
+            Ok(Response::new(response))
+        })
         .await
     }
 
