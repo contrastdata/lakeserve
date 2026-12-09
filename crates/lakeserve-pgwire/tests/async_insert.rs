@@ -623,10 +623,11 @@ fn a_full_buffer_answers_retry_and_a_large_insert_commits_alone() {
             .unwrap_err();
             assert_eq!(
                 code(&refused),
-                SqlState::INSUFFICIENT_RESOURCES,
+                SqlState::TOO_MANY_CONNECTIONS,
                 "{refused:?}"
             );
             assert!(format!("{refused:?}").contains("retry"), "{refused:?}");
+            assert!(refused.as_db_error().unwrap().hint().is_some());
 
             let large = format!("INSERT INTO t VALUES {}", values(6000, 6000));
             assert_eq!(affected(&client, &large).await.unwrap(), 6000);
@@ -669,12 +670,16 @@ fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
             assert!(id >= 3, "{id}");
             assert_eq!(
                 code(&refused),
-                SqlState::INSUFFICIENT_RESOURCES,
+                SqlState::TOO_MANY_CONNECTIONS,
                 "{refused:?}"
             );
             assert!(
                 format!("{refused:?}").contains("small files"),
                 "{refused:?}"
+            );
+            assert_eq!(
+                refused.as_db_error().unwrap().hint(),
+                Some("Retry after 200 ms.")
             );
             assert_eq!(
                 value(&client, "SELECT count(*) FROM t").await,

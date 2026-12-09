@@ -282,15 +282,16 @@ impl Prepared {
 
 /// The error a statement fails with when its rows were not committed.
 fn insert_error(error: InsertError<DataFusionError>) -> DataFusionError {
-    match error {
-        InsertError::Commit(e) => DataFusionError::Shared(e),
-        InsertError::Busy { retry_after, .. } => DataFusionError::External(Box::new(
-            UnavailableError::with_retry_after(error.to_string(), retry_after),
-        )),
-        InsertError::Closed => {
-            DataFusionError::External(Box::new(UnavailableError::new(error.to_string())))
-        }
-    }
+    let retry_after = match error {
+        InsertError::Commit(e) => return DataFusionError::Shared(e),
+        InsertError::Busy { retry_after, .. } => Some(retry_after),
+        InsertError::Closed => None,
+    };
+    DataFusionError::External(Box::new(UnavailableError {
+        message: error.to_string(),
+        retry_after,
+        admission_reason: Some("INSERT_REFUSED"),
+    }))
 }
 
 /// The session of `ctx`, with its queries run as queries of `work`.
