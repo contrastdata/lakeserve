@@ -94,6 +94,9 @@ async fn a_local_orphan_sweep_never_unlinks_through_directory_aliases() -> Resul
     }
     let t = table_directory(&tables, "t");
     let u = table_directory(&tables, "u");
+    let history = t.join("metadata/v0.metadata.json");
+    std::fs::write(&history, metadata(&tables, "default/t")?.to_json()?)?;
+    std::fs::File::open(&history)?.set_modified(UNIX_EPOCH)?;
     symlink(u.join("data"), t.join("foreign"))?;
     symlink(t.join("data"), t.join("alias"))?;
     let orphan = t.join("data/unpublished.parquet");
@@ -107,6 +110,8 @@ async fn a_local_orphan_sweep_never_unlinks_through_directory_aliases() -> Resul
     assert_eq!(rows.len(), 1);
     assert_eq!(local_file(&rows[0])?, orphan);
     assert!(!orphan.exists());
+    assert!(history.exists());
+    assert!(t.join("metadata/version-hint.text").exists());
     for name in ["t", "u"] {
         assert_eq!(
             rows_of(&tables.sql(&format!("SELECT * FROM {name}")).await?)?,
@@ -137,6 +142,12 @@ async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -
     for opt_in in [false, true] {
         let mut head = metadata(&seed, "default/t")?;
         head.location = "s3://bucket/t".into();
+        let retained = "s3://bucket/t/metadata/00001-retained.metadata.json";
+        head.metadata_log
+            .push(lakeserve_iceberg::spec::MetadataLog {
+                timestamp_ms: head.last_updated_ms,
+                metadata_file: retained.into(),
+            });
         head.properties.insert(
             "lakeserve.maintenance.orphan-delete-without-lock".into(),
             opt_in.to_string(),
@@ -177,14 +188,26 @@ async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -
             Arc::new(LocalFileSystem::new_with_prefix(dir)?),
         );
         std::fs::create_dir_all(dir.join("t/metadata"))?;
-        std::fs::write(dir.join("t/metadata/v1.metadata.json"), bytes)?;
+        let metadata_file = "t/metadata/00002-f2c35e81-e361-425a-a870-b1ffe878b69b.metadata.json";
+        let expected = [
+            format!("s3://bucket/{metadata_file}"),
+            "s3://bucket/t/unpublished.parquet".into(),
+        ];
+        let reachable = [
+            "t/metadata/v1.metadata.json",
+            "t/metadata/00001-retained.metadata.json",
+        ];
+        for name in reachable.into_iter().chain([metadata_file]) {
+            std::fs::write(dir.join(name), &bytes)?;
+            std::fs::File::open(dir.join(name))?.set_modified(UNIX_EPOCH)?;
+        }
         let file = dir.join("t/unpublished.parquet");
         std::fs::write(&file, b"unpublished")?;
         std::fs::File::open(&file)?.set_modified(UNIX_EPOCH)?;
         let call = "CALL spark_catalog.system.remove_orphan_files(table => 't'";
         assert_eq!(
             rows_of(&tables.sql(&format!("{call}, dry_run => true)")).await?)?,
-            ["s3://bucket/t/unpublished.parquet"]
+            expected
         );
         assert!(file.exists());
         if !opt_in {
@@ -195,11 +218,10 @@ async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -
                     .is_err()
             );
         }
-        assert_eq!(
-            rows_of(&tables.sql(&format!("{call})")).await?)?,
-            ["s3://bucket/t/unpublished.parquet"]
-        );
+        assert_eq!(rows_of(&tables.sql(&format!("{call})")).await?)?, expected);
         assert_eq!(file.exists(), !opt_in);
+        assert_eq!(dir.join(metadata_file).exists(), !opt_in);
+        assert!(reachable.iter().all(|name| dir.join(name).exists()));
     }
     Ok(())
 }

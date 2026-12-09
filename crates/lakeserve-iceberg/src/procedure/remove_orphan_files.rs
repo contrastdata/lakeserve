@@ -5,6 +5,7 @@ use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use futures::TryStreamExt;
+use lakeserve_catalog::lakehouse::LakehouseCapability;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_common_datafusion::catalog::{CommitAuthority, PublishDeadline};
@@ -25,7 +26,8 @@ use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::physical_plan::write_location::resolve_data_location_from_properties;
 use crate::spec::TableMetadata;
 use crate::table::metadata_loader::{
-    load_metadata_file_bytes, metadata_location_to_object_path_string,
+    load_metadata_file_bytes, metadata_file_version_from_path,
+    metadata_location_to_object_path_string,
 };
 use crate::utils::{
     external_error, file_url_from_absolute_path, parse_absolute_url, url_to_object_path,
@@ -188,9 +190,20 @@ pub(super) async fn sweep(
         return plan_err!("Cannot remove orphan files when gc.enabled is false");
     }
     check_unencrypted(&metadata)?;
-    let mut old = old_files(&store, &prefix, older).await?;
-    old.remove(&Path::from(current));
-    let mut local_reachable = Vec::new();
+    let hadoop = match authoritative {
+        Some(table) => ctx
+            .extension::<CatalogManager>()?
+            .has_lakehouse_capability(
+                table.catalog_table(),
+                LakehouseCapability::HadoopMetadataHistory,
+            )
+            .map_err(external_error)?,
+        None => true,
+    };
+    let mut old = old_files(&store, &prefix, older, hadoop).await?;
+    let current = Path::from(current);
+    old.remove(&current);
+    let mut local_reachable = vec![current];
     if !old.is_empty() {
         let files = TableFiles::new(ctx, table_url, &metadata, None)?;
         let snapshots = metadata.snapshots.iter().collect::<Vec<_>>();
@@ -308,16 +321,18 @@ async fn old_files(
     store: &Arc<dyn ObjectStore>,
     prefix: &Path,
     older: i64,
+    hadoop: bool,
 ) -> Result<BTreeSet<Path>> {
     let mut listed = store.list(Some(prefix));
     let mut old = BTreeSet::new();
     while let Some(object) = listed.try_next().await? {
         if object.last_modified.timestamp_millis() < older
-            && !object.location.filename().is_some_and(|name| {
-                name == "version-hint.text"
-                    || name.ends_with(".metadata.json")
-                    || name.ends_with(".metadata.json.gz")
-            })
+            && !(hadoop
+                && object.location.filename().is_some_and(|name| {
+                    name == "version-hint.text"
+                        || (name.starts_with('v')
+                            && metadata_file_version_from_path(name).is_some())
+                }))
         {
             old.insert(object.location);
         }

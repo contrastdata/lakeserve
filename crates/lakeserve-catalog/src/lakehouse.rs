@@ -15,6 +15,7 @@ pub enum LakehouseCapability {
     TableAccessSessions,
     IcebergRestCommit,
     ExactIcebergCommitBase,
+    HadoopMetadataHistory,
     /// The catalog holds each Iceberg table's current metadata file and moves it by
     /// compare-and-swap; the engine writes the metadata files.
     IcebergMetadataPointer,
