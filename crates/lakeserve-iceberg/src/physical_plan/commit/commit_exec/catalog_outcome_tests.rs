@@ -62,6 +62,7 @@ enum AfterRefusal {
     NotSupported,
     /// That it has no such table.
     NotFound,
+    RenamedAfterUnknown,
     /// Not at all.
     Fails,
 }
@@ -99,7 +100,7 @@ impl RefusingCatalog {
                     "loading a table for a commit".to_string(),
                 ));
             }
-            AfterRefusal::NotFound => {
+            AfterRefusal::NotFound | AfterRefusal::RenamedAfterUnknown => {
                 return Err(CatalogError::NotFound(
                     CatalogObject::Table,
                     table.to_string(),
@@ -198,6 +199,11 @@ impl CatalogProvider for RefusingCatalog {
         _options: AlterTableOptions,
     ) -> CatalogResult<()> {
         self.refused.store(true, Ordering::SeqCst);
+        if self.after_refusal == AfterRefusal::RenamedAfterUnknown {
+            return Err(CatalogError::CommitStateUnknown(
+                "lost pointer update answer".to_string().into(),
+            ));
+        }
         Err(CatalogError::Conflict(
             "the metadata location moved".to_string(),
         ))
@@ -210,6 +216,11 @@ impl CatalogProvider for RefusingCatalog {
         _request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
         self.refused.store(true, Ordering::SeqCst);
+        if self.after_refusal == AfterRefusal::RenamedAfterUnknown {
+            return Ok(LakehouseCommitOutcome::StateUnknown {
+                message: "lost commit answer".into(),
+            });
+        }
         Ok(LakehouseCommitOutcome::RetryableConflict {
             message: "the table changed".to_string(),
         })
@@ -479,6 +490,49 @@ const AFTER_REFUSAL: [AfterRefusal; 5] = [
     AfterRefusal::NotFound,
     AfterRefusal::Fails,
 ];
+
+#[tokio::test]
+async fn a_commit_state_unknown_followed_by_rename_keeps_the_writers_files() {
+    for (pointer, commit) in [
+        (
+            MetadataPointerAuthority::IcebergRest,
+            CommitAuthority::IcebergRestCommit,
+        ),
+        (
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+    ] {
+        for staged in [false, true] {
+            let fixture = table(!staged, 1).await;
+            let store = Arc::clone(&fixture.store);
+            let (kept, error) = refused_write(
+                fixture,
+                AfterRefusal::RenamedAfterUnknown,
+                lakehouse_table(pointer, commit),
+                staged,
+            )
+            .await;
+            assert!(
+                kept && error.contains("lost"),
+                "{commit:?}, staged={staged}: {error}"
+            );
+            let files = store
+                .list(Some(&Path::from("table/metadata")))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("metadata files");
+            assert!(
+                files
+                    .iter()
+                    .filter(|file| file.location.as_ref().ends_with(".avro"))
+                    .count()
+                    >= 2,
+                "{files:?}"
+            );
+        }
+    }
+}
 
 #[tokio::test]
 async fn a_refused_catalog_commit_deletes_its_files_only_when_the_table_lacks_its_snapshot() {

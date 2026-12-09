@@ -8,7 +8,7 @@ the one for unqualified table names in `catalog.default_catalog`.
 |---|---|
 | `glue` | The AWS Glue Data Catalog. Lakeserve writes each table's metadata files and Glue holds the current one, as Iceberg's `GlueCatalog` does. |
 | `iceberg_rest` | Any Iceberg REST catalog, including AWS Glue's and S3 Tables' REST endpoints with SigV4 signing. |
-| `iceberg_local` | A warehouse directory, local or on object storage, in the layout of Iceberg's Hadoop catalog, without a catalog service. `lakeserve start` uses one. |
+| `iceberg_local` | A local warehouse directory in the layout of Iceberg's Hadoop catalog, without a catalog service. Warehouses on object storage are read-only. `lakeserve start` uses a local directory. |
 | `memory` | Databases, tables and views held in memory and lost at restart. The default when no catalog is configured. |
 
 ## Examples
@@ -59,7 +59,9 @@ S3 Tables manages its tables' files and drops a table only together with them, s
 
 ## Storage
 
-Tables live on object storage, such as S3, or on local disk for an `iceberg_local` warehouse.
+Use a local directory for a writable `iceberg_local` warehouse. Lakeserve can read a Hadoop
+warehouse on object storage, such as S3, through `iceberg_local`, but to write on object storage
+use a Glue or Iceberg REST catalog.
 Reads from object storage go through each node's [block cache](block-cache.md), so a warm query
 sends no requests to the store. A killed server can leave incomplete multipart uploads: add a
 bucket lifecycle rule that aborts them (see

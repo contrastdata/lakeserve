@@ -65,9 +65,16 @@ impl GlueError {
     /// Whether a mutating call may have taken effect although it reported an error.
     pub fn state_unknown(&self) -> bool {
         match self {
-            Self::Transport(_) => true,
-            Self::Service { status, .. } => *status >= 500,
-            Self::Signing(_) | Self::Response(_) => false,
+            Self::Transport(_) | Self::Response(_) => true,
+            Self::Service { status, kind, .. } => {
+                *status >= 500
+                    || *status == 408
+                    || matches!(
+                        kind.as_str(),
+                        "OperationTimeoutException" | "InternalServiceException"
+                    )
+            }
+            Self::Signing(_) => false,
         }
     }
 
@@ -410,55 +417,35 @@ impl GlueClient {
         Ok(())
     }
 
-    /// Sends one call, retrying throttling and server errors. A mutating call whose last
-    /// attempt fails with an unknown outcome reports it through [`GlueError::state_unknown`].
-    ///
-    /// A retry of a table commit whose earlier attempt may have taken effect can be refused
-    /// because of that attempt: an `UpdateTable` whose answer was lost fails again with a
-    /// concurrent modification, a `CreateTable` with "already exists". Such a refusal is not a
-    /// definite failure, so the call reports the earlier attempt's unknown outcome instead. Other
-    /// calls keep the refusal, which `CREATE DATABASE IF NOT EXISTS` and the like rely on.
+    /// Retries throttling and transient failures, but never resends a table commit whose
+    /// outcome is unknown: the name might now belong to a different table.
     async fn call<T: DeserializeOwned>(
         &self,
         operation: &str,
         input: serde_json::Value,
     ) -> GlueResult<T> {
-        let body = serde_json::to_vec(&without_nulls(input))
-            .map_err(|e| GlueError::Response(e.to_string()))?;
+        let body = without_nulls(input).to_string().into_bytes();
         let mut backoff = FIRST_BACKOFF;
         let mut attempt = 1;
-        let mut uncertain: Option<GlueError> = None;
         loop {
             match self.send(operation, &body).await {
                 Ok(bytes) => {
                     return serde_json::from_slice(if bytes.is_empty() { b"{}" } else { &bytes })
                         .map_err(|e| GlueError::Response(format!("{operation}: {e}")));
                 }
+                Err(error)
+                    if matches!(operation, "UpdateTable" | "CreateTable")
+                        && error.state_unknown() =>
+                {
+                    return Err(error);
+                }
                 Err(error) if attempt < ATTEMPTS && error.retryable() => {
                     log::debug!("retrying Glue {operation} after {error}");
-                    if error.state_unknown() {
-                        uncertain = Some(error);
-                    }
                     tokio::time::sleep(jitter(backoff)).await;
                     backoff *= 2;
                     attempt += 1;
                 }
-                Err(error) => {
-                    return Err(match uncertain {
-                        Some(earlier)
-                            if matches!(operation, "UpdateTable" | "CreateTable")
-                                && (error.is_concurrent_modification()
-                                    || error.is_already_exists()) =>
-                        {
-                            log::warn!(
-                                "Glue {operation} refused a retry ({error}) after an attempt \
-                                 whose outcome is unknown: {earlier}"
-                            );
-                            earlier
-                        }
-                        _ => error,
-                    });
-                }
+                Err(error) => return Err(error),
             }
         }
     }

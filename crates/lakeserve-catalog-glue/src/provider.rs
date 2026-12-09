@@ -304,14 +304,16 @@ impl GlueCatalogProvider {
         };
         match result {
             Ok(()) => {}
+            Err(e) if e.state_unknown() => {
+                return self
+                    .check_commit(database, table, previous, new, &metadata, e)
+                    .await;
+            }
             Err(e) if e.is_concurrent_modification() || e.is_already_exists() => {
                 return Err(CatalogError::Conflict(format!(
                     "{}: {e}",
                     qualified(database, table)
                 )));
-            }
-            Err(e) if e.state_unknown() => {
-                return self.check_commit(database, table, previous, new, e).await;
             }
             Err(e) => return Err(table_error(database, table, e)),
         }
@@ -333,17 +335,15 @@ impl GlueCatalogProvider {
         Ok(())
     }
 
-    /// Whether a commit whose answer was lost took effect: the table points at `new`. It did not
-    /// take effect for good only once the table moved on to another pointer, which the commit's
-    /// version check refuses; while the table still points at `previous` (or, for a create, does
-    /// not exist), a request still on its way can take effect, so the outcome stays unknown and
-    /// the commit's files are kept.
+    /// Resolves a lost answer from the pointer or the same table's retained metadata history.
+    /// An absent name or another table at the old name cannot resolve a renamed table's commit.
     async fn check_commit(
         &self,
         database: &str,
         table: &str,
         previous: Option<&str>,
         new: &str,
+        proposed: &TableMetadata,
         error: GlueError,
     ) -> CatalogResult<()> {
         let unknown = |state: &str| {
@@ -360,15 +360,33 @@ impl GlueCatalogProvider {
             Ok(glue) if previous.is_some() && metadata_location(&glue) == previous => {
                 unknown("still points at the previous metadata")
             }
-            Ok(_) => Err(CatalogError::Conflict(format!(
-                "commit to {} did not take effect: {error}",
-                qualified(database, table)
-            ))),
-            Err(e) if e.is_not_found() && previous.is_none() => unknown("does not exist yet"),
-            Err(e) if e.is_not_found() => Err(CatalogError::Conflict(format!(
-                "commit to {} did not take effect: {error}",
-                qualified(database, table)
-            ))),
+            Ok(glue) => {
+                if let Some(location) = metadata_location(&glue)
+                    && let Ok(head) = self.load_metadata(location).await
+                    && proposed.table_uuid.is_some()
+                    && head.table_uuid == proposed.table_uuid
+                {
+                    if head
+                        .metadata_log
+                        .iter()
+                        .any(|entry| entry.metadata_file == new)
+                    {
+                        return Ok(());
+                    }
+                    if head
+                        .metadata_log
+                        .iter()
+                        .any(|entry| Some(entry.metadata_file.as_str()) == previous)
+                    {
+                        return Err(CatalogError::Conflict(format!(
+                            "another commit advanced {} from the previous metadata: {error}",
+                            qualified(database, table)
+                        )));
+                    }
+                }
+                unknown("no longer identifies the attempted commit or its base")
+            }
+            Err(e) if e.is_not_found() => unknown("cannot be found under its original name"),
             Err(check) => Err(CatalogError::CommitStateUnknown(
                 format!(
                     "commit to {} may have succeeded: {error}; checking failed: {check}",
