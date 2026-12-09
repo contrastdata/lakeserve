@@ -60,6 +60,28 @@ impl StreamReceiver {
         self.id
     }
 
+    /// Lets the producer send `bytes` without waiting for credit, for a consumer that knows how
+    /// much it asked for: grows the window to them, as far as [`MAX_WINDOW`] and the connection's
+    /// budget allow, and grants the growth at once (as an HTTP/2 or QUIC receiver raises a
+    /// stream's window up front). Send it after the frame that starts the stream.
+    pub async fn expect(&mut self, bytes: u64) -> MeshResult<()> {
+        let wanted = bytes.min(MAX_WINDOW).saturating_sub(self.window);
+        let growth = self.inner.reserve(wanted);
+        if growth == 0 {
+            return Ok(());
+        }
+        self.window += growth;
+        self.allowance.fetch_add(growth as i64, Ordering::AcqRel);
+        self.inner
+            .sender
+            .send(Frame::new(
+                FrameKind::Credit,
+                self.id,
+                growth.to_le_bytes().to_vec(),
+            ))
+            .await
+    }
+
     /// The next message, `None` at the end of the stream.
     pub async fn next(&mut self) -> Option<MeshResult<Bytes>> {
         if self.finished {

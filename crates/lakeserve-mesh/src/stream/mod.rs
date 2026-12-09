@@ -344,6 +344,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_consumer_that_expects_a_message_lets_it_be_sent_without_waiting_for_credit() {
+        let ((consumer, _), (_producer, mut control)) = pair().await;
+        let (mut receiver, mut sender) = start(&consumer, &mut control).await;
+        let message = Bytes::from(vec![3u8; 3 * INITIAL_WINDOW as usize + 5]);
+        receiver.expect(message.len() as u64).await.unwrap();
+        // All of it goes out before the consumer reads any of it.
+        tokio::time::timeout(Duration::from_secs(10), sender.send(message.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        sender.finish().await.unwrap();
+        assert_eq!(receiver.next().await.unwrap().unwrap(), message);
+        assert!(receiver.next().await.is_none());
+        // The window grows no further than the largest, and returns its growth when dropped.
+        let (mut large, _) = start(&consumer, &mut control).await;
+        large.expect(4 * MAX_WINDOW).await.unwrap();
+        assert_eq!(large.window, MAX_WINDOW);
+        drop((large, receiver));
+        assert_eq!(
+            consumer.inner.budget.load(Ordering::Acquire),
+            CONNECTION_BUDGET
+        );
+    }
+
+    #[tokio::test]
     async fn a_producer_waits_for_credit_without_stalling_other_streams() {
         let ((consumer, _), (_producer, mut control)) = pair().await;
         let (mut slow, mut slow_sender) = start(&consumer, &mut control).await;

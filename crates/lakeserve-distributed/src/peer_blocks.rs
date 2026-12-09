@@ -251,6 +251,8 @@ impl Inner {
             request.encode_to_vec(),
         ))
         .await?;
+        // The reader takes all it asked for: the owner sends it without waiting for credit.
+        stream.expect(1 + read.range.end - read.range.start).await?;
         let held = match stream.next().await {
             Some(status) => match status?.first() {
                 Some(&HELD) => true,
