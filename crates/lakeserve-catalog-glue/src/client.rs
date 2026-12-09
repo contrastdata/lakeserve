@@ -67,35 +67,26 @@ impl GlueError {
 
     /// Whether a mutating call may have taken effect although it reported an error.
     pub fn state_unknown(&self) -> bool {
-        match self {
-            Self::Transport(_) | Self::Response(_) => true,
-            Self::Service { status, kind, .. } => {
-                *status >= 500
-                    || *status == 408
-                    || matches!(
-                        kind.as_str(),
-                        "OperationTimeoutException" | "InternalServiceException"
-                    )
-            }
-            Self::Signing(_) | Self::CommitRejected(_) => false,
-        }
+        self.ambiguous_transient()
+            || matches!(self, Self::Response(_) | Self::Service { status: 408, .. })
     }
 
     fn retryable(&self) -> bool {
-        match self {
-            Self::Transport(_) => true,
-            Self::Service { kind, status, .. } => {
-                *status >= 500
-                    || matches!(
-                        kind.as_str(),
-                        "ThrottlingException"
-                            | "InternalServiceException"
-                            | "OperationTimeoutException"
-                            | "ResourceNotReadyException"
-                    )
-            }
-            Self::Signing(_) | Self::CommitRejected(_) | Self::Response(_) => false,
-        }
+        self.ambiguous_transient()
+            || matches!(
+                self.kind(),
+                Some("ThrottlingException" | "ResourceNotReadyException")
+            )
+    }
+
+    fn ambiguous_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_) | Self::Service { status: 500.., .. }
+        ) || matches!(
+            self.kind(),
+            Some("InternalServiceException" | "OperationTimeoutException")
+        )
     }
 }
 
