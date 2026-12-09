@@ -528,8 +528,8 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         let mut tables = shared.lock();
         if let Some(state) = tables.get_mut(name) {
             state.last_seen = counts.snapshot_id;
-            state.backlog = Some(planned.backlog.clone());
             state.next = planned.next().map(Action::kind);
+            state.backlog = Some(planned.backlog);
         }
     }
     let Some(action) = planned.actions.into_iter().next() else {
@@ -557,63 +557,44 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     };
     debug!("table maintenance of {}: {sql}", name.join("."));
     let result = execute::run(&action_session(&ctx, ids, target), &sql).await;
+    finish(shared, name, action, result)
+}
+
+fn finish(shared: &Shared, name: &[String], action: Action, result: Result<u64>) -> Outcome {
+    if result.as_ref().is_err_and(execute::is_conflict) {
+        return Outcome::Conflict;
+    }
     let finished = shared.now();
-    match result {
-        Ok(rows) => {
-            let counters = &shared.counters;
-            let mut tables = shared.lock();
-            let state = tables.get_mut(name);
-            match &action {
-                Action::Compact { runs } => {
-                    counters.compactions.fetch_add(1, Ordering::Relaxed);
-                    let files: usize = runs.iter().map(|run| run.paths.len()).sum();
-                    let bytes: u64 = runs.iter().map(|run| run.bytes).sum();
-                    counters
-                        .compacted_files
-                        .fetch_add(files as u64, Ordering::Relaxed);
-                    counters.compacted_bytes.fetch_add(bytes, Ordering::Relaxed);
-                }
-                Action::RemoveDeletes { .. } => {
-                    counters.delete_rewrites.fetch_add(1, Ordering::Relaxed);
-                    if let Some(state) = state {
-                        state.last_runs.deletes_ms = Some(finished);
-                    }
-                }
-                Action::ExpireSnapshots { .. } => {
-                    counters.expiries.fetch_add(1, Ordering::Relaxed);
-                    if let Some(state) = state {
-                        state.last_runs.expire_ms = Some(finished);
-                    }
-                }
-                Action::ComputeStats => {
-                    counters.statistics.fetch_add(1, Ordering::Relaxed);
-                    if let Some(state) = state {
-                        state.last_runs.stats_ms = Some(finished);
-                    }
-                }
-                Action::RemoveOrphanFiles => {
-                    counters
-                        .orphan_candidates
-                        .fetch_add(rows, Ordering::Relaxed);
-                }
-            }
-            Outcome::Acted
-        }
-        Err(error) if execute::is_conflict(&error) => Outcome::Conflict,
-        Err(error) => {
-            // An expiry or a computation of statistics that fails is not tried again before its
-            // interval, so that it does not keep the table's other actions waiting.
-            if let Some(state) = shared.lock().get_mut(name) {
-                match action {
-                    Action::ExpireSnapshots { .. } => state.last_runs.expire_ms = Some(finished),
-                    Action::ComputeStats => state.last_runs.stats_ms = Some(finished),
-                    Action::RemoveDeletes { .. } => state.last_runs.deletes_ms = Some(finished),
-                    Action::Compact { .. } | Action::RemoveOrphanFiles => {}
-                }
-            }
-            Outcome::Failed(error.to_string())
+    if let Some(state) = shared.lock().get_mut(name) {
+        match action {
+            Action::ExpireSnapshots { .. } => state.last_runs.expire_ms = Some(finished),
+            Action::ComputeStats => state.last_runs.stats_ms = Some(finished),
+            Action::RemoveDeletes { .. } => state.last_runs.deletes_ms = Some(finished),
+            Action::Compact { .. } | Action::RemoveOrphanFiles => {}
         }
     }
+    let rows = match result {
+        Ok(rows) => rows,
+        Err(error) => return Outcome::Failed(error.to_string()),
+    };
+    let counters = &shared.counters;
+    let (counter, count) = match action {
+        Action::Compact { runs } => {
+            let files: usize = runs.iter().map(|run| run.paths.len()).sum();
+            let bytes: u64 = runs.iter().map(|run| run.bytes).sum();
+            counters
+                .compacted_files
+                .fetch_add(files as u64, Ordering::Relaxed);
+            counters.compacted_bytes.fetch_add(bytes, Ordering::Relaxed);
+            (&counters.compactions, 1)
+        }
+        Action::RemoveDeletes { .. } => (&counters.delete_rewrites, 1),
+        Action::ExpireSnapshots { .. } => (&counters.expiries, 1),
+        Action::ComputeStats => (&counters.statistics, 1),
+        Action::RemoveOrphanFiles => (&counters.orphan_candidates, rows),
+    };
+    counter.fetch_add(count, Ordering::Relaxed);
+    Outcome::Acted
 }
 
 fn millis(duration: Duration) -> i64 {
