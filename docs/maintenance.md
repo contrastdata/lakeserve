@@ -70,6 +70,12 @@ over all tables. Actions run as [background queries](capacity.md#background-quer
 
 A partition under pressure (below) is compacted before anything else of its table.
 
+Refreshing statistics replaces entries in metadata without deleting the superseded Puffin
+files. An expiry being prepared by another server may still carry a file to a kept snapshot.
+Snapshot expiry collects files named by expired snapshots, not all past versions of table
+metadata. A superseded Puffin no longer listed by any snapshot is reclaimed by age-based
+`remove_orphan_files` after its `older_than` cutoff.
+
 ### Compaction
 
 A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of

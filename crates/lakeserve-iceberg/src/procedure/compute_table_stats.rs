@@ -638,7 +638,7 @@ pub(crate) async fn commit_table_stats(
     );
     let snapshot_id = snapshot.snapshot_id;
     let named = snapshot.named;
-    let committed = commit_prepared_operation(
+    commit_prepared_operation(
         ctx,
         &table_url,
         &table.table_properties,
@@ -673,39 +673,14 @@ pub(crate) async fn commit_table_stats(
                     requirements: vec![],
                     updates,
                     manifests: vec![],
-                    output: superseded,
+                    output: (),
                     changed: true,
                 })
             }
         },
     )
-    .await;
-    // The file stays when the commit fails: the error does not tell a commit that failed from
-    // one whose outcome is unknown and that may have landed, and deleting the file of a commit
-    // that landed would leave the table naming a file that is gone. An uncommitted file is an
-    // orphan, which Iceberg's `remove_orphan_files` deletes.
-    let committed = committed?;
+    .await?;
     forget_adopted_groups(snapshot);
-    // The files of superseded statistics that no remaining entry lists.
-    let removed = committed
-        .output
-        .iter()
-        .map(|(snapshot_id, _)| *snapshot_id)
-        .collect::<Vec<_>>();
-    for (_, superseded) in &committed.output {
-        let listed = committed.base.statistics.iter().any(|file| {
-            &file.statistics_path == superseded && !removed.contains(&file.snapshot_id)
-        });
-        if listed {
-            continue;
-        }
-        if let Ok(url) = url::Url::parse(superseded)
-            && let Ok(path) = crate::utils::url_to_object_path(&url)
-            && let Err(error) = store.delete(&path).await
-        {
-            log::warn!("cannot remove superseded statistics file {superseded}: {error}");
-        }
-    }
     Ok(RecordBatch::try_new(
         schema,
         vec![Arc::new(StringArray::from(vec![location]))],

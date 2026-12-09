@@ -545,6 +545,86 @@ pub(in crate::procedure) mod files {
     }
 
     #[tokio::test]
+    async fn refreshing_stats_cannot_delete_the_puffin_a_concurrent_expiry_carries()
+    -> datafusion::common::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+
+        use crate::catalog_support::commit::catalog_requirements;
+        use crate::operations::metadata_commit::{apply_table_updates, check_requirements};
+        use crate::procedure::compute_table_stats::commit_table_stats;
+        use crate::procedure::table::{ProcedureTable, load_current_metadata};
+
+        let table = Table::new();
+        let mut base = metadata(&[(1, None, 100), (2, Some(1), 200), (3, Some(2), 900)]);
+        let mut old = statistics_file(2, "merged");
+        old.blob_metadata.push(serde_json::from_value(serde_json::json!({
+            "type": super::THETA_SKETCH_BLOB, "fields": [1], "snapshot-id": 2, "sequence-number": 2,
+            "properties":{"lakeserve.base-snapshot-id":"1"}
+        })).expect("merged sketch"));
+        let path = old.statistics_path.clone();
+        base.statistics.push(old);
+        table.put(&path, vec![1]).await;
+        table
+            .put(
+                &format!("{TABLE}/metadata/v1.metadata.json"),
+                serde_json::to_vec(&base).expect("base"),
+            )
+            .await;
+        let expiry = super::ExpireSnapshots {
+            older_than_ms: Some(0),
+            snapshot_ids: [2].into(),
+            ..super::call()
+        }
+        .prepare(&table.ctx, &table.url, &base)
+        .await?;
+        let plan = serde_json::from_value(serde_json::json!({"snapshot":{
+            "table_uuid": base.table_uuid, "snapshot_id":1, "sequence_number":1, "field_ids":[], "stride":1
+        }})).expect("statistics plan");
+        let row = RecordBatch::try_from_iter([(
+            "statistics_file",
+            Arc::new(StringArray::from(vec![""])) as ArrayRef,
+        )])?;
+        let output = row.schema();
+        commit_table_stats(
+            &table.ctx,
+            &ProcedureTable {
+                table_location: TABLE.into(),
+                table_properties: vec![],
+                lakehouse_table: None,
+            },
+            &plan,
+            vec![row],
+            output,
+        )
+        .await?;
+        let current = load_current_metadata(&table.ctx, &table.url, &[], None).await?;
+        assert!(
+            !current
+                .statistics
+                .iter()
+                .any(|file| file.statistics_path == path)
+        );
+        check_requirements(
+            Some(&current),
+            &catalog_requirements(&base, &expiry.requirements, &[]),
+        )?;
+        let (after, _) =
+            apply_table_updates(Some((&current, "v2.metadata.json")), &expiry.updates)?;
+        let carried = after
+            .statistics
+            .iter()
+            .find(|file| file.snapshot_id == 3)
+            .expect("carried stats");
+        assert_eq!(carried.statistics_path, path);
+        let object = url_to_object_path(&Url::parse(&carried.statistics_path).expect("location"))?;
+        assert!(
+            table.store.head(&object).await.is_ok(),
+            "snapshot 3 references a deleted statistics file"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn expiry_keeps_expired_statistics_files_used_by_retained_deletes() {
         let table = Table::new();
         let stats = statistics_file(1, "shared");
