@@ -560,7 +560,7 @@ fn is_commit_state_unknown(status: &Status) -> bool {
 
 /// Runs `sql` in `session` in one execution: a query returns its rows, and a command runs to its
 /// end before its result, so that reading only part of a result never stops a command.
-pub(crate) async fn run_sql(
+pub async fn run_sql(
     server: &SparkConnectServer,
     session: &str,
     sql: String,
@@ -600,9 +600,9 @@ pub(crate) async fn run_sql(
 
 /// A result as JSON: its columns, and up to [`MAX_ROWS`] rows of values as text.
 #[derive(Default)]
-pub(crate) struct Table {
+pub struct Table {
     columns: Vec<Value>,
-    pub(crate) rows: Vec<Vec<Value>>,
+    pub rows: Vec<Vec<Value>>,
     truncated: bool,
     /// The types of the TIME columns, by position, which the Arrow batches send in nanoseconds
     /// whatever their precision.

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use http_body_util::BodyExt;
@@ -23,16 +23,19 @@ use lakeserve_session::error::SessionResult;
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use lakeserve_session::session_manager::SessionManager;
+use lakeserve_spark_connect::http::run_sql;
+use lakeserve_spark_connect::maintenance::{self, ServerSessions};
+use lakeserve_spark_connect::server::SparkConnectServer;
+use lakeserve_spark_connect::session_manager::create_spark_session_manager;
+use lakeserve_telemetry::telemetry::init_telemetry;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::RowAccessor;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
-use super::ServerSessions;
-use crate::http::run_sql;
-use crate::server::SparkConnectServer;
-use crate::session_manager::create_spark_session_manager;
+/// Telemetry is set up once for the process, as a server does at start.
+static TELEMETRY: Once = Once::new();
 
 /// The longest the service may take to do what a test waits for.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -68,10 +71,7 @@ impl Server {
             cache: CatalogCacheConfig::default(),
         }];
         let config = Arc::new(config);
-        let _ = lakeserve_telemetry::telemetry::init_telemetry(
-            &config.telemetry,
-            &config.catalog.system,
-        );
+        TELEMETRY.call_once(|| init_telemetry(&config.telemetry, &config.catalog.system).unwrap());
         let resources = ServerResources {
             iceberg_cache: Arc::new(IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
                 statistics_on_write,
@@ -342,7 +342,7 @@ async fn a_new_table_is_marked_compacted_and_reported() {
     let status = service.status();
     assert!(table_status(&status, "t").is_some(), "{status:?}");
     assert!(table_status(&status, "own").is_none(), "{status:?}");
-    let response = super::status(Some(&service));
+    let response = maintenance::status(Some(&service));
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["enabled"], Value::Bool(true));
@@ -351,7 +351,7 @@ async fn a_new_table_is_marked_compacted_and_reported() {
             .as_array()
             .is_some_and(|tables| !tables.is_empty())
     );
-    let response = super::status(None);
+    let response = maintenance::status(None);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["enabled"], Value::Bool(false));

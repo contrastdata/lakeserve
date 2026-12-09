@@ -20,9 +20,6 @@ use serde_json::json;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-#[cfg(test)]
-mod tests;
-
 /// The user that maintenance runs its statements as.
 const USER_ID: &str = "lakeserve-maintenance";
 
@@ -83,7 +80,7 @@ impl Sessions for ServerSessions {
 }
 
 /// `GET /v1/maintenance`: the status of table maintenance as JSON.
-pub(crate) fn status(service: Option<&MaintenanceService>) -> Response<Full<Bytes>> {
+pub fn status(service: Option<&MaintenanceService>) -> Response<Full<Bytes>> {
     let value = match service {
         Some(service) => serde_json::to_value(service.status())
             .unwrap_or_else(|error| json!({ "error": error.to_string() })),
