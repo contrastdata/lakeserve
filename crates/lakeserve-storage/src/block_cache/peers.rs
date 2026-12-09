@@ -47,12 +47,14 @@ pub struct PeerRead {
 }
 
 /// How an owner answers a read of blocks at once: with the bytes its cache holds, by fetching
-/// them from the store at once, or by declining it, when it could do neither without waiting.
+/// them from the store at once, by declining it, when it could do neither without waiting, or as
+/// unable to serve it at all, as without a disk cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerStatus {
     Held,
     Fetching,
     Busy,
+    Unable,
 }
 
 /// The error of a read that its owner declined: the reader fetches the bytes itself, at once, and

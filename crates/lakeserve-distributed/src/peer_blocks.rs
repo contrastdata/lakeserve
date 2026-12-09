@@ -410,29 +410,35 @@ impl BlockServer {
             }
         };
         let range = read.start..read.end;
-        let status = store.peer_status(&location, &range);
-        let byte = match status {
-            PeerStatus::Held => HELD,
-            PeerStatus::Fetching => FETCHING,
-            PeerStatus::Busy => BUSY,
+        // The read holds its serving room until its bytes are sent.
+        let (status, serving) = store.peer_status(&location, &range);
+        let byte = match (status, &serving) {
+            (PeerStatus::Held, Some(_)) => HELD,
+            (PeerStatus::Fetching, Some(_)) => FETCHING,
+            (PeerStatus::Busy, _) => BUSY,
+            // Unable to serve: the reader leaves this worker alone for a while.
+            _ => {
+                let message = format!("this worker cannot serve blocks of {}", read.location);
+                let _ = stream.fail(fail(message)).await;
+                return;
+            }
         };
-        let sent = match stream.send(Bytes::copy_from_slice(&[byte])).await {
-            Err(e) => Err(e),
-            Ok(()) if status == PeerStatus::Busy => {
+        let sent = match (stream.send(Bytes::copy_from_slice(&[byte])).await, serving) {
+            (Err(e), _) => Err(e),
+            (Ok(()), None) => {
                 self.cache.count_refused();
                 stream.finish().await
             }
-            Ok(()) => match store
-                .read_for_peer(&location, read.size, &read.e_tag, range)
-                .await
-            {
-                // The permits of the read are held until its bytes are sent.
-                Ok((bytes, _serving)) => match stream.send(bytes).await {
-                    Ok(()) => stream.finish().await,
-                    Err(e) => Err(e),
-                },
-                Err(e) => stream.fail(fail(e.to_string())).await,
-            },
+            (Ok(()), Some(serving)) => {
+                let read = store.read_for_peer(&location, read.size, &read.e_tag, range, &serving);
+                match read.await {
+                    Ok(bytes) => match stream.send(bytes).await {
+                        Ok(()) => stream.finish().await,
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => stream.fail(fail(e.to_string())).await,
+                }
+            }
         };
         if let Err(e) = sent {
             log::debug!("cannot send blocks of {} to a peer: {e}", read.location);

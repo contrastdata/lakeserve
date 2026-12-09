@@ -106,7 +106,7 @@ pub(crate) use prefetch::PrefetchScope;
 use read_room::{HeldRead, ReadRoom};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
-pub use store::{BlockCacheObjectStore, CacheFill};
+pub use store::{BlockCacheObjectStore, CacheFill, PeerPermit};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 

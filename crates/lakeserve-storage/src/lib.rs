@@ -25,7 +25,8 @@ use url::Url;
 pub use crate::block_cache::{
     AUTO_DISK_PATH, BlockCache, BlockCacheConfig, BlockCacheDiskConfig, BlockCacheObjectStore,
     BlockCachePrefetchConfig, CacheFill, DISK_SHARE, MIN_DISK_SIZE, PeerAnswer, PeerDeclined,
-    PeerRead, PeerReadError, PeerReadStats, PeerReads, PeerReply, PeerStatus, cache_limit,
+    PeerPermit, PeerRead, PeerReadError, PeerReadStats, PeerReads, PeerReply, PeerStatus,
+    cache_limit,
 };
 pub use crate::counting::{CountingObjectStore, ObjectStoreCounters};
 pub use crate::decompressed_pages::{DecompressedPages, DecompressedPagesStats};

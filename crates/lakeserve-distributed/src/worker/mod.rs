@@ -520,7 +520,7 @@ mod block_read_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_owner_that_cannot_serve_at_once_declines_and_is_asked_again() {
+    async fn an_owner_without_a_disk_cache_fails_reads_and_is_left_alone() {
         let objects = Arc::new(InMemory::new());
         let path = Path::from("t/0.parquet");
         objects
@@ -554,9 +554,8 @@ mod block_read_tests {
             e_tag: meta.e_tag.clone().unwrap(),
             range: 0..(2 << 20),
         };
-        for _ in 0..2 {
-            let declined = blocks.read(read()).unwrap().await;
-            assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerDeclined>()));
-        }
+        let failed = blocks.read(read()).unwrap().await;
+        assert!(failed.is_err_and(|e| !e.is::<lakeserve_storage::PeerDeclined>()));
+        assert!(blocks.read(read()).is_none());
     }
 }

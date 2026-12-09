@@ -3453,19 +3453,20 @@ impl PeerReads for TestPeer {
         let (owner, answer) = (self.owner.clone(), self.answer);
         Some(
             async move {
-                let held = match owner.peer_status(&read.location, &read.range) {
-                    super::PeerStatus::Held => true,
-                    super::PeerStatus::Fetching => false,
-                    super::PeerStatus::Busy => {
+                let (held, serving) = match owner.peer_status(&read.location, &read.range) {
+                    (super::PeerStatus::Held, Some(serving)) => (true, serving),
+                    (super::PeerStatus::Fetching, Some(serving)) => (false, serving),
+                    (super::PeerStatus::Busy, _) => {
                         return Err(Box::new(super::PeerDeclined) as super::PeerReadError);
                     }
+                    _ => return Err("unable to serve".into()),
                 };
                 let bytes = async move {
                     if answer == PeerAnswer::Slow {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     }
-                    let (bytes, _serving) = owner
-                        .read_for_peer(&read.location, read.size, &read.e_tag, read.range)
+                    let bytes = owner
+                        .read_for_peer(&read.location, read.size, &read.e_tag, read.range, &serving)
                         .await?;
                     Ok(match answer {
                         PeerAnswer::Short => bytes.slice(..bytes.len() - 1),
@@ -3644,34 +3645,51 @@ fn an_owner_tells_whether_it_holds_fetches_or_declines_a_read() {
         let owner = &peer.owner;
         let first = 0..BLOCK_SIZE;
         assert_eq!(
-            owner.peer_status(&path, &first),
+            owner.peer_status(&path, &first).0,
             super::PeerStatus::Fetching
         );
         owner.get_range(&path, first.clone()).await.unwrap();
         settled(owner).await;
-        assert_eq!(owner.peer_status(&path, &first), super::PeerStatus::Held);
+        assert_eq!(owner.peer_status(&path, &first).0, super::PeerStatus::Held);
         assert_eq!(
-            owner.peer_status(&path, &(10..100)),
+            owner.peer_status(&path, &(10..100)).0,
             super::PeerStatus::Held
         );
         // Of blocks it lacks, with no room to fetch them, or as many peers' reads as it may.
         let rest = BLOCK_SIZE..3 * BLOCK_SIZE;
-        assert_eq!(owner.peer_status(&path, &rest), super::PeerStatus::Fetching);
+        assert_eq!(
+            owner.peer_status(&path, &rest).0,
+            super::PeerStatus::Fetching
+        );
         let fetches = &owner.cache.fetches;
         let busy = fetches
             .acquire_many(fetches.available_permits() as u32)
             .await
             .unwrap();
-        assert_eq!(owner.peer_status(&path, &rest), super::PeerStatus::Busy);
-        assert_eq!(owner.peer_status(&path, &first), super::PeerStatus::Held);
+        assert_eq!(owner.peer_status(&path, &rest).0, super::PeerStatus::Busy);
+        assert_eq!(owner.peer_status(&path, &first).0, super::PeerStatus::Held);
         drop(busy);
         let serving = &owner.cache.peer_serving;
         let all = serving
             .acquire_many(serving.available_permits() as u32)
             .await
             .unwrap();
-        assert_eq!(owner.peer_status(&path, &first), super::PeerStatus::Busy);
+        assert_eq!(owner.peer_status(&path, &first).0, super::PeerStatus::Busy);
         drop(all);
+        // A read it serves takes its room at once: with all but one read's room taken, a second
+        // read is declined until the first is sent.
+        let keep = serving.available_permits()
+            - super::store::serving_slices(&owner.cache, &first) as usize;
+        let others = serving.acquire_many(keep as u32).await.unwrap();
+        let (status, permit) = owner.peer_status(&path, &first);
+        assert!(status == super::PeerStatus::Held && permit.is_some());
+        assert_eq!(owner.peer_status(&path, &first).0, super::PeerStatus::Busy);
+        drop((permit, others));
+        // Nothing to read is no read to serve.
+        assert_eq!(
+            owner.peer_status(&path, &(5..5)).0,
+            super::PeerStatus::Unable
+        );
         drop(store);
     })
 }
@@ -3698,27 +3716,29 @@ fn a_peer_serves_only_the_version_of_the_object_it_is_asked_for() {
         let meta = store.objects.head(&path).await.unwrap();
         let e_tag = meta.e_tag.clone().unwrap();
         let size = meta.size;
-        let (read, _) = store
-            .read_for_peer(&path, size, &e_tag, 10..BLOCK_SIZE)
+        let (_, serving) = store.peer_status(&path, &(10..BLOCK_SIZE));
+        let serving = serving.unwrap();
+        let read = store
+            .read_for_peer(&path, size, &e_tag, 10..BLOCK_SIZE, &serving)
             .await
             .unwrap();
         assert_eq!(&read[..], &data[10..BLOCK_SIZE as usize]);
         assert!(
             store
-                .read_for_peer(&path, size, "other", 10..20)
+                .read_for_peer(&path, size, "other", 10..20, &serving)
                 .await
                 .is_err()
         );
         assert!(
             store
-                .read_for_peer(&path, size + 1, &e_tag, 10..20)
+                .read_for_peer(&path, size + 1, &e_tag, 10..20, &serving)
                 .await
                 .is_err()
         );
         // Past the object's end.
         assert!(
             store
-                .read_for_peer(&path, size, &e_tag, 10..size + 1)
+                .read_for_peer(&path, size, &e_tag, 10..size + 1, &serving)
                 .await
                 .is_err()
         );
