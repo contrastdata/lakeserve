@@ -67,6 +67,24 @@ async fn snapshot_ids(tables: &Tables) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
+async fn unchanged_metadata_reuses_cached_files() -> Result<()> {
+    let tables = local().await?;
+    tables.sql("CREATE TABLE t (id INT) USING iceberg").await?;
+    tables.sql("INSERT INTO t VALUES (1)").await?;
+    let kept = FileCounts::new();
+    let first = kept
+        .refresh(&tables.session, &name())
+        .await?
+        .ok_or("no table")?;
+    let same = kept
+        .refresh(&tables.session, &name())
+        .await?
+        .ok_or("no table")?;
+    assert!(std::sync::Arc::ptr_eq(&first, &same));
+    Ok(())
+}
+
+#[tokio::test]
 async fn counts_follow_the_new_manifests_of_each_snapshot() -> Result<()> {
     let tables = local().await?;
     tables

@@ -42,7 +42,7 @@ pub struct FileCounts {
 #[derive(Default)]
 struct Entry {
     /// Serializes the refreshes of the table, so that one reads what another just read only once.
-    refresh: tokio::sync::Mutex<()>,
+    refresh: tokio::sync::Mutex<String>,
     latest: Mutex<Option<Arc<TableFileCounts>>>,
 }
 
@@ -78,9 +78,16 @@ impl FileCounts {
                 .entry(uuid)
                 .or_default(),
         );
-        let _refreshing = entry.refresh.lock().await;
+        let mut location = entry.refresh.lock().await;
         let previous = entry.latest();
+        if *location == loaded.metadata_location()
+            && let Some(counts) = &previous
+            && counts.name == table
+        {
+            return Ok(Some(Arc::clone(counts)));
+        }
         let counts = Arc::new(count(&loaded, table, uuid, previous.as_deref()).await?);
+        loaded.metadata_location().clone_into(&mut location);
         *entry.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&counts));
         Ok(Some(counts))
     }
