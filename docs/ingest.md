@@ -30,6 +30,9 @@ on its own as before. `lakeserve local` does not buffer.
    in the server's memory.
 3. The first rows into a table commit at once. After that the server commits a table at most once
    every `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB) of rows wait.
+   This spacing also applies to a single client that sends its next insert as soon as the last one
+   is acknowledged. Set `lakeserve.async_insert = false` for a client that wants to commit each
+   statement immediately instead of batching.
    A commit is an ordinary insert of all the rows that wait, run in a session the server owns, which
    takes an admission place as any request does. Its CPU work (sorting, Parquet encoding) is ranked
    as the work of one query per table, so many tables receiving inserts do not crowd out queries.
