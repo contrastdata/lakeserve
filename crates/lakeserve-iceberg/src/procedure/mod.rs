@@ -19,6 +19,7 @@ mod descriptor;
 pub(crate) mod expire_snapshots;
 mod logical;
 mod reachable;
+mod remove_orphan_files;
 pub(crate) mod rewrite_data_files;
 pub(crate) mod snapshot;
 pub(crate) mod table;
@@ -214,6 +215,9 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::RemoveOrphanFiles => {
+            remove_orphan_files::sweep(ctx, &table_url, &table, &invocation).await
+        }
         unsupported => not_impl_err!(
             "Iceberg system procedure '{}' is not implemented",
             unsupported.name()
@@ -233,17 +237,17 @@ mod tests {
             source.resolve_procedure(&namespace, "rollback_to_snapshot"),
             LakeProcedureResolution::Supported(_)
         ));
-        for supported in ["rewrite_data_files", "expire_snapshots"] {
+        for supported in [
+            "rewrite_data_files",
+            "expire_snapshots",
+            "remove_orphan_files",
+        ] {
             assert!(matches!(
                 source.resolve_procedure(&namespace, supported),
                 LakeProcedureResolution::Supported(_)
             ));
         }
-        for maintenance in [
-            "rewrite_manifests",
-            "remove_orphan_files",
-            "rewrite_position_delete_files",
-        ] {
+        for maintenance in ["rewrite_manifests", "rewrite_position_delete_files"] {
             let resolution = source.resolve_procedure(&namespace, maintenance);
             assert!(
                 matches!(
@@ -321,6 +325,7 @@ mod tests {
                 "rollback_to_timestamp",
                 "set_current_snapshot",
                 "rewrite_data_files",
+                "remove_orphan_files",
                 "expire_snapshots",
                 "ancestors_of",
                 "fast_forward",

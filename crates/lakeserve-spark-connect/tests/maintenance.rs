@@ -120,6 +120,112 @@ async fn pending_expiry(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_distinguishes_age_but_cannot_delete_a_pending_publishers_file() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let gate = commit_gate(&server).await;
+    let second = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    let mut insert = Box::pin(server.sql("INSERT INTO local.default.t VALUES (2)"));
+    let before = server.stored_files("t");
+    tokio::select! {
+        _ = &mut insert => unreachable!("commit gate is held"),
+        ready = eventually(|| async { server.stored_files("t").len() > before.len() }) => assert!(ready),
+    }
+    let old = server
+        .stored_files("t")
+        .difference(&before)
+        .next()
+        .unwrap()
+        .clone();
+    let call = "CALL local.system.remove_orphan_files(table => 'default.t'";
+    assert!(
+        second
+            .rows(&format!("{call}, dry_run => true)"))
+            .await
+            .is_empty()
+    );
+    std::fs::File::open(&old)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    let listed = second.rows(&format!("{call}, dry_run => true)")).await;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|path| local_path(path))
+            .collect::<Vec<_>>(),
+        [old]
+    );
+    let result = run_sql(&second.server, "sweep", format!("{call})"), None).await;
+    assert!(
+        result
+            .err()
+            .is_some_and(|error| error.to_string().contains("cannot fence writers"))
+    );
+    drop(gate);
+    insert.await;
+    assert!(
+        second
+            .rows(&format!("{call}, dry_run => true)"))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        second.rows("SELECT sum(id) FROM local.default.t").await,
+        ["3"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_list() {
+    const CHILD: &str = "LAKESERVE_TEST_COMPACTION_WAREHOUSE";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = std::path::Path::new(&path);
+        let server = Server::in_warehouse(false, 1024, Some(root)).await;
+        let _gate = table_gate(&server, root).await;
+        server.sql("CALL local.system.rewrite_data_files(table => 'default.t', options => map('rewrite-all', 'true'))").await;
+        unreachable!("commit gate is held");
+    }
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    server.sql("INSERT INTO local.default.t VALUES (2)").await;
+    let before = server.stored_files("t");
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_list",
+        ])
+        .env(CHILD, server.dir.path())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(eventually(|| async { server.stored_files("t").len() > before.len() }).await);
+    child.kill().await.unwrap();
+    let fresh = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    let orphan = server
+        .stored_files("t")
+        .difference(&before)
+        .next()
+        .unwrap()
+        .clone();
+    let listed = fresh.rows("CALL local.system.remove_orphan_files(table => 'default.t', dry_run => true, older_than => TIMESTAMP '2100-01-01 00:00:00')").await;
+    assert_eq!(
+        listed.iter().map(|p| local_path(p)).collect::<Vec<_>>(),
+        [orphan]
+    );
+    assert_eq!(
+        fresh
+            .rows("SELECT id FROM local.default.t ORDER BY id")
+            .await,
+        ["1", "2"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_in_flight_expiry_skips_an_opted_out_table() {
     let first = Server::new(true).await;
     let second = Server::in_warehouse(true, 1024, Some(first.dir.path())).await;

@@ -673,7 +673,7 @@ async fn unreachable_files(
 
 /// The locations of the statistics and partition statistics files of the snapshots of
 /// `metadata` that `of` selects.
-fn statistics_files(
+pub(super) fn statistics_files(
     metadata: &TableMetadata,
     of: impl Fn(i64) -> bool,
 ) -> impl Iterator<Item = &str> {

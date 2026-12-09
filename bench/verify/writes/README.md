@@ -61,7 +61,7 @@ and a reason that names the gap.
 
 ## Not covered
 
-`remove_orphan_files` (table maintenance, which Lakeserve leaves to Spark or the catalog), setting column defaults
+`remove_orphan_files` (covered by the maintenance integration tests), setting column defaults
 (Spark rejects it on Iceberg; the `defaults/` scenarios add them through the REST catalog instead),
 nanosecond timestamps (Spark cannot read them), geometry and geography,
 equality deletes (no SQL engine writes them) and streaming writes. Concurrent writers, a write
