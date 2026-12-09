@@ -988,6 +988,36 @@ pub(in crate::procedure) mod files {
     }
 
     #[tokio::test]
+    async fn a_retried_expiry_discards_only_its_private_statistics_copy()
+    -> datafusion::common::Result<()> {
+        let table = Table::new();
+        let original = statistics_file(1, "original");
+        table.put(&original.statistics_path, vec![42]).await;
+        let mut updates = [crate::spec::TableUpdate::SetStatistics {
+            statistics: original.clone(),
+        }];
+        let store: Arc<dyn ObjectStore> = table.store.clone();
+        let files = crate::io::StoreContext::new(store.clone(), &table.url)?;
+        let mut uploads = super::UncommittedFiles::default();
+        let checkpoint = uploads.checkpoint();
+        super::copy_carried_statistics(&files, &table.url, &mut updates, &mut uploads).await?;
+        let [crate::spec::TableUpdate::SetStatistics { statistics }] = &updates else {
+            unreachable!()
+        };
+        let copy = files.resolve_to_absolute_path(&statistics.statistics_path)?;
+        store.head(&copy).await?;
+        uploads.discard_after(checkpoint).await;
+        assert!(matches!(
+            store.head(&copy).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        store
+            .head(&files.resolve_to_absolute_path(&original.statistics_path)?)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn one_rest_expiry_cannot_collect_statistics_another_expiry_can_still_attach()
     -> datafusion::common::Result<()> {
         use crate::catalog_support::commit::catalog_requirements;
