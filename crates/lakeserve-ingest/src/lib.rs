@@ -73,8 +73,8 @@ pub trait Append: Send + Sync + 'static {
 /// each commit to it.
 #[async_trait]
 pub trait Pressure: Send + Sync + 'static {
-    /// The pressure as last known, without reading anything.
-    fn current(&self, table: &TableKey) -> InsertPressure;
+    /// The pressure as last known, without reading anything, or `None` on a cache miss.
+    fn current(&self, table: &TableKey) -> Option<InsertPressure>;
 
     /// The pressure as the table is now.
     async fn refresh(&self, table: &TableKey) -> InsertPressure;
@@ -86,8 +86,8 @@ pub struct NoPressure;
 
 #[async_trait]
 impl Pressure for NoPressure {
-    fn current(&self, _table: &TableKey) -> InsertPressure {
-        InsertPressure::None
+    fn current(&self, _table: &TableKey) -> Option<InsertPressure> {
+        Some(InsertPressure::None)
     }
 
     async fn refresh(&self, _table: &TableKey) -> InsertPressure {

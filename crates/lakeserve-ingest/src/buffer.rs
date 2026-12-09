@@ -182,7 +182,10 @@ impl<A: Append> Buffer<A> {
                 reason: Busy::Memory,
             });
         };
-        if matches!(inner.pressure.current(table), InsertPressure::Reject { .. }) {
+        if matches!(
+            inner.pressure.current(table),
+            None | Some(InsertPressure::Reject { .. })
+        ) {
             self.check_direct_insert(table).await?;
         }
         let (answer, answered) = oneshot::channel();

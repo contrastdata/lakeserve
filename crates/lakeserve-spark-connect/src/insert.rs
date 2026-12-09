@@ -502,17 +502,22 @@ struct FilePressure {
 
 #[async_trait]
 impl Pressure for FilePressure {
-    fn current(&self, table: &TableKey) -> InsertPressure {
-        self.known.get(&table.uuid).unwrap_or(InsertPressure::None)
+    fn current(&self, table: &TableKey) -> Option<InsertPressure> {
+        self.known.get(&table.uuid)
     }
 
     async fn refresh(&self, table: &TableKey) -> InsertPressure {
-        let pressure = self.read(table).await.unwrap_or_else(|e| {
-            log::debug!("the file counts of {table} could not be read: {e}");
-            InsertPressure::None
-        });
-        self.remember(table.uuid, pressure);
-        pressure
+        match self.read(table).await {
+            Ok(pressure) => {
+                self.known.insert(table.uuid, pressure);
+                pressure
+            }
+            Err(e) => {
+                log::debug!("the file counts of {table} could not be read: {e}");
+                self.known.invalidate(&table.uuid);
+                InsertPressure::None
+            }
+        }
     }
 }
 
@@ -525,13 +530,6 @@ impl FilePressure {
                 .max_capacity(limits.snapshot_max_entries)
                 .time_to_idle(limits.snapshot_max_idle)
                 .build(),
-        }
-    }
-
-    fn remember(&self, uuid: Uuid, pressure: InsertPressure) {
-        match pressure {
-            InsertPressure::None => self.known.invalidate(&uuid),
-            pressure => self.known.insert(uuid, pressure),
         }
     }
 
@@ -580,7 +578,7 @@ mod tests {
             })
             .collect();
         for key in &keys {
-            pressure.remember(
+            pressure.known.insert(
                 key.uuid,
                 InsertPressure::Reject {
                     retry_after: std::time::Duration::from_secs(1),
@@ -590,7 +588,7 @@ mod tests {
         pressure.known.run_pending_tasks();
         let retained = keys
             .iter()
-            .filter(|key| pressure.current(key) != InsertPressure::None)
+            .filter(|key| pressure.current(key).is_some())
             .count();
         assert!(retained > 0 && retained <= limit as usize, "{retained}");
     }

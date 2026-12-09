@@ -103,12 +103,12 @@ struct Set(Arc<Mutex<Option<InsertPressure>>>);
 
 #[async_trait]
 impl Pressure for Set {
-    fn current(&self, _table: &TableKey) -> InsertPressure {
-        self.0.lock().unwrap().unwrap_or(InsertPressure::None)
+    fn current(&self, _table: &TableKey) -> Option<InsertPressure> {
+        *self.0.lock().unwrap()
     }
 
     async fn refresh(&self, table: &TableKey) -> InsertPressure {
-        self.current(table)
+        self.current(table).unwrap_or(InsertPressure::None)
     }
 }
 
@@ -381,14 +381,46 @@ async fn rows_the_server_has_no_memory_for_are_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pressure_cache_miss_checks_the_backlog_before_accepting_rows() {
+    struct Miss;
+    #[async_trait]
+    impl Pressure for Miss {
+        fn current(&self, _: &TableKey) -> Option<InsertPressure> {
+            None
+        }
+        async fn refresh(&self, _: &TableKey) -> InsertPressure {
+            InsertPressure::Reject {
+                retry_after: Duration::from_secs(1),
+            }
+        }
+    }
+    let fake = Fake::new();
+    let buffer = Buffer::new(
+        fake.clone(),
+        Box::new(Miss),
+        Box::new(Unreserved),
+        options(),
+    );
+    assert!(matches!(
+        buffer.insert(&key("t"), rows(1), 1).await,
+        Err(InsertError::Busy {
+            reason: Busy::Backlog,
+            ..
+        })
+    ));
+    assert!(fake.seen().is_empty());
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn pressure_refresh_holds_and_releases_the_waiting_rows_reservation() {
     struct Waiting;
     #[async_trait]
     impl Pressure for Waiting {
-        fn current(&self, _: &TableKey) -> InsertPressure {
-            InsertPressure::Reject {
+        fn current(&self, _: &TableKey) -> Option<InsertPressure> {
+            Some(InsertPressure::Reject {
                 retry_after: Duration::from_secs(1),
-            }
+            })
         }
         async fn refresh(&self, _: &TableKey) -> InsertPressure {
             std::future::pending().await
@@ -420,10 +452,10 @@ async fn inserts_resume_after_an_external_compaction_relaxes_pressure() {
     struct Compacted;
     #[async_trait]
     impl Pressure for Compacted {
-        fn current(&self, _: &TableKey) -> InsertPressure {
-            InsertPressure::Reject {
+        fn current(&self, _: &TableKey) -> Option<InsertPressure> {
+            Some(InsertPressure::Reject {
                 retry_after: Duration::from_secs(1),
-            }
+            })
         }
         async fn refresh(&self, _: &TableKey) -> InsertPressure {
             InsertPressure::None
