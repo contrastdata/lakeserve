@@ -1314,7 +1314,7 @@ fn table_lock_name(relative: &std::path::Path) -> String {
         .fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x100000001b3)
         });
-    format!(".lakeserve-table-{hash:016x}.lock")
+    format!(".lakeserve-table-{:02x}.lock", hash as u8)
 }
 
 async fn lock_file(

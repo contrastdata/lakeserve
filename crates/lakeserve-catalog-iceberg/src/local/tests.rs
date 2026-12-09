@@ -219,6 +219,19 @@ fn names_are_directory_names() {
 }
 
 #[tokio::test]
+async fn review_table_churn_uses_bounded_warehouse_lock_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = catalog(&dir);
+    for i in 0..512 {
+        let url = catalog
+            .table_url(&namespace(&["db"]), &format!("t{i}"))
+            .unwrap();
+        drop(catalog.publication_locks(Some(&url)).await.unwrap());
+    }
+    assert!(std::fs::read_dir(dir.path()).unwrap().count() <= 257);
+}
+
+#[tokio::test]
 async fn the_current_version_follows_the_hint_to_the_last_version() {
     let dir = TempDir::new().unwrap();
     let metadata = dir.path().join("metadata");
