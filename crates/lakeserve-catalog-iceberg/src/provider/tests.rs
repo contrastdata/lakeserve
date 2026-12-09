@@ -4089,6 +4089,26 @@ async fn publish_deadline_is_checked_after_signing_even_on_the_auth_retry() {
 }
 
 #[tokio::test]
+async fn review_commit_does_not_follow_a_write_redirect_without_a_deadline() {
+    let ctx = TestContext::new(Some("test")).await;
+    Mock::given(method("POST"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/replayed"))
+        .mount(&ctx.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/replayed"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(create_table_response_with_access_session_hints()),
+        )
+        .expect(0)
+        .mount(&ctx.server)
+        .await;
+    let _ = ctx.commit_table().await;
+}
+
+#[tokio::test]
 async fn commit_reports_unknown_state_without_retrying() {
     for status in [200, 500, 502, 503, 504] {
         for json_body in [false, true] {

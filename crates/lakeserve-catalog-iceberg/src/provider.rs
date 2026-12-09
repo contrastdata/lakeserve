@@ -288,7 +288,6 @@ pub struct IcebergRestCatalogProvider {
     http_client: reqwest::Client,
     /// The HTTP client of requests that change the catalog.
     write_http_client: reqwest::Client,
-    publication_http_client: reqwest::Client,
     resolved_catalog_config: OnceCell<CatalogConfig<'static>>,
     signer: Option<Arc<dyn RequestSigner>>,
     table_states: TableStates,
@@ -318,11 +317,6 @@ impl IcebergRestCatalogProvider {
             options.gzip,
         )?;
         let write_http_client = rest_http_client(
-            reqwest::Client::builder(),
-            REST_WRITE_REQUEST_TIMEOUT,
-            options.gzip,
-        )?;
-        let publication_http_client = rest_http_client(
             reqwest::Client::builder()
                 .pool_max_idle_per_host(0)
                 .retry(reqwest::retry::never())
@@ -338,7 +332,6 @@ impl IcebergRestCatalogProvider {
             options,
             http_client,
             write_http_client,
-            publication_http_client,
             resolved_catalog_config: OnceCell::new(),
             signer,
             table_states,
@@ -432,7 +425,6 @@ impl IcebergRestCatalogProvider {
             ..self.endpoint(config).map_err(unsubmitted)?
         };
         if let Some(deadline) = publish_deadline {
-            endpoint.http_client = self.publication_http_client.clone();
             endpoint.signer = Some(Arc::new(PublicationSigner {
                 signer: endpoint.signer.take(),
                 deadline,
