@@ -67,7 +67,7 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     table_url: &url::Url,
     table_properties: &[(String, String)],
     lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
-    require_exact_local_base: bool,
+    require_exact_base: bool,
     expected_uuid: Option<uuid::Uuid>,
     mut prepare: F,
 ) -> Result<CommittedOperation<T>>
@@ -161,13 +161,21 @@ where
                     context,
                     requirements,
                     updates,
-                    metadata_location
-                        .clone()
-                        .filter(|_| require_exact_local_base),
+                    metadata_location.clone().filter(|_| require_exact_base),
                 )
                 .await?
             {
-                CatalogCommitOutcome::Committed(_) => {
+                CatalogCommitOutcome::Committed(committed) => {
+                    if require_exact_base {
+                        crate::procedure::expire_snapshots::verify_expiry_predecessor(
+                            ctx,
+                            table_url,
+                            metadata_location.as_deref(),
+                            committed.payload(),
+                            &prepared.updates,
+                        )
+                        .await?;
+                    }
                     return Ok(CommittedOperation {
                         base,
                         output: prepared.output,

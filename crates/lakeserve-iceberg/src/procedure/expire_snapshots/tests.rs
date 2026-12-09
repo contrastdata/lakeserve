@@ -74,6 +74,66 @@ fn two_snapshots() -> TableMetadata {
     metadata(&[(10, None, 100), (20, Some(10), 500)])
 }
 
+#[tokio::test]
+async fn expiry_racing_a_new_tag_reports_the_lost_ref_and_refuses_deletion() -> Result<()> {
+    use crate::catalog_support::commit::catalog_requirements;
+    use crate::operations::metadata_commit::{apply_table_updates, check_requirements};
+
+    let table = files::Table::new();
+    let base = two_snapshots();
+    let prepared = call().prepare(&table.ctx, &table.url, &base).await?;
+    let requirements = catalog_requirements(&base, &prepared.requirements, &[]);
+    let mut current = base;
+    current.refs.insert("new".into(), tag(10, None));
+    check_requirements(Some(&current), &requirements)?;
+    let previous = "s3://bucket/t/metadata/tagged.metadata.json";
+    table
+        .put(previous, serde_json::to_vec(&current).expect("metadata"))
+        .await;
+    let (after, _) = apply_table_updates(Some((&current, previous)), &prepared.updates)?;
+    assert!(!after.refs.contains_key("new"));
+    let response = serde_json::json!({"metadata": after});
+    let error = verify_expiry_predecessor(
+        &table.ctx,
+        &table.url,
+        Some("s3://bucket/t/metadata/base.metadata.json"),
+        Some(&response),
+        &prepared.updates,
+    )
+    .await
+    .expect_err("cannot delete");
+    assert!(
+        error
+            .to_string()
+            .contains("new (snapshot 10); no files deleted"),
+        "{error}"
+    );
+    verify_expiry_predecessor(
+        &table.ctx,
+        &table.url,
+        Some(previous),
+        Some(&response),
+        &prepared.updates,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unverifiable_expiry_commit_never_starts_garbage_collection() -> Result<()> {
+    let table = files::Table::new();
+    let base = "s3://bucket/t/metadata/base.metadata.json";
+    let unreadable = serde_json::json!({"metadata":{"metadata-log":[{"metadata-file":"s3://bucket/t/metadata/gone.metadata.json"}]}});
+    let absent = serde_json::json!({"metadata":{"metadata-log":[]}});
+    for response in [Some(&unreadable), Some(&absent), None] {
+        let error = verify_expiry_predecessor(&table.ctx, &table.url, Some(base), response, &[])
+            .await
+            .expect_err("cannot delete");
+        assert!(error.to_string().contains("no files deleted"), "{error}");
+    }
+    Ok(())
+}
+
 fn branch(
     snapshot_id: i64,
     min: Option<i32>,

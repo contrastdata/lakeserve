@@ -446,10 +446,17 @@ What expires follows Iceberg's rules:
 - `snapshot_ids` expires the snapshots it lists as well, whatever their age. Listing the
   snapshot of a branch or tag, or the current snapshot, is an error.
 - The current snapshot never expires.
-- `iceberg_local` retries expiry if the table metadata changed while it was selecting
-  snapshots. Standard Iceberg REST commits cannot assert that no new ref was created:
-  coordinate ref creation with expiry on REST catalogs, or a new branch or tag pointing
-  to a selected snapshot can be removed.
+- `iceberg_local` retries if the base metadata changed. On REST, expiry asserts the table
+  UUID and each ref it read. The [REST commit requirements](../crates/lakeserve-catalog-iceberg/spec/iceberg-rest-catalog.yaml)
+  include `assert-ref-snapshot-id` for one named ref, not an assertion on the entire ref
+  set or metadata location. A catalog can therefore accept a new tag on a selected snapshot
+  and then [remove both](https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/core/src/main/java/org/apache/iceberg/TableMetadata.java#L1429-L1469).
+  After committing, Lakeserve checks the last
+  `metadata-log` entry in the **commit response**, not a later table load. If it cannot
+  establish that the selected base was the immediate predecessor, it reports that expiry
+  committed but deletes **no files**. If the predecessor is readable, the error names any
+  unexpectedly lost refs and their snapshot IDs. Coordinate ref creation with expiry on
+  REST to prevent losing the ref itself.
 - A branch keeps its table statistics. When the snapshot that holds a branch's newest statistics
   expires, its statistics entry moves to the oldest snapshot the branch keeps, counting the rows
   that the snapshots in between changed as rows the statistics do not reflect. So a table whose

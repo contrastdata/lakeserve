@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{DataFusionError, Result, plan_err};
+use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
 use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
@@ -38,6 +38,7 @@ use crate::operations::statistics_file::{
 };
 use crate::spec::snapshots::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use crate::spec::{Snapshot, StatisticsFile, TableMetadata, TableRequirement, TableUpdate};
+use crate::table::metadata_loader::load_metadata_file_bytes;
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
@@ -486,6 +487,51 @@ pub(super) async fn expire_snapshots(
     let (_, deleted) =
         execute_expire(ctx, table_url, table_properties, lakehouse_table, &call).await?;
     output(invocation.procedure.schema(), &deleted)
+}
+
+pub(super) async fn verify_expiry_predecessor(
+    ctx: &TaskContext,
+    table_url: &Url,
+    base_location: Option<&str>,
+    response: Option<&serde_json::Value>,
+    updates: &[TableUpdate],
+) -> Result<()> {
+    let metadata = response.map_or(&serde_json::Value::Null, |response| &response["metadata"]);
+    let Some(previous) = metadata["metadata-log"]
+        .as_array()
+        .and_then(|entries| entries.last())
+        .and_then(|entry| entry["metadata-file"].as_str())
+        .filter(|location| !location.is_empty())
+    else {
+        return exec_err!("Expiry committed but its predecessor is unknown; no files deleted");
+    };
+    if Some(previous) == base_location {
+        return Ok(());
+    }
+    if let Ok(url) = Url::parse(previous)
+        && (url.scheme(), url.authority()) == (table_url.scheme(), table_url.authority())
+        && let Ok(store) = ctx.runtime_env().object_store_registry.get_store(table_url)
+        && let Ok(bytes) = load_metadata_file_bytes(&store, previous).await
+        && let Ok(before) = TableMetadata::from_json(&bytes)
+    {
+        let mut lost = vec![];
+        for (name, reference) in before.refs {
+            let removed = updates.iter().any(|update| {
+                matches!(update, TableUpdate::RemoveSnapshotRef { ref_name } if ref_name == &name)
+            });
+            if !removed && metadata["refs"].get(&name).is_none() {
+                lost.push(format!("{name} (snapshot {})", reference.snapshot_id));
+            }
+        }
+        if !lost.is_empty() {
+            lost.sort_unstable();
+            return exec_err!(
+                "Expiry committed over a concurrent catalog change and removed {}; no files deleted",
+                lost.join(", ")
+            );
+        }
+    }
+    exec_err!("Expiry committed on an unexpected predecessor {previous}; no files deleted")
 }
 
 async fn execute_expire(

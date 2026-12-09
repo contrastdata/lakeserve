@@ -136,8 +136,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   rules (`older_than`, `retain_last`, `snapshot_ids`, the `history.expire.*` properties and the
   retention of each branch and tag), commits, and then deletes the data, delete, manifest,
   manifest list and statistics files that no remaining snapshot reaches. A branch keeps its
-  newest table statistics when the snapshot that holds them expires. Refuses tables with
-  `gc.enabled=false`. See [snapshot expiry](docs/iceberg.md#snapshot-expiry).
+  newest table statistics when the snapshot that holds them expires. On REST, an expiry
+  that cannot verify its exact predecessor reports the metadata commit and deletes no files.
+  Refuses tables with `gc.enabled=false`. See [snapshot expiry](docs/iceberg.md#snapshot-expiry).
 
 ### Faster
 
