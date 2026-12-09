@@ -16,6 +16,8 @@ use super::local_drop::local;
 use super::statistics_on_write::metadata;
 use super::tables::{Result, Tables, rows_of};
 
+mod late_copy;
+
 /// What a file of a table is, as `expire_snapshots` counts the files it deletes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
