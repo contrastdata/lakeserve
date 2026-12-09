@@ -5004,6 +5004,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "datafusion",
+ "flate2",
  "futures",
  "lakeserve-catalog",
  "lakeserve-common",

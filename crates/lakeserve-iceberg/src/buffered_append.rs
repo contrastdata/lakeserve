@@ -1,7 +1,7 @@
 //! Appends that a server may buffer: an append into an existing Iceberg table of a catalog whose
 //! rows come with the statement, as VALUES or a client's local relation, with no write options of
-//! the statement but the table's location. A server that buffers them commits the rows of many statements together, with
-//! an ordinary insert plan, once it knows the table by its UUID.
+//! the statement but the table's location. A server that buffers them commits the rows of many
+//! statements together, with an ordinary insert plan, once it knows the table by its UUID.
 
 use std::sync::Arc;
 
