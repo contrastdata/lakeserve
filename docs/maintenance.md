@@ -52,8 +52,9 @@ The service learns of changes only by reading table metadata. Every 60 seconds i
 catalogs for maintained tables. It compares each table's current snapshot with the last one it
 saw, every 2 seconds for a table that changed recently and up to every 60 seconds for one that
 has not changed for a while. When the snapshot moved, it reads only the manifests added since,
-and the whole table again after a restart or when the snapshot it saw is no longer in the
-table's history.
+and the whole table again when its counts are not cached, its size threshold changed, or the
+snapshot it saw is no longer in the table's history. The cache starts empty, keeps at most 256
+tables, and forgets tables not checked for an hour.
 
 ## What runs
 

@@ -8,8 +8,8 @@
 //! snapshot it last saw is no longer in the history of the current one (a rollback), or when the
 //! size below which a file counts as unfinished changed.
 
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -19,8 +19,10 @@ use lakeserve_maintenance::{
     DataFileInfo, PartitionId, Policy, SnapshotInfo, StatisticsState, TableFileCounts,
     is_maintained,
 };
+use moka::sync::Cache;
 use uuid::Uuid;
 
+use crate::cache::IcebergMetadataCacheOptions;
 use crate::catalog_tables::load_iceberg_table;
 use crate::io::{StoreContext, load_manifest, load_manifest_list_with_version};
 use crate::operations::statistics_file::{statistics_entry, unreflected_rows};
@@ -34,9 +36,20 @@ use crate::table::Table;
 mod tests;
 
 /// The file counts of the Iceberg tables that a server has looked at, by table UUID.
-#[derive(Default)]
 pub struct FileCounts {
-    tables: Mutex<HashMap<Uuid, Arc<Entry>>>,
+    tables: Cache<Uuid, Arc<Entry>>,
+}
+
+impl Default for FileCounts {
+    fn default() -> Self {
+        let defaults = IcebergMetadataCacheOptions::default();
+        Self {
+            tables: Cache::builder()
+                .max_capacity(defaults.snapshot_max_entries)
+                .time_to_idle(defaults.snapshot_max_idle)
+                .build(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -71,13 +84,7 @@ impl FileCounts {
             return Ok(None);
         };
         let uuid = table_uuid(&loaded);
-        let entry = Arc::clone(
-            self.tables
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(uuid)
-                .or_default(),
-        );
+        let entry = self.tables.get_with(uuid, Arc::default);
         let mut location = entry.refresh.lock().await;
         let previous = entry.latest();
         if *location == loaded.metadata_location()
@@ -94,29 +101,25 @@ impl FileCounts {
 
     /// The counts of the table with `uuid` as last refreshed, without reading anything.
     pub fn get(&self, uuid: &Uuid) -> Option<Arc<TableFileCounts>> {
-        self.tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(uuid)?
-            .latest()
+        self.tables.get(uuid)?.latest()
     }
 
     /// The counts of every table as last refreshed.
     pub fn all(&self) -> Vec<Arc<TableFileCounts>> {
+        self.tables.run_pending_tasks();
         self.tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter_map(|entry| entry.latest())
+            .iter()
+            .filter_map(|(_, entry)| entry.latest())
             .collect()
     }
 
     /// Forgets the tables that `keep` rejects, such as those dropped since.
     pub fn retain(&self, mut keep: impl FnMut(&Uuid) -> bool) {
-        self.tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|uuid, _| keep(uuid));
+        for (uuid, _) in &self.tables {
+            if !keep(&uuid) {
+                self.tables.invalidate(&uuid);
+            }
+        }
     }
 }
 

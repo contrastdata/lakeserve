@@ -91,6 +91,23 @@ async fn discovery_includes_deep_namespaces() -> Result<()> {
 }
 
 #[tokio::test]
+async fn dropped_tables_do_not_accumulate_in_the_counts_cache() -> Result<()> {
+    let tables = local().await?;
+    let kept = FileCounts::new();
+    let limit =
+        lakeserve_iceberg::cache::IcebergMetadataCacheOptions::default().snapshot_max_entries;
+    for _ in 0..=limit {
+        tables.sql("CREATE TABLE t (id INT) USING iceberg").await?;
+        kept.refresh(&tables.session, &name())
+            .await?
+            .ok_or("no table")?;
+        tables.sql("DROP TABLE t").await?;
+    }
+    assert!(kept.all().len() as u64 <= limit);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unchanged_metadata_reuses_cached_files() -> Result<()> {
     let tables = local().await?;
     tables.sql("CREATE TABLE t (id INT) USING iceberg").await?;
