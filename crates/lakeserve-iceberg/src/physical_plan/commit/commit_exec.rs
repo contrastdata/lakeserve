@@ -1209,16 +1209,10 @@ impl ExecutionPlan for IcebergCommitExec {
                 .lakehouse_table
                 .as_ref()
                 .map(|context| context.catalog_table().to_vec());
-            let CatalogTableInfo {
-                metadata_location: catalog_status_metadata_location,
-                is_catalog_managed_iceberg_table: is_catalog_status_managed_iceberg_table,
-            } = match catalog_table.as_ref() {
+            statement.publication_started();
+            let catalog_table_info = match catalog_table.as_ref() {
                 Some(table) => Self::load_catalog_table_info(&context, table).await?,
                 None => CatalogTableInfo::default(),
-            };
-            let catalog_table_info = CatalogTableInfo {
-                metadata_location: catalog_status_metadata_location,
-                is_catalog_managed_iceberg_table: is_catalog_status_managed_iceberg_table,
             };
             let catalog_commit_mode = IcebergCatalogCommitMode::resolve(
                 commit_info.lakehouse_table.as_ref(),
@@ -1249,15 +1243,16 @@ impl ExecutionPlan for IcebergCommitExec {
             // Managed external catalogs use the authoritative metadata-location.
             // Path tables may record metadata-location in the session catalog for display, but
             // their current state is discovered from the authoritative metadata directory listing.
-            let latest_meta_res = if initializes_catalog_metadata_pointer {
+            let latest = if initializes_catalog_metadata_pointer {
                 None
+            } else if let Some(location) = &catalog_metadata_location {
+                Some(metadata_location_to_object_path_string(location)?)
             } else {
-                Some(match catalog_metadata_location.as_deref() {
-                    Some(location) => Ok(metadata_location_to_object_path_string(location)?),
-                    None => {
-                        crate::table::find_latest_metadata_file(&object_store, &table_url).await
-                    }
-                })
+                match crate::table::find_latest_metadata_file(&object_store, &table_url).await {
+                    Ok(path) => Some(path),
+                    Err(DataFusionError::External(e)) if matches!(e.downcast_ref::<CatalogError>(), Some(CatalogError::NotFound(..))) => None,
+                    Err(error) => return Err(error),
+                }
             };
             let catalog_metadata_table = catalog_table
                 .as_ref()
@@ -1278,12 +1273,13 @@ impl ExecutionPlan for IcebergCommitExec {
                 catalog_commit_mode
             );
 
-            let initial_latest_meta = if let Some(Ok(path)) = latest_meta_res {
+            let initial_latest_meta = if let Some(path) = latest {
                 path
             } else {
                 if expected_table_uuid.is_some() {
-                    return Err(latest_meta_res.and_then(Result::err).unwrap_or_else(|| replaced_table_error(&table_url)));
+                    return Err(replaced_table_error(&table_url));
                 }
+                statement.publication_did_not_happen();
                 check_requirements(None, &commit_info.requirements)?;
                 if let Some(catalog_table) = catalog_metadata_update_table {
                     let bootstrap_result = bootstrap_new_table_with_style(
@@ -1436,6 +1432,9 @@ impl ExecutionPlan for IcebergCommitExec {
                     // An attempt whose outcome was lost, or an earlier run of this plan, committed.
                     statement.keep_all();
                     return output_batch(commit_info.row_count, true, Some(snapshot));
+                }
+                if first_attempt {
+                    statement.publication_did_not_happen();
                 }
                 let attempts = match &mut attempts {
                     Some(attempts) => attempts,
