@@ -196,7 +196,7 @@ impl CommonErrorCause {
                 DataFusionError::ExecutionJoin(e) => Self::Execution(e.to_string()),
                 DataFusionError::ResourcesExhausted(x) => Self::Execution(x.clone()),
                 DataFusionError::External(e) => Self::build(e.as_ref(), seen),
-                DataFusionError::Context(_, e) => Self::build(e, seen),
+                DataFusionError::Context(_, e) => Self::build(e.as_ref(), seen),
                 DataFusionError::Substrait(x) => Self::Unknown(x.clone()),
                 DataFusionError::Diagnostic(_, e) => Self::build(e.as_ref(), seen),
                 DataFusionError::Collection(errors) => {
@@ -245,6 +245,25 @@ impl CommonErrorCause {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_preserves_a_nonretryable_commit_in_a_collection() {
+        let conflict =
+            DataFusionError::External(Box::new(CommitValidationError("conflict".into())));
+        let unknown =
+            DataFusionError::External(Box::new(CommitStateUnknownError("timeout".into())));
+        let collection = DataFusionError::Collection(vec![conflict, unknown]);
+        for cause in [
+            CommonErrorCause::new(&collection),
+            CommonErrorCause::new(&collection.context("procedure")),
+        ] {
+            assert!(
+                matches!(cause, CommonErrorCause::CommitStateUnknown(_)),
+                "{cause:?}"
+            );
+            assert!(!cause.is_retryable());
+        }
+    }
 
     #[test]
     fn arrow_errors_in_datafusion_errors_keep_their_cause() {
