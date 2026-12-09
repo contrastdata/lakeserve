@@ -92,8 +92,16 @@ impl ObjectStore for LateCopy {
     }
 }
 
-#[tokio::test]
-async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> Result<()> {
+struct RestTable {
+    tables: Tables,
+    rest: MockServer,
+    memory: Arc<InMemory>,
+    original: Path,
+    puffin: Vec<u8>,
+    call: String,
+}
+
+async fn rest_table() -> Result<RestTable> {
     let seed = local().await?;
     seed.sql("CREATE TABLE t (id BIGINT) USING iceberg TBLPROPERTIES ('write.delete.mode' = 'copy-on-write')").await?;
     seed.sql("INSERT INTO t VALUES (1), (2)").await?;
@@ -123,11 +131,6 @@ async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> R
         })))
         .mount(&rest)
         .await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount(&rest)
-        .await;
     let catalog = IcebergRestCatalogProvider::try_new(
         "spark_catalog".into(),
         IcebergRestCatalogOptions {
@@ -148,6 +151,38 @@ async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> R
     memory
         .put(&Path::from("t/metadata/v1.metadata.json"), bytes.into())
         .await?;
+    tables.session.runtime_env().register_object_store(
+        &url::Url::parse("s3://bucket")?,
+        Arc::clone(&memory) as Arc<dyn ObjectStore>,
+    );
+    let call = format!(
+        "CALL spark_catalog.system.expire_snapshots(table => 't', older_than => {FAR_FUTURE}, retain_last => 1)"
+    );
+    Ok(RestTable {
+        tables,
+        rest,
+        memory,
+        original,
+        puffin,
+        call,
+    })
+}
+
+#[tokio::test]
+async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> Result<()> {
+    let RestTable {
+        tables,
+        rest,
+        memory,
+        original,
+        puffin,
+        call,
+    } = rest_table().await?;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&rest)
+        .await;
     let (copying, mut started) = mpsc::unbounded_channel();
     let (landed, mut finished) = mpsc::unbounded_channel();
     let store = Arc::new(LateCopy {
@@ -160,9 +195,6 @@ async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> R
         .session
         .runtime_env()
         .register_object_store(&url::Url::parse("s3://bucket")?, store.clone());
-    let call = format!(
-        "CALL spark_catalog.system.expire_snapshots(table => 't', older_than => {FAR_FUTURE}, retain_last => 1)"
-    );
     let mut expiry = Box::pin(tables.sql(&call));
     let (source, dest) = tokio::select! {
         result = &mut expiry => return Err(format!("expiry returned before COPY: {result:?}").into()),
@@ -184,5 +216,99 @@ async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> R
     .is_ok();
     assert!(removed, "cancelled REST expiry leaked {dest}");
     assert_eq!(memory.get(&original).await?.bytes().await?.as_ref(), puffin);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reconciled_rest_conflict_discards_each_unsuccessful_puffin_copy() -> Result<()> {
+    check_submitted_copies(409).await
+}
+
+#[tokio::test]
+async fn a_rest_expiry_with_an_unknown_outcome_keeps_its_submitted_puffin_copy() -> Result<()> {
+    check_submitted_copies(500).await
+}
+
+async fn check_submitted_copies(status: u16) -> Result<()> {
+    let fixture = rest_table().await?;
+    Mock::given(method("POST"))
+        .and(path("/v1/namespaces/default/tables/t"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({
+            "error": {"code": status, "message": "injected commit response", "type": "CatalogException"}
+        })))
+        .mount(&fixture.rest)
+        .await;
+    let error = fixture
+        .tables
+        .sql(&fixture.call)
+        .await
+        .err()
+        .ok_or("expiry unexpectedly published")?
+        .to_string();
+    assert!(
+        error.contains(if status == 409 {
+            "concurrent metadata updates"
+        } else {
+            "may have succeeded"
+        }),
+        "{error}"
+    );
+    let requests = fixture
+        .rest
+        .received_requests()
+        .await
+        .ok_or("request recording disabled")?;
+    let mut copies = std::collections::BTreeSet::new();
+    for post in requests
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+    {
+        let body: serde_json::Value = post.body_json()?;
+        let path = body["updates"]
+            .as_array()
+            .ok_or("missing updates")?
+            .iter()
+            .find(|u| u["action"] == "set-statistics")
+            .and_then(|u| u["statistics"]["statistics-path"].as_str())
+            .ok_or("commit did not carry statistics")?;
+        let copy = Path::from_url_path(url::Url::parse(path)?.path())?;
+        assert_ne!(copy, fixture.original);
+        assert!(
+            copies.insert(copy),
+            "retried expiry reused a statistics path"
+        );
+    }
+    assert!(!copies.is_empty(), "expiry never submitted a copy");
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+    if status == 500 {
+        assert_eq!(copies.len(), 1, "ambiguous publication was retried");
+    }
+    for copy in copies {
+        if status == 409 {
+            assert!(
+                matches!(
+                    fixture.memory.head(&copy).await,
+                    Err(object_store::Error::NotFound { .. })
+                ),
+                "conflicting expiry retained {copy}"
+            );
+        } else {
+            assert_eq!(
+                fixture.memory.get(&copy).await?.bytes().await?.as_ref(),
+                fixture.puffin
+            );
+        }
+    }
+    assert_eq!(
+        fixture
+            .memory
+            .get(&fixture.original)
+            .await?
+            .bytes()
+            .await?
+            .as_ref(),
+        fixture.puffin
+    );
     Ok(())
 }
