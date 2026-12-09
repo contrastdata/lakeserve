@@ -3,6 +3,7 @@
 //! state of its statistics, all as Iceberg metadata tells them.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -130,7 +131,7 @@ pub struct TableFileCounts {
     pub min_file_size: u64,
     /// Whether the table has a sort order, which a compaction sorts the rows it writes by.
     pub sorted: bool,
-    pub partitions: BTreeMap<PartitionId, PartitionFiles>,
+    pub partitions: BTreeMap<PartitionId, Arc<PartitionFiles>>,
     /// All snapshots of the table, its references' and those no reference reaches.
     pub snapshots: Vec<SnapshotInfo>,
     /// The manifests of the current snapshot and their bytes.
@@ -142,6 +143,15 @@ pub struct TableFileCounts {
 }
 
 impl TableFileCounts {
+    fn partition(&mut self, id: PartitionId, name: impl FnOnce() -> String) -> &mut PartitionFiles {
+        Arc::make_mut(self.partitions.entry(id).or_insert_with(|| {
+            Arc::new(PartitionFiles {
+                name: name(),
+                ..PartitionFiles::default()
+            })
+        }))
+    }
+
     /// Counts a data file that a snapshot added; `appended` when the commit was not a
     /// compaction.
     pub fn add_data_file(
@@ -152,13 +162,7 @@ impl TableFileCounts {
         appended: bool,
     ) {
         let unfinished = file.size < self.min_file_size;
-        let entry = self
-            .partitions
-            .entry(partition)
-            .or_insert_with(|| PartitionFiles {
-                name: name(),
-                ..PartitionFiles::default()
-            });
+        let entry = self.partition(partition, name);
         entry.files += 1;
         entry.bytes = entry.bytes.saturating_add(file.size);
         entry.records = entry.records.saturating_add(file.records);
@@ -185,7 +189,7 @@ impl TableFileCounts {
         size: u64,
         records: u64,
     ) {
-        let Some(entry) = self.partitions.get_mut(partition) else {
+        let Some(entry) = self.partitions.get_mut(partition).map(Arc::make_mut) else {
             return;
         };
         entry.files = entry.files.saturating_sub(1);
@@ -209,16 +213,10 @@ impl TableFileCounts {
         added: bool,
     ) {
         if added {
-            let entry = self
-                .partitions
-                .entry(partition)
-                .or_insert_with(|| PartitionFiles {
-                    name: name(),
-                    ..PartitionFiles::default()
-                });
+            let entry = self.partition(partition, name);
             entry.delete_files += 1;
             entry.deleted_records = entry.deleted_records.saturating_add(records);
-        } else if let Some(entry) = self.partitions.get_mut(&partition) {
+        } else if let Some(entry) = self.partitions.get_mut(&partition).map(Arc::make_mut) {
             entry.delete_files = entry.delete_files.saturating_sub(1);
             entry.deleted_records = entry.deleted_records.saturating_sub(records);
             if entry.files == 0 && entry.delete_files == 0 {

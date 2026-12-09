@@ -27,7 +27,8 @@ fn records_do_not_require_optional_snapshot_totals() -> Result<(), Box<dyn std::
         PartitionFiles {
             records: 3,
             ..Default::default()
-        },
+        }
+        .into(),
     );
     describe(
         &mut counts,

@@ -108,6 +108,36 @@ async fn dropped_tables_do_not_accumulate_in_the_counts_cache() -> Result<()> {
 }
 
 #[tokio::test]
+async fn delta_preserves_untouched_partitions() -> Result<()> {
+    let tables = local().await?;
+    tables
+        .sql("CREATE TABLE t (id INT, p INT) USING iceberg PARTITIONED BY (p)")
+        .await?;
+    tables.sql("INSERT INTO t VALUES (1, 0), (2, 1)").await?;
+    let kept = FileCounts::new();
+    let before = kept
+        .refresh(&tables.session, &name())
+        .await?
+        .ok_or("no table")?;
+    tables.sql("INSERT INTO t VALUES (3, 1)").await?;
+    let after = kept
+        .refresh(&tables.session, &name())
+        .await?
+        .ok_or("no table")?;
+    let (key, original) = before
+        .partitions
+        .iter()
+        .find(|(_, p)| p.name == "p=0")
+        .ok_or("no p=0")?;
+    assert_eq!(original, &after.partitions[key]);
+    assert!(std::ptr::eq(
+        &original.unfinished[0],
+        &after.partitions[key].unfinished[0]
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unchanged_metadata_reuses_cached_files() -> Result<()> {
     let tables = local().await?;
     tables.sql("CREATE TABLE t (id INT) USING iceberg").await?;
