@@ -20,7 +20,6 @@ use lakeserve_common_datafusion::scan::ParquetReaderFactoryProvider;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
-use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_object_store::{DynamicObjectStoreRegistry, ObjectStoreLayers};
 use lakeserve_storage::file_listing_cache::MokaFileListingCache;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
@@ -71,9 +70,6 @@ pub struct ServerResources {
     /// The temporary files of every session, if the server made them (see [`disk_manager`]),
     /// so that it can resize them; else the sessions make their own from the configuration.
     pub disk_manager: Option<Arc<DiskManager>>,
-    /// The file counts of the Iceberg tables the server looked at, by table UUID, which insert
-    /// backpressure and table maintenance read.
-    pub file_counts: Arc<FileCounts>,
 }
 
 impl Default for ServerResources {
@@ -96,7 +92,6 @@ impl Default for ServerResources {
             partitioning_rules: vec![],
             catalog_factories: vec![],
             disk_manager: None,
-            file_counts: Arc::default(),
         }
     }
 }

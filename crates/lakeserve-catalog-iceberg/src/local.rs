@@ -104,6 +104,8 @@ pub struct IcebergLocalCatalogProvider {
     files: Arc<TableMetadataFiles>,
     table_states: TableStates,
     table_statuses: TableStatuses,
+    /// The properties of new tables that their statements do not set.
+    table_defaults: Vec<(String, String)>,
 }
 
 impl IcebergLocalCatalogProvider {
@@ -120,7 +122,15 @@ impl IcebergLocalCatalogProvider {
                 .with_refresh_files(Some(Arc::clone(&files))),
             files,
             table_statuses: TableStatuses::new(table_state.max_tables),
+            table_defaults: vec![],
         })
+    }
+
+    /// This catalog, giving new tables the properties `defaults` that their statements do not
+    /// set.
+    pub fn with_table_defaults(mut self, defaults: Vec<(String, String)>) -> Self {
+        self.table_defaults = defaults;
+        self
     }
 
     fn store(&self) -> CatalogResult<Arc<dyn ObjectStore>> {
@@ -568,6 +578,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         TableCreationDefaults {
             format: Some("iceberg".to_string()),
             assigns_location: true,
+            properties: self.table_defaults.clone(),
         }
     }
 

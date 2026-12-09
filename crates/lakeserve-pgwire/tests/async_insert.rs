@@ -21,9 +21,10 @@ use lakeserve_pgwire::{PgEndpoint, endpoint};
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
-use lakeserve_spark_connect::entrypoint::{AdmissionControl, ServerServices, serve_with};
+use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::insert::{AsyncInserts, buffer_options};
+use lakeserve_spark_connect::server::SparkConnectServer;
 use lakeserve_spark_connect::spark::connect::execute_plan_response::{
     ResponseType, SqlCommandResult,
 };
@@ -92,13 +93,14 @@ where
     F: FnOnce(Addresses) -> Fut,
     Fut: Future<Output = ()>,
 {
-    with_server_counting(config, Arc::default(), test).await;
+    with_server_counting(config, |at, _| test(at)).await;
 }
 
-/// Serves as [`with_server`] does, with the server's counts of table files in `file_counts`.
-async fn with_server_counting<F, Fut>(config: Arc<AppConfig>, file_counts: Arc<FileCounts>, test: F)
+/// Serves as [`with_server`] does, and runs `test` with the addresses and the server's counts of
+/// table files.
+async fn with_server_counting<F, Fut>(config: Arc<AppConfig>, test: F)
 where
-    F: FnOnce(Addresses) -> Fut,
+    F: FnOnce(Addresses, Arc<FileCounts>) -> Fut,
     Fut: Future<Output = ()>,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -109,15 +111,11 @@ where
         pg: pg_listener.local_addr().unwrap(),
         http: http_listener.local_addr().unwrap(),
     };
-    let resources = ServerResources {
-        file_counts,
-        ..ServerResources::default()
-    };
+    let resources = ServerResources::default();
     let inserts = AsyncInserts::new(
         buffer_options(&config.insert),
         &resources.memory_pool,
         admit_all(),
-        Some(Arc::clone(&resources.file_counts)),
     );
     let services = ServerServices {
         runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
@@ -127,27 +125,30 @@ where
         queries: Arc::default(),
         password: None,
         inserts: Some(inserts),
+        maintenance: Arc::default(),
     };
     let http = HttpEndpoint {
         listener: http_listener,
         allowed_hosts: AllowedHosts::default(),
         contrast_link: false,
     };
+    let (server_tx, server_rx) = tokio::sync::oneshot::channel();
+    let pg = endpoint(pg_listener, PgEndpoint::default());
+    let pg: Endpoint = Box::new(
+        move |server: Arc<SparkConnectServer>, authenticator, shutdown| {
+            let _ = server_tx.send(Arc::clone(server.file_counts()));
+            pg(server, authenticator, shutdown)
+        },
+    );
     let test = async move {
-        tokio::time::timeout(TIMEOUT, test(addresses))
+        let file_counts = server_rx.await.unwrap();
+        tokio::time::timeout(TIMEOUT, test(addresses, file_counts))
             .await
             .expect("the test timed out");
     };
-    serve_with(
-        listener,
-        Some(http),
-        vec![endpoint(pg_listener, PgEndpoint::default())],
-        test,
-        config,
-        services,
-    )
-    .await
-    .unwrap();
+    serve_with(listener, Some(http), vec![pg], test, config, services)
+        .await
+        .unwrap();
 }
 
 /// Runs the future that `test` makes on a thread with room for its deep futures, on runtimes
@@ -759,10 +760,8 @@ fn ingest_refuses_requests_it_cannot_take() {
 fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_millis(100), 256 << 20);
-    let file_counts = Arc::new(FileCounts::new());
-    let counts = Arc::clone(&file_counts);
     run(&config, || {
-        with_server_counting(Arc::clone(&config), file_counts, |at| async move {
+        with_server_counting(Arc::clone(&config), |at, counts| async move {
             spark_sql(
                 at.spark,
                 "6a7c1e0d-5d2b-4c8e-9f3a-0b1c2d3e4f50",

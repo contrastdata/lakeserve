@@ -96,6 +96,7 @@ async fn execute_plan_preserves_the_callers_trace() {
         queries: Arc::default(),
         password: None,
         inserts: None,
+        maintenance: Default::default(),
     };
     serve(listener, None, requests, config, services)
         .await

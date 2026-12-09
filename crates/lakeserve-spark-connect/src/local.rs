@@ -47,6 +47,7 @@ impl LocalServer {
             queries,
             password: _,
             inserts: _,
+            maintenance: _,
         } = services;
         let mut system = ActorSystem::new();
         let sessions = create_spark_session_manager(

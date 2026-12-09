@@ -192,6 +192,7 @@ Read once at startup.
 | `iceberg_rest`: `vended_credentials` | `false` | Whether reads of tables' data use the storage credentials the catalog vends instead of the server's own, as Trino's `iceberg.rest-catalog.vended-credentials-enabled` and Spark's `header.X-Iceberg-Access-Delegation=vended-credentials` do. Turn it on for tables only the catalog grants access to, such as Snowflake-managed storage read through Horizon (see [storage credentials](iceberg.md#storage-credentials)). Such reads bypass the server's shared caches and run on a cluster's coordinator only. | Experimental |
 | `iceberg_rest`: `gzip` | `true` | Ask the catalog for gzip-compressed answers, which shrinks large table metadata 9-14x when the catalog compresses. Set it to `false` for a catalog on the same host or a fast local network, where the catalog's compressing costs more than the smaller transfer saves. | Stable |
 | `iceberg_local`: `warehouse` | required | Warehouse directory, a local path or a URL such as `s3://bucket/prefix`, in Iceberg's Hadoop catalog layout (`<warehouse>/<namespace>/<table>/metadata/v<N>.metadata.json`). A local path may contain spaces but no other URL-escaped character, such as a non-ASCII letter, `%` or `#`. A `file:` URL may escape only a space, as `%20`. Tables under a path with a space can be read by Lakeserve only (see [`iceberg_local` catalogs](iceberg.md#iceberg_local-catalogs)). | Stable |
+| `iceberg_local`: `table_defaults` | none | Table properties that new tables of the catalog get unless their statement sets them, as Iceberg's `table-default.*` catalog properties, such as `{ "lakeserve.maintenance.enabled" = "true" }` (see [maintenance](maintenance.md#which-tables)). | Experimental |
 | `glue`: `region` | required | AWS region of the Glue Data Catalog. Lakeserve writes the metadata files and Glue points to the current one, as Iceberg's `GlueCatalog` does. | Stable |
 | `glue`: `catalog_id` | unset | Catalog (AWS account) id; the caller's account when unset. | Stable |
 | `glue`: `warehouse` | unset | Where tables of a database without a location are created, as `<warehouse>/<database>.db/<table>`. | Stable |
@@ -284,6 +285,18 @@ How a server buffers small inserts and commits them together. See [inserting row
 | `iceberg.storage_credentials.allowed_endpoint_hosts` | `""` | Comma-separated `s3.endpoint` hosts such views may reach over plain HTTP or at non-public addresses. Other endpoints must be HTTPS at a public address, checked at view creation and on every connection. | Stable |
 | `iceberg.manifest_prefetch` | `false` | Whether all data manifests are warmed in the background after a scan or local commit. By default scans fetch only manifests whose partition summaries may match. | Experimental |
 | `iceberg.stream_files` | `true` | Whether a scan whose snapshot's files are not cached reads them as its plan lists them, so data files are read while later manifests are still fetched. It applies to the only scan of a read-only query on a single node; other scans list their files before the query starts, as every scan does when this is `false`. | Experimental |
+
+## Maintenance
+
+These keys run [background table maintenance](maintenance.md) on a coordinator. How each table is
+maintained is set by its own `lakeserve.maintenance.*` properties.
+
+| Property | Default | Meaning | [Status](README.md#status) |
+|---|---|---|---|
+| `maintenance.enabled` | `false` | Whether the coordinator maintains the Iceberg tables that set `lakeserve.maintenance.enabled` to `true`: compaction of small files, delete clean-up, snapshot expiry and statistics. `lakeserve start` sets it. Workers never maintain tables. | Experimental |
+| `maintenance.catalogs` | `[]` | Catalogs whose maintained tables are maintained; each must be in `catalog.list`. Empty means every `iceberg_local` catalog. | Experimental |
+| `maintenance.concurrency` | `2` | Maintenance actions running at once over all tables; must be positive. A table runs one at a time. | Experimental |
+| `maintenance.shutdown_grace_secs` | `5` | Seconds a stopping server waits for running actions, counted from the signal, before cancelling them. A cancelled action commits nothing and deletes the files it wrote. | Experimental |
 
 ## Telemetry
 

@@ -525,6 +525,71 @@ async fn each_writer_of_a_partitioned_rewrite_writes_its_own_groups() -> Result<
     Ok(())
 }
 
+/// `files` rewrites exactly the named data files of the current snapshot, whatever their sizes,
+/// leaves out names that are not among them, and leaves a partition alone when only one of its
+/// files is named.
+#[tokio::test]
+async fn a_rewrite_of_listed_files_rewrites_only_those() -> Result<()> {
+    let tables = Tables::new()?;
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(IcebergMetadataCache::new(
+            &IcebergMetadataCacheOptions::default(),
+        )));
+    tables
+        .sql(&format!(
+            "CREATE TABLE t (id BIGINT, p BIGINT, v STRING) USING iceberg PARTITIONED BY (p) \
+             LOCATION '{}' TBLPROPERTIES ('format-version' = '2')",
+            tables.dir.path().join("t").display(),
+        ))
+        .await?;
+    for insert in 0..3 {
+        tables
+            .sql(&format!(
+                "INSERT INTO t SELECT id, id % 2, concat('v', id) FROM range({}, {})",
+                insert * 10,
+                insert * 10 + 10
+            ))
+            .await?;
+    }
+    let before = content(&tables).await?;
+    let in_partition = |p: i64| {
+        let tables = &tables;
+        async move {
+            sorted(
+                tables,
+                &format!("SELECT file_path FROM t.files WHERE partition.p = {p}"),
+            )
+            .await
+        }
+    };
+    let zero = in_partition(0).await?;
+    let one = in_partition(1).await?;
+    assert_eq!((zero.len(), one.len()), (3, 3));
+    let listed = [
+        &zero[0],
+        &zero[1],
+        &one[0],
+        &"file:/nowhere/missing.parquet".to_string(),
+    ]
+    .iter()
+    .map(|path| format!("'{path}'"))
+    .collect::<Vec<_>>()
+    .join(", ");
+    let rewritten = rewrite(&tables, &format!(", files => array({listed})")).await?;
+    assert_eq!(rewritten.rewritten_files, 2, "{rewritten:?}");
+    assert_eq!(rewritten.added_files, 1, "{rewritten:?}");
+    let zero_after = in_partition(0).await?;
+    assert_eq!(zero_after.len(), 2);
+    assert!(zero_after.contains(&zero[2]));
+    assert_eq!(in_partition(1).await?, one);
+    assert_eq!(content(&tables).await?, before);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_rewrite_without_work_commits_nothing() -> Result<()> {
     for version in [2, 3] {

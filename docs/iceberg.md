@@ -203,6 +203,7 @@ These properties are Lakeserve's own. Other engines ignore them, and the files t
 | `write.parquet.bloom-filter-enabled.default` | `true` | Writes Bloom filters for up to 32 top-level `int`, `long`, `string`, `uuid`, `fixed` and `binary` columns, except the leading sort column and identity partition sources. `false` writes filters only for columns named by `write.parquet.bloom-filter-enabled.column.<name>`. | Experimental |
 | `write.parquet.bloom-filter-workload-aware` | `false` | `true` picks the default filter columns from recent point lookups on the table, instead of schema order. What the server learns is lost on restart. | Experimental |
 | `write.parquet.adaptive-compression.enabled` | `true` | Writes uncompressed the columns that the table's codec barely shrinks. | Experimental |
+| `lakeserve.maintenance.enabled` | unset | `true` has a coordinator with `maintenance.enabled` maintain the table in the background. `lakeserve.maintenance.<name>` properties tune how; see [background table maintenance](maintenance.md#table-properties). | Experimental |
 | `write.parquet.delta-encoding.enabled` | `true` | Lets data files use Parquet's DELTA encodings. `false` writes plain values for columns without a dictionary, for Iceberg readers before 1.10, which cannot vectorize DELTA. | Experimental |
 
 `compute_table_stats` also writes two Lakeserve Puffin blob types, both Experimental:
@@ -328,7 +329,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `fast_forward` | `table`, `branch`, `to` | Moves `branch` to the head of `to`, which must descend from it. Returns `branch_updated`, `previous_ref`, `updated_ref`. | Stable |
 | `ancestors_of` | `table`, `snapshot_id` (optional) | Lists the snapshot (default current) and its ancestors. Returns `snapshot_id`, `timestamp` (milliseconds). | Stable |
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
-| `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
+| `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
 
 These procedures are Not implemented:
@@ -361,6 +362,10 @@ with the table's write properties. It reads Parquet data files only, and the cur
   then name no sort order. `zorder` and sort orders with transforms are Not implemented.
 - `where` keeps the files that may hold a matching row, judged by partition values and column
   bounds. A file is rewritten whole.
+- `files`, an array of data file paths, rewrites exactly those files, whatever their sizes, the
+  files of each partition together. A path that is not a data file
+  of the current snapshot is skipped, and so is a partition left with one file and no deletes to
+  apply. [Background table maintenance](maintenance.md) compacts this way.
 - The new files keep the data sequence number of the snapshot the call read, so deletes
   committed while it runs still apply to their rows. In format version 3 the rows keep their
   row IDs and last-updated sequence numbers.
@@ -393,8 +398,10 @@ Any other option is an error. That includes Iceberg's `partial-progress.enabled`
 ## Maintenance and file deletion
 
 Lakeserve compacts data files when [`rewrite_data_files`](#rewrite_data_files) is called and
-expires snapshots when [`expire_snapshots`](#snapshot-expiry) is called. Rewrites do not delete
-the files they replace: snapshot expiry does.
+expires snapshots when [`expire_snapshots`](#snapshot-expiry) is called, and a coordinator with
+[background table maintenance](maintenance.md) calls both for the tables that set
+`lakeserve.maintenance.enabled`. Rewrites do not delete the files they replace: snapshot expiry
+does.
 
 Lakeserve deletes files only in these cases, and when it drops a table in an
 [`iceberg_local` catalog](#iceberg_local-catalogs):

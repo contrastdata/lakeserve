@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use lakeserve_common::actor::ActorSystem;
 use lakeserve_common::config::{AppConfig, GRPC_MAX_MESSAGE_LENGTH_DEFAULT};
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_maintenance_service::MaintenanceService;
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use lakeserve_session::session_manager::SessionManager;
@@ -54,6 +55,9 @@ pub struct ServerServices {
     pub password: Option<Password>,
     /// The buffer of the inserts that the server commits together, if it buffers them.
     pub inserts: Option<Arc<AsyncInserts>>,
+    /// Where the server puts its table maintenance once it starts it, which it does when
+    /// `maintenance.enabled` is set, for the metrics.
+    pub maintenance: Arc<OnceLock<Arc<MaintenanceService>>>,
 }
 
 /// An endpoint served beside Spark Connect, such as the PostgreSQL endpoint: given the server
@@ -116,6 +120,7 @@ where
         queries,
         password,
         inserts,
+        maintenance: maintenance_slot,
     } = services;
     // Both endpoints share one authenticator, so that they share its accepted password and its
     // count of attempts.
@@ -124,28 +129,44 @@ where
     let shutdown = EndpointShutdown::default();
     let mut system = ActorSystem::new();
     let session_manager = create_spark_session_manager(
-        config,
+        Arc::clone(&config),
         runtime,
         resources,
         job_runners,
         inserts.clone(),
         &mut system,
     )?;
+    let server = Arc::new(SparkConnectServer::new(
+        session_manager.clone(),
+        admission,
+        queries,
+    ));
     // Told to stop, the server takes no more inserted rows, and commits those it buffers: the
     // statements waiting for them are answered within the grace period.
     if let Some(inserts) = &inserts {
-        inserts.start(session_manager.clone());
+        inserts.start(session_manager.clone(), Arc::clone(server.file_counts()));
         let (inserts, stopping) = (Arc::clone(inserts), shutdown.stopping.clone());
         tokio::spawn(async move {
             stopping.cancelled().await;
             inserts.close().await;
         });
     }
-    let server = Arc::new(SparkConnectServer::new(
+    // Table maintenance works through a session of the server's own, and stops with the
+    // server's signal, its running actions getting their grace from then.
+    let maintenance = crate::maintenance::start(
+        &config,
         session_manager.clone(),
-        admission,
-        queries,
-    ));
+        Arc::clone(server.file_counts()),
+    );
+    let maintenance_stopped = maintenance.clone().map(|service| {
+        server.set_maintenance(Arc::clone(&service));
+        let _ = maintenance_slot.set(Arc::clone(&service));
+        let stopping = shutdown.stopping.clone();
+        tokio::spawn(async move {
+            stopping.cancelled().await;
+            service.shutdown().await;
+        })
+    });
     // The executions that run while the server stops, whatever endpoint started them.
     let executions = server.executions().clone();
     // Told to stop, the HTTP endpoint closes its listener; the requests it is serving go on, and
@@ -257,6 +278,9 @@ where
     }
     if let Some(inserts) = &inserts {
         inserts.close().await;
+    }
+    if let Some(stopped) = maintenance_stopped {
+        let _ = stopped.await;
     }
     session_manager.shutdown().await?;
     system.join().await;

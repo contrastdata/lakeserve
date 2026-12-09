@@ -389,7 +389,6 @@ impl Node {
                 partitioning_rules: vec![],
                 catalog_factories: vec![Arc::new(GlueCatalogFactory)],
                 disk_manager: Some(disk_manager),
-                file_counts: Arc::default(),
             },
             block_cache: cache,
             _spill: spill,

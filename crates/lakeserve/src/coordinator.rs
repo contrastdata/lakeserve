@@ -230,6 +230,8 @@ pub(crate) fn run_engine(
         let queries = Arc::new(QueryCounters::default());
         // The buffer of inserts, made once the node has its memory, which its metrics report.
         let inserts = Arc::new(OnceLock::new());
+        // Where the server puts its table maintenance once it starts it, for the metrics.
+        let maintenance = Arc::<OnceLock<_>>::default();
         let local_cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         admission_config.install_cpu_slots(local_cores);
         let admission = admission_options(&admission_config, local_cores);
@@ -249,6 +251,7 @@ pub(crate) fn run_engine(
                 admission: Arc::clone(&admission),
                 placements: placements.clone(),
                 inserts: Arc::clone(&inserts),
+                maintenance: Arc::clone(&maintenance),
             }),
         )?;
         let node = if clustered {
@@ -276,7 +279,6 @@ pub(crate) fn run_engine(
             buffer_options(&app.insert),
             &resources.memory_pool,
             admission_control(Arc::clone(&admission)),
-            Some(Arc::clone(&resources.file_counts)),
         );
         let _ = inserts.set(Arc::clone(&buffer));
         let job_runners = DistributedJobRunnerFactory::new_with_background_limit(
@@ -304,6 +306,7 @@ pub(crate) fn run_engine(
                 queries,
                 password: None,
                 inserts: Some(buffer),
+                maintenance,
             },
             admission,
         };

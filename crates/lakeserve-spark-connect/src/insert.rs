@@ -66,11 +66,17 @@ pub fn buffer_options(config: &InsertConfig) -> BufferOptions {
     }
 }
 
+/// What the buffer works through once the server has started.
+struct Started {
+    sessions: SessionManager,
+    file_counts: Arc<FileCounts>,
+}
+
 /// The server's buffer of inserted rows, which every session reaches as a session extension.
 pub struct AsyncInserts {
     buffer: Buffer<SessionAppend>,
     /// The commits' session, once the server's sessions exist.
-    sessions: Arc<OnceLock<SessionManager>>,
+    sessions: Arc<OnceLock<Started>>,
 }
 
 impl SessionExtension for AsyncInserts {
@@ -81,13 +87,11 @@ impl SessionExtension for AsyncInserts {
 
 impl AsyncInserts {
     /// A buffer whose rows are held in `memory_pool`, the server's, and whose commits each take
-    /// a place from `admission`, as a request does. With `file_counts`, inserts into tables
-    /// that Lakeserve maintains are pushed back on as their backlog of small files grows.
+    /// a place from `admission`, as a request does.
     pub fn new(
         options: BufferOptions,
         memory_pool: &Arc<dyn MemoryPool>,
         admission: AdmissionControl,
-        file_counts: Option<Arc<FileCounts>>,
     ) -> Arc<Self> {
         let sessions = Arc::new(OnceLock::new());
         let append = SessionAppend {
@@ -97,7 +101,6 @@ impl AsyncInserts {
         };
         let pressure: Box<dyn Pressure> = Box::new(FilePressure {
             sessions: Arc::clone(&sessions),
-            file_counts,
             known: Mutex::default(),
         });
         let memory = Box::new(PoolReserve(
@@ -109,9 +112,13 @@ impl AsyncInserts {
         })
     }
 
-    /// Lets the buffer commit through `sessions`, the server's.
-    pub fn start(&self, sessions: SessionManager) {
-        let _ = self.sessions.set(sessions);
+    /// Lets the buffer commit through `sessions`, the server's, and push back on inserts into
+    /// tables that Lakeserve maintains as their backlog of small files in `file_counts` grows.
+    pub fn start(&self, sessions: SessionManager, file_counts: Arc<FileCounts>) {
+        let _ = self.sessions.set(Started {
+            sessions,
+            file_counts,
+        });
     }
 
     /// Stops taking rows, commits what is buffered and returns once every statement is answered.
@@ -324,7 +331,7 @@ pub(crate) async fn run_as_work<R: Send + 'static>(
 /// Commits buffered rows with an ordinary insert plan, in a session the server owns, through its
 /// job runner.
 struct SessionAppend {
-    sessions: Arc<OnceLock<SessionManager>>,
+    sessions: Arc<OnceLock<Started>>,
     session_id: Mutex<String>,
     admission: AdmissionControl,
 }
@@ -332,7 +339,7 @@ struct SessionAppend {
 impl SessionAppend {
     /// The server's session for commits, created again if it was closed.
     async fn session(&self) -> Result<SessionContext> {
-        let Some(sessions) = self.sessions.get() else {
+        let Some(Started { sessions, .. }) = self.sessions.get() else {
             return internal_err!("the server's sessions have not started");
         };
         let current = || {
@@ -475,8 +482,7 @@ impl Reserve for PoolReserve {
 
 /// Insert pressure from the file counts of each table, read again before each commit to it.
 struct FilePressure {
-    sessions: Arc<OnceLock<SessionManager>>,
-    file_counts: Option<Arc<FileCounts>>,
+    sessions: Arc<OnceLock<Started>>,
     /// The pressure of each table as last read.
     known: Mutex<std::collections::HashMap<Uuid, InsertPressure>>,
 }
@@ -508,7 +514,11 @@ impl Pressure for FilePressure {
 
 impl FilePressure {
     async fn read(&self, table: &TableKey) -> Result<InsertPressure> {
-        let (Some(file_counts), Some(sessions)) = (&self.file_counts, self.sessions.get()) else {
+        let Some(Started {
+            sessions,
+            file_counts,
+        }) = self.sessions.get()
+        else {
             return Ok(InsertPressure::None);
         };
         let ctx = sessions

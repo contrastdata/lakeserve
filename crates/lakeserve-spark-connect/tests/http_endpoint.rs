@@ -128,6 +128,7 @@ async fn a_post_from_another_site_is_refused_and_a_plain_one_runs() {
         queries: Arc::default(),
         password: None,
         inserts: None,
+        maintenance: Default::default(),
     };
     let endpoint = HttpEndpoint {
         listener: http,

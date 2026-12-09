@@ -21,6 +21,8 @@ default = ["mimalloc"]
 
 [dependencies]
 lakeserve-common = { path = "../lakeserve-common" }
+lakeserve-maintenance = { path = "../lakeserve-maintenance" }
+lakeserve-maintenance-service = { path = "../lakeserve-maintenance-service" }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 lakeserve-spark-connect = { path = "../lakeserve-spark-connect" }

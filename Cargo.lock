@@ -4441,6 +4441,8 @@ dependencies = [
  "lakeserve-distributed",
  "lakeserve-execution",
  "lakeserve-iceberg",
+ "lakeserve-maintenance",
+ "lakeserve-maintenance-service",
  "lakeserve-memory",
  "lakeserve-mesh",
  "lakeserve-object-store",
@@ -4502,6 +4504,7 @@ dependencies = [
  "datafusion-expr",
  "lakeserve-common",
  "lakeserve-common-datafusion",
+ "lakeserve-maintenance",
  "lakeserve-source",
  "lazy_static",
  "log",
@@ -4936,6 +4939,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakeserve-maintenance-service"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "datafusion",
+ "futures",
+ "lakeserve-common-datafusion",
+ "lakeserve-iceberg",
+ "lakeserve-maintenance",
+ "lakeserve-plan",
+ "lakeserve-sql-analyzer",
+ "log",
+ "serde",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "lakeserve-memory"
 version = "0.2.1"
 dependencies = [
@@ -5222,6 +5243,7 @@ dependencies = [
  "lakeserve-iceberg",
  "lakeserve-ingest",
  "lakeserve-maintenance",
+ "lakeserve-maintenance-service",
  "lakeserve-memory",
  "lakeserve-plan",
  "lakeserve-session",
@@ -5232,6 +5254,7 @@ dependencies = [
  "libc",
  "log",
  "monostate",
+ "parquet",
  "pbjson",
  "pbjson-build",
  "pbjson-types",

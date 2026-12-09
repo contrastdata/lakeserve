@@ -88,6 +88,7 @@ async fn with_server<F, Fut>(
         queries: Arc::default(),
         password,
         inserts: None,
+        maintenance: Default::default(),
     };
     let test = async move {
         tokio::time::timeout(TIMEOUT, test(address))
@@ -1341,6 +1342,7 @@ where
         queries: Arc::default(),
         password: None,
         inserts: None,
+        maintenance: Default::default(),
     };
     let (server_tx, server_rx) = tokio::sync::oneshot::channel();
     let inner = endpoint(pg_listener, pg);
@@ -3076,6 +3078,7 @@ async fn with_server_admitting<F, Fut>(
         queries: Arc::default(),
         password: None,
         inserts: None,
+        maintenance: Default::default(),
     };
     let test = async move {
         tokio::time::timeout(TIMEOUT, test(address))
@@ -4700,6 +4703,7 @@ fn a_long_join_delays_neither_connections_nor_other_queries_nor_its_cancellation
             queries: Arc::default(),
             password: None,
             inserts: None,
+            maintenance: Default::default(),
         };
         let http = lakeserve_spark_connect::http::HttpEndpoint {
             listener: http_listener,
@@ -4844,6 +4848,7 @@ fn a_stopping_server_closes_its_http_connections() {
                 queries: Arc::default(),
                 password: None,
                 inserts: None,
+                maintenance: Default::default(),
             };
             let http = lakeserve_spark_connect::http::HttpEndpoint {
                 listener: http_listener,
