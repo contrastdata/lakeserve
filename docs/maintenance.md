@@ -77,6 +77,8 @@ When only appends followed complete, compatible statistics, maintenance reads th
 data files and merges their distinct-value, frequent-value and column-group sketches. It scans
 the current snapshot instead if it cannot identify all the added files or reuse every required
 sketch, including after row-level changes or schema changes.
+An append planned before a column group was adopted counts its rows as unreflected if it
+could not update that group's sketch.
 
 ### Compaction
 

@@ -280,7 +280,10 @@ async fn append_delta(
     let complete: HashMap<_, _> = meta
         .statistics
         .iter()
-        .filter(|f| file_unreflected_rows(f) == 0)
+        .filter(|f| {
+            file_unreflected_rows(f) == 0
+                && (groups.is_empty() || file_base_snapshot_id(f) == f.snapshot_id)
+        })
         .map(|f| (f.snapshot_id, f))
         .collect();
     let mut added = HashSet::new();

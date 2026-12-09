@@ -73,6 +73,52 @@ async fn compute_groups(tables: &Tables, groups: &str) -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_append_planned_before_a_group_was_adopted_marks_its_missing_rows() -> Result<()> {
+    let tables = tables(IcebergMetadataCacheOptions::default()).await?;
+    let append = tables
+        .dataframe("INSERT INTO t VALUES (500, 500, 500)", Default::default())
+        .await?
+        .create_physical_plan()
+        .await?;
+    compute_groups(&tables, "'a,b'").await?;
+    datafusion::physical_plan::collect(append, tables.session.task_ctx()).await?;
+    let meta = metadata(&tables, "t")?;
+    let id = current(&meta)?;
+    assert_eq!(groups(&meta), Some(("1,2:100".into(), id)));
+    let file = meta
+        .statistics
+        .iter()
+        .find(|file| file.snapshot_id == id)
+        .ok_or("no statistics")?;
+    assert!(file.blob_metadata.iter().any(|b| {
+        b.properties
+            .get("lakeserve.unreflected-rows")
+            .is_some_and(|n| n == "1")
+    }));
+    tables
+        .sql("ALTER TABLE t SET TBLPROPERTIES ('lakeserve.maintenance.enabled'='true')")
+        .await?;
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(
+            lakeserve_iceberg::catalog_tables::MaintenanceTarget(
+                meta.table_uuid.ok_or("no table UUID")?,
+            ),
+        ));
+    tables
+        .sql("CALL spark_catalog.system.compute_table_stats(table => 't')")
+        .await?;
+    assert_eq!(
+        groups(&metadata(&tables, "t")?),
+        Some(("1,2:101".into(), id))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn column_groups_follow_the_writes_of_a_table() -> Result<()> {
     let tables = tables(IcebergMetadataCacheOptions::default()).await?;
     // Columns taken as independent: 100 * 50 combinations, at most the 1000 rows.
