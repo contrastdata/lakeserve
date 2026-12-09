@@ -733,17 +733,18 @@ async fn required_input_file_metadata_preserves_scans_and_source_refinements() -
             required.schema().as_ref(),
             &source.scan().schema().project(&projection)?
         );
-        // Synthetic constants are non-nullable literals that keep the scan's field metadata.
+        // Synthetic constants have non-nullable literal fields rather than file field IDs.
         let constant_schema = ArrowSchema::new(
             projection
                 .iter()
                 .map(|&index| {
-                    source
-                        .scan()
-                        .schema()
-                        .field(index)
-                        .clone()
-                        .with_nullable(false)
+                    let schema = source.scan().schema();
+                    let field = schema.field(index);
+                    datafusion::arrow::datatypes::Field::new(
+                        field.name(),
+                        field.data_type().clone(),
+                        false,
+                    )
                 })
                 .collect::<Vec<_>>(),
         );

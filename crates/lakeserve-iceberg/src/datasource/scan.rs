@@ -19,7 +19,6 @@ use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::Session;
-use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -1293,19 +1292,19 @@ impl IcebergScan {
             let Some(values) = projection
                 .iter()
                 .map(|index| {
-                    // The scan's rows have the types of its output schema, such as string
-                    // views, which the bounds do not.
-                    let data_type = self.output_schema.field(*index).data_type();
                     let column = &statistics.column_statistics[*index];
                     if column.null_count == Precision::Exact(file.record_count as usize) {
-                        return ScalarValue::try_new_null(data_type).ok();
+                        return ScalarValue::try_new_null(
+                            self.arrow_schema.field(*index).data_type(),
+                        )
+                        .ok();
                     }
                     if column.null_count == Precision::Exact(0)
                         && let (Precision::Exact(lower), Precision::Exact(upper)) =
                             (&column.min_value, &column.max_value)
                         && lower == upper
                     {
-                        return lower.cast_to(data_type).ok();
+                        return Some(lower.clone());
                     }
                     None
                 })
@@ -1400,14 +1399,10 @@ impl IcebergScan {
             .iter()
             .zip(values)
             .map(|(index, value)| {
-                let field = self.output_schema.field(*index);
-                let literal: Arc<dyn PhysicalExpr> = Arc::new(
-                    datafusion::physical_expr::expressions::Literal::new_with_metadata(
-                        value,
-                        Some(FieldMetadata::from(field)),
-                    ),
-                );
-                (literal, field.name().clone())
+                (
+                    datafusion::physical_expr::expressions::lit(value),
+                    self.arrow_schema.field(*index).name().clone(),
+                )
             })
             .collect::<Vec<_>>();
         Ok(Arc::new(ProjectionExec::try_new(expressions, source)?))
@@ -1435,13 +1430,11 @@ impl IcebergScan {
                 .iter()
                 .zip(&arrays)
                 .map(|(index, array)| {
-                    let field = self.output_schema.field(*index);
                     Field::new(
-                        field.name(),
+                        self.arrow_schema.field(*index).name(),
                         array.data_type().clone(),
                         array.null_count() > 0,
                     )
-                    .with_metadata(field.metadata().clone())
                 })
                 .collect::<Vec<_>>(),
         ));

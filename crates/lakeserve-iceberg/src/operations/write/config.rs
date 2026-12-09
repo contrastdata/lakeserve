@@ -45,7 +45,4 @@ pub struct WriterConfig {
     /// in which one holds so few distinct values that its filter would rule little out is written
     /// without it (see `ArrowParquetWriter::with_default_bloom_filter_columns`).
     pub default_bloom_filter_columns: Arc<[String]>,
-    /// The most rows the writer writes, when its input tells: no row group holds more distinct
-    /// values, which bounds the Bloom filters a row group starts with.
-    pub max_rows: Option<u64>,
 }

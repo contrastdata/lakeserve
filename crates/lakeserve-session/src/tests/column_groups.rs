@@ -7,9 +7,8 @@ use datafusion::common::stats::Precision;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_iceberg::spec::TableMetadata;
 
-use super::local_drop::local;
 use super::statistics_on_write::{estimated_rows, metadata};
-use super::tables::{Result, Tables, rows_of};
+use super::tables::{Result, Tables};
 
 /// The groups of columns, as `fields:ndv`, that the statistics of the current snapshot, or of
 /// its nearest ancestor with statistics, count, and the snapshot they are of.
@@ -452,61 +451,5 @@ async fn writes_without_statistics_sketch_no_groups() -> Result<()> {
     let appended = metadata(&tables, "t")?;
     assert_ne!(current(&appended)?, computed);
     assert_eq!(groups(&appended), Some(("1,2:100".to_string(), computed)));
-    Ok(())
-}
-
-#[tokio::test]
-async fn statistics_are_computed_of_files_that_hold_one_value_in_each_column() -> Result<()> {
-    // A scan of such files without deletes is answered from their metadata, and the
-    // procedure's aggregate reads it without a projection in between: the rows must have the
-    // fields of the scan's schema, also when a session reads strings as views, as a server's do.
-    for string_views in [false, true] {
-        let tables = local().await?;
-        tables
-            .session
-            .state_ref()
-            .write()
-            .config_mut()
-            .options_mut()
-            .execution
-            .parquet
-            .schema_force_view_types = string_views;
-        tables
-            .sql("CREATE TABLE t (id BIGINT, p STRING, v BIGINT) USING iceberg PARTITIONED BY (p)")
-            .await?;
-        tables
-            .sql("INSERT INTO t VALUES (1, 'a', NULL), (2, 'b', 7)")
-            .await?;
-        tables.sql("INSERT INTO t VALUES (3, 'a', 7)").await?;
-        tables
-            .sql("CALL spark_catalog.system.compute_table_stats(table => 't')")
-            .await?;
-        let metadata = metadata(&tables, "default/t")?;
-        let snapshot = current(&metadata)?;
-        let file = metadata
-            .statistics
-            .iter()
-            .find(|file| file.snapshot_id == snapshot)
-            .ok_or("no statistics of the current snapshot")?;
-        let mut counts = file
-            .blob_metadata
-            .iter()
-            .filter_map(|blob| Some((blob.fields.clone(), blob.properties.get("ndv")?.clone())))
-            .collect::<Vec<_>>();
-        counts.sort();
-        let ndv = |count: &str| count.to_string();
-        assert_eq!(
-            counts,
-            [
-                (vec![1], ndv("3")),
-                (vec![2], ndv("2")),
-                (vec![3], ndv("1"))
-            ]
-        );
-        assert_eq!(
-            rows_of(&tables.sql("SELECT id, p, v FROM t ORDER BY id").await?)?,
-            ["1|a|", "2|b|7", "3|a|7"]
-        );
-    }
     Ok(())
 }

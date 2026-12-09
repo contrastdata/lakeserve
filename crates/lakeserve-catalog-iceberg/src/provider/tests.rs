@@ -185,42 +185,6 @@ fn simple_create_table_options() -> CreateTableOptions {
     }
 }
 
-#[test]
-fn a_variant_column_is_created_as_iceberg_variant() -> CatalogResult<()> {
-    // As the plan resolves VARIANT: a struct of the value and the marked metadata.
-    let variant = DataType::Struct(
-        vec![
-            Field::new("value", DataType::Binary, false),
-            lakeserve_common_datafusion::variant::variant_metadata_field(DataType::Binary, false),
-        ]
-        .into(),
-    );
-    let columns = [("id", DataType::Int64), ("v", variant)].map(|(name, data_type)| {
-        CreateTableColumnOptions {
-            name: name.to_string(),
-            data_type,
-            nullable: true,
-            comment: None,
-            default: None,
-            generated_always_as: None,
-            identity: None,
-        }
-    });
-    let fields = columns_to_nested_fields(&columns, FormatVersion::V3)?;
-    let types = fields
-        .iter()
-        .map(|field| field.field_type.as_ref().clone())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        types,
-        [
-            Type::Primitive(lakeserve_iceberg::PrimitiveType::Long),
-            Type::Primitive(lakeserve_iceberg::PrimitiveType::Variant),
-        ]
-    );
-    Ok(())
-}
-
 fn create_table_response_with_access_session_hints() -> serde_json::Value {
     serde_json::json!({
         "metadata-location": "s3://bucket/table/metadata/v1.metadata.json",

@@ -15,14 +15,11 @@ use crate::lake_source::{
     catalog_managed_iceberg_from_properties, metadata_location_from_properties,
     resolve_iceberg_metadata_location,
 };
-use crate::operations::commit_retry::commit_turn;
 use crate::operations::metadata_commit::{
     MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
     apply_snapshot_updates, delete_removed_metadata_files,
 };
-use crate::operations::purge::is_not_found;
 use crate::spec::TableMetadata;
-use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
     metadata_location_to_object_path_string,
@@ -81,7 +78,6 @@ where
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
 
     for attempt in 1..=MAX_PROCEDURE_COMMIT_RETRIES {
-        let _turn = commit_turn(ctx.session_config(), table_url.as_str()).await;
         let catalog_info = match catalog_table.as_ref() {
             Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
             None => CatalogTableInfo::default(),
@@ -102,19 +98,7 @@ where
             Some(location) => metadata_location_to_object_path_string(location)?,
             None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
         };
-        let bytes = match load_metadata_file_bytes(&object_store, &metadata_file).await {
-            Ok(bytes) => bytes,
-            // Later commits replaced the version found and their clean-up deleted its file.
-            Err(error) if is_not_found(&error) && attempt < MAX_PROCEDURE_COMMIT_RETRIES => {
-                continue;
-            }
-            Err(error) if is_not_found(&error) => {
-                return Err(metadata_file_gone(
-                    metadata_location.as_deref().unwrap_or(&metadata_file),
-                ));
-            }
-            Err(error) => return Err(error),
-        };
+        let bytes = load_metadata_file_bytes(&object_store, &metadata_file).await?;
         let base = TableMetadata::from_json(&bytes).map_err(external_error)?;
         let prepared = prepare(base.clone()).await?;
         if !prepared.changed {

@@ -147,17 +147,10 @@ async fn write_ids(
     let store = pages
         .clone()
         .map(|pages| Arc::new(pages) as Arc<dyn PageStoreFactory>);
-    let mut writer = ArrowParquetWriter::try_new_with_pages(
-        &schema,
-        properties,
-        Vec::new(),
-        store,
-        None,
-        false,
-        None,
-    )
-    .unwrap()
-    .with_encoders(encoders);
+    let mut writer =
+        ArrowParquetWriter::try_new_with_pages(&schema, properties, Vec::new(), store, None, false)
+            .unwrap()
+            .with_encoders(encoders);
     for start in (0..rows).step_by(1000) {
         let ids = Int64Array::from_iter_values(start..(start + 1000).min(rows));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids)]).unwrap();
@@ -314,7 +307,6 @@ async fn integer_columns_are_encoded_as_their_first_batch_suits() {
         None,
         Some(&batch),
         false,
-        None,
     )
     .unwrap();
     writer.write_batch(&batch).await.unwrap();
@@ -616,47 +608,4 @@ fn variant_annotations_follow_field_ids_through_nested_types() -> Result<(), Str
         assert_eq!(roots[4].get_basic_info().logical_type_ref(), None);
     }
     Ok(())
-}
-
-#[tokio::test]
-#[expect(clippy::unwrap_used)]
-async fn a_row_group_holds_what_it_allocates_before_its_first_row() {
-    use datafusion::arrow::array::Int64Array;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
-            PARQUET_FIELD_ID_META_KEY.to_string(),
-            "1".to_string(),
-        )])),
-    ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(Int64Array::from_iter_values(0..10))],
-    )
-    .unwrap();
-    let properties = WriterProperties::builder()
-        .set_bloom_filter_enabled(true)
-        .set_bloom_filter_max_ndv(1 << 20)
-        .build();
-    for max_rows in [None, Some(750)] {
-        let mut writer = ArrowParquetWriter::try_new_with_pages(
-            &schema,
-            properties.clone(),
-            Vec::new(),
-            None,
-            None,
-            false,
-            max_rows,
-        )
-        .unwrap();
-        writer.write_batch(&batch).await.unwrap();
-        let (fixed, held) = (writer.row_group_fixed_bytes(), writer.memory_size());
-        assert!(
-            fixed <= held && held < fixed + (16 << 10),
-            "{max_rows:?}: {fixed} {held}"
-        );
-        match max_rows {
-            None => assert!(fixed > 1 << 20, "{fixed}"),
-            Some(_) => assert!(fixed < 128 << 10, "{fixed}"),
-        }
-    }
 }

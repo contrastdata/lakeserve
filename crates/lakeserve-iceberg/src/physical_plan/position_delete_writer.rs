@@ -513,7 +513,6 @@ impl PositionDeleteFiles<'_> {
                 Some(Arc::new(pages.clone())),
                 Some(&batch),
                 false,
-                None,
             )
             .map_err(DataFusionError::Execution)?;
             self.writer = Some((writer, path, pages));

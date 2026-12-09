@@ -583,8 +583,7 @@ async fn sorted_insert_ranges_over_every_writer() -> Result<()> {
     Ok(())
 }
 
-/// A sorted insert whose input cannot be sampled, large enough for every writer, is still sorted
-/// by each writer.
+/// A sorted insert whose input cannot be sampled is still sorted by each writer.
 #[tokio::test]
 async fn sorted_insert_without_sample_sorts_locally() -> Result<()> {
     use datafusion::datasource::memory::MemorySourceConfig;
@@ -594,13 +593,12 @@ async fn sorted_insert_without_sample_sorts_locally() -> Result<()> {
         .table(PartitionSpec::unpartitioned_spec(), true, "2")
         .await;
     let schema = Fixture::schema();
-    let wide = "b".repeat(64 << 20);
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
             Arc::new(Int64Array::from(vec![1, 2])),
             Arc::new(Date32Array::from(vec![19_000, 19_001])),
-            Arc::new(StringArray::from(vec!["a", wide.as_str()])),
+            Arc::new(StringArray::from(vec!["a", "b"])),
         ],
     )?;
     let input =
@@ -614,85 +612,6 @@ async fn sorted_insert_without_sample_sorts_locally() -> Result<()> {
                 ExplicitRepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=2
                   DataSourceExec: partitions=2, partition_sizes=[1, 1]
     ");
-    Ok(())
-}
-
-/// A sorted insert of rows in memory that fits one file is sorted on every core and merged in
-/// order into one writer, which writes one file per partition.
-#[tokio::test]
-async fn sorted_insert_for_one_writer_sorts_in_parallel() -> Result<()> {
-    use datafusion::datasource::memory::MemorySourceConfig;
-
-    let fixture = Fixture::new();
-    let (spec, partition_columns) = by_day();
-    let mut metadata = fixture.table(spec, true, "2").await;
-    metadata.properties.insert(
-        "write.target-file-size-bytes".to_string(),
-        (512 << 20).to_string(),
-    );
-    let schema = Fixture::schema();
-    let wide = "x".repeat(1 << 20);
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from_iter_values(0..10)),
-            Arc::new(Date32Array::from(vec![19_000; 10])),
-            Arc::new(StringArray::from(vec![wide.as_str(); 10])),
-        ],
-    )?;
-    let input = MemorySourceConfig::try_new_exec(
-        &[vec![batch.clone(), batch.clone()], vec![batch]],
-        schema,
-        None,
-    )?;
-    let plan = fixture.insert(input, &metadata, partition_columns).await;
-    let lines: Vec<&str> = plan.lines().map(str::trim).collect();
-    assert!(
-        lines[1].starts_with("IcebergWriterExec(table_path=file:///warehouse/db/t/, writers=1"),
-        "{plan}"
-    );
-    assert!(lines[2].starts_with("SortPreservingMergeExec"), "{plan}");
-    assert!(lines[3].starts_with("SortExec"), "{plan}");
-    assert!(lines[3].ends_with("preserve_partitioning=[true]"), "{plan}");
-    assert!(lines[4].contains("RoundRobinBatch(4)"), "{plan}");
-    assert_eq!(plan.matches("SortExec").count(), 1, "{plan}");
-    Ok(())
-}
-
-/// Rows decoded from an IPC stream share its buffers. A write of them is sized by what their
-/// rows take, not by the shared buffers counted once for every column.
-#[tokio::test]
-async fn rows_decoded_from_ipc_are_sized_by_their_rows() -> Result<()> {
-    use datafusion::arrow::ipc::reader::StreamReader;
-    use datafusion::arrow::ipc::writer::StreamWriter;
-    use datafusion::datasource::memory::MemorySourceConfig;
-
-    let fixture = Fixture::new();
-    let mut metadata = fixture
-        .table(PartitionSpec::unpartitioned_spec(), true, "2")
-        .await;
-    metadata.properties.insert(
-        "write.target-file-size-bytes".to_string(),
-        (4 << 20).to_string(),
-    );
-    let schema = Fixture::schema();
-    let wide = "x".repeat(1 << 20);
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from_iter_values(0..10)),
-            Arc::new(Date32Array::from(vec![19_000; 10])),
-            Arc::new(StringArray::from(vec![wide.as_str(); 10])),
-        ],
-    )?;
-    let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
-    writer.write(&batch)?;
-    let encoded = writer.into_inner()?;
-    let decoded = StreamReader::try_new(encoded.as_slice(), None)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let input = MemorySourceConfig::try_new_exec(&[decoded], schema, None)?;
-    let plan = fixture.insert(input, &metadata, vec![]).await;
-    assert!(plan.contains("writers=1,"), "{plan}");
     Ok(())
 }
 

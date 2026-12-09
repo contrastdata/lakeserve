@@ -21,7 +21,6 @@ use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
@@ -60,15 +59,6 @@ use crate::utils::external_error;
 /// Sorted and clustered writes above this many bytes per core use every core, since sorting
 /// and splitting run once per writer.
 const PARALLEL_WRITE_BYTES_PER_CORE: u64 = 64 * 1024 * 1024;
-
-/// A sorted write of rows in memory, as a buffered ingest publication, takes one writer for this
-/// many bytes: one writer sorts and encodes some 30 MB of wide rows a second, so that a full
-/// publication needs every core to keep up, while a small one makes one file.
-const MEMORY_WRITE_BYTES_PER_WRITER: u64 = 4 * 1024 * 1024;
-
-/// A sorted write to one writer of at least this many bytes sorts its rows on every core and
-/// merges them in order for the writer, rather than sorting them all under the writer on one.
-const PARALLEL_SORT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// An insert of at least this many partitions per writer hashes its rows by partition, which
 /// keeps every writer busy; with fewer, a hash leaves writers idle or unevenly loaded.
@@ -193,17 +183,7 @@ pub async fn plan_write_exchange(
     let distributes = !matches!(requirements.distribution, WriteDistribution::Unspecified)
         || !requirements.ordering.is_empty();
     let bytes = write_bytes(input.as_ref(), writer.compression());
-    let writers = match memory_scan_bytes(input.as_ref()) {
-        // Rows in memory cannot be sampled for ranges; each writer sorts what it gets.
-        Some(_) if distributes && writer.row_level_mode().is_none() => {
-            bytes.map_or(cores, |bytes| {
-                usize::try_from(bytes / MEMORY_WRITE_BYTES_PER_WRITER)
-                    .unwrap_or(usize::MAX)
-                    .clamp(1, cores)
-            })
-        }
-        _ => writer_count(bytes, writer.target_file_size(), cores, distributes),
-    };
+    let writers = writer_count(bytes, writer.target_file_size(), cores, distributes);
     if writers > 1
         && !distributes
         && writer.row_level_mode().is_none()
@@ -225,13 +205,6 @@ pub async fn plan_write_exchange(
     if writers == 1 {
         // One partition satisfies every distribution; the exchange keeps it one when the
         // optimizer splits the scans below.
-        if cores > 1
-            && writer.ordering().is_some()
-            && writer.row_level_mode().is_none()
-            && bytes.is_some_and(|bytes| bytes >= PARALLEL_SORT_BYTES)
-        {
-            return Ok(Arc::new(sorted_in_parallel(writer, cores)?));
-        }
         let input = Arc::new(ExplicitRepartitionExec::new(
             input,
             Partitioning::UnknownPartitioning(1),
@@ -415,32 +388,6 @@ fn time_span(min: &ScalarValue, max: &ScalarValue, transform: &Transform) -> Opt
     u64::try_from(span).ok().map(|span| span + 1)
 }
 
-/// `writer` as the one writer of its rows, which are sorted on `partitions` partitions at once
-/// and merged in order for it: the rows reach it as sorted as one sort would leave them, while
-/// the sorting runs on every core and each sort holds a share of the rows. Fewer input partitions
-/// are spread first, except file scans, which the optimizer splits itself. The writer asks for
-/// one input partition in its order, which the optimizer gives it as sorts of every partition
-/// under a merge that keeps their order.
-pub(crate) fn sorted_in_parallel(
-    writer: IcebergWriterExec,
-    partitions: usize,
-) -> Result<IcebergWriterExec> {
-    let input = Arc::clone(writer.input());
-    let input = if input.output_partitioning().partition_count() < partitions
-        && file_scan_bytes(input.as_ref()).is_none()
-    {
-        Arc::new(ExplicitRepartitionExec::new(
-            input,
-            Partitioning::RoundRobinBatch(partitions),
-        ))
-    } else {
-        input
-    };
-    writer
-        .with_distribution(WriteDistribution::Single)?
-        .with_input(input)
-}
-
 /// Coalesces more input partitions than writers, and spreads fewer, except over file scans,
 /// which the optimizer splits into as many partitions as there are cores, and which are
 /// coalesced into the writers once split, so that each writer's files reach the target size.
@@ -459,9 +406,7 @@ fn unspecified_exchange(input: Arc<dyn ExecutionPlan>, writers: usize) -> Arc<dy
 /// The bytes a write of `input` writes: those of its files on disk for a file scan, otherwise its
 /// decoded bytes compressed as the codec is expected to.
 fn write_bytes(input: &dyn ExecutionPlan, codec: Compression) -> Option<u64> {
-    file_scan_bytes(input)
-        .or_else(|| memory_scan_bytes(input).map(|bytes| compressed(bytes, codec)))
-        .or_else(|| decoded_bytes(input, codec))
+    file_scan_bytes(input).or_else(|| decoded_bytes(input, codec))
 }
 
 /// The number of writers for a write of `bytes`: its bytes over the target file size, at most
@@ -504,60 +449,12 @@ fn decoded_bytes(input: &dyn ExecutionPlan, codec: Compression) -> Option<u64> {
             rows.saturating_mul(width)
         }
     };
-    Some(compressed(bytes as u64, codec))
-}
-
-/// `bytes` of decoded rows compressed by the ratio Iceberg expects of the codec.
-fn compressed(bytes: u64, codec: Compression) -> u64 {
     let ratio = match codec {
         Compression::ZSTD(_) | Compression::GZIP(_) => 4.0,
         Compression::SNAPPY | Compression::LZ4 | Compression::LZ4_RAW => 3.0,
         _ => 2.0,
     };
-    (bytes as f64 / ratio) as u64
-}
-
-/// The decoded bytes of the rows `input` reads from memory, if it only reads, filters, projects
-/// and unions batches in memory: what each column's rows take of its buffers. Batches decoded
-/// from one IPC stream share its buffers, which their statistics count whole for every column
-/// of every batch.
-fn memory_scan_bytes(input: &dyn ExecutionPlan) -> Option<u64> {
-    if let Some(memory) = input
-        .downcast_ref::<DataSourceExec>()
-        .and_then(|exec| exec.data_source().downcast_ref::<MemorySourceConfig>())
-    {
-        let projection = memory.projection().clone();
-        let bytes = memory
-            .partitions()
-            .iter()
-            .flatten()
-            .flat_map(|batch| {
-                let columns = batch.columns();
-                match &projection {
-                    Some(indices) => indices
-                        .iter()
-                        .filter_map(|index| columns.get(*index))
-                        .collect::<Vec<_>>(),
-                    None => columns.iter().collect(),
-                }
-            })
-            .map(|column| {
-                column
-                    .to_data()
-                    .get_slice_memory_size()
-                    .unwrap_or_else(|_| column.get_array_memory_size()) as u64
-            })
-            .sum();
-        return Some(bytes);
-    }
-    if !passes_scans_through(input) {
-        return None;
-    }
-    input
-        .children()
-        .into_iter()
-        .map(|child| memory_scan_bytes(child.as_ref()))
-        .sum()
+    Some((bytes as f64 / ratio) as u64)
 }
 
 /// The bytes a value of `data_type` takes decoded, on average for variable widths.

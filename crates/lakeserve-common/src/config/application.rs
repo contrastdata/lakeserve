@@ -811,7 +811,7 @@ pub struct IcebergConfig {
     pub manifest_prefetch_on_refresh: bool,
     pub statistics_on_write: bool,
     pub statistics_max_column_groups: usize,
-    pub metadata_cache: IcebergMetadataCacheConfig,
+    pub metadata_cache: IcebergEntryCacheConfig,
     pub snapshot_cache: IcebergEntryCacheConfig,
     pub manifest_cache: IcebergSizedCacheConfig,
     pub position_delete_cache: IcebergSizedCacheConfig,
@@ -836,19 +836,6 @@ impl IcebergStorageCredentialsConfig {
             .map(str::to_string)
             .collect()
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IcebergMetadataCacheConfig {
-    pub max_entries: u64,
-    pub max_idle_secs: u64,
-    /// The most bytes of decoded table metadata files: unset for a share of the server's memory.
-    #[serde(
-        serialize_with = "serialize_non_zero",
-        deserialize_with = "deserialize_non_zero"
-    )]
-    pub size_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

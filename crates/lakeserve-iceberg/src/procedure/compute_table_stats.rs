@@ -51,7 +51,7 @@ use crate::operations::statistics_file::{
     statistics_file,
 };
 use crate::spec::catalog::TableUpdate;
-use crate::spec::{BlobMetadata, PrimitiveType, Snapshot, StatisticsFile, TableMetadata, Type};
+use crate::spec::{BlobMetadata, Snapshot, StatisticsFile, TableMetadata};
 use crate::utils::external_error;
 
 /// What the procedure's input computes and the procedure commits.
@@ -371,7 +371,7 @@ fn columns(
     match requested {
         None => Ok(fields
             .iter()
-            .filter(|field| sketched(&field.field_type))
+            .filter(|field| field.field_type.is_primitive())
             .map(|field| (field.id, field.name.clone()))
             .collect()),
         Some(names) => names
@@ -382,7 +382,7 @@ fn columns(
                         .iter()
                         .find(|field| field.name.eq_ignore_ascii_case(&name))
                 }) {
-                    Some(field) if sketched(&field.field_type) => {
+                    Some(field) if field.field_type.is_primitive() => {
                         Ok((field.id, field.name.clone()))
                     }
                     Some(_) => plan_err!("Can't compute statistics of non-primitive column {name}"),
@@ -391,11 +391,6 @@ fn columns(
             })
             .collect(),
     }
-}
-
-/// Whether a column of `field_type` is sketched: a primitive, which Iceberg's variant is not.
-fn sketched(field_type: &Type) -> bool {
-    field_type.is_primitive() && !matches!(field_type, Type::Primitive(PrimitiveType::Variant))
 }
 
 /// The columns that a computation of only `computed` keeps from the statistics `snapshot` uses,
@@ -711,7 +706,6 @@ pub(crate) async fn commit_table_stats(
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::spec::NestedField;
 
     /// Snapshots 1 <- 2 <- 3 <- 4 <- 5: statistics computed of 1, merged by the append 2, computed
     /// of the overwrite 3, merged by the append 4; 5 has none.
@@ -780,34 +774,6 @@ mod tests {
         );
         // Of snapshot 4: nothing after it has statistics.
         assert!(superseded_statistics(&metadata, 4).is_empty());
-    }
-
-    #[test]
-    fn variant_columns_are_not_sketched() {
-        let mut metadata = metadata();
-        metadata.schemas = vec![
-            crate::spec::Schema::builder()
-                .with_schema_id(0)
-                .with_fields([
-                    Arc::new(NestedField::optional(
-                        1,
-                        "id",
-                        Type::Primitive(PrimitiveType::Long),
-                    )),
-                    Arc::new(NestedField::optional(
-                        2,
-                        "payload",
-                        Type::Primitive(PrimitiveType::Variant),
-                    )),
-                ])
-                .build()
-                .unwrap(),
-        ];
-        assert_eq!(
-            columns(&metadata, Some(0), None).unwrap(),
-            vec![(1, "id".to_string())]
-        );
-        assert!(columns(&metadata, Some(0), Some(vec!["payload".to_string()])).is_err());
     }
 
     #[test]

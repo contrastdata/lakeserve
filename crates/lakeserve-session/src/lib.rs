@@ -45,13 +45,11 @@ mod tests {
     mod insert_partition;
     mod local_drop;
     mod merge_on_read;
-    mod metadata_cleanup;
     mod reuse;
     mod statistics_on_write;
     mod storage_credentials;
     mod tables;
     mod time_travel;
-    mod variant_writes;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())

@@ -2,13 +2,9 @@
 //! with jitter, as Iceberg's `Tasks` retries a commit.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
 use std::time::Duration;
 
-use datafusion::prelude::SessionConfig;
 use rand::{RngExt, rng};
-use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
 const NUM_RETRIES: &str = "commit.retry.num-retries";
@@ -116,43 +112,6 @@ impl CommitAttempts {
     }
 }
 
-/// The turns of commit attempts, of which tables share a fixed number.
-const COMMIT_TURNS: usize = 64;
-
-/// The turns of a server's commit attempts, which its sessions share on their configurations:
-/// the attempts of the server to one table are made one at a time. Attempts that race make all
-/// but one of them read and validate again, and an attempt that takes longer than the appends
-/// between others, as a rewrite that validates what was committed since it started does, would
-/// lose every race.
-pub struct CommitTurns {
-    turns: Vec<Arc<Mutex<()>>>,
-}
-
-impl Default for CommitTurns {
-    fn default() -> Self {
-        Self {
-            turns: (0..COMMIT_TURNS).map(|_| Arc::default()).collect(),
-        }
-    }
-}
-
-impl CommitTurns {
-    /// Waits for the turn of a commit attempt to the table at `location`.
-    pub async fn turn(&self, location: &str) -> OwnedMutexGuard<()> {
-        let mut hasher = DefaultHasher::new();
-        location.hash(&mut hasher);
-        let turn = usize::try_from(hasher.finish() % self.turns.len() as u64).unwrap_or_default();
-        Arc::clone(&self.turns[turn]).lock_owned().await
-    }
-}
-
-/// Waits for the turn of a commit attempt to the table at `location` among the attempts of the
-/// sessions that share the turns of `config`; a session without them takes no turns.
-pub async fn commit_turn(config: &SessionConfig, location: &str) -> Option<OwnedMutexGuard<()>> {
-    let turns = config.get_extension::<CommitTurns>()?;
-    Some(turns.turn(location).await)
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
@@ -200,26 +159,6 @@ mod tests {
         assert!(!attempts.retry().await);
         assert_eq!(before.elapsed(), Duration::ZERO);
         assert_eq!(attempts.failed(), 5);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn attempts_to_one_table_take_turns() {
-        let config = SessionConfig::new().with_extension(Arc::new(CommitTurns::default()));
-        let first = commit_turn(&config, "s3://bucket/turns/t").await;
-        assert!(first.is_some());
-        let second = tokio::spawn(async move {
-            let _turn = commit_turn(&config, "s3://bucket/turns/t").await;
-            Instant::now()
-        });
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let released = Instant::now();
-        drop(first);
-        assert!(second.await.unwrap() >= released);
-        assert!(
-            commit_turn(&SessionConfig::new(), "s3://bucket/turns/t")
-                .await
-                .is_none()
-        );
     }
 
     #[tokio::test(start_paused = true)]

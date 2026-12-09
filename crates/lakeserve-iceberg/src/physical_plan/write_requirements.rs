@@ -115,8 +115,6 @@ pub enum WriteDistribution {
     Clustered(Vec<WriteKey>),
     /// Each writer receives a range of the ordering.
     Ordered(Vec<WriteSortKey>),
-    /// Every row reaches one writer.
-    Single,
 }
 
 /// The distribution and local ordering a write requires, and the writer it uses.
