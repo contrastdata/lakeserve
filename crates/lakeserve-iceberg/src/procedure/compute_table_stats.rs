@@ -126,8 +126,9 @@ pub(super) async fn plan_compute_table_stats(
     let (table, _) =
         load_iceberg_read_table(session, info.clone(), IcebergReadPurpose::DataScan).await?;
     let metadata = table.metadata();
-    let named = optional_i64(invocation, "snapshot_id")?.is_some();
-    let snapshot = match optional_i64(invocation, "snapshot_id")? {
+    let snapshot_id = optional_i64(invocation, "snapshot_id")?;
+    let named = snapshot_id.is_some();
+    let snapshot = match snapshot_id {
         Some(id) => match metadata.snapshots.iter().find(|s| s.snapshot_id() == id) {
             Some(snapshot) => Some(snapshot),
             None => return plan_err!("Snapshot {id} does not exist"),
@@ -155,7 +156,7 @@ pub(super) async fn plan_compute_table_stats(
             snapshot.snapshot_id().to_string(),
         )],
     });
-    let scan = build_iceberg_scan(session, info).await?;
+    let mut scan = build_iceberg_scan(session, info).await?;
     let table_uri = scan.table_uri().to_string();
     let (groups, carried_groups, adopted) = match explicit {
         Some(groups) => (groups, vec![], vec![]),
@@ -176,7 +177,6 @@ pub(super) async fn plan_compute_table_stats(
         .and_then(|rows| rows.parse::<u64>().ok())
         .unwrap_or(0);
     let stride = frequent_items_stride(rows, FREQUENT_ITEMS_SAMPLE);
-    let mut scan = scan;
     let mut incremental = false;
     if session
         .config()
@@ -639,17 +639,17 @@ impl CarriedStatistics {
     }
 }
 
-/// The statistics entries that statistics computed for `snapshot_id` supersede, by snapshot,
-/// with their files: those of the current snapshot and of its ancestors after `snapshot_id` whose
+/// The snapshot IDs whose statistics a computation for `snapshot_id` supersedes:
+/// those of the current snapshot and of its ancestors after `snapshot_id` whose
 /// sketches were last computed in full of `snapshot_id` or an earlier snapshot, as an append
 /// merges into older statistics. Statistics computed in full of a later snapshot, as those of an
 /// overwrite or of another computation, stay.
-fn superseded_statistics(metadata: &TableMetadata, snapshot_id: i64) -> Vec<(i64, String)> {
+fn superseded_statistics(metadata: &TableMetadata, snapshot_id: i64) -> Vec<i64> {
     let parents = metadata
         .snapshots
         .iter()
         .map(|snapshot| (snapshot.snapshot_id(), snapshot.parent_snapshot_id()))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<HashMap<_, _>>();
     // The snapshots from the current one back to `snapshot_id`.
     let mut since = vec![];
     let mut id = metadata
@@ -675,7 +675,7 @@ fn superseded_statistics(metadata: &TableMetadata, snapshot_id: i64) -> Vec<(i64
         .iter()
         .filter(|file| after.contains(&file.snapshot_id))
         .filter(|file| !after.contains(&file_base_snapshot_id(file)))
-        .map(|file| (file.snapshot_id, file.statistics_path.clone()))
+        .map(|file| file.snapshot_id)
         .collect()
 }
 
@@ -821,17 +821,14 @@ pub(crate) async fn commit_table_stats(
                 // The statistics of the snapshots committed since this one merged their rows into
                 // the older statistics this one replaces: they give way to these, which the walk
                 // from those snapshots reaches with their changes unreflected.
-                let superseded = if named {
-                    vec![]
-                } else {
-                    superseded_statistics(&metadata, snapshot_id)
-                };
                 let mut updates = vec![TableUpdate::SetStatistics { statistics }];
-                updates.extend(superseded.iter().map(|(snapshot_id, _)| {
-                    TableUpdate::RemoveStatistics {
-                        snapshot_id: *snapshot_id,
-                    }
-                }));
+                if !named {
+                    updates.extend(
+                        superseded_statistics(&metadata, snapshot_id)
+                            .into_iter()
+                            .map(|snapshot_id| TableUpdate::RemoveStatistics { snapshot_id }),
+                    );
+                }
                 Ok(PreparedSnapshotOperation {
                     requirements: vec![],
                     updates,
@@ -917,10 +914,7 @@ mod tests {
         // Of snapshot 2: the append 4 merged into the overwrite's statistics, which stay.
         assert!(superseded_statistics(&metadata, 2).is_empty());
         // Of snapshot 1: the append 2 merged into snapshot 1's statistics.
-        assert_eq!(
-            superseded_statistics(&metadata, 1),
-            vec![(2, "metadata/2.stats".to_string())]
-        );
+        assert_eq!(superseded_statistics(&metadata, 1), vec![2]);
         // Of snapshot 4: nothing after it has statistics.
         assert!(superseded_statistics(&metadata, 4).is_empty());
     }
