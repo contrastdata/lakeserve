@@ -66,7 +66,6 @@ use crate::physical_plan::write_requirements::{
     WriteDistribution, WriteKey, WriteRequirements, key_exprs, sort_exprs,
 };
 use crate::physical_plan::write_statistics::WriterSketches;
-
 use crate::physical_plan::writer_options::{
     IcebergWriterExecOptions, adaptive_compression, default_bloom_filter_columns,
 };
