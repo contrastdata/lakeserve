@@ -112,6 +112,7 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 - The body on the wire and the body after HTTP gzip decoding must each fit within
   `insert.buffer_size`. For Arrow streams, the same limit applies to the sum of the decoded
   buffers across all record and dictionary batches, including buffers compressed with LZ4 or Zstd.
+  A dictionary delta is charged for the dictionary it rebuilds, not just the new values it sends.
 - The answer comes once the rows are committed: their count, and the snapshot that holds them
   (`null` for a body with no rows).
 

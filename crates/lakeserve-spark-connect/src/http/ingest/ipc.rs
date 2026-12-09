@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::io::Read;
 
@@ -10,6 +11,7 @@ use super::{Refused, bad, too_large};
 pub(super) fn decode_ipc_stream(data: &[u8], limit: usize) -> Result<Vec<RecordBatch>, Refused> {
     let mut stream = data;
     let mut remaining = limit;
+    let mut dictionaries = HashMap::new();
     while !stream.is_empty() {
         let mut prefix = [0; 4];
         stream.read_exact(&mut prefix).map_err(invalid)?;
@@ -26,10 +28,12 @@ pub(super) fn decode_ipc_stream(data: &[u8], limit: usize) -> Result<Vec<RecordB
         let message =
             root_as_message(take(&mut stream, i64::from(metadata_len))?).map_err(invalid)?;
         let body = take(&mut stream, message.bodyLength())?;
+        let dictionary = message.header_as_dictionary_batch();
         if let Some(batch) = message
             .header_as_record_batch()
-            .or_else(|| message.header_as_dictionary_batch()?.data())
+            .or_else(|| dictionary?.data())
         {
+            let before = remaining;
             let compressed = batch.compression().is_some();
             let buffers = batch.buffers().ok_or_else(|| invalid("missing buffers"))?;
             for buffer in buffers {
@@ -51,6 +55,15 @@ pub(super) fn decode_ipc_stream(data: &[u8], limit: usize) -> Result<Vec<RecordB
                 remaining = remaining
                     .checked_sub(size)
                     .ok_or_else(|| too_large(limit))?;
+            }
+            if let Some(dict) = dictionary {
+                let previous = dictionaries.entry(dict.id()).or_default();
+                if dict.isDelta() {
+                    remaining = remaining
+                        .checked_sub(*previous)
+                        .ok_or_else(|| too_large(limit))?;
+                }
+                *previous = before - remaining;
             }
         }
     }

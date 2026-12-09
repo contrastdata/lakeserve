@@ -477,6 +477,40 @@ mod tests {
     }
 
     #[test]
+    fn arrow_buffer_budget_counts_previous_values_copied_by_dictionary_deltas() {
+        use datafusion::arrow::array::StringDictionaryBuilder;
+        use datafusion::arrow::datatypes::Int32Type;
+        use datafusion::arrow::ipc::CompressionType;
+        use datafusion::arrow::ipc::writer::{DictionaryHandling, IpcWriteOptions, StreamWriter};
+
+        let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+        let mut batch = |value: &str| {
+            builder.append_value(value);
+            RecordBatch::try_from_iter([("name", Arc::new(builder.finish_preserve_values()) as _)])
+                .unwrap()
+        };
+        let first = batch(&"x".repeat(8192));
+        let second = batch("y");
+        let options = IpcWriteOptions::default()
+            .with_dictionary_handling(DictionaryHandling::Delta)
+            .try_with_compression(Some(CompressionType::ZSTD))
+            .unwrap();
+        let mut writer =
+            StreamWriter::try_new_with_options(Vec::new(), &first.schema(), options).unwrap();
+        writer.write(&first).unwrap();
+        writer.write(&second).unwrap();
+        let stream = writer.into_inner().unwrap();
+        assert_eq!(
+            ipc::decode_ipc_stream(&stream, 32768).ok().unwrap(),
+            [first, second]
+        );
+        assert!(matches!(
+            ipc::decode_ipc_stream(&stream, 16384),
+            Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
+        ));
+    }
+
+    #[test]
     fn json_rows_decode_as_the_table_s_columns() {
         let schema: SchemaRef = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, true),
