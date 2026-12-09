@@ -2,7 +2,10 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::Utc;
+use educe::Educe;
 use lakeserve_common::storage_credentials::StorageCredentials;
 use serde::{Deserialize, Serialize};
 
@@ -195,7 +198,36 @@ pub struct CapabilityFingerprint(pub String);
 
 pub type IcebergSchemaVersion = (uuid::Uuid, i32);
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+/// The last instant a writer's uploaded files may be submitted for publication (Unix millis).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PublishDeadline(i64);
+
+impl PublishDeadline {
+    pub const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
+    pub fn start() -> Self {
+        Self(Utc::now().timestamp_millis() + Self::MAX_AGE.as_millis() as i64)
+    }
+
+    pub const fn from_unix_millis(millis: i64) -> Self {
+        Self(millis)
+    }
+
+    pub const fn as_unix_millis(self) -> i64 {
+        self.0
+    }
+
+    pub fn check(self) -> datafusion_common::Result<()> {
+        if Utc::now().timestamp_millis() >= self.0 {
+            return datafusion_common::exec_err!("Iceberg publish deadline exceeded");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Eq, Educe, Serialize, Deserialize)]
+#[educe(PartialEq, Hash, PartialOrd)]
 pub struct LakehouseExecutionContext {
     pub catalog_provider_id: CatalogProviderId,
     pub catalog_table: Vec<String>,
@@ -211,6 +243,9 @@ pub struct LakehouseExecutionContext {
     pub capability_fingerprint: CapabilityFingerprint,
     #[serde(skip)]
     pub iceberg_schema_version: Option<IcebergSchemaVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
+    pub publish_deadline: Option<PublishDeadline>,
 }
 
 /// Stable catalog/table binding captured in a logical plan.
@@ -309,6 +344,7 @@ impl LakehouseExecutionContext {
             rest_session: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
             iceberg_schema_version: None,
+            publish_deadline: None,
         }
     }
 
@@ -340,6 +376,33 @@ pub struct AccessSessionKey(pub String);
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_deadline_survives_transport_without_becoming_context_identity() {
+        let mut context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("catalog".into()),
+            vec!["table".into()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: None,
+            },
+            LakehouseOperation::Maintenance,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::PathManaged,
+            ScanAuthority::ClientLakeSource,
+        );
+        let legacy = serde_json::to_value(&context).unwrap();
+        assert!(legacy.get("publish_deadline").is_none());
+        let original: LakehouseExecutionContext = serde_json::from_value(legacy).unwrap();
+        let expired = PublishDeadline::from_unix_millis(0);
+        context.publish_deadline = Some(expired);
+        assert_eq!(context, original);
+        let decoded: LakehouseExecutionContext =
+            serde_json::from_value(serde_json::to_value(&context).unwrap()).unwrap();
+        assert_eq!(decoded.publish_deadline, Some(expired));
+        assert!(expired.check().is_err());
+        assert!(PublishDeadline::start().check().is_ok());
+    }
 
     #[test]
     fn stable_binding_excludes_operation_scoped_sessions() {
