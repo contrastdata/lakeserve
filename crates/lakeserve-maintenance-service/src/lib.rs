@@ -2,7 +2,7 @@
 //! files, delete clean-up, snapshot expiry and statistics upkeep.
 //!
 //! The service learns of changes only by reading table metadata through the catalog. A slow loop
-//! lists the allowed catalogs for tables that set [`MAINTAINED_PROPERTY`]; a fast loop
+//! lists the allowed catalogs for tables that set [`lakeserve_maintenance::MAINTAINED_PROPERTY`]; a fast loop
 //! compares each table's current snapshot with the last one seen, every few seconds for tables
 //! that changed recently and less often for idle ones. It recognises its own commits by the
 //! snapshot IDs that its session planned. For each table it refreshes the
@@ -31,9 +31,7 @@ use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_iceberg::catalog_tables::list_iceberg_tables;
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_iceberg::utils::snapshot_id::GeneratedSnapshotIds;
-use lakeserve_maintenance::{
-    Action, Backlog, LastRuns, MAINTAINED_PROPERTY, Policy, TableFileCounts, plan,
-};
+use lakeserve_maintenance::{Action, Backlog, LastRuns, Policy, TableFileCounts, plan};
 use log::{debug, info, warn};
 use serde::Serialize;
 use tokio::sync::Notify;
@@ -413,17 +411,7 @@ async fn discover(shared: &Shared) {
         match list_iceberg_tables(&ctx, catalog).await {
             Ok(tables) => {
                 listed.insert(catalog.clone());
-                for table in tables {
-                    // A catalog that lists tables without their properties leaves the check to
-                    // the table's metadata.
-                    let maintained = table.properties.is_empty()
-                        || table.properties.iter().any(|(key, value)| {
-                            key == MAINTAINED_PROPERTY && value.trim().eq_ignore_ascii_case("true")
-                        });
-                    if maintained {
-                        found.insert(table.name);
-                    }
-                }
+                found.extend(tables.into_iter().map(|table| table.name));
             }
             Err(error) => warn!("table maintenance cannot list catalog {catalog}: {error}"),
         }
