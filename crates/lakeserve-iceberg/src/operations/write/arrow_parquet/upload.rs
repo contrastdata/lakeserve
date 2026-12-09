@@ -18,7 +18,7 @@ use lakeserve_object_store::cleanup::{self, Cleanups};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 
 use crate::operations::write::uncommitted::UncommittedFiles;
@@ -111,23 +111,32 @@ impl ObjectStore for AbortOnDropStore {
 /// An upload that is aborted once dropped, unless it completed. Its aborts run as the cleanups it
 /// holds, the process's unless a test gives others, which a server that stops waits for.
 #[derive(Debug)]
-struct AbortOnDropUpload(
-    Option<Box<dyn MultipartUpload>>,
-    &'static Cleanups,
-    Arc<dyn ObjectStore>,
-    Path,
-);
+struct AbortOnDropUpload {
+    inner: Option<Box<dyn MultipartUpload>>,
+    cleanups: &'static Cleanups,
+    store: Arc<dyn ObjectStore>,
+    path: Path,
+    completing: bool,
+}
 
 impl AbortOnDropUpload {
     fn new(upload: Box<dyn MultipartUpload>, store: Arc<dyn ObjectStore>, path: Path) -> Self {
-        Self(Some(upload), cleanup::process(), store, path)
+        Self {
+            inner: Some(upload),
+            cleanups: cleanup::process(),
+            store,
+            path,
+            completing: false,
+        }
     }
 
     fn upload(&mut self) -> object_store::Result<&mut Box<dyn MultipartUpload>> {
-        self.0.as_mut().ok_or_else(|| object_store::Error::Generic {
-            store: "Iceberg Parquet upload",
-            source: std::io::Error::other("multipart upload is closed").into(),
-        })
+        self.inner
+            .as_mut()
+            .ok_or_else(|| object_store::Error::Generic {
+                store: "Iceberg Parquet upload",
+                source: std::io::Error::other("multipart upload is closed").into(),
+            })
     }
 }
 
@@ -141,37 +150,57 @@ impl MultipartUpload for AbortOnDropUpload {
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        let mut pending = Self(self.0.take(), self.1, self.2.clone(), self.3.clone());
-        UncommittedFiles::finish_upload(&self.2, &self.3, async move {
-            let result = pending.upload()?.complete().await?;
-            drop(pending.0.take());
-            Ok(result)
-        })
-        .await
+        self.completing = true;
+        let result = self.upload()?.complete().await;
+        self.completing = false;
+        if result.is_ok() {
+            self.inner = None;
+        }
+        result
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
         self.upload()?;
-        let Some(mut upload) = self.0.take() else {
+        let Some(mut upload) = self.inner.take() else {
             return Ok(());
         };
         let aborted = upload.abort().await;
-        self.1.spawn(abort_again(self.1, upload));
+        if self.completing {
+            remove_after_abort(&self.store, &self.path).await;
+        }
+        self.cleanups.spawn(abort_again(self.cleanups, upload));
         aborted
     }
 }
 
 impl Drop for AbortOnDropUpload {
     fn drop(&mut self) {
-        if let Some(mut upload) = self.0.take() {
-            let cleanups = self.1;
+        if let Some(mut upload) = self.inner.take() {
+            let cleanups = self.cleanups;
+            let completion = self
+                .completing
+                .then(|| (Arc::clone(&self.store), self.path.clone()));
             cleanups.spawn(async move {
                 if let Err(error) = upload.abort().await {
                     log::warn!("Failed to abort Iceberg Parquet upload: {error}");
                 }
+                if let Some((store, path)) = completion {
+                    remove_after_abort(&store, &path).await;
+                }
                 abort_again(cleanups, upload).await;
             });
         }
+    }
+}
+
+async fn remove_after_abort(store: &Arc<dyn ObjectStore>, path: &Path) {
+    if !matches!(
+        store.head(path).await,
+        Err(object_store::Error::NotFound { .. })
+    ) {
+        let mut files = UncommittedFiles::default();
+        files.push(store, path.clone());
+        files.delete().await;
     }
 }
 
@@ -291,12 +320,13 @@ mod tests {
         let cleanups: &'static Cleanups = Box::leak(Box::new(Cleanups::new()));
         let aborts = Arc::new(AtomicUsize::new(0));
         let dropped = tokio::time::Instant::now();
-        drop(AbortOnDropUpload(
-            Some(Box::new(Counted(Arc::clone(&aborts)))),
-            cleanups,
+        let mut upload = AbortOnDropUpload::new(
+            Box::new(Counted(Arc::clone(&aborts))),
             Arc::new(object_store::memory::InMemory::new()),
             Path::from("dropped"),
-        ));
+        );
+        upload.cleanups = cleanups;
+        drop(upload);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(aborts.load(Ordering::Relaxed), 1);
         // A part that was in flight lands now; the server stops before the next abort was due.

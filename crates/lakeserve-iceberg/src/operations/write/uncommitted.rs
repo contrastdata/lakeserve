@@ -63,20 +63,6 @@ impl UncommittedFiles {
         .await;
     }
 
-    pub(crate) async fn put(
-        store: &Arc<dyn ObjectStore>,
-        path: &Path,
-        bytes: PutPayload,
-        options: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        let target = Arc::clone(store);
-        let key = path.clone();
-        Self::finish_upload(store, path, async move {
-            target.put_opts(&key, bytes, options).await
-        })
-        .await
-    }
-
     pub(crate) async fn create(
         &mut self,
         store: &Arc<dyn ObjectStore>,
@@ -99,24 +85,30 @@ impl UncommittedFiles {
         result.map(|_| ())
     }
 
-    pub(crate) async fn finish_upload(
+    pub(crate) async fn put(
         store: &Arc<dyn ObjectStore>,
         path: &Path,
-        write: impl Future<Output = object_store::Result<PutResult>> + Send + 'static,
+        bytes: PutPayload,
+        options: PutOptions,
     ) -> object_store::Result<PutResult> {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return write.await;
+            return store.put_opts(path, bytes, options).await;
         };
+        let target = Arc::clone(store);
+        let key = path.clone();
         let mut ownership = Self::default();
         ownership.push(store, path.clone());
         let (sent, received) = tokio::sync::oneshot::channel();
-        cleanup::process().spawn_on(&runtime, async move {
-            let result = write.await;
-            if matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
-                ownership.hand_on();
-            }
-            let _ = sent.send((result, ownership));
-        });
+        cleanup::process().spawn_on(
+            &runtime,
+            lakeserve_memory::Tracked::inheriting(async move {
+                let result = target.put_opts(&key, bytes, options).await;
+                if matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
+                    ownership.hand_on();
+                }
+                let _ = sent.send((result, ownership));
+            }),
+        );
         let (result, mut ownership) =
             received
                 .await
