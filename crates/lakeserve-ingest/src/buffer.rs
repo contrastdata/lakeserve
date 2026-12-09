@@ -1,0 +1,359 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use arrow::array::RecordBatch;
+use tokio::sync::{Notify, oneshot};
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use uuid::Uuid;
+
+use crate::{
+    Append, BufferOptions, Busy, Committed, InsertError, InsertPressure, Pressure, Reserve,
+    TableKey, Work,
+};
+
+/// The rows of inserts, buffered by table and committed together: see the crate's documentation.
+pub struct Buffer<A: Append> {
+    inner: Arc<Inner<A>>,
+}
+
+impl<A: Append> Clone for Buffer<A> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct Inner<A: Append> {
+    append: A,
+    pressure: Box<dyn Pressure>,
+    memory: Box<dyn Reserve>,
+    options: BufferOptions,
+    tables: Mutex<Tables<A>>,
+    /// The bytes of rows buffered over all tables, those of commits in progress included.
+    buffered: AtomicUsize,
+    closing: CancellationToken,
+    tasks: TaskTracker,
+    counters: Counters,
+}
+
+struct Tables<A: Append> {
+    by_uuid: HashMap<Uuid, Arc<Table<A>>>,
+    closed: bool,
+}
+
+/// One table's buffer, kept by the task that commits to it.
+struct Table<A: Append> {
+    key: TableKey,
+    /// What the table's inserts are ranked by among the work of the server's queries.
+    work: Arc<Work>,
+    pending: Mutex<Vec<Statement<A>>>,
+    /// Told when a statement's rows arrive.
+    arrived: Notify,
+}
+
+struct Statement<A: Append> {
+    batches: Vec<RecordBatch>,
+    bytes: usize,
+    answer: oneshot::Sender<Result<i64, Arc<A::Error>>>,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    statements: AtomicU64,
+    rows: AtomicU64,
+    commits: AtomicU64,
+    failed_commits: AtomicU64,
+    refused: AtomicU64,
+    tables: AtomicUsize,
+}
+
+/// What a buffer did since it started, and holds now.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BufferStats {
+    /// Statements whose rows the buffer took.
+    pub statements: u64,
+    /// The rows of those statements.
+    pub rows: u64,
+    /// Commits that succeeded and that failed.
+    pub commits: u64,
+    pub failed_commits: u64,
+    /// Statements refused for want of room or for the backlog of their table.
+    pub refused: u64,
+    /// The bytes of rows buffered now, those of commits in progress included.
+    pub buffered_bytes: usize,
+    /// The tables the buffer keeps now.
+    pub tables: usize,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<A: Append> Buffer<A> {
+    pub fn new(
+        append: A,
+        pressure: Box<dyn Pressure>,
+        memory: Box<dyn Reserve>,
+        options: BufferOptions,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                append,
+                pressure,
+                memory,
+                options,
+                tables: Mutex::new(Tables {
+                    by_uuid: HashMap::new(),
+                    closed: false,
+                }),
+                buffered: AtomicUsize::new(0),
+                closing: CancellationToken::new(),
+                tasks: TaskTracker::new(),
+                counters: Counters::default(),
+            }),
+        }
+    }
+
+    pub fn options(&self) -> &BufferOptions {
+        &self.inner.options
+    }
+
+    /// The identity under which the work of inserts into `table` is ranked: the same for as
+    /// long as the buffer keeps the table, which it does while rows come at least every
+    /// [`BufferOptions::idle`]. `None` once the buffer is closed.
+    pub fn work(&self, table: &TableKey) -> Option<Arc<Work>> {
+        let mut tables = lock(&self.inner.tables);
+        let table = self.inner.table(&mut tables, table)?;
+        Some(Arc::clone(&table.work))
+    }
+
+    /// Buffers `batches`, `rows` rows that fit `table`, and waits for the commit that holds
+    /// them.
+    pub async fn insert(
+        &self,
+        table: &TableKey,
+        batches: Vec<RecordBatch>,
+        rows: u64,
+    ) -> Result<Committed, InsertError<A::Error>> {
+        let inner = &self.inner;
+        if inner.closing.is_cancelled() {
+            return Err(InsertError::Closed);
+        }
+        if let InsertPressure::Reject { retry_after } = inner.pressure.pressure(table).await {
+            inner.counters.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(InsertError::Busy {
+                retry_after,
+                reason: Busy::Backlog,
+            });
+        }
+        let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        if !inner.reserve(bytes) {
+            inner.counters.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(InsertError::Busy {
+                retry_after: inner.options.retry_after,
+                reason: Busy::Memory,
+            });
+        }
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut tables = lock(&inner.tables);
+            let Some(table) = inner.table(&mut tables, table) else {
+                drop(tables);
+                inner.release(bytes);
+                return Err(InsertError::Closed);
+            };
+            lock(&table.pending).push(Statement {
+                batches,
+                bytes,
+                answer,
+            });
+            table.arrived.notify_one();
+        }
+        inner.counters.statements.fetch_add(1, Ordering::Relaxed);
+        inner.counters.rows.fetch_add(rows, Ordering::Relaxed);
+        match answered.await {
+            Ok(Ok(snapshot_id)) => Ok(Committed { snapshot_id }),
+            Ok(Err(e)) => Err(InsertError::Commit(e)),
+            Err(_) => Err(InsertError::Closed),
+        }
+    }
+
+    /// Stops taking rows, commits what is buffered and returns once every statement is answered.
+    pub async fn close(&self) {
+        let inner = &self.inner;
+        {
+            let mut tables = lock(&inner.tables);
+            tables.closed = true;
+            inner.closing.cancel();
+            for table in tables.by_uuid.values() {
+                table.arrived.notify_one();
+            }
+        }
+        inner.tasks.close();
+        inner.tasks.wait().await;
+    }
+
+    pub fn stats(&self) -> BufferStats {
+        let counters = &self.inner.counters;
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        BufferStats {
+            statements: load(&counters.statements),
+            rows: load(&counters.rows),
+            commits: load(&counters.commits),
+            failed_commits: load(&counters.failed_commits),
+            refused: load(&counters.refused),
+            buffered_bytes: self.inner.buffered.load(Ordering::Relaxed),
+            tables: counters.tables.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl<A: Append> Inner<A> {
+    /// The buffer of `key`, kept from now on by a task of its own; `None` once closed.
+    fn table(self: &Arc<Self>, tables: &mut Tables<A>, key: &TableKey) -> Option<Arc<Table<A>>> {
+        if tables.closed {
+            return None;
+        }
+        if let Some(table) = tables.by_uuid.get(&key.uuid) {
+            return Some(Arc::clone(table));
+        }
+        let table = Arc::new(Table {
+            key: key.clone(),
+            work: Arc::new(Work::new()),
+            pending: Mutex::new(Vec::new()),
+            arrived: Notify::new(),
+        });
+        tables.by_uuid.insert(key.uuid, Arc::clone(&table));
+        self.counters
+            .tables
+            .store(tables.by_uuid.len(), Ordering::Relaxed);
+        self.tasks
+            .spawn(Arc::clone(self).commit_loop(Arc::clone(&table)));
+        Some(table)
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        let max = self.options.max_size;
+        let fits = self
+            .buffered
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes).filter(|total| *total <= max)
+            })
+            .is_ok();
+        if fits && !self.memory.try_grow(bytes) {
+            self.buffered.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        fits
+    }
+
+    fn release(&self, bytes: usize) {
+        self.memory.shrink(bytes);
+        self.buffered.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    /// Commits the rows of `table` as they arrive, one commit at a time, until the table has
+    /// been idle for [`BufferOptions::idle`] or the buffer closes with nothing left for it.
+    async fn commit_loop(self: Arc<Self>, table: Arc<Table<A>>) {
+        let mut last_commit: Option<Instant> = None;
+        loop {
+            if !self.wait_for_rows(&table).await {
+                return;
+            }
+            let mut extra = std::time::Duration::ZERO;
+            if !self.closing.is_cancelled() {
+                match self.pressure.pressure(&table.key).await {
+                    InsertPressure::None => {}
+                    InsertPressure::Slow { extra_interval } => extra = extra_interval,
+                    InsertPressure::Reject { retry_after } => extra = retry_after,
+                }
+            }
+            if let Some(last) = last_commit {
+                let due = last + self.options.interval + extra;
+                while Instant::now() < due
+                    && !self.closing.is_cancelled()
+                    && self.waiting_bytes(&table) < self.options.commit_size
+                {
+                    tokio::select! {
+                        () = sleep_until(due) => {}
+                        () = table.arrived.notified() => {}
+                        () = self.closing.cancelled() => {}
+                    }
+                }
+            }
+            let statements = std::mem::take(&mut *lock(&table.pending));
+            if statements.is_empty() {
+                continue;
+            }
+            self.commit(&table, statements).await;
+            last_commit = Some(Instant::now());
+        }
+    }
+
+    fn waiting_bytes(&self, table: &Table<A>) -> usize {
+        lock(&table.pending).iter().map(|s| s.bytes).sum()
+    }
+
+    /// Waits until `table` has rows: false once it is to stop, having been idle or with the
+    /// buffer closed, and the buffer no longer keeps it.
+    async fn wait_for_rows(&self, table: &Arc<Table<A>>) -> bool {
+        loop {
+            if !lock(&table.pending).is_empty() {
+                return true;
+            }
+            let idle = self.closing.is_cancelled()
+                || timeout(self.options.idle, async {
+                    tokio::select! {
+                        () = table.arrived.notified() => {}
+                        () = self.closing.cancelled() => {}
+                    }
+                })
+                .await
+                .is_err();
+            if idle {
+                let mut tables = lock(&self.tables);
+                if lock(&table.pending).is_empty() {
+                    tables.by_uuid.remove(&table.key.uuid);
+                    self.counters
+                        .tables
+                        .store(tables.by_uuid.len(), Ordering::Relaxed);
+                    return false;
+                }
+            }
+        }
+    }
+
+    async fn commit(&self, table: &Table<A>, statements: Vec<Statement<A>>) {
+        let bytes: usize = statements.iter().map(|s| s.bytes).sum();
+        let mut batches = Vec::new();
+        let mut answers = Vec::with_capacity(statements.len());
+        for statement in statements {
+            batches.extend(statement.batches);
+            answers.push(statement.answer);
+        }
+        let result = self
+            .append
+            .append(&table.key, &table.work, batches)
+            .await
+            .map_err(Arc::new);
+        self.release(bytes);
+        match &result {
+            Ok(_) => self.counters.commits.fetch_add(1, Ordering::Relaxed),
+            Err(e) => {
+                log::warn!(
+                    "a commit of {} buffered inserts into {} failed: {e}",
+                    answers.len(),
+                    table.key
+                );
+                self.counters.failed_commits.fetch_add(1, Ordering::Relaxed)
+            }
+        };
+        for answer in answers {
+            let _ = answer.send(result.clone());
+        }
+    }
+}

@@ -22,22 +22,65 @@ pub struct QueryMemory {
     held_when_cancelled: OnceLock<usize>,
     /// What the CPU slots know of the query: see [`slots`](crate::slots).
     slots: Arc<QuerySlots>,
+    /// Whether the query's end is the end of what the slots know of it, as it is unless the
+    /// query is one of long-lived [`Work`].
+    ends_slots: bool,
 }
 
 impl Default for QueryMemory {
     fn default() -> Self {
+        Self::with_slots(Arc::new(QuerySlots::default()), true)
+    }
+}
+
+impl QueryMemory {
+    fn with_slots(slots: Arc<QuerySlots>, ends_slots: bool) -> Self {
         Self {
             allocated: MemoryTracker::default(),
             adopted: AtomicUsize::new(0),
             reserved_peak: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
             held_when_cancelled: OnceLock::new(),
-            slots: Arc::new(QuerySlots::default()),
+            slots,
+            ends_slots,
         }
     }
 }
 
 impl Drop for QueryMemory {
+    fn drop(&mut self) {
+        if self.ends_slots {
+            slots::query_ended(&self.slots);
+        }
+    }
+}
+
+/// Long-lived work that runs as many queries, such as the commits of the rows inserted into one
+/// table: the CPU slots rank its queries as one, by all the time they ran, so that the work's
+/// weight reflects what it has done and steady work does not rank as new work forever. What each
+/// query holds is still its own. The slots forget the work once this is dropped.
+#[derive(Debug, Default)]
+pub struct Work {
+    slots: Arc<QuerySlots>,
+}
+
+impl Work {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The memory of a new query of the work.
+    pub fn query(&self) -> Arc<QueryMemory> {
+        Arc::new(QueryMemory::with_slots(Arc::clone(&self.slots), false))
+    }
+
+    /// The time the work's queries ran on this node.
+    pub fn ran(&self) -> std::time::Duration {
+        self.slots.ran()
+    }
+}
+
+impl Drop for Work {
     fn drop(&mut self) {
         slots::query_ended(&self.slots);
     }
@@ -135,6 +178,19 @@ impl std::error::Error for MemoryExceeded {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_queries_of_work_share_its_slots_and_hold_their_own_memory() {
+        let work = Work::new();
+        let (first, second) = (work.query(), work.query());
+        assert!(Arc::ptr_eq(first.slots(), second.slots()));
+        first.adopt(1 << 20);
+        assert_eq!(second.held(), 0);
+        assert!(first.cancel());
+        assert_eq!(second.check(), Ok(()));
+        drop(first);
+        assert!(Arc::ptr_eq(work.query().slots(), second.slots()));
+    }
 
     #[test]
     fn a_cancelled_query_fails_its_checks_with_what_it_held() {

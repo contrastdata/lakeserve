@@ -4878,6 +4878,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakeserve-ingest"
+version = "0.2.1"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "lakeserve-memory",
+ "log",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "lakeserve-logical-optimizer"
 version = "0.2.1"
 dependencies = [

@@ -55,6 +55,7 @@ pub struct IcebergPlanBuilder {
     dynamic_partition_overwrite: bool,
     staged_table: Option<StagedTable>,
     preserve_input_partitions: bool,
+    expected_table_uuid: Option<uuid::Uuid>,
 }
 
 impl IcebergPlanBuilder {
@@ -74,7 +75,14 @@ impl IcebergPlanBuilder {
             dynamic_partition_overwrite: false,
             staged_table: None,
             preserve_input_partitions: false,
+            expected_table_uuid: None,
         }
+    }
+
+    /// Has the commit fail as if the table were not found unless the table has `uuid`.
+    pub fn with_expected_table_uuid(mut self, uuid: Option<uuid::Uuid>) -> Self {
+        self.expected_table_uuid = uuid;
+        self
     }
 
     pub fn with_output(mut self, output: CommandOutput) -> Self {
@@ -274,7 +282,8 @@ impl IcebergPlanBuilder {
             .with_validation(self.validation.clone())
             .with_removed_data_file_paths(self.removed_data_file_paths.clone())
             .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
-            .with_staged_table(self.staged_table.clone()),
+            .with_staged_table(self.staged_table.clone())
+            .with_expected_table_uuid(self.expected_table_uuid),
         ))
     }
 }
