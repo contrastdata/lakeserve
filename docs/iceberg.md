@@ -501,8 +501,10 @@ What expires follows Iceberg's rules:
   set or metadata location. A catalog can therefore accept a new tag on a selected snapshot
   and then [remove both](https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/core/src/main/java/org/apache/iceberg/TableMetadata.java#L1429-L1469).
   After committing, Lakeserve checks the last
-  `metadata-log` entry in the **commit response**, not a later table load. If it cannot
-  establish that the selected base was the immediate predecessor, it reports that expiry
+  `metadata-log` entry in the **commit response**, not a later table load. For a URI in the
+  table's store it accepts equivalent unscoped schemes such as `s3` and `s3a`, but the rest of the
+  location must match byte for byte. A query or fragment makes the identity unverifiable.
+  If Lakeserve cannot establish that the selected base was the immediate predecessor, it reports that expiry
   committed but deletes **no files**. If the predecessor is readable, the error names any
   unexpectedly lost refs and their snapshot IDs. Coordinate ref creation with expiry on
   REST to prevent losing the ref itself.

@@ -133,6 +133,44 @@ async fn expiry_racing_a_new_tag_reports_the_lost_ref_and_refuses_deletion() -> 
 }
 
 #[tokio::test]
+async fn expiry_accepts_a_scheme_alias_only_for_the_selected_metadata_object() -> Result<()> {
+    let table = files::Table::new();
+    let base = "s3://bucket/t/metadata/v2%3At.json";
+    let foreign = "s3://other/t/metadata/v2%3At.json";
+    let versioned = "s3://bucket/t/metadata/v2%3At.json?versionId=other";
+    for (base, previous, same) in [
+        (base, "s3a://bucket/t/metadata/v2%3At.json", true),
+        (
+            "s3+scoped-01://bucket/t/metadata/v2%3At.json",
+            "s3+scoped-02://bucket/t/metadata/v2%3At.json",
+            false,
+        ),
+        ("s3+scoped-01://bucket/t/metadata/v2%3At.json", base, false),
+        (base, foreign, false),
+        (foreign, foreign, false),
+        (base, "gs://bucket/t/metadata/v2%3At.json", false),
+        (base, "s3a://bucket/t/metadata/v2%253At.json", false),
+        (versioned, versioned, false),
+    ] {
+        let response =
+            serde_json::json!({"metadata":{"metadata-log":[{"metadata-file":previous}]}});
+        let result =
+            verify_expiry_predecessor(&table.ctx, &table.url, Some(base), Some(&response), &[])
+                .await;
+        assert_eq!(result.is_ok(), same, "{previous}: {result:?}");
+        if previous == versioned {
+            assert!(
+                !result
+                    .expect_err("unproven object")
+                    .to_string()
+                    .contains("versionId=")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unverifiable_expiry_commit_never_starts_garbage_collection() -> Result<()> {
     let table = files::Table::new();
     let base = "s3://bucket/t/metadata/base.metadata.json";

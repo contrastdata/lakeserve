@@ -21,7 +21,9 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
-use lakeserve_common::storage_credentials::store_scope;
+use lakeserve_common::storage_credentials::{
+    canonical_store_scheme, is_scoped_scheme, store_scope,
+};
 use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, PublishDeadline};
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use object_store::path::Path;
@@ -509,12 +511,31 @@ pub(super) async fn verify_expiry_predecessor(
     else {
         return exec_err!("Expiry committed but its predecessor is unknown; no files deleted");
     };
-    if Some(previous) == base_location {
+    let previous_url = crate::utils::parse_absolute_url(previous);
+    if previous_url.is_none() && Some(previous) == base_location {
         return Ok(());
     }
-    if let Ok(url) = Url::parse(previous)
-        && store_scope(url.scheme(), url.authority())
-            == store_scope(table_url.scheme(), table_url.authority())
+    let same_scheme = |a: &str, b: &str| {
+        a.eq_ignore_ascii_case(b)
+            || !is_scoped_scheme(a)
+                && !is_scoped_scheme(b)
+                && canonical_store_scheme(a) == canonical_store_scheme(b)
+    };
+    let in_store = previous_url.is_some_and(|url| {
+        url.query().is_none()
+            && url.fragment().is_none()
+            && url.authority() == table_url.authority()
+            && same_scheme(url.scheme(), table_url.scheme())
+    });
+    if in_store
+        && let Some((scheme, rest)) = previous.split_once(':')
+        && let Some((base_scheme, base_rest)) = base_location.and_then(|base| base.split_once(':'))
+        && rest == base_rest
+        && same_scheme(scheme, base_scheme)
+    {
+        return Ok(());
+    }
+    if in_store
         && let Ok(store) = ctx.runtime_env().object_store_registry.get_store(table_url)
         && let Ok(bytes) = load_metadata_file_bytes(&store, previous).await
         && let Ok(before) = TableMetadata::from_json(&bytes)
@@ -536,7 +557,7 @@ pub(super) async fn verify_expiry_predecessor(
             );
         }
     }
-    exec_err!("Expiry committed on an unexpected predecessor {previous}; no files deleted")
+    exec_err!("Expiry committed on an unverified predecessor; no files deleted")
 }
 
 pub(super) async fn copy_carried_statistics(
