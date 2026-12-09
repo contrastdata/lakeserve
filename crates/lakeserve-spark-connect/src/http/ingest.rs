@@ -21,7 +21,7 @@ use datafusion::arrow::json::ReaderBuilder;
 use flate2::read::MultiGzDecoder;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
+use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap};
 use hyper::{Request, Response, StatusCode};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -275,13 +275,9 @@ enum Format {
 impl Body {
     /// The encoding that the headers name, or the refusal of a body the endpoint does not read.
     fn of(headers: &HeaderMap) -> Result<Self, String> {
-        let header = |name| {
-            headers
-                .get(name)
-                .and_then(|value: &HeaderValue| value.to_str().ok())
-                .map(|value| value.trim().to_ascii_lowercase())
-        };
-        let gzip = match header(CONTENT_ENCODING).as_deref() {
+        let header =
+            |name| super::header(headers, name).map(|value| value.trim().to_ascii_lowercase());
+        let gzip = match header(&CONTENT_ENCODING).as_deref() {
             None | Some("identity") => false,
             Some("gzip") => true,
             Some(encoding) => {
@@ -291,7 +287,7 @@ impl Body {
                 ));
             }
         };
-        let format = match header(CONTENT_TYPE) {
+        let format = match header(&CONTENT_TYPE) {
             None => Format::Ndjson,
             Some(content_type) => {
                 let essence = content_type.split(';').next().unwrap_or_default().trim();
@@ -384,6 +380,7 @@ fn decode_ndjson(schema: &SchemaRef, data: &[u8]) -> Result<Vec<RecordBatch>, St
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::arrow::datatypes::DataType;
+    use hyper::header::HeaderValue;
 
     use super::*;
 
@@ -427,6 +424,18 @@ mod tests {
         );
         assert!(Body::of(&headers(&[("content-type", "text/csv")])).is_err());
         assert!(Body::of(&headers(&[("content-encoding", "br")])).is_err());
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_encodings_are_not_defaults() {
+        for (name, first) in [(CONTENT_TYPE, NDJSON[0]), (CONTENT_ENCODING, "identity")] {
+            let mut headers = HeaderMap::new();
+            headers.insert(&name, HeaderValue::from_bytes(&[0xff]).unwrap());
+            assert!(Body::of(&headers).is_err());
+            headers.insert(&name, HeaderValue::from_static(first));
+            headers.append(&name, HeaderValue::from_static(first));
+            assert!(Body::of(&headers).is_err());
+        }
     }
 
     #[test]
