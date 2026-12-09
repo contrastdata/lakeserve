@@ -79,6 +79,7 @@ struct Started {
 /// The server's buffer of inserted rows, which every session reaches as a session extension.
 pub struct AsyncInserts {
     buffer: Buffer<SessionAppend>,
+    pressure: FilePressure,
     /// The commits' session, once the server's sessions exist.
     sessions: Arc<Mutex<Option<Started>>>,
 }
@@ -102,15 +103,16 @@ impl AsyncInserts {
             sessions: Arc::clone(&sessions),
             admission,
         };
-        let pressure: Box<dyn Pressure> = Box::new(FilePressure {
+        let pressure = FilePressure {
             sessions: Arc::clone(&sessions),
-            known: Mutex::default(),
-        });
+            known: Arc::default(),
+        };
         let memory = Box::new(PoolReserve(
             MemoryConsumer::new("buffered inserts").register(memory_pool),
         ));
         Arc::new(Self {
-            buffer: Buffer::new(append, pressure, memory, options),
+            buffer: Buffer::new(append, Box::new(pressure.clone()), memory, options),
+            pressure,
             sessions,
         })
     }
@@ -264,7 +266,12 @@ impl Prepared {
             return Ok((0, None));
         }
         let bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-        if bytes > inserts.max_size() {
+        if bytes > inserts.max_size()
+            && !matches!(
+                inserts.pressure.refresh(&key).await,
+                InsertPressure::Reject { .. }
+            )
+        {
             let snapshot_id = commit_rows(&with_work(ctx, &work), &key, batches).await?;
             return Ok((rows, Some(Committed { snapshot_id })));
         }
@@ -481,10 +488,11 @@ impl Reserve for PoolReserve {
 }
 
 /// Insert pressure from the file counts of each table, read again before each commit to it.
+#[derive(Clone)]
 struct FilePressure {
     sessions: Arc<Mutex<Option<Started>>>,
     /// The pressure of each table as last read.
-    known: Mutex<std::collections::HashMap<Uuid, InsertPressure>>,
+    known: Arc<Mutex<std::collections::HashMap<Uuid, InsertPressure>>>,
 }
 
 #[async_trait]

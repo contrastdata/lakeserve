@@ -676,7 +676,7 @@ fn a_full_buffer_answers_retry_and_a_large_insert_commits_alone() {
 #[test]
 fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path(), Duration::from_millis(100), 256 << 20);
+    let config = config(dir.path(), Duration::from_millis(100), 8 << 10);
     run(&config, || {
         with_server(Arc::clone(&config), |at| async move {
             spark_sql(
@@ -715,6 +715,21 @@ fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
             assert_eq!(
                 refused.as_db_error().unwrap().hint(),
                 Some("Retry after 200 ms.")
+            );
+            let rows = (0..2048)
+                .map(|i| format!("({i})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let oversized = affected(&client, &format!("INSERT INTO t VALUES {rows}"))
+                .await
+                .unwrap_err();
+            assert_eq!(code(&oversized), SqlState::TOO_MANY_CONNECTIONS);
+            assert!(
+                oversized
+                    .as_db_error()
+                    .unwrap()
+                    .message()
+                    .contains("small files")
             );
             assert_eq!(
                 value(&client, "SELECT count(*) FROM t").await,
