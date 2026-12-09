@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{Int64Type, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -424,8 +424,7 @@ async fn commit_rows(
 }
 
 /// `batches`, the rows of statements that each fitted them to the table, with one schema: that
-/// of the first, with each column nullable if any statement's is, and the others' columns cast
-/// to its types.
+/// of the first, allowing different nullability and Arrow encodings of strings and bytes.
 fn one_schema(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let Some(first) = batches.first().map(RecordBatch::schema) else {
         return internal_err!("a commit of buffered rows has no rows");
@@ -454,6 +453,24 @@ fn one_schema(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordBatch>)
         .map(|batch| {
             if batch.num_columns() != schema.fields().len() {
                 return internal_err!("buffered rows of one table have different columns");
+            }
+            let binary = |ty: &DataType| {
+                matches!(
+                    ty,
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+                )
+            };
+            for (source, target) in batch.schema().fields().iter().zip(schema.fields()) {
+                let (from, to) = (source.data_type(), target.data_type());
+                if source.name() != target.name()
+                    || !(from == to
+                        || from.is_string() && to.is_string()
+                        || binary(from) && binary(to))
+                {
+                    return Err(DataFusionError::Plan(
+                        "table schema changed between buffered inserts".to_string(),
+                    ));
+                }
             }
             let columns = batch
                 .columns()
@@ -540,3 +557,22 @@ impl FilePressure {
 
 /// The server's session for reading file counts.
 const PRESSURE_SESSION: &str = "00000000-0000-4000-8000-00000000f11e";
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array};
+
+    use super::*;
+
+    #[test]
+    fn schema_changes_cannot_relabel_or_narrow_buffered_values() -> Result<()> {
+        let a = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
+        let b = Arc::new(Int64Array::from(vec![i64::MAX])) as ArrayRef;
+        let first = RecordBatch::try_from_iter([("a", a.clone()), ("b", a.clone())])?;
+        let renamed = RecordBatch::try_from_iter([("b", a.clone()), ("a", a.clone())])?;
+        let widened = RecordBatch::try_from_iter([("a", b), ("b", a)])?;
+        assert!(one_schema(vec![first.clone(), renamed]).is_err());
+        assert!(one_schema(vec![first, widened]).is_err());
+        Ok(())
+    }
+}
