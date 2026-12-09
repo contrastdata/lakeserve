@@ -323,14 +323,13 @@ fn plan_error(error: lakeserve_plan::error::PlanError) -> DataFusionError {
     }
 }
 
-/// Runs `f`, CPU-heavy work of `size` bytes for `work`, as work that the CPU slots limit, unless
-/// it is small: on the runtime's threads, never on its blocking pool.
+/// Runs `f` under the CPU slots unless its known size is small.
 pub(crate) async fn run_as_work<R: Send + 'static>(
     work: &Arc<Work>,
-    size: usize,
+    size: Option<usize>,
     f: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R> {
-    if size < SMALL_WORK {
+    if size.is_some_and(|n| n < SMALL_WORK) {
         return Ok(f());
     }
     let query = work.query();
@@ -537,5 +536,17 @@ impl FilePressure {
             &counts,
             &Policy::for_table(&counts.properties),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn decode_work_of_unknown_size_runs_for_the_table() -> Result<()> {
+        let work = Arc::new(Work::new());
+        assert!(run_as_work(&work, None, || lakeserve_memory::current().is_some()).await?);
+        Ok(())
     }
 }

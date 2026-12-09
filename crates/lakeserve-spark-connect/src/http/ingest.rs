@@ -136,7 +136,7 @@ async fn append(
             table.join(".")
         )));
     };
-    let size = data.len();
+    let size = (!body.gzip && body.format == Format::Ndjson).then_some(data.len());
     let decoded = run_as_work(&work, size, move || body.decode(&schema, &data, limit)).await?;
     let batches = decoded?;
     let Some(schema) = batches.first().map(RecordBatch::schema) else {
