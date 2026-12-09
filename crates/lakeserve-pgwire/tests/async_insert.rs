@@ -444,6 +444,41 @@ fn a_session_reads_its_insert_at_once() {
 }
 
 #[test]
+fn a_shared_commit_preserves_column_names_after_a_reorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(4), 256 << 20);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (a BIGINT, b BIGINT)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t VALUES (0, 0)")
+                .await
+                .unwrap();
+            let waiting = connect(at.pg).await;
+            let pending = tokio::spawn(async move {
+                affected(&waiting, "INSERT INTO t (a,b) VALUES (1,10)").await
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            client
+                .batch_execute("ALTER TABLE t ALTER COLUMN b FIRST")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t (a,b) VALUES (2,20)")
+                .await
+                .unwrap();
+            pending.await.unwrap().unwrap();
+            assert_eq!(
+                value(&client, "SELECT count(*) FROM t WHERE b = 10 * a").await,
+                "3"
+            );
+        })
+    });
+}
+
+#[test]
 fn a_bad_row_fails_its_statement_alone() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(2), 256 << 20);

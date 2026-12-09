@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{Int64Type, Schema, SchemaRef};
+use datafusion::arrow::error::ArrowError;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -450,13 +451,12 @@ fn one_schema(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordBatch>)
     let fields = first
         .fields()
         .iter()
-        .enumerate()
-        .map(|(i, field)| {
+        .map(|field| {
             let nullable = batches.iter().any(|batch| {
                 batch
                     .schema()
-                    .fields()
-                    .get(i)
+                    .field_with_name(field.name())
+                    .ok()
                     .is_none_or(|f| f.is_nullable())
             });
             field.as_ref().clone().with_nullable(nullable)
@@ -469,11 +469,23 @@ fn one_schema(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordBatch>)
             if batch.num_columns() != schema.fields().len() {
                 return internal_err!("buffered rows of one table have different columns");
             }
-            let columns = batch
-                .columns()
+            let columns = schema
+                .fields()
                 .iter()
-                .zip(schema.fields())
-                .map(|(column, field)| cast(column, field.data_type()))
+                .map(|field| {
+                    let column = batch.column(batch.schema().index_of(field.name())?);
+                    let (from, to) = (column.data_type(), field.data_type());
+                    if !(from == to
+                        || from.is_string() && to.is_string()
+                        || from.is_binary() && to.is_binary())
+                    {
+                        return Err(ArrowError::SchemaError(format!(
+                            "column {} changed type before the buffered insert committed",
+                            field.name()
+                        )));
+                    }
+                    cast(column, to)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
         })
