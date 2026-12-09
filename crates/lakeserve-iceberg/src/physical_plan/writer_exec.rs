@@ -102,7 +102,7 @@ pub struct IcebergWriterExec {
     delete_target_file_size_bytes: u64,
     metrics: MetricsConfig,
     plan_metrics: ExecutionPlanMetricsSet,
-    input_pools: InputPools,
+    input_pools: Option<InputPools>,
     retry_writers: OnceLock<Arc<Semaphore>>,
     cache: Arc<PlanProperties>,
 }
@@ -252,6 +252,7 @@ impl IcebergWriterExec {
             partition_columns,
             sink_mode,
             table_exists,
+            input_pools: options.share_memory_with_input.then(InputPools::default),
             options,
             write_context,
             row_level_mode,
@@ -265,7 +266,6 @@ impl IcebergWriterExec {
             delete_target_file_size_bytes,
             metrics,
             plan_metrics: ExecutionPlanMetricsSet::new(),
-            input_pools: InputPools::default(),
             retry_writers: OnceLock::new(),
             cache,
         })
@@ -504,13 +504,7 @@ impl ExecutionPlan for IcebergWriterExec {
 
         let stream = self.input.execute(
             partition,
-            input_context(
-                &context,
-                self.options.batch_rows,
-                self.options
-                    .share_memory_with_input
-                    .then_some(&self.input_pools),
-            )?,
+            input_context(&context, self.options.batch_rows, self.input_pools.as_ref())?,
         )?;
         let statistics =
             StatisticsContext::new().compute(self.input.as_ref(), &StatisticsArgs::new())?;
