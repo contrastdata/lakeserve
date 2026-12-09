@@ -39,6 +39,10 @@ write's files and reports the unknown state: read the table before writing again
 deletes the files of a write that may have committed. A retried request that an object store or
 Glue refuses because the first attempt took effect counts as committed.
 
+If a table is renamed after an ambiguous response, its absence under the old name does not
+prove the commit failed. The files stay in storage. Check the table under its new name before
+retrying.
+
 ## Sessions and operations
 
 - **Each operation runs once.** A Spark Connect `ExecutePlan` with the ID of an operation the

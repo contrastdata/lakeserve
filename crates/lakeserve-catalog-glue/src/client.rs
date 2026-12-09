@@ -65,9 +65,9 @@ impl GlueError {
     /// Whether a mutating call may have taken effect although it reported an error.
     pub fn state_unknown(&self) -> bool {
         match self {
-            Self::Transport(_) => true,
+            Self::Transport(_) | Self::Response(_) => true,
             Self::Service { status, .. } => *status >= 500,
-            Self::Signing(_) | Self::Response(_) => false,
+            Self::Signing(_) => false,
         }
     }
 
@@ -423,8 +423,7 @@ impl GlueClient {
         operation: &str,
         input: serde_json::Value,
     ) -> GlueResult<T> {
-        let body = serde_json::to_vec(&without_nulls(input))
-            .map_err(|e| GlueError::Response(e.to_string()))?;
+        let body = without_nulls(input).to_string().into_bytes();
         let mut backoff = FIRST_BACKOFF;
         let mut attempt = 1;
         let mut uncertain: Option<GlueError> = None;
@@ -445,11 +444,7 @@ impl GlueClient {
                 }
                 Err(error) => {
                     return Err(match uncertain {
-                        Some(earlier)
-                            if matches!(operation, "UpdateTable" | "CreateTable")
-                                && (error.is_concurrent_modification()
-                                    || error.is_already_exists()) =>
-                        {
+                        Some(earlier) if matches!(operation, "UpdateTable" | "CreateTable") => {
                             log::warn!(
                                 "Glue {operation} refused a retry ({error}) after an attempt \
                                  whose outcome is unknown: {earlier}"

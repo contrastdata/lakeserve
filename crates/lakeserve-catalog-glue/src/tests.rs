@@ -356,6 +356,14 @@ async fn a_lost_answer_is_a_conflict_once_the_table_points_elsewhere() {
         .mount(&server)
         .await;
     let other = format!("{location}/metadata/00002-c.metadata.json");
+    let mut competing: serde_json::Value =
+        serde_json::from_str(&metadata_json(&location, "Grp")).unwrap();
+    competing["metadata-log"] = serde_json::json!([{ "timestamp-ms": 1, "metadata-file": first }]);
+    std::fs::write(
+        dir.path().join("t/metadata/00002-c.metadata.json"),
+        competing.to_string(),
+    )
+    .unwrap();
     Mock::given(target("GetTable"))
         .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&other, "8")))
         .mount(&server)
@@ -369,6 +377,52 @@ async fn a_lost_answer_is_a_conflict_once_the_table_points_elsewhere() {
         .await
         .unwrap_err();
     assert!(matches!(error, CatalogError::Conflict(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_lost_update_of_a_renamed_table_does_not_make_its_files_deletable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    for (replacement, malformed_success) in [(false, false), (true, false), (false, true)] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let lookup = if replacement {
+            ResponseTemplate::new(200)
+                .set_body_json(glue_table("s3://bucket/new-table/metadata/1.json", "1"))
+        } else {
+            glue_error("EntityNotFoundException")
+        };
+        Mock::given(target("GetTable"))
+            .respond_with(lookup)
+            .mount(&server)
+            .await;
+        let first_answer = if malformed_success {
+            ResponseTemplate::new(200).set_body_raw("{", "application/json")
+        } else {
+            ResponseTemplate::new(503)
+        };
+        Mock::given(target("UpdateTable"))
+            .respond_with(first_answer)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(glue_error("EntityNotFoundException"))
+            .mount(&server)
+            .await;
+        let error = provider(&server)
+            .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::CommitStateUnknown(_)),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
