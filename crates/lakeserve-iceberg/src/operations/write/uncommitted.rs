@@ -75,7 +75,7 @@ impl UncommittedFiles {
         path: Path,
         bytes: PutPayload,
     ) -> object_store::Result<()> {
-        let result = Self::put(
+        Self::put(
             store,
             &path,
             bytes,
@@ -84,11 +84,9 @@ impl UncommittedFiles {
                 ..Default::default()
             },
         )
-        .await;
-        if !matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
-            self.push(store, path);
-        }
-        result.map(|_| ())
+        .await?;
+        self.push(store, path);
+        Ok(())
     }
 
     pub(crate) async fn put(
@@ -99,7 +97,8 @@ impl UncommittedFiles {
     ) -> object_store::Result<PutResult> {
         let target = Arc::clone(store);
         let key = path.clone();
-        Self::upload(store, path, async move {
+        let conditional = !matches!(options.mode, object_store::PutMode::Overwrite);
+        Self::upload(store, path, conditional, async move {
             target.put_opts(&key, bytes, options).await
         })
         .await
@@ -118,6 +117,7 @@ impl UncommittedFiles {
         Self::upload(
             store,
             &dest,
+            false,
             async move { target.copy(&source, &key).await },
         )
         .await
@@ -126,20 +126,21 @@ impl UncommittedFiles {
     async fn upload<T: Send + 'static>(
         store: &Arc<dyn ObjectStore>,
         path: &Path,
+        conditional: bool,
         write: impl Future<Output = object_store::Result<T>> + Send + 'static,
     ) -> object_store::Result<T> {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return write.await;
         };
-        let mut ownership = Self::default();
-        ownership.push(store, path.clone());
+        let file = (Arc::clone(store), path.clone());
         let (sent, received) = tokio::sync::oneshot::channel();
         cleanup::process().spawn_on(
             &runtime,
             lakeserve_memory::Tracked::inheriting(async move {
                 let result = write.await;
-                if matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
-                    ownership.hand_on();
+                let mut ownership = Self::default();
+                if !conditional || result.is_ok() {
+                    ownership.files.push(file);
                 }
                 let _ = sent.send((result, ownership));
             }),

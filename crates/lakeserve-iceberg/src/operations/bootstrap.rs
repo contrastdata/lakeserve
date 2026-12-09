@@ -157,17 +157,14 @@ async fn publish_metadata_version(
         ..Default::default()
     };
     if let Some(statement) = pending {
-        let result = crate::operations::write::uncommitted::UncommittedFiles::put(
+        crate::operations::write::uncommitted::UncommittedFiles::put(
             &store_ctx.prefixed,
             &metadata_path,
             payload,
             options,
         )
-        .await;
-        if !matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
-            statement.created(metadata_file.clone());
-        }
-        result?;
+        .await?;
+        statement.created(metadata_file.clone());
     } else {
         store_ctx
             .prefixed
@@ -1018,6 +1015,29 @@ mod tests {
         .await
         .is_ok();
         assert!(deleted, "cancelled CREATE leaked {file}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_conditional_create_does_not_claim_an_existing_object() -> Result<()> {
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("metadata/stats.puffin");
+        memory
+            .put(&path, PutPayload::from_static(b"already published"))
+            .await?;
+        let store: Arc<dyn ObjectStore> = Arc::new(TestStore {
+            memory_store: Arc::clone(&memory),
+            put: PutFault::Reject("stats.puffin"),
+        });
+        let mut files = crate::operations::write::uncommitted::UncommittedFiles::default();
+        assert!(
+            files
+                .create(&store, path.clone(), PutPayload::from_static(b"new"))
+                .await
+                .is_err()
+        );
+        files.delete().await;
+        assert!(memory.head(&path).await.is_ok());
         Ok(())
     }
 
