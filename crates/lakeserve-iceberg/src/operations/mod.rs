@@ -13,6 +13,7 @@
 pub mod action;
 pub mod bootstrap;
 pub mod commit_retry;
+pub(crate) mod dangling_deletes;
 mod dv_merge;
 pub mod helpers;
 mod manifest_merge;

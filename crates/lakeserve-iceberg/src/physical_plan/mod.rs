@@ -26,7 +26,7 @@ pub mod procedure_exec;
 pub(crate) mod write_context;
 pub mod write_distribution;
 mod write_locality;
-mod write_location;
+pub(crate) mod write_location;
 #[cfg(test)]
 mod write_plan_tests;
 pub mod write_requirements;
