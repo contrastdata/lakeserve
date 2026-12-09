@@ -2,7 +2,7 @@
 //! the files below the size at which a file is done listed one by one, its snapshots and the
 //! state of its statistics, all as Iceberg metadata tells them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 
@@ -91,6 +91,9 @@ pub struct TableFileCounts {
     /// The table's name in its catalog, `[catalog, database..., table]`.
     pub name: Vec<String>,
     pub uuid: Option<String>,
+    /// The table's properties, which its [`crate::Policy`] is read from.
+    #[serde(skip)]
+    pub properties: HashMap<String, String>,
     /// Whether the table sets [`crate::MAINTAINED_PROPERTY`].
     pub maintained: bool,
     /// The snapshot that the counts are of, `None` for a table without one.
