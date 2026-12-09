@@ -37,7 +37,7 @@ use lakeserve_source::datasource::{OptionLayer, SourceInfo};
 use lakeserve_source::lakeprocedure::{LakeProcedureCall, LakeProcedurePredicate};
 use serde::{Deserialize, Serialize};
 
-use super::arguments::{optional_string, optional_string_map};
+use super::arguments::{optional_string, optional_string_list, optional_string_map};
 use super::table::{ProcedureTable, load_current_metadata};
 use crate::datasource::scan::{IcebergFileScanTask, IcebergScan};
 use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table};
@@ -257,7 +257,10 @@ pub(super) async fn plan_rewrite_data_files(
         .enumerate()
         .map(|(index, task)| RewriteFile::of(index, task))
         .collect::<Vec<_>>();
-    let groups = select_file_groups(&files, &options)?;
+    let groups = match optional_string_list(invocation, "files")? {
+        Some(paths) => listed_file_groups(&files, &paths, &options)?,
+        None => select_file_groups(&files, &options)?,
+    };
     if groups.is_empty() && !options.remove_dangling_deletes {
         return nothing();
     }
@@ -270,7 +273,7 @@ pub(super) async fn plan_rewrite_data_files(
     let rewritten_files = i32::try_from(selected.len())
         .map_err(|error| plan_datafusion_err!("rewrite_data_files file count overflow: {error}"))?;
     let removed_data_file_paths = selected.iter().map(|file| file.path.clone()).collect();
-    let snapshot_id = crate::utils::snapshot_id::generate_snapshot_id();
+    let snapshot_id = crate::utils::snapshot_id::generate_session_snapshot_id(session.config());
 
     // Each writer rewrites whole groups, those of one partition one after another.
     let mut writers = balance_by_size(groups, options.max_concurrent_file_groups, |group| {
@@ -718,6 +721,34 @@ fn select_file_groups<'a>(
         }
     }
     Ok(selected)
+}
+
+/// The groups of the files of `files` that `paths` names, whatever their sizes: the files that a
+/// caller chose itself, such as table maintenance. A named file that is no longer a data file of
+/// the current snapshot is left out, and a partition left with one file and no deletes to apply
+/// is not rewritten.
+fn listed_file_groups<'a>(
+    files: &'a [RewriteFile],
+    paths: &[String],
+    options: &RewriteOptions,
+) -> Result<Vec<Vec<&'a RewriteFile>>> {
+    let paths: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    let candidates = files
+        .iter()
+        .filter(|file| paths.contains(file.path.as_str()))
+        .collect::<Vec<_>>();
+    if candidates.iter().any(|file| !file.parquet) {
+        return not_impl_err!("rewrite_data_files supports only Parquet data files");
+    }
+    Ok(rewrite_groups(&candidates, options.max_file_group_size)?
+        .into_iter()
+        .filter(|group| {
+            group.len() > 1
+                || group.iter().any(|file| {
+                    options.too_many_deletes(file) || options.too_high_delete_ratio(file)
+                })
+        })
+        .collect())
 }
 
 /// The files of each partition packed into groups of at most `max_group_size` bytes, a larger
