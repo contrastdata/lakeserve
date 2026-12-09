@@ -491,10 +491,10 @@ impl GlueClient {
         body: &[u8],
         publish_deadline: Option<PublishDeadline>,
     ) -> GlueResult<bytes::Bytes> {
-        let http = if publish_deadline.is_some() {
-            &self.publication_http
-        } else {
+        let http = if operation.starts_with("Get") {
             &self.http
+        } else {
+            &self.publication_http
         };
         let mut request = http
             .post(format!("{}/", self.endpoint))

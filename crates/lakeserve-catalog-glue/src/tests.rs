@@ -547,6 +547,31 @@ async fn review_missing_version_cannot_send_an_unconditional_update() {
 }
 
 #[tokio::test]
+async fn review_glue_does_not_forward_a_signed_update_to_a_redirect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateTable"))
+        .and(wiremock::matchers::path("/"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/replayed"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path("/replayed"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let _ = provider(&server)
+        .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+        .await;
+}
+
+#[tokio::test]
 async fn review_ambiguous_source_deletion_keeps_the_renamed_table() {
     let server = MockServer::start().await;
     Mock::given(target("GetTable"))
