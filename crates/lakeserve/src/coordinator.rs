@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lakeserve_common::config::AppConfig;
 use lakeserve_common_datafusion::history::CardinalityHistory;
@@ -21,6 +21,7 @@ use lakeserve_session::session_factory::RuntimeJobRunnerFactory;
 use lakeserve_spark_connect::auth::{Password, read_password_files, scram_file};
 use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
+use lakeserve_spark_connect::insert::{AsyncInserts, buffer_options};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use log::{info, warn};
 use tokio::net::TcpListener;
@@ -227,6 +228,8 @@ pub(crate) fn run_engine(
     let _telemetry = runtimes.block_on(async { TelemetryGuard::try_new(&app) })?;
     runtimes.block_on(async {
         let queries = Arc::new(QueryCounters::default());
+        // The buffer of inserts, made once the node has its memory, which its metrics report.
+        let inserts = Arc::new(OnceLock::new());
         let local_cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         admission_config.install_cpu_slots(local_cores);
         let admission = admission_options(&admission_config, local_cores);
@@ -245,6 +248,7 @@ pub(crate) fn run_engine(
                 queries: Arc::clone(&queries),
                 admission: Arc::clone(&admission),
                 placements: placements.clone(),
+                inserts: Arc::clone(&inserts),
             }),
         )?;
         let node = if clustered {
@@ -268,6 +272,13 @@ pub(crate) fn run_engine(
                 lakeserve_distributed::CostedJoinDistribution::new(cluster.clone()),
             ));
         }
+        let buffer = AsyncInserts::new(
+            buffer_options(&app.insert),
+            &resources.memory_pool,
+            admission_control(Arc::clone(&admission)),
+            Some(Arc::clone(&resources.file_counts)),
+        );
+        let _ = inserts.set(Arc::clone(&buffer));
         let job_runners = DistributedJobRunnerFactory::new_with_background_limit(
             cluster,
             BackgroundOptions {
@@ -292,6 +303,7 @@ pub(crate) fn run_engine(
                 admission: admission_control(Arc::clone(&admission)),
                 queries,
                 password: None,
+                inserts: Some(buffer),
             },
             admission,
         };
@@ -554,6 +566,7 @@ mod tests {
                 handle.clone(),
                 resources,
                 Box::new(job_runners),
+                None,
                 &mut system,
             )
             .unwrap();

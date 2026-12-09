@@ -32,6 +32,7 @@ use std::time::Duration;
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
 pub use buffer::{Buffer, BufferStats};
+pub use lakeserve_maintenance::InsertPressure;
 pub use lakeserve_memory::Work;
 use uuid::Uuid;
 
@@ -66,24 +67,16 @@ pub trait Append: Send + Sync + 'static {
     ) -> Result<i64, Self::Error>;
 }
 
-/// How hard inserts into a table should push, as the table's backlog of small files says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InsertPressure {
-    None,
-    /// Commits to the table wait this much longer than the interval.
-    Slow {
-        extra_interval: Duration,
-    },
-    /// The table takes no rows for this long.
-    Reject {
-        retry_after: Duration,
-    },
-}
-
-/// What the buffer asks of each table before it takes a statement's rows and before it commits.
+/// How hard inserts into a table push back, as the table's backlog of small files says: asked
+/// without waiting as a statement's rows arrive, and again, reading the table as it is, before
+/// each commit to it.
 #[async_trait]
 pub trait Pressure: Send + Sync + 'static {
-    async fn pressure(&self, table: &TableKey) -> InsertPressure;
+    /// The pressure as last known, without reading anything.
+    fn current(&self, table: &TableKey) -> InsertPressure;
+
+    /// The pressure as the table is now.
+    async fn refresh(&self, table: &TableKey) -> InsertPressure;
 }
 
 /// Pressure that never pushes back.
@@ -92,7 +85,11 @@ pub struct NoPressure;
 
 #[async_trait]
 impl Pressure for NoPressure {
-    async fn pressure(&self, _table: &TableKey) -> InsertPressure {
+    fn current(&self, _table: &TableKey) -> InsertPressure {
+        InsertPressure::None
+    }
+
+    async fn refresh(&self, _table: &TableKey) -> InsertPressure {
         InsertPressure::None
     }
 }

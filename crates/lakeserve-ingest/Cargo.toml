@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 arrow = { workspace = true }
 async-trait = { workspace = true }
+lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 lakeserve-memory = { path = "../lakeserve-memory" }
 log = { workspace = true }
 tokio = { workspace = true }

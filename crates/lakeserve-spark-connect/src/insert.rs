@@ -1,0 +1,486 @@
+//! Async insert in the server: the [`Buffer`] of `lakeserve-ingest`, which sessions reach as a
+//! session extension, and the commit it calls, an ordinary insert plan run through the job runner
+//! of a session the server owns.
+//!
+//! A statement whose plan is an append that may be buffered (see
+//! [`lakeserve_iceberg::buffered_append`]) runs its rows, cast and fitted to the table, in its own
+//! session: anything that one statement's rows can fail on fails there, for that statement only.
+//! It then gives back its place among the admitted requests and hands the rows to the buffer,
+//! which commits them with the other statements' rows for the table and answers each once the
+//! commit has ended. Spark Connect, PostgreSQL and HTTP statements all come here, through
+//! [`buffered`], and `POST /v1/ingest` through [`buffered_rows`].
+
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use datafusion::arrow::array::{Array, AsArray, RecordBatch};
+use datafusion::arrow::datatypes::Int64Type;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_plan::common::collect;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::prelude::SessionContext;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::config::InsertConfig;
+use lakeserve_common_datafusion::command::CommandOutput;
+use lakeserve_common_datafusion::error::UnavailableError;
+use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
+use lakeserve_common_datafusion::session::job::JobService;
+use lakeserve_execution::options::LakeserveOptions;
+use lakeserve_iceberg::buffered_append::{append_table_uuid, bufferable_append, buffered_append};
+use lakeserve_iceberg::file_counts::FileCounts;
+pub use lakeserve_ingest::BufferStats;
+use lakeserve_ingest::{
+    Append, Buffer, BufferOptions, Committed, InsertError, InsertPressure, Pressure,
+    Reserve, TableKey, Work,
+};
+use lakeserve_maintenance::{Policy, insert_pressure};
+use lakeserve_memory::Tracked;
+use lakeserve_plan::resolver::PlanResolver;
+use lakeserve_plan::{NamedPlan, plan_replannable};
+use lakeserve_session::session_manager::SessionManager;
+use uuid::Uuid;
+
+use crate::entrypoint::AdmissionControl;
+use crate::query_events::Execution;
+use crate::session::SparkSession;
+
+/// The user that the server's own session for commits runs as.
+const USER_ID: &str = "lakeserve-insert";
+
+/// Work below this many bytes runs where it is, as it costs less than handing it over.
+pub(crate) const SMALL_WORK: usize = 64 << 10;
+
+/// How a server of `config` buffers its inserts.
+pub fn buffer_options(config: &InsertConfig) -> BufferOptions {
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    BufferOptions {
+        interval: Duration::from_millis(config.interval_ms),
+        commit_size: size(config.commit_size),
+        max_size: size(config.buffer_size),
+        ..BufferOptions::default()
+    }
+}
+
+/// The server's buffer of inserted rows, which every session reaches as a session extension.
+pub struct AsyncInserts {
+    buffer: Buffer<SessionAppend>,
+    /// The commits' session, once the server's sessions exist.
+    sessions: Arc<OnceLock<SessionManager>>,
+}
+
+impl SessionExtension for AsyncInserts {
+    fn name() -> &'static str {
+        "async inserts"
+    }
+}
+
+impl AsyncInserts {
+    /// A buffer whose rows are held in `memory_pool`, the server's, and whose commits each take
+    /// a place from `admission`, as a request does. With `file_counts`, inserts into tables
+    /// that Lakeserve maintains are pushed back on as their backlog of small files grows.
+    pub fn new(
+        options: BufferOptions,
+        memory_pool: &Arc<dyn MemoryPool>,
+        admission: AdmissionControl,
+        file_counts: Option<Arc<FileCounts>>,
+    ) -> Arc<Self> {
+        let sessions = Arc::new(OnceLock::new());
+        let append = SessionAppend {
+            sessions: Arc::clone(&sessions),
+            session_id: Mutex::new(Uuid::new_v4().to_string()),
+            admission,
+        };
+        let pressure: Box<dyn Pressure> = Box::new(FilePressure {
+            sessions: Arc::clone(&sessions),
+            file_counts,
+            known: Mutex::default(),
+        });
+        let memory = Box::new(PoolReserve(
+            MemoryConsumer::new("buffered inserts").register(memory_pool),
+        ));
+        Arc::new(Self {
+            buffer: Buffer::new(append, pressure, memory, options),
+            sessions,
+        })
+    }
+
+    /// Lets the buffer commit through `sessions`, the server's.
+    pub fn start(&self, sessions: SessionManager) {
+        let _ = self.sessions.set(sessions);
+    }
+
+    /// Stops taking rows, commits what is buffered and returns once every statement is answered.
+    pub async fn close(&self) {
+        self.buffer.close().await;
+    }
+
+    pub fn stats(&self) -> BufferStats {
+        self.buffer.stats()
+    }
+
+    /// The most bytes of rows the buffer holds over all tables.
+    pub fn max_size(&self) -> usize {
+        self.buffer.options().max_size
+    }
+
+    /// The identity under which the work of inserts into `table` is ranked.
+    pub(crate) fn work(&self, table: &TableKey) -> Option<Arc<Work>> {
+        self.buffer.work(table)
+    }
+}
+
+/// Runs `plan` as a buffered append if the session buffers its inserts and the plan is one it
+/// may buffer: `None` if not, for the plan to run as any other. The returned stream holds the
+/// statement's answer, which comes once its rows are committed.
+pub(crate) async fn buffered(
+    ctx: &SessionContext,
+    plan: &LogicalPlan,
+    execution: Weak<Execution>,
+) -> Result<Option<SendableRecordBatchStream>> {
+    let enabled = LakeserveOptions::of(ctx.state_ref().read().config().options())?.async_insert;
+    if !enabled {
+        return Ok(None);
+    }
+    let Some(prepared) = prepare(ctx, plan).await? else {
+        return Ok(None);
+    };
+    let output = prepared.output;
+    let schema = output.schema();
+    let ctx = ctx.clone();
+    let answer = async move {
+        let (rows, _) = prepared.run(&ctx, execution).await?;
+        let rows = i64::try_from(rows).unwrap_or(i64::MAX);
+        match output {
+            CommandOutput::Empty => output.batch(&[]),
+            _ => output.batch(&[rows]),
+        }
+    };
+    Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        futures::stream::once(answer),
+    ))))
+}
+
+/// Runs `plan` as a buffered append, as [`buffered`] does whatever the session's setting, and
+/// answers the rows it committed and the snapshot it committed them in; `None` if it is not an
+/// append that may be buffered.
+pub(crate) async fn buffered_rows(
+    ctx: &SessionContext,
+    plan: &LogicalPlan,
+    execution: Weak<Execution>,
+) -> Result<Option<(u64, Option<Committed>)>> {
+    match prepare(ctx, plan).await? {
+        Some(prepared) => Ok(Some(prepared.run(ctx, execution).await?)),
+        None => Ok(None),
+    }
+}
+
+/// The identity under which the work of `plan`, an append that may be buffered, is ranked.
+pub(crate) async fn table_work(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Arc<Work>>> {
+    Ok(prepare(ctx, plan).await?.map(|prepared| prepared.work))
+}
+
+/// An append that the buffer of the session takes, with what it needs to run.
+struct Prepared {
+    inserts: Arc<AsyncInserts>,
+    key: TableKey,
+    work: Arc<Work>,
+    input: LogicalPlan,
+    output: CommandOutput,
+}
+
+async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prepared>> {
+    let Ok(inserts) = ctx.extension::<AsyncInserts>() else {
+        return Ok(None);
+    };
+    let Some(append) = bufferable_append(plan) else {
+        return Ok(None);
+    };
+    let Some(uuid) = append_table_uuid(&ctx.state(), plan).await? else {
+        return Ok(None);
+    };
+    let name = ctx
+        .extension::<CatalogManager>()?
+        .resolve_fully_qualified_object_name(&append.table)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let key = TableKey { uuid, name };
+    let Some(work) = inserts.work(&key) else {
+        return Ok(None);
+    };
+    Ok(Some(Prepared {
+        inserts,
+        key,
+        work,
+        input: append.input.as_ref().clone(),
+        output: append.output,
+    }))
+}
+
+impl Prepared {
+    /// Runs the statement's rows in its session, as work of the table, and hands them to the
+    /// buffer once they fit the table, giving back the execution's place meanwhile.
+    async fn run(
+        self,
+        ctx: &SessionContext,
+        execution: Weak<Execution>,
+    ) -> Result<(u64, Option<Committed>)> {
+        let Self {
+            inserts,
+            key,
+            work,
+            input,
+            output: _,
+        } = self;
+        let batches = run_plan(&with_work(ctx, &work), input).await?;
+        let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
+        let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
+        if rows == 0 {
+            return Ok((0, None));
+        }
+        if let Some(execution) = execution.upgrade() {
+            execution.release_admission();
+        }
+        let committed = inserts.buffer.insert(&key, batches, rows).await;
+        // The session reads what it wrote, whether or not the commit went through.
+        if let Ok(catalogs) = ctx.extension::<CatalogManager>() {
+            let _ = catalogs.table_written(&key.name);
+        }
+        match committed {
+            Ok(committed) => Ok((rows, Some(committed))),
+            Err(e) => Err(insert_error(e)),
+        }
+    }
+}
+
+/// The error a statement fails with when its rows were not committed.
+fn insert_error(error: InsertError<DataFusionError>) -> DataFusionError {
+    match error {
+        InsertError::Commit(e) => DataFusionError::Shared(e),
+        InsertError::Busy { retry_after, .. } => DataFusionError::External(Box::new(
+            UnavailableError::with_retry_after(error.to_string(), retry_after),
+        )),
+        InsertError::Closed => {
+            DataFusionError::External(Box::new(UnavailableError::new(error.to_string())))
+        }
+    }
+}
+
+/// The session of `ctx`, with its queries run as queries of `work`.
+fn with_work(ctx: &SessionContext, work: &Arc<Work>) -> SessionContext {
+    let mut state = ctx.state();
+    state.config_mut().set_extension(Arc::clone(work));
+    SessionContext::new_with_state(state)
+}
+
+/// Plans `plan` and runs it to its end through the session's job runner.
+async fn run_plan(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
+    let (physical, ..) = plan_replannable(ctx, NamedPlan { plan, fields: None })
+        .await
+        .map_err(plan_error)?;
+    let stream = ctx
+        .extension::<JobService>()?
+        .runner()
+        .execute(ctx, physical)
+        .await?;
+    collect(stream).await
+}
+
+fn plan_error(error: lakeserve_plan::error::PlanError) -> DataFusionError {
+    match error {
+        lakeserve_plan::error::PlanError::DataFusionError(e) => e,
+        e => DataFusionError::Plan(e.to_string()),
+    }
+}
+
+/// Runs `f`, CPU-heavy work of `size` bytes for `work`, as work that the CPU slots limit, unless
+/// it is small: on the runtime's threads, never on its blocking pool.
+pub(crate) async fn run_as_work<R: Send + 'static>(
+    work: &Arc<Work>,
+    size: usize,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Result<R> {
+    if size < SMALL_WORK {
+        return Ok(f());
+    }
+    let query = work.query();
+    tokio::spawn(Tracked::gated(async move { f() }, query))
+        .await
+        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))
+}
+
+/// Commits buffered rows with an ordinary insert plan, in a session the server owns, through its
+/// job runner.
+struct SessionAppend {
+    sessions: Arc<OnceLock<SessionManager>>,
+    session_id: Mutex<String>,
+    admission: AdmissionControl,
+}
+
+impl SessionAppend {
+    /// The server's session for commits, created again if it was closed.
+    async fn session(&self) -> Result<SessionContext> {
+        let Some(sessions) = self.sessions.get() else {
+            return internal_err!("the server's sessions have not started");
+        };
+        let current = || {
+            self.session_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
+        let id = current();
+        if let Ok(ctx) = sessions
+            .get_or_create_session_context(id.clone(), USER_ID.to_string())
+            .await
+        {
+            return Ok(ctx);
+        }
+        {
+            let mut held = self
+                .session_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *held == id {
+                *held = Uuid::new_v4().to_string();
+            }
+        }
+        sessions
+            .get_or_create_session_context(current(), USER_ID.to_string())
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+}
+
+#[async_trait]
+impl Append for SessionAppend {
+    type Error = DataFusionError;
+
+    async fn append(
+        &self,
+        table: &TableKey,
+        work: &Arc<Work>,
+        batches: Vec<RecordBatch>,
+    ) -> Result<i64> {
+        let Some(schema) = batches.first().map(RecordBatch::schema) else {
+            return internal_err!("a commit of buffered rows has no rows");
+        };
+        let _admitted = (self.admission)(None).await?;
+        let ctx = with_work(&self.session().await?, work);
+        let config = ctx
+            .extension::<SparkSession>()?
+            .plan_config()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let plan = PlanResolver::new(&ctx, config)
+            .resolve_append(&table.name, schema, batches)
+            .await
+            .map_err(plan_error)?;
+        if bufferable_append(&plan).is_none() {
+            return Err(DataFusionError::Plan(format!(
+                "{} is no longer an Iceberg table that buffered inserts append to",
+                table.name.join(".")
+            )));
+        }
+        let plan = buffered_append(plan, table.uuid)?;
+        let answer = run_plan(&ctx, plan).await?;
+        let snapshot = answer
+            .iter()
+            .find(|batch| batch.num_rows() > 0 && batch.num_columns() == 2)
+            .map(|batch| batch.column(1).as_primitive::<Int64Type>())
+            .filter(|ids| ids.is_valid(0))
+            .map(|ids| ids.value(0));
+        match snapshot {
+            Some(id) => Ok(id),
+            None => internal_err!("the commit of buffered rows added no snapshot"),
+        }
+    }
+}
+
+/// The server's memory, as a reservation in its pool.
+struct PoolReserve(MemoryReservation);
+
+impl Reserve for PoolReserve {
+    fn try_grow(&self, bytes: usize) -> bool {
+        self.0.try_grow(bytes).is_ok()
+    }
+
+    fn shrink(&self, bytes: usize) {
+        self.0.shrink(bytes);
+    }
+}
+
+/// Insert pressure from the file counts of each table, read again before each commit to it.
+struct FilePressure {
+    sessions: Arc<OnceLock<SessionManager>>,
+    file_counts: Option<Arc<FileCounts>>,
+    /// The pressure of each table as last read.
+    known: Mutex<std::collections::HashMap<Uuid, InsertPressure>>,
+}
+
+#[async_trait]
+impl Pressure for FilePressure {
+    fn current(&self, table: &TableKey) -> InsertPressure {
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&table.uuid)
+            .copied()
+            .unwrap_or(InsertPressure::None)
+    }
+
+    async fn refresh(&self, table: &TableKey) -> InsertPressure {
+        let pressure = self.read(table).await.unwrap_or_else(|e| {
+            log::debug!("the file counts of {table} could not be read: {e}");
+            InsertPressure::None
+        });
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        match pressure {
+            InsertPressure::None => known.remove(&table.uuid),
+            pressure => known.insert(table.uuid, pressure),
+        };
+        pressure
+    }
+}
+
+impl FilePressure {
+    async fn read(&self, table: &TableKey) -> Result<InsertPressure> {
+        let (Some(file_counts), Some(sessions)) = (&self.file_counts, self.sessions.get()) else {
+            return Ok(InsertPressure::None);
+        };
+        let ctx = sessions
+            .get_or_create_session_context(PRESSURE_SESSION.to_string(), USER_ID.to_string())
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let Some(counts) = file_counts.refresh(&ctx, &table.name).await? else {
+            return Ok(InsertPressure::None);
+        };
+        if !counts.maintained {
+            return Ok(InsertPressure::None);
+        }
+        let properties = table_properties(&ctx, &table.name).await?;
+        Ok(insert_pressure(&counts, &Policy::for_table(&properties)))
+    }
+}
+
+/// The server's session for reading file counts.
+const PRESSURE_SESSION: &str = "00000000-0000-4000-8000-00000000f11e";
+
+/// The properties of `table` as its catalog has them.
+async fn table_properties(
+    ctx: &SessionContext,
+    table: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    use lakeserve_common_datafusion::catalog::TableKind;
+    let status = ctx
+        .extension::<CatalogManager>()?
+        .get_table(table)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(match status.kind {
+        TableKind::Table { properties, .. } => properties.into_iter().collect(),
+        _ => Default::default(),
+    })
+}

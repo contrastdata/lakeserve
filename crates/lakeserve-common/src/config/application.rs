@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub catalog: CatalogConfig,
     pub optimizer: OptimizerConfig,
     pub spark: SparkConfig,
+    pub insert: InsertConfig,
     pub iceberg: IcebergConfig,
     pub telemetry: TelemetryConfig,
     /// Settings of every session, by their dotted keys.
@@ -791,6 +792,15 @@ impl CatalogType {
         }
         Ok(())
     }
+}
+
+/// How a server buffers the inserts it commits together (async insert).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InsertConfig {
+    pub interval_ms: u64,
+    pub commit_size: u64,
+    pub buffer_size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

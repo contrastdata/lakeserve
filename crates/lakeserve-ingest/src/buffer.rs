@@ -143,7 +143,7 @@ impl<A: Append> Buffer<A> {
         if inner.closing.is_cancelled() {
             return Err(InsertError::Closed);
         }
-        if let InsertPressure::Reject { retry_after } = inner.pressure.pressure(table).await {
+        if let InsertPressure::Reject { retry_after } = inner.pressure.current(table) {
             inner.counters.refused.fetch_add(1, Ordering::Relaxed);
             return Err(InsertError::Busy {
                 retry_after,
@@ -266,7 +266,7 @@ impl<A: Append> Inner<A> {
             }
             let mut extra = std::time::Duration::ZERO;
             if !self.closing.is_cancelled() {
-                match self.pressure.pressure(&table.key).await {
+                match self.pressure.refresh(&table.key).await {
                     InsertPressure::None => {}
                     InsertPressure::Slow { extra_interval } => extra = extra_interval,
                     InsertPressure::Reject { retry_after } => extra = retry_after,

@@ -152,7 +152,7 @@ impl SparkConnectServer {
     /// Admits an execution in a session, and gets the session's context. Admission comes first, so
     /// that a server at capacity refuses a request before it plans it; the execution keeps its
     /// place until its responses are sent. It waits for a place until `deadline` at the latest.
-    async fn start_execution(
+    pub(crate) async fn start_execution(
         &self,
         session_id: String,
         user_id: String,
@@ -166,11 +166,7 @@ impl SparkConnectServer {
         // An execution that cannot be reattached ends with its client's request, which a
         // stopping server waits for; one that can be reattached may run on without a request,
         // and is interrupted once the other executions have ended.
-        let admitted: Box<dyn Send + Sync> = if reattachable {
-            admitted
-        } else {
-            Box::new((admitted, self.executions.token()))
-        };
+        let token = (!reattachable).then(|| self.executions.token());
         let operation_id = operation_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let ctx = self
             .session_manager
@@ -180,15 +176,17 @@ impl SparkConnectServer {
         // The session counts the execution as running from here to the end of its last response
         // stream, so that neither its idle timeout nor a new session closes it meanwhile.
         let operation = running_operation(&ctx);
-        let execution = Arc::new(
-            Execution::new(
-                session_id,
-                operation_id.clone(),
-                admitted,
-                Arc::clone(&self.queries),
-            )
-            .with_operation(operation),
-        );
+        let mut execution = Execution::new(
+            session_id,
+            operation_id.clone(),
+            admitted,
+            Arc::clone(&self.queries),
+        )
+        .with_operation(operation);
+        if let Some(token) = token {
+            execution = execution.with_token(token);
+        }
+        let execution = Arc::new(execution);
         let metadata = ExecutorMetadata {
             operation_id,
             tags,

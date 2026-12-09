@@ -10,6 +10,7 @@ mod error;
 mod executor;
 mod grpc;
 pub mod http;
+pub mod insert;
 pub mod local;
 mod proto;
 pub mod query_events;

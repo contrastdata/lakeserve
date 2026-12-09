@@ -101,8 +101,12 @@ struct Set(Arc<Mutex<Option<InsertPressure>>>);
 
 #[async_trait]
 impl Pressure for Set {
-    async fn pressure(&self, _table: &TableKey) -> InsertPressure {
+    fn current(&self, _table: &TableKey) -> InsertPressure {
         self.0.lock().unwrap().unwrap_or(InsertPressure::None)
+    }
+
+    async fn refresh(&self, table: &TableKey) -> InsertPressure {
+        self.current(table)
     }
 }
 

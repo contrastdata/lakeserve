@@ -26,6 +26,7 @@ use tonic::transport::server::TcpConnectInfo;
 use crate::auth::{Authenticator, Password, Verdict, presented, too_many_attempts};
 use crate::grpc::{ServerBuilder, ServerBuilderOptions};
 use crate::http::{HttpEndpoint, serve_http};
+use crate::insert::AsyncInserts;
 use crate::query_events::QueryCounters;
 use crate::server::SparkConnectServer;
 use crate::session::SparkSession;
@@ -51,6 +52,8 @@ pub struct ServerServices {
     pub queries: Arc<QueryCounters>,
     /// The password clients must present, if any.
     pub password: Option<Password>,
+    /// The buffer of the inserts that the server commits together, if it buffers them.
+    pub inserts: Option<Arc<AsyncInserts>>,
 }
 
 /// An endpoint served beside Spark Connect, such as the PostgreSQL endpoint: given the server
@@ -112,6 +115,7 @@ where
         admission,
         queries,
         password,
+        inserts,
     } = services;
     // Both endpoints share one authenticator, so that they share its accepted password and its
     // count of attempts.
@@ -119,8 +123,24 @@ where
     let grace = Duration::from_secs(config.spark.shutdown_grace_secs);
     let shutdown = EndpointShutdown::default();
     let mut system = ActorSystem::new();
-    let session_manager =
-        create_spark_session_manager(config, runtime, resources, job_runners, &mut system)?;
+    let session_manager = create_spark_session_manager(
+        config,
+        runtime,
+        resources,
+        job_runners,
+        inserts.clone(),
+        &mut system,
+    )?;
+    // Told to stop, the server takes no more inserted rows, and commits those it buffers: the
+    // statements waiting for them are answered within the grace period.
+    if let Some(inserts) = &inserts {
+        inserts.start(session_manager.clone());
+        let (inserts, stopping) = (Arc::clone(inserts), shutdown.stopping.clone());
+        tokio::spawn(async move {
+            stopping.cancelled().await;
+            inserts.close().await;
+        });
+    }
     let server = Arc::new(SparkConnectServer::new(
         session_manager.clone(),
         admission,
@@ -234,6 +254,9 @@ where
             endpoint.abort();
         }
         futures::future::join_all(endpoints).await;
+    }
+    if let Some(inserts) = &inserts {
+        inserts.close().await;
     }
     session_manager.shutdown().await?;
     system.join().await;

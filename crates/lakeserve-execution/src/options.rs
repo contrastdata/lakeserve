@@ -95,6 +95,13 @@ extensions_options! {
         /// them. A session reads what it wrote itself at once, and statements that write read
         /// their tables as they are.
         pub max_staleness_secs: Option<u64>, default = None
+
+        /// Whether the session's appends of rows that come with the statement, as VALUES or a
+        /// client's local relation, into Iceberg tables of a catalog are buffered: committed
+        /// together with the other such appends to the table that arrive meanwhile, through any
+        /// session of the server. A statement is answered once its rows are committed, either
+        /// way. Without it, each commits on its own.
+        pub async_insert: bool, default = true
     }
 }
 

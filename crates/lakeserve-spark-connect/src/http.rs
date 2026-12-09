@@ -95,6 +95,8 @@ const MAX_REQUEST_BYTES: usize = 1 << 20;
 /// The user that HTTP sessions belong to.
 const USER_ID: &str = "http";
 
+mod ingest;
+
 /// The most connections the endpoint serves at once; further clients wait to be accepted.
 const MAX_CONNECTIONS: usize = 1024;
 
@@ -458,6 +460,7 @@ async fn respond(
             page(contrast_link),
         ),
         (&Method::POST, "/v1/query") => query(server, request).await,
+        (&Method::POST, "/v1/ingest") => ingest::ingest(server, request).await,
         _ => response(StatusCode::NOT_FOUND, "text/plain", "not found\n"),
     }
 }
