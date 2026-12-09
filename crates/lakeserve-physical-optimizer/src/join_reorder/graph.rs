@@ -112,6 +112,9 @@ pub struct JoinEdge {
     // pub selectivity: f64,
     /// Parsed equi-join pairs from the join condition
     pub equi_pairs: Vec<(StableColumn, StableColumn)>,
+    /// What the edge keeps of the product of its relations' rows when it joins on one key of
+    /// relations one of which planning ran the filter of, by where the filter's rows lie.
+    pub sampled_selectivity: Option<f64>,
 }
 
 impl JoinEdge {
@@ -130,6 +133,7 @@ impl JoinEdge {
             join_type,
             null_equality: NullEquality::NullEqualsNothing,
             equi_pairs,
+            sampled_selectivity: None,
         }
     }
 }

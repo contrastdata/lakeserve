@@ -4,6 +4,7 @@
 mod bloom;
 mod buckets;
 mod column_groups;
+mod filter_sample;
 mod frequencies;
 mod groups_memo;
 mod metadata_reads;
@@ -39,6 +40,9 @@ use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::config::ConfigNonZeroUsize;
 use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Result, ScalarValue, Statistics};
+pub use filter_sample::{
+    FilterSample, FilterSampler, SampledColumn, is_sampled_type, position, scan_filter_sample,
+};
 pub use frequencies::{ColumnFrequencies, FileRows, ValueFrequencies};
 use futures::StreamExt;
 pub(crate) use groups_memo::GroupsMemo;

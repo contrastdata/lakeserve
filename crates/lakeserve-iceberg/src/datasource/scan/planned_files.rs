@@ -11,7 +11,9 @@
 //! sampling columns and reading footers find is planned for each use.
 //!
 //! What a query attaches of its own is attached to each use: the reader of the files' position
-//! deletes, and the frequent values and column groups that its estimates read. Each use of a
+//! deletes, and the frequent values and column groups that its estimates read. The rows that the
+//! scan's filters keep of a small table, which planning runs them on once, are kept with the
+//! files. Each use of a
 //! kept layout begins a scan of the column groups its files share, so that the groups its
 //! estimates want are noted again for it.
 
@@ -32,7 +34,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use lakeserve_common_datafusion::fingerprint::fingerprint_salt;
-use lakeserve_common_datafusion::scan::{FileBucket, FileBuckets, ParquetScanMetadata};
+use lakeserve_common_datafusion::scan::{
+    FileBucket, FileBuckets, FilterSample, ParquetScanMetadata,
+};
 
 use super::IcebergScan;
 use crate::datasource::partition_defaults::IdentityPartitionDefaults;
@@ -79,6 +83,9 @@ pub struct PlannedFiles {
     /// Where the layout's files are, by the hash of their file names, once a scan that selects
     /// some of them takes them (see [`Self::file_named`]).
     pub(super) by_path: OnceLock<HashMap<u64, Vec<(u32, u32)>>>,
+    /// The rows of the table that the filters the scan applies keep, once planning ran them
+    /// (see `IcebergScan::filter_sample`): none if it ran none.
+    pub(super) filter_sample: OnceLock<Option<Arc<FilterSample>>>,
 }
 
 /// The planned files of a scan as one Parquet scan reads them.
@@ -287,7 +294,12 @@ impl PlannedFiles {
                     .sum::<usize>()
         };
         let files = self.files.iter().map(file_bytes).sum::<usize>()
-            + self.layout.get().map_or(0, |layout| layout.bytes);
+            + self.layout.get().map_or(0, |layout| layout.bytes)
+            + self
+                .filter_sample
+                .get()
+                .and_then(Option::as_ref)
+                .map_or(0, |sample| sample.memory_size());
         let deletes = self
             .deletes
             .iter()

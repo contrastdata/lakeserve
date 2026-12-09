@@ -9,6 +9,7 @@ use log::trace;
 use crate::join_reorder::graph::{JoinEdge, QueryGraph, StableColumn};
 use crate::join_reorder::join_set::{JoinSet, JoinSetMap};
 use crate::statistics::column_groups::relation_group_domain;
+use crate::statistics::{composite_domain, table_distinct};
 
 /// Heuristic selectivity for non-equi filter conditions
 const HEURISTIC_FILTER_SELECTIVITY: f64 = 0.1;
@@ -64,9 +65,9 @@ pub struct CardinalityEstimator {
     column_to_equiv_set: HashMap<StableColumn, usize>,
     /// Mapping from (relation_id, column_index) to initial distinct_count
     initial_distinct_counts: HashMap<StableColumn, f64>,
-    /// For each edge of the graph, the fewest combinations of the keys of one of its relations,
-    /// if they are columns of one table whose statistics count groups of columns that bound them.
-    edge_group_domains: Vec<Option<f64>>,
+    /// For each edge of the graph, the most combinations of its keys it matches: the rows of the
+    /// side that holds the other's (see [`composite_domain`]).
+    edge_key_rows: Vec<f64>,
     /// What joining on each edge keeps of the product of its sides, by edge index.
     edge_selectivity: Vec<f64>,
     /// The equalities of each edge, by edge index: the equivalence set of each and the
@@ -140,7 +141,7 @@ impl CardinalityEstimator {
             equivalence_sets: vec![],
             column_to_equiv_set: HashMap::new(),
             initial_distinct_counts: HashMap::new(),
-            edge_group_domains: vec![],
+            edge_key_rows: vec![],
             edge_selectivity: vec![],
             edge_classes: vec![],
             edges_by_selectivity: vec![],
@@ -148,11 +149,11 @@ impl CardinalityEstimator {
 
         estimator.populate_initial_distinct_counts();
         estimator.init_equivalence_sets();
-        estimator.edge_group_domains = estimator
+        estimator.edge_key_rows = estimator
             .graph
             .edges
             .iter()
-            .map(|edge| estimator.edge_group_domain(edge))
+            .map(|edge| estimator.edge_key_rows(edge))
             .collect();
         estimator.edge_selectivity = (0..estimator.graph.edges.len())
             .map(|index| estimator.compute_edge_selectivity(index))
@@ -307,29 +308,62 @@ impl CardinalityEstimator {
         }
     }
 
-    /// The fewest combinations of the keys of one of the relations of `edge` with several keys,
-    /// if they are columns of one table whose statistics count groups of columns that bound them.
-    fn edge_group_domain(&self, edge: &JoinEdge) -> Option<f64> {
-        let mut keys: Vec<(usize, Vec<usize>)> = vec![];
-        for (left, right) in &edge.equi_pairs {
-            for column in [left, right] {
-                match keys.iter_mut().find(|(id, _)| *id == column.relation_id) {
-                    Some((_, columns)) if columns.contains(&column.column_index) => {}
-                    Some((_, columns)) => columns.push(column.column_index),
-                    None => keys.push((column.relation_id, vec![column.column_index])),
-                }
-            }
+    /// The most combinations of its keys that `edge` matches: those of the side that holds the
+    /// other's, by the distinct values their tables hold of each key (see [`composite_domain`]).
+    /// A side's keys take at most as many combinations as its relations have rows, and as the
+    /// statistics of their table count, if they are columns of one table.
+    fn edge_key_rows(&self, edge: &JoinEdge) -> f64 {
+        let relation = |column: &StableColumn| self.graph.get_relation(column.relation_id);
+        let rows = |column: &StableColumn| relation(column).map_or(1.0, |r| r.base_cardinality);
+        let distinct = |column: &StableColumn| {
+            let relation = relation(column)?;
+            table_distinct(&relation.plan, column.column_index)
+                .ok()
+                .flatten()
+        };
+        let (mut left, mut right) = (1.0_f64, 1.0_f64);
+        let (mut left_keys, mut right_keys) = (vec![], vec![]);
+        let mut distincts = vec![];
+        for (a, b) in &edge.equi_pairs {
+            let (l, r) = if edge.left_endpoint.bits() & (1u64 << a.relation_id) != 0 {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            left = left.max(rows(l));
+            right = right.max(rows(r));
+            left_keys.push(l);
+            right_keys.push(r);
+            distincts.push((distinct(l), distinct(r)));
         }
-        keys.into_iter()
-            .filter(|(_, columns)| columns.len() > 1)
-            .filter_map(|(id, columns)| {
-                let relation = self.graph.get_relation(id)?;
-                relation_group_domain(&relation.plan, &columns)
-                    .ok()
-                    .flatten()
-            })
-            .min()
-            .map(|domain| domain as f64)
+        let left = self
+            .group_domain(&left_keys)
+            .map_or(left, |group| left.min(group));
+        let right = self
+            .group_domain(&right_keys)
+            .map_or(right, |group| right.min(group));
+        let combinations = composite_domain(left as usize, right as usize, distincts);
+        (combinations as f64).max(1.0)
+    }
+
+    /// The combinations of `keys` that the statistics of their table count or bound, if they are
+    /// several columns of one relation.
+    fn group_domain(&self, keys: &[&StableColumn]) -> Option<f64> {
+        let id = keys.first()?.relation_id;
+        if keys.iter().any(|key| key.relation_id != id) {
+            return None;
+        }
+        let mut columns = keys.iter().map(|key| key.column_index).collect::<Vec<_>>();
+        columns.sort_unstable();
+        columns.dedup();
+        if columns.len() < 2 {
+            return None;
+        }
+        let relation = self.graph.get_relation(id)?;
+        let domain = relation_group_domain(&relation.plan, &columns)
+            .ok()
+            .flatten()?;
+        Some(domain as f64)
     }
 
     /// Estimate TDom (Total Domain) for an equivalence set.
@@ -444,9 +478,9 @@ impl CardinalityEstimator {
     /// all involved equivalence sets to avoid underestimating join selectivity by
     /// accidentally using only one of the keys.
     ///
-    /// We cap the combined domain by the smallest participating relation cardinality,
-    /// as the distinct count of a composite key cannot exceed the row count of any
-    /// participating relation.
+    /// We cap the combined domain by the rows of the side whose combinations the join matches
+    /// (see [`Self::edge_key_rows`]): a composite key holds no more distinct values than its
+    /// relations have rows.
     fn get_tdom_for_edge(&self, index: usize) -> f64 {
         let Some(edge) = self.graph.edges.get(index) else {
             return 1.0;
@@ -503,15 +537,15 @@ impl CardinalityEstimator {
             tdom_max = tdom_max.max(tdom);
         }
 
-        // Cap by the smallest relation cardinality to avoid unrealistically tiny selectivity
-        // for multi-key joins (composite-key distinct count cannot exceed row count).
-        let tdom = tdom_product.min(min_base_card).max(1.0);
-        // The keys of a relation hold at most the combinations of their table's columns that its
-        // statistics count, and the keys together at least the domain of any one of them.
-        match self.edge_group_domains.get(index).copied().flatten() {
-            Some(group) => tdom.min(group.max(tdom_max)).max(1.0),
-            None => tdom,
-        }
+        // A side's keys take at most as many combinations as its relations have rows, and the
+        // join matches those of the side that holds the other's; the keys together take at least
+        // the values of any one of them.
+        let key_rows = self
+            .edge_key_rows
+            .get(index)
+            .copied()
+            .unwrap_or(min_base_card);
+        tdom_product.min(key_rows.max(tdom_max)).max(1.0)
     }
 
     /// Estimate join cardinality for a specific split: what [`Self::set_cardinality`] gives the
@@ -603,8 +637,11 @@ impl CardinalityEstimator {
     fn compute_edge_selectivity(&self, index: usize) -> f64 {
         let edge = &self.graph.edges[index];
         let mut selectivity = 1.0;
-        // Equi-join selectivity (TDom-based).
-        if !edge.equi_pairs.is_empty() {
+        // Equi-join selectivity: where a sampled filter tells where a side's keys lie, by them,
+        // and else TDom-based.
+        if let Some(sampled) = edge.sampled_selectivity {
+            selectivity *= sampled;
+        } else if !edge.equi_pairs.is_empty() {
             let tdom = self.get_tdom_for_edge(index);
             if tdom > 1.0 {
                 selectivity *= 1.0 / tdom;
@@ -1111,6 +1148,111 @@ mod tests {
             ))?;
         }
         Ok(graph)
+    }
+
+    #[test]
+    fn a_multi_key_edge_matches_the_combinations_of_the_side_holding_the_others() -> Result<()> {
+        use crate::statistics::tests::table;
+
+        // 1000 sales lines of 200 tickets and 50 items; 100 returns of lines of 80 of the tickets.
+        let mut graph = QueryGraph::new();
+        for (id, (plan, rows)) in [
+            (table("ss", 1000, &[200, 50]), 1000.0),
+            (table("sr", 100, &[80, 50]), 100.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let statistics = Statistics::new_unknown(&plan.schema());
+            graph.add_relation(RelationNode::new(plan, id, rows, rows, statistics));
+        }
+        let column = |relation_id: usize, column_index: usize| StableColumn {
+            relation_id,
+            column_index,
+            name: format!("R{relation_id}.C{column_index}"),
+        };
+        let expr = |name: &str, index: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Column::new(name, index))
+        };
+        let equal = |index: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                expr("r", index),
+                Operator::Eq,
+                expr("s", index),
+            ))
+        };
+        // The returns' keys stated first: the edge's sides are its endpoints'.
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            Arc::new(BinaryExpr::new(equal(0), Operator::And, equal(1))),
+            JoinType::Inner,
+            vec![(column(1, 0), column(0, 0)), (column(1, 1), column(0, 1))],
+        ))?;
+        let estimator = CardinalityEstimator::new(graph);
+        // Each return matches the line it returns.
+        assert!(close(estimator.get_tdom_for_edge(0), 1000.0));
+        assert!(close(
+            estimator.set_cardinality(JoinSet::from_iter([0, 1])?),
+            100.0
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_count_of_the_combinations_of_the_side_held_does_not_bound_the_holding_side() -> Result<()>
+    {
+        use crate::statistics::column_groups::plan_tests::scan;
+
+        // 1000 sales lines of 200 tickets, 50 items and 30 customers; 100 returns of lines of 80
+        // of the tickets, whose statistics count their 100 combinations of the three.
+        let mut graph = QueryGraph::new();
+        for (id, (plan, rows)) in [
+            (scan("ss", 1000, &[200, 50, 30], None), 1000.0),
+            (
+                scan("sr", 100, &[80, 50, 30], Some(vec![(&[0, 1, 2], 100)])),
+                100.0,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let statistics = Statistics::new_unknown(&plan.schema());
+            graph.add_relation(RelationNode::new(plan, id, rows, rows, statistics));
+        }
+        let column = |relation_id: usize, column_index: usize| StableColumn {
+            relation_id,
+            column_index,
+            name: format!("R{relation_id}.C{column_index}"),
+        };
+        let equal = |index: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("r", index)),
+                Operator::Eq,
+                Arc::new(Column::new("s", index)),
+            ))
+        };
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            Arc::new(BinaryExpr::new(
+                Arc::new(BinaryExpr::new(equal(0), Operator::And, equal(1))),
+                Operator::And,
+                equal(2),
+            )),
+            JoinType::Inner,
+            (0..3)
+                .map(|index| (column(0, index), column(1, index)))
+                .collect(),
+        ))?;
+        let estimator = CardinalityEstimator::new(graph);
+        // The returns' combinations lie among the sales' 1000, and each return matches its line.
+        assert!(close(estimator.get_tdom_for_edge(0), 1000.0));
+        assert!(close(
+            estimator.set_cardinality(JoinSet::from_iter([0, 1])?),
+            100.0
+        ));
+        Ok(())
     }
 
     fn close(a: f64, b: f64) -> bool {

@@ -9,6 +9,7 @@ use std::time::Duration;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::prelude::SessionConfig;
 use lakeserve_common::storage_credentials::is_scoped_scheme;
+use lakeserve_common_datafusion::scan::FilterSample;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use url::Url;
@@ -43,7 +44,9 @@ pub struct IcebergMetadataCacheOptions {
     /// The bytes of the manifests and manifest lists that this process wrote, kept for the reads
     /// right after their commits.
     pub written_size_limit: u64,
-    /// The bytes of the frequent items sketches read from statistics files, as estimated.
+    /// The bytes of each kind of statistics kept, as estimated: the frequent items sketches read
+    /// from statistics files, the sketches of snapshots, and the samples of the rows that filters
+    /// of scans of small tables keep.
     pub statistics_size_limit: u64,
     /// Whether writes keep the statistics of the snapshots they commit.
     pub statistics_on_write: bool,
@@ -95,6 +98,10 @@ pub struct IcebergMetadataCache {
     /// The sketches of statistics files, by the file's location, which commits of appends merge
     /// their rows' sketches into.
     snapshot_sketches: Cache<String, Arc<SnapshotSketches>>,
+    /// The samples of the rows that the filters of scans of small tables keep, by the table's
+    /// location, its snapshot, the filters and the sampled columns: a snapshot's files never
+    /// change, so a query that repeats a filter does not run it again.
+    filter_samples: Cache<String, Arc<FilterSample>>,
     statistics_on_write: bool,
     statistics_max_column_groups: usize,
     /// Whether the cache is of one read with storage credentials of its own, rather than the
@@ -187,6 +194,13 @@ impl IcebergMetadataCache {
                         .map(|column| column.sketch.estimated_size())
                         .sum::<usize>();
                     u32::try_from(key.len() + bytes).unwrap_or(u32::MAX)
+                })
+                .build(),
+            filter_samples: Cache::builder()
+                .name("iceberg-filter-samples")
+                .max_capacity(options.statistics_size_limit)
+                .weigher(|key: &String, sample: &Arc<FilterSample>| {
+                    u32::try_from(key.len() + sample.memory_size()).unwrap_or(u32::MAX)
                 })
                 .build(),
         }
@@ -352,6 +366,17 @@ impl IcebergMetadataCache {
     /// Holds the frequent items sketches of the statistics file at `location`.
     pub(crate) fn insert_frequent_items(&self, location: String, sketches: Arc<FrequentItems>) {
         self.statistics.insert(location, sketches);
+    }
+
+    /// The sample of the rows that a filter of a scan keeps, by `key`: the table's location, its
+    /// snapshot, the filters and the sampled columns, if held.
+    pub(crate) fn filter_sample(&self, key: &str) -> Option<Arc<FilterSample>> {
+        self.filter_samples.get(key)
+    }
+
+    /// Holds the sample of the rows that a filter of a scan keeps, by `key`.
+    pub(crate) fn insert_filter_sample(&self, key: String, sample: Arc<FilterSample>) {
+        self.filter_samples.insert(key, sample);
     }
 
     pub(crate) fn table_metadata(&self, location: &str) -> Option<Arc<TableMetadata>> {

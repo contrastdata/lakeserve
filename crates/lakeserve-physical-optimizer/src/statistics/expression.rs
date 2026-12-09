@@ -332,7 +332,7 @@ fn range_values(min: &ScalarValue, max: &ScalarValue, data_type: &DataType) -> O
 /// The distinct values of `rows` rows of which a sample of `sampled` values holds `distinct`, of
 /// which `once` only once: Haas and Stokes' Duj1 estimator, `n d / (n - f1 + f1 n / N)`, as
 /// PostgreSQL's `ANALYZE` estimates a column's distinct values.
-fn duj1(sampled: usize, distinct: usize, once: usize, rows: usize) -> f64 {
+pub(super) fn duj1(sampled: usize, distinct: usize, once: usize, rows: usize) -> f64 {
     let (n, d, f1, total) = (
         sampled as f64,
         distinct as f64,
