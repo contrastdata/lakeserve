@@ -36,7 +36,7 @@ use lakeserve_maintenance::{
 };
 use log::{debug, info, warn};
 use serde::Serialize;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -208,7 +208,6 @@ struct Shared {
     clock: Arc<dyn Clock>,
     own: Arc<GeneratedSnapshotIds>,
     tables: Mutex<HashMap<Vec<String>, TableState>>,
-    actions: Semaphore,
     counters: Counters,
     wake: Notify,
     /// Set to list the catalogs again at once.
@@ -260,7 +259,6 @@ impl MaintenanceService {
         counts: Arc<FileCounts>,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
-        let concurrency = options.concurrency.max(1);
         let shared = Arc::new(Shared {
             options,
             sessions,
@@ -268,7 +266,6 @@ impl MaintenanceService {
             clock,
             own: Arc::default(),
             tables: Mutex::default(),
-            actions: Semaphore::new(concurrency),
             counters: Counters::default(),
             wake: Notify::new(),
             rediscover: AtomicBool::new(false),
@@ -349,34 +346,40 @@ impl MaintenanceService {
 
 async fn run(shared: Arc<Shared>) {
     let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut pending = Vec::new();
+    let concurrency = shared.options.concurrency.max(1);
     let mut next_discovery = 0i64;
     loop {
         if shared.stopping.is_cancelled() {
             break;
         }
         let now = shared.now();
-        if now >= next_discovery || shared.rediscover.swap(false, Ordering::AcqRel) {
+        if shared.rediscover.swap(false, Ordering::AcqRel) || now >= next_discovery {
             tokio::select! {
                 () = shared.stopping.cancelled() => break,
                 () = discover(&shared) => {}
             }
             next_discovery = shared.now() + millis(DISCOVERY_INTERVAL);
         }
-        let due: Vec<Vec<String>> = {
-            let mut tables = shared.lock();
-            tables
-                .iter_mut()
-                .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
-                .map(|(name, state)| {
-                    state.busy = true;
-                    name.clone()
-                })
-                .collect()
-        };
-        for name in due {
-            tasks.spawn(check(Arc::clone(&shared), name));
-        }
         while tasks.try_join_next().is_some() {}
+        if tasks.len() < concurrency {
+            let mut tables = shared.lock();
+            if pending.is_empty() {
+                pending.extend(
+                    tables
+                        .iter()
+                        .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
+                        .map(|(name, _)| name.clone()),
+                );
+            }
+            while tasks.len() < concurrency {
+                let Some(name) = pending.pop() else { break };
+                if let Some(state) = tables.get_mut(&name) {
+                    state.busy = true;
+                    tasks.spawn(check(Arc::clone(&shared), name));
+                }
+            }
+        }
         tokio::select! {
             () = shared.stopping.cancelled() => break,
             () = shared.wake.notified() => {}
@@ -451,8 +454,6 @@ enum Outcome {
     },
     /// An action ran; look again soon.
     Acted,
-    /// An action is due but all action slots are taken.
-    Waiting,
     Conflict,
     Failed(String),
     Cancelled,
@@ -492,7 +493,6 @@ async fn check(shared: Arc<Shared>, name: Vec<String>) {
             state.last_error = None;
             Duration::ZERO
         }
-        Outcome::Waiting => TICK,
         Outcome::Conflict => {
             shared.counters.conflicts.fetch_add(1, Ordering::Relaxed);
             CONFLICT_BACKOFF
@@ -556,9 +556,6 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     if shared.stopping.is_cancelled() {
         return Outcome::Idle { changed };
     }
-    let Ok(_slot) = shared.actions.try_acquire() else {
-        return Outcome::Waiting;
-    };
     if let Some(state) = shared.lock().get_mut(name) {
         state.running = Some(action.kind());
     }
