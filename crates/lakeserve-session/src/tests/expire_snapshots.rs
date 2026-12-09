@@ -127,6 +127,42 @@ async fn a_local_orphan_sweep_never_unlinks_through_directory_aliases() -> Resul
 }
 
 #[tokio::test]
+async fn sweeps_keep_relative_statistics_with_an_escaped_key() -> Result<()> {
+    use lakeserve_iceberg::spec::PartitionStatisticsFile;
+    let tables = local().await?;
+    tables
+        .sql("CREATE TABLE t USING iceberg AS SELECT 1 AS id")
+        .await?;
+    let dir = table_directory(&tables, "t");
+    let relative = "metadata/x%23.stats";
+    let file = dir.join(relative);
+    let orphan = file.with_file_name("abandoned.stats");
+    for path in [&file, &orphan] {
+        std::fs::write(path, b"test")?;
+        std::fs::File::open(path)?.set_modified(std::time::UNIX_EPOCH)?;
+    }
+    let mut head = metadata(&tables, "default/t")?;
+    head.partition_statistics.push(PartitionStatisticsFile {
+        snapshot_id: head.current_snapshot_id.ok_or("missing current snapshot")?,
+        statistics_path: relative.into(),
+        file_size_in_bytes: 4,
+    });
+    let version = std::fs::read_to_string(dir.join("metadata/version-hint.text"))?;
+    std::fs::write(
+        dir.join(format!("metadata/v{}.metadata.json", version.trim())),
+        head.to_json()?,
+    )?;
+    let call = "CALL spark_catalog.system.remove_orphan_files(table => 't'";
+    let listed = rows_of(&tables.sql(&format!("{call}, dry_run => true)")).await?)?;
+    let deleted = rows_of(&tables.sql(&format!("{call}, dry_run => false)")).await?)?;
+    assert_eq!(
+        (listed.len(), deleted.len(), file.exists(), orphan.exists()),
+        (1, 1, true, false)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -> Result<()> {
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
