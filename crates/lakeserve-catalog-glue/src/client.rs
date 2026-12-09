@@ -410,7 +410,7 @@ impl GlueClient {
         &self,
         database: &str,
         input: &TableInput,
-        version_id: Option<&str>,
+        version_id: &str,
         skip_archive: bool,
         publish_deadline: Option<PublishDeadline>,
     ) -> GlueResult<()> {

@@ -300,11 +300,21 @@ impl GlueCatalogProvider {
                     .await
             }
             Some(glue) => {
+                let version = glue
+                    .version_id
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        CatalogError::CommitRejected(format!(
+                            "Glue returned no version for {}",
+                            qualified(database, table)
+                        ))
+                    })?;
                 self.client
                     .update_table(
                         database,
                         &input,
-                        glue.version_id.as_deref(),
+                        version,
                         self.options.skip_archive,
                         publish_deadline,
                     )

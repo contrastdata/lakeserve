@@ -522,6 +522,31 @@ async fn a_moved_pointer_is_a_conflict_without_an_update() {
 }
 
 #[tokio::test]
+async fn review_missing_version_cannot_send_an_unconditional_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    let server = MockServer::start().await;
+    let mut table = glue_table(&first, "7");
+    table["Table"].as_object_mut().unwrap().remove("VersionId");
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(table))
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateTable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let result = provider(&server)
+        .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+        .await;
+    assert!(
+        matches!(result, Err(CatalogError::CommitRejected(_))),
+        "{result:?}"
+    );
+    assert!(requests(&server, "UpdateTable").await.is_empty());
+}
+
+#[tokio::test]
 async fn a_concurrent_glue_update_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (_, first, second) = table_files(&dir);
