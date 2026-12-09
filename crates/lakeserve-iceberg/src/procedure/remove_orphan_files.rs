@@ -7,7 +7,7 @@ use datafusion::execution::TaskContext;
 use futures::TryStreamExt;
 use lakeserve_catalog::lakehouse::LakehouseCapability;
 use lakeserve_catalog::manager::CatalogManager;
-use lakeserve_common::storage_credentials::store_scope;
+use lakeserve_common::storage_credentials::{canonical_store_scheme, store_scope, unscoped_scheme};
 use lakeserve_common_datafusion::catalog::{CommitAuthority, PublishDeadline};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_source::lakeprocedure::LakeProcedureInvocation;
@@ -57,7 +57,11 @@ impl Prefixes {
         let equal = |map: &BTreeMap<String, String>, a: &str, b: &str| {
             map.get(a).map_or(a, String::as_str) == map.get(b).map_or(b, String::as_str)
         };
-        equal(&self.schemes, valid.scheme(), actual.scheme())
+        let (a, b) = (
+            unscoped_scheme(valid.scheme()),
+            unscoped_scheme(actual.scheme()),
+        );
+        (equal(&self.schemes, a, b) || canonical_store_scheme(a) == canonical_store_scheme(b))
             && (valid.authority().is_empty()
                 || equal(&self.authorities, valid.authority(), actual.authority()))
     }
@@ -436,6 +440,21 @@ mod tests {
             ],
         };
         assert_eq!(sweep(&table.ctx, &url, &target, &call).await?.num_rows(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn native_store_aliases_cannot_make_reachable_files_orphans() -> Result<(), url::ParseError> {
+        let prefixes = Prefixes {
+            schemes: BTreeMap::new(),
+            authorities: BTreeMap::new(),
+        };
+        for (reference, target) in [
+            ("s3://bucket/t", "s3+scoped-0000000000000010://bucket/t"),
+            ("abfs://account/t", "abfss://account/t"),
+        ] {
+            assert!(prefixes.agrees(&Url::parse(reference)?, &Url::parse(target)?));
+        }
         Ok(())
     }
 }
