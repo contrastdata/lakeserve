@@ -638,31 +638,22 @@ impl CarriedStatistics {
 /// merges into older statistics. Statistics computed in full of a later snapshot, as those of an
 /// overwrite or of another computation, stay.
 fn superseded_statistics(metadata: &TableMetadata, snapshot_id: i64) -> Vec<i64> {
+    let mut id = metadata.current_snapshot().map(Snapshot::snapshot_id);
+    if id == Some(snapshot_id) {
+        return vec![];
+    }
     let parents = metadata
         .snapshots
         .iter()
         .map(|snapshot| (snapshot.snapshot_id(), snapshot.parent_snapshot_id()))
         .collect::<HashMap<_, _>>();
-    // The snapshots from the current one back to `snapshot_id`.
-    let mut since = vec![];
-    let mut id = metadata
-        .current_snapshot()
-        .map(|snapshot| snapshot.snapshot_id());
-    for _ in 0..=parents.len() {
-        let Some(current) = id else {
-            // The snapshot is not an ancestor of the current one, whose statistics stay.
+    let mut after = HashSet::new();
+    while id != Some(snapshot_id) {
+        let Some(current) = id.filter(|id| after.insert(*id)) else {
             return vec![];
         };
-        since.push(current);
-        if current == snapshot_id {
-            break;
-        }
         id = parents.get(&current).copied().flatten();
     }
-    if since.last() != Some(&snapshot_id) {
-        return vec![];
-    }
-    let after = &since[..since.len() - 1];
     metadata
         .statistics
         .iter()
@@ -816,11 +807,9 @@ pub(crate) async fn commit_table_stats(
                 // from those snapshots reaches with their changes unreflected.
                 let mut updates = vec![TableUpdate::SetStatistics { statistics }];
                 if !named {
-                    updates.extend(
-                        superseded_statistics(&metadata, snapshot_id)
-                            .into_iter()
-                            .map(|snapshot_id| TableUpdate::RemoveStatistics { snapshot_id }),
-                    );
+                    for snapshot_id in superseded_statistics(&metadata, snapshot_id) {
+                        updates.push(TableUpdate::RemoveStatistics { snapshot_id });
+                    }
                 }
                 Ok(PreparedSnapshotOperation {
                     requirements: vec![],
