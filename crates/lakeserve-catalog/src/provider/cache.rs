@@ -18,7 +18,7 @@ use crate::lakehouse::{
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, TableCreationDefaults,
+    Namespace, TableCreationDefaults, TableGcGuard,
 };
 
 #[derive(Clone)]
@@ -304,6 +304,14 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
 
     fn purges_dropped_tables(&self) -> bool {
         self.inner.purges_dropped_tables()
+    }
+
+    async fn lock_table_for_gc(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Option<TableGcGuard>> {
+        self.inner.lock_table_for_gc(database, table).await
     }
 
     async fn resolve_lakehouse_table(

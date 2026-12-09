@@ -34,12 +34,12 @@ use lakeserve_catalog::lakehouse::{
 use lakeserve_catalog::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, TableCreationDefaults,
+    Namespace, TableCreationDefaults, TableGcGuard,
 };
 use lakeserve_catalog::utils::{quote_name_if_needed, quote_namespace_if_needed};
 use lakeserve_common_datafusion::catalog::managed::metadata_location_value;
 use lakeserve_common_datafusion::catalog::{
-    DatabaseStatus, LakehouseOperation, TableKind, TableStatus,
+    DatabaseStatus, LakehouseOperation, PublishDeadline, TableKind, TableStatus,
 };
 use lakeserve_common_datafusion::utils::object_path::{
     check_local_directory_url, file_url_to_local_path, local_directory_url,
@@ -181,11 +181,10 @@ impl IcebergLocalCatalogProvider {
         })
     }
 
-    async fn locked<T: Send + 'static>(
+    async fn publication_locks(
         &self,
         table: Option<&Url>,
-        write: impl Future<Output = CatalogResult<T>> + Send + 'static,
-    ) -> CatalogResult<T> {
+    ) -> CatalogResult<(std::fs::File, Option<std::fs::File>)> {
         let root = self.writable_root()?;
         let gate = lock_file(&root, ".lakeserve-warehouse.lock", table.is_none()).await?;
         let writer = match table {
@@ -198,8 +197,17 @@ impl IcebergLocalCatalogProvider {
             }
             None => None,
         };
+        Ok((gate, writer))
+    }
+
+    async fn locked<T: Send + 'static>(
+        &self,
+        table: Option<&Url>,
+        write: impl Future<Output = CatalogResult<T>> + Send + 'static,
+    ) -> CatalogResult<T> {
+        let locks = self.publication_locks(table).await?;
         tokio::spawn(async move {
-            let _locks = (gate, writer);
+            let _locks = locks;
             write.await
         })
         .await
@@ -292,6 +300,7 @@ impl IcebergLocalCatalogProvider {
         base: Option<(String, Arc<TableMetadata>)>,
         requirements: &[TableRequirement],
         updates: &[TableUpdate],
+        deadline: Option<PublishDeadline>,
     ) -> CatalogResult<r#gen::LoadTableResult> {
         #[cfg(test)]
         if let Some((false, barrier)) = &self.pause_publication {
@@ -304,7 +313,7 @@ impl IcebergLocalCatalogProvider {
         let (requirements, updates) = (requirements.to_vec(), updates.to_vec());
         self.locked(Some(&table_url), async move {
             catalog
-                .publish(&database, &table, base, &requirements, &updates)
+                .publish(&database, &table, base, &requirements, &updates, deadline)
                 .await
         })
         .await
@@ -317,6 +326,7 @@ impl IcebergLocalCatalogProvider {
         base: Option<(String, Arc<TableMetadata>)>,
         requirements: &[TableRequirement],
         updates: &[TableUpdate],
+        deadline: Option<PublishDeadline>,
     ) -> CatalogResult<r#gen::LoadTableResult> {
         let display = display_table(database, table);
         let table_url = self.table_url(database, table)?;
@@ -381,6 +391,11 @@ impl IcebergLocalCatalogProvider {
         if let Some((true, barrier)) = &self.pause_publication {
             barrier.wait().await;
             barrier.wait().await;
+        }
+        if let Some(deadline) = deadline {
+            deadline
+                .check()
+                .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
         }
         match file.write(&store_context).await {
             Ok(MetadataWriteOutcome::Written) => {}
@@ -780,6 +795,15 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         true
     }
 
+    async fn lock_table_for_gc(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Option<TableGcGuard>> {
+        let url = self.table_url(database, table)?;
+        Ok(Some(Box::new(self.publication_locks(Some(&url)).await?)))
+    }
+
     async fn resolve_lakehouse_table(
         &self,
         database: &Namespace,
@@ -944,7 +968,14 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         }
         .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
         let result = match self
-            .commit(database, table, base, &staged.requirements, &staged.updates)
+            .commit(
+                database,
+                table,
+                base,
+                &staged.requirements,
+                &staged.updates,
+                None,
+            )
             .await
         {
             Err(CatalogError::Conflict(_)) if staged.creates_table() => {
@@ -1077,7 +1108,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
             }
             let base = Some((location, metadata));
             let conflict = match self
-                .commit(database, table, base, &requirements, &updates)
+                .commit(database, table, base, &requirements, &updates, None)
                 .await
             {
                 Ok(_) => return Ok(()),
@@ -1137,7 +1168,14 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
             )));
         }
         let result = self
-            .commit(database, table, base, &requirements, &updates)
+            .commit(
+                database,
+                table,
+                base,
+                &requirements,
+                &updates,
+                context.publish_deadline,
+            )
             .await?;
         let payload = match payload {
             Some(payload) => payload,
