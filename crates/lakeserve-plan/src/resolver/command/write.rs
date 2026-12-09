@@ -297,6 +297,23 @@ impl PlanResolver<'_> {
                 column_match,
             } => {
                 let mut info = self.resolve_table_info(&table).await?;
+                if let Some((expected, schema_id)) = self.buffered_target {
+                    let current = info
+                        .as_ref()
+                        .and_then(|i| i.lakehouse_table.as_ref())
+                        .and_then(|context| context.iceberg_schema_version);
+                    if current.is_none_or(|(uuid, _)| uuid != expected) {
+                        return Err(PlanError::analysis(format!(
+                            "[TABLE_OR_VIEW_NOT_FOUND] The table {} was dropped or replaced",
+                            quote_table_name(&table)
+                        )));
+                    }
+                    if current != Some((expected, schema_id)) {
+                        return Err(PlanError::analysis(
+                            "table schema changed before the buffered insert committed",
+                        ));
+                    }
+                }
                 if !insert_partition.is_empty()
                     && let Some(context) = info.as_mut().and_then(|i| i.lakehouse_table.as_mut())
                 {

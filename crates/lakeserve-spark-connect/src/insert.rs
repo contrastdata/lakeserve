@@ -407,19 +407,15 @@ async fn commit_rows(
         .plan_config()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let plan = PlanResolver::new(ctx, config)
+        .with_buffered_target((table.uuid, table.schema_id))
         .resolve_append(&table.name, schema, batches)
         .await
         .map_err(plan_error)?;
-    let Some(append) = bufferable_append(&plan) else {
+    if bufferable_append(&plan).is_none() {
         return Err(DataFusionError::Plan(format!(
             "{} is no longer an Iceberg table that buffered inserts append to",
             table.name.join(".")
         )));
-    };
-    if append.version.0 == table.uuid && append.version.1 != table.schema_id {
-        return Err(DataFusionError::Plan(
-            "table schema changed before the buffered insert committed".to_string(),
-        ));
     }
     let plan = buffered_append(plan, table.uuid)?;
     let answer = run_plan(ctx, plan).await?;

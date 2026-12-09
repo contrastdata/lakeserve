@@ -567,6 +567,36 @@ fn a_replaced_table_fails_waiting_statements_as_not_found() {
 }
 
 #[test]
+fn a_replacement_with_different_columns_still_reports_the_missing_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(4), 256 << 20);
+    run(&config, || {
+        with_buffer(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t VALUES (0)").await.unwrap();
+            let other = connect(at.pg).await;
+            let waiting =
+                tokio::spawn(async move { affected(&other, "INSERT INTO t VALUES (1)").await });
+            while inserts.stats().buffered_bytes == 0 {
+                tokio::task::yield_now().await;
+            }
+            client.batch_execute("DROP TABLE t").await.unwrap();
+            client
+                .batch_execute("CREATE TABLE t (replacement TEXT)")
+                .await
+                .unwrap();
+            let error = waiting.await.unwrap().unwrap_err();
+            assert_eq!(code(&error), SqlState::UNDEFINED_TABLE, "{error:?}");
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
+        })
+    });
+}
+
+#[test]
 fn a_buffered_insert_does_not_write_a_replacement_column() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(4), 256 << 20);
