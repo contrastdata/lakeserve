@@ -823,6 +823,15 @@ impl CatalogProvider for GlueCatalogProvider {
             Err(e) => return Err(table_error(&to, destination_table, e)),
         }
         if let Err(e) = self.client.delete_table(&from, table).await {
+            if e.state_unknown() {
+                return Err(CatalogError::CommitStateUnknown(
+                    format!(
+                        "renaming {}: deletion of the old name may have succeeded: {e}",
+                        qualified(&from, table)
+                    )
+                    .into(),
+                ));
+            }
             // Both names would point at the same files: undo the new one.
             if let Err(undo) = self.client.delete_table(&to, destination_table).await {
                 log::error!(

@@ -468,10 +468,7 @@ impl GlueClient {
                     return serde_json::from_slice(if bytes.is_empty() { b"{}" } else { &bytes })
                         .map_err(|e| GlueError::Response(format!("{operation}: {e}")));
                 }
-                Err(error)
-                    if matches!(operation, "UpdateTable" | "CreateTable")
-                        && error.state_unknown() =>
-                {
+                Err(error) if !operation.starts_with("Get") && error.state_unknown() => {
                     return Err(error);
                 }
                 Err(error) if attempt < ATTEMPTS && error.retryable() => {

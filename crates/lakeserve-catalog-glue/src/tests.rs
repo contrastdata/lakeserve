@@ -547,6 +547,31 @@ async fn review_missing_version_cannot_send_an_unconditional_update() {
 }
 
 #[tokio::test]
+async fn review_ambiguous_source_deletion_keeps_the_renamed_table() {
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table("s3://b/t/1.json", "3")))
+        .mount(&server)
+        .await;
+    Mock::given(target("CreateTable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(target("DeleteTable"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let result = provider(&server).rename_table(&db(), "t", &db(), "u").await;
+    let deleted = requests(&server, "DeleteTable").await;
+    assert_eq!(deleted.len(), 1, "{deleted:?}");
+    assert_eq!(deleted[0]["Name"], "t");
+    assert!(
+        matches!(result, Err(CatalogError::CommitStateUnknown(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_concurrent_glue_update_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let (_, first, second) = table_files(&dir);
