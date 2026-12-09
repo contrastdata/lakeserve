@@ -21,9 +21,8 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
-use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
+use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, PublishDeadline};
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
-use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use url::Url;
 
@@ -563,10 +562,7 @@ pub(super) async fn copy_carried_statistics(
         );
         let location = absolute_location(table_url, &name);
         let dest = store.resolve_to_absolute_path(&location)?;
-        uploads
-            .create(&store.base, dest.clone(), Default::default())
-            .await?;
-        store.base.copy(&source, &dest).await?;
+        uploads.copy(&store.base, source, dest).await?;
         statistics.statistics_path = location;
     }
     Ok(())
@@ -589,7 +585,7 @@ async fn execute_expire(
         lakehouse_table,
         true,
         uuid,
-        Default::default(),
+        (PublishDeadline::start(), Default::default()),
         |metadata| async move { call.prepare(ctx, table_url, &metadata).await },
     )
     .await?;

@@ -36,8 +36,8 @@ use lakeserve_common::utils::http::LAKESERVE_USER_AGENT;
 use lakeserve_common_datafusion::catalog::managed::METADATA_LOCATION_KEY;
 use lakeserve_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
-    DatabaseStatus, IcebergRestTableSessionRef, ScanAuthority, TableAccessSessionRef,
-    TableColumnStatus, TableKind, TableStatus, VendedStorageCredentials,
+    DatabaseStatus, IcebergRestTableSessionRef, PublishDeadline, ScanAuthority,
+    TableAccessSessionRef, TableColumnStatus, TableKind, TableStatus, VendedStorageCredentials,
 };
 use lakeserve_iceberg::operations::commit_retry::CommitRetryPolicy;
 use lakeserve_iceberg::utils::partition_transform::{
@@ -201,6 +201,42 @@ struct Endpoint {
     strong_etags: Arc<AtomicBool>,
 }
 
+#[derive(Debug)]
+struct PublicationSigner {
+    signer: Option<Arc<dyn RequestSigner>>,
+    deadline: PublishDeadline,
+}
+
+#[async_trait::async_trait]
+impl RequestSigner for PublicationSigner {
+    async fn sign(
+        &self,
+        request: reqwest::Request,
+    ) -> Result<reqwest::Request, Box<dyn std::error::Error + Send + Sync>> {
+        let request = match &self.signer {
+            Some(signer) => signer.sign(request).await?,
+            None => request,
+        };
+        self.deadline.check()?;
+        Ok(request)
+    }
+}
+
+fn before_publication(deadline: Option<PublishDeadline>, error: CatalogError) -> CatalogError {
+    if deadline.is_some()
+        && !matches!(
+            error,
+            CatalogError::Conflict(_)
+                | CatalogError::NotSupported(_)
+                | CatalogError::UnsupportedCapability(_)
+        )
+    {
+        CatalogError::CommitRejected(error.to_string())
+    } else {
+        error
+    }
+}
+
 impl Endpoint {
     /// Builds a client that sends the credential as it is now.
     async fn client(&self) -> CatalogResult<ApiClient> {
@@ -247,6 +283,7 @@ pub struct IcebergRestCatalogProvider {
     http_client: reqwest::Client,
     /// The HTTP client of requests that change the catalog.
     write_http_client: reqwest::Client,
+    publication_http_client: reqwest::Client,
     resolved_catalog_config: OnceCell<CatalogConfig<'static>>,
     signer: Option<Arc<dyn RequestSigner>>,
     table_states: TableStates,
@@ -271,12 +308,20 @@ impl IcebergRestCatalogProvider {
             .as_ref()
             .map(|sigv4| Arc::new(SigV4Signer::new(sigv4)) as Arc<dyn RequestSigner>);
         let http_client = rest_http_client(
-            REST_CONNECT_TIMEOUT,
+            reqwest::Client::builder(),
             REST_REQUEST_TIMEOUT.max(options.table_state.request_timeout),
             options.gzip,
         )?;
         let write_http_client = rest_http_client(
-            REST_CONNECT_TIMEOUT,
+            reqwest::Client::builder(),
+            REST_WRITE_REQUEST_TIMEOUT,
+            options.gzip,
+        )?;
+        let publication_http_client = rest_http_client(
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none()),
             REST_WRITE_REQUEST_TIMEOUT,
             options.gzip,
         )?;
@@ -288,6 +333,7 @@ impl IcebergRestCatalogProvider {
             options,
             http_client,
             write_http_client,
+            publication_http_client,
             resolved_catalog_config: OnceCell::new(),
             signer,
             table_states,
@@ -360,12 +406,37 @@ impl IcebergRestCatalogProvider {
         F: Fn(ApiClient) -> Fut,
         Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
     {
-        let config = self.resolved_catalog_config().await?;
-        let endpoint = Endpoint {
+        self.with_publication_auth_retry(None, call).await
+    }
+
+    async fn with_publication_auth_retry<T, E, F, Fut>(
+        &self,
+        publish_deadline: Option<PublishDeadline>,
+        call: F,
+    ) -> CatalogResult<Result<T, ApiError<E>>>
+    where
+        F: Fn(ApiClient) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ApiError<E>>>,
+    {
+        let unsubmitted = |error| before_publication(publish_deadline, error);
+        let config = self.resolved_catalog_config().await.map_err(unsubmitted)?;
+        let mut endpoint = Endpoint {
             http_client: self.write_http_client.clone(),
-            ..self.endpoint(config)?
+            ..self.endpoint(config).map_err(unsubmitted)?
         };
-        endpoint.with_auth_retry(call).await
+        if let Some(deadline) = publish_deadline {
+            endpoint.http_client = self.publication_http_client.clone();
+            endpoint.signer = Some(Arc::new(PublicationSigner {
+                signer: endpoint.signer.take(),
+                deadline,
+            }));
+        }
+        match endpoint.with_auth_retry(call).await.map_err(unsubmitted)? {
+            Err(ApiError::Signing(e)) if publish_deadline.is_some() => {
+                Err(CatalogError::CommitRejected(e.to_string()))
+            }
+            result => Ok(result),
+        }
     }
 
     fn commit_state_is_unknown<E>(error: &ApiError<E>) -> bool {
@@ -378,6 +449,13 @@ impl IcebergRestCatalogProvider {
                 _ => false,
             },
         }
+    }
+
+    fn commit_definitely_rejected<E>(error: &ApiError<E>) -> bool {
+        matches!(
+            error.status().map(|status| status.as_u16()),
+            Some(400 | 401 | 403 | 404 | 422 | 429 | 501)
+        ) || matches!(error, ApiError::Request(err) if err.is_builder() || err.is_connect())
     }
 
     /// Sends `call` for each page of a listing until the catalog returns no `next-page-token`,
@@ -1454,7 +1532,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             let prefix = catalog_config.prefix();
             let namespace = catalog_config.namespace_string(database)?;
             let result = self
-                .with_write_auth_retry(|client| {
+                .with_publication_auth_retry(options.publish_deadline, |client| {
                     let prefix = prefix.clone();
                     let namespace = namespace.clone();
                     let request = request.clone();
@@ -1479,11 +1557,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
         }
 
+        let publish_deadline = options.publish_deadline;
         let mut request = create_table_request(table, options)?;
         if request.location.is_none() {
             request.location = self.default_table_location(database, table).await?;
         }
-        let result = self.send_create_table(database, &request).await?;
+        let result = self
+            .send_create_table(database, &request, publish_deadline)
+            .await?;
         self.forget_table_state(database, table).await?;
         Self::load_table_result_to_status(&self.name, database, table, &result)
     }
@@ -1682,7 +1763,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             let mut catalog_table = vec![self.name.clone()];
             catalog_table.extend(Vec::<String>::from(database.clone()));
             catalog_table.push(table.to_string());
-            let context = lakeserve_catalog::lakehouse::resolve_lakehouse_table_status(
+            let mut context = lakeserve_catalog::lakehouse::resolve_lakehouse_table_status(
                 self.name.clone(),
                 catalog_table,
                 &status,
@@ -1690,6 +1771,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 &self.lakehouse_capabilities(),
             )
             .execution;
+            context.publish_deadline = options.publish_deadline();
             let outcome = self
                 .commit_lakehouse_table(
                     database,
@@ -1758,23 +1840,28 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             )));
         }
 
-        let catalog_config = self.resolved_catalog_config().await?;
-        let namespace = catalog_config.namespace_string(database)?;
+        let unsubmitted = |error| before_publication(context.publish_deadline, error);
+        let catalog_config = self.resolved_catalog_config().await.map_err(unsubmitted)?;
+        let namespace = catalog_config
+            .namespace_string(database)
+            .map_err(unsubmitted)?;
         let requirements = requirements
             .into_iter()
             .map(serde_json::from_value)
             .collect::<Result<Vec<crate::r#gen::TableRequirement>, _>>()
             .map_err(|e| {
-                CatalogError::External(format!(
+                unsubmitted(CatalogError::External(format!(
                     "Failed to parse Iceberg REST commit requirements: {e}"
-                ))
+                )))
             })?;
         let updates = updates
             .into_iter()
             .map(serde_json::from_value)
             .collect::<Result<Vec<crate::r#gen::TableUpdate>, _>>()
             .map_err(|e| {
-                CatalogError::External(format!("Failed to parse Iceberg REST commit updates: {e}"))
+                unsubmitted(CatalogError::External(format!(
+                    "Failed to parse Iceberg REST commit updates: {e}"
+                )))
             })?;
         let creates_table = requirements
             .iter()
@@ -1788,11 +1875,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             updates,
         };
         self.validate_glue_commit(database, table, &mut request)
-            .await?;
+            .await
+            .map_err(unsubmitted)?;
         let prefix = catalog_config.prefix();
         let table_name = table.to_string();
         let response = self
-            .with_write_auth_retry(|client| {
+            .with_publication_auth_retry(context.publish_deadline, |client| {
                 let prefix = prefix.clone();
                 let namespace = namespace.clone();
                 let table_name = table_name.clone();
@@ -1836,6 +1924,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     CatalogError::UnsupportedCapability(
                         "the catalog rejected atomic table creation; create an empty table explicitly before inserting".to_string(),
                     )
+                }
+                e if context.publish_deadline.is_some() && Self::commit_definitely_rejected(&e) => {
+                    CatalogError::CommitRejected(e.to_string())
                 }
                 e if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => CatalogError::NotFound(
                     CatalogObject::Table,
@@ -2290,15 +2381,15 @@ impl ListingPage for crate::r#gen::ListTablesResponse {
 /// The HTTP client of every catalog request, so that a catalog that stops answering fails the
 /// request instead of holding it for ever.
 fn rest_http_client(
-    connect_timeout: Duration,
+    builder: reqwest::ClientBuilder,
     request_timeout: Duration,
     gzip: bool,
 ) -> CatalogResult<reqwest::Client> {
-    reqwest::Client::builder()
+    builder
         // `loadTable` answers carry the whole table metadata, which grows with every snapshot
         // and compresses well.
         .gzip(gzip)
-        .connect_timeout(connect_timeout)
+        .connect_timeout(REST_CONNECT_TIMEOUT)
         .timeout(request_timeout)
         .build()
         .map_err(|e| {

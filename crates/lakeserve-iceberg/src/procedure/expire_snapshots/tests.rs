@@ -379,6 +379,7 @@ pub(in crate::procedure) mod files {
 
     use super::super::unreachable_files;
     use super::metadata;
+    use crate::operations::write::uncommitted::UncommittedFiles;
     use crate::procedure::reachable::FileKind;
     use crate::spec::manifest::{ManifestMetadata, ManifestWriterBuilder};
     use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
@@ -1066,7 +1067,7 @@ pub(in crate::procedure) mod files {
             .await?;
         let store: Arc<dyn ObjectStore> = table.store.clone();
         let files = crate::io::StoreContext::new(store.clone(), &table.url)?;
-        let mut uploads = super::UncommittedFiles::default();
+        let mut uploads = UncommittedFiles::default();
         super::copy_carried_statistics(&files, &table.url, &mut b.updates, &mut uploads).await?;
         uploads.hand_on();
         let (first, _) = apply_table_updates(Some((&base, "base")), &a.updates)?;

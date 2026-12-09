@@ -114,8 +114,15 @@ impl TestContext {
     }
 
     async fn commit_table(&self) -> CatalogResult<LakehouseCommitOutcome> {
+        self.commit_with_deadline(None).await
+    }
+
+    async fn commit_with_deadline(
+        &self,
+        publish_deadline: Option<PublishDeadline>,
+    ) -> CatalogResult<LakehouseCommitOutcome> {
         let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
-        let context = LakehouseExecutionContext::catalog_table_context(
+        let mut context = LakehouseExecutionContext::catalog_table_context(
             CatalogProviderId(self.name.clone()),
             vec![self.name.clone(), "db1".to_string(), "table1".to_string()],
             CatalogTableIdentity {
@@ -131,6 +138,7 @@ impl TestContext {
             },
             ScanAuthority::ClientLakeSource,
         );
+        context.publish_deadline = publish_deadline;
         self.catalog
             .commit_lakehouse_table(
                 &namespace,
@@ -183,6 +191,7 @@ fn simple_create_table_options() -> CreateTableOptions {
         properties: vec![],
         is_external: false,
         is_write_precondition: true,
+        publish_deadline: None,
     }
 }
 
@@ -957,7 +966,7 @@ async fn a_listing_that_times_out_is_retryable() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
+        rest_http_client(reqwest::Client::builder(), Duration::from_millis(100), true).unwrap();
     Mock::given(method("GET"))
         .and(path(ctx.path("/namespaces/ns1/tables")))
         .respond_with(
@@ -3953,6 +3962,41 @@ async fn test_get_database() {
 }
 
 #[tokio::test]
+async fn publish_deadline_is_checked_after_signing_even_on_the_auth_retry() {
+    #[derive(Debug)]
+    struct Signer(AtomicUsize);
+    #[async_trait::async_trait]
+    impl RequestSigner for Signer {
+        async fn sign(
+            &self,
+            request: reqwest::Request,
+        ) -> Result<reqwest::Request, Box<dyn std::error::Error + Send + Sync>> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 1 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(request)
+        }
+    }
+    let mut ctx = TestContext::new(Some("test")).await;
+    ctx.catalog.resolved_catalog_config().await.unwrap();
+    let signer = Arc::new(Signer(AtomicUsize::new(0)));
+    ctx.catalog.signer = Some(signer.clone());
+    Mock::given(method("POST"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&ctx.server)
+        .await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let deadline = PublishDeadline::from_unix_millis(now.as_millis() as i64 + 1000);
+    let err = ctx.commit_with_deadline(Some(deadline)).await.unwrap_err();
+    assert!(matches!(err, CatalogError::CommitRejected(_)), "{err}");
+    assert_eq!(signer.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn commit_reports_unknown_state_without_retrying() {
     for status in [200, 500, 502, 503, 504] {
         for json_body in [false, true] {
@@ -4012,7 +4056,7 @@ async fn commit_response_timeout_is_unknown() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
+        rest_http_client(reqwest::Client::builder(), Duration::from_millis(100), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -4035,9 +4079,9 @@ async fn a_commit_is_not_cut_off_at_the_time_limit_of_reads() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
+        rest_http_client(reqwest::Client::builder(), Duration::from_millis(100), true).unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_secs(5), true).unwrap();
+        rest_http_client(reqwest::Client::builder(), Duration::from_secs(5), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -4517,7 +4561,7 @@ async fn glue_schema_guard_checks_create_replace_and_nested_requested_schemas() 
         let request = create_table_request("new", options.clone()).unwrap();
         let error = context
             .catalog
-            .send_create_table(&namespace, &request)
+            .send_create_table(&namespace, &request, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Inner"), "{error}");

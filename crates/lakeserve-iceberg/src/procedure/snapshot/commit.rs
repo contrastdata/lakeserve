@@ -5,6 +5,7 @@ use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, PublishDeadline};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
@@ -46,7 +47,7 @@ pub(crate) async fn commit_snapshot_operation(
     ctx: &TaskContext,
     table_url: &url::Url,
     table_properties: &[(String, String)],
-    lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
     operation: SnapshotOperation,
     output_schema: datafusion::arrow::datatypes::SchemaRef,
 ) -> Result<RecordBatch> {
@@ -57,7 +58,7 @@ pub(crate) async fn commit_snapshot_operation(
         lakehouse_table,
         false,
         None,
-        UncommittedFiles::default(),
+        (PublishDeadline::start(), UncommittedFiles::default()),
         |metadata| std::future::ready(operation.prepare(&metadata, output_schema.clone())),
     )
     .await?;
@@ -70,16 +71,19 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     ctx: &TaskContext,
     table_url: &url::Url,
     table_properties: &[(String, String)],
-    lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
     require_exact_base: bool,
     expected_uuid: Option<uuid::Uuid>,
-    mut uploads: UncommittedFiles,
+    (deadline, mut uploads): (PublishDeadline, UncommittedFiles),
     mut prepare: F,
 ) -> Result<CommittedOperation<T>>
 where
     F: FnMut(TableMetadata) -> Fut,
     Fut: Future<Output = Result<PreparedSnapshotOperation<T>>>,
 {
+    let deadline = lakehouse_table
+        .and_then(|table| table.publish_deadline)
+        .map_or(deadline, |existing| existing.min(deadline));
     let object_store = ctx
         .runtime_env()
         .object_store_registry
@@ -154,9 +158,9 @@ where
                     "missing lakehouse context for Iceberg procedure commit".to_string(),
                 )
             })?;
-            let updates = &mut prepared.updates;
             if require_exact_base
-                && updates
+                && prepared
+                    .updates
                     .iter()
                     .any(|update| matches!(update, TableUpdate::SetStatistics { .. }))
                 && !ctx
@@ -167,7 +171,7 @@ where
                 crate::procedure::expire_snapshots::copy_carried_statistics(
                     &store_context,
                     table_url,
-                    updates,
+                    &mut prepared.updates,
                     &mut uploads,
                 )
                 .await?;
@@ -176,8 +180,9 @@ where
                 .commit(
                     context,
                     requirements,
-                    updates.clone(),
+                    prepared.updates.clone(),
                     metadata_location.clone().filter(|_| require_exact_base),
+                    deadline,
                     || uploads.submitted = true,
                 )
                 .await;
@@ -220,7 +225,7 @@ where
                     {
                         if require_exact_base {
                             return plan_err!(
-                                "Expiry committed but its predecessor is unknown; no files deleted"
+                                "Expiry may have committed on an unconfirmed predecessor; no files deleted"
                             );
                         }
                         return Ok(CommittedOperation {
@@ -241,9 +246,11 @@ where
                         IcebergCatalogCommitMode::CompatibilityCatalogCommit
                     ) =>
                 {
+                    uploads.submitted = false;
                     use_metadata_location_fallback = true;
                 }
                 CatalogCommitOutcome::NotSupported => {
+                    uploads.submitted = false;
                     return plan_err!(
                         "Iceberg catalog commit is not supported by the resolved catalog authority"
                     );
@@ -280,6 +287,7 @@ where
         };
         let prepared_metadata =
             MetadataFileCommit::prepare(table_url, &metadata, next_version, style)?;
+        deadline.check()?;
         uploads.submitted = !use_metadata_location_fallback;
         match prepared_metadata.write(&store_context).await? {
             MetadataWriteOutcome::Written => {
@@ -304,12 +312,13 @@ where
             && (use_metadata_location_fallback
                 || matches!(commit_mode, IcebergCatalogCommitMode::Filesystem))
         {
-            uploads.submitted = true;
             let recorded = IcebergCatalogCommitCoordinator::new(ctx, table)
                 .update_metadata_location(
                     table_properties,
                     recorded_metadata_location.as_deref(),
                     prepared_metadata.location(),
+                    deadline,
+                    || uploads.submitted = true,
                 )
                 .await;
             match recorded {
@@ -322,7 +331,12 @@ where
                     prepared_metadata.location(),
                     table.join(".")
                 ),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if crate::catalog_support::commit::definitely_rejected(&error) {
+                        uploads.submitted = false;
+                    }
+                    return Err(error);
+                }
             }
         }
         prepared_metadata.write_hint(&store_context).await;
@@ -367,3 +381,6 @@ async fn upload_published(
         _ => false,
     }))
 }
+
+#[cfg(test)]
+mod tests;

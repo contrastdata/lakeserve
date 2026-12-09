@@ -68,6 +68,7 @@ fn create_options(properties: Vec<(String, String)>) -> CreateTableOptions {
         properties,
         is_external: false,
         is_write_precondition: false,
+        publish_deadline: None,
     }
 }
 
@@ -461,6 +462,107 @@ fn catalog_with_shared_files(
 }
 
 #[tokio::test]
+async fn gc_guard_stale_publication_paused_before_the_lock_is_refused() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use lakeserve_common_datafusion::catalog::PublishDeadline;
+
+    let dir = TempDir::new().unwrap();
+    let mut writer = catalog(&dir);
+    create_namespace(&writer, &["db"]).await;
+    let db = namespace(&["db"]);
+    writer
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    writer.pause_publication = Some((false, Arc::clone(&barrier)));
+    let mut request = commit_request(vec![], set_property("k", "stale"));
+    let expires = SystemTime::now() + Duration::from_millis(100);
+    let epoch_ms = expires.duration_since(UNIX_EPOCH).unwrap().as_millis();
+    request.context.publish_deadline = Some(PublishDeadline::from_unix_millis(epoch_ms as i64));
+    let (commit, ()) = tokio::join!(writer.commit_lakehouse_table(&db, "t", request), async {
+        barrier.wait().await;
+        tokio::time::sleep(
+            expires
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        )
+        .await;
+        barrier.wait().await;
+    });
+    assert!(
+        matches!(commit, Err(CatalogError::CommitRejected(_))),
+        "{commit:?}"
+    );
+    assert!(!dir.path().join("db/t/metadata/v2.metadata.json").exists());
+}
+
+#[tokio::test]
+async fn gc_guard_waits_for_a_publication_even_if_its_caller_is_cancelled() {
+    use lakeserve_catalog::manager::{CatalogManager, CatalogManagerOptions};
+    use lakeserve_catalog::provider::{CachingCatalogProvider, RuntimeAwareCatalogProvider};
+
+    let dir = TempDir::new().unwrap();
+    let mut writer = catalog(&dir);
+    let reader = RuntimeAwareCatalogProvider::try_new(
+        || Ok(catalog(&dir)),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let reader = CachingCatalogProvider::new(Arc::new(reader), Default::default(), None);
+    let manager = CatalogManager::try_new(CatalogManagerOptions {
+        catalogs: HashMap::from([("local".into(), Arc::new(reader) as Arc<dyn CatalogProvider>)]),
+        default_catalog: "local".into(),
+        default_database: vec!["db".into()],
+        global_temporary_database: vec!["global_temp".into()],
+        global_temporary_views: Default::default(),
+    })
+    .unwrap();
+    create_namespace(&writer, &["db"]).await;
+    let db = namespace(&["db"]);
+    writer
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    writer.pause_publication = Some((true, Arc::clone(&barrier)));
+    let commit = tokio::spawn(async move {
+        writer
+            .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", "new")))
+            .await
+    });
+    barrier.wait().await;
+    commit.abort();
+    assert!(commit.await.unwrap_err().is_cancelled());
+
+    let name = ["local".into(), "db".into(), "t".into()];
+    let mut locking = std::pin::pin!(manager.lock_table_for_gc(&name));
+    assert!(futures::poll!(&mut locking).is_pending());
+    barrier.wait().await;
+    let guard = locking.await.unwrap().unwrap();
+    let warehouse = std::fs::File::open(dir.path().join(".lakeserve-warehouse.lock")).unwrap();
+    let table = std::fs::File::open(dir.path().join(table_lock_name("db/t".as_ref()))).unwrap();
+    assert!(matches!(
+        warehouse.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    warehouse.try_lock_shared().unwrap();
+    warehouse.unlock().unwrap();
+    assert!(matches!(
+        table.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let head = manager.get_table_for_commit(&name).await.unwrap();
+    assert_eq!(property(&head, "k").as_deref(), Some("new"));
+    drop(guard);
+    warehouse.try_lock().unwrap();
+    table.try_lock().unwrap();
+}
+
+#[tokio::test]
 async fn expiry_prepared_before_a_new_tag_conflicts_at_publication() {
     let dir = TempDir::new().unwrap();
     let catalog = catalog(&dir);
@@ -519,7 +621,7 @@ async fn of_two_commits_from_one_version_the_second_conflicts() {
         .unwrap();
     let base = catalog.current_metadata(&db, "t").await.unwrap();
     let first = catalog
-        .commit(&db, "t", base.clone(), &[], &set_property("a", "1"))
+        .commit(&db, "t", base.clone(), &[], &set_property("a", "1"), None)
         .await
         .unwrap();
     assert!(
@@ -529,7 +631,7 @@ async fn of_two_commits_from_one_version_the_second_conflicts() {
             .ends_with("v2.metadata.json")
     );
     let second = catalog
-        .commit(&db, "t", base, &[], &set_property("b", "2"))
+        .commit(&db, "t", base, &[], &set_property("b", "2"), None)
         .await;
     assert!(
         matches!(second, Err(CatalogError::Conflict(_))),
@@ -964,11 +1066,12 @@ async fn a_commit_onto_a_table_dropped_meanwhile_does_not_bring_it_back() {
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     catalog.pause_publication = Some((false, Arc::clone(&barrier)));
     let updates = set_property("k", "b");
-    let (committed, ()) = tokio::join!(catalog.commit(&db, "t", base, &[], &updates), async {
-        barrier.wait().await;
-        catalog.drop_table(&db, "t", drop).await.unwrap();
-        barrier.wait().await;
-    });
+    let (committed, ()) =
+        tokio::join!(catalog.commit(&db, "t", base, &[], &updates, None), async {
+            barrier.wait().await;
+            catalog.drop_table(&db, "t", drop).await.unwrap();
+            barrier.wait().await;
+        });
     catalog.pause_publication = None;
     assert!(
         matches!(committed, Err(CatalogError::NotFound(..))),
@@ -1002,20 +1105,21 @@ async fn a_commit_whose_base_was_cleaned_up_after_a_later_commit_stands() {
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     catalog.pause_publication = Some((true, Arc::clone(&barrier)));
     let updates = set_property("k", "b");
-    let (committed, ()) = tokio::join!(catalog.commit(&db, "t", base, &[], &updates), async {
-        barrier.wait().await;
-        let competing = std::fs::File::open(
-            dir.path()
-                .join(table_lock_name(std::path::Path::new("db/t"))),
-        )
-        .unwrap();
-        assert!(matches!(
-            competing.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        std::fs::remove_file(dir.path().join("db/t/metadata/v1.metadata.json")).unwrap();
-        barrier.wait().await;
-    });
+    let (committed, ()) =
+        tokio::join!(catalog.commit(&db, "t", base, &[], &updates, None), async {
+            barrier.wait().await;
+            let competing = std::fs::File::open(
+                dir.path()
+                    .join(table_lock_name(std::path::Path::new("db/t"))),
+            )
+            .unwrap();
+            assert!(matches!(
+                competing.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            std::fs::remove_file(dir.path().join("db/t/metadata/v1.metadata.json")).unwrap();
+            barrier.wait().await;
+        });
     let committed = committed.unwrap();
     assert!(
         committed
@@ -1050,7 +1154,7 @@ async fn review_stale_local_commit_cannot_reuse_cleaned_version_numbers() {
             .unwrap();
     }
     let committed = catalog
-        .commit(&db, "t", base, &[], &set_property("stale", "true"))
+        .commit(&db, "t", base, &[], &set_property("stale", "true"), None)
         .await;
     assert!(
         matches!(committed, Err(CatalogError::Conflict(_))),
@@ -1129,7 +1233,7 @@ async fn review_stale_commit_leaves_the_latest_local_version_current() {
             .unwrap();
     }
     let committed = catalog
-        .commit(&db, "t", base, &[], &set_property("stale", "true"))
+        .commit(&db, "t", base, &[], &set_property("stale", "true"), None)
         .await;
     let table = Path::from_filesystem_path(dir.path().join("db/t")).unwrap();
     let current = current_metadata_file(&LocalFileSystem::new(), &table)
@@ -1173,7 +1277,7 @@ async fn review_stale_local_commit_cannot_replace_a_recreated_table() {
     let (_, new_table) = catalog.current_metadata(&db, "t").await.unwrap().unwrap();
     assert_ne!(base.as_ref().unwrap().1.table_uuid, new_table.table_uuid);
     let committed = catalog
-        .commit(&db, "t", base, &[], &set_property("stale", "true"))
+        .commit(&db, "t", base, &[], &set_property("stale", "true"), None)
         .await;
     let (_, current) = catalog.current_metadata(&db, "t").await.unwrap().unwrap();
     assert_eq!(
@@ -1258,7 +1362,7 @@ async fn interleaved_publish(name: &str, expected_version: usize) {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         writer.pause_publication = Some((false, Arc::clone(&barrier)));
         let updates = set_property("stale", "true");
-        let stale = writer.commit(&db, name, base, &[], &updates);
+        let stale = writer.commit(&db, name, base, &[], &updates, None);
         let replace = async {
             barrier.wait().await;
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1311,6 +1415,10 @@ async fn an_object_store_without_a_warehouse_lock_is_read_only() {
         .await
         .unwrap();
     reader.get_table_for_commit(&db, "t").await.unwrap();
+    assert!(matches!(
+        reader.lock_table_for_gc(&db, "t").await,
+        Err(CatalogError::ReadOnly(_))
+    ));
     let mut request = ResolveLakehouseTableRequest {
         catalog_table: vec!["local".into(), "db".into(), "t".into()],
         operation: LakehouseOperation::Read,

@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result};
-use datafusion::physical_plan::collect;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use lakeserve_common_datafusion::error::CommitValidationError;
@@ -81,8 +82,8 @@ pub fn statement(
 }
 
 /// Runs `sql` in `ctx` through the session's job runner, or the session itself if it has
-/// none.
-pub async fn run(ctx: &SessionContext, sql: &str) -> Result<()> {
+/// none. Returns the number of rows the statement produced.
+pub async fn run(ctx: &SessionContext, sql: &str) -> Result<u64> {
     let external =
         |error: Box<dyn std::error::Error + Send + Sync>| DataFusionError::External(error);
     let statement = parse_one_statement(sql).map_err(|e| external(Box::new(e)))?;
@@ -90,16 +91,19 @@ pub async fn run(ctx: &SessionContext, sql: &str) -> Result<()> {
     let plan = resolve_and_execute_plan(ctx, Arc::new(PlanConfig::default()), plan)
         .await
         .map_err(|e| external(Box::new(e)))?;
-    match ctx.extension::<JobService>() {
-        Ok(service) => {
-            let stream = service.runner().execute(ctx, plan).await?;
-            stream.try_collect::<Vec<_>>().await?;
-        }
-        Err(_) => {
-            collect(plan, ctx.task_ctx()).await?;
-        }
+    let stream = match ctx.extension::<JobService>() {
+        Ok(service) => service.runner().execute(ctx, plan).await?,
+        Err(_) => execute_stream(plan, ctx.task_ctx())?,
+    };
+    count_rows(stream).await
+}
+
+async fn count_rows(mut stream: SendableRecordBatchStream) -> Result<u64> {
+    let mut rows = 0;
+    while let Some(batch) = stream.try_next().await? {
+        rows += batch.num_rows() as u64;
     }
-    Ok(())
+    Ok(rows)
 }
 
 /// Whether `error` is a commit that lost to another one, which is retried after a while.

@@ -450,6 +450,7 @@ impl LakeSource for IcebergLakeSource {
                     .current_schema()
                     .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".to_string()))?;
                 return Ok(LakeSourceCreateTableResult {
+                    staged_metadata: None,
                     schema: Some(Arc::new(
                         crate::datasource::type_converter::iceberg_schema_to_spark_arrow(schema)?,
                     )),
@@ -905,6 +906,7 @@ async fn create_catalog_table_metadata(
     }
     let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
     let store_ctx = StoreContext::new(object_store, table_url)?;
+    let deadline = lakeserve_common_datafusion::catalog::PublishDeadline::start();
     let bootstrap = match &base {
         Some((location, metadata)) => {
             replace_empty_table_metadata(
@@ -940,7 +942,7 @@ async fn create_catalog_table_metadata(
     }
     let mut result_properties = vec![(
         lakeserve_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
-        metadata_location,
+        metadata_location.clone(),
     )];
     if let Some((location, _)) = base {
         result_properties.push((
@@ -950,6 +952,7 @@ async fn create_catalog_table_metadata(
         ));
     }
     Ok(LakeSourceCreateTableResult {
+        staged_metadata: Some((metadata_location, deadline)),
         properties: result_properties,
         ..Default::default()
     })

@@ -386,6 +386,7 @@ async fn empty_writer_partitions_complete_exactly_once() -> Result<()> {
         assert!(adds.is_empty() && deletes.is_empty());
         assert_eq!(metadata.len(), 1);
         assert_eq!(metadata[0].row_count, 0);
+        assert_eq!(metadata[0].publish_deadline, None);
         assert_eq!(metadata[0].writer_partition, partition);
         assert_eq!(metadata[0].writer_partitions, 3);
         completions.observe(&metadata[0])?;
@@ -633,8 +634,10 @@ async fn writes_view_input_with_table_types() -> Result<()> {
         Arc::clone(&store),
     );
     let output = writer.execute(0, session.task_ctx())?.next().await;
-    let (data_files, _, _) = decode_actions_and_meta_from_batch(&output.expect("writer output")?)?;
+    let (data_files, _, metadata) =
+        decode_actions_and_meta_from_batch(&output.expect("writer output")?)?;
     assert_eq!(data_files.len(), 2, "one file per tag");
+    assert!(metadata[0].publish_deadline.is_some());
 
     let mut batches = Vec::new();
     for data_file in &data_files {

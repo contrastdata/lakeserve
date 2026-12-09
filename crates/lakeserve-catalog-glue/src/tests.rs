@@ -8,7 +8,7 @@ use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::provider::{
     AlterTableOptions, CatalogProvider, DropDatabaseOptions, Namespace,
 };
-use lakeserve_common_datafusion::catalog::TableKind;
+use lakeserve_common_datafusion::catalog::{PublishDeadline, TableKind};
 use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -148,6 +148,63 @@ async fn requests(server: &MockServer, operation: &str) -> Vec<serde_json::Value
         })
         .map(body)
         .collect()
+}
+
+#[tokio::test]
+async fn publish_deadline_rejects_registration_without_sending_create_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    let server = MockServer::start().await;
+    let mut options = create_options();
+    options.properties.push(("metadata_location".into(), first));
+    options.is_write_precondition = false;
+    options.publish_deadline = Some(PublishDeadline::from_unix_millis(0));
+    let err = provider(&server)
+        .create_table(&db(), "t", options)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::CommitRejected(_)), "{err}");
+    assert!(requests(&server, "CreateTable").await.is_empty());
+}
+
+#[tokio::test]
+async fn publish_deadline_after_a_swap_attempt_blocks_throttle_retries_but_not_outcome_checks() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    for throttled in [true, false] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+            .expect(if throttled { 1 } else { 2 })
+            .mount(&server)
+            .await;
+        let response = if throttled {
+            glue_error("ThrottlingException")
+        } else {
+            ResponseTemplate::new(503)
+        };
+        Mock::given(target("UpdateTable"))
+            .respond_with(response.set_delay(Duration::from_secs(1)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let catalog = provider(&server);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let options = AlterTableOptions::PublishMetadataLocation {
+            properties: vec![
+                ("metadata_location".into(), second.clone()),
+                ("previous_metadata_location".into(), first.clone()),
+            ],
+            publish_deadline: PublishDeadline::from_unix_millis(now.as_millis() as i64 + 1000),
+        };
+        let err = catalog.alter_table(&db(), "t", options).await.unwrap_err();
+        if throttled {
+            assert!(matches!(err, CatalogError::CommitRejected(_)), "{err}");
+        } else {
+            assert!(matches!(err, CatalogError::CommitStateUnknown(_)), "{err}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -641,6 +698,7 @@ fn create_options() -> lakeserve_catalog::provider::CreateTableOptions {
         properties: vec![],
         is_external: false,
         is_write_precondition: true,
+        publish_deadline: None,
     }
 }
 

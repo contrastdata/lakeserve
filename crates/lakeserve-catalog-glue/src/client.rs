@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
+use lakeserve_common_datafusion::catalog::PublishDeadline;
 use lakeserve_object_store::AwsCredentials;
 use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
@@ -34,6 +35,8 @@ pub enum GlueError {
     Transport(String),
     #[error("cannot sign Glue request: {0}")]
     Signing(String),
+    #[error("{0}")]
+    CommitRejected(String),
     #[error("unexpected Glue response: {0}")]
     Response(String),
 }
@@ -74,7 +77,7 @@ impl GlueError {
                         "OperationTimeoutException" | "InternalServiceException"
                     )
             }
-            Self::Signing(_) => false,
+            Self::Signing(_) | Self::CommitRejected(_) => false,
         }
     }
 
@@ -91,7 +94,7 @@ impl GlueError {
                             | "ResourceNotReadyException"
                     )
             }
-            Self::Signing(_) | Self::Response(_) => false,
+            Self::Signing(_) | Self::CommitRejected(_) | Self::Response(_) => false,
         }
     }
 }
@@ -214,6 +217,7 @@ pub struct GlueClient {
     options: GlueClientOptions,
     endpoint: String,
     http: reqwest::Client,
+    publication_http: reqwest::Client,
     credentials: std::sync::Arc<dyn GlueCredentials>,
 }
 
@@ -226,17 +230,26 @@ impl GlueClient {
             .endpoint
             .clone()
             .unwrap_or_else(|| format!("https://glue.{}.amazonaws.com", options.region));
-        let http = reqwest::Client::builder()
-            // Only the Iceberg REST catalog asks for gzip.
-            .no_gzip()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| GlueError::Transport(e.to_string()))?;
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .no_gzip()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| GlueError::Transport(e.to_string()))
+        };
+        let http = build(reqwest::Client::builder())?;
+        let publication_http = build(
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none()),
+        )?;
         Ok(Self {
             options,
             endpoint: endpoint.trim_end_matches('/').to_string(),
             http,
+            publication_http,
             credentials,
         })
     }
@@ -255,6 +268,7 @@ impl GlueClient {
             .call(
                 "GetDatabase",
                 serde_json::json!({ "CatalogId": self.catalog_id(), "Name": name }),
+                None,
             )
             .await?;
         Ok(output.database)
@@ -279,6 +293,7 @@ impl GlueClient {
                         "NextToken": token,
                         "MaxResults": 100,
                     }),
+                    None,
                 )
                 .await?;
             databases.extend(output.database_list);
@@ -293,6 +308,7 @@ impl GlueClient {
         self.call_unit(
             "CreateDatabase",
             serde_json::json!({ "CatalogId": self.catalog_id(), "DatabaseInput": input }),
+            None,
         )
         .await
     }
@@ -305,6 +321,7 @@ impl GlueClient {
                 "Name": name,
                 "DatabaseInput": input,
             }),
+            None,
         )
         .await
     }
@@ -313,6 +330,7 @@ impl GlueClient {
         self.call_unit(
             "DeleteDatabase",
             serde_json::json!({ "CatalogId": self.catalog_id(), "Name": name }),
+            None,
         )
         .await
     }
@@ -331,6 +349,7 @@ impl GlueClient {
                     "DatabaseName": database,
                     "Name": name,
                 }),
+                None,
             )
             .await?;
         Ok(output.table)
@@ -356,6 +375,7 @@ impl GlueClient {
                         "NextToken": token,
                         "MaxResults": 100,
                     }),
+                    None,
                 )
                 .await?;
             tables.extend(output.table_list);
@@ -366,7 +386,12 @@ impl GlueClient {
         }
     }
 
-    pub async fn create_table(&self, database: &str, input: &TableInput) -> GlueResult<()> {
+    pub async fn create_table(
+        &self,
+        database: &str,
+        input: &TableInput,
+        publish_deadline: Option<PublishDeadline>,
+    ) -> GlueResult<()> {
         self.call_unit(
             "CreateTable",
             serde_json::json!({
@@ -374,6 +399,7 @@ impl GlueClient {
                 "DatabaseName": database,
                 "TableInput": input,
             }),
+            publish_deadline,
         )
         .await
     }
@@ -386,6 +412,7 @@ impl GlueClient {
         input: &TableInput,
         version_id: Option<&str>,
         skip_archive: bool,
+        publish_deadline: Option<PublishDeadline>,
     ) -> GlueResult<()> {
         self.call_unit(
             "UpdateTable",
@@ -396,6 +423,7 @@ impl GlueClient {
                 "VersionId": version_id,
                 "SkipArchive": skip_archive,
             }),
+            publish_deadline,
         )
         .await
     }
@@ -408,12 +436,18 @@ impl GlueClient {
                 "DatabaseName": database,
                 "Name": name,
             }),
+            None,
         )
         .await
     }
 
-    async fn call_unit(&self, operation: &str, input: serde_json::Value) -> GlueResult<()> {
-        let _: serde_json::Value = self.call(operation, input).await?;
+    async fn call_unit(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        publish_deadline: Option<PublishDeadline>,
+    ) -> GlueResult<()> {
+        let _: serde_json::Value = self.call(operation, input, publish_deadline).await?;
         Ok(())
     }
 
@@ -423,12 +457,13 @@ impl GlueClient {
         &self,
         operation: &str,
         input: serde_json::Value,
+        publish_deadline: Option<PublishDeadline>,
     ) -> GlueResult<T> {
         let body = without_nulls(input).to_string().into_bytes();
         let mut backoff = FIRST_BACKOFF;
         let mut attempt = 1;
         loop {
-            match self.send(operation, &body).await {
+            match self.send(operation, &body, publish_deadline).await {
                 Ok(bytes) => {
                     return serde_json::from_slice(if bytes.is_empty() { b"{}" } else { &bytes })
                         .map_err(|e| GlueError::Response(format!("{operation}: {e}")));
@@ -450,9 +485,18 @@ impl GlueClient {
         }
     }
 
-    async fn send(&self, operation: &str, body: &[u8]) -> GlueResult<bytes::Bytes> {
-        let mut request = self
-            .http
+    async fn send(
+        &self,
+        operation: &str,
+        body: &[u8],
+        publish_deadline: Option<PublishDeadline>,
+    ) -> GlueResult<bytes::Bytes> {
+        let http = if publish_deadline.is_some() {
+            &self.publication_http
+        } else {
+            &self.http
+        };
+        let mut request = http
             .post(format!("{}/", self.endpoint))
             .header(CONTENT_TYPE, CONTENT_TYPE_JSON)
             .header("x-amz-target", format!("AWSGlue.{operation}"))
@@ -461,8 +505,12 @@ impl GlueClient {
             .map_err(|e| GlueError::Transport(e.to_string()))?;
         self.sign(&mut request).await?;
         let started = std::time::Instant::now();
-        let response = self
-            .http
+        if let Some(deadline) = publish_deadline {
+            deadline
+                .check()
+                .map_err(|e| GlueError::CommitRejected(e.to_string()))?;
+        }
+        let response = http
             .execute(request)
             .await
             .map_err(|e| GlueError::Transport(e.to_string()))?;

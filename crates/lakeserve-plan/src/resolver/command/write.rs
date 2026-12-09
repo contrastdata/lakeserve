@@ -536,6 +536,7 @@ impl PlanResolver<'_> {
                         properties,
                         is_external: table_is_external || write_options_had_location,
                         is_write_precondition: true,
+                        publish_deadline: None,
                     };
                     let create_plan = self
                         .ctx

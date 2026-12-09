@@ -125,6 +125,7 @@ async fn commit_version_3_column(format_version: &str) -> Result<TableMetadata> 
         writer_partitions: 1,
         writer_id: "test".into(),
         writer_partition: 0,
+        publish_deadline: None,
         statistics: None,
     })
     .expect("commit metadata action");
@@ -436,6 +437,30 @@ impl ObjectStore for FaultInjectingMetadataStore {
 }
 
 #[test]
+fn oldest_writer_deadline_wins_in_any_arrival_order() -> Result<()> {
+    let early = Some(PublishDeadline::from_unix_millis(1));
+    let late = Some(PublishDeadline::from_unix_millis(2));
+    for inputs in [
+        [early, None, late],
+        [None, late, early],
+        [late, early, None],
+    ] {
+        let mut accumulated = None;
+        for publish_deadline in inputs {
+            IcebergCommitExec::merge_writer_commit_meta(
+                &mut accumulated,
+                CommitMeta {
+                    publish_deadline,
+                    ..Default::default()
+                },
+            )?;
+        }
+        assert_eq!(accumulated.and_then(|meta| meta.publish_deadline), early);
+    }
+    Ok(())
+}
+
+#[test]
 fn copy_on_write_commit_accumulates_partition_removals() {
     let mut accumulated = None;
     let first = CommitMeta {
@@ -716,6 +741,7 @@ fn empty_predicate_overwrite_validates_expected_snapshot() {
                 writer_partitions: 1,
                 writer_id: "test".into(),
                 writer_partition: 0,
+                publish_deadline: None,
                 statistics: None,
             })
             .expect("commit metadata action");
@@ -1033,6 +1059,7 @@ async fn metadata_conflict_refreshes_listing_and_commits_the_next_version() {
                     writer_partitions: 1,
                     writer_id: "test".into(),
                     writer_partition: 0,
+                    publish_deadline: None,
                     statistics: None,
                 })
                 .expect("commit metadata action"),

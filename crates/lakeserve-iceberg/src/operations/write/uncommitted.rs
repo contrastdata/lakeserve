@@ -19,7 +19,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::StreamExt;
 use lakeserve_object_store::cleanup::{self, Cleanups};
 use object_store::path::Path;
-use object_store::{ObjectStore, PutOptions, PutPayload, PutResult};
+use object_store::{ObjectStore, ObjectStoreExt, PutOptions, PutPayload, PutResult};
 
 use crate::io::StoreContext;
 use crate::spec::DataFile;
@@ -91,18 +91,47 @@ impl UncommittedFiles {
         bytes: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return store.put_opts(path, bytes, options).await;
-        };
         let target = Arc::clone(store);
         let key = path.clone();
+        Self::upload(store, path, async move {
+            target.put_opts(&key, bytes, options).await
+        })
+        .await
+    }
+
+    pub(crate) async fn copy(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+        source: Path,
+        dest: Path,
+    ) -> object_store::Result<()> {
+        self.create(store, dest.clone(), PutPayload::default())
+            .await?;
+        let target = Arc::clone(store);
+        let key = dest.clone();
+        Self::upload(
+            store,
+            &dest,
+            async move { target.copy(&source, &key).await },
+        )
+        .await
+    }
+
+    async fn upload<T: Send + 'static>(
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        write: impl Future<Output = object_store::Result<T>> + Send + 'static,
+    ) -> object_store::Result<T> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return write.await;
+        };
         let mut ownership = Self::default();
         ownership.push(store, path.clone());
         let (sent, received) = tokio::sync::oneshot::channel();
         cleanup::process().spawn_on(
             &runtime,
             lakeserve_memory::Tracked::inheriting(async move {
-                let result = target.put_opts(&key, bytes, options).await;
+                let result = write.await;
                 if matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
                     ownership.hand_on();
                 }

@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::Path;
 use std::sync::{Arc, Once};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use http_body_util::BodyExt;
 use lakeserve_common::actor::ActorSystem;
@@ -133,37 +134,33 @@ async fn a_sweep_distinguishes_age_but_cannot_delete_a_pending_publishers_file()
         _ = &mut insert => unreachable!("commit gate is held"),
         ready = eventually(|| async { server.stored_files("t").len() > before.len() }) => assert!(ready),
     }
-    let old = server
+    let pending = server
         .stored_files("t")
         .difference(&before)
         .next()
         .unwrap()
         .clone();
     let call = "CALL local.system.remove_orphan_files(table => 'default.t'";
+    let orphan = Path::new(&pending).with_file_name("unpublished.parquet");
+    std::fs::write(&orphan, b"orphan").unwrap();
     assert!(
         second
             .rows(&format!("{call}, dry_run => true)"))
             .await
             .is_empty()
     );
-    std::fs::File::open(&old)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
-        .unwrap();
+    backdate(&orphan);
     let listed = second.rows(&format!("{call}, dry_run => true)")).await;
     assert_eq!(
         listed
             .iter()
             .map(|path| local_path(path))
             .collect::<Vec<_>>(),
-        [old]
+        [orphan.to_string_lossy()]
     );
-    let result = run_sql(&second.server, "sweep", format!("{call})"), None).await;
-    assert!(
-        result
-            .err()
-            .is_some_and(|error| error.to_string().contains("cannot fence writers"))
-    );
+    assert_eq!(second.rows(&format!("{call})")).await, listed);
+    assert!(!orphan.exists());
+    assert!(Path::new(&pending).is_file());
     drop(gate);
     insert.await;
     assert!(
@@ -178,14 +175,275 @@ async fn a_sweep_distinguishes_age_but_cannot_delete_a_pending_publishers_file()
     );
 }
 
+fn backdate(path: &Path) {
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(4 * 24 * 3600))
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_writer_handoff_discards_its_parquet_upload() {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions, collect};
+    use lakeserve_common_datafusion::catalog::PublishDeadline;
+    use lakeserve_iceberg::physical_plan::IcebergCommitExec;
+    use lakeserve_iceberg::physical_plan::action_schema::{
+        decode_actions_and_meta_from_batch, encode_add_data_files, encode_commit_meta,
+        iceberg_action_schema,
+    };
+    use lakeserve_plan::resolver::PlanResolver;
+    use lakeserve_sql_analyzer::parser::parse_one_statement;
+    use lakeserve_sql_analyzer::statement::from_ast_statement;
+
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let before = server.stored_files("t");
+    let ctx = server
+        .sessions
+        .get_or_create_session_context("handoff".into(), "test".into())
+        .await
+        .unwrap();
+    let resolver = PlanResolver::new(&ctx, Arc::default());
+    let statement = parse_one_statement("INSERT INTO local.default.t VALUES (2)").unwrap();
+    let logical = resolver
+        .resolve_named_plan(from_ast_statement(statement).unwrap())
+        .await
+        .unwrap();
+    let mut plan = ctx
+        .state()
+        .create_physical_plan(&logical.plan)
+        .await
+        .unwrap();
+    while !plan.is::<IcebergCommitExec>() {
+        let children = plan.children();
+        assert_eq!(children.len(), 1, "no commit beneath {}", plan.name());
+        plan = Arc::clone(children[0]);
+    }
+    let commit = plan.downcast_ref::<IcebergCommitExec>().unwrap();
+    let uploads = collect(Arc::clone(commit.input()), ctx.task_ctx())
+        .await
+        .unwrap();
+    let stored = server.stored_files("t");
+    let pending: Vec<_> = stored.difference(&before).collect();
+    assert_eq!(pending.len(), 1);
+    let reader = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    assert!(
+        reader
+            .rows("CALL local.system.remove_orphan_files(table => 'default.t')")
+            .await
+            .is_empty()
+    );
+    assert!(Path::new(pending[0]).is_file());
+
+    let mut expired = vec![];
+    for batch in uploads {
+        let (added, deleted, metas) = decode_actions_and_meta_from_batch(&batch).unwrap();
+        assert!(deleted.is_empty());
+        expired.push(encode_add_data_files(added).unwrap());
+        for mut meta in metas {
+            if let Some(deadline) = meta.publish_deadline {
+                deadline.check().unwrap();
+                meta.publish_deadline = Some(PublishDeadline::from_unix_millis(0));
+            }
+            expired.push(encode_commit_meta(meta).unwrap());
+        }
+    }
+    let input =
+        MemorySourceConfig::try_new_exec(&[expired], iceberg_action_schema().unwrap(), None)
+            .unwrap();
+    let replay = plan
+        .replace_children(
+            vec![input],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .unwrap();
+    let error = collect(replay, ctx.task_ctx()).await.unwrap_err();
+    assert!(error.to_string().contains("publish deadline"), "{error}");
+    assert!(eventually(|| async { server.stored_files("t") == before }).await);
+    assert_eq!(reader.rows("SELECT id FROM local.default.t").await, ["1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_destructive_sweep_lists_candidates_under_the_publication_lock() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let root = server.dir.path().join("warehouse");
+    let orphan = root.join("default/t/data/unpublished.parquet");
+    std::fs::write(&orphan, b"orphan").unwrap();
+    backdate(&orphan);
+    let table_lock_path = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".lakeserve-table-")
+        })
+        .unwrap();
+    let table_lock = std::fs::File::open(table_lock_path).unwrap();
+    table_lock.try_lock().unwrap();
+    let warehouse_lock = std::fs::File::open(root.join(".lakeserve-warehouse.lock")).unwrap();
+    let mut sweep =
+        Box::pin(server.rows("CALL local.system.remove_orphan_files(table => 'default.t')"));
+    tokio::select! {
+        _ = &mut sweep => unreachable!("sweep completed with the table locked"),
+        waiting = eventually(|| async {
+            match warehouse_lock.try_lock() {
+                Ok(()) => { warehouse_lock.unlock().unwrap(); false }
+                Err(std::fs::TryLockError::WouldBlock) => true,
+                Err(std::fs::TryLockError::Error(error)) => unreachable!("{error}"),
+            }
+        }) => assert!(waiting, "sweep never acquired its shared warehouse lock"),
+    }
+    let moved = orphan.with_file_name("another-unpublished.parquet");
+    std::fs::rename(&orphan, &moved).unwrap();
+    drop(table_lock);
+    let removed = sweep.await;
+    assert_eq!(
+        removed
+            .iter()
+            .map(|path| local_path(path))
+            .collect::<Vec<_>>(),
+        [moved.to_string_lossy()]
+    );
+    assert!(!moved.exists());
+    assert_eq!(server.rows("SELECT id FROM local.default.t").await, ["1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_destructive_sweep_enforces_the_minimum_age_and_defaults_to_three_days() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let orphan = server
+        .dir
+        .path()
+        .join("warehouse/default/t/data/unpublished.parquet");
+    let now = SystemTime::now();
+    std::fs::File::create(&orphan)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(48 * 3600))
+        .unwrap();
+    let cutoff = |hours: u64| {
+        let epoch_seconds = (now - Duration::from_secs(hours * 3600))
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        datafusion::arrow::temporal_conversions::timestamp_s_to_datetime(epoch_seconds as i64)
+            .unwrap()
+            .to_string()
+    };
+    let call = "CALL local.system.remove_orphan_files(table => 'default.t'";
+    assert!(server.rows(&format!("{call})")).await.is_empty());
+    for unsafe_cutoff in ["2100-01-01 00:00:00".to_string(), cutoff(24)] {
+        let error = run_sql(
+            &server.server,
+            "unsafe-cutoff",
+            format!("{call}, older_than => TIMESTAMP '{unsafe_cutoff}')"),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("older_than"), "{error}");
+        assert!(orphan.is_file());
+    }
+    let removed = server
+        .rows(&format!(
+            "{call}, older_than => TIMESTAMP '{}')",
+            cutoff(26)
+        ))
+        .await;
+    assert_eq!(
+        removed
+            .iter()
+            .map(|path| local_path(path))
+            .collect::<Vec<_>>(),
+        [orphan.to_string_lossy()]
+    );
+    assert!(!orphan.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_destructive_sweep_keeps_every_file_if_a_historical_manifest_list_is_unreadable() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let lists = server
+        .rows("SELECT manifest_list FROM local.default.t.snapshots")
+        .await;
+    assert_eq!(lists.len(), 1);
+    server.sql("INSERT INTO local.default.t VALUES (2)").await;
+    let orphan = server
+        .dir
+        .path()
+        .join("warehouse/default/t/data/unpublished.parquet");
+    std::fs::write(&orphan, b"orphan").unwrap();
+    backdate(&orphan);
+    let historical = local_path(&lists[0]);
+    let saved = server.dir.path().join("saved-manifest-list.avro");
+    std::fs::rename(&historical, &saved).unwrap();
+    let before = server.stored_files("t");
+    let fresh = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    let call = "CALL local.system.remove_orphan_files(table => 'default.t')";
+    let error = run_sql(&fresh.server, "corrupt", call.into(), None)
+        .await
+        .err()
+        .unwrap();
+    let missing = std::fs::File::open(&historical).unwrap_err().to_string();
+    assert!(error.to_string().contains(&missing), "{error}");
+    assert_eq!(server.stored_files("t"), before);
+    std::fs::rename(saved, &historical).unwrap();
+    let removed = fresh.rows(call).await;
+    assert_eq!(
+        removed
+            .iter()
+            .map(|path| local_path(path))
+            .collect::<Vec<_>>(),
+        [orphan.to_string_lossy()]
+    );
+    assert!(!orphan.exists());
+    assert_eq!(
+        fresh
+            .rows("SELECT id FROM local.default.t ORDER BY id")
+            .await,
+        ["1", "2"]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_list() {
-    const CHILD: &str = "LAKESERVE_TEST_COMPACTION_WAREHOUSE";
+    sweep_after_kill(
+        "a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_list",
+        "CALL local.system.rewrite_data_files(table => 'default.t', options => map('rewrite-all', 'true'))",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_insert_leaves_only_its_unpublished_output_on_the_orphan_list() {
+    sweep_after_kill(
+        "a_killed_insert_leaves_only_its_unpublished_output_on_the_orphan_list",
+        "INSERT INTO local.default.t VALUES (3)",
+    )
+    .await;
+}
+
+async fn sweep_after_kill(test_name: &str, write: &str) {
+    const CHILD: &str = "LAKESERVE_TEST_KILLED_WRITER_WAREHOUSE";
     if let Some(path) = std::env::var_os(CHILD) {
         let root = std::path::Path::new(&path);
         let server = Server::in_warehouse(false, 1024, Some(root)).await;
         let _gate = table_gate(&server, root).await;
-        server.sql("CALL local.system.rewrite_data_files(table => 'default.t', options => map('rewrite-all', 'true'))").await;
+        server.sql(write).await;
         unreachable!("commit gate is held");
     }
     let server = Server::new(false).await;
@@ -195,10 +453,7 @@ async fn a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_li
     server.sql("INSERT INTO local.default.t VALUES (2)").await;
     let before = server.stored_files("t");
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_list",
-        ])
+        .args(["--exact", test_name])
         .env(CHILD, server.dir.path())
         .kill_on_drop(true)
         .spawn()
@@ -206,17 +461,28 @@ async fn a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_li
     assert!(eventually(|| async { server.stored_files("t").len() > before.len() }).await);
     child.kill().await.unwrap();
     let fresh = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
-    let orphan = server
+    let orphans: BTreeSet<_> = server
         .stored_files("t")
         .difference(&before)
-        .next()
-        .unwrap()
-        .clone();
-    let listed = fresh.rows("CALL local.system.remove_orphan_files(table => 'default.t', dry_run => true, older_than => TIMESTAMP '2100-01-01 00:00:00')").await;
+        .cloned()
+        .collect();
+    assert!(!orphans.is_empty());
+    for path in &orphans {
+        backdate(Path::new(path));
+    }
+    let call = "CALL local.system.remove_orphan_files(table => 'default.t'";
+    let listed = fresh.rows(&format!("{call}, dry_run => true)")).await;
     assert_eq!(
-        listed.iter().map(|p| local_path(p)).collect::<Vec<_>>(),
-        [orphan]
+        listed
+            .iter()
+            .map(|p| local_path(p))
+            .collect::<BTreeSet<_>>(),
+        orphans
     );
+    assert!(orphans.iter().all(|p| Path::new(p).is_file()));
+    let removed = fresh.rows(&format!("{call})")).await;
+    assert_eq!(removed, listed);
+    assert_eq!(server.stored_files("t"), before);
     assert_eq!(
         fresh
             .rows("SELECT id FROM local.default.t ORDER BY id")
@@ -1019,5 +1285,33 @@ async fn an_idle_partition_converges_to_few_files_without_new_inserts() {
     assert_eq!(counter(&service, "compactions_total"), 1);
     service.shutdown().await;
     server.no_stray_files("quiet").await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_reports_each_candidate_returned_by_its_orphan_sweep() {
+    let server = Server::new(true).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    for file in ["first.parquet", "second.parquet"] {
+        std::fs::File::create(
+            server
+                .dir
+                .path()
+                .join("warehouse/default/t/data")
+                .join(file),
+        )
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    }
+    let service = server.service();
+    assert!(
+        eventually(|| async { counter(&service, "orphan_candidates_total") == 2 }).await,
+        "{:?}",
+        service.status()
+    );
+    service.shutdown().await;
     server.stop().await;
 }

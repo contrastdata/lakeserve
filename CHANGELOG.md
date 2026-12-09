@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- Interrupted Iceberg writes and statistics jobs clean up unpublished uploads. A merged
+  deletion vector stays available to readers after its commit. Maintained tables check for
+  old, unreferenced files daily. [`remove_orphan_files`](docs/iceberg.md#remove_orphan_files)
+  reclaims abandoned uploads in local warehouses. Glue and REST tables report candidates
+  without deleting them unless the table explicitly opts in to bounded publication.
 - `iceberg_local` serializes publication and drops across Lakeserve processes using the same
   warehouse directory. A stale writer cannot restore a deleted metadata version or a dropped
   table. Object-storage warehouses in this catalog are now read-only; use Glue or Iceberg REST
@@ -19,10 +24,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   4 MiB, reducing rewrites of tiny files on many-partition tables. File-count refreshes share
   untouched partitions and no longer regress on delayed catalog responses. Insert pressure for
   dropped tables ages out, and background jobs keep their turn under execution-slot contention.
-- Interrupted Iceberg writes and statistics jobs clean up unpublished uploads. A merged
-  deletion vector stays available to readers after its commit. Maintained tables check for
-  old, unreferenced files daily. [`remove_orphan_files`](docs/iceberg.md#remove_orphan_files)
-  can list the candidates; a catalog without a writer fence cannot safely unlink them.
 - `INSERT ... VALUES` into an Iceberg table, and inserts of a Spark Connect client's local
   relation, are buffered by the server and committed with the other inserts into the same table
   that arrive within `insert.interval_ms` (500 ms), as one snapshot. Each statement is still

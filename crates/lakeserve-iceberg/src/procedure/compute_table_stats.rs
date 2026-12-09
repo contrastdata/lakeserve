@@ -30,6 +30,7 @@ use datafusion::catalog::Session;
 use datafusion::common::{Column, DFSchema, DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion_expr::{EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, lit};
+use lakeserve_common_datafusion::catalog::PublishDeadline;
 use lakeserve_common_datafusion::scan::wanted_column_groups;
 use lakeserve_function::aggregate::iceberg_column_statistics::ColumnSketch;
 use lakeserve_function::aggregate::iceberg_frequent_items::{IcebergFrequentItemsFunction, decode};
@@ -784,6 +785,7 @@ pub(crate) async fn commit_table_stats(
     let path =
         crate::utils::url_to_object_path(&url::Url::parse(&location).map_err(external_error)?)?;
     let file_size = puffin.len();
+    let deadline = PublishDeadline::start();
     let mut uploads = UncommittedFiles::default();
     uploads
         .create(&store, path, puffin.into())
@@ -805,7 +807,7 @@ pub(crate) async fn commit_table_stats(
         table.lakehouse_table(),
         false,
         snapshot.table_uuid,
-        uploads,
+        (deadline, uploads),
         |metadata| {
             let statistics = statistics.clone();
             async move {

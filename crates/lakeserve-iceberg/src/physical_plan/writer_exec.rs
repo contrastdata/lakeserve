@@ -67,6 +67,7 @@ use crate::physical_plan::write_requirements::{
     WriteDistribution, WriteKey, WriteRequirements, key_exprs, sort_exprs,
 };
 use crate::physical_plan::write_statistics::WriterSketches;
+use crate::physical_plan::writer_store::WriterStore;
 
 mod input_pool;
 use input_pool::InputPools;
@@ -651,7 +652,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 max_rows,
             };
 
-            let data_object_store = get_object_store_from_context(&context, &data_location)?;
+            let data_object_store = WriterStore::new(&context, &data_location)?;
             let writer_root = crate::utils::url_to_object_path(&data_location)
                 .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             let memory = WriterMemory::new(
@@ -697,7 +698,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 None
             };
 
-            let data_store_ctx = StoreContext::new(Arc::clone(&data_object_store), &data_location)?;
+            let data_store_ctx = StoreContext::new(data_object_store.clone(), &data_location)?;
             // The files written here, until they are passed on to the commit.
             let mut uncommitted = UncommittedFiles::default();
             let deletion_vectors =
@@ -854,6 +855,7 @@ impl ExecutionPlan for IcebergWriterExec {
 
             let commit_meta = CommitMeta {
                 table_uri: table_url.to_string(),
+                publish_deadline: data_object_store.publish_deadline(),
                 row_count: total_rows,
                 removed_data_file_paths: removed_data_file_paths.into_iter().collect(),
                 replaced_delete_file_paths,
