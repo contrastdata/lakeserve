@@ -247,7 +247,7 @@ async fn a_destructive_sweep_enforces_the_minimum_age_and_defaults_to_three_days
         .unwrap()
         .set_modified(now - Duration::from_secs(48 * 3600))
         .unwrap();
-    let cutoff = |hours| {
+    let cutoff = |hours: u64| {
         let epoch_seconds = (now - Duration::from_secs(hours * 3600))
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
