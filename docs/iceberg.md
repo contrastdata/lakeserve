@@ -388,9 +388,12 @@ with the table's write properties. It reads Parquet data files only, and the cur
 | `rewrite-all` | `false` | Makes every file a candidate and rewrites every group. |
 | `max-file-group-size-bytes` | `100 GiB` | Largest group of one partition's candidates. |
 | `max-concurrent-file-group-rewrites` | `5` | Number of writers, at most one per group. In a partitioned table the rows of a partition go to one writer, so the groups of a partition share output files. |
-| `delete-file-threshold` | unlimited | A file with this many delete files is a candidate. |
+| `delete-file-threshold` | unlimited | A file with at least this many delete files is a candidate. Must be positive. Use `rewrite-all=true` to include files with no deletes. |
 | `delete-ratio-threshold` | `0.3` | A file is a candidate if position deletes or a deletion vector that name it remove this share of its rows. |
 | `remove-dangling-deletes` | `false` | Also removes the delete files that can apply to no data file after the rewrite: those older than every data file of their partition. It runs even when no data file is rewritten. |
+
+Parallel rewrite inputs share half the query pool for their scans and sorts, leaving the
+other half available to the Parquet writers.
 
 Any other option is an error. That includes Iceberg's `partial-progress.enabled`,
 `partial-progress.max-commits`, `use-starting-sequence-number`, `rewrite-job-order`,
