@@ -68,7 +68,7 @@ over all tables. Actions run as [background queries](capacity.md#background-quer
 | Delete clean-up | A partition has `delete-files` (16) delete files, or they delete `delete-ratio` (30%) of its rows; at most every `delete-min-interval-ms` (10 minutes). | `rewrite_data_files` with Iceberg's delete thresholds and `remove-dangling-deletes`. |
 | Snapshot expiry | The table holds a tenth more snapshots than `max-snapshots` (500), or a snapshot is older than `history.expire.max-snapshot-age-ms` (5 days, checked hourly). Never with `gc.enabled=false`. | `expire_snapshots`, down to `max-snapshots` snapshots when the count asks. Iceberg's retention rules, branches and tags hold. |
 | Statistics | The table has rows and no statistics, or row-level changes and appends since its statistics reach `stats-changed-ratio` (10%) of its rows; at most every `stats-min-interval-ms` (5 minutes). | `compute_table_stats` of the current snapshot. |
-| Orphan check | Once per day per table, including idle tables, unless `gc.enabled=false`. Override with `lakeserve.maintenance.orphan-interval-ms`. | `remove_orphan_files` checks files older than three days. A candidate on a catalog without a writer fence is reported in `last_error`, not unlinked. Failed checks also wait for the interval. |
+| Orphan check | Once per day per table, including idle tables, unless `gc.enabled=false`. Override with `lakeserve.maintenance.orphan-interval-ms`. | `remove_orphan_files` reclaims files older than three days in local warehouses and reports candidates on Glue or REST by default. `lakeserve_maintenance_orphan_candidates_total` counts results, not necessarily deletes. Failed checks also wait for the interval. |
 
 A partition under pressure (below) is compacted before anything else of its table.
 
@@ -131,6 +131,7 @@ default.
 | `lakeserve.maintenance.max-snapshots` | `500` | Snapshots kept however young they are. |
 | `lakeserve.maintenance.expire-interval-ms` | `3600000` | Least time between expiries by age. |
 | `lakeserve.maintenance.orphan-interval-ms` | `86400000` | Least time between checks for orphan files. |
+| `lakeserve.maintenance.orphan-delete-without-lock` | `false` | Opt in to deleting orphan candidates on Glue/REST **only** under the [bounded-publication conditions](iceberg.md#remove_orphan_files). |
 | `lakeserve.maintenance.stats-changed-ratio` | `0.1` | Share of rows changed since the statistics that has them computed again. |
 | `lakeserve.maintenance.stats-min-interval-ms` | `300000` | Least time between two computations of statistics. |
 | `lakeserve.maintenance.delete-files` | `16` | Delete files of a partition that have its files rewritten. |
@@ -166,7 +167,7 @@ from `lakeserve_maintenance_service`.
   `maintenance.shutdown_grace_secs` (5) to finish, counted from the signal, then cancels them.
 - The service keeps nothing that a restart needs: it rebuilds what it knows from table metadata.
   A server killed during a compaction leaves the table at its last commit, plus the files that
-  compaction had written. Use [`remove_orphan_files`](iceberg.md#remove_orphan_files) to list
-  unpublished files old enough to investigate without endangering another writer.
+  compaction had written. A local sweep removes abandoned uploads after the retention period;
+  an ordinary remote sweep reports them without deleting them.
 
 Every setting is listed under [Maintenance](configuration.md#maintenance).

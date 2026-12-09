@@ -163,8 +163,9 @@ table optimizers, such as AWS Glue's and S3 Tables'. See
 
 A write that fails, is interrupted or is stopped by SIGTERM deletes its files and aborts its
 uploads. A server that is killed or runs out of memory may leave them. Use
-[`remove_orphan_files`](iceberg.md#remove_orphan_files) to list candidate files; safe removal
-requires excluding other writers. For the uploads, add a bucket lifecycle rule that aborts incomplete multipart uploads
+[`remove_orphan_files`](iceberg.md#remove_orphan_files) to reclaim old uploads in a local
+warehouse or list candidates on Glue and REST. Remote deletion requires explicit opt-in and
+a catalog-enforced bound on publication. For the uploads, add a bucket lifecycle rule that aborts incomplete multipart uploads
 (`AbortIncompleteMultipartUpload`) after more days than any write takes, 7 for example. Azure
 discards uncommitted blocks after 7 days on its own.
 

@@ -331,7 +331,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
-| `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Reports old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |
+| `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Lists or deletes old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |
 
 These procedures are Not implemented:
 
@@ -348,23 +348,41 @@ Any other name in the `system` namespace is an unknown procedure.
 CALL local.system.remove_orphan_files(table => 'default.events', dry_run => true);
 ```
 
-Returns one `orphan_file_location` per candidate. `older_than` defaults to three days ago;
+Returns one `orphan_file_location` per file listed or successfully deleted. `older_than` defaults to three days ago;
 files modified at or after the cutoff are excluded. `location` restricts the listing to a
 directory inside the table or its configured `write.data.path`. The procedure checks **all** snapshots, not just the current
 branch. It excludes their manifests, data and delete files, statistics, metadata versions
 and the version hint. Unreadable manifests fail the call; `gc.enabled=false` disables it.
 
-`equal_schemes` and `equal_authorities` are maps from comma-separated aliases to one name
+`equal_schemes` and `equal_authorities` map comma-separated aliases to one name
 (e.g. `map('s3a,s3n', 's3')`, the default scheme mapping). For paths with conflicting URI
 prefixes, `prefix_mismatch_mode` is `ERROR` by default; `IGNORE` skips them and `DELETE`
 includes them as candidates. None of these options authorizes unsafe deletion.
 
-A live REST catalog or Hadoop warehouse cannot prove an old unreferenced file is abandoned:
-a writer can upload, pause for longer than `older_than`, and then publish a manifest naming it.
-Neither catalog checks for a concurrent storage deletion when it publishes. With `dry_run`
-omitted or `false`, the procedure therefore fails without deleting anything when it finds a
-candidate. Reclamation requires stopping **all** publishers, including external engines,
-and checking reachability again before removing the files offline.
+In a local warehouse the default is to **delete**. The sweep holds the same warehouse and
+table locks as publication, reads the catalog head under the lock, and holds the locks until
+the deletes finish. Local writers have one hour from the start of their uploads to publish,
+including retries and time asleep. A writer suspended inside publication holds the lock;
+a writer waiting outside it must pass the deadline check after acquiring it. A destructive
+local sweep rejects cutoffs less than 25 hours old. Readers and writers must use the
+[local catalog's locking protocol](#iceberg_local-catalogs).
+
+On Glue or REST the default is to **list, not delete**. Setting the table property
+`lakeserve.maintenance.orphan-delete-without-lock=true` enables destructive sweeps on its
+object store. Only enable this if **all** of the following hold:
+
+- The catalog applies or definitively rejects a submitted commit within one hour. An HTTP
+  timeout alone does **not** provide this guarantee: a timed-out request may still publish.
+- Every writer, including external engines, finishes publishing before its files can age
+  into the sweep; none imports or revives an old unreferenced file during the sweep.
+  This is the [Iceberg orphan-file retention contract](https://iceberg.apache.org/docs/latest/maintenance/#delete-orphan-files).
+- Storage and writer clocks differ by less than a day. Destructive remote sweeps enforce
+  a minimum interval of 26 hours: the writer's hour, the catalog's hour, and a day for skew.
+
+Without that guarantee, leave the property unset. `dry_run => true` always lists; an explicit
+`dry_run => false` fails if deletion is not enabled. Deletions are restricted to the table
+directory, not a separate data directory. Do not share that directory or files with another
+table unless garbage collection is disabled (`gc.enabled=false`).
 
 ### `rewrite_data_files`
 

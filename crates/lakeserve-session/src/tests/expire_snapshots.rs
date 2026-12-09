@@ -73,6 +73,135 @@ pub(super) fn table_directory(tables: &Tables, table: &str) -> PathBuf {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_orphan_sweep_never_unlinks_through_directory_aliases() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    use std::time::UNIX_EPOCH;
+
+    let tables = local().await?;
+    for name in ["t", "u"] {
+        tables
+            .sql(&format!(
+                "CREATE TABLE {name} USING iceberg AS SELECT 1 AS id"
+            ))
+            .await?;
+        for path in files_in(&table_directory(&tables, name))? {
+            std::fs::File::open(path)?.set_modified(UNIX_EPOCH)?;
+        }
+    }
+    let t = table_directory(&tables, "t");
+    let u = table_directory(&tables, "u");
+    symlink(u.join("data"), t.join("foreign"))?;
+    symlink(t.join("data"), t.join("alias"))?;
+    let orphan = t.join("data/unpublished.parquet");
+    std::fs::write(&orphan, b"unpublished")?;
+    std::fs::File::open(&orphan)?.set_modified(UNIX_EPOCH)?;
+    let rows = rows_of(
+        &tables
+            .sql("CALL spark_catalog.system.remove_orphan_files(table => 't')")
+            .await?,
+    )?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(local_file(&rows[0])?, orphan);
+    assert!(!orphan.exists());
+    for name in ["t", "u"] {
+        assert_eq!(
+            rows_of(&tables.sql(&format!("SELECT * FROM {name}")).await?)?,
+            ["1"]
+        );
+        assert!(
+            files_in(&table_directory(&tables, name).join("data"))?
+                .iter()
+                .any(|p| p.extension().is_some_and(|e| e == "parquet"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -> Result<()> {
+    use std::sync::Arc;
+    use std::time::UNIX_EPOCH;
+
+    use lakeserve_catalog::credentials::EmptyCatalogCredentials;
+    use lakeserve_catalog_iceberg::{IcebergRestCatalogOptions, IcebergRestCatalogProvider};
+    use object_store::local::LocalFileSystem;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let seed = local().await?;
+    seed.sql("CREATE TABLE t (id BIGINT) USING iceberg").await?;
+    for opt_in in [false, true] {
+        let mut head = metadata(&seed, "default/t")?;
+        head.location = "s3://bucket/t".into();
+        head.properties.insert(
+            "lakeserve.maintenance.orphan-delete-without-lock".into(),
+            opt_in.to_string(),
+        );
+        let bytes = head.to_json()?;
+        let rest = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"defaults": {}, "overrides": {}})),
+            )
+            .mount(&rest)
+            .await;
+        Mock::given(method("GET")).and(path("/v1/namespaces/default/tables/t")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "metadata-location": "s3://bucket/t/metadata/v1.metadata.json", "metadata": serde_json::from_slice::<serde_json::Value>(&bytes)?
+        }))).mount(&rest).await;
+        let options = IcebergRestCatalogOptions {
+            credentials: Arc::new(EmptyCatalogCredentials),
+            properties: [("uri".into(), rest.uri())].into(),
+            sigv4: None,
+            table_state: Default::default(),
+            metadata_files: None,
+            warehouse_location: None,
+            gzip: false,
+            vended_credentials: false,
+        };
+        let tables = Tables::sharing(
+            Arc::new(IcebergRestCatalogProvider::try_new(
+                "spark_catalog".into(),
+                options,
+            )?),
+            Arc::default(),
+        )?;
+        let dir = tables.dir.path();
+        tables.session.runtime_env().register_object_store(
+            &url::Url::parse("s3://bucket")?,
+            Arc::new(LocalFileSystem::new_with_prefix(dir)?),
+        );
+        std::fs::create_dir_all(dir.join("t/metadata"))?;
+        std::fs::write(dir.join("t/metadata/v1.metadata.json"), bytes)?;
+        let file = dir.join("t/unpublished.parquet");
+        std::fs::write(&file, b"unpublished")?;
+        std::fs::File::open(&file)?.set_modified(UNIX_EPOCH)?;
+        let call = "CALL spark_catalog.system.remove_orphan_files(table => 't'";
+        assert_eq!(
+            rows_of(&tables.sql(&format!("{call}, dry_run => true)")).await?)?,
+            ["s3://bucket/t/unpublished.parquet"]
+        );
+        assert!(file.exists());
+        if !opt_in {
+            assert!(
+                tables
+                    .sql(&format!("{call}, dry_run => false)"))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            rows_of(&tables.sql(&format!("{call})")).await?)?,
+            ["s3://bucket/t/unpublished.parquet"]
+        );
+        assert_eq!(file.exists(), !opt_in);
+    }
+    Ok(())
+}
+
 /// The local file at a location that the table's metadata names.
 fn local_file(location: &str) -> Result<PathBuf> {
     match url::Url::parse(location) {
