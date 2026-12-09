@@ -350,7 +350,7 @@ CALL local.system.remove_orphan_files(table => 'default.events', dry_run => true
 
 Returns one `orphan_file_location` per candidate. `older_than` defaults to three days ago;
 files modified at or after the cutoff are excluded. `location` restricts the listing to a
-directory inside the table. The procedure checks **all** snapshots, not just the current
+directory inside the table or its configured `write.data.path`. The procedure checks **all** snapshots, not just the current
 branch. It excludes their manifests, data and delete files, statistics, metadata versions
 and the version hint. Unreadable manifests fail the call; `gc.enabled=false` disables it.
 

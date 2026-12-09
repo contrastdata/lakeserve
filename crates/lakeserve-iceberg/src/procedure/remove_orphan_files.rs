@@ -15,6 +15,7 @@ use super::reachable::{
     Missing, TableFiles, check_unencrypted, gc_enabled, optional_bool, optional_timestamp_ms,
 };
 use super::table::{ProcedureTable, load_current_metadata_file};
+use crate::physical_plan::write_location::resolve_data_location_from_properties;
 use crate::utils::{external_error, parse_absolute_url, url_to_object_path};
 
 const THREE_DAYS_MS: i64 = 3 * 24 * 60 * 60 * 1000;
@@ -77,9 +78,6 @@ pub(super) async fn sweep(
         None => table_url.clone(),
     };
     let prefix = url_to_object_path(&location)?;
-    if !prefixes.agrees(&location, table_url) || !prefix.prefix_matches(&root) {
-        return plan_err!("Orphan file location must be inside the table directory");
-    }
     let (current, metadata) = load_current_metadata_file(
         ctx,
         table_url,
@@ -88,6 +86,14 @@ pub(super) async fn sweep(
     )
     .await?;
     crate::catalog_tables::check_base(ctx, &metadata, None)?;
+    if !prefixes.agrees(&location, table_url)
+        || (!prefix.prefix_matches(&root)
+            && !prefix.prefix_matches(&url_to_object_path(
+                &resolve_data_location_from_properties(&metadata.properties, table_url)?,
+            )?))
+    {
+        return plan_err!("Orphan file location must be inside the table or its data directory");
+    }
     if !gc_enabled(&metadata) {
         return plan_err!("Cannot remove orphan files when gc.enabled is false");
     }

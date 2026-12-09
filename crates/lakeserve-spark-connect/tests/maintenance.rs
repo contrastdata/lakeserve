@@ -226,6 +226,69 @@ async fn a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_li
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orphan_candidates_with_a_matching_path_use_sparks_prefix_rules() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    server
+        .sql("CALL local.system.compute_table_stats(table => 'default.t')")
+        .await;
+    let directory = server.dir.path().join("warehouse/default/t/metadata");
+    let version = std::fs::read_to_string(directory.join("version-hint.text")).unwrap();
+    let file = directory.join(format!("v{}.metadata.json", version.trim()));
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let statistics = meta["statistics"][0]["statistics-path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    meta["statistics"][0]["statistics-path"] =
+        Value::String(statistics.replacen("file://", "legacy://old-bucket", 1));
+    std::fs::write(&file, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let fresh = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    let call = "CALL local.system.remove_orphan_files(table => 'default.t', location => 'metadata/', older_than => TIMESTAMP '2100-01-01 00:00:00', dry_run => true";
+    let error = run_sql(&fresh.server, "prefix-error", format!("{call})"), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("Conflicting scheme or authority"),
+        "{error}"
+    );
+    assert!(
+        fresh
+            .rows(&format!("{call}, prefix_mismatch_mode => 'IGNORE')"))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        fresh
+            .rows(&format!("{call}, prefix_mismatch_mode => 'DELETE')"))
+            .await,
+        [statistics]
+    );
+    assert!(fresh.rows(&format!("{call}, equal_schemes => map('legacy,legacy2', 'file'), equal_authorities => map('old-bucket', ''))")).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orphan_detection_accepts_a_tables_separate_data_directory() {
+    let server = Server::new(false).await;
+    let data = server.dir.path().join("objects");
+    let data = data.to_str().unwrap();
+    server.sql(&format!("CREATE TABLE local.default.t (id INT) USING iceberg TBLPROPERTIES ('write.data.path' = '{data}')")).await;
+    server.sql("INSERT INTO local.default.t VALUES (1)").await;
+    let orphan = std::path::Path::new(data).join("unpublished.parquet");
+    std::fs::write(&orphan, b"unpublished").unwrap();
+    let listed = server.rows(&format!("CALL local.system.remove_orphan_files(table => 'default.t', location => '{data}', older_than => TIMESTAMP '2100-01-01 00:00:00', dry_run => true)")).await;
+    assert_eq!(
+        listed.iter().map(|p| local_path(p)).collect::<Vec<_>>(),
+        [orphan.to_string_lossy()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_in_flight_expiry_skips_an_opted_out_table() {
     let first = Server::new(true).await;
     let second = Server::in_warehouse(true, 1024, Some(first.dir.path())).await;
