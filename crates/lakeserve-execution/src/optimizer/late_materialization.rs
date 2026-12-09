@@ -28,7 +28,6 @@ use datafusion::physical_expr::expressions::{Column, lit};
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
@@ -42,6 +41,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitio
 use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
 
 use crate::options::LakeserveOptions;
+use crate::reuse_rows::recompute;
 use crate::row_fetch::{RowFetchExec, file_bits, file_hashes, row_id_expr};
 
 /// Reads the columns that the nodes under a top-N pass on without reading only for the rows it
@@ -58,17 +58,20 @@ impl PhysicalOptimizerRule for LateMaterialization {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let options = &LakeserveOptions::of(config)?.optimizer;
+        let options = LakeserveOptions::of(config)?;
         let (max_rows, min_bytes) = (
-            options.late_materialization_max_rows,
-            options.late_materialization_min_bytes,
+            options.optimizer.late_materialization_max_rows,
+            options.optimizer.late_materialization_min_bytes,
         );
+        let reuse = &options.reuse;
+        let window = (reuse.enabled && reuse.subplans && reuse.pagination_window > 0)
+            .then_some(reuse.pagination_window);
         if max_rows == 0 {
             return Ok(plan);
         }
         let config = Arc::new(config.clone());
         plan.transform_down(|node| {
-            let rewritten = match kept_rows(&node) {
+            let rewritten = match kept_rows(&node, window) {
                 // A plan that cannot be rewritten runs as it is.
                 Some(rows) if rows <= max_rows => fetched_late(&node, rows, min_bytes, &config)
                     .unwrap_or_else(|error| {
@@ -98,15 +101,16 @@ impl PhysicalOptimizerRule for LateMaterialization {
 /// The most rows that `node` returns, if the columns its rows leave out are read above it: a
 /// merge of the sorted partitions of a top-N, a top-N of one partition, or a limit that skips
 /// some of the rows of a top-N under nodes that pass them on, so that only those it returns
-/// are read.
-fn kept_rows(node: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+/// are read, unless it is a page that the session cuts from a window of `window` rows it keeps
+/// ([`crate::pagination`]), whose other pages then read none.
+fn kept_rows(node: &Arc<dyn ExecutionPlan>, window: Option<usize>) -> Option<usize> {
     if node.output_partitioning().partition_count() != 1 {
         return None;
     }
     if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
         // The sorted partitions of a top-N, under nodes that pass on their rows.
         let mut below = Arc::clone(merge.input());
-        while below.is::<ProjectionExec>() || below.is::<CoalesceBatchesExec>() {
+        while below.is::<ProjectionExec>() {
             below = Arc::clone(below.children()[0]);
         }
         return below
@@ -119,6 +123,11 @@ fn kept_rows(node: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     }
     let limit = node.downcast_ref::<GlobalLimitExec>()?;
     let rows = limit.fetch().filter(|_| limit.skip() > 0)?;
+    if let Some(window) = window
+        && (limit.skip() / window + 1).saturating_mul(window) >= limit.skip().saturating_add(rows)
+    {
+        return None;
+    }
     // The top-N: a sort with a fetch, under nodes that keep its rows.
     let mut below = Arc::clone(limit.input());
     loop {
@@ -128,8 +137,7 @@ fn kept_rows(node: &Arc<dyn ExecutionPlan>) -> Option<usize> {
         let keeps = below.is::<LocalLimitExec>()
             || below.is::<SortPreservingMergeExec>()
             || below.is::<ProjectionExec>()
-            || below.is::<CoalescePartitionsExec>()
-            || below.is::<CoalesceBatchesExec>();
+            || below.is::<CoalescePartitionsExec>();
         let children = below.children();
         let ([input], true) = (children.as_slice(), keeps) else {
             return None;
@@ -291,7 +299,6 @@ impl Walk {
             } else if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
                 merge.expr().iter().map(|sort| Arc::clone(&sort.expr)).collect()
             } else if node.is::<CoalescePartitionsExec>()
-                || node.is::<CoalesceBatchesExec>()
                 || node.is::<GlobalLimitExec>()
                 || node.is::<LocalLimitExec>()
             {
@@ -425,7 +432,7 @@ fn rebuilt(
         let projection = ProjectionExec::try_new(projection.expr().iter().cloned(), Arc::clone(input))?;
         return Ok(Some(Arc::new(projection)));
     }
-    Ok(Some(Arc::clone(node).with_new_children(children)?))
+    Ok(Some(Arc::clone(node).replace_children(children, recompute())?))
 }
 
 /// A Parquet scan with the columns that no node reads left out, and how to read them.
