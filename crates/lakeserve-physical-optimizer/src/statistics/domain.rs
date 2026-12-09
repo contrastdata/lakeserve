@@ -179,7 +179,7 @@ pub fn base_column(
 }
 
 /// The input column that output column `index` of `plan` passes on without changing its values.
-pub(super) fn source_column(
+pub(crate) fn source_column(
     plan: &dyn ExecutionPlan,
     index: usize,
 ) -> Option<(&Arc<dyn ExecutionPlan>, usize)> {

@@ -303,6 +303,19 @@ pub(crate) fn relation_group_domain(
     Ok(TableColumns::new(table.statistics, table.columns).estimate(rows, GroupUse::Join))
 }
 
+/// The distinct combinations of output columns `columns` of `plan` in the one table they were all
+/// read from, before its filters: a single column's distinct values, and the combinations
+/// [`relation_group_domain`] counts of several.
+pub(crate) fn table_combinations(
+    plan: &Arc<dyn ExecutionPlan>,
+    columns: &[usize],
+) -> Result<Option<usize>> {
+    match columns {
+        [index] => Ok(Table::of(plan, *index)?.map(|(_, _, distinct)| distinct)),
+        _ => relation_group_domain(plan, columns),
+    }
+}
+
 /// The groups of an aggregation of `input`, whose rows have `statistics`, by its input columns
 /// `columns`, if the tables that some of them were read from bound them: the product of the
 /// columns' distinct values, as DataFusion takes it, with each table's columns taking instead at
@@ -592,7 +605,7 @@ fn keeping_columns(
 /// missed with probability `(1 - 1/groups)^rows` (Cardenas, "Analysis and performance of inverted
 /// data base structures", CACM 1975). The rows of one year of sales of a few lines per customer
 /// reach fewer of the customers than those of a year of many.
-fn repeated_groups(groups: usize, rows: usize) -> usize {
+pub(crate) fn repeated_groups(groups: usize, rows: usize) -> usize {
     if groups <= 1 {
         return groups;
     }

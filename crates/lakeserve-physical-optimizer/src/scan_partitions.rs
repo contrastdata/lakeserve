@@ -37,6 +37,13 @@ use crate::statistics::{SessionStatistics, session_statistics};
 /// rows it probes with (see [`multiplies_rows`]) or its build side is large enough that it would
 /// otherwise exchange both its inputs (see [`EXCHANGED_BUILD_ROWS`]): the scan's few row groups
 /// would otherwise leave the join's probing, and the rows it makes, to as few threads.
+///
+/// A scan of any partitions gains one below a collected join whose build side passes the
+/// session's thresholds for collecting one, which join selection would have partitioned (see
+/// [`crate::collect_small_builds`]): the filters such a join's build hands the scan prune its row
+/// groups as it runs, and the few that a narrow range of keys keeps, of a table its files order
+/// by them, would leave the probing to as few threads, which the partitioned join's exchange
+/// spread over all.
 #[derive(Debug)]
 pub struct OptimizeScanPartitions;
 
@@ -65,7 +72,7 @@ impl PhysicalOptimizerRule for OptimizeScanPartitions {
         context: &dyn PhysicalOptimizerContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let statistics = session_statistics(context);
-        rewrite(plan, context.config_options(), &statistics, false)
+        rewrite(plan, context.config_options(), &statistics, FanOut::None)
     }
 
     fn name(&self) -> &str {
@@ -77,13 +84,25 @@ impl PhysicalOptimizerRule for OptimizeScanPartitions {
     }
 }
 
+/// How the rows a plan outputs are spread over the query's partitions for a collected join that
+/// probes with them in the same pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FanOut {
+    /// As their scan's partitions hold them.
+    None,
+    /// Over all partitions if their scan has fewer.
+    Narrow,
+    /// Over all partitions whatever their scan's partitions, which filters may empty as they run.
+    Always,
+}
+
 /// `plan` with its scans' partitions corrected. `fan_out` tells whether the rows `plan` outputs
-/// reach, in the same pipeline, the probe side of a join that multiplies them.
+/// reach, in the same pipeline, the probe side of a join that spreads them.
 fn rewrite(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
     statistics: &SessionStatistics<'_>,
-    fan_out: bool,
+    fan_out: FanOut,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let children = plan.children();
     let fan_out_below = children_fan_out(&plan, statistics, fan_out, config);
@@ -112,13 +131,14 @@ fn rewrite(
         .collect::<Result<Vec<_>>>()?;
     let plan = replace_children_if_necessary(plan, children)?;
     let partitions = config.execution.target_partitions;
-    if fan_out
-        && scan_partition_count(&plan).is_some_and(|count| count < partitions)
+    if fan_out != FanOut::None
+        && scan_partition_count(&plan)
+            .is_some_and(|count| count < partitions || fan_out == FanOut::Always)
         && plan.is::<DataSourceExec>()
     {
         // A scan of a probe side that should be spread with no exchange of its own above it.
-        let scan = rewrite_scan(plan, config, false)?;
-        if scan.output_partitioning().partition_count() < partitions {
+        let scan = rewrite_scan(plan, config, FanOut::None)?;
+        if fan_out == FanOut::Always || scan.output_partitioning().partition_count() < partitions {
             return Ok(Arc::new(RepartitionExec::try_new(
                 scan,
                 Partitioning::RoundRobinBatch(partitions),
@@ -134,7 +154,7 @@ fn rewrite(
 fn rewrite_scan(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
-    fan_out: bool,
+    fan_out: FanOut,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if config.optimizer.repartition_file_scans
         && let Some(source) = plan.downcast_ref::<DataSourceExec>()
@@ -155,9 +175,10 @@ fn rewrite_scan(
     if let Some(exchange) = plan.downcast_ref::<RepartitionExec>()
         && matches!(exchange.partitioning(), Partitioning::RoundRobinBatch(_))
         && !exchange.preserve_order()
+        && fan_out != FanOut::Always
         && scan_partition_count(exchange.input()).is_some_and(|count| {
             count == exchange.partitioning().partition_count()
-                || (count < exchange.partitioning().partition_count() && !fan_out)
+                || (count < exchange.partitioning().partition_count() && fan_out == FanOut::None)
         })
     {
         // ExplicitRepartitionExec is intentionally not matched. Preserve the
@@ -175,23 +196,34 @@ fn rewrite_scan(
 fn children_fan_out(
     plan: &Arc<dyn ExecutionPlan>,
     statistics: &SessionStatistics<'_>,
-    fan_out: bool,
+    fan_out: FanOut,
     config: &ConfigOptions,
-) -> Vec<bool> {
+) -> Vec<FanOut> {
     let count = plan.children().len();
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
         if join.mode != PartitionMode::CollectLeft {
-            return vec![false; count];
+            return vec![FanOut::None; count];
         }
         // The build side is collected before the join; the probe side streams. Its estimates are
         // taken only for a scan it would spread.
         let partitions = config.execution.target_partitions;
-        let probe = fan_out
-            || (probes_with_scan(join.right(), partitions)
-                && (large_build(join, statistics) || multiplies_rows(join, statistics)));
-        return vec![false, probe];
+        let own = if probes_with_scan(join.right(), usize::MAX)
+            && past_collect_thresholds(join, statistics, config)
+        {
+            FanOut::Always
+        } else if probes_with_scan(join.right(), partitions)
+            && (large_build(join, statistics) || multiplies_rows(join, statistics))
+        {
+            FanOut::Narrow
+        } else {
+            FanOut::None
+        };
+        return vec![FanOut::None, fan_out.max(own)];
     }
-    vec![fan_out && streams(plan); count]
+    if streams(plan) {
+        return vec![fan_out; count];
+    }
+    vec![FanOut::None; count]
 }
 
 /// Whether `plan` passes its input's rows on as it reads them, without a join or an exchange.
@@ -220,6 +252,28 @@ fn probes_with_scan(plan: &Arc<dyn ExecutionPlan>, partitions: usize) -> bool {
             .children()
             .first()
             .is_some_and(|child| probes_with_scan(child, partitions))
+}
+
+/// Whether the build side of `join` is estimated past the session's thresholds for collecting a
+/// build, by its bytes where the estimate holds them and else by its rows, as join selection
+/// tells them.
+fn past_collect_thresholds(
+    join: &HashJoinExec,
+    statistics: &SessionStatistics<'_>,
+    config: &ConfigOptions,
+) -> bool {
+    let Ok(build) = statistics.compute(join.left().as_ref()) else {
+        return false;
+    };
+    let optimizer = &config.optimizer;
+    match (
+        build.total_byte_size.get_value(),
+        build.num_rows.get_value(),
+    ) {
+        (Some(&bytes), _) if bytes != 0 => bytes > optimizer.hash_join_single_partition_threshold,
+        (_, Some(&rows)) => rows > optimizer.hash_join_single_partition_threshold_rows,
+        _ => false,
+    }
 }
 
 /// Whether the build side of `join` is estimated to hold at least [`EXCHANGED_BUILD_ROWS`] rows.
@@ -413,7 +467,7 @@ mod tests {
     use datafusion_datasource::{PartitionedFile, ScanCost};
     use lakeserve_common_datafusion::scan::{ParquetRowGroup, ParquetScanMetadata};
 
-    use super::{EXCHANGED_BUILD_ROWS, repartition_row_groups, rewrite};
+    use super::{EXCHANGED_BUILD_ROWS, FanOut, repartition_row_groups, rewrite};
     use crate::statistics::SessionStatistics;
 
     /// A file of two row groups of 100 bytes each: column `a` takes `a` bytes of each, `b` the
@@ -523,7 +577,7 @@ mod tests {
             Arc::clone(&plan),
             &config,
             &SessionStatistics::default(),
-            false
+            FanOut::None
         )?));
         // Streams that read only their own groups are balanced by their row groups.
         config.execution.enable_file_stream_work_stealing = false;
@@ -531,13 +585,14 @@ mod tests {
             Arc::clone(&plan),
             &config,
             &SessionStatistics::default(),
-            false
+            FanOut::None
         )?));
         Ok(())
     }
 
     /// The round-robin exchange over a scan of one row group stays below a join that multiplies
-    /// the rows it probes with, and goes below one that does not.
+    /// the rows it probes with, and goes below one that does not; a scan of more row groups gains
+    /// one below a join of a large build.
     #[test]
     fn exchanges_stay_below_joins_that_multiply_rows() -> Result<()> {
         use datafusion::common::config::ConfigOptions;
@@ -611,10 +666,10 @@ mod tests {
         config.execution.target_partitions = 4;
         let statistics = SessionStatistics::default();
         // Each probe row matches the one build row of its key: as many rows as it probes with.
-        let plan = rewrite(joined(1, 1)?, &config, &statistics, false)?;
+        let plan = rewrite(joined(1, 1)?, &config, &statistics, FanOut::None)?;
         assert!(!exchanges(&plan)?);
         // Each probe row matches all 5,000 build rows, which hold only key 1.
-        let plan = rewrite(joined(5000, 1)?, &config, &statistics, false)?;
+        let plan = rewrite(joined(5000, 1)?, &config, &statistics, FanOut::None)?;
         assert!(exchanges(&plan)?);
         // A scan without an exchange gains one below such a join, and below one whose build side
         // would otherwise be exchanged, and not below a small one.
@@ -624,8 +679,31 @@ mod tests {
             (EXCHANGED_BUILD_ROWS, EXCHANGED_BUILD_ROWS, true),
             (1000, 1000, false),
         ] {
-            let plan = rewrite(bare(rows, keys)?, &config, &statistics, false)?;
+            let plan = rewrite(bare(rows, keys)?, &config, &statistics, FanOut::None)?;
             assert_eq!(exchanges(&plan)?, exchanged, "{rows} rows of {keys} keys");
+        }
+        // A scan of as many partitions as the query has gains one below a join whose build side
+        // join selection would have partitioned, of 16 MB, and not below a small one.
+        let spread: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            )
+            .with_file_groups(
+                (0..4)
+                    .map(|index| FileGroup::new(vec![file(&format!("s{index}"), [50, 50])]))
+                    .collect(),
+            )
+            .build(),
+        );
+        for (rows, exchanged) in [(2_000_000, true), (1000, false)] {
+            let plan = rewrite(
+                joined_to(&spread, rows, rows)?,
+                &config,
+                &statistics,
+                FanOut::None,
+            )?;
+            assert_eq!(exchanges(&plan)?, exchanged, "{rows} build rows");
         }
         Ok(())
     }
