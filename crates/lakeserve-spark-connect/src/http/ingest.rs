@@ -10,13 +10,12 @@
 //! a form the endpoint does not read, and 503 with `Retry-After` while the server buffers as
 //! much as it may or the table's backlog of small files is full.
 
-use std::io::{self, Read};
+use std::io::Read;
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::error::ArrowError;
-use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::json::ReaderBuilder;
 use flate2::read::MultiGzDecoder;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -33,6 +32,8 @@ use crate::error::SparkError;
 use crate::insert::{AsyncInserts, buffered_rows, run_as_work, table_work};
 use crate::server::SparkConnectServer;
 use crate::session::SparkSession;
+
+mod ipc;
 
 const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
 const NDJSON: [&str; 3] = [
@@ -291,40 +292,10 @@ impl Body {
             data
         };
         match self.format {
-            Format::Ndjson => decode_ndjson(schema, data),
-            Format::ArrowStream => decode_ipc_stream(data),
-        }
-        .map_err(bad)
-    }
-}
-
-/// Decodes an Arrow IPC stream.
-fn decode_ipc_stream(data: &[u8]) -> Result<Vec<RecordBatch>, String> {
-    struct Input<'a>(&'a [u8]);
-    impl Read for Input<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0.read(buf)
-        }
-        fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
-            if !self.0.is_empty() && self.0.len() < buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated Arrow stream",
-                ));
-            }
-            self.0.read_exact(buf)
+            Format::Ndjson => decode_ndjson(schema, data).map_err(bad),
+            Format::ArrowStream => ipc::decode_ipc_stream(data, limit),
         }
     }
-    let invalid = |error: ArrowError| format!("Arrow IPC stream: {error}");
-    let mut reader = StreamReader::try_new(Input(data), None).map_err(invalid)?;
-    let batches = reader
-        .by_ref()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(invalid)?;
-    if !reader.get_ref().0.is_empty() {
-        return Err("Arrow IPC stream: bytes after the end of the stream".into());
-    }
-    Ok(batches)
 }
 
 /// Decodes newline-delimited JSON objects into batches of `schema`. A key that names no column
@@ -426,10 +397,83 @@ mod tests {
         let mut writer = StreamWriter::try_new(&mut data, &Schema::empty()).unwrap();
         writer.finish().unwrap();
         drop(writer);
-        assert!(decode_ipc_stream(&data).is_ok());
-        assert!(decode_ipc_stream(&data.repeat(2)).is_err());
+        assert!(ipc::decode_ipc_stream(&data, usize::MAX).is_ok());
+        assert!(ipc::decode_ipc_stream(&data.repeat(2), usize::MAX).is_err());
         data.truncate(data.len() - 7);
-        assert!(decode_ipc_stream(&data).is_err());
+        assert!(ipc::decode_ipc_stream(&data, usize::MAX).is_err());
+    }
+
+    fn ipc_stream(
+        batch: &RecordBatch,
+        count: usize,
+        codec: datafusion::arrow::ipc::CompressionType,
+    ) -> Vec<u8> {
+        use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(codec))
+            .unwrap();
+        let mut writer =
+            StreamWriter::try_new_with_options(Vec::new(), &batch.schema(), options).unwrap();
+        for _ in 0..count {
+            writer.write(batch).unwrap();
+        }
+        writer.into_inner().unwrap()
+    }
+
+    #[test]
+    fn arrow_buffer_budget_spans_batches_for_each_ipc_codec() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::ipc::CompressionType;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![42; 1024]))],
+        )
+        .unwrap();
+        let body = Body {
+            format: Format::ArrowStream,
+            gzip: false,
+        };
+        for codec in [CompressionType::LZ4_FRAME, CompressionType::ZSTD] {
+            let data = ipc_stream(&batch, 2, codec);
+            let expanded = 2 * 1024 * size_of::<i64>();
+            let limit = expanded - 1;
+            assert!(data.len() < limit);
+            assert!(matches!(
+                body.decode(&schema, &data, limit),
+                Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
+            ));
+            let batches = body.decode(&schema, &data, expanded).ok().unwrap();
+            assert_eq!(batches, [batch.clone(), batch.clone()]);
+        }
+    }
+
+    #[test]
+    fn arrow_buffer_budget_counts_dictionary_values() {
+        use datafusion::arrow::array::DictionaryArray;
+        use datafusion::arrow::datatypes::Int32Type;
+        use datafusion::arrow::ipc::CompressionType;
+
+        let value = "item".repeat(2048);
+        let values = DictionaryArray::<Int32Type>::from_iter([value.as_str()]);
+        let batch = RecordBatch::try_from_iter([("name", Arc::new(values) as _)]).unwrap();
+        let data = ipc_stream(&batch, 1, CompressionType::ZSTD);
+        let body = Body {
+            format: Format::ArrowStream,
+            gzip: false,
+        };
+        let expanded = value.len() + 2 * size_of::<i32>() + size_of::<i32>();
+        assert!(data.len() < expanded - 1);
+        assert!(matches!(
+            body.decode(&batch.schema(), &data, expanded - 1),
+            Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
+        ));
+        assert_eq!(
+            body.decode(&batch.schema(), &data, expanded).ok().unwrap(),
+            [batch]
+        );
     }
 
     #[test]

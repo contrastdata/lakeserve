@@ -101,7 +101,9 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 - A JSON object's keys are the table's column names; a key that names no column, or a value that
   does not fit its column, fails the request. A column an object leaves out is null. An Arrow
   stream's columns are matched to the table by name and cast as `INSERT` casts them.
-- The body, and its decompressed form, may be at most `insert.buffer_size` bytes.
+- The body on the wire and the body after HTTP gzip decoding must each fit within
+  `insert.buffer_size`. For Arrow streams, the same limit applies to the sum of the decoded
+  buffers across all record and dictionary batches, including buffers compressed with LZ4 or Zstd.
 - The answer comes once the rows are committed: their count, and the snapshot that holds them
   (`null` for a body with no rows).
 

@@ -55,6 +55,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
+  including compressed record and dictionary batches. An oversized stream gets HTTP 413.
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on while it still read its build side, as when it ran out of memory or held more keys than the
   filter may, waited until the worker read its partitions to their end: they now learn it at once.
