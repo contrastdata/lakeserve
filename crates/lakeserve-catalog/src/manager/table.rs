@@ -213,6 +213,16 @@ impl CatalogManager {
         Ok(provider.table_creation_defaults())
     }
 
+    pub fn supports_exact_iceberg_commit_base<T: AsRef<str>>(
+        &self,
+        table: &[T],
+    ) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider
+            .lakehouse_capabilities()
+            .contains(&crate::lakehouse::LakehouseCapability::ExactIcebergCommitBase))
+    }
+
     pub fn purges_dropped_tables<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<bool> {
         let (provider, _, _) = self.resolve_object(table)?;
         Ok(provider.purges_dropped_tables())

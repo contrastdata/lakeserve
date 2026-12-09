@@ -24,6 +24,7 @@ use datafusion::execution::TaskContext;
 use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use object_store::path::Path;
+use object_store::{ObjectStoreExt, PutMode};
 use url::Url;
 
 use super::reachable::{
@@ -32,11 +33,13 @@ use super::reachable::{
 };
 use super::snapshot::{PreparedSnapshotOperation, commit_prepared_operation};
 use super::table::load_current_metadata;
+use crate::io::{StoreContext, absolute_location};
 use crate::operations::commit_retry::commit_turn;
 use crate::operations::statistics_file::{
     BASE_SNAPSHOT_ID, THETA_SKETCH_BLOB, UNREFLECTED_ROWS, file_base_snapshot_id,
     file_unreflected_rows, listed_column_groups, statistics_entry,
 };
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::snapshots::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use crate::spec::{Snapshot, StatisticsFile, TableMetadata, TableRequirement, TableUpdate};
 use crate::table::metadata_loader::load_metadata_file_bytes;
@@ -533,6 +536,42 @@ pub(super) async fn verify_expiry_predecessor(
         }
     }
     exec_err!("Expiry committed on an unexpected predecessor {previous}; no files deleted")
+}
+
+pub(super) async fn copy_carried_statistics(
+    store: &StoreContext,
+    table_url: &Url,
+    updates: &mut [TableUpdate],
+) -> Result<UncommittedFiles> {
+    let store = store.clone().restrict_to_store(
+        lakeserve_common::storage_credentials::store_scope(
+            table_url.scheme(),
+            table_url.authority(),
+        )
+        .into(),
+    );
+    let mut copies = UncommittedFiles::default();
+    for update in updates {
+        let TableUpdate::SetStatistics { statistics } = update else {
+            continue;
+        };
+        let source = store.resolve_to_absolute_path(&statistics.statistics_path)?;
+        let name = format!(
+            "metadata/{}-{}.stats",
+            statistics.snapshot_id,
+            uuid::Uuid::new_v4()
+        );
+        let location = absolute_location(table_url, &name);
+        let dest = store.resolve_to_absolute_path(&location)?;
+        store
+            .base
+            .put_opts(&dest, Default::default(), PutMode::Create.into())
+            .await?;
+        copies.push(&store.base, dest.clone());
+        store.base.copy(&source, &dest).await?;
+        statistics.statistics_path = location;
+    }
+    Ok(copies)
 }
 
 async fn execute_expire(

@@ -141,8 +141,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and file deletes share a commit turn with writers on this server. On REST, an expiry
   that cannot verify its exact predecessor reports the metadata commit and deletes no files.
   Refuses tables with `gc.enabled=false`. See [snapshot expiry](docs/iceberg.md#snapshot-expiry).
-- A statistics refresh leaves superseded Puffin files for orphan cleanup rather than
-  deleting a file that a concurrent expiry can still attach to a kept snapshot.
+- A statistics refresh leaves superseded Puffin files for orphan cleanup. When a REST expiry
+  carries statistics to a kept snapshot, it uses a fresh file so a delayed commit cannot
+  reattach a path that has since been garbage-collected.
 
 ### Faster
 

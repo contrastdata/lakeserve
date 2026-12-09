@@ -986,4 +986,92 @@ pub(in crate::procedure) mod files {
                 .any(|b| b.fields == [1])
         );
     }
+
+    #[tokio::test]
+    async fn one_rest_expiry_cannot_collect_statistics_another_expiry_can_still_attach()
+    -> datafusion::common::Result<()> {
+        use crate::catalog_support::commit::catalog_requirements;
+        use crate::operations::metadata_commit::{apply_table_updates, check_requirements};
+        use crate::procedure::reachable::delete_objects;
+
+        let table = Table::new();
+        let mut base = metadata(&[
+            (1, None, 100),
+            (2, Some(1), 200),
+            (3, Some(2), 300),
+            (4, Some(3), 900),
+        ]);
+        base.schemas = ["int","long"].into_iter().enumerate().map(|(id, ty)| serde_json::from_value(serde_json::json!({"type":"struct","schema-id":id,"fields":[{"id":1,"name":"n","required":true,"type":ty}]})).expect("schema")).collect();
+        base.current_schema_id = 1;
+        base.snapshots[3].schema_id = Some(1);
+        let mut stats = statistics_file(1, "int");
+        stats.blob_metadata.push(
+            serde_json::from_value(serde_json::json!({
+                "type": super::THETA_SKETCH_BLOB, "fields":[1],"snapshot-id":1,"sequence-number":1
+            }))
+            .expect("sketch"),
+        );
+        let path = stats.statistics_path.clone();
+        let (puffin, footer_size) = crate::operations::statistics_file::encode_puffin(&[(
+            stats.blob_metadata[0].clone(),
+            vec![1],
+        )])?;
+        stats.file_size_in_bytes = puffin.len() as i64;
+        stats.file_footer_size_in_bytes = footer_size;
+        base.statistics = vec![stats];
+        table.put(&path, puffin.clone()).await;
+        for id in 1..=4 {
+            table.snapshot(id, &[]).await;
+        }
+        let call = |ids: BTreeSet<_>| super::ExpireSnapshots {
+            older_than_ms: Some(0),
+            snapshot_ids: ids,
+            ..super::call()
+        };
+        let a = call([1, 3].into())
+            .prepare(&table.ctx, &table.url, &base)
+            .await?;
+        let mut b = call([1].into())
+            .prepare(&table.ctx, &table.url, &base)
+            .await?;
+        let store: Arc<dyn ObjectStore> = table.store.clone();
+        let files = crate::io::StoreContext::new(store.clone(), &table.url)?;
+        super::copy_carried_statistics(&files, &table.url, &mut b.updates)
+            .await?
+            .hand_on();
+        let (first, _) = apply_table_updates(Some((&base, "base")), &a.updates)?;
+        assert!(first.statistics.is_empty());
+        let queued = unreachable_files(&table.ctx, &table.url, &base, &first, &a.output).await?;
+        delete_objects(&store, queued, 2).await;
+        assert!(
+            store
+                .head(&url_to_object_path(
+                    &Url::parse(&path).expect("old location")
+                )?)
+                .await
+                .is_err()
+        );
+        check_requirements(
+            Some(&first),
+            &catalog_requirements(&base, &b.requirements, &[]),
+        )?;
+        let (second, _) = apply_table_updates(Some((&first, "first")), &b.updates)?;
+        let kept = second
+            .statistics
+            .iter()
+            .find(|f| f.snapshot_id == 2)
+            .expect("kept statistics");
+        assert_ne!(kept.statistics_path, path);
+        assert_eq!(
+            &store
+                .get(&url_to_object_path(
+                    &Url::parse(&kept.statistics_path).expect("kept location")
+                )?)
+                .await?
+                .bytes()
+                .await?[..],
+            &puffin[..]
+        );
+        Ok(())
+    }
 }

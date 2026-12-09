@@ -72,6 +72,10 @@ A partition under pressure (below) is compacted before anything else of its tabl
 
 Refreshing statistics replaces entries in metadata without deleting the superseded Puffin
 files. An expiry being prepared by another server may still carry a file to a kept snapshot.
+On REST, expiry makes a fresh copy before submitting the metadata update; garbage collection
+of the old path cannot invalidate a delayed commit. If the source is unavailable in the
+table's store, expiry fails before committing. Catalogs that can require the exact base
+metadata file carry the original path without a copy.
 Snapshot expiry collects files named by expired snapshots, not all past versions of table
 metadata. A superseded Puffin no longer listed by any snapshot is reclaimed by age-based
 `remove_orphan_files` after its `older_than` cutoff.
