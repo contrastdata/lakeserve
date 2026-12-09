@@ -256,6 +256,7 @@ pub(crate) struct TableKey {
 }
 
 /// The held state of the tables a provider has loaded.
+#[derive(Clone)]
 pub(crate) struct TableStates {
     refresh_files: Option<Arc<TableMetadataFiles>>,
     entries: Cache<TableKey, Arc<TableEntry>>,
@@ -528,6 +529,7 @@ impl TableStates {
 
 /// The status of each table as converted from the held load result it came from, which every
 /// query resolving the table would otherwise convert again.
+#[derive(Clone)]
 pub(crate) struct TableStatuses {
     statuses: Cache<(Namespace, String), Arc<ConvertedTableStatus>>,
 }

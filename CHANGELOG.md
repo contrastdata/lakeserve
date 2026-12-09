@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `iceberg_local` serializes publication and drops across Lakeserve processes using the same
+  warehouse directory. A stale writer cannot restore a deleted metadata version or a dropped
+  table. Object-storage warehouses in this catalog are now read-only; use Glue or Iceberg REST
+  to write tables on object storage.
+
 - `INSERT ... VALUES` into an Iceberg table, and inserts of a Spark Connect client's local
   relation, are buffered by the server and committed with the other inserts into the same table
   that arrive within `insert.interval_ms` (500 ms), as one snapshot. Each statement is still

@@ -500,6 +500,17 @@ In a REST or Glue catalog:
 `lakeserve start` creates an `iceberg_local` catalog. A table is its directory
 `<warehouse>/<namespace>/<table>`, as in Iceberg's Hadoop catalog.
 
+Lakeserve writers that use the same local warehouse lock each table across processes while
+checking its UUID and version, publishing metadata and removing old versions. A drop takes
+the same lock; a process exit releases it. Leave `<warehouse>/.lakeserve-locks` in place.
+Spark's `HadoopCatalog` can still read the table directories. Do not write directly to those
+directories or from a catalog that does not take the same locks.
+
+An `iceberg_local` warehouse on object storage is read-only. Creating one metadata object
+conditionally cannot also check that a different object still belongs to the same table, and
+an object used as a lock does not disappear when its writer dies. Use a Glue or Iceberg REST
+catalog to write tables on object storage.
+
 Keep the warehouse under a path without spaces if other engines are to read its tables. Lakeserve
 records a table's location and its files' as `file:` URLs, in which a space is `%20`
 (`file:///data/my%20lake/...`). Lakeserve reads them back; Spark and other readers that take a

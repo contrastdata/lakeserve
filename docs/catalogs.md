@@ -8,7 +8,7 @@ the one for unqualified table names in `catalog.default_catalog`.
 |---|---|
 | `glue` | The AWS Glue Data Catalog. Lakeserve writes each table's metadata files and Glue holds the current one, as Iceberg's `GlueCatalog` does. |
 | `iceberg_rest` | Any Iceberg REST catalog, including AWS Glue's and S3 Tables' REST endpoints with SigV4 signing. |
-| `iceberg_local` | A warehouse directory, local or on object storage, in the layout of Iceberg's Hadoop catalog, without a catalog service. `lakeserve start` uses one. |
+| `iceberg_local` | A local warehouse directory in the layout of Iceberg's Hadoop catalog, without a catalog service. Warehouses on object storage are read-only. `lakeserve start` uses a local directory. |
 | `memory` | Databases, tables and views held in memory and lost at restart. The default when no catalog is configured. |
 
 ## Examples

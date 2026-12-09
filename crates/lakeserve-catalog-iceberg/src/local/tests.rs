@@ -16,10 +16,14 @@ use tempfile::TempDir;
 use super::*;
 
 fn catalog(warehouse: &TempDir) -> IcebergLocalCatalogProvider {
+    catalog_at(warehouse.path())
+}
+
+fn catalog_at(warehouse: &std::path::Path) -> IcebergLocalCatalogProvider {
     IcebergLocalCatalogProvider::try_new(
         "local".to_string(),
         IcebergLocalCatalogOptions {
-            warehouse: warehouse.path().to_string_lossy().into_owned(),
+            warehouse: warehouse.to_string_lossy().into_owned(),
             table_state: TableStateOptions {
                 revalidate_after: Duration::from_secs(3600),
                 max_staleness: Duration::from_secs(3600),
@@ -924,36 +928,12 @@ async fn a_drop_that_fails_partway_leaves_no_table() {
     assert!(catalog.list_tables(&db).await.unwrap().is_empty());
 }
 
-async fn while_metadata_write_is_delayed<T>(
-    catalog: &IcebergLocalCatalogProvider,
-    commit: impl Future<Output = T>,
-    remove: impl Future<Output = ()>,
-) -> T {
-    use object_store::throttle::{ThrottleConfig, ThrottledStore};
-
-    tokio::time::pause();
-    let throttle = ThrottleConfig {
-        wait_put_per_call: Duration::from_secs(1),
-        ..Default::default()
-    };
-    let streaming = object_store::chunked::ChunkedStore::new(catalog.store().unwrap(), 8192);
-    catalog.files.object_stores.register_store(
-        &catalog.warehouse,
-        Arc::new(ThrottledStore::new(streaming, throttle)),
-    );
-    tokio::join!(commit, async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        remove.await
-    })
-    .0
-}
-
 /// A commit that read the table before a drop and writes the next version after it fails
 /// instead of bringing the table back as that version alone, whose manifests the drop deleted.
 #[tokio::test]
 async fn a_commit_onto_a_table_dropped_meanwhile_does_not_bring_it_back() {
     let dir = TempDir::new().unwrap();
-    let catalog = catalog(&dir);
+    let mut catalog = catalog(&dir);
     let db = namespace(&["db"]);
     create_namespace(&catalog, &["db"]).await;
     catalog
@@ -969,14 +949,15 @@ async fn a_commit_onto_a_table_dropped_meanwhile_does_not_bring_it_back() {
         if_exists: false,
         purge: false,
     };
-    let committed = while_metadata_write_is_delayed(
-        &catalog,
-        catalog.commit(&db, "t", base, &[], &set_property("k", "b")),
-        async {
-            catalog.drop_table(&db, "t", drop).await.unwrap();
-        },
-    )
-    .await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    catalog.pause_publication = Some((false, Arc::clone(&barrier)));
+    let updates = set_property("k", "b");
+    let (committed, ()) = tokio::join!(catalog.commit(&db, "t", base, &[], &updates), async {
+        barrier.wait().await;
+        catalog.drop_table(&db, "t", drop).await.unwrap();
+        barrier.wait().await;
+    });
+    catalog.pause_publication = None;
     assert!(
         matches!(committed, Err(CatalogError::NotFound(..))),
         "{committed:?}"
@@ -998,7 +979,7 @@ async fn a_commit_onto_a_table_dropped_meanwhile_does_not_bring_it_back() {
 #[tokio::test]
 async fn a_commit_whose_base_was_cleaned_up_after_a_later_commit_stands() {
     let dir = TempDir::new().unwrap();
-    let catalog = catalog(&dir);
+    let mut catalog = catalog(&dir);
     let db = namespace(&["db"]);
     create_namespace(&catalog, &["db"]).await;
     catalog
@@ -1006,15 +987,15 @@ async fn a_commit_whose_base_was_cleaned_up_after_a_later_commit_stands() {
         .await
         .unwrap();
     let base = catalog.current_metadata(&db, "t").await.unwrap();
-    let committed = while_metadata_write_is_delayed(
-        &catalog,
-        catalog.commit(&db, "t", base, &[], &set_property("k", "b")),
-        async {
-            std::fs::remove_file(dir.path().join("db/t/metadata/v1.metadata.json")).unwrap();
-        },
-    )
-    .await
-    .unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    catalog.pause_publication = Some((true, Arc::clone(&barrier)));
+    let updates = set_property("k", "b");
+    let (committed, ()) = tokio::join!(catalog.commit(&db, "t", base, &[], &updates), async {
+        barrier.wait().await;
+        std::fs::remove_file(dir.path().join("db/t/metadata/v1.metadata.json")).unwrap();
+        barrier.wait().await;
+    });
+    let committed = committed.unwrap();
     assert!(
         committed
             .metadata_location
@@ -1097,6 +1078,260 @@ async fn review_local_fetch_retries_when_the_selected_version_disappears() {
     assert!(
         matches!(result, Ok(Fetched::Loaded { result, .. }) if result.metadata_location.as_deref().is_some_and(|p| p.ends_with("/v2.metadata.json")))
     );
+}
+
+#[tokio::test]
+async fn review_stale_commit_leaves_the_latest_local_version_current() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    let properties = vec![
+        (
+            "write.metadata.previous-versions-max".to_string(),
+            "1".to_string(),
+        ),
+        (
+            "write.metadata.delete-after-commit.enabled".to_string(),
+            "true".to_string(),
+        ),
+    ];
+    catalog
+        .create_table(&db, "t", create_options(properties))
+        .await
+        .unwrap();
+    let base = catalog.current_metadata(&db, "t").await.unwrap();
+    for v in ["a", "b", "c", "d"] {
+        catalog
+            .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", v)))
+            .await
+            .unwrap();
+    }
+    let committed = catalog
+        .commit(&db, "t", base, &[], &set_property("stale", "true"))
+        .await;
+    let table = Path::from_filesystem_path(dir.path().join("db/t")).unwrap();
+    let current = current_metadata_file(&LocalFileSystem::new(), &table)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        current.location.filename(),
+        Some("v5.metadata.json"),
+        "commit accepted: {}",
+        committed.is_ok()
+    );
+}
+
+#[tokio::test]
+async fn review_stale_local_commit_cannot_replace_a_recreated_table() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let base = catalog.current_metadata(&db, "t").await.unwrap();
+    catalog
+        .drop_table(
+            &db,
+            "t",
+            DropTableOptions {
+                if_exists: false,
+                purge: false,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let (_, new_table) = catalog.current_metadata(&db, "t").await.unwrap().unwrap();
+    assert_ne!(base.as_ref().unwrap().1.table_uuid, new_table.table_uuid);
+    let committed = catalog
+        .commit(&db, "t", base, &[], &set_property("stale", "true"))
+        .await;
+    let (_, current) = catalog.current_metadata(&db, "t").await.unwrap().unwrap();
+    assert_eq!(
+        current.table_uuid,
+        new_table.table_uuid,
+        "commit accepted: {}",
+        committed.is_ok()
+    );
+}
+
+#[tokio::test]
+async fn another_process_can_recreate_the_table_before_publication() {
+    interleaved_publish("recreate", 1).await;
+}
+
+#[tokio::test]
+async fn another_process_can_advance_the_table_before_publication() {
+    interleaved_publish("advance", 5).await;
+}
+
+async fn interleaved_publish(name: &str, expected_version: usize) {
+    const WAREHOUSE: &str = "LAKESERVE_PUBLICATION_TEST_WAREHOUSE";
+
+    let db = namespace(&["db"]);
+    if let Ok(path) = std::env::var(WAREHOUSE) {
+        let other = catalog_at(std::path::Path::new(&path));
+        if name == "recreate" {
+            other
+                .drop_table(
+                    &db,
+                    name,
+                    DropTableOptions {
+                        if_exists: false,
+                        purge: false,
+                    },
+                )
+                .await
+                .unwrap();
+            other
+                .create_table(&db, name, create_options(vec![]))
+                .await
+                .unwrap();
+        } else {
+            for value in ["a", "b", "c", "d"] {
+                other
+                    .commit_lakehouse_table(
+                        &db,
+                        name,
+                        commit_request(vec![], set_property("k", value)),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        other
+            .locked::<()>(Some(&other.table_url(&db, name).unwrap()), async {
+                std::process::exit(0);
+            })
+            .await
+            .unwrap();
+        unreachable!();
+    }
+    let dir = TempDir::new().unwrap();
+    let mut writer = catalog(&dir);
+    create_namespace(&writer, &["db"]).await;
+    {
+        writer
+            .create_table(
+                &db,
+                name,
+                create_options(vec![
+                    ("write.metadata.previous-versions-max".into(), "1".into()),
+                    (
+                        "write.metadata.delete-after-commit.enabled".into(),
+                        "true".into(),
+                    ),
+                ]),
+            )
+            .await
+            .unwrap();
+        let base = writer.current_metadata(&db, name).await.unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        writer.pause_publication = Some((false, Arc::clone(&barrier)));
+        let updates = set_property("stale", "true");
+        let stale = writer.commit(&db, name, base, &[], &updates);
+        let replace = async {
+            barrier.wait().await;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(WAREHOUSE, dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let head = writer.current_metadata(&db, name).await.unwrap().unwrap();
+            barrier.wait().await;
+            head
+        };
+        let (committed, (expected, metadata)) = tokio::join!(stale, replace);
+        assert!(expected.ends_with(&format!("/v{expected_version}.metadata.json")));
+        assert!(
+            matches!(committed, Err(CatalogError::Conflict(_))),
+            "{name}: {committed:?}"
+        );
+        let (head, current) = writer.current_metadata(&db, name).await.unwrap().unwrap();
+        assert_eq!(head, expected);
+        assert_eq!(current.table_uuid, metadata.table_uuid);
+        assert!(!current.properties.contains_key("stale"));
+        assert!(
+            !dir.path()
+                .join(format!("db/{name}/metadata/v2.metadata.json"))
+                .exists()
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_object_store_without_a_warehouse_lock_is_read_only() {
+    let dir = TempDir::new().unwrap();
+    let mut reader = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&reader, &["db"]).await;
+    reader
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let bytes = std::fs::read(dir.path().join("db/t/metadata/v1.metadata.json")).unwrap();
+    reader.warehouse = warehouse_url("memory://warehouse/").unwrap();
+    let store = Arc::new(object_store::memory::InMemory::new());
+    reader
+        .files
+        .object_stores
+        .register_store(&reader.warehouse, store.clone());
+    store
+        .put(&Path::from("db/t/metadata/v1.metadata.json"), bytes.into())
+        .await
+        .unwrap();
+    reader.get_table_for_commit(&db, "t").await.unwrap();
+    let mut request = ResolveLakehouseTableRequest {
+        catalog_table: vec!["local".into(), "db".into(), "t".into()],
+        operation: LakehouseOperation::Read,
+        requested_format: None,
+        options: vec![],
+    };
+    reader
+        .resolve_lakehouse_table(&db, "t", request.clone())
+        .await
+        .unwrap();
+    request.operation = LakehouseOperation::Write;
+    assert!(matches!(
+        reader.resolve_lakehouse_table(&db, "t", request).await,
+        Err(CatalogError::ReadOnly(_))
+    ));
+    let result = reader
+        .commit_lakehouse_table(&db, "t", commit_request(vec![], set_property("k", "v")))
+        .await;
+    assert!(
+        matches!(result, Err(CatalogError::ReadOnly(_))),
+        "{result:?}"
+    );
+    assert!(matches!(
+        reader
+            .drop_table(
+                &db,
+                "t",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false
+                }
+            )
+            .await,
+        Err(CatalogError::ReadOnly(_))
+    ));
+    assert!(matches!(
+        reader.create_table(&db, "s", create_options(vec![])).await,
+        Err(CatalogError::ReadOnly(_))
+    ));
+    let files = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].location.as_ref(), "db/t/metadata/v1.metadata.json");
 }
 
 #[tokio::test]
