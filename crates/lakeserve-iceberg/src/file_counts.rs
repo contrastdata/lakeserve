@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use datafusion::prelude::SessionContext;
 use datafusion_common::Result;
@@ -55,7 +56,7 @@ impl Default for FileCounts {
 #[derive(Default)]
 struct Entry {
     /// Serializes the refreshes of the table, so that one reads what another just read only once.
-    refresh: tokio::sync::Mutex<String>,
+    refresh: tokio::sync::Mutex<Option<(Instant, String)>>,
     latest: Mutex<Option<Arc<TableFileCounts>>>,
 }
 
@@ -80,23 +81,46 @@ impl FileCounts {
         ctx: &SessionContext,
         table: &[String],
     ) -> Result<Option<Arc<TableFileCounts>>> {
-        let Some(loaded) = load_iceberg_table(ctx, table).await? else {
-            return Ok(None);
-        };
-        let uuid = table_uuid(&loaded);
-        let entry = self.tables.get_with(uuid, Arc::default);
-        let mut location = entry.refresh.lock().await;
-        let previous = entry.latest();
-        if *location == loaded.metadata_location()
-            && let Some(counts) = &previous
-            && counts.name == table
-        {
-            return Ok(Some(Arc::clone(counts)));
+        self.refresh_with(table, || load_iceberg_table(ctx, table))
+            .await
+    }
+
+    async fn refresh_with<F: Future<Output = Result<Option<Table>>>>(
+        &self,
+        table: &[String],
+        mut load: impl FnMut() -> F,
+    ) -> Result<Option<Arc<TableFileCounts>>> {
+        let started = Instant::now();
+        let mut loaded = load().await?;
+        while let Some(mut head) = loaded {
+            let uuid = table_uuid(&head);
+            let entry = self.tables.get_with(uuid, Arc::default);
+            let mut published = entry.refresh.lock().await;
+            if published.as_ref().is_some_and(|(at, location)| {
+                *at >= started && location != head.metadata_location()
+            }) {
+                loaded = load().await?;
+                match loaded {
+                    Some(current) if table_uuid(&current) == uuid => head = current,
+                    _ => continue,
+                }
+            }
+            let previous = entry.latest();
+            if published
+                .as_ref()
+                .is_some_and(|(_, loc)| loc == head.metadata_location())
+                && let Some(counts) = &previous
+                && counts.name == table
+            {
+                return Ok(Some(Arc::clone(counts)));
+            }
+            let counts = Arc::new(count(&head, table, uuid, previous.as_deref()).await?);
+            *published = Some((Instant::now(), head.metadata_location().to_owned()));
+            *entry.latest.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Arc::clone(&counts));
+            return Ok(Some(counts));
         }
-        let counts = Arc::new(count(&loaded, table, uuid, previous.as_deref()).await?);
-        loaded.metadata_location().clone_into(&mut location);
-        *entry.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&counts));
-        Ok(Some(counts))
+        Ok(None)
     }
 
     /// The counts of the table with `uuid` as last refreshed, without reading anything.
