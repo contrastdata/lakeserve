@@ -450,6 +450,12 @@ pub(super) fn manifest_rows(manifest: &ManifestFile) -> u64 {
     rows(manifest.added_rows_count).saturating_add(rows(manifest.existing_rows_count))
 }
 
+/// The live data files of a data manifest by the manifest list's counts, if it has them.
+pub(super) fn manifest_files(manifest: &ManifestFile) -> Option<u64> {
+    let files = |count: Option<i32>| count.and_then(|n| u64::try_from(n).ok());
+    Some(files(manifest.added_files_count)?.saturating_add(files(manifest.existing_files_count)?))
+}
+
 /// Keeps the first of `files`, as many as hold `limit` rows.
 fn limit_files(files: &mut Vec<(Arc<DataFile>, i64)>, limit: usize) {
     let mut rows = 0u64;

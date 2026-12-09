@@ -200,6 +200,53 @@ fn parallel_remote_reads_keep_each_range_and_respect_memory_and_limits() {
 }
 
 #[test]
+fn listed_reads_overlap_remote_reads_in_twice_the_streams() {
+    let streams = |url: &str, count: usize| {
+        FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse(url).unwrap(),
+            Arc::new(ParquetSource::new(Arc::new(Schema::empty()))),
+        )
+        .with_file_groups(vec![FileGroup::new(vec![]); count])
+        .build()
+    };
+    let read = streams("s3://test", 4);
+    // Eight files of 64 MiB: four more streams hold one each.
+    let listed = Some((8, 512 << 20));
+    let mut remaining = 512 << 20;
+    assert_eq!(
+        remote_read_streams(&read, listed, 4, &mut remaining),
+        Some(8)
+    );
+    assert_eq!(remaining, 256 << 20);
+    // Too little memory left for them.
+    assert_eq!(
+        remote_read_streams(&read, listed, 4, &mut (255 << 20)),
+        None
+    );
+    // Fewer files than two per stream, or too few bytes per stream.
+    assert_eq!(
+        remote_read_streams(&read, Some((7, 512 << 20)), 4, &mut (1 << 30)),
+        None
+    );
+    assert_eq!(
+        remote_read_streams(&read, Some((8, 63 << 20)), 4, &mut (1 << 30)),
+        None
+    );
+    // Unknown counts, more streams than cores, a local store, or a limit.
+    assert_eq!(remote_read_streams(&read, None, 4, &mut (1 << 30)), None);
+    assert_eq!(remote_read_streams(&read, listed, 2, &mut (1 << 30)), None);
+    let local = streams("file:///", 4);
+    assert_eq!(remote_read_streams(&local, listed, 4, &mut (1 << 30)), None);
+    let limited = FileScanConfigBuilder::from(read)
+        .with_limit(Some(1))
+        .build();
+    assert_eq!(
+        remote_read_streams(&limited, listed, 4, &mut (1 << 30)),
+        None
+    );
+}
+
+#[test]
 fn few_ranges_are_read_in_parts() {
     let groups = vec![
         FileGroup::new(vec![file("a"), file("b")]),
