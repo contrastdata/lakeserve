@@ -192,6 +192,7 @@ async fn maintenance_sketches_only_the_files_appended_since_complete_statistics(
             .is_some_and(|g| g == "1,2:5")
     }));
     std::fs::rename(old.with_extension("hidden"), &old)?;
+    assert_matches_full_statistics(&tables).await?;
     tables.sql("DELETE FROM t WHERE id = 2").await?;
     tables.sql("INSERT INTO t VALUES (1, 0)").await?;
     tables.sql(COMPUTE).await?;
@@ -200,7 +201,76 @@ async fn maintenance_sketches_only_the_files_appended_since_complete_statistics(
         ndv(&current, 1),
         Some((3, current.current_snapshot_id.ok_or("no head")?))
     );
+    assert_matches_full_statistics(&tables).await?;
+
+    // Keep the deleted snapshot on a branch while main forks from the original base.
+    tables.sql("ALTER TABLE t CREATE BRANCH audit").await?;
+    let original = base.current_snapshot_id.ok_or("no base")?;
+    tables.sql(&format!(
+        "CALL spark_catalog.system.rollback_to_snapshot(table => 't', snapshot_id => {original})"
+    )).await?;
+    tables
+        .sql("INSERT INTO t VALUES (5, 1), (6, 1), (7, 1)")
+        .await?;
+    tables.sql(COMPUTE).await?;
+    assert_matches_full_statistics(&tables).await?;
+
+    tables
+        .sql("ALTER TABLE t ALTER COLUMN p TYPE BIGINT")
+        .await?;
+    tables.sql("INSERT INTO t VALUES (8, 1)").await?;
+    tables.sql(COMPUTE).await?;
+    assert_matches_full_statistics(&tables).await?;
     Ok(())
+}
+
+async fn assert_matches_full_statistics(tables: &Tables) -> Result<()> {
+    let maintenance = metadata(tables, "t")?;
+    let counts = frequent_counts(tables).await?;
+    let id = maintenance.current_snapshot_id.ok_or("no head")?;
+    tables
+        .sql(&format!(
+            "CALL spark_catalog.system.compute_table_stats(table => 't', snapshot_id => {id}, column_groups => array('id,p'))"
+        ))
+        .await?;
+    let full = metadata(tables, "t")?;
+    assert_eq!(
+        current_entry(&maintenance)
+            .ok_or("no maintenance statistics")?
+            .blob_metadata,
+        current_entry(&full)
+            .ok_or("no full statistics")?
+            .blob_metadata
+    );
+    assert_eq!(counts, frequent_counts(tables).await?);
+    Ok(())
+}
+
+async fn frequent_counts(
+    tables: &Tables,
+) -> Result<std::collections::HashMap<datafusion::common::ScalarValue, u64>> {
+    use datafusion::prelude::{col, lit};
+    use lakeserve_data_source::options::ResolveOptions;
+    use lakeserve_iceberg::options::r#gen::IcebergReadOptions;
+    use lakeserve_iceberg::table::Table;
+
+    let state = tables.session.state();
+    let url =
+        url::Url::from_directory_path(tables.dir.path().join("t")).map_err(|_| "table path")?;
+    let scan = Table::load(&state, url)
+        .await?
+        .new_scan(&IcebergReadOptions::resolve(&state, vec![])?)?;
+    let values = scan
+        .filter_value_frequencies(&state, &[col("p").eq(lit(1))])
+        .await
+        .ok_or("no frequencies")?;
+    Ok(values
+        .get("p")
+        .ok_or("no counts for p")?
+        .frequent
+        .iter()
+        .cloned()
+        .collect())
 }
 
 #[tokio::test]
