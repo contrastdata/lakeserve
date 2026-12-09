@@ -103,6 +103,17 @@ where
     F: FnOnce(Addresses, Arc<FileCounts>, Arc<AsyncInserts>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    with_server_inspecting(config, |at, server, inserts| {
+        test(at, Arc::clone(server.file_counts()), inserts)
+    })
+    .await;
+}
+
+async fn with_server_inspecting<F, Fut>(config: Arc<AppConfig>, test: F)
+where
+    F: FnOnce(Addresses, Arc<SparkConnectServer>, Arc<AsyncInserts>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -137,13 +148,13 @@ where
     let pg = endpoint(pg_listener, PgEndpoint::default());
     let pg: Endpoint = Box::new(
         move |server: Arc<SparkConnectServer>, authenticator, shutdown| {
-            let _ = server_tx.send(Arc::clone(server.file_counts()));
+            let _ = server_tx.send(Arc::clone(&server));
             pg(server, authenticator, shutdown)
         },
     );
     let test = async move {
-        let file_counts = server_rx.await.unwrap();
-        tokio::time::timeout(TIMEOUT, test(addresses, file_counts, inserts))
+        let server = server_rx.await.unwrap();
+        tokio::time::timeout(TIMEOUT, test(addresses, server, inserts))
             .await
             .expect("the test timed out");
     };
@@ -559,6 +570,70 @@ fn two_servers_append_to_one_table() {
                 }
             })
             .await;
+        })
+    });
+}
+
+#[test]
+fn two_oversized_inserts_and_a_buffered_insert_rebase_without_losing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 8 << 10);
+    run(&config, || {
+        with_server_inspecting(Arc::clone(&config), |at, server, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id INT, v TEXT) USING iceberg PARTITIONED BY (id)")
+                .await
+                .unwrap();
+            let table = dir.path().join("warehouse/default/t");
+            let url = lakeserve_iceberg::IcebergLakeSource::parse_table_url(vec![
+                table.to_str().unwrap().to_string(),
+            ])
+            .await
+            .unwrap();
+            let ctx = server
+                .session_manager()
+                .get_or_create_session_context(uuid::Uuid::new_v4().to_string(), "test".into())
+                .await
+                .unwrap();
+            let turn = lakeserve_iceberg::operations::commit_retry::commit_turn(
+                ctx.state().config(),
+                url.as_str(),
+            )
+            .await
+            .unwrap();
+            let mut writes = Vec::new();
+            for (id, size) in [(1, 10), (2, 32768), (3, 49152)] {
+                let pg = connect(at.pg).await;
+                let sql = format!("INSERT INTO t VALUES ({id}, '{}')", "v".repeat(size));
+                let write = tokio::spawn(async move { affected(&pg, &sql).await });
+                let partition = table.join(format!("data/id={id}"));
+                while !std::fs::read_dir(&partition).is_ok_and(|files| {
+                    files
+                        .flatten()
+                        .any(|f| f.path().extension().is_some_and(|e| e == "parquet"))
+                }) {
+                    if write.is_finished() {
+                        panic!("insert returned before its commit turn: {:?}", write.await);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                writes.push(write);
+            }
+            assert!(snapshots(dir.path(), "t").is_empty());
+            drop(turn);
+            for write in writes {
+                assert_eq!(write.await.unwrap().unwrap(), 1);
+            }
+            assert_eq!(inserts.stats().statements, 1);
+            assert_eq!(snapshots(dir.path(), "t").len(), 3);
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "3");
+            for (id, size) in [(1, 10), (2, 32768), (3, 49152)] {
+                assert_eq!(
+                    value(&client, &format!("SELECT length(v) FROM t WHERE id = {id}")).await,
+                    size.to_string()
+                );
+            }
         })
     });
 }
