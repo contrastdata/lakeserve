@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use datafusion::common::JoinType;
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
 use lakeserve_common_datafusion::history::Feedback;
@@ -8,9 +9,9 @@ use log::{trace, warn};
 
 use crate::join_reorder::cardinality_estimator::CardinalityEstimator;
 use crate::join_reorder::corrections::{Corrections, Observed};
-use crate::join_reorder::cost_model::CostModel;
-use crate::join_reorder::dp_plan::{DPPlan, PlanType};
-use crate::join_reorder::graph::QueryGraph;
+use crate::join_reorder::cost_model::{CostModel, ProbeFilter};
+use crate::join_reorder::dp_plan::{DPPlan, PlanType, Stream};
+use crate::join_reorder::graph::{QueryGraph, StableColumn};
 use crate::join_reorder::history::HistoryLookup;
 use crate::join_reorder::join_set::{JoinSet, JoinSetMap};
 use crate::join_reorder::{JoinReorderOptions, memo};
@@ -410,7 +411,7 @@ impl PlanEnumerator {
                 let right = self.costed(child(right_set)?.as_ref(), table)?;
                 let parent = *left_set | *right_set;
                 let cardinality = self.cardinality_of(parent);
-                let mut cost = self.cost_model.compute_cost(&left, &right, cardinality);
+                let (mut cost, streams) = self.join_cost(&left, &right, edge_indices, cardinality);
                 if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
                     cost += cardinality * self.options.fact_anchor_penalty_multiplier;
                 }
@@ -422,7 +423,8 @@ impl PlanEnumerator {
                         cost,
                         cardinality,
                     )
-                    .with_width(left.width + right.width),
+                    .with_width(left.width + right.width)
+                    .with_streams(streams),
                 ))
             }
         }
@@ -747,26 +749,18 @@ impl PlanEnumerator {
 
         // Estimate join cardinality and cost
         let new_cardinality = self.cardinality_of(parent);
-        let (physical_left, physical_right, mut new_cost) =
+        let forward = self.join_cost(&left_plan, &right_plan, edge_indices, new_cardinality);
+        let (physical_left, physical_right, (mut new_cost, streams)) =
             if self.query_graph.can_swap_physical_order(edge_indices) {
-                let forward_cost =
-                    self.cost_model
-                        .compute_cost(&left_plan, &right_plan, new_cardinality);
-                let reverse_cost =
-                    self.cost_model
-                        .compute_cost(&right_plan, &left_plan, new_cardinality);
-                if reverse_cost < forward_cost {
-                    (right, left, reverse_cost)
+                let reverse =
+                    self.join_cost(&right_plan, &left_plan, edge_indices, new_cardinality);
+                if reverse.0 < forward.0 {
+                    (right, left, reverse)
                 } else {
-                    (left, right, forward_cost)
+                    (left, right, forward)
                 }
             } else {
-                (
-                    left,
-                    right,
-                    self.cost_model
-                        .compute_cost(&left_plan, &right_plan, new_cardinality),
-                )
+                (left, right, forward)
             };
         if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
             new_cost += new_cardinality * self.options.fact_anchor_penalty_multiplier;
@@ -780,7 +774,8 @@ impl PlanEnumerator {
                 new_cost,
                 new_cardinality,
             )
-            .with_width(left_plan.width + right_plan.width),
+            .with_width(left_plan.width + right_plan.width)
+            .with_streams(streams),
         );
 
         // Update DP table if cost is better
@@ -794,6 +789,78 @@ impl PlanEnumerator {
         }
 
         Ok(new_cost)
+    }
+
+    /// The dynamic filter that a join of `build` and `probe` by `edge_indices` into
+    /// `cardinality` rows applies to the probe side: the relation whose columns the probe keys
+    /// all are, the fraction of the probe rows that the filter keeps, and the rows it looks up,
+    /// those of the relation that the filters of the probe side keep.
+    ///
+    /// The filter keeps the probe rows whose keys the build holds: the rows that find a match
+    /// in the join's estimate, its rows over the build's rows per key. Estimating a filtered
+    /// probe side as its semijoin, by the estimates of the joins, keeps the filtered plan's
+    /// intermediate results in agreement with the estimates of the joins above it, as
+    /// bitvector-aware optimization does.
+    fn probe_filter(
+        &self,
+        build: &DPPlan,
+        probe: &DPPlan,
+        edge_indices: &[usize],
+        cardinality: f64,
+    ) -> Option<ProbeFilter> {
+        let (mut build_keys, mut probe_keys) = (vec![], vec![]);
+        for &index in edge_indices {
+            let edge = self.query_graph.edges.get(index)?;
+            if edge.join_type != JoinType::Inner {
+                return None;
+            }
+            for (a, b) in &edge.equi_pairs {
+                let in_probe = |column: &StableColumn| {
+                    probe.join_set.bits() & (1u64 << column.relation_id) != 0
+                };
+                match (in_probe(a), in_probe(b)) {
+                    (false, true) => {
+                        build_keys.push(a);
+                        probe_keys.push(b);
+                    }
+                    (true, false) => {
+                        build_keys.push(b);
+                        probe_keys.push(a);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        let relation = probe_keys.first()?.relation_id;
+        if probe_keys.iter().any(|key| key.relation_id != relation) {
+            return None;
+        }
+        let build_keys = self
+            .cardinality_estimator
+            .key_distinct(&build_keys)
+            .map_or(build.cardinality, |distinct| {
+                distinct.min(build.cardinality)
+            });
+        let matched = cardinality * build_keys / (build.cardinality * probe.cardinality);
+        let rows = self.query_graph.get_relation(relation)?.initial_cardinality;
+        Some(ProbeFilter {
+            relation,
+            kept: matched.min(1.0),
+            rows: rows * probe.kept(relation),
+        })
+    }
+
+    /// The cost of joining `build` and `probe` by `edge_indices` into `cardinality` rows, with
+    /// the dynamic filter of the build on the probe side, and its streams.
+    fn join_cost(
+        &self,
+        build: &DPPlan,
+        probe: &DPPlan,
+        edge_indices: &[usize],
+        cardinality: f64,
+    ) -> (f64, Vec<Stream>) {
+        let filter = self.probe_filter(build, probe, edge_indices, cardinality);
+        self.cost_model.join(build, probe, cardinality, filter)
     }
 
     /// Create a JoinSet containing all relations.

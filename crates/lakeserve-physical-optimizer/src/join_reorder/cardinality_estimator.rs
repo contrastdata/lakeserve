@@ -346,6 +346,26 @@ impl CardinalityEstimator {
         (combinations as f64).max(1.0)
     }
 
+    /// The distinct combinations of `keys`, columns of one relation, among the rows its local
+    /// filters keep: a column's distinct values, or the combinations its table counts of several,
+    /// and at most the rows.
+    pub fn key_distinct(&self, keys: &[&StableColumn]) -> Option<f64> {
+        let id = keys.first()?.relation_id;
+        if keys.iter().any(|key| key.relation_id != id) {
+            return None;
+        }
+        let rows = self.graph.get_relation(id)?.initial_cardinality;
+        let distinct = match keys {
+            [key] => *self.initial_distinct_counts.get(key)?,
+            _ => self.group_domain(keys).or_else(|| {
+                keys.iter().try_fold(1.0, |product, key| {
+                    Some(product * self.initial_distinct_counts.get(key)?)
+                })
+            })?,
+        };
+        (rows.is_finite() && rows > 0.0).then(|| distinct.clamp(1.0, rows))
+    }
+
     /// The combinations of `keys` that the statistics of their table count or bound, if they are
     /// several columns of one relation.
     fn group_domain(&self, keys: &[&StableColumn]) -> Option<f64> {

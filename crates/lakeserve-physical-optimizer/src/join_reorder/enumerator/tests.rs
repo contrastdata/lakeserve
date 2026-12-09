@@ -538,3 +538,32 @@ fn test_fact_anchor_heuristic_disabled_when_no_clear_anchor_shape() -> Result<()
     assert!(!enumerator.enable_fact_anchor_heuristic);
     Ok(())
 }
+
+#[test]
+fn a_dynamic_filter_keeps_the_probe_rows_its_join_matches() -> Result<()> {
+    // Sales on a thousand dates, and ten of the dates.
+    let mut graph =
+        create_graph_with_custom_distinct_stats(&[1_000_000.0, 10.0], &[Some(1000), Some(10)])?;
+    let edge = add_equi_join_edge(&mut graph, 0, 1)?;
+    let enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
+    let sales = DPPlan::new_leaf(0, 1_000_000.0)?;
+    let dates = DPPlan::new_leaf(1, 10.0)?;
+    let filter = |build: &DPPlan, probe: &DPPlan, cardinality| {
+        enumerator
+            .probe_filter(build, probe, &[edge], cardinality)
+            .ok_or_else(|| DataFusionError::Internal("expected a filter".to_string()))
+    };
+
+    // The dates' filter keeps the sales on their dates, and looks up every sale.
+    let dated = filter(&dates, &sales, 10_000.0)?;
+    assert_eq!((dated.relation, dated.rows), (0, 1_000_000.0));
+    assert!((dated.kept - 0.01).abs() < 1e-9);
+
+    // Where the join is estimated to match every sale, the filter is taken to keep them all.
+    assert_eq!(filter(&dates, &sales, 1_000_000.0)?.kept, 1.0);
+
+    // The sales filter no dates, as they hold all of them.
+    let sold = filter(&sales, &dates, 10_000.0)?;
+    assert_eq!((sold.relation, sold.kept, sold.rows), (1, 1.0, 10.0));
+    Ok(())
+}
