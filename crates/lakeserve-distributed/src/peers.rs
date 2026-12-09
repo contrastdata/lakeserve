@@ -43,9 +43,21 @@ impl Peers {
     /// The connection of `lane` to the worker at `address`, dialled if there is none: lanes
     /// share the peer's connections in turn.
     pub(crate) async fn connect(&self, address: &str, lane: usize) -> Result<Mux> {
+        self.dial(address, lane % self.per_peer).await
+    }
+
+    /// The connection of `lane` to the worker at `address` for reads of the blocks it caches,
+    /// apart from those that exchanges and runtime filters use: a block's few megabytes then never
+    /// wait behind an exchange's data queued on the same connection (head-of-line blocking).
+    pub(crate) async fn connect_for_blocks(&self, address: &str, lane: usize) -> Result<Mux> {
+        self.dial(address, self.per_peer + lane % self.per_peer)
+            .await
+    }
+
+    async fn dial(&self, address: &str, slot: usize) -> Result<Mux> {
         let peer = {
             let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (address.to_string(), lane % self.per_peer);
+            let key = (address.to_string(), slot);
             Arc::clone(connections.entry(key).or_default())
         };
         let mut peer = peer.lock().await;

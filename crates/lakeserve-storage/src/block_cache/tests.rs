@@ -3510,6 +3510,18 @@ async fn store_with_peer(
     (store, data, peer, counters, dir)
 }
 
+/// Has the cache of `store` measure its store as an S3 bucket rather than memory, so that it waits
+/// for a peer as long as a request to such a store would take before asking the store as well.
+fn measured_like_s3(store: &TestStore) {
+    let now = std::time::Instant::now();
+    for _ in 0..1024 {
+        store
+            .cache
+            .io
+            .latency(std::time::Duration::from_secs(1), now);
+    }
+}
+
 fn gets(counters: &ObjectStoreCounters) -> u64 {
     counters.snapshot().get_requests
 }
@@ -3522,6 +3534,7 @@ fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_when_read_again() {
             store_with_peer(size, PeerAnswer::Serve).await;
         let path = Path::from("f");
         store.learn().await;
+        measured_like_s3(&store);
         let before = gets(&store.counters);
         let read = || async {
             let bytes = store
@@ -3562,6 +3575,7 @@ fn a_peer_answering_other_bytes_than_asked_leaves_the_read_to_the_store() {
         let (store, data, peer, _, _dir) = store_with_peer(size, PeerAnswer::Short).await;
         let path = Path::from("f");
         store.learn().await;
+        measured_like_s3(&store);
         let before = gets(&store.counters);
         let bytes = store.get_range(&path, 0..2 * BLOCK_SIZE).await.unwrap();
         assert_eq!(&bytes[..], &data[..]);

@@ -241,9 +241,9 @@ impl Inner {
             end: read.range.end,
         };
         // Reads of the blocks of one range share a connection; those of others spread over the
-        // connections kept to the owner.
+        // connections kept to the owner for reads of blocks.
         let lane = (read.range.start / RANGE_BYTES) as usize;
-        let mux = self.peers.connect(address, lane).await?;
+        let mux = self.peers.connect_for_blocks(address, lane).await?;
         let mut stream = mux.open();
         mux.send(Frame::new(
             FrameKind::BlockRead,
