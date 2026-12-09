@@ -344,9 +344,12 @@ pub(crate) async fn run_as_work<R: Send + 'static>(
         return Ok(f());
     }
     let query = work.query();
-    tokio::spawn(Tracked::gated(async move { f() }, query))
-        .await
-        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(Tracked::gated(
+        async move { f() },
+        query,
+    )))
+    .await
+    .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))
 }
 
 /// Commits buffered rows with an ordinary insert plan, in a session the server owns, through its
@@ -615,5 +618,19 @@ mod tests {
         let work = Work::new();
         assert!(run_as_work(&work, None, || lakeserve_memory::current().is_some()).await?);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_ingest_drops_its_queued_decode() {
+        use futures::FutureExt;
+
+        let (start, started) = tokio::sync::oneshot::channel();
+        let work = Work::new();
+        assert!(
+            run_as_work(&work, None, move || start.send(()))
+                .now_or_never()
+                .is_none()
+        );
+        assert!(started.await.is_err());
     }
 }
