@@ -53,14 +53,16 @@ fn score_with(key: &mut Vec<u8>, worker: &str, path: &str, range: u64) -> u64 {
 
 /// What `splits` read of their file ranges.
 pub(crate) fn reads<'a>(splits: impl IntoIterator<Item = &'a Split>) -> Arc<[RangeRead]> {
-    splits
-        .into_iter()
-        .map(|split| RangeRead {
-            location: split.file.object_meta.location.to_string(),
-            range: split.range,
-            columns: Arc::clone(&split.columns),
-        })
-        .collect()
+    splits.into_iter().map(range_read).collect()
+}
+
+/// The range `split` reads, as the cluster's locality knows ranges.
+pub(super) fn range_read(split: &Split) -> RangeRead {
+    RangeRead {
+        location: split.file.object_meta.location.to_string(),
+        range: split.range,
+        columns: Arc::clone(&split.columns),
+    }
 }
 
 /// `splits` of a scan that reads `columns`.

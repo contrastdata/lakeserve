@@ -198,7 +198,8 @@ impl Input {
             };
             let _timer = self.metrics.filter_time.timer();
             key_hashes(keys, &batch, &mut self.hashes)?;
-            let kept = contains_by_owner(owners, &self.partition_ids, &self.hashes);
+            let kept =
+                contains_by_owner(owners, filter.owner_of(), &self.partition_ids, &self.hashes);
             filter.record(batch.num_rows(), kept.count_set_bits());
             keep = Some(match keep {
                 Some(keep) => &keep & &kept,

@@ -106,6 +106,12 @@ fn scan(
         .downcast_ref::<DataSourceExec>()?
         .data_source()
         .downcast_ref::<FileScanConfig>()?;
+    // Which files a steered scan reads is decided as it runs.
+    if crate::scan::steered(config).is_some() {
+        return Some(Err(NoFingerprint::new(
+            "the scan's files move between workers as it runs",
+        )));
+    }
     // The groups of the scan of a selection of files that a cache keeps are those of every scan
     // of it, which their fingerprint is kept by.
     static FILES: GroupsMemo<bool, Result<Fingerprint, String>> = GroupsMemo::new(64);

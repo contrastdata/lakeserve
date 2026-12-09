@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use datafusion::common::Result;
 use datafusion::common::key_summary::KeySummary;
+use datafusion::common::{Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 use lakeserve_mesh::proto::RuntimeFilterPart;
 use tokio::sync::Notify;
@@ -36,6 +36,9 @@ pub(crate) static READY: std::sync::LazyLock<tokio::sync::watch::Sender<Vec<Filt
 /// One runtime filter of a writer: the parts of all owners of the exchange's partitions.
 pub(crate) struct RuntimeFilter {
     owners: usize,
+    /// The owner of each partition of the probe exchange, by partition, as its users give it;
+    /// unset for partition `p` owned by `p % owners`.
+    owner_of: OnceLock<Arc<[u32]>>,
     arrived: Mutex<Arrived>,
     ready: OnceLock<Vec<Bloom>>,
     /// The summaries of all parts' keys, one per key column, set with `ready`.
@@ -83,6 +86,7 @@ impl RuntimeFilter {
     fn new(owners: usize) -> Self {
         Self {
             owners,
+            owner_of: OnceLock::new(),
             arrived: Mutex::new(Arrived {
                 parts: (0..owners).map(|_| None).collect(),
                 summaries: vec![vec![]; owners],
@@ -175,6 +179,31 @@ impl RuntimeFilter {
     /// Whether one part holds every key, so that rows are checked before they are partitioned.
     pub(crate) fn whole(&self) -> bool {
         self.owners == 1
+    }
+
+    /// Notes the owner of each partition of the probe exchange's `partitions`, as a use of the
+    /// filter gives it: none for partition `p` owned by `p % owners`. Every use of a filter
+    /// gives the same owners.
+    pub(crate) fn owned_by(&self, owner_of: &[u32], partitions: usize) -> Result<()> {
+        if owner_of.is_empty() {
+            return Ok(());
+        }
+        if owner_of.len() != partitions || owner_of.iter().any(|&o| o as usize >= self.owners) {
+            return internal_err!(
+                "a runtime filter of {} owners over {partitions} partitions has owners {owner_of:?}",
+                self.owners
+            );
+        }
+        let set = self.owner_of.get_or_init(|| owner_of.into());
+        if **set != *owner_of {
+            return internal_err!("the uses of a runtime filter disagree on its owners");
+        }
+        Ok(())
+    }
+
+    /// The owner of each partition, by partition; `None` for partition `p` owned by `p % owners`.
+    pub(crate) fn owner_of(&self) -> Option<&[u32]> {
+        self.owner_of.get().map(|owners| &**owners)
     }
 
     /// The parts of every owner, by owner, once all have arrived, unless they proved unselective

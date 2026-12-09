@@ -70,6 +70,26 @@ pub struct ScanPart {
     pub of: usize,
 }
 
+/// Marks the files of a scan whose unstarted files move between the workers that run its stage
+/// while they run it (a steered scan): which files a worker reads is decided as it runs, so its
+/// scan has no fingerprint by its files, and nothing is kept or taken by them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Steered {
+    /// The scan's id in its query.
+    pub scan: u32,
+    /// The index of the task among the scan's tasks.
+    pub task: u32,
+}
+
+/// The steered scan whose files `config` holds, if it is one: see [`Steered`].
+pub fn steered(config: &FileScanConfig) -> Option<Steered> {
+    config
+        .file_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .find_map(|file| file.extensions.get::<Steered>().copied())
+}
+
 /// Marks the units that join pruning kept of a scan it pruned, with what the scan decoded before:
 /// placement then decides how widely to place the query on the work the joins above the scan
 /// see, which the join's own filter would have cut to the same rows, rather than on the

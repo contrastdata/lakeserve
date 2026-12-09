@@ -296,6 +296,7 @@ impl RemoteExecutionCodec {
                 virtual_columns,
                 position_deletes,
                 statistics_bounds,
+                steered,
             }) => {
                 let mut base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -389,6 +390,15 @@ impl RemoteExecutionCodec {
                         source.file_groups,
                         position_deletes,
                     )?;
+                }
+                if let Some(steered) = steered {
+                    source.file_groups = mark_steered(
+                        source.file_groups,
+                        lakeserve_common_datafusion::scan::Steered {
+                            scan: steered.scan,
+                            task: steered.task,
+                        },
+                    );
                 }
                 let scan = DataSourceExec::new(Arc::new(source));
                 let scan = if output_partitioning.is_empty() {
@@ -1175,4 +1185,30 @@ impl RemoteExecutionCodec {
             }
         }
     }
+}
+
+/// `groups` with every file marked as one of the steered scan `steered`.
+fn mark_steered(
+    groups: Vec<FileGroup>,
+    steered: lakeserve_common_datafusion::scan::Steered,
+) -> Vec<FileGroup> {
+    groups
+        .into_iter()
+        .map(|group| {
+            let statistics = group.file_statistics(None).cloned();
+            let files = group
+                .into_inner()
+                .into_iter()
+                .map(|mut file| {
+                    file.extensions.insert(steered);
+                    file
+                })
+                .collect();
+            let group = FileGroup::new(files);
+            match statistics {
+                Some(statistics) => group.with_statistics(Arc::new(statistics)),
+                None => group,
+            }
+        })
+        .collect()
 }

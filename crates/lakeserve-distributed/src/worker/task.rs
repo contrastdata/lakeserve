@@ -37,6 +37,7 @@ use crate::runtime_filter::{
 };
 use crate::shared_build::decode_rows;
 use crate::shuffle::{ExchangeKey, ShuffleWriter, Stop, TaskInputs};
+use crate::steer::{SteerContext, Steering, install};
 
 impl Worker {
     /// The task context that every task and stage of the request's query shares, with the
@@ -274,8 +275,23 @@ async fn run_plan(
     )
     .await?;
     let (plan, ranges) = crate::repeated_reads::share(&ctx, plan)?;
+    // Last: a scan rebuilt after it would not read the queue it installs.
+    let mut steering = Steering::default();
+    let plan = install(
+        plan,
+        &request.steered,
+        &SteerContext {
+            queues: &worker.steered,
+            coordinator: &shared.coordinator,
+            mux: coordinator,
+            query: &request.query_id,
+            ctx: &ctx,
+        },
+        &mut steering,
+    )?;
     let _ = stage.set(Arc::clone(&plan));
     let outcome = send_output(Arc::clone(&plan), Arc::clone(&ctx), &worker.encoder, sender).await;
+    drop(steering);
     drop(ranges);
     if outcome.is_ok() {
         observe_builds(&request.routing_builds, &plan, &ctx);
@@ -322,6 +338,19 @@ async fn start_writer(
     )
     .await?;
     let (plan, ranges) = crate::repeated_reads::share(ctx, plan)?;
+    let mut steering = Steering::default();
+    let plan = install(
+        plan,
+        &stage.steered,
+        &SteerContext {
+            queues: &worker.steered,
+            coordinator: &shared.coordinator,
+            mux: coordinator,
+            query: &request.query_id,
+            ctx,
+        },
+        &mut steering,
+    )?;
     // Once the writer ends, what its stage observed goes to the coordinator's history, and for
     // EXPLAIN ANALYZE, what its operators measured.
     let observe = stage.observe;
@@ -356,7 +385,10 @@ async fn start_writer(
         .iter()
         // A filter forwarded to this stage's scans checks keys that are not its rows' columns.
         .filter(|used| used.exchange == stage.exchange && used.scan_exchange.is_none())
-        .map(|used| writer_filter(worker, used, &key, &hash_exprs, &schema, ctx))
+        .map(|used| {
+            let partitions = stage.partition_count as usize;
+            writer_filter(worker, used, &key, partitions, &hash_exprs, &schema, ctx)
+        })
         .collect::<Result<Vec<_>>>()?;
     let scan_filters = scan_filters(worker, request, &key, &plan, stage.partition_count as usize)?;
     let writer = ShuffleWriter {
@@ -375,7 +407,7 @@ async fn start_writer(
         Arc::clone(ctx),
         stop,
         report,
-        ranges,
+        (ranges, steering),
     );
     Ok(())
 }
@@ -403,14 +435,14 @@ fn spawn_writer(
     ctx: Arc<TaskContext>,
     stop: Stop,
     report: Option<StageReport>,
-    ranges: Option<Arc<crate::repeated_reads::Ranges>>,
+    held: (Option<Arc<crate::repeated_reads::Ranges>>, Steering),
 ) {
     let (key, filtered) = (writer.key.clone(), !writer.filters.is_empty());
     let runtime_filters = Arc::clone(runtime_filters);
     let memory = query_memory(&ctx);
     let write = async move {
         let outcome = writer.run(Arc::clone(&ctx), stop).await;
-        drop(ranges);
+        drop(held);
         if let Err(e) = &outcome {
             log::warn!(
                 "exchange {} of query {} failed: {e}",
@@ -463,6 +495,7 @@ fn writer_filter(
     worker: &Worker,
     used: &RuntimeFilterUse,
     key: &ExchangeKey,
+    partitions: usize,
     hash_exprs: &[PhysicalExprRef],
     schema: &SchemaRef,
     ctx: &TaskContext,
@@ -489,6 +522,7 @@ fn writer_filter(
     let filter = worker
         .runtime_filters
         .filter(&filter_key, used.owners as usize);
+    filter.owned_by(&used.partition_owners, partitions)?;
     filter.reserve(MemoryConsumer::new("RuntimeFilter").register(ctx.memory_pool()));
     Ok((filter, keys))
 }
@@ -530,6 +564,7 @@ fn scan_filters(
             0 => partitions,
             of_exchange => of_exchange as usize,
         };
+        filter.owned_by(&used.partition_owners, partitions)?;
         scan_filters.push(
             ScanFilter::new(
                 filter,
@@ -709,7 +744,7 @@ mod tests {
                 query: query.clone(),
             },
             Some(report),
-            None,
+            (None, Steering::default()),
         );
         stop(&query);
         let received = tokio::time::timeout(Duration::from_secs(5), async {

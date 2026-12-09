@@ -45,6 +45,10 @@ pub enum FrameKind {
     Observations = 16,
     StageMetrics = 17,
     BlockRead = 18,
+    /// A worker asks its coordinator for files of a steered scan.
+    WorkRequest = 19,
+    /// The coordinator asks a worker to give up files of a steered scan.
+    WorkRelease = 20,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -71,6 +75,8 @@ impl TryFrom<u8> for FrameKind {
             16 => Observations,
             17 => StageMetrics,
             18 => BlockRead,
+            19 => WorkRequest,
+            20 => WorkRelease,
             other => return Err(MeshError::Protocol(format!("unknown frame kind {other}"))),
         })
     }
@@ -87,7 +93,11 @@ impl FrameKind {
     pub(crate) fn opens_stream(self) -> bool {
         matches!(
             self,
-            FrameKind::StartTask | FrameKind::ShuffleRead | FrameKind::BlockRead
+            FrameKind::StartTask
+                | FrameKind::ShuffleRead
+                | FrameKind::BlockRead
+                | FrameKind::WorkRequest
+                | FrameKind::WorkRelease
         )
     }
 }
