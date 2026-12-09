@@ -149,6 +149,12 @@ impl Checks {
             SnapshotUpdateKind::FastAppend => Self::default(),
             // `DeleteFiles` by a row filter: the filter selects files in the table it commits to.
             SnapshotUpdateKind::Truncate => Self::default(),
+            // Replaced files must still be live. Concurrent equality deletes are safe only
+            // when their scope is unchanged; position deletes cannot follow rewritten rows.
+            SnapshotUpdateKind::RewriteDataFiles => Self {
+                removed_files: true,
+                ..Self::default()
+            },
             SnapshotUpdateKind::RowDelta => Self {
                 added_data: serializable,
                 added_deletes: validates_deletes,
@@ -310,6 +316,10 @@ impl CommitValidation {
             && history
                 .added_delete_files
                 .iter()
+                .filter(|file| {
+                    pending.kind != SnapshotUpdateKind::RewriteDataFiles
+                        || !is_global(file, &metadata.partition_specs)
+                })
                 .any(|file| referenced_path(file).is_none())
         {
             let paths = pending
@@ -405,16 +415,28 @@ impl CommitValidation {
                     missing.join(",")
                 )));
             }
-            let replaced =
-                history.added_delete_files.iter().find_map(|delete| {
-                    match referenced_path(delete) {
-                        Some(path) => removed.contains(path.as_str()).then_some(path),
-                        None => removed_data_files
-                            .iter()
-                            .find(|file| is_global(delete, specs) || applies(delete, file))
-                            .map(|file| file.file_path.clone()),
+            let replaced = history.added_delete_files.iter().find_map(|delete| {
+                if pending.kind == SnapshotUpdateKind::RewriteDataFiles
+                    && delete.content == DataContentType::EqualityDeletes
+                {
+                    if is_global(delete, specs) {
+                        return None;
                     }
-                });
+                    return migrated_delete_input(
+                        delete,
+                        removed_data_files,
+                        pending.added_data_files,
+                    )
+                    .map(|file| file.file_path.clone());
+                }
+                match referenced_path(delete) {
+                    Some(path) => removed.contains(path.as_str()).then_some(path),
+                    None => removed_data_files
+                        .iter()
+                        .find(|file| is_global(delete, specs) || applies(delete, file))
+                        .map(|file| file.file_path.clone()),
+                }
+            });
             if let Some(replaced) = replaced {
                 return Err(validation_error(format!(
                     "Cannot commit, found new delete for replaced data file: {replaced}"
@@ -522,6 +544,23 @@ fn applies(delete: &DataFile, data: &DataFile) -> bool {
                 == PartitionKey::new(data.partition_spec_id, &data.partition)
         }
     }
+}
+
+/// A rewritten input whose rows can move into or out of this partition-scoped equality delete.
+/// Within one spec its partition tuple is a function of unchanged row values.
+fn migrated_delete_input<'a>(
+    delete: &DataFile,
+    inputs: &'a [DataFile],
+    outputs: &[DataFile],
+) -> Option<&'a DataFile> {
+    let adds_in_scope = outputs.iter().any(|file| applies(delete, file));
+    let adds_other_spec = outputs
+        .iter()
+        .any(|file| file.partition_spec_id != delete.partition_spec_id);
+    inputs.iter().find(|file| {
+        (adds_other_spec && applies(delete, file))
+            || (adds_in_scope && file.partition_spec_id != delete.partition_spec_id)
+    })
 }
 
 /// Fails with `message` when `files` is not empty.
@@ -687,6 +726,62 @@ mod tests {
 
     fn message(result: Result<()>) -> String {
         result.expect_err("the commit must conflict").to_string()
+    }
+
+    #[test]
+    fn rewrite_validates_concurrent_equality_delete_scope_across_specs() {
+        let mut specs = specs();
+        specs.push(
+            PartitionSpec::builder()
+                .with_spec_id(2)
+                .add_field(2, "prefix", Transform::Truncate(1))
+                .build(),
+        );
+        specs.push(PartitionSpec::unpartitioned_spec());
+        let source = data("old", "a");
+        let mut destination = data("rewritten", "a");
+        destination.partition_spec_id = 2;
+        let same_spec_source = DataFile {
+            file_path: "newer".into(),
+            ..destination.clone()
+        };
+        let validation = validation(None, None);
+        for (inputs, delete_spec, conflicts) in [
+            (vec![source.clone()], 1, true),
+            (vec![source.clone(), same_spec_source.clone()], 2, true),
+            (vec![same_spec_source], 2, false),
+            (vec![source], 0, false),
+        ] {
+            let mut delete = file("eq", "a", DataContentType::EqualityDeletes);
+            delete.partition_spec_id = delete_spec;
+            delete.equality_ids.push(1);
+            if delete_spec == 0 {
+                delete.partition.clear();
+            }
+            let removed = inputs
+                .iter()
+                .map(|f| f.file_path.clone())
+                .collect::<Vec<_>>();
+            let pending = PendingCommit {
+                kind: SnapshotUpdateKind::RewriteDataFiles,
+                dynamic_partition_overwrite: false,
+                added_data_files: std::slice::from_ref(&destination),
+                added_delete_files: &[],
+                removed_data_file_paths: &removed,
+            };
+            let history = History {
+                added_delete_files: vec![delete],
+                ..Default::default()
+            };
+            let checks = Checks::new(&validation, &pending);
+            assert_eq!(
+                validation
+                    .check(&checks, &history, &pending, &specs, &inputs)
+                    .is_err(),
+                conflicts,
+                "delete spec {delete_spec}, input paths {removed:?}"
+            );
+        }
     }
 
     #[test]

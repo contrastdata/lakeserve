@@ -48,6 +48,8 @@ Read in this order:
 - `src/catalog_support/commit.rs`: `IcebergCatalogCommitMode` and
   `IcebergCatalogCommitCoordinator`, the commit requests to a catalog.
 - `src/procedure/`: `CALL` procedures. `descriptor.rs` lists them, `mod.rs` plans and runs them.
+  `expire_snapshots.rs` deletes files; `reachable.rs` finds what a table's metadata reaches, as
+  its readers resolve the locations.
 - `src/metadata_relation/`: the metadata tables. `kind.rs` lists them and says which are supported.
 - `src/ddl.rs`, `src/schema_evolution.rs`: `ALTER TABLE` and schema merges on write.
 - `src/cache.rs`: `IcebergMetadataCache`, decoded metadata shared by a server's sessions.

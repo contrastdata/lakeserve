@@ -135,6 +135,7 @@ fn commit_request(
             .into_iter()
             .map(|u| serde_json::to_value(u).unwrap())
             .collect(),
+        expected_local_metadata_location: None,
         payload: None,
     }
 }
@@ -453,6 +454,53 @@ fn catalog_with_shared_files(
         },
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn expiry_prepared_before_a_new_tag_conflicts_at_publication() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let snapshot = serde_json::from_value(serde_json::json!({
+        "action": "add-snapshot", "snapshot": {
+            "snapshot-id": 10, "sequence-number": 1, "timestamp-ms": 100,
+            "manifest-list": "file:///list.avro", "summary": {"operation": "append"},
+            "schema-id": 0
+        }
+    }))
+    .unwrap();
+    catalog
+        .commit_lakehouse_table(&db, "t", commit_request(vec![], vec![snapshot]))
+        .await
+        .unwrap();
+    let (base, _) = catalog.current_metadata(&db, "t").await.unwrap().unwrap();
+    let mut expiry = commit_request(
+        vec![],
+        vec![TableUpdate::RemoveSnapshots {
+            snapshot_ids: vec![10],
+        }],
+    );
+    expiry.expected_local_metadata_location = Some(base);
+    let tag = serde_json::from_value(serde_json::json!({
+        "action": "set-snapshot-ref", "ref-name": "keep", "snapshot-id": 10, "type": "tag"
+    }))
+    .unwrap();
+    catalog
+        .commit_lakehouse_table(&db, "t", commit_request(vec![], vec![tag]))
+        .await
+        .unwrap();
+    let result = catalog.commit_lakehouse_table(&db, "t", expiry).await;
+    assert!(
+        matches!(result, Err(CatalogError::Conflict(_))),
+        "{result:?}"
+    );
+    let (_, current) = catalog.current_metadata(&db, "t").await.unwrap().unwrap();
+    assert_eq!(current.refs.get("keep").map(|r| r.snapshot_id), Some(10));
 }
 
 #[tokio::test]

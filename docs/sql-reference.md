@@ -113,7 +113,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `USE database`, `USE DATABASE` | Stable | |
 | `USE CATALOG`, `SET CATALOG` | Experimental | |
 | `CACHE TABLE`, `UNCACHE TABLE`, `CLEAR CACHE` | Not implemented | |
-| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `fast_forward` and `compute_table_stats`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
+| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `fast_forward`, `compute_table_stats`, `rewrite_data_files` and `expire_snapshots`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
 
 ### EXPLAIN modes
 
