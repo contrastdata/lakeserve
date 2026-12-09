@@ -17,6 +17,11 @@ use super::tables::{Result, Tables};
 /// The table's current metadata: the metadata file of its location with the latest version,
 /// named `v3.metadata.json` or `00003-<uuid>.metadata.json`.
 pub(super) fn metadata(tables: &Tables, name: &str) -> Result<TableMetadata> {
+    let bytes = std::fs::read(metadata_path(tables, name)?)?;
+    Ok(TableMetadata::from_json(&bytes)?)
+}
+
+fn metadata_path(tables: &Tables, name: &str) -> Result<std::path::PathBuf> {
     let version = |name: &str| -> Option<u64> {
         let name = name.strip_suffix(".metadata.json")?;
         let name = name.strip_prefix('v').unwrap_or(name);
@@ -28,7 +33,7 @@ pub(super) fn metadata(tables: &Tables, name: &str) -> Result<TableMetadata> {
         .filter_map(|entry| Some((version(&entry.file_name().to_string_lossy())?, entry.path())))
         .max_by_key(|(version, _)| *version)
         .ok_or("no metadata file")?;
-    Ok(TableMetadata::from_json(&std::fs::read(latest)?)?)
+    Ok(latest)
 }
 
 /// The distinct values of field `field` that the statistics of the current snapshot, or of its
@@ -69,11 +74,9 @@ pub(super) async fn estimated_rows(tables: &Tables, sql: &str) -> Result<Precisi
     Ok(statistics.num_rows)
 }
 
-#[tokio::test]
-async fn maintenance_sketches_only_the_files_appended_since_complete_statistics() -> Result<()> {
-    use lakeserve_iceberg::catalog_tables::MaintenanceTarget;
+const COMPUTE: &str = "CALL spark_catalog.system.compute_table_stats(table => 't')";
 
-    let tables = Tables::new()?;
+fn reset_cache(tables: &Tables) {
     tables
         .session
         .state_ref()
@@ -85,13 +88,83 @@ async fn maintenance_sketches_only_the_files_appended_since_complete_statistics(
                 ..Default::default()
             },
         )));
+}
+
+async fn maintenance_table() -> Result<Tables> {
+    let tables = Tables::new()?;
+    reset_cache(&tables);
     let dir = tables.dir.path().join("t");
     tables.sql(&format!(
-        "CREATE TABLE t (id INT, p INT) USING iceberg LOCATION '{}' TBLPROPERTIES ('lakeserve.maintenance.enabled'='true')",
-        dir.display()
+        "CREATE TABLE t (id INT, p INT) USING iceberg LOCATION '{}' TBLPROPERTIES ('lakeserve.maintenance.enabled'='true')", dir.display()
     )).await?;
+    Ok(tables)
+}
+
+fn enable_maintenance(tables: &Tables, meta: &TableMetadata) -> Result<()> {
+    use lakeserve_iceberg::catalog_tables::MaintenanceTarget;
+
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(MaintenanceTarget(
+            meta.table_uuid.ok_or("no table UUID")?,
+        )));
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_does_not_treat_missing_change_counts_as_complete_statistics() -> Result<()> {
+    let tables = maintenance_table().await?;
+    tables.sql("INSERT INTO t VALUES (1, 1), (2, 2)").await?;
+    tables.sql(COMPUTE).await?;
+    tables.sql("DELETE FROM t WHERE id = 2").await?;
+
+    // Iceberg writers need not publish row counts for a delete.
+    let path = metadata_path(&tables, "t")?;
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let head = json["current-snapshot-id"].clone();
+    let delete = json["snapshots"]
+        .as_array_mut()
+        .ok_or("no snapshots")?
+        .iter_mut()
+        .find(|s| s["snapshot-id"] == head)
+        .ok_or("missing head")?;
+    let summary = delete["summary"].as_object_mut().ok_or("no summary")?;
+    summary.retain(|key, _| key == "operation");
+    std::fs::write(path, serde_json::to_vec(&json)?)?;
+    reset_cache(&tables);
+    tables
+        .sql("ANALYZE TABLE t COMPUTE STATISTICS FOR COLUMNS p")
+        .await?;
+    let partial = metadata(&tables, "t")?;
+    let entry = current_entry(&partial).ok_or("no partial statistics")?;
+    assert_eq!(property(entry, 1, "ndv"), Some("2"));
+    assert_eq!(property(entry, 1, "lakeserve.unreflected-rows"), None);
+    tables.sql("INSERT INTO t VALUES (3, 3)").await?;
+
+    let head = metadata(&tables, "t")?;
+    enable_maintenance(&tables, &head)?;
+    tables.sql(COMPUTE).await?;
+    let incremental = ndv(&metadata(&tables, "t")?, 1);
+    let id = head.current_snapshot_id.ok_or("no head")?;
+    tables
+        .sql(&format!(
+            "CALL spark_catalog.system.compute_table_stats(table => 't', snapshot_id => {id})"
+        ))
+        .await?;
+    let full = ndv(&metadata(&tables, "t")?, 1);
+    assert_eq!(full, Some((2, id)));
+    assert_eq!(incremental, full);
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_sketches_only_the_files_appended_since_complete_statistics() -> Result<()> {
+    let tables = maintenance_table().await?;
+    let dir = tables.dir.path().join("t");
     tables.sql("INSERT INTO t VALUES (1, 0), (2, 0)").await?;
-    let compute = "CALL spark_catalog.system.compute_table_stats(table => 't')";
     tables.sql("CALL spark_catalog.system.compute_table_stats(table => 't', column_groups => array('id,p'))").await?;
     let base = metadata(&tables, "t")?;
     let old = std::fs::read_dir(dir.join("data"))?
@@ -101,15 +174,8 @@ async fn maintenance_sketches_only_the_files_appended_since_complete_statistics(
     tables.sql("INSERT INTO t VALUES (2, 1), (3, 0)").await?;
     tables.sql("INSERT INTO t VALUES (4, 0)").await?;
     std::fs::rename(&old, old.with_extension("hidden"))?;
-    tables
-        .session
-        .state_ref()
-        .write()
-        .config_mut()
-        .set_extension(Arc::new(MaintenanceTarget(
-            base.table_uuid.ok_or("no table UUID")?,
-        )));
-    tables.sql(compute).await?;
+    enable_maintenance(&tables, &base)?;
+    tables.sql(COMPUTE).await?;
     let current = metadata(&tables, "t")?;
     assert_eq!(
         ndv(&current, 1),
@@ -128,7 +194,7 @@ async fn maintenance_sketches_only_the_files_appended_since_complete_statistics(
     std::fs::rename(old.with_extension("hidden"), &old)?;
     tables.sql("DELETE FROM t WHERE id = 2").await?;
     tables.sql("INSERT INTO t VALUES (1, 0)").await?;
-    tables.sql(compute).await?;
+    tables.sql(COMPUTE).await?;
     let current = metadata(&tables, "t")?;
     assert_eq!(
         ndv(&current, 1),
