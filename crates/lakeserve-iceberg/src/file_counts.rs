@@ -117,7 +117,7 @@ impl FileCounts {
     pub fn retain(&self, mut keep: impl FnMut(&Uuid) -> bool) {
         for (uuid, _) in &self.tables {
             if !keep(&uuid) {
-                self.tables.invalidate(&uuid);
+                self.tables.invalidate(uuid.as_ref());
             }
         }
     }
