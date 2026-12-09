@@ -554,6 +554,43 @@ async fn closing_commits_what_is_buffered_and_refuses_more() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn closing_does_not_wait_for_stalled_pressure_reads() {
+    struct Stalled(Arc<tokio::sync::Barrier>);
+    #[async_trait]
+    impl Pressure for Stalled {
+        fn current(&self, table: &TableKey) -> Option<InsertPressure> {
+            (table.name.last()?.as_str() == "accepted").then_some(InsertPressure::None)
+        }
+        async fn refresh(&self, _: &TableKey) -> InsertPressure {
+            self.0.wait().await;
+            std::future::pending().await
+        }
+    }
+    let reading = Arc::new(tokio::sync::Barrier::new(3));
+    let buffer = Buffer::new(
+        Fake::new(),
+        Box::new(Stalled(Arc::clone(&reading))),
+        Box::new(Unreserved),
+        options(),
+    );
+    let insert = |name| {
+        let buffer = buffer.clone();
+        tokio::spawn(async move { buffer.insert(&key(name), rows(1), 1).await })
+    };
+    let accepted = insert("accepted");
+    let checking = insert("checking");
+    reading.wait().await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        buffer.close().await;
+        accepted.await.unwrap().unwrap();
+        assert!(matches!(checking.await.unwrap(), Err(InsertError::Closed)));
+    })
+    .await
+    .unwrap();
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_idle_table_is_forgotten_and_its_work_kept_while_rows_come() {
     let fake = Fake::new();
     let buffer = buffer(

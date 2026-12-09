@@ -149,10 +149,9 @@ impl<A: Append> Buffer<A> {
     /// Checks whether an insert committing on its own may proceed.
     pub async fn check_direct_insert(&self, table: &TableKey) -> Result<(), InsertError<A::Error>> {
         let inner = &self.inner;
-        if inner.closing.is_cancelled() {
-            return Err(InsertError::Closed);
-        }
-        if let InsertPressure::Reject { retry_after } = inner.pressure.refresh(table).await {
+        if let InsertPressure::Reject { retry_after } =
+            inner.refresh(table).await.ok_or(InsertError::Closed)?
+        {
             inner.counters.refused.fetch_add(1, Ordering::Relaxed);
             return Err(InsertError::Busy {
                 retry_after,
@@ -242,6 +241,12 @@ impl<A: Append> Buffer<A> {
 }
 
 impl<A: Append> Inner<A> {
+    async fn refresh(&self, key: &TableKey) -> Option<InsertPressure> {
+        self.closing
+            .run_until_cancelled(self.pressure.refresh(key))
+            .await
+    }
+
     /// The buffer of `key`, kept from now on by a task of its own; `None` once closed.
     fn table(self: &Arc<Self>, tables: &mut Tables<A>, key: &TableKey) -> Option<Arc<Table<A>>> {
         if tables.closed {
@@ -291,14 +296,11 @@ impl<A: Append> Inner<A> {
             let Some(key) = self.wait_for_rows(&table).await else {
                 return;
             };
-            let mut extra = std::time::Duration::ZERO;
-            if !self.closing.is_cancelled() {
-                match self.pressure.refresh(&key).await {
-                    InsertPressure::None => {}
-                    InsertPressure::Slow { extra_interval } => extra = extra_interval,
-                    InsertPressure::Reject { retry_after } => extra = retry_after,
-                }
-            }
+            let extra = match self.refresh(&key).await {
+                Some(InsertPressure::Slow { extra_interval }) => extra_interval,
+                Some(InsertPressure::Reject { retry_after }) => retry_after,
+                _ => std::time::Duration::ZERO,
+            };
             if let Some(last) = last_commit {
                 let due = last + self.options.interval + extra;
                 while Instant::now() < due
