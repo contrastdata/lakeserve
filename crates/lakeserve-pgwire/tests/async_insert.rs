@@ -117,6 +117,7 @@ where
         &resources.memory_pool,
         admit_all(),
     );
+    let stopped = Arc::downgrade(&inserts);
     let services = ServerServices {
         runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
         resources,
@@ -149,6 +150,10 @@ where
     serve_with(listener, Some(http), vec![pg], test, config, services)
         .await
         .unwrap();
+    assert!(
+        stopped.upgrade().is_none(),
+        "a stopped server still holds its insert buffer"
+    );
 }
 
 /// Runs the future that `test` makes on a thread with room for its deep futures, on runtimes
