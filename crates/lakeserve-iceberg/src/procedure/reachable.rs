@@ -199,12 +199,7 @@ impl TableFiles {
             return plan_err!("An Iceberg file has an empty location");
         }
         let scanned = self.store.resolve_to_absolute_path(raw)?;
-        let (store, path) = self.store.resolve(raw)?;
-        let read = if Arc::ptr_eq(store, &self.store.prefixed) {
-            Path::from(format!("{}/{path}", self.store.prefix_path))
-        } else {
-            path
-        };
+        let read = self.store.metadata_object_path(raw)?;
         Ok(if read == scanned {
             vec![read]
         } else {

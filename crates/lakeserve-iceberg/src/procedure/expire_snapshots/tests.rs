@@ -684,15 +684,17 @@ pub(in crate::procedure) mod files {
     #[tokio::test]
     async fn only_what_no_retained_snapshot_names_may_go() {
         let (table, mut base) = two_snapshots().await;
-        base.statistics = vec![statistics_file(1, "one"), statistics_file(2, "two")];
+        let mut kept = statistics_file(2, "two%3Asketch");
+        base.statistics = vec![statistics_file(1, "one"), kept.clone()];
         // The partition statistics of the expired snapshot are the file of the other's.
         base.partition_statistics = vec![PartitionStatisticsFile {
             snapshot_id: 1,
-            statistics_path: statistics("two"),
+            statistics_path: kept.statistics_path.clone(),
             file_size_in_bytes: 1,
         }];
         let mut current = with_snapshots(&[2]);
-        current.statistics = vec![statistics_file(2, "two")];
+        kept.statistics_path = "metadata/two%3Asketch.stats".into();
+        current.statistics = vec![kept];
         let unreachable = table
             .unreachable(&base, &current, &[1])
             .await
