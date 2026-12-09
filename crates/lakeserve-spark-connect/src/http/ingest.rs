@@ -195,7 +195,10 @@ async fn table_schema(
             .iter()
             .enumerate()
             .map(|(i, field)| {
-                let name = names.get(i).cloned().unwrap_or_else(|| field.name().clone());
+                let name = names
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| field.name().clone());
                 Field::new(name, field.data_type().clone(), true)
             })
             .collect::<Vec<_>>(),
@@ -370,7 +373,6 @@ fn decode_ndjson(schema: &SchemaRef, data: &[u8]) -> Result<Vec<RecordBatch>, St
         if rest.is_empty() {
             break;
         }
-        // The decoder stops short of the end only when it holds a full batch.
         match decoder.flush().map_err(invalid)? {
             Some(batch) => batches.push(batch),
             None if read == 0 => return Err("JSON: the decoder made no progress".to_string()),
@@ -443,7 +445,11 @@ mod tests {
             gzip: false,
         };
         let rows = body
-            .decode(&schema, b"{\"id\": 1, \"name\": \"a\"}\n{\"id\": 2}\n", 1 << 20)
+            .decode(
+                &schema,
+                b"{\"id\": 1, \"name\": \"a\"}\n{\"id\": 2}\n",
+                1 << 20,
+            )
             .ok()
             .unwrap();
         assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
@@ -457,7 +463,10 @@ mod tests {
             encoder.finish().unwrap();
         }
         let gzip = Body { gzip: true, ..body };
-        assert_eq!(gzip.decode(&schema, &gzipped, 1 << 20).ok().unwrap()[0].num_rows(), 1);
+        assert_eq!(
+            gzip.decode(&schema, &gzipped, 1 << 20).ok().unwrap()[0].num_rows(),
+            1
+        );
         assert!(matches!(
             gzip.decode(&schema, &gzipped, 4),
             Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))

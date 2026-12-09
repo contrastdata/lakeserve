@@ -19,11 +19,11 @@ use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
 
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
-use crate::insert;
 use crate::executor::{
     Executor, ExecutorBatch, ExecutorMetadata, ExecutorMode, ExecutorOutput, ExecutorOutputStream,
     ScanMeter, to_arrow_batch,
 };
+use crate::insert;
 use crate::query_events::{Execution, QueryEvent};
 use crate::service::config_manager::handle_sql_config;
 use crate::session::SparkSession;

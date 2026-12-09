@@ -44,6 +44,7 @@ tonic-types = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 lakeserve-distributed = { path = "../lakeserve-distributed" }
 lakeserve-execution = { path = "../lakeserve-execution" }
 lakeserve-mesh = { path = "../lakeserve-mesh" }

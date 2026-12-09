@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
-use datafusion::arrow::datatypes::Int64Type;
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{Int64Type, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -34,8 +35,8 @@ use lakeserve_iceberg::buffered_append::{append_table_uuid, bufferable_append, b
 use lakeserve_iceberg::file_counts::FileCounts;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
-    Append, Buffer, BufferOptions, Committed, InsertError, InsertPressure, Pressure,
-    Reserve, TableKey, Work,
+    Append, Buffer, BufferOptions, Committed, InsertError, InsertPressure, Pressure, Reserve,
+    TableKey, Work,
 };
 use lakeserve_maintenance::{Policy, insert_pressure};
 use lakeserve_memory::Tracked;
@@ -180,7 +181,10 @@ pub(crate) async fn buffered_rows(
 }
 
 /// The identity under which the work of `plan`, an append that may be buffered, is ranked.
-pub(crate) async fn table_work(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Arc<Work>>> {
+pub(crate) async fn table_work(
+    ctx: &SessionContext,
+    plan: &LogicalPlan,
+) -> Result<Option<Arc<Work>>> {
     Ok(prepare(ctx, plan).await?.map(|prepared| prepared.work))
 }
 
@@ -222,7 +226,8 @@ async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prep
 
 impl Prepared {
     /// Runs the statement's rows in its session, as work of the table, and hands them to the
-    /// buffer once they fit the table, giving back the execution's place meanwhile.
+    /// buffer once they fit the table, giving back the execution's place meanwhile. Rows that
+    /// take more memory than the whole buffer may hold commit on their own, in the session.
     async fn run(
         self,
         ctx: &SessionContext,
@@ -241,11 +246,15 @@ impl Prepared {
         if rows == 0 {
             return Ok((0, None));
         }
+        let bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        if bytes > inserts.max_size() {
+            let snapshot_id = commit_rows(&with_work(ctx, &work), &key, batches).await?;
+            return Ok((rows, Some(Committed { snapshot_id })));
+        }
         if let Some(execution) = execution.upgrade() {
             execution.release_admission();
         }
         let committed = inserts.buffer.insert(&key, batches, rows).await;
-        // The session reads what it wrote, whether or not the commit went through.
         if let Ok(catalogs) = ctx.extension::<CatalogManager>() {
             let _ = catalogs.table_written(&key.name);
         }
@@ -365,38 +374,90 @@ impl Append for SessionAppend {
         work: &Arc<Work>,
         batches: Vec<RecordBatch>,
     ) -> Result<i64> {
-        let Some(schema) = batches.first().map(RecordBatch::schema) else {
-            return internal_err!("a commit of buffered rows has no rows");
-        };
         let _admitted = (self.admission)(None).await?;
         let ctx = with_work(&self.session().await?, work);
-        let config = ctx
-            .extension::<SparkSession>()?
-            .plan_config()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let plan = PlanResolver::new(&ctx, config)
-            .resolve_append(&table.name, schema, batches)
-            .await
-            .map_err(plan_error)?;
-        if bufferable_append(&plan).is_none() {
-            return Err(DataFusionError::Plan(format!(
-                "{} is no longer an Iceberg table that buffered inserts append to",
-                table.name.join(".")
-            )));
-        }
-        let plan = buffered_append(plan, table.uuid)?;
-        let answer = run_plan(&ctx, plan).await?;
-        let snapshot = answer
-            .iter()
-            .find(|batch| batch.num_rows() > 0 && batch.num_columns() == 2)
-            .map(|batch| batch.column(1).as_primitive::<Int64Type>())
-            .filter(|ids| ids.is_valid(0))
-            .map(|ids| ids.value(0));
-        match snapshot {
-            Some(id) => Ok(id),
-            None => internal_err!("the commit of buffered rows added no snapshot"),
-        }
+        commit_rows(&ctx, table, batches).await
     }
+}
+
+/// Commits `batches` to `table` in the session of `ctx` with an ordinary insert plan, provided
+/// that the table still has the UUID of `table`, and answers the snapshot that holds them.
+async fn commit_rows(
+    ctx: &SessionContext,
+    table: &TableKey,
+    batches: Vec<RecordBatch>,
+) -> Result<i64> {
+    let (schema, batches) = one_schema(batches)?;
+    let config = ctx
+        .extension::<SparkSession>()?
+        .plan_config()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let plan = PlanResolver::new(ctx, config)
+        .resolve_append(&table.name, schema, batches)
+        .await
+        .map_err(plan_error)?;
+    if bufferable_append(&plan).is_none() {
+        return Err(DataFusionError::Plan(format!(
+            "{} is no longer an Iceberg table that buffered inserts append to",
+            table.name.join(".")
+        )));
+    }
+    let plan = buffered_append(plan, table.uuid)?;
+    let answer = run_plan(ctx, plan).await?;
+    let snapshot = answer
+        .iter()
+        .find(|batch| batch.num_rows() > 0 && batch.num_columns() == 2)
+        .map(|batch| batch.column(1).as_primitive::<Int64Type>())
+        .filter(|ids| ids.is_valid(0))
+        .map(|ids| ids.value(0));
+    match snapshot {
+        Some(id) => Ok(id),
+        None => internal_err!("the commit of buffered rows added no snapshot"),
+    }
+}
+
+/// `batches`, the rows of statements that each fitted them to the table, with one schema: that
+/// of the first, with each column nullable if any statement's is, and the others' columns cast
+/// to its types.
+fn one_schema(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let Some(first) = batches.first().map(RecordBatch::schema) else {
+        return internal_err!("a commit of buffered rows has no rows");
+    };
+    if batches.iter().all(|batch| batch.schema() == first) {
+        return Ok((first, batches));
+    }
+    let fields = first
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let nullable = batches.iter().any(|batch| {
+                batch
+                    .schema()
+                    .fields()
+                    .get(i)
+                    .is_none_or(|f| f.is_nullable())
+            });
+            field.as_ref().clone().with_nullable(nullable)
+        })
+        .collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new_with_metadata(fields, first.metadata().clone()));
+    let batches = batches
+        .into_iter()
+        .map(|batch| {
+            if batch.num_columns() != schema.fields().len() {
+                return internal_err!("buffered rows of one table have different columns");
+            }
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(schema.fields())
+                .map(|(column, field)| cast(column, field.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((schema, batches))
 }
 
 /// The server's memory, as a reservation in its pool.
@@ -460,27 +521,12 @@ impl FilePressure {
         if !counts.maintained {
             return Ok(InsertPressure::None);
         }
-        let properties = table_properties(&ctx, &table.name).await?;
-        Ok(insert_pressure(&counts, &Policy::for_table(&properties)))
+        Ok(insert_pressure(
+            &counts,
+            &Policy::for_table(&counts.properties),
+        ))
     }
 }
 
 /// The server's session for reading file counts.
 const PRESSURE_SESSION: &str = "00000000-0000-4000-8000-00000000f11e";
-
-/// The properties of `table` as its catalog has them.
-async fn table_properties(
-    ctx: &SessionContext,
-    table: &[String],
-) -> Result<std::collections::HashMap<String, String>> {
-    use lakeserve_common_datafusion::catalog::TableKind;
-    let status = ctx
-        .extension::<CatalogManager>()?
-        .get_table(table)
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    Ok(match status.kind {
-        TableKind::Table { properties, .. } => properties.into_iter().collect(),
-        _ => Default::default(),
-    })
-}

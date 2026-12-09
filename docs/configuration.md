@@ -257,6 +257,16 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | `spark.reattach_timeout_secs` | `300` | Seconds a reattachable execution waits for a client that went away, like Spark's `spark.connect.execute.manager.detachedTimeout`. A command keeps running meanwhile; a query stops once it has a response to send. Both hold memory and an admission place until interrupted. | Stable |
 | `spark.shutdown_grace_secs` | `5` | Seconds a stopping server (SIGINT or SIGTERM) lets running executions continue before interrupting them. See [stopping](cli.md#stopping). | Experimental |
 
+## Insert
+
+How a server buffers small inserts and commits them together. See [inserting rows](ingest.md).
+
+| Property | Default | Meaning | [Status](README.md#status) |
+|---|---|---|---|
+| `insert.interval_ms` | `500` | Least milliseconds between two commits of buffered inserts into one table; the first rows into a table commit at once. | Experimental |
+| `insert.commit_size` | `67108864` (64 MiB) | Bytes of waiting rows at which a table commits before its interval ends. | Experimental |
+| `insert.buffer_size` | `268435456` (256 MiB) | Most bytes of inserted rows a server holds over all tables, counted against its memory. More are refused with a retryable error; one statement's rows larger than this commit on their own. Also the largest `POST /v1/ingest` body. | Experimental |
+
 ## Iceberg
 
 | Property | Default | Meaning | [Status](README.md#status) |

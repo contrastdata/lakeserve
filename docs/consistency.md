@@ -17,6 +17,13 @@ What a statement can rely on, and what a client must do when one fails.
   concurrent ones can both insert a key. `INSERT` never conflicts. `INSERT OVERWRITE` and dynamic
   partition overwrites are checked only with the `isolation-level` write option.
 
+- **Buffered inserts.** An `INSERT ... VALUES` into an Iceberg table, and a `POST /v1/ingest`,
+  may commit in one snapshot with other statements' rows into the same table (see
+  [inserting rows](ingest.md)). The statement is answered once that snapshot is committed, and
+  fails if it is not; its rows commit only to the table, by its UUID, that it saw. Until it is
+  answered its rows are held in the server's memory: a crash loses them, and a server that stops
+  commits them first.
+
 ## Failed writes
 
 A failed write did not commit, unless its error says `commit state unknown`. Then a catalog or

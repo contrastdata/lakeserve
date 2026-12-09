@@ -35,6 +35,7 @@ a running request.
 |---|---|---|
 | `GET /` | The web UI. It runs SQL through `POST /v1/query` and keeps one session per browser tab. | Stable |
 | `POST /v1/query` | Runs one SQL text and returns its result as JSON. | Stable |
+| `POST /v1/ingest?table=<name>` | Appends the rows of a newline-delimited JSON or Arrow IPC body to a table, as a buffered insert. See [inserting rows](ingest.md#post-v1ingest). | Experimental |
 | anything else | `404` with the body `not found`. | Stable |
 
 Every request must pass the [host and origin checks](#security), then the password if the server
@@ -75,7 +76,7 @@ to completion before the response is sent.
 | `400` | The body is not valid JSON of the shape above, or the statement failed (parse, analysis, execution or internal error). |
 | `401` | The server has a password and the request did not carry it. The response has `WWW-Authenticate: Basic realm="Lakeserve", charset="UTF-8"`, so browsers ask for it. |
 | `403` | The `Host` header is missing or not allowed, or a browser sent the `POST` from a page of another origin. See [Security](#security). |
-| `404` | A path or method other than `GET /` and `POST /v1/query`. |
+| `404` | A path or method other than `GET /`, `POST /v1/query` and `POST /v1/ingest`. |
 | `413` | The body is larger than 1 MiB. |
 | `429` | Too many password attempts; the server pauses checks from this address for a few seconds (see [Authentication](#authentication)). The response has `retry_after_ms` and a `Retry-After` header in whole seconds. |
 | `503` | The server is at capacity: admission refused the request or its wait ran out, or no session could be freed (see [Sessions](#sessions)). A retry may succeed. When the server names a delay, the response has `retry_after_ms` and a `Retry-After` header in whole seconds, rounded up, at least 1. |

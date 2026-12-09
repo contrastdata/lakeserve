@@ -154,6 +154,12 @@ configuration.
 | `lakeserve.optimizer.group_limit_max_groups` | `1000` | Both | For a grouped aggregation under `LIMIT` without `ORDER BY`, the most groups for which only the first groups seen are aggregated (each over all its rows). `0` aggregates every group. On a cluster it bounds `group_limit_key_query`. | Experimental |
 | `lakeserve.distributed.group_limit_key_query` | `true` | Cluster | Whether such an aggregation across several workers first queries for its group keys and aggregates only those. It aggregates every group unless the key query finds at least 4x as many groups as the limit keeps, and at least 1,024. When off, every group is built. | Experimental |
 
+## Inserts
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.async_insert` | `true` | Both | Whether the session's `INSERT ... VALUES` statements and inserts of local relations into Iceberg tables are buffered and committed with other sessions' inserts into the same table (see [inserting rows](ingest.md)). With `false`, each commits on its own when it runs. | Experimental |
+
 ## Staleness and consistency
 
 | Property | Default | Applies to | Meaning | Status |

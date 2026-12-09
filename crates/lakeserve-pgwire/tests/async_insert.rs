@@ -1,0 +1,742 @@
+//! Async insert end to end: Spark Connect, PostgreSQL and HTTP clients insert into Iceberg tables
+//! in a temporary directory, and the server buffers their rows and commits them together.
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::future::Future;
+use std::io::Cursor;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::ipc::reader::StreamReader;
+use lakeserve_common::config::{AppConfig, ENV_VAR_PREFIX};
+use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager};
+use lakeserve_common_datafusion::session::job::JobRunner;
+use lakeserve_execution::job_runner::LocalJobRunner;
+use lakeserve_pgwire::{PgEndpoint, endpoint};
+use lakeserve_session::error::SessionResult;
+use lakeserve_session::runtime::ServerResources;
+use lakeserve_session::session_factory::SessionJobRunnerFactory;
+use lakeserve_spark_connect::entrypoint::{AdmissionControl, ServerServices, serve_with};
+use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
+use lakeserve_spark_connect::insert::{AsyncInserts, buffer_options};
+use lakeserve_spark_connect::spark::connect::execute_plan_response::{
+    ResponseType, SqlCommandResult,
+};
+use lakeserve_spark_connect::spark::connect::spark_connect_service_client::SparkConnectServiceClient;
+use lakeserve_spark_connect::spark::connect::{
+    Command, ExecutePlanRequest, LocalRelation, Plan, Relation, Sql, SqlCommand, command, plan,
+    relation,
+};
+use lakeserve_telemetry::telemetry::init_telemetry;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Handle;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+use tonic::transport::Channel;
+
+/// The longest a test may take.
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+struct LocalJobs;
+
+impl SessionJobRunnerFactory for LocalJobs {
+    fn create(&self, session_id: String) -> SessionResult<Box<dyn JobRunner>> {
+        Ok(Box::new(LocalJobRunner::new(session_id)))
+    }
+}
+
+/// The configuration of a server whose tables are Iceberg tables under `dir`, which commits
+/// buffered inserts every `interval` and holds at most `buffer_size` bytes of them.
+fn config(dir: &Path, interval: Duration, buffer_size: u64) -> Arc<AppConfig> {
+    let warehouse = dir.join("warehouse");
+    std::fs::create_dir_all(warehouse.join("default")).unwrap();
+    let defaults = [
+        (
+            "catalog.list",
+            format!(
+                "[{{name=\"local\", type=\"iceberg_local\", warehouse={:?}}}]",
+                warehouse.to_str().unwrap()
+            ),
+        ),
+        ("catalog.default_catalog", "local".to_string()),
+    ];
+    let figment = AppConfig::figment(ENV_VAR_PREFIX, &[], &defaults, None).unwrap();
+    let mut config = AppConfig::from_figment(&figment).unwrap();
+    config.insert.interval_ms = u64::try_from(interval.as_millis()).unwrap();
+    config.insert.buffer_size = buffer_size;
+    Arc::new(config)
+}
+
+/// Where a server's clients reach it.
+#[derive(Clone, Copy)]
+struct Addresses {
+    spark: SocketAddr,
+    pg: SocketAddr,
+    http: SocketAddr,
+}
+
+fn admit_all() -> AdmissionControl {
+    Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) }))
+}
+
+/// Serves Spark Connect, PostgreSQL and HTTP with a buffer of inserts, runs `test` with their
+/// addresses and returns once the server has stopped.
+async fn with_server<F, Fut>(config: Arc<AppConfig>, test: F)
+where
+    F: FnOnce(Addresses) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addresses = Addresses {
+        spark: listener.local_addr().unwrap(),
+        pg: pg_listener.local_addr().unwrap(),
+        http: http_listener.local_addr().unwrap(),
+    };
+    let resources = ServerResources::default();
+    let inserts = AsyncInserts::new(
+        buffer_options(&config.insert),
+        &resources.memory_pool,
+        admit_all(),
+        Some(Arc::clone(&resources.file_counts)),
+    );
+    let services = ServerServices {
+        runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
+        resources,
+        job_runners: Box::new(LocalJobs),
+        admission: admit_all(),
+        queries: Arc::default(),
+        password: None,
+        inserts: Some(inserts),
+    };
+    let http = HttpEndpoint {
+        listener: http_listener,
+        allowed_hosts: AllowedHosts::default(),
+        contrast_link: false,
+    };
+    let test = async move {
+        tokio::time::timeout(TIMEOUT, test(addresses))
+            .await
+            .expect("the test timed out");
+    };
+    serve_with(
+        listener,
+        Some(http),
+        vec![endpoint(pg_listener, PgEndpoint::default())],
+        test,
+        config,
+        services,
+    )
+    .await
+    .unwrap();
+}
+
+/// Runs the future that `test` makes on a thread with room for its deep futures, on runtimes
+/// like the server's.
+fn run<F, Fut>(config: &AppConfig, test: F)
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = ()>,
+{
+    static RUNTIME: OnceLock<RuntimeManager> = OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        let runtime = RuntimeManager::try_new(&config.runtime).unwrap();
+        runtime.handle().primary().block_on(async {
+            init_telemetry(&config.telemetry, &config.catalog.system).unwrap();
+        });
+        runtime
+    });
+    let primary = runtime.handle().primary().clone();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(scope, || primary.block_on(test()))
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+async fn connect(address: SocketAddr) -> Client {
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host={} port={} user=tester dbname=default",
+            address.ip(),
+            address.port()
+        ),
+        NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    client
+}
+
+/// The rows that the statement `sql` affected, as its command tag counts them.
+async fn affected(client: &Client, sql: &str) -> Result<u64, tokio_postgres::Error> {
+    Ok(client
+        .simple_query(sql)
+        .await?
+        .into_iter()
+        .find_map(|message| match message {
+            SimpleQueryMessage::CommandComplete(rows) => Some(rows),
+            _ => None,
+        })
+        .unwrap())
+}
+
+/// The single value of the query `sql`, as text.
+async fn value(client: &Client, sql: &str) -> String {
+    client
+        .simple_query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .into_iter()
+        .find_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(row.get(0).unwrap().to_string()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn code(error: &tokio_postgres::Error) -> SqlState {
+    error
+        .code()
+        .cloned()
+        .unwrap_or_else(|| panic!("no SQLSTATE: {error:?}"))
+}
+
+/// Runs `sql` as a Spark Connect client's SQL command in `session`, and returns the batches it
+/// answers.
+async fn spark_sql(
+    address: SocketAddr,
+    session: &str,
+    sql: &str,
+) -> Result<Vec<RecordBatch>, tonic::Status> {
+    let channel = Channel::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let request = ExecutePlanRequest {
+        session_id: session.to_string(),
+        plan: Some(Plan {
+            op_type: Some(plan::OpType::Command(Command {
+                command_type: Some(command::CommandType::SqlCommand(SqlCommand {
+                    input: Some(Relation {
+                        common: None,
+                        rel_type: Some(relation::RelType::Sql(Sql {
+                            query: sql.to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    ..Default::default()
+                })),
+            })),
+        }),
+        ..Default::default()
+    };
+    let mut stream = SparkConnectServiceClient::new(channel)
+        .execute_plan(request)
+        .await?
+        .into_inner();
+    let mut batches = Vec::new();
+    while let Some(response) = stream.message().await? {
+        let data = match response.response_type {
+            Some(ResponseType::ArrowBatch(batch)) => batch.data,
+            Some(ResponseType::SqlCommandResult(SqlCommandResult {
+                relation:
+                    Some(Relation {
+                        rel_type:
+                            Some(relation::RelType::LocalRelation(LocalRelation {
+                                data: Some(data),
+                                ..
+                            })),
+                        ..
+                    }),
+            })) => data,
+            _ => continue,
+        };
+        for batch in StreamReader::try_new(Cursor::new(data), None).unwrap() {
+            batches.push(batch.unwrap());
+        }
+    }
+    Ok(batches)
+}
+
+/// The response to `POST /v1/ingest?table=<table>` with `body` and `headers`: its status and
+/// its body.
+async fn ingest(
+    address: SocketAddr,
+    table: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let mut head = format!(
+        "POST /v1/ingest?table={table} HTTP/1.1\r\nhost: {address}\r\ncontent-length: {}\r\n\
+         connection: close\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response).await;
+    let response = String::from_utf8_lossy(&response);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    let body = serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!(body));
+    (status, body)
+}
+
+const NDJSON: (&str, &str) = ("content-type", "application/x-ndjson");
+
+/// The snapshots of the table `name` in the warehouse under `dir`, oldest first, by the
+/// metadata that its catalog points to.
+fn snapshots(dir: &Path, name: &str) -> Vec<i64> {
+    let metadata = dir
+        .join("warehouse")
+        .join("default")
+        .join(name)
+        .join("metadata");
+    let version = |path: &Path| -> u64 {
+        let file = path.file_name().unwrap().to_str().unwrap();
+        file.trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap_or(0)
+    };
+    let latest = std::fs::read_dir(&metadata)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_str().unwrap().ends_with(".metadata.json"))
+        .max_by_key(|path| version(path))
+        .unwrap();
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(latest).unwrap()).unwrap();
+    metadata["snapshots"]
+        .as_array()
+        .map(|snapshots| {
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot["snapshot-id"].as_i64().unwrap())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A VALUES list of `rows` rows `(id, 'padding')` from `from`.
+fn values(from: usize, rows: usize) -> String {
+    (from..from + rows)
+        .map(|id| format!("({id}, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[test]
+fn inserts_from_every_client_land_in_one_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(3), 256 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT, src TEXT)")
+                .await
+                .unwrap();
+            // The first insert into a table commits at once; the next wait for the interval.
+            assert_eq!(
+                affected(&client, "INSERT INTO t VALUES (0, 'first')")
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(snapshots(&path, "t").len(), 1);
+
+            let other = connect(at.pg).await;
+            let pg = affected(
+                &other,
+                "INSERT INTO t VALUES (1, 'pg'), (2, 'pg'), (3, 'pg')",
+            );
+            let spark = spark_sql(
+                at.spark,
+                "8f2a3b52-46d0-4bd4-8e43-1a4f9f0a3c11",
+                "INSERT INTO t VALUES (4, 'spark'), (5, 'spark')",
+            );
+            let body = (6..10)
+                .map(|id| format!("{{\"id\": {id}, \"src\": \"http\"}}\n"))
+                .collect::<String>();
+            let http = ingest(at.http, "t", &[NDJSON], body.as_bytes());
+            let (pg, spark, (status, answer)) = tokio::join!(pg, spark, http);
+            assert_eq!(pg.unwrap(), 3);
+            spark.unwrap();
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(answer["rows"], 4);
+            assert_eq!(answer["table"], "t");
+
+            let snapshots = snapshots(&path, "t");
+            assert_eq!(snapshots.len(), 2, "{snapshots:?}");
+            assert_eq!(answer["snapshot_id"].as_i64(), snapshots.last().copied());
+            assert_eq!(value(&other, "SELECT count(*) FROM t").await, "10");
+            assert_eq!(
+                value(&client, "SELECT count(*) FROM t WHERE src = 'spark'").await,
+                "2"
+            );
+        })
+    });
+}
+
+#[test]
+fn a_session_reads_its_insert_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_millis(500), 256 << 20);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            for id in 0..4 {
+                assert_eq!(
+                    value(&client, "SELECT count(*) FROM t").await,
+                    id.to_string()
+                );
+                affected(&client, &format!("INSERT INTO t VALUES ({id})"))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "4");
+        })
+    });
+}
+
+#[test]
+fn a_bad_row_fails_its_statement_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(2), 256 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT, src TEXT)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t VALUES (0, 'first')")
+                .await
+                .unwrap();
+            let (a, b, c) = (
+                connect(at.pg).await,
+                connect(at.pg).await,
+                connect(at.pg).await,
+            );
+            let (good, bad, also_good, (status, answer)) = tokio::join!(
+                affected(&a, "INSERT INTO t VALUES (1, 'a'), (2, 'a')"),
+                affected(
+                    &b,
+                    "INSERT INTO t VALUES (3, 'b'), (raise_error('bad row'), 'b')"
+                ),
+                affected(&c, "INSERT INTO t VALUES (4, 'c')"),
+                ingest(
+                    at.http,
+                    "t",
+                    &[NDJSON],
+                    b"{\"id\": 5}\n{\"id\": \"five\"}\n"
+                ),
+            );
+            assert_eq!(good.unwrap(), 2);
+            let bad = bad.unwrap_err();
+            assert!(format!("{bad:?}").contains("bad row"), "{bad:?}");
+            assert_eq!(also_good.unwrap(), 1);
+            assert_eq!(status, 400, "{answer}");
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "4");
+            assert_eq!(snapshots(&path, "t").len(), 2);
+        })
+    });
+}
+
+#[test]
+fn two_servers_append_to_one_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_millis(200), 256 << 20);
+    let other = Arc::clone(&config);
+    run(&config, || {
+        with_server(Arc::clone(&config), |one| async move {
+            with_server(other, |two| async move {
+                connect(one.pg)
+                    .await
+                    .batch_execute("CREATE TABLE t (id BIGINT, src TEXT)")
+                    .await
+                    .unwrap();
+                let insert = |at: Addresses, from: usize| async move {
+                    let client = connect(at.pg).await;
+                    for i in 0..10 {
+                        let sql = format!("INSERT INTO t VALUES {}", values(from + i * 3, 3));
+                        assert_eq!(affected(&client, &sql).await.unwrap(), 3);
+                    }
+                };
+                let concurrent =
+                    (0..4).map(|n| insert(if n % 2 == 0 { one } else { two }, n * 100));
+                futures::future::join_all(concurrent).await;
+                for at in [one, two] {
+                    let client = connect(at.pg).await;
+                    client
+                        .batch_execute("SET lakeserve.max_staleness_secs = 0")
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        value(&client, "SELECT count(DISTINCT id) FROM t").await,
+                        "120"
+                    );
+                }
+            })
+            .await;
+        })
+    });
+}
+
+#[test]
+fn a_replaced_table_fails_waiting_statements_as_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(4), 256 << 20);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t VALUES (0)").await.unwrap();
+            let waiting = connect(at.pg).await;
+            let waiting =
+                tokio::spawn(
+                    async move { affected(&waiting, "INSERT INTO t VALUES (1), (2)").await },
+                );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            client.batch_execute("DROP TABLE t").await.unwrap();
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            let error = waiting.await.unwrap().unwrap_err();
+            assert_eq!(code(&error), SqlState::UNDEFINED_TABLE, "{error:?}");
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
+            assert_eq!(
+                affected(&client, "INSERT INTO t VALUES (3)").await.unwrap(),
+                1
+            );
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "1");
+        })
+    });
+}
+
+#[test]
+fn stopping_commits_what_is_buffered() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(60), 256 << 20);
+    let path = dir.path().to_path_buf();
+    let started = Instant::now();
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t VALUES (0)").await.unwrap();
+            let waiting = connect(at.pg).await;
+            tokio::spawn(async move {
+                let _ = affected(&waiting, "INSERT INTO t VALUES (1), (2)").await;
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(snapshots(&path, "t").len(), 1);
+        })
+    });
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(snapshots(dir.path(), "t").len(), 2);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "3");
+        })
+    });
+}
+
+#[test]
+fn a_full_buffer_answers_retry_and_a_large_insert_commits_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(60), 256 << 10);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT, padding TEXT)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t VALUES (0, 'first')")
+                .await
+                .unwrap();
+            let waiting = connect(at.pg).await;
+            let held = format!("INSERT INTO t VALUES {}", values(1, 2500));
+            let held = tokio::spawn(async move { affected(&waiting, &held).await });
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+
+            let refused = affected(
+                &client,
+                &format!("INSERT INTO t VALUES {}", values(3000, 2500)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                code(&refused),
+                SqlState::INSUFFICIENT_RESOURCES,
+                "{refused:?}"
+            );
+            assert!(format!("{refused:?}").contains("retry"), "{refused:?}");
+
+            let large = format!("INSERT INTO t VALUES {}", values(6000, 6000));
+            assert_eq!(affected(&client, &large).await.unwrap(), 6000);
+            assert_eq!(snapshots(&path, "t").len(), 2);
+            assert!(!held.is_finished());
+        })
+    });
+    assert_eq!(snapshots(dir.path(), "t").len(), 3);
+}
+
+#[test]
+fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_millis(100), 256 << 20);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            spark_sql(
+                at.spark,
+                "0c1f5f53-2b0f-4f53-9a3c-7d1a8f0e2b44",
+                "CREATE TABLE t (id BIGINT) TBLPROPERTIES (\
+                 'lakeserve.maintenance.enabled' = 'true', \
+                 'lakeserve.maintenance.slow-inserts-files' = '2', \
+                 'lakeserve.maintenance.reject-inserts-files' = '3', \
+                 'lakeserve.maintenance.reject-retry-after-ms' = '200')",
+            )
+            .await
+            .unwrap();
+            let client = connect(at.pg).await;
+            let mut refused = None;
+            for id in 0..10 {
+                match affected(&client, &format!("INSERT INTO t VALUES ({id})")).await {
+                    Ok(rows) => assert_eq!(rows, 1),
+                    Err(e) => {
+                        refused = Some((id, e));
+                        break;
+                    }
+                }
+            }
+            let (id, refused) = refused.expect("no insert was refused");
+            assert!(id >= 3, "{id}");
+            assert_eq!(
+                code(&refused),
+                SqlState::INSUFFICIENT_RESOURCES,
+                "{refused:?}"
+            );
+            assert!(
+                format!("{refused:?}").contains("small files"),
+                "{refused:?}"
+            );
+            assert_eq!(
+                value(&client, "SELECT count(*) FROM t").await,
+                id.to_string()
+            );
+
+            let unmaintained = connect(at.pg).await;
+            unmaintained
+                .batch_execute("CREATE TABLE u (id BIGINT)")
+                .await
+                .unwrap();
+            for id in 0..6 {
+                let sql = format!("INSERT INTO u VALUES ({id})");
+                assert_eq!(affected(&unmaintained, &sql).await.unwrap(), 1);
+            }
+        })
+    });
+}
+
+#[test]
+fn a_session_may_turn_async_insert_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(60), 256 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            client
+                .batch_execute("SET lakeserve.async_insert = false")
+                .await
+                .unwrap();
+            let started = Instant::now();
+            for id in 0..3 {
+                affected(&client, &format!("INSERT INTO t VALUES ({id})"))
+                    .await
+                    .unwrap();
+            }
+            assert!(started.elapsed() < Duration::from_secs(30));
+            assert_eq!(snapshots(&path, "t").len(), 3);
+        })
+    });
+}
+
+#[test]
+fn ingest_refuses_requests_it_cannot_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_millis(100), 1 << 20);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            connect(at.pg)
+                .await
+                .batch_execute("CREATE TABLE t (id BIGINT, src TEXT)")
+                .await
+                .unwrap();
+            let (status, answer) = ingest(at.http, "missing", &[NDJSON], b"{\"id\": 1}\n").await;
+            assert_eq!(status, 404, "{answer}");
+            let (status, answer) =
+                ingest(at.http, "t", &[("content-type", "text/csv")], b"1\n").await;
+            assert_eq!(status, 415, "{answer}");
+            let (status, answer) = ingest(at.http, "t", &[NDJSON], b"{\"other\": 1}\n").await;
+            assert_eq!(status, 400, "{answer}");
+            let large = vec![b' '; (1 << 20) + 1];
+            let (status, answer) = ingest(at.http, "t", &[NDJSON], &large).await;
+            assert_eq!(status, 413, "{answer}");
+
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gzip, b"{\"id\": 1, \"src\": \"gzip\"}\n{\"id\": 2}\n")
+                .unwrap();
+            let body = gzip.finish().unwrap();
+            let (status, answer) =
+                ingest(at.http, "t", &[NDJSON, ("content-encoding", "gzip")], &body).await;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(answer["rows"], 2);
+            assert!(answer["snapshot_id"].is_i64());
+            assert_eq!(
+                value(&connect(at.pg).await, "SELECT count(*) FROM t").await,
+                "2"
+            );
+        })
+    });
+}

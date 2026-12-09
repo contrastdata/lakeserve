@@ -1,6 +1,6 @@
 //! Appends that a server may buffer: an append into an existing Iceberg table of a catalog whose
 //! rows come with the statement, as VALUES or a client's local relation, with no write options of
-//! the statement. A server that buffers them commits the rows of many statements together, with
+//! the statement but the table's location. A server that buffers them commits the rows of many statements together, with
 //! an ordinary insert plan, once it knows the table by its UUID.
 
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion_expr::Extension;
 use lakeserve_common_datafusion::catalog::LakehouseFormat;
 use lakeserve_common_datafusion::command::CommandOutput;
+use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::datasource::{OptionLayer, SinkMode};
 use uuid::Uuid;
 
@@ -35,10 +36,7 @@ pub struct BufferableAppend {
 
 /// The append that `plan` makes, if a server may buffer it.
 pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
-    let LogicalPlan::Extension(Extension { node }) = plan else {
-        return None;
-    };
-    let node = node.as_any().downcast_ref::<IcebergWriteNode>()?;
+    let node = iceberg_write(plan)?;
     let options = node.options();
     let lakehouse_table = options.lakehouse_table.as_ref()?;
     let eligible = matches!(options.mode, SinkMode::Append)
@@ -52,7 +50,7 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
         && options.expected_table_uuid.is_none()
         && options.options.iter().all(|layer| match layer {
             OptionLayer::TablePropertyList { .. } | OptionLayer::TableLocation { .. } => true,
-            OptionLayer::OptionList { items } => items.is_empty(),
+            OptionLayer::OptionList { items } => items.iter().all(|(key, _)| key == "path"),
             _ => false,
         });
     let input = node_input(node);
@@ -61,6 +59,21 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
         input,
         output: options.output,
     })
+}
+
+/// The Iceberg write that `plan` is, alone or behind a barrier with no preconditions.
+fn iceberg_write(plan: &LogicalPlan) -> Option<&IcebergWriteNode> {
+    let LogicalPlan::Extension(Extension { node }) = plan else {
+        return None;
+    };
+    if let Some(barrier) = node.as_any().downcast_ref::<BarrierNode>() {
+        return if barrier.preconditions().is_empty() {
+            iceberg_write(barrier.plan())
+        } else {
+            None
+        };
+    }
+    node.as_any().downcast_ref::<IcebergWriteNode>()
 }
 
 fn node_input(node: &IcebergWriteNode) -> Arc<LogicalPlan> {
@@ -93,10 +106,7 @@ fn rows_come_with_the_statement(plan: &LogicalPlan) -> bool {
 /// The UUID of the table that `plan`, a bufferable append, goes to, as the table is now; `None`
 /// if the table does not exist or has none.
 pub async fn append_table_uuid(ctx: &dyn Session, plan: &LogicalPlan) -> Result<Option<Uuid>> {
-    let LogicalPlan::Extension(Extension { node }) = plan else {
-        return Ok(None);
-    };
-    let Some(node) = node.as_any().downcast_ref::<IcebergWriteNode>() else {
+    let Some(node) = iceberg_write(plan) else {
         return Ok(None);
     };
     let options = node.options();
@@ -126,10 +136,7 @@ pub async fn append_table_uuid(ctx: &dyn Session, plan: &LogicalPlan) -> Result<
 /// answers the rows it committed and the snapshot it added, and fails as if the table were not
 /// found unless the table still has `uuid` when it is planned and when it commits.
 pub fn buffered_append(plan: LogicalPlan, uuid: Uuid) -> Result<LogicalPlan> {
-    let LogicalPlan::Extension(Extension { node }) = &plan else {
-        return Ok(plan);
-    };
-    let Some(write) = node.as_any().downcast_ref::<IcebergWriteNode>() else {
+    let Some(write) = iceberg_write(&plan) else {
         return Ok(plan);
     };
     let mut options = write.options().clone();
