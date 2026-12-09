@@ -66,7 +66,14 @@ impl GlueError {
     pub fn state_unknown(&self) -> bool {
         match self {
             Self::Transport(_) | Self::Response(_) => true,
-            Self::Service { status, .. } => *status >= 500,
+            Self::Service { status, kind, .. } => {
+                *status >= 500
+                    || *status == 408
+                    || matches!(
+                        kind.as_str(),
+                        "OperationTimeoutException" | "InternalServiceException"
+                    )
+            }
             Self::Signing(_) => false,
         }
     }

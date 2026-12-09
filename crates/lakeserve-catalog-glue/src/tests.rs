@@ -429,36 +429,41 @@ async fn a_lost_update_of_a_renamed_table_does_not_make_its_files_deletable() {
 async fn glue_does_not_replay_a_lost_write_against_a_reused_name() {
     let dir = tempfile::tempdir().unwrap();
     let (_, first, second) = table_files(&dir);
-    let server = MockServer::start().await;
-    Mock::given(target("GetTable"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(target("GetTable"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(glue_table("s3://bucket/new/metadata/7.json", "7")),
-        )
-        .mount(&server)
-        .await;
-    Mock::given(target("UpdateTable"))
-        .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(target("UpdateTable"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&server)
-        .await;
-    let outcome = provider(&server)
-        .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
-        .await;
-    assert!(
-        matches!(outcome, Err(CatalogError::CommitStateUnknown(_))),
-        "{outcome:?}"
-    );
-    assert_eq!(requests(&server, "UpdateTable").await.len(), 1);
+    for ambiguous in [
+        ResponseTemplate::new(503),
+        glue_error("OperationTimeoutException"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("GetTable"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(glue_table("s3://bucket/new/metadata/7.json", "7")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(ambiguous)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let outcome = provider(&server)
+            .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+            .await;
+        assert!(
+            matches!(outcome, Err(CatalogError::CommitStateUnknown(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(requests(&server, "UpdateTable").await.len(), 1);
+    }
 }
 
 #[tokio::test]
