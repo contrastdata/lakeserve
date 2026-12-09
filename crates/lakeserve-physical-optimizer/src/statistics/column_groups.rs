@@ -8,10 +8,14 @@
 
 use std::sync::Arc;
 
-use datafusion::common::{Result, Statistics};
+use datafusion::common::{JoinType, Result, Statistics};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::operator_statistics::ndv_after_selectivity;
 use lakeserve_common_datafusion::scan::{ColumnGroupCount, ColumnGroupStatistics};
 
@@ -21,6 +25,11 @@ use super::domain::{base_column, table_statistics};
 /// The most distinct columns whose divisions into counted groups are searched; beyond them the
 /// columns' parts are the counted groups' only bounds.
 const MAX_DIVIDED_COLUMNS: usize = 12;
+
+/// The share of a table's rows that the distinct values of a column reach for planning to take it
+/// as a key of the table: theta sketches of 4096 entries, as Iceberg's, estimate a count within
+/// about 1.6%.
+const KEY_DISTINCT_SHARE: f64 = 0.95;
 
 /// How a group of columns is estimated, for the wanted groups that planning notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +204,22 @@ fn least_division(singles: &[usize], parts: &[(u64, usize)]) -> usize {
     least[full]
 }
 
+/// A table that grouped columns were read from: its scan, the counts of groups of its columns if
+/// the scan has them, and the product of its grouped columns' distinct values.
+type ReadTable<'a> = (&'a Arc<dyn ExecutionPlan>, Option<Table<'a>>, usize);
+
+/// A join of a table on a key of its own with a column of another table read with it.
+struct KeyJoin {
+    /// The position of the table joined on its key.
+    dimension: usize,
+    /// The position of the other table, whose scan counts groups of its columns.
+    fact: usize,
+    /// The other table's column, with its distinct values.
+    column: (String, usize),
+}
+
 /// A table that columns were read from, with the counts of groups of its columns.
+#[derive(Clone)]
 struct Table<'a> {
     leaf: &'a Arc<dyn ExecutionPlan>,
     statistics: Arc<ColumnGroupStatistics>,
@@ -285,9 +309,11 @@ pub(crate) fn relation_group_domain(
 /// most as many combinations as the table has rows, as PostgreSQL's `estimate_num_groups` clamps
 /// the product of each relation's columns, or the estimate of their combinations from counts of
 /// groups of its columns. Fewer rows than the table's thin the combinations as a filter of the
-/// table's rows thins a column's distinct values, and more, which can only repeat the table's
-/// rows, reach those that the rows of a join referencing them draw (see [`repeated_groups`]). `nulls` counts a null of a column
-/// as one more value, as DataFusion's estimate of keys that are columns counts it.
+/// table's rows thins a column's distinct values, over the combinations of the grouped columns
+/// with the columns that kept the rows, where counts bound them (see [`kept_combinations`]), and
+/// more, which can only repeat the table's rows, reach those that the rows of a join referencing
+/// them draw (see [`repeated_groups`]). `nulls` counts a null of a column as one more value, as
+/// DataFusion's estimate of keys that are columns counts it.
 pub(crate) fn grouped_columns_estimate(
     input: &Arc<dyn ExecutionPlan>,
     statistics: &Statistics,
@@ -301,9 +327,7 @@ pub(crate) fn grouped_columns_estimate(
         Some(distinct.saturating_add(usize::from(null)).max(1))
     };
     let mut product = 1usize;
-    // Each table read, with the counts of groups of its columns if its scan has them, and the
-    // product of its columns' distinct values.
-    let mut tables: Vec<(&Arc<dyn ExecutionPlan>, Option<Table>, usize)> = vec![];
+    let mut tables: Vec<ReadTable> = vec![];
     for &index in columns {
         let Some(own) = factor(index) else {
             return Ok(None);
@@ -326,6 +350,115 @@ pub(crate) fn grouped_columns_estimate(
         }
     }
     let rows = statistics.num_rows.get_value().copied();
+    // A table joined on a key of its own holds no more combinations of its columns than the
+    // column of the other table it is joined with: a store's city is its sales' store's.
+    let keyed = key_joins(input, &tables)?;
+    let alternative = (!keyed.is_empty()).then(|| {
+        let mut alternative = tables.clone();
+        for KeyJoin { fact, column, .. } in &keyed {
+            let (_, counted, factors) = &mut alternative[*fact];
+            if let Some(table) = counted {
+                table.columns.push(column.clone());
+                *factors = factors.saturating_mul(column.1);
+            }
+        }
+        alternative
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !keyed.iter().any(|join| join.dimension == *index))
+            .map(|(_, table)| table)
+            .collect::<Vec<_>>()
+    });
+    let Some(groups) = tables_groups(input, tables, rows)? else {
+        return Ok(None);
+    };
+    let groups = match alternative {
+        Some(alternative) => match tables_groups(input, alternative, rows)? {
+            Some(keyed) => groups.min(keyed),
+            None => groups,
+        },
+        None => groups,
+    };
+    Ok(Some(product.saturating_mul(groups)))
+}
+
+/// The tables of `tables`, by their positions, that `input` joins on a key of theirs, a column
+/// with a distinct value in each row, with a column of another of them whose scan counts groups of
+/// its columns.
+fn key_joins(input: &Arc<dyn ExecutionPlan>, tables: &[ReadTable]) -> Result<Vec<KeyJoin>> {
+    let mut found: Vec<KeyJoin> = vec![];
+    let mut plans = vec![input];
+    while let Some(plan) = plans.pop() {
+        plans.extend(plan.children());
+        let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
+            continue;
+        };
+        if *join.join_type() != JoinType::Inner {
+            continue;
+        }
+        for (l, r) in join.on() {
+            let (Some(l), Some(r)) = (l.downcast_ref::<Column>(), r.downcast_ref::<Column>())
+            else {
+                continue;
+            };
+            let sides = [
+                ((join.left(), l), (join.right(), r)),
+                ((join.right(), r), (join.left(), l)),
+            ];
+            for ((key_side, key), (other_side, other)) in sides {
+                let Some((leaf, index)) = base_column(key_side, key.index()) else {
+                    continue;
+                };
+                let Some(dimension) = tables.iter().position(|(read, ..)| Arc::ptr_eq(read, leaf))
+                else {
+                    continue;
+                };
+                if found.iter().any(|join| join.dimension == dimension) || !is_key(leaf, index)? {
+                    continue;
+                }
+                let Some((table, name, distinct)) = Table::of(other_side, other.index())? else {
+                    continue;
+                };
+                let fact = tables.iter().position(|(read, counted, _)| {
+                    counted.is_some() && Arc::ptr_eq(read, table.leaf)
+                });
+                if let Some(fact) = fact.filter(|&fact| fact != dimension) {
+                    found.push(KeyJoin {
+                        dimension,
+                        fact,
+                        column: (name, distinct),
+                    });
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether output column `index` of the scan `leaf` holds a distinct value in each of its table's
+/// rows, as its statistics count them (see [`KEY_DISTINCT_SHARE`]).
+fn is_key(leaf: &Arc<dyn ExecutionPlan>, index: usize) -> Result<bool> {
+    let statistics = table_statistics(leaf)?;
+    let distinct = statistics
+        .column_statistics
+        .get(index)
+        .and_then(|column| column.distinct_count.get_value().copied());
+    Ok(match (statistics.num_rows.get_value(), distinct) {
+        (Some(&rows), Some(distinct)) if rows > 0 => {
+            distinct as f64 >= rows as f64 * KEY_DISTINCT_SHARE
+        }
+        _ => false,
+    })
+}
+
+/// The groups of the columns of `tables` that an aggregation of `input`, of `rows` rows, groups
+/// by: the product of each table's (see [`grouped_columns_estimate`]), if some table bounds them.
+fn tables_groups(
+    input: &Arc<dyn ExecutionPlan>,
+    tables: Vec<ReadTable>,
+    rows: Option<usize>,
+) -> Result<Option<usize>> {
+    let mut product = 1usize;
     let mut estimated = false;
     for (leaf, counted, factors) in tables {
         let table_rows = match &counted {
@@ -336,10 +469,20 @@ pub(crate) fn grouped_columns_estimate(
             product = product.saturating_mul(factors);
             continue;
         };
-        let counted = counted.and_then(|table| {
-            TableColumns::new(table.statistics, table.columns)
-                .estimate(table_rows, GroupUse::Aggregate)
-        });
+        let thinned = matches!(rows, Some(rows) if rows < table_rows);
+        let (counted, combinations) = match counted {
+            Some(table) => {
+                let combinations = if thinned {
+                    kept_combinations(input, leaf, &table, table_rows)?
+                } else {
+                    None
+                };
+                let groups = TableColumns::new(table.statistics, table.columns)
+                    .estimate(table_rows, GroupUse::Aggregate);
+                (groups, combinations)
+            }
+            None => (None, None),
+        };
         let groups = match counted {
             Some(groups) => groups,
             None if factors > table_rows => table_rows,
@@ -350,7 +493,15 @@ pub(crate) fn grouped_columns_estimate(
         };
         let groups = match rows {
             Some(rows) if rows < table_rows => {
-                ndv_after_selectivity(groups, table_rows, rows as f64 / table_rows as f64)
+                // A group is kept with any of the combinations of its columns and the columns that
+                // kept the rows, each kept with the rows' share (Yao, "Approximating block
+                // accesses in database organizations", CACM 1977), which are its rows when
+                // nothing counts them.
+                let combinations = combinations
+                    .unwrap_or(table_rows)
+                    .min(table_rows)
+                    .max(groups);
+                ndv_after_selectivity(groups, combinations, rows as f64 / table_rows as f64)
             }
             Some(rows) if rows > table_rows => repeated_groups(groups, rows),
             _ => groups,
@@ -359,6 +510,81 @@ pub(crate) fn grouped_columns_estimate(
         estimated = true;
     }
     Ok(estimated.then_some(product))
+}
+
+/// The combinations of the grouped columns of `table` and of its columns that kept the rows of
+/// `input` read from its scan `leaf` (see [`keeping_columns`]), of at most `table_rows`, if
+/// the table's counts of groups bound them: a filter on the date of a ticket keeps or leaves all
+/// of its lines, and the tickets that a year of them reach are a year's share of the tickets, not
+/// the tickets that as many lines taken at random reach.
+fn kept_combinations(
+    input: &Arc<dyn ExecutionPlan>,
+    leaf: &Arc<dyn ExecutionPlan>,
+    table: &Table,
+    table_rows: usize,
+) -> Result<Option<usize>> {
+    let mut keeping = vec![];
+    keeping_columns(input, leaf, &mut keeping)?;
+    keeping.retain(|(name, _)| !table.columns.iter().any(|(grouped, _)| grouped == name));
+    if keeping.is_empty() {
+        return Ok(None);
+    }
+    let columns = table.columns.iter().cloned().chain(keeping);
+    Ok(TableColumns::new(Arc::clone(&table.statistics), columns)
+        .estimate(table_rows, GroupUse::Aggregate))
+}
+
+/// Adds to `columns` the columns, with their distinct values, of the table that `leaf` scans that
+/// keep the rows of it that `plan` passes on: those its scan and the filters above it test, and
+/// the keys it is joined on.
+fn keeping_columns(
+    plan: &Arc<dyn ExecutionPlan>,
+    leaf: &Arc<dyn ExecutionPlan>,
+    columns: &mut Vec<(String, usize)>,
+) -> Result<()> {
+    let mut read = vec![];
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        for column in collect_columns(filter.predicate()) {
+            read.push((filter.input(), column.index()));
+        }
+    } else if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        for (l, r) in join.on() {
+            for (side, key) in [(join.left(), l), (join.right(), r)] {
+                if let Some(column) = key.downcast_ref::<Column>() {
+                    read.push((side, column.index()));
+                }
+            }
+        }
+    } else if Arc::ptr_eq(plan, leaf)
+        && let Some((config, _)) = leaf_group_statistics(leaf)
+        && let Some(predicate) = config.file_source.filter()
+    {
+        let schema = config.file_source.table_schema().table_schema();
+        let statistics = config.statistics();
+        for column in collect_columns(&predicate) {
+            let Ok(index) = schema.index_of(column.name()) else {
+                continue;
+            };
+            let distinct = statistics
+                .column_statistics
+                .get(index)
+                .and_then(|column| column.distinct_count.get_value().copied());
+            if let Some(distinct) = distinct {
+                columns.push((column.name().to_string(), distinct.max(1)));
+            }
+        }
+    }
+    for (input, index) in read {
+        if let Some((table, name, distinct)) = Table::of(input, index)?
+            && Arc::ptr_eq(table.leaf, leaf)
+        {
+            columns.push((name, distinct));
+        }
+    }
+    for child in plan.children() {
+        keeping_columns(child, leaf, columns)?;
+    }
+    Ok(())
 }
 
 /// The combinations, of `groups`, that `rows` rows of a join reach when each row takes one of
@@ -644,7 +870,8 @@ pub(crate) mod plan_tests {
         assert_eq!(rows(&aggregate(lineitem(None))?)?, Some(60_000));
         let counted = lineitem(Some(vec![(&[0, 1], 4000)]));
         assert_eq!(rows(&aggregate(Arc::clone(&counted))?)?, Some(4000));
-        // A filter thins the group's combinations as it thins a column's values.
+        // A filter thins the group's combinations as it thins a column's values, over the
+        // combinations of the pairs with the filtered column, of at most 4000 times its 10 values.
         let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(
             Arc::new(BinaryExpr::new(
                 column(&counted, 2),
@@ -655,9 +882,70 @@ pub(crate) mod plan_tests {
         )?);
         let kept = rows(&filter)?.unwrap_or_default();
         assert!(kept < 60_000, "{kept}");
-        let thinned = ndv_after_selectivity(4000, 60_000, kept as f64 / 60_000.0);
+        let thinned = ndv_after_selectivity(4000, 40_000, kept as f64 / 60_000.0);
         assert!(thinned < kept, "{thinned} {kept}");
         assert_eq!(rows(&aggregate(filter)?)?, Some(thinned));
+        Ok(())
+    }
+
+    #[test]
+    fn filters_on_columns_a_group_determines_keep_whole_groups() -> Result<()> {
+        // Each of the 4000 pairs of part and supplier has one value of the third column.
+        let counted = lineitem(Some(vec![(&[0, 1], 4000), (&[0, 1, 2], 4000)]));
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                column(&counted, 2),
+                Operator::Eq,
+                lit(1i64),
+            )),
+            counted,
+        )?);
+        let kept = rows(&filter)?.unwrap_or_default();
+        // The filter keeps or leaves all the rows of a pair: it keeps its share of the pairs.
+        let share = (4000.0 * kept as f64 / 60_000.0).round() as usize;
+        assert_eq!(rows(&aggregate(filter)?)?, Some(share));
+        Ok(())
+    }
+
+    #[test]
+    fn tables_joined_on_their_keys_group_as_the_joined_columns() -> Result<()> {
+        // 60,000 lines of 4000 tickets, each of one of 1000 customers at one of 10 stores; the
+        // stores are in 3 cities.
+        let sales = scan(
+            "s",
+            60_000,
+            &[1000, 4000, 10],
+            Some(vec![(&[0, 1], 4000), (&[0, 1, 2], 4000)]),
+        );
+        let store = scan("t", 10, &[10, 3], None);
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            Arc::clone(&store),
+            Arc::clone(&sales),
+            vec![(column(&store, 0), column(&sales, 2))],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let group = PhysicalGroupBy::new_single(
+            [(3, "ticket"), (2, "customer"), (1, "city")]
+                .into_iter()
+                .map(|(index, name)| (column(&join, index), name.to_string()))
+                .collect(),
+        );
+        let schema = join.schema();
+        let aggregate: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            group,
+            vec![],
+            vec![],
+            join,
+            schema,
+        )?);
+        // A ticket's store has one city: the tickets, not three cities each.
+        assert_eq!(rows(&aggregate)?, Some(4000));
         Ok(())
     }
 
