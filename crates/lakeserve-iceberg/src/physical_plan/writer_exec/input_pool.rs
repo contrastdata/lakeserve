@@ -12,11 +12,10 @@ use datafusion::execution::memory_pool::{
 use datafusion_common::{Result, resources_datafusion_err};
 
 /// A pool that grows in `inner` what the reservations made in it hold, refusing growth past
-/// `share` bytes: an operator that can spill spills, and a sort's merge opens fewer runs.
+/// half its current limit: an operator that can spill spills, and a sort's merge opens fewer runs.
 #[derive(Debug)]
 struct InputPool {
     inner: Arc<dyn MemoryPool>,
-    share: usize,
     used: AtomicUsize,
 }
 
@@ -26,12 +25,7 @@ pub(super) struct InputPools(Mutex<Vec<Weak<InputPool>>>);
 impl InputPools {
     /// Half of `inner`, if its size is known.
     pub(super) fn half_of(&self, inner: &Arc<dyn MemoryPool>) -> Option<Arc<dyn MemoryPool>> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the share is a part of the query's pool"
-        )]
-        let limit = inner.memory_limit();
-        let MemoryLimit::Finite(bytes) = limit else {
+        let MemoryLimit::Finite(_) = input_limit(inner.as_ref()) else {
             return None;
         };
         let mut pools = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -43,11 +37,21 @@ impl InputPools {
         }
         let pool = Arc::new(InputPool {
             inner: Arc::clone(inner),
-            share: bytes / 2,
             used: AtomicUsize::new(0),
         });
         pools.push(Arc::downgrade(&pool));
         Some(pool)
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the share follows the query's pool"
+)]
+fn input_limit(inner: &dyn MemoryPool) -> MemoryLimit {
+    match inner.memory_limit() {
+        MemoryLimit::Finite(bytes) => MemoryLimit::Finite(bytes / 2),
+        other => other,
     }
 }
 
@@ -59,10 +63,13 @@ impl InputPool {
         additional: usize,
         grow: impl FnOnce(&dyn MemoryPool) -> Result<()>,
     ) -> Result<()> {
+        let share = match input_limit(self.inner.as_ref()) {
+            MemoryLimit::Finite(bytes) => bytes,
+            _ => usize::MAX,
+        };
         self.used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(additional)
-                    .filter(|&new| new <= self.share)
+                used.checked_add(additional).filter(|&new| new <= share)
             })
             .map_err(|used| {
                 resources_datafusion_err!(
@@ -71,7 +78,7 @@ impl InputPool {
                     human_readable_size(additional),
                     reservation.consumer().name(),
                     human_readable_size(reservation.size()),
-                    human_readable_size(self.share.saturating_sub(used))
+                    human_readable_size(share.saturating_sub(used))
                 )
             })?;
         grow(self.inner.as_ref()).inspect_err(|_| {
@@ -82,12 +89,7 @@ impl InputPool {
 
 impl std::fmt::Display for InputPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "InputPool(share: {}, of: {})",
-            human_readable_size(self.share),
-            self.inner
-        )
+        write!(f, "InputPool(half of {})", self.inner)
     }
 }
 
@@ -141,6 +143,6 @@ impl MemoryPool for InputPool {
     }
 
     fn memory_limit(&self) -> MemoryLimit {
-        MemoryLimit::Finite(self.share)
+        input_limit(self.inner.as_ref())
     }
 }

@@ -45,6 +45,52 @@ fn parallel_rewrite_inputs_leave_the_encoder_its_half_of_the_query_pool() -> Res
     Ok(())
 }
 
+#[test]
+fn rewrite_input_reservations_follow_the_current_query_share() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
+
+    #[derive(Debug)]
+    struct QueryShare(AtomicUsize);
+
+    impl std::fmt::Display for QueryShare {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.name())
+        }
+    }
+
+    impl MemoryPool for QueryShare {
+        fn name(&self) -> &str {
+            "variable query share"
+        }
+        fn grow(&self, _: &MemoryReservation, _: usize) {}
+        fn shrink(&self, _: &MemoryReservation, _: usize) {}
+        fn try_grow(&self, _: &MemoryReservation, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            0
+        }
+        fn memory_limit(&self) -> MemoryLimit {
+            MemoryLimit::Finite(self.0.load(Ordering::Relaxed))
+        }
+    }
+
+    let query = Arc::new(QueryShare(AtomicUsize::new(100)));
+    let pool: Arc<dyn MemoryPool> = query.clone();
+    let pools = InputPools::default();
+    let input = pools.half_of(&pool).expect("finite");
+    let a = MemoryConsumer::new("sort A").register(&input);
+    a.try_grow(20)?;
+    query.0.store(60, Ordering::Relaxed);
+    let b = MemoryConsumer::new("sort B").register(&pools.half_of(&pool).expect("finite"));
+    assert!(b.try_grow(11).is_err());
+    b.try_grow(10)?;
+    query.0.store(160, Ordering::Relaxed);
+    a.try_grow(50)
+}
+
 fn merge_input_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, true),

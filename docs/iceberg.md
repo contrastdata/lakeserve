@@ -437,8 +437,8 @@ with the table's write properties. It reads Parquet data files only, and the cur
 | `delete-ratio-threshold` | `0.3` | A file is a candidate if position deletes or a deletion vector that name it remove this share of its rows. |
 | `remove-dangling-deletes` | `false` | Also removes the delete files that can apply to no data file after the rewrite: those older than every data file of their partition. It runs even when no data file is rewritten. |
 
-Parallel rewrite inputs share half the query pool for their scans and sorts, leaving the
-other half available to the Parquet writers.
+Parallel rewrite scans and sorts share one limit for fallible reservations: half the
+query pool’s current size, when known. A shrinking limit does not revoke existing reservations.
 
 Any other option is an error. That includes Iceberg's `partial-progress.enabled`,
 `partial-progress.max-commits`, `use-starting-sequence-number`, `rewrite-job-order`,
