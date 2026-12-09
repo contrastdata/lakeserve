@@ -150,6 +150,22 @@ fn largest_snapshot_cap_never_expires_young_snapshots() {
 }
 
 #[test]
+fn an_empty_backlog_never_blocks_inserts() {
+    let policy = Policy {
+        slow_files: 0,
+        reject_files: 0,
+        ..Policy::default()
+    };
+    let mut counts = table(&policy);
+    assert_eq!(insert_pressure(&counts, &policy), InsertPressure::None);
+    append(&mut counts, 0, &[MIB], 0);
+    assert_eq!(
+        partition_pressure(&counts.partitions[&partition(0)], &policy),
+        PressureLevel::None
+    );
+}
+
+#[test]
 fn pressure_excludes_files_that_no_capped_run_can_reduce() {
     let policy = Policy {
         target_file_size: 100,

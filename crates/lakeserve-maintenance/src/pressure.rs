@@ -41,7 +41,9 @@ pub enum InsertPressure {
 /// The pressure level of a partition.
 pub fn partition_pressure(partition: &PartitionFiles, policy: &Policy) -> PressureLevel {
     let mergeable = partition.mergeable(policy);
-    if mergeable >= policy.reject_files {
+    if mergeable == 0 {
+        PressureLevel::None
+    } else if mergeable >= policy.reject_files {
         PressureLevel::Reject
     } else if mergeable >= policy.slow_files {
         PressureLevel::Slow
@@ -64,6 +66,9 @@ pub fn insert_pressure(counts: &TableFileCounts, policy: &Policy) -> InsertPress
         .map(|partition| partition.mergeable(policy))
         .max()
         .unwrap_or(0);
+    if mergeable == 0 {
+        return InsertPressure::None;
+    }
     if mergeable >= policy.reject_files {
         return InsertPressure::Reject {
             retry_after: policy.reject_retry_after,
