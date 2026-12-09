@@ -776,6 +776,7 @@ impl CatalogProvider for GlueCatalogProvider {
         self.forget(&name, table);
         match self.client.delete_table(&name, table).await {
             Ok(()) => Ok(()),
+            Err(e) if e.state_unknown() => Err(unknown_table_change(&name, table, e)),
             Err(e) if e.is_not_found() && options.if_exists => Ok(()),
             Err(e) => Err(table_error(&name, table, e)),
         }
@@ -801,6 +802,9 @@ impl CatalogProvider for GlueCatalogProvider {
             .await
         {
             Ok(()) => {}
+            Err(e) if e.state_unknown() => {
+                return Err(unknown_table_change(&to, destination_table, e));
+            }
             Err(e) if e.is_already_exists() => {
                 return Err(CatalogError::AlreadyExists(
                     CatalogObject::Table,
@@ -813,13 +817,7 @@ impl CatalogProvider for GlueCatalogProvider {
         }
         if let Err(e) = self.client.delete_table(&from, table).await {
             if e.state_unknown() {
-                return Err(CatalogError::CommitStateUnknown(
-                    format!(
-                        "renaming {}: deletion of the old name may have succeeded: {e}",
-                        qualified(&from, table)
-                    )
-                    .into(),
-                ));
+                return Err(unknown_table_change(&from, table, e));
             }
             // Both names would point at the same files: undo the new one.
             if let Err(undo) = self.client.delete_table(&to, destination_table).await {
@@ -961,6 +959,16 @@ fn table_error(database: &str, table: &str, error: GlueError) -> CatalogError {
         return CatalogError::NotFound(CatalogObject::Table, qualified(database, table));
     }
     catalog_error(error)
+}
+
+fn unknown_table_change(database: &str, table: &str, error: GlueError) -> CatalogError {
+    CatalogError::CommitStateUnknown(
+        format!(
+            "change to {} may have succeeded: {error}",
+            qualified(database, table)
+        )
+        .into(),
+    )
 }
 
 fn catalog_error(error: GlueError) -> CatalogError {

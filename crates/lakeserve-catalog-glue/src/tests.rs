@@ -572,6 +572,31 @@ async fn review_glue_does_not_forward_a_signed_update_to_a_redirect() {
 }
 
 #[tokio::test]
+async fn review_an_ambiguous_glue_drop_is_reported_as_unknown() {
+    let server = MockServer::start().await;
+    Mock::given(target("DeleteTable"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = provider(&server)
+        .drop_table(
+            &db(),
+            "t",
+            lakeserve_catalog::provider::DropTableOptions {
+                if_exists: false,
+                purge: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CatalogError::CommitStateUnknown(_)),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn review_ambiguous_source_deletion_keeps_the_renamed_table() {
     let server = MockServer::start().await;
     Mock::given(target("GetTable"))
