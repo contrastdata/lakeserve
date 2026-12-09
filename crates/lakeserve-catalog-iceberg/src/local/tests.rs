@@ -556,6 +556,31 @@ async fn review_cancelled_local_commit_cannot_publish_after_its_uploads_are_recl
 }
 
 #[tokio::test]
+async fn review_create_if_absent_returns_the_table_that_won_publication() {
+    let dir = TempDir::new().unwrap();
+    let mut writer = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&writer, &["db"]).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    writer.pause_publication = Some((false, Arc::clone(&barrier)));
+    let mut options = create_options(vec![]);
+    options.mode = CreateTableMode::CreateIfNotExists;
+    let (result, ()) = tokio::join!(writer.create_table(&db, "t", options), async {
+        barrier.wait().await;
+        catalog(&dir)
+            .create_table(
+                &db,
+                "t",
+                create_options(vec![("winner".into(), "yes".into())]),
+            )
+            .await
+            .unwrap();
+        barrier.wait().await;
+    });
+    assert_eq!(property(&result.unwrap(), "winner").as_deref(), Some("yes"));
+}
+
+#[tokio::test]
 async fn gc_guard_stale_publication_paused_before_the_lock_is_refused() {
     use std::time::{SystemTime, UNIX_EPOCH};
 

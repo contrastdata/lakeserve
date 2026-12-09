@@ -974,6 +974,9 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
             .await
         {
             Err(CatalogError::Conflict(_)) if staged.creates_table() => {
+                if options.mode.ignore_if_exists() {
+                    return self.get_table_for_commit(database, table).await;
+                }
                 return Err(CatalogError::AlreadyExists(CatalogObject::Table, display));
             }
             result => result?,
