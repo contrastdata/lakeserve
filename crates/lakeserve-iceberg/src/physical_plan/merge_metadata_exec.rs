@@ -8,7 +8,7 @@ use datafusion::arrow::array::{Array, ArrayRef, Int32Array, Int64Array, RecordBa
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::physical_plan::parquet::{
-    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection,
+    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection, RowGroupAccess,
 };
 use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
@@ -61,8 +61,16 @@ fn scanned_rows(
     let rows = groups.iter().flat_map(|group| group.iter()).try_fold(
         Precision::Exact(0),
         |sum, file| {
-            if file.range.is_some()
-                || file.extensions.contains::<ParquetAccessPlan>()
+            if file.range.as_ref().is_some_and(|r| {
+                r.start != 0 || u64::try_from(r.end).ok() != Some(file.object_meta.size)
+            }) || file
+                .extensions
+                .get::<ParquetAccessPlan>()
+                .is_some_and(|plan| {
+                    plan.inner()
+                        .iter()
+                        .any(|group| !matches!(group, RowGroupAccess::Scan))
+                })
                 || file.extensions.contains::<ParquetRowSelection>()
                 || file.extensions.contains::<DeferredParquetRowSelection>()
             {
@@ -592,6 +600,18 @@ mod tests {
             None,
         );
         assert_eq!(metadata_rows(scan, None)?, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rows_remain_exact_for_explicit_whole_file_scans() -> Result<()> {
+        for file in [
+            manifest_file("a", 7).with_range(0, 100),
+            manifest_file("b", 7).with_extension(ParquetAccessPlan::new_all(3)),
+        ] {
+            let scan = row_level_scan(vec![file], None);
+            assert_eq!(metadata_rows(scan, None)?, Precision::Exact(7));
+        }
         Ok(())
     }
 
