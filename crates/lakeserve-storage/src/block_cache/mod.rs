@@ -644,6 +644,12 @@ impl BlockCache {
         self.peer.stats()
     }
 
+    /// The runtime of the cache's own work, its fetches and writes, which query operators do not
+    /// hold: where its serving of peers' reads runs too.
+    pub fn runtime(&self) -> &Handle {
+        &self.runtime
+    }
+
     /// Counts a peer's read that this cache declined, as [`PeerStatus::Busy`].
     pub fn count_refused(&self) {
         peers::PeerCounters::add(&self.peer.refused, 1);

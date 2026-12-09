@@ -353,7 +353,8 @@ const FETCHING: u8 = 0;
 const BUSY: u8 = 2;
 
 /// What serves peers' reads of the blocks of ranges this worker owns: its block cache, over the
-/// stores of its runtime, on the runtime its tasks run on.
+/// stores of its runtime, on the cache's own runtime, which neither query operators nor the
+/// mesh's connections wait on.
 #[derive(Clone)]
 pub(crate) struct BlockServer {
     cache: Arc<BlockCache>,
@@ -362,7 +363,8 @@ pub(crate) struct BlockServer {
 }
 
 impl BlockServer {
-    pub(crate) fn new(cache: Arc<BlockCache>, env: Arc<RuntimeEnv>, runtime: Handle) -> Self {
+    pub(crate) fn new(cache: Arc<BlockCache>, env: Arc<RuntimeEnv>) -> Self {
+        let runtime = cache.runtime().clone();
         Self {
             cache,
             env,

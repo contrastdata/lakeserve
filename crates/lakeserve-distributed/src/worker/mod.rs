@@ -166,10 +166,7 @@ pub async fn run_worker_until(
         PeerServices {
             exchanges: Arc::clone(&exchanges),
             runtime_filters: Arc::clone(&runtime_filters),
-            // Reads of blocks run as tasks do, off the mesh runtime.
-            blocks: cache.map(|cache| {
-                BlockServer::new(cache, Arc::clone(state.runtime_env()), Handle::current())
-            }),
+            blocks: cache.map(|cache| BlockServer::new(cache, Arc::clone(state.runtime_env()))),
         },
     ));
     let grants = WorkerGrants::new(ServerMemoryPool::of(&state.runtime_env().memory_pool));
@@ -446,11 +443,7 @@ mod block_read_tests {
             PeerServices {
                 exchanges: Arc::default(),
                 runtime_filters: Arc::default(),
-                blocks: Some(BlockServer::new(
-                    Arc::clone(&cache),
-                    Arc::default(),
-                    Handle::current(),
-                )),
+                blocks: Some(BlockServer::new(Arc::clone(&cache), Arc::default())),
             },
         ));
         (address, cache)
