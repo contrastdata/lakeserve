@@ -163,6 +163,8 @@ message OwnedRange {
   uint64 start = 3;
   uint64 end = 4;
   string owner = 5;
+  // The key that places the range, which reads of it are recorded under.
+  uint64 placement = 6;
 }
 
 // Opens a stream of bytes of a data file that the worker owns, read through its cache, for a

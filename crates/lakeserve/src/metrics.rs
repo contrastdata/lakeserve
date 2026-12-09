@@ -184,6 +184,11 @@ impl Metrics {
                 peers.read_bytes,
             ),
             (
+                "lakeserve_block_cache_peer_admitted_bytes_total",
+                "Bytes read from other workers' caches that the block cache kept, as blocks read from peers a second time lately.",
+                peers.admitted_bytes,
+            ),
+            (
                 "lakeserve_block_cache_peer_read_failures_total",
                 "Reads from other workers' caches that failed or returned other bytes than asked, and went to object storage.",
                 peers.failed,

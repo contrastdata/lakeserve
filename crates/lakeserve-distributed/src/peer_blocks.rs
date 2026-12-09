@@ -16,16 +16,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::FutureExt;
-use futures::future::BoxFuture;
 use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_mesh::proto::{BlockRead, ErrorMessage, OwnedRange, Peer};
 use lakeserve_mesh::{Frame, FrameKind, StreamSender};
-use lakeserve_storage::{BlockCache, PeerRead, PeerReadError, PeerReads};
+use lakeserve_storage::{
+    BlockCache, BlockCacheObjectStore, PeerAnswer, PeerRead, PeerReadError, PeerReads, PeerReply,
+};
 use object_store::path::Path;
 use prost::Message;
+use tokio::runtime::Handle;
 
 use crate::peers::Peers;
+use crate::planner::RANGE_BYTES;
 
 /// The most ranges the directory keeps: past it, it forgets the older half (two generations, as
 /// [`crate::locality::ReadLocality`] keeps its readers).
@@ -121,13 +126,10 @@ fn workers_digest(peers: &[Peer]) -> u64 {
     hasher.finish()
 }
 
-/// The key the block cache knows an object of the store at `url` under `location` by.
-fn object_key(url: &str, location: &str) -> Option<String> {
+/// The scope the block cache knows the objects of the store at `url` by, as `s3://bucket`.
+fn store_scope_of(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
-    Some(format!(
-        "{}/{location}",
-        store_scope(url.scheme(), url.authority())
-    ))
+    Some(store_scope(url.scheme(), url.authority()))
 }
 
 impl PeerBlocks {
@@ -144,7 +146,7 @@ impl PeerBlocks {
     /// Learns from a task where the `peers` of its query are reached and which of them own the
     /// `ranges` it reads; forgets what it knew of other workers' ranges if the workers changed.
     pub(crate) fn learn(&self, peers: &[Peer], ranges: &[OwnedRange]) {
-        if ranges.is_empty() {
+        if peers.is_empty() {
             return;
         }
         let mut directory = self.inner.directory();
@@ -167,13 +169,19 @@ impl PeerBlocks {
                 );
             }
         }
+        // The scope of each store, parsed once.
+        let mut scopes: HashMap<&str, Option<String>> = HashMap::new();
         for range in ranges {
             if range.owner == self.inner.own || range.start >= range.end {
                 continue;
             }
-            let Some(key) = object_key(&range.store, &range.location) else {
+            let scope = scopes
+                .entry(range.store.as_str())
+                .or_insert_with(|| store_scope_of(&range.store));
+            let Some(scope) = scope else {
                 continue;
             };
+            let key = format!("{scope}/{}", range.location);
             let Some((owner, _)) = directory.addresses.get_key_value(range.owner.as_str()) else {
                 continue;
             };
@@ -215,13 +223,14 @@ impl Inner {
         }
     }
 
-    /// The bytes of `read` from `owner`, at `address`.
+    /// The read of `read` from `owner`, at `address`: its first answer, whether the owner holds
+    /// the bytes, then the bytes.
     async fn read_from(
         &self,
         owner: &str,
         address: &str,
         read: PeerRead,
-    ) -> Result<Bytes, PeerReadError> {
+    ) -> Result<PeerAnswer, PeerReadError> {
         let request = BlockRead {
             store: read.scope.to_string(),
             location: read.location.to_string(),
@@ -232,7 +241,7 @@ impl Inner {
         };
         // Reads of the blocks of one range share a connection; those of others spread over the
         // connections kept to the owner.
-        let lane = (read.range.start / (64 << 20)) as usize;
+        let lane = (read.range.start / RANGE_BYTES) as usize;
         let mux = self.peers.connect(address, lane).await?;
         let mut stream = mux.open();
         mux.send(Frame::new(
@@ -241,26 +250,30 @@ impl Inner {
             request.encode_to_vec(),
         ))
         .await?;
-        // The owner sends its bytes as one message.
-        let mut parts = vec![];
-        while let Some(message) = stream.next().await {
-            parts.push(message?);
-        }
-        let bytes = match parts.len() {
-            1 => parts.pop().unwrap_or_default(),
-            _ => Bytes::from(parts.concat()),
+        let held = match stream.next().await {
+            Some(status) => status?.first() == Some(&HELD),
+            None => return Err(format!("worker {owner} answered nothing").into()),
         };
-        log::trace!(
-            "read {} bytes of {} from worker {owner}",
-            bytes.len(),
-            read.location
-        );
-        Ok(bytes)
+        let bytes = async move {
+            // The owner sends its bytes as one message.
+            let mut parts = vec![];
+            while let Some(message) = stream.next().await {
+                parts.push(message?);
+            }
+            Ok(match parts.len() {
+                1 => parts.pop().unwrap_or_default(),
+                _ => Bytes::from(parts.concat()),
+            })
+        };
+        Ok(PeerAnswer {
+            held,
+            bytes: bytes.boxed(),
+        })
     }
 }
 
 impl PeerReads for PeerBlocks {
-    fn read(&self, read: PeerRead) -> Option<BoxFuture<'static, Result<Bytes, PeerReadError>>> {
+    fn read(&self, read: PeerRead) -> Option<PeerReply> {
         let key = format!("{}/{}", read.scope, read.location);
         let (owner, address) = {
             let directory = self.inner.directory();
@@ -278,48 +291,132 @@ impl PeerReads for PeerBlocks {
         let inner = Arc::clone(&self.inner);
         Some(
             async move {
-                let result = inner.read_from(&owner, &address, read).await;
-                inner.answered(&owner, result.is_ok());
-                result
+                let answer = inner.read_from(&owner, &address, read).await;
+                match answer {
+                    Ok(PeerAnswer { held, bytes }) => {
+                        // A read given up on, as when the store answered first, counts as failed:
+                        // an owner slower than the store is not asked for a while.
+                        let mut outcome = Outcome {
+                            inner,
+                            owner,
+                            ok: false,
+                        };
+                        let bytes = async move {
+                            let result = bytes.await;
+                            outcome.ok = result.is_ok();
+                            drop(outcome);
+                            result
+                        };
+                        Ok(PeerAnswer {
+                            held,
+                            bytes: bytes.boxed(),
+                        })
+                    }
+                    Err(e) => {
+                        inner.answered(&owner, false);
+                        Err(e)
+                    }
+                }
             }
             .boxed(),
         )
     }
 }
 
-/// Serves a peer's read of blocks of a range this worker owns, from `cache`, on `stream`.
-pub(crate) async fn serve_block_read(
+/// How a read from `owner` went, recorded once the read ends or is given up on.
+struct Outcome {
+    inner: Arc<Inner>,
+    owner: Arc<str>,
+    ok: bool,
+}
+
+impl Drop for Outcome {
+    fn drop(&mut self) {
+        self.inner.answered(&self.owner, self.ok);
+    }
+}
+
+/// The first message of an owner's answer to a read of blocks: that it holds them, or fetches them
+/// first.
+const HELD: u8 = 1;
+const FETCHING: u8 = 0;
+
+/// What serves peers' reads of the blocks of ranges this worker owns: its block cache, over the
+/// stores of its runtime, on the runtime its tasks run on.
+#[derive(Clone)]
+pub(crate) struct BlockServer {
     cache: Arc<BlockCache>,
-    read: BlockRead,
-    stream: StreamSender,
-) {
-    let fail = |message: String| ErrorMessage {
-        message,
-        ..Default::default()
-    };
-    let store = cache.served_scope(&read.store);
-    let result = match store {
-        None => Err(fail(format!("no cache serves the store {}", read.store))),
-        Some(store) => store
-            .read_for_peer(
-                &Path::from(read.location.as_str()),
-                read.size,
-                &read.e_tag,
-                read.start..read.end,
-            )
-            .await
-            .map_err(|e| fail(e.to_string())),
-    };
-    let mut stream = stream;
-    let sent = match result {
-        Ok(bytes) => match stream.send(bytes).await {
-            Ok(()) => stream.finish().await,
+    env: Arc<RuntimeEnv>,
+    runtime: Handle,
+}
+
+impl BlockServer {
+    pub(crate) fn new(cache: Arc<BlockCache>, env: Arc<RuntimeEnv>, runtime: Handle) -> Self {
+        Self {
+            cache,
+            env,
+            runtime,
+        }
+    }
+
+    /// Serves `read` on `stream`, without waiting for it.
+    pub(crate) fn serve(&self, read: BlockRead, stream: StreamSender) {
+        let server = self.clone();
+        self.runtime
+            .spawn(async move { server.serve_read(read, stream).await });
+    }
+
+    /// The cached store whose objects `scope` names, opening it as a scan would.
+    fn store(&self, scope: &str) -> Result<Arc<BlockCacheObjectStore>, String> {
+        if let Some(store) = self.cache.served_scope(scope) {
+            return Ok(store);
+        }
+        let store = ObjectStoreUrl::parse(scope)
+            .and_then(|url| self.env.object_store(url))
+            .map_err(|e| e.to_string())?;
+        self.cache
+            .served(&store)
+            .ok_or_else(|| format!("no cache serves the store {scope}"))
+    }
+
+    async fn serve_read(&self, read: BlockRead, mut stream: StreamSender) {
+        let fail = |message: String| ErrorMessage {
+            message,
+            ..Default::default()
+        };
+        let opened = self.store(&read.store).and_then(|store| {
+            Path::parse(&read.location)
+                .map(|location| (store, location))
+                .map_err(|e| e.to_string())
+        });
+        let (store, location) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                let _ = stream.fail(fail(e)).await;
+                return;
+            }
+        };
+        let range = read.start..read.end;
+        let held =
+            store.cached_bytes(&location, std::slice::from_ref(&range)) == read.end - read.start;
+        let status = Bytes::from_static(if held { &[HELD] } else { &[FETCHING] });
+        let sent = match stream.send(status).await {
             Err(e) => Err(e),
-        },
-        Err(error) => stream.fail(error).await,
-    };
-    if let Err(e) = sent {
-        log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
+            Ok(()) => match store
+                .read_for_peer(&location, read.size, &read.e_tag, range)
+                .await
+            {
+                // The permits of the read are held until its bytes are sent.
+                Ok((bytes, _serving)) => match stream.send(bytes).await {
+                    Ok(()) => stream.finish().await,
+                    Err(e) => Err(e),
+                },
+                Err(e) => stream.fail(fail(e.to_string())).await,
+            },
+        };
+        if let Err(e) = sent {
+            log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
+        }
     }
 }
 
@@ -341,6 +438,7 @@ mod tests {
             start: range.start,
             end: range.end,
             owner: owner.into(),
+            placement: 0,
         }
     }
 

@@ -16,10 +16,9 @@
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange};
@@ -27,7 +26,7 @@ use tokio::sync::oneshot;
 
 use super::files::BlockFiles;
 use super::meta::Object;
-use super::peers::{self, PeerCounters, PeerRead, PeerReadError};
+use super::peers::{self, PeerCounters, PeerRead, PeerReadError, PeerReply};
 use super::prefetch::{Ahead, PrefetchScope};
 use super::store::cache_error;
 use super::{
@@ -305,7 +304,7 @@ impl BlockCacheObjectStore {
         object: &Object,
         run: &[Claimed],
         bytes: u64,
-    ) -> Option<BoxFuture<'static, Result<Bytes, PeerReadError>>> {
+    ) -> Option<PeerReply> {
         if !self.peers || run.iter().any(|claimed| claimed.unit == Unit::Slice) {
             return None;
         }
@@ -327,9 +326,11 @@ impl BlockCacheObjectStore {
     }
 
     /// The `bytes` from `start` of `object` that `read` takes from a peer, holding `permits` of
-    /// the reads from peers in flight. A read the peer has not answered within the time a request
-    /// to the store would take also asks the store, and takes whichever answers first. `None` if
-    /// both failed, or the peer failed first, for the run to be fetched from the store.
+    /// the reads from peers in flight. A read the peer is late with also asks the store, and takes
+    /// whichever answers first: late to answer at all past a store request's first byte; late with
+    /// bytes it holds past a store request's time; and with bytes it fetches from the store itself
+    /// past two such requests' time. `None` if both failed, or the peer failed first, for the run
+    /// to be fetched from the store.
     async fn fetch_from_peer(
         &self,
         location: &Path,
@@ -337,7 +338,7 @@ impl BlockCacheObjectStore {
         start: u64,
         bytes: u64,
         permits: u32,
-        read: BoxFuture<'static, Result<Bytes, PeerReadError>>,
+        mut read: PeerReply,
     ) -> Option<Bytes> {
         let counters = &self.cache.peer;
         let _permits = self.cache.peer_fetches.acquire_many(permits).await.ok()?;
@@ -362,15 +363,31 @@ impl BlockCacheObjectStore {
                 None
             }
         };
-        let mut read = std::pin::pin!(read);
-        let deadline = peers::store_time(self.cache.io.first_byte(), bytes);
-        if let Ok(result) = tokio::time::timeout(deadline, &mut read).await {
+        let begun = tokio::time::Instant::now();
+        let first_byte = self.cache.io.first_byte();
+        let store_time = peers::store_time(first_byte, bytes);
+        // The owner is due to answer as the store would: what it holds as soon as a request to
+        // the store would bring it, and what it fetches first in two such requests' time.
+        let (mut body, wait) =
+            match tokio::time::timeout(peers::store_first_byte(first_byte), &mut read).await {
+                Ok(Ok(answer)) => match answer.held {
+                    true => (answer.bytes, store_time),
+                    false => (answer.bytes, 2 * store_time),
+                },
+                Ok(Err(e)) => return answered(Err(e)),
+                Err(_) => {
+                    let body = async move { read.await?.bytes.await };
+                    (body.boxed(), Duration::ZERO)
+                }
+            };
+        let deadline = begun + wait;
+        if let Ok(result) = tokio::time::timeout_at(deadline, &mut body).await {
             return answered(result);
         }
         PeerCounters::add(&counters.hedged, 1);
         let mut store = std::pin::pin!(self.fetch_whole(location, object, start, bytes));
         tokio::select! {
-            result = &mut read => match answered(result) {
+            result = &mut body => match answered(result) {
                 Some(fetched) => Some(fetched),
                 None => store.await.ok(),
             },
@@ -379,7 +396,11 @@ impl BlockCacheObjectStore {
                     PeerCounters::add(&counters.store_won, 1);
                     Some(fetched)
                 }
-                Err(_) => answered(read.await),
+                // The owner has as long again as it had, then the read is left to the store.
+                Err(_) => match tokio::time::timeout(wait.max(store_time), body).await {
+                    Ok(result) => answered(result),
+                    Err(_) => None,
+                },
             },
         }
     }
@@ -416,13 +437,28 @@ impl BlockCacheObjectStore {
     }
 
     /// Hands the units of `run` their parts of `fetched`, which starts where the run does and
-    /// ends where it or the object ends, without caching them: their owner does.
+    /// ends where it or the object ends, caching those read from peers before: their owner keeps
+    /// the rest.
     fn deliver(&self, files: &Arc<BlockFiles>, object: &Object, run: Vec<Claimed>, fetched: Bytes) {
+        let admitted: Vec<bool> = {
+            let mut seen = lock(&self.cache.peer_seen);
+            (run.iter())
+                .map(|claimed| {
+                    self.fill && seen.seen_again(claimed.unit.key(&object.key, claimed.n))
+                })
+                .collect()
+        };
+        if admitted.contains(&true) {
+            keep_meta(files, object);
+        }
         let mut rest = fetched;
-        for claimed in run {
+        for (claimed, admitted) in run.into_iter().zip(admitted) {
             let take = rest.len().min(claimed.unit.size() as usize);
             let bytes = rest.split_to(take);
-            self.keep_fetched(files, object, claimed, bytes, false);
+            if admitted {
+                PeerCounters::add(&self.cache.peer.admitted_bytes, bytes.len() as u64);
+            }
+            self.keep_fetched(files, object, claimed, bytes, admitted);
         }
     }
 

@@ -45,7 +45,6 @@ use crate::error::{without_kind_prefix, worker_lost};
 use crate::ipc::BatchDecoder;
 use crate::load::Running;
 use crate::locality::RangeRead;
-use crate::planner::RANGE_BYTES;
 use crate::query::{Query, encode_policy, encode_role};
 use crate::runner::{JOIN_PRUNING, JoinPruningCounters};
 use crate::shared_build::SharedRows;
@@ -254,28 +253,32 @@ impl StageTask {
     }
 
     /// Records the worker that runs the task as the reader of the ranges it reads, and the owner
-    /// of each range it reads from its owner's cache as that range's: only the owner caches it.
+    /// of each range it reads from the owner's cache as a reader too: the owner caches what it
+    /// serves, and the worker what it reads from it again.
     fn record_reads(&self, cluster: &Cluster, worker: &str) {
         if self.reads.is_empty() {
             return;
         }
+        let locality = cluster.locality();
+        locality.record(worker, self.reads.iter());
         let owners: HashMap<(&str, u64), &str> = (self.owned_ranges.iter())
             .filter(|owned| owned.owner != worker)
             .map(|owned| {
-                let range = owned.start / RANGE_BYTES;
-                ((owned.location.as_str(), range), owned.owner.as_str())
+                let key = (owned.location.as_str(), owned.placement);
+                (key, owned.owner.as_str())
             })
             .collect();
-        let mut by_reader: BTreeMap<&str, Vec<&RangeRead>> = BTreeMap::new();
-        for read in self.reads.iter() {
-            let reader = owners
-                .get(&(read.location.as_str(), read.range))
-                .copied()
-                .unwrap_or(worker);
-            by_reader.entry(reader).or_default().push(read);
+        if owners.is_empty() {
+            return;
         }
-        for (reader, reads) in by_reader {
-            cluster.locality().record(reader, reads);
+        let mut by_owner: BTreeMap<&str, Vec<&RangeRead>> = BTreeMap::new();
+        for read in self.reads.iter() {
+            if let Some(owner) = owners.get(&(read.location.as_str(), read.range)) {
+                by_owner.entry(owner).or_default().push(read);
+            }
+        }
+        for (owner, reads) in by_owner {
+            locality.record(owner, reads);
         }
     }
 }

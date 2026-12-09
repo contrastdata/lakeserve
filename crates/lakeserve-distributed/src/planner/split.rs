@@ -95,10 +95,11 @@ pub(crate) fn owned_ranges(
         let Some((config, _)) = parquet_scan(node) else {
             return Ok(TreeNodeRecursion::Continue);
         };
-        if is_scoped_store_url(&config.object_store_url) {
+        // Only the stores that a cache serves: those of S3, read without credentials of their own.
+        let store = config.object_store_url.as_str();
+        if is_scoped_store_url(&config.object_store_url) || !store.starts_with("s3://") {
             return Ok(TreeNodeRecursion::Continue);
         }
-        let store = config.object_store_url.as_str();
         for split in split_files(scan_files(config)) {
             let location = split.file.object_meta.location.as_ref();
             let Some(bytes) = &split.file.range else {
@@ -123,6 +124,7 @@ pub(crate) fn owned_ranges(
                 start,
                 end,
                 owner: workers[owner].id.clone(),
+                placement: split.range,
             });
         }
         Ok(TreeNodeRecursion::Continue)

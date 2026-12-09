@@ -81,14 +81,18 @@ run costs.
 Workers also read one another's caches (`lakeserve.distributed.peer_cache_reads`, on by default).
 With each task the coordinator sends the owners of the ranges it reads; a worker that misses a
 block of a range another worker owns asks the owner for it over the mesh, and the owner reads it
-through its own cache, fetching it from object storage once if it does not hold it. The reader
-keeps no copy, so each range is fetched and cached once in the cluster, and its readers are
-recorded as its owner. Footers and page indexes stay in each worker's cache. A read the owner does
-not answer within the time an object storage request would take also asks object storage, and an
-owner that fails is left alone for a while. With peer reads, the cost of running small work on a
-worker that does not hold its ranges is that of reading them from their owners, so a busy owner
-hands work to an idle worker more readily, and the owner pays for serving it as core time taken
-from its own tasks.
+through its own cache, fetching it from object storage once if it does not hold it. The owner
+first answers whether it holds the bytes or must fetch them. The reader keeps a block only when it
+reads the same block from a peer a second time lately, so a range read once is cached once in the
+cluster, and one that a worker reads again is also cached where it is read. Both the reader and the
+owner are recorded as readers of the range. Footers and page indexes stay in each worker's cache.
+A read is due as soon as an object storage request would bring the bytes, or in twice that time
+when the owner must fetch them first. Past that, the worker asks object storage as well and takes
+whichever answers first. An owner that fails, or loses such a race, is left alone for a while. An
+owner serves a bounded number of peers' reads at once and refuses the rest, which then go to
+object storage. With peer reads, the cost of running small work on a worker that does not hold its
+ranges is that of reading them from their owners, so a busy owner hands work to an idle worker
+more readily, and the owner pays for serving it as core time taken from its own tasks.
 
 ## Bucketed tables and window limits
 

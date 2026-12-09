@@ -26,8 +26,10 @@ use super::peers::PeerCounters;
 use super::pread::PiecesRead;
 use super::write_through::StagedUpload;
 use super::{
-    BLOCK_SIZE, BlockCache, Fetch, SLICE_SIZE, TINY_READ_BYTES, Unit, keep_meta, lock, meta_key,
+    BLOCK_SIZE, BlockCache, Fetch, PERMITS_PER_BLOCK, SLICE_SIZE, TINY_READ_BYTES, Unit, keep_meta,
+    lock, meta_key,
 };
+use tokio::sync::OwnedSemaphorePermit;
 
 /// The slices of a block.
 const BLOCK_SLICES: u64 = BLOCK_SIZE / SLICE_SIZE;
@@ -171,17 +173,17 @@ impl BlockCacheObjectStore {
         size: u64,
         e_tag: &str,
         range: Range<u64>,
-    ) -> Result<Bytes> {
+    ) -> Result<(Bytes, OwnedSemaphorePermit)> {
         if self.cache.files.is_none() || range.end > size || range.is_empty() {
             return Err(cache_error(std::io::Error::other(
                 "no block of this range is cached here",
             )));
         }
-        let slices = range.end.div_ceil(SLICE_SIZE) - range.start / SLICE_SIZE;
-        let Ok(_serving) = u32::try_from(slices)
-            .ok()
-            .and_then(|slices| self.cache.peer_serving.try_acquire_many(slices).ok())
-            .ok_or(())
+        // A read of more slices than the cache serves at once takes all of its permits.
+        let slices = (range.end.div_ceil(SLICE_SIZE) - range.start / SLICE_SIZE)
+            .min((self.cache.fetch_concurrency * PERMITS_PER_BLOCK) as u64);
+        let Ok(serving) =
+            Arc::clone(&self.cache.peer_serving).try_acquire_many_owned(slices as u32)
         else {
             PeerCounters::add(&self.cache.peer.refused, 1);
             return Err(cache_error(std::io::Error::other(
@@ -214,7 +216,7 @@ impl BlockCacheObjectStore {
         let bytes = read.into_iter().next().unwrap_or_default();
         PeerCounters::add(&self.cache.peer.served, 1);
         PeerCounters::add(&self.cache.peer.served_bytes, bytes.len() as u64);
-        Ok(bytes)
+        Ok((bytes, serving))
     }
 
     /// This store, through the same cache, with reads that do not fill it.

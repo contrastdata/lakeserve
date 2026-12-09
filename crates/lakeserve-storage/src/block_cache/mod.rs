@@ -98,7 +98,7 @@ use lakeserve_memory::{QueryMemory, ScanGate};
 use meta::{Object, encode_meta};
 use moka::ops::compute::Op;
 use object_store::{ObjectMeta, ObjectStore};
-pub use peers::{PeerRead, PeerReadError, PeerReadStats, PeerReads};
+pub use peers::{PeerAnswer, PeerRead, PeerReadError, PeerReadStats, PeerReads, PeerReply};
 pub(crate) use prefetch::PrefetchScope;
 use read_room::{HeldRead, ReadRoom};
 use serde::de::Error as _;
@@ -494,8 +494,10 @@ pub struct BlockCache {
     /// The bytes of peers' reads being served, bounded as this server's own reads from peers are:
     /// a read beyond them is refused at once, for the peer to read from the store rather than
     /// queue behind the others.
-    peer_serving: Semaphore,
+    peer_serving: Arc<Semaphore>,
     peer: peers::PeerCounters,
+    /// The blocks read from peers once lately, which the cache keeps when they are read again.
+    peer_seen: Mutex<peers::Doorkeeper>,
 }
 
 /// The bytes that scans keep in flight before the cache measured its store, and at least after:
@@ -610,8 +612,9 @@ impl BlockCache {
             prefetch_room: write_queue_size / 2,
             peers: OnceLock::new(),
             peer_fetches: Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK),
-            peer_serving: Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK),
+            peer_serving: Arc::new(Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK)),
             peer: peers::PeerCounters::default(),
+            peer_seen: Mutex::default(),
         })
     }
 

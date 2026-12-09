@@ -43,12 +43,59 @@ pub struct PeerRead {
     pub range: Range<u64>,
 }
 
+/// A peer's first answer to a read: whether its cache holds the bytes, or fetches them from the
+/// store first, and then the bytes.
+pub struct PeerAnswer {
+    pub held: bool,
+    pub bytes: BoxFuture<'static, Result<Bytes, PeerReadError>>,
+}
+
+impl fmt::Debug for PeerAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerAnswer")
+            .field("held", &self.held)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A read from a peer: its first answer, once the peer gives it.
+pub type PeerReply = BoxFuture<'static, Result<PeerAnswer, PeerReadError>>;
+
 /// Where a cache reads the blocks of ranges that other servers own: the cluster's directory of
 /// owners and its transport.
 pub trait PeerReads: Send + Sync + fmt::Debug {
-    /// The bytes of `read` from the server that owns them, if a server other than this one is
+    /// The read of `read` from the server that owns its bytes, if a server other than this one is
     /// known to; `None` if none is, for the cache to read them from the store.
-    fn read(&self, read: PeerRead) -> Option<BoxFuture<'static, Result<Bytes, PeerReadError>>>;
+    fn read(&self, read: PeerRead) -> Option<PeerReply>;
+}
+
+/// The blocks that reads took from peers once lately, by key: a block read from a peer again is
+/// kept, as a second request admits an object to a CDN's cache (Maggs and Sitaraman, "Algorithmic
+/// Nuggets in Content Delivery", 2015) and TinyLFU's doorkeeper admits only what it saw before
+/// (Einziger et al., 2017). What a reader takes once stays with its owner alone; what it keeps
+/// reading is read from its own disk.
+#[derive(Debug, Default)]
+pub(super) struct Doorkeeper {
+    current: std::collections::HashSet<u128>,
+    previous: std::collections::HashSet<u128>,
+}
+
+/// The blocks each generation of the doorkeeper remembers: 128 GiB of blocks.
+const DOORKEEPER_GENERATION: usize = 1 << 16;
+
+impl Doorkeeper {
+    /// Whether block `id` was read from a peer lately, remembering that it was now.
+    pub(super) fn seen_again(&mut self, id: u128) -> bool {
+        if self.current.contains(&id) {
+            return true;
+        }
+        let seen = self.previous.contains(&id);
+        if self.current.len() >= DOORKEEPER_GENERATION {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(id);
+        seen
+    }
 }
 
 /// The time to first byte that a store's requests are taken to need before the cache measured
@@ -59,10 +106,16 @@ const STORE_FIRST_BYTE: Duration = Duration::from_millis(30);
 /// S3 connection ("Performance guidelines for Amazon S3").
 const STORE_REQUEST_BYTES_PER_SECOND: f64 = 90e6;
 
-/// How long a request to the store takes for `bytes`, after a first byte of `first_byte` if the
-/// cache measured it: how long a read waits for a peer before it asks the store as well.
-pub(super) fn store_time(first_byte: Option<Duration>, bytes: u64) -> Duration {
+/// The time to a store request's first byte, as the cache measured it.
+pub(super) fn store_first_byte(first_byte: Option<Duration>) -> Duration {
     first_byte.unwrap_or(STORE_FIRST_BYTE)
+}
+
+/// How long a request to the store takes for `bytes`, after a first byte of `first_byte` if the
+/// cache measured it: how long a read waits for a peer that holds them before it asks the store
+/// as well.
+pub(super) fn store_time(first_byte: Option<Duration>, bytes: u64) -> Duration {
+    store_first_byte(first_byte)
         + Duration::from_secs_f64(bytes as f64 / STORE_REQUEST_BYTES_PER_SECOND)
 }
 
@@ -73,6 +126,8 @@ pub(super) struct PeerCounters {
     pub(super) reads: AtomicU64,
     /// Bytes that peers returned and reads used.
     pub(super) read_bytes: AtomicU64,
+    /// Of those, bytes of blocks read from peers again, which the cache kept.
+    pub(super) admitted_bytes: AtomicU64,
     /// Reads that failed, or returned other bytes than asked, and went to the store.
     pub(super) failed: AtomicU64,
     /// Reads that a peer had not answered within a store request's time, and that asked the
@@ -98,6 +153,7 @@ impl PeerCounters {
 pub struct PeerReadStats {
     pub reads: u64,
     pub read_bytes: u64,
+    pub admitted_bytes: u64,
     pub failed: u64,
     pub hedged: u64,
     pub store_won: u64,
@@ -112,6 +168,7 @@ impl PeerCounters {
         PeerReadStats {
             reads: get(&self.reads),
             read_bytes: get(&self.read_bytes),
+            admitted_bytes: get(&self.admitted_bytes),
             failed: get(&self.failed),
             hedged: get(&self.hedged),
             store_won: get(&self.store_won),
@@ -125,6 +182,19 @@ impl PeerCounters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_is_kept_when_read_from_a_peer_again() {
+        let mut doorkeeper = Doorkeeper::default();
+        assert!(!doorkeeper.seen_again(1));
+        assert!(doorkeeper.seen_again(1));
+        assert!(!doorkeeper.seen_again(2));
+        // Remembered for two generations.
+        for id in 10..10 + DOORKEEPER_GENERATION as u128 {
+            doorkeeper.seen_again(id);
+        }
+        assert!(doorkeeper.seen_again(2));
+    }
 
     #[test]
     fn a_store_request_takes_its_first_byte_then_its_bytes_at_one_connections_rate() {

@@ -3446,21 +3446,29 @@ struct TestPeer {
 }
 
 impl PeerReads for TestPeer {
-    fn read(&self, read: PeerRead) -> Option<BoxFuture<'static, Result<Bytes, PeerReadError>>> {
+    fn read(&self, read: PeerRead) -> Option<PeerReply> {
         use futures::FutureExt;
         self.reads.fetch_add(1, Ordering::Relaxed);
         let (owner, answer) = (self.owner.clone(), self.answer);
         Some(
             async move {
-                if answer == PeerAnswer::Slow {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                }
-                let bytes = owner
-                    .read_for_peer(&read.location, read.size, &read.e_tag, read.range)
-                    .await?;
-                Ok(match answer {
-                    PeerAnswer::Short => bytes.slice(..bytes.len() - 1),
-                    _ => bytes,
+                let held = owner.cached_bytes(&read.location, std::slice::from_ref(&read.range))
+                    == read.range.end - read.range.start;
+                let bytes = async move {
+                    if answer == PeerAnswer::Slow {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                    let (bytes, _serving) = owner
+                        .read_for_peer(&read.location, read.size, &read.e_tag, read.range)
+                        .await?;
+                    Ok(match answer {
+                        PeerAnswer::Short => bytes.slice(..bytes.len() - 1),
+                        _ => bytes,
+                    })
+                };
+                Ok(super::PeerAnswer {
+                    held,
+                    bytes: bytes.boxed(),
                 })
             }
             .boxed(),
@@ -3501,7 +3509,7 @@ fn gets(counters: &ObjectStoreCounters) -> u64 {
 }
 
 #[test]
-fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_there_alone() {
+fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_when_read_again() {
     run(async {
         let size = 3 * BLOCK_SIZE as usize;
         let (store, data, peer, owner_requests, _dir) =
@@ -3509,32 +3517,35 @@ fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_there_alone() {
         let path = Path::from("f");
         store.learn().await;
         let before = gets(&store.counters);
-        let mut owner_gets = vec![];
-        for _ in 0..2 {
+        let read = || async {
             let bytes = store
                 .get_range(&path, 100..2 * BLOCK_SIZE + 7)
                 .await
                 .unwrap();
             assert_eq!(&bytes[..], &data[100..2 * BLOCK_SIZE as usize + 7]);
             settled(&store).await;
-            owner_gets.push(gets(&owner_requests));
-        }
-        // The owner fetched what the reads took once; this cache fetched nothing, and keeps
-        // nothing: each read asked the owner again.
-        assert_eq!(gets(&store.counters), before);
-        assert_eq!(owner_gets[0], owner_gets[1]);
-        let reads = peer.reads.load(Ordering::Relaxed);
-        assert!(reads >= 2, "{reads}");
+            (gets(&owner_requests), peer.reads.load(Ordering::Relaxed))
+        };
+        // The owner fetches what the read takes, once; this cache keeps nothing of it.
+        let (owner_gets, first_reads) = read().await;
+        assert!(first_reads >= 1);
         assert_eq!(store.block_file(0), None);
-        assert_eq!(store.block_file(1), None);
-        let stats = store.cache.peer_read_stats();
         let served = peer.owner.cache.peer_read_stats();
-        assert_eq!((stats.reads, stats.failed, stats.hedged), (reads, 0, 0));
+        let stats = store.cache.peer_read_stats();
         assert_eq!(
-            (served.served, served.served_bytes),
-            (reads, stats.read_bytes)
+            (stats.reads, stats.failed, stats.hedged),
+            (first_reads, 0, 0)
         );
-        assert!(stats.read_bytes >= 2 * (2 * BLOCK_SIZE + 7 - 100));
+        assert_eq!(stats.admitted_bytes, 0);
+        assert_eq!(served.served_bytes, stats.read_bytes);
+        // Read from the owner again, it is kept: a third read takes nothing from the owner.
+        let (again, reads) = read().await;
+        assert_eq!((again, reads), (owner_gets, 2 * first_reads));
+        assert!(store.block_file(0).is_some() && store.block_file(1).is_some());
+        assert_eq!(read().await, (owner_gets, 2 * first_reads));
+        assert_eq!(gets(&store.counters), before);
+        let stats = store.cache.peer_read_stats();
+        assert_eq!(stats.admitted_bytes, stats.read_bytes / 2);
     })
 }
 
@@ -3593,7 +3604,7 @@ fn a_peer_serves_only_the_version_of_the_object_it_is_asked_for() {
         let meta = store.objects.head(&path).await.unwrap();
         let e_tag = meta.e_tag.clone().unwrap();
         let size = meta.size;
-        let read = store
+        let (read, _) = store
             .read_for_peer(&path, size, &e_tag, 10..BLOCK_SIZE)
             .await
             .unwrap();

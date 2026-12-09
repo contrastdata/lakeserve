@@ -204,7 +204,7 @@ pub(super) fn choose(
     // them: of each range, the columns it read are warm, those that only another worker read are
     // elsewhere, and those that none read nowhere, the most read by one worker standing for all
     // that any read. With peer reads, a worker reads what the range's owner holds from it, and
-    // the rest through it; only the owner keeps what it reads, so the range warms there.
+    // the rest through it; the owner keeps what it serves, and the worker what it reads again.
     let shares = |runner: &dyn Fn(usize) -> usize, warmed: bool| {
         let mut shares = vec![Share::default(); workers.len()];
         for (i, split) in weighed.iter().enumerate() {
@@ -214,9 +214,8 @@ pub(super) fn choose(
             let own = read[i][worker];
             let owner = owner[i].filter(|&owner| owner != worker);
             let (warm, peer, elsewhere) = match (owner, warmed) {
-                (None, true) => (1.0, 0.0, 0.0),
+                (_, true) => (1.0, 0.0, 0.0),
                 (None, false) => (own, 0.0, most[i] - own),
-                (Some(_), true) => (own, 1.0 - own, 0.0),
                 (Some(owner), false) => {
                     let peer = (read[i][owner] - own).max(0.0);
                     (own, peer, (most[i] - own - peer).max(0.0))

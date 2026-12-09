@@ -37,7 +37,7 @@ use crate::error::fail_stream;
 use crate::fingerprint::build_fingerprint;
 use crate::ipc::BatchEncoder;
 use crate::load::WorkerLoad;
-use crate::peer_blocks::{PeerBlocks, serve_block_read};
+use crate::peer_blocks::{BlockServer, PeerBlocks};
 use crate::peers::Peers;
 use crate::runtime_filter::RuntimeFilterRegistry;
 use crate::shared_build::SharedBuildStore;
@@ -166,7 +166,10 @@ pub async fn run_worker_until(
         PeerServices {
             exchanges: Arc::clone(&exchanges),
             runtime_filters: Arc::clone(&runtime_filters),
-            cache,
+            // Reads of blocks run as tasks do, off the mesh runtime.
+            blocks: cache.map(|cache| {
+                BlockServer::new(cache, Arc::clone(state.runtime_env()), Handle::current())
+            }),
         },
     ));
     let grants = WorkerGrants::new(ServerMemoryPool::of(&state.runtime_env().memory_pool));
@@ -259,7 +262,7 @@ async fn serve_coordinator(
 struct PeerServices {
     exchanges: Arc<ExchangeRegistry>,
     runtime_filters: Arc<RuntimeFilterRegistry>,
-    cache: Option<Arc<BlockCache>>,
+    blocks: Option<BlockServer>,
 }
 
 /// Accepts the connections of other workers, which read the exchanges this worker writes and the
@@ -281,7 +284,7 @@ async fn serve_peer(connection: Connection, peer: SocketAddr, services: &PeerSer
     let PeerServices {
         exchanges,
         runtime_filters,
-        cache,
+        blocks,
     } = services;
     let (_mux, mut control) = Mux::new(connection);
     // Never wait in this loop: the connection's router, and every stream on it, waits for it.
@@ -315,10 +318,8 @@ async fn serve_peer(connection: Connection, peer: SocketAddr, services: &PeerSer
                 }
             },
             (FrameKind::BlockRead, Some(stream)) => {
-                match (frame.decode_message::<BlockRead>(), cache) {
-                    (Ok(read), Some(cache)) => {
-                        tokio::spawn(serve_block_read(Arc::clone(cache), read, stream));
-                    }
+                match (frame.decode_message::<BlockRead>(), blocks) {
+                    (Ok(read), Some(blocks)) => blocks.serve(read, stream),
                     (read, _) => {
                         let message = match read {
                             Ok(_) => "this worker has no block cache".to_string(),
@@ -441,7 +442,11 @@ mod block_read_tests {
             PeerServices {
                 exchanges: Arc::default(),
                 runtime_filters: Arc::default(),
-                cache: Some(Arc::clone(&cache)),
+                blocks: Some(BlockServer::new(
+                    Arc::clone(&cache),
+                    Arc::default(),
+                    Handle::current(),
+                )),
             },
         ));
         (address, cache)
@@ -478,6 +483,7 @@ mod block_read_tests {
                 start: 0,
                 end: meta.size,
                 owner: "b".into(),
+                placement: 0,
             }],
         );
         let read = |e_tag: &str, range: std::ops::Range<u64>| PeerRead {
@@ -489,20 +495,30 @@ mod block_read_tests {
         };
         let e_tag = meta.e_tag.clone().unwrap();
         let range = (1 << 20) + 3..(4 << 20) + 9;
-        let bytes = blocks
+        let answer = blocks
             .read(read(&e_tag, range.clone()))
             .unwrap()
             .await
             .unwrap();
+        // Nothing was cached yet: the owner fetches the bytes first.
+        assert!(!answer.held);
+        let bytes = answer.bytes.await.unwrap();
         assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
         let stats = cache.peer_read_stats();
         assert_eq!(
             (stats.served, stats.served_bytes),
             (1, range.end - range.start)
         );
+        let again = blocks
+            .read(read(&e_tag, range.clone()))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(again.held);
+        assert_eq!(again.bytes.await.unwrap(), bytes);
         // Another version of the object is refused, and the owner left alone for a while.
-        let refused = blocks.read(read("other", 0..10)).unwrap().await;
-        assert!(refused.is_err());
+        let refused = blocks.read(read("other", 0..10)).unwrap().await.unwrap();
+        assert!(refused.bytes.await.is_err());
         assert!(blocks.read(read(&e_tag, 0..10)).is_none());
     }
 }
