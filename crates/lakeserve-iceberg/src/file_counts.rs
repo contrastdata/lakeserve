@@ -170,33 +170,36 @@ async fn count(
     let metadata = table.metadata();
     let policy = Policy::for_table(&metadata.properties);
     let current = metadata.current_snapshot();
-    let schemas = metadata.schemas.clone();
-    let store = table
-        .store_context()
-        .clone()
-        .with_manifest_schemas(schemas.into());
-    let mut counts = match previous {
-        Some(previous)
-            if previous.min_file_size == policy.min_file_size
-                && previous.snapshot_id == current.map(|snapshot| snapshot.snapshot_id()) =>
-        {
-            let mut counts = previous.clone();
+    let cached = if let Some(p) = previous.filter(|p| p.min_file_size == policy.min_file_size) {
+        let mut counts = TableFileCounts {
+            partitions: p.partitions.clone(),
+            min_file_size: policy.min_file_size,
+            snapshot_id: p.snapshot_id,
+            manifests: p.manifests,
+            manifest_bytes: p.manifest_bytes,
+            ..Default::default()
+        };
+        if p.snapshot_id == current.map(|s| s.snapshot_id()) {
             describe(&mut counts, metadata, name, uuid, &policy);
             return Ok(counts);
         }
-        Some(previous) if previous.min_file_size == policy.min_file_size => {
-            match new_snapshots(metadata, previous.snapshot_id) {
-                Some(added) => {
-                    let mut counts = previous.clone();
-                    for snapshot_id in added {
-                        apply_snapshot(&mut counts, metadata, &store, snapshot_id).await?;
-                    }
-                    counts
-                }
-                None => load_all(metadata, &store, &policy).await?,
-            }
+        Some(counts)
+    } else {
+        None
+    };
+    let store = table
+        .store_context()
+        .clone()
+        .with_manifest_schemas(metadata.schemas.clone().into());
+    let mut counts = if let Some(mut counts) = cached
+        && let Some(added) = new_snapshots(metadata, counts.snapshot_id)
+    {
+        for id in added {
+            apply_snapshot(&mut counts, metadata, &store, id).await?;
         }
-        _ => load_all(metadata, &store, &policy).await?,
+        counts
+    } else {
+        load_all(metadata, &store, &policy).await?
     };
     if let Some(snapshot) = current {
         let list = load_manifest_list_with_version(

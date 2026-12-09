@@ -103,7 +103,7 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
                 && counts.statistics.unreflected_rows as f64
                     >= policy.stats_changed_ratio * counts.records as f64);
     let backlog = Backlog {
-        partitions: counts.partitions.len(),
+        partitions: counts.partitions.size(),
         data_files: counts.data_files().0,
         unfinished_files: counts.unfinished_files(),
         mergeable_files: counts

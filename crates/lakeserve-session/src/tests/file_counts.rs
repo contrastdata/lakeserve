@@ -179,7 +179,7 @@ async fn counts_follow_the_new_manifests_of_each_snapshot() -> Result<()> {
         check(&tables, &kept).await?;
     }
     let counts = check(&tables, &kept).await?;
-    assert_eq!(counts.partitions.len(), 2);
+    assert_eq!(counts.partitions.size(), 2);
     assert!(
         counts
             .partitions

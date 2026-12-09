@@ -72,7 +72,7 @@ fn expired_parent_requires_a_full_reload() -> serde_json::Result<()> {
 #[test]
 fn records_do_not_require_optional_snapshot_totals() -> Result<(), Box<dyn std::error::Error>> {
     let mut counts = TableFileCounts::default();
-    counts.partitions.insert(
+    counts.partitions.insert_mut(
         PartitionId {
             spec_id: 0,
             key: vec![],
@@ -80,8 +80,7 @@ fn records_do_not_require_optional_snapshot_totals() -> Result<(), Box<dyn std::
         PartitionFiles {
             records: 3,
             ..Default::default()
-        }
-        .into(),
+        },
     );
     describe(
         &mut counts,

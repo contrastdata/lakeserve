@@ -54,8 +54,9 @@ saw, every 2 seconds for a table that changed recently and up to every 60 second
 has not changed for a while. When the snapshot moved, it reads only the manifests added since,
 and the whole table again when its counts are not cached, its size threshold changed, or the
 snapshot it saw is no longer in the table's history. The cache starts empty, keeps at most 256
-tables, and forgets tables not checked for an hour. A refresh shares unchanged partitions with
-the previous count. If overlapping catalog reads return different versions, the late reader
+tables, and forgets tables not checked for an hour. A refresh shares the partition index with
+the previous count and copies only the changed partitions and their paths through the index.
+If overlapping catalog reads return different versions, the late reader
 checks the head again before changing the cache.
 
 ## What runs
