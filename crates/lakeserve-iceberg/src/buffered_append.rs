@@ -89,7 +89,10 @@ fn rows_come_with_the_statement(plan: &LogicalPlan) -> bool {
         only_rows = match node {
             LogicalPlan::Values(_) | LogicalPlan::EmptyRelation(_) => true,
             LogicalPlan::TableScan(scan) => {
-                source_as_provider(&scan.source).is_ok_and(|provider| provider.is::<MemTable>())
+                scan.table_name
+                    == datafusion_common::TableReference::bare(datafusion_expr::UNNAMED_TABLE)
+                    && source_as_provider(&scan.source)
+                        .is_ok_and(|provider| provider.is::<MemTable>())
             }
             LogicalPlan::Extension(_) => false,
             node => !node.inputs().is_empty(),
@@ -145,4 +148,26 @@ pub fn buffered_append(plan: LogicalPlan, uuid: Uuid) -> Result<LogicalPlan> {
     Ok(LogicalPlan::Extension(Extension {
         node: Arc::new(IcebergWriteNode::new(node_input(write), options)?),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::datasource::provider_as_source;
+    use datafusion_expr::{LogicalPlanBuilder, UNNAMED_TABLE};
+
+    use super::*;
+
+    #[test]
+    fn only_anonymous_client_relations_count_as_inline_rows() -> Result<()> {
+        let source = provider_as_source(Arc::new(MemTable::try_new(
+            Arc::new(Schema::empty()),
+            vec![vec![]],
+        )?));
+        for (name, inline) in [(UNNAMED_TABLE, true), ("catalog_source", false)] {
+            let plan = LogicalPlanBuilder::scan(name, Arc::clone(&source), None)?.build()?;
+            assert_eq!(rows_come_with_the_statement(&plan), inline);
+        }
+        Ok(())
+    }
 }
