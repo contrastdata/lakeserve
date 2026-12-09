@@ -18,7 +18,7 @@ use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::json::ReaderBuilder;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -321,8 +321,8 @@ impl Body {
         let inflated;
         let data = if self.gzip {
             let mut out = Vec::new();
-            GzDecoder::new(data)
-                .take(limit as u64 + 1)
+            MultiGzDecoder::new(data)
+                .take((limit as u64).saturating_add(1))
                 .read_to_end(&mut out)
                 .map_err(|e| bad(format!("gzip: {e}")))?;
             if out.len() > limit {
@@ -464,6 +464,15 @@ mod tests {
         );
         assert!(matches!(
             gzip.decode(&schema, &gzipped, 4),
+            Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
+        ));
+        let members = gzipped.repeat(2);
+        assert_eq!(
+            gzip.decode(&schema, &members, usize::MAX).ok().unwrap()[0].num_rows(),
+            2
+        );
+        assert!(matches!(
+            gzip.decode(&schema, &members, 12),
             Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
         ));
     }
