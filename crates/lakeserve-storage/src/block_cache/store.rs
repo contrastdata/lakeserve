@@ -17,6 +17,7 @@ use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, Result, UploadPart,
 };
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::completion::Partial;
 use super::fetch::{FetchFor, Started};
@@ -29,7 +30,6 @@ use super::{
     BLOCK_SIZE, BlockCache, Fetch, PERMITS_PER_BLOCK, SLICE_SIZE, TINY_READ_BYTES, Unit, keep_meta,
     lock, meta_key,
 };
-use tokio::sync::OwnedSemaphorePermit;
 
 /// The slices of a block.
 const BLOCK_SLICES: u64 = BLOCK_SIZE / SLICE_SIZE;
