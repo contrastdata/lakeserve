@@ -256,26 +256,6 @@ impl GlueCatalogProvider {
         new: &str,
         publish_deadline: Option<PublishDeadline>,
     ) -> CatalogResult<()> {
-        self.swap_metadata_location_with_rejection(
-            database,
-            table,
-            previous,
-            new,
-            publish_deadline,
-            || {},
-        )
-        .await
-    }
-
-    async fn swap_metadata_location_with_rejection(
-        &self,
-        database: &str,
-        table: &str,
-        previous: Option<&str>,
-        new: &str,
-        publish_deadline: Option<PublishDeadline>,
-        rejected: impl FnOnce() + Send,
-    ) -> CatalogResult<()> {
         if publish_deadline.is_some() {
             lakeserve_catalog::publication::preparing();
         }
@@ -337,7 +317,9 @@ impl GlueCatalogProvider {
                     .check_commit(database, table, previous, new, &metadata, e)
                     .await;
             }
-            rejected();
+            if publish_deadline.is_some() {
+                lakeserve_catalog::publication::preparing_retry();
+            }
             if e.is_concurrent_modification() || e.is_already_exists() {
                 return Err(CatalogError::Conflict(format!(
                     "{}: {e}",
@@ -653,17 +635,12 @@ impl CatalogProvider for GlueCatalogProvider {
             None
         };
         match self
-            .swap_metadata_location_with_rejection(
+            .swap_metadata_location(
                 &name,
                 table,
                 previous.as_deref(),
                 location,
                 options.publish_deadline,
-                || {
-                    if options.publish_deadline.is_some() {
-                        lakeserve_catalog::publication::preparing_retry();
-                    }
-                },
             )
             .await
         {

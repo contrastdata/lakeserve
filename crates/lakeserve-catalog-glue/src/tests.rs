@@ -282,6 +282,58 @@ async fn staged_create_clears_only_a_definite_glue_rejection() {
 }
 
 #[tokio::test]
+async fn staged_alter_clears_a_denied_update_but_not_a_denied_outcome_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, previous, new) = table_files(&dir);
+    for unknown in [false, true] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&previous, "1")))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("GetTable"))
+            .respond_with(glue_error("AccessDeniedException"))
+            .expect(u64::from(unknown))
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(if unknown {
+                ResponseTemplate::new(503)
+            } else {
+                glue_error("AccessDeniedException")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = AlterTableOptions::PublishMetadataLocation {
+            properties: vec![
+                ("metadata_location".into(), new.clone()),
+                ("previous_metadata_location".into(), previous.clone()),
+            ],
+            publish_deadline: PublishDeadline::start(),
+        };
+        let mut submitted = false;
+        let error = lakeserve_catalog::publication::track(
+            &mut submitted,
+            provider(&server).alter_table(&db(), "t", options),
+        )
+        .await
+        .unwrap_err();
+        if unknown {
+            assert!(
+                matches!(error, CatalogError::CommitStateUnknown(_)),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, CatalogError::Forbidden(_)), "{error}");
+        }
+        assert_eq!(submitted, unknown);
+    }
+}
+
+#[tokio::test]
 async fn publish_deadline_after_a_swap_attempt_blocks_throttle_retries_but_not_outcome_checks() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let dir = tempfile::tempdir().unwrap();
