@@ -143,7 +143,9 @@ impl<A: Append> Buffer<A> {
         if inner.closing.is_cancelled() {
             return Err(InsertError::Closed);
         }
-        if let InsertPressure::Reject { retry_after } = inner.pressure.current(table) {
+        if matches!(inner.pressure.current(table), InsertPressure::Reject { .. })
+            && let InsertPressure::Reject { retry_after } = inner.pressure.refresh(table).await
+        {
             inner.counters.refused.fetch_add(1, Ordering::Relaxed);
             return Err(InsertError::Busy {
                 retry_after,

@@ -366,6 +366,30 @@ async fn rows_the_server_has_no_memory_for_are_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn inserts_resume_after_an_external_compaction_relaxes_pressure() {
+    struct Compacted;
+    #[async_trait]
+    impl Pressure for Compacted {
+        fn current(&self, _: &TableKey) -> InsertPressure {
+            InsertPressure::Reject {
+                retry_after: Duration::from_secs(1),
+            }
+        }
+        async fn refresh(&self, _: &TableKey) -> InsertPressure {
+            InsertPressure::None
+        }
+    }
+    let buffer = Buffer::new(
+        Fake::new(),
+        Box::new(Compacted),
+        Box::new(Unreserved),
+        options(),
+    );
+    buffer.insert(&key("t"), rows(1), 1).await.unwrap();
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_table_under_pressure_refuses_rows_or_commits_less_often() {
     let fake = Fake::new();
     let pressure = Set::default();
