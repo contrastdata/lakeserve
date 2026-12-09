@@ -22,7 +22,7 @@ use super::completion::Partial;
 use super::fetch::{FetchFor, Started};
 use super::files::{BeyondEnd, Block, BlockFiles, Piece, ReadError, Reading};
 use super::meta::{Object, decode_meta};
-use super::peers::PeerCounters;
+use super::peers::{PeerCounters, PeerStatus};
 use super::pread::PiecesRead;
 use super::write_through::StagedUpload;
 use super::{
@@ -33,6 +33,13 @@ use tokio::sync::OwnedSemaphorePermit;
 
 /// The slices of a block.
 const BLOCK_SLICES: u64 = BLOCK_SIZE / SLICE_SIZE;
+
+/// The serving permits a peer's read of `range` takes: one a slice, and all of them for a read
+/// of more slices than the cache serves at once.
+fn serving_slices(cache: &BlockCache, range: &Range<u64>) -> u32 {
+    let slices = range.end.div_ceil(SLICE_SIZE) - range.start / SLICE_SIZE;
+    slices.min((cache.fetch_concurrency * PERMITS_PER_BLOCK) as u64) as u32
+}
 
 /// A read of data fetches a block whole if it would leave at most this many of its slices
 /// unfetched: an eighth of a block, for which a file and a piece of each later read of the block
@@ -163,6 +170,47 @@ impl BlockCacheObjectStore {
         }
     }
 
+    /// How this cache would answer a peer's read of `range` of the object under `location` at
+    /// once: with bytes it holds; by fetching them without waiting, the blocks it lacks being
+    /// fetched already or the cache having room to fetch them; or, if it could do neither, or
+    /// serves as many peers' reads as it may, by declining.
+    pub fn peer_status(&self, location: &Path, range: &Range<u64>) -> PeerStatus {
+        let Some(files) = &self.cache.files else {
+            return PeerStatus::Busy;
+        };
+        let serving = serving_slices(&self.cache, range) as usize;
+        if range.is_empty() || serving > self.cache.peer_serving.available_permits() {
+            return PeerStatus::Busy;
+        }
+        if self.cached_bytes(location, std::slice::from_ref(range)) == range.end - range.start {
+            return PeerStatus::Held;
+        }
+        // The blocks of which it holds less than the read takes, and does not fetch already.
+        let object = self.cache.known(&self.location_key(location));
+        let lacking = match &object {
+            None => Unit::Block.of(range).count(),
+            Some(object) => (Unit::Block.of(range))
+                .filter(|&block| {
+                    let start = (block * BLOCK_SIZE).max(range.start);
+                    let part = start..((block + 1) * BLOCK_SIZE).min(range.end);
+                    let id = Unit::Block.key(&object.key, block);
+                    !(files.contains(id) || lock(&self.cache.fetching).contains_key(&id))
+                        && self.cached_bytes(location, std::slice::from_ref(&part))
+                            < part.end - part.start
+                })
+                .count(),
+        };
+        if lacking == 0 {
+            return PeerStatus::Fetching;
+        }
+        let permits =
+            (lacking * PERMITS_PER_BLOCK).min(self.cache.fetch_concurrency * PERMITS_PER_BLOCK);
+        match permits <= self.cache.fetches.available_permits() {
+            true => PeerStatus::Fetching,
+            false => PeerStatus::Busy,
+        }
+    }
+
     /// Bytes `range` of the object under `location` at the version of `size` bytes and entity tag
     /// `e_tag`, for another server that does not own them: through the cache, fetching from the
     /// store what it does not hold and filling it, as reads of this server's own ranges do. Fails
@@ -179,11 +227,8 @@ impl BlockCacheObjectStore {
                 "no block of this range is cached here",
             )));
         }
-        // A read of more slices than the cache serves at once takes all of its permits.
-        let slices = (range.end.div_ceil(SLICE_SIZE) - range.start / SLICE_SIZE)
-            .min((self.cache.fetch_concurrency * PERMITS_PER_BLOCK) as u64);
-        let Ok(serving) =
-            Arc::clone(&self.cache.peer_serving).try_acquire_many_owned(slices as u32)
+        let slices = serving_slices(&self.cache, &range);
+        let Ok(serving) = Arc::clone(&self.cache.peer_serving).try_acquire_many_owned(slices)
         else {
             PeerCounters::add(&self.cache.peer.refused, 1);
             return Err(cache_error(std::io::Error::other(

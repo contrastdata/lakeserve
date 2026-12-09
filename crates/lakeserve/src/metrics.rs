@@ -209,6 +209,11 @@ impl Metrics {
                 peers.failed,
             ),
             (
+                "lakeserve_block_cache_peer_read_declines_total",
+                "Reads from other workers' caches that the owner declined, as it could not serve them without waiting, and that went to object storage at once.",
+                peers.declined,
+            ),
+            (
                 "lakeserve_block_cache_peer_read_hedges_total",
                 "Reads from other workers' caches not answered within an object store request's time, which asked object storage as well.",
                 peers.hedged,
@@ -230,7 +235,7 @@ impl Metrics {
             ),
             (
                 "lakeserve_block_cache_peer_refused_total",
-                "Reads from other workers that the block cache refused while serving as many as it may.",
+                "Reads from other workers that the block cache declined: it could not serve them without waiting for its fetches, or serves as many as it may.",
                 peers.refused,
             ),
             (

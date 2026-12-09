@@ -417,11 +417,15 @@ mod block_read_tests {
 
     use super::*;
 
-    /// A worker's peer server over a block cache of `objects`, and where it is reached.
-    async fn owner(objects: Arc<InMemory>, dir: &tempfile::TempDir) -> (String, Arc<BlockCache>) {
+    /// A worker's peer server over a block cache of `objects`, on disk in `dir` or else in memory
+    /// only, and where it is reached.
+    async fn owner(
+        objects: Arc<InMemory>,
+        dir: Option<&tempfile::TempDir>,
+    ) -> (String, Arc<BlockCache>) {
         let config = BlockCacheConfig {
             disk: BlockCacheDiskConfig {
-                path: Some(dir.path().display().to_string()),
+                path: dir.map(|dir| dir.path().display().to_string()),
                 ..Default::default()
             },
             ..Default::default()
@@ -463,7 +467,7 @@ mod block_read_tests {
             .unwrap();
         let meta = objects.head(&path).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let (address, cache) = owner(Arc::clone(&objects), &dir).await;
+        let (address, cache) = owner(Arc::clone(&objects), Some(&dir)).await;
         let peers = Arc::new(Peers::new(Secret::new(&[7; 32]), Handle::current()));
         let blocks = PeerBlocks::new("a".into(), peers);
         blocks.learn(
@@ -520,5 +524,46 @@ mod block_read_tests {
         let refused = blocks.read(read("other", 0..10)).unwrap().await.unwrap();
         assert!(refused.bytes.await.is_err());
         assert!(blocks.read(read(&e_tag, 0..10)).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owner_that_cannot_serve_at_once_declines_and_is_asked_again() {
+        let objects = Arc::new(InMemory::new());
+        let path = Path::from("t/0.parquet");
+        objects
+            .put(&path, PutPayload::from(vec![7u8; 3 << 20]))
+            .await
+            .unwrap();
+        let meta = objects.head(&path).await.unwrap();
+        // Without a disk cache, the owner has no blocks to serve.
+        let (address, _cache) = owner(Arc::clone(&objects), None).await;
+        let peers = Arc::new(Peers::new(Secret::new(&[7; 32]), Handle::current()));
+        let blocks = PeerBlocks::new("a".into(), peers);
+        let worker = |id: &str, address: &str| Peer {
+            worker_id: id.into(),
+            address: address.into(),
+        };
+        blocks.learn(
+            &[worker("a", "127.0.0.1:1"), worker("b", &address)],
+            &[OwnedRange {
+                store: "memory://bucket/".into(),
+                location: path.to_string(),
+                start: 0,
+                end: meta.size,
+                owner: "b".into(),
+                placement: 0,
+            }],
+        );
+        let read = || PeerRead {
+            scope: Arc::from("memory://bucket"),
+            location: path.clone(),
+            size: meta.size,
+            e_tag: meta.e_tag.clone().unwrap(),
+            range: 0..(2 << 20),
+        };
+        for _ in 0..2 {
+            let declined = blocks.read(read()).unwrap().await;
+            assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerDeclined>()));
+        }
     }
 }

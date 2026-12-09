@@ -26,7 +26,7 @@ use tokio::sync::oneshot;
 
 use super::files::BlockFiles;
 use super::meta::Object;
-use super::peers::{self, PeerCounters, PeerRead, PeerReadError, PeerReply};
+use super::peers::{self, PeerCounters, PeerDeclined, PeerRead, PeerReadError, PeerReply};
 use super::prefetch::{Ahead, PrefetchScope};
 use super::store::cache_error;
 use super::{
@@ -355,6 +355,11 @@ impl BlockCacheObjectStore {
                     fetched.len()
                 );
                 PeerCounters::add(&counters.failed, 1);
+                None
+            }
+            // An owner that declines lets the read go to the store at once.
+            Err(e) if e.is::<PeerDeclined>() => {
+                PeerCounters::add(&counters.declined, 1);
                 None
             }
             Err(e) => {

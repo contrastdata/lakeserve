@@ -130,11 +130,12 @@ Object store counters count requests to remote (S3) stores.
 | `lakeserve_block_cache_peer_held_read_bytes_total` | counter | | Bytes of those reads. | Stable |
 | `lakeserve_block_cache_peer_held_read_micros_total` | counter | | Microseconds from asking for those reads to their last byte; with the reads and bytes, the latency and rate of reads from peers' caches. | Stable |
 | `lakeserve_block_cache_peer_read_failures_total` | counter | | Reads from other workers' caches that failed, or returned other bytes than asked, and went to object storage. | Stable |
+| `lakeserve_block_cache_peer_read_declines_total` | counter | | Reads from other workers' caches that the owner declined, as it could not serve them without waiting, and that went to object storage at once. | Stable |
 | `lakeserve_block_cache_peer_read_hedges_total` | counter | | Reads from other workers' caches not answered within an object store request's time, which then asked object storage as well. | Stable |
 | `lakeserve_block_cache_peer_read_store_wins_total` | counter | | Of those, reads that object storage answered first. | Stable |
 | `lakeserve_block_cache_peer_served_total` | counter | | Reads of blocks this worker owns served to other workers. | Stable |
 | `lakeserve_block_cache_peer_served_bytes_total` | counter | | Bytes served to other workers. | Stable |
-| `lakeserve_block_cache_peer_refused_total` | counter | | Reads from other workers refused while serving as many as the cache may at once. | Stable |
+| `lakeserve_block_cache_peer_refused_total` | counter | | Reads from other workers that the cache declined: it could not serve them without waiting for its fetches, or serves as many as it may at once. | Stable |
 | `lakeserve_block_cache_read_buffer_bytes` | gauge | | Bytes held by ranged reads until their readers release them. | Stable |
 | `lakeserve_block_cache_prefetch_held_bytes` | gauge | | Bytes of prefetched blocks kept in memory for their first reads. | Stable |
 

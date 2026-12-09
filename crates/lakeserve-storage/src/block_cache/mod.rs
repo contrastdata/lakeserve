@@ -98,7 +98,10 @@ use lakeserve_memory::{QueryMemory, ScanGate};
 use meta::{Object, encode_meta};
 use moka::ops::compute::Op;
 use object_store::{ObjectMeta, ObjectStore};
-pub use peers::{PeerAnswer, PeerRead, PeerReadError, PeerReadStats, PeerReads, PeerReply};
+pub use peers::{
+    PeerAnswer, PeerDeclined, PeerRead, PeerReadError, PeerReadStats, PeerReads, PeerReply,
+    PeerStatus,
+};
 pub(crate) use prefetch::PrefetchScope;
 use read_room::{HeldRead, ReadRoom};
 use serde::de::Error as _;
@@ -639,6 +642,11 @@ impl BlockCache {
     /// What reads from peers, and the serving of theirs, did since the cache started.
     pub fn peer_read_stats(&self) -> PeerReadStats {
         self.peer.stats()
+    }
+
+    /// Counts a peer's read that this cache declined, as [`PeerStatus::Busy`].
+    pub fn count_refused(&self) {
+        peers::PeerCounters::add(&self.peer.refused, 1);
     }
 
     /// The store at `url` (its scheme and authority) whose reads this cache serves, if one is.

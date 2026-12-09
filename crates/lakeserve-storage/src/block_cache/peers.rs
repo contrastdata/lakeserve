@@ -13,7 +13,10 @@
 //! when no peer is known to own the block, the owner fails or answers with other bytes than
 //! asked, or answers later than the store would. A slow owner then costs a request to the store,
 //! made alongside the one to the owner (a hedged request; Dean and Barroso, "The Tail at Scale",
-//! 2013), not a wait. Footers, page indexes and other small reads stay in each server's own cache:
+//! 2013), not a wait. An owner that would make a read wait, because it neither holds the bytes nor
+//! has room to fetch them at once, declines it, and the reader fetches the bytes itself without
+//! waiting, as a sibling cache answers a miss (the Internet Cache Protocol, RFC 2186; Wessels and
+//! Claffy, 1998). Footers, page indexes and other small reads stay in each server's own cache:
 //! every server reads them.
 
 use std::fmt;
@@ -42,6 +45,28 @@ pub struct PeerRead {
     /// The bytes to read, within the object.
     pub range: Range<u64>,
 }
+
+/// How an owner answers a read of blocks at once: with the bytes its cache holds, by fetching
+/// them from the store at once, or by declining it, when it could do neither without waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerStatus {
+    Held,
+    Fetching,
+    Busy,
+}
+
+/// The error of a read that its owner declined: the reader fetches the bytes itself, at once, and
+/// keeps asking the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerDeclined;
+
+impl fmt::Display for PeerDeclined {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the owner could not serve the read without waiting")
+    }
+}
+
+impl std::error::Error for PeerDeclined {}
 
 /// A peer's first answer to a read: whether its cache holds the bytes, or fetches them from the
 /// store first, and then the bytes.
@@ -130,6 +155,8 @@ pub(super) struct PeerCounters {
     pub(super) admitted_bytes: AtomicU64,
     /// Reads that failed, or returned other bytes than asked, and went to the store.
     pub(super) failed: AtomicU64,
+    /// Reads their owner declined, which went to the store at once.
+    pub(super) declined: AtomicU64,
     /// Reads that a peer had not answered within a store request's time, and that asked the
     /// store as well.
     pub(super) hedged: AtomicU64,
@@ -138,7 +165,8 @@ pub(super) struct PeerCounters {
     /// Reads served to peers, and their bytes.
     pub(super) served: AtomicU64,
     pub(super) served_bytes: AtomicU64,
-    /// Peers' reads refused while serving as many as it may.
+    /// Peers' reads declined: those it could serve only after the reads it serves, or fetches,
+    /// make room.
     pub(super) refused: AtomicU64,
     /// Reads of blocks their peer held, answered in time: their bytes, and the microseconds from
     /// asking to the last byte.
@@ -160,6 +188,7 @@ pub struct PeerReadStats {
     pub read_bytes: u64,
     pub admitted_bytes: u64,
     pub failed: u64,
+    pub declined: u64,
     pub hedged: u64,
     pub store_won: u64,
     pub served: u64,
@@ -178,6 +207,7 @@ impl PeerCounters {
             read_bytes: get(&self.read_bytes),
             admitted_bytes: get(&self.admitted_bytes),
             failed: get(&self.failed),
+            declined: get(&self.declined),
             hedged: get(&self.hedged),
             store_won: get(&self.store_won),
             served: get(&self.served),

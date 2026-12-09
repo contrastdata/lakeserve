@@ -23,7 +23,8 @@ use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_mesh::proto::{BlockRead, ErrorMessage, OwnedRange, Peer};
 use lakeserve_mesh::{Frame, FrameKind, StreamSender};
 use lakeserve_storage::{
-    BlockCache, BlockCacheObjectStore, PeerAnswer, PeerRead, PeerReadError, PeerReads, PeerReply,
+    BlockCache, BlockCacheObjectStore, PeerAnswer, PeerDeclined, PeerRead, PeerReadError,
+    PeerReads, PeerReply, PeerStatus,
 };
 use object_store::path::Path;
 use prost::Message;
@@ -251,7 +252,11 @@ impl Inner {
         ))
         .await?;
         let held = match stream.next().await {
-            Some(status) => status?.first() == Some(&HELD),
+            Some(status) => match status?.first() {
+                Some(&HELD) => true,
+                Some(&FETCHING) => false,
+                _ => return Err(Box::new(PeerDeclined)),
+            },
             None => return Err(format!("worker {owner} answered nothing").into()),
         };
         let bytes = async move {
@@ -312,8 +317,11 @@ impl PeerReads for PeerBlocks {
                             bytes: bytes.boxed(),
                         })
                     }
+                    // An owner that declines is asked again: it was busy, not failing.
                     Err(e) => {
-                        inner.answered(&owner, false);
+                        if !e.is::<PeerDeclined>() {
+                            inner.answered(&owner, false);
+                        }
                         Err(e)
                     }
                 }
@@ -336,10 +344,11 @@ impl Drop for Outcome {
     }
 }
 
-/// The first message of an owner's answer to a read of blocks: that it holds them, or fetches them
-/// first.
+/// The first message of an owner's answer to a read of blocks: that it holds them, fetches them
+/// first, or declines the read, which then ends.
 const HELD: u8 = 1;
 const FETCHING: u8 = 0;
+const BUSY: u8 = 2;
 
 /// What serves peers' reads of the blocks of ranges this worker owns: its block cache, over the
 /// stores of its runtime, on the runtime its tasks run on.
@@ -397,11 +406,18 @@ impl BlockServer {
             }
         };
         let range = read.start..read.end;
-        let held =
-            store.cached_bytes(&location, std::slice::from_ref(&range)) == read.end - read.start;
-        let status = Bytes::from_static(if held { &[HELD] } else { &[FETCHING] });
-        let sent = match stream.send(status).await {
+        let status = store.peer_status(&location, &range);
+        let byte = match status {
+            PeerStatus::Held => HELD,
+            PeerStatus::Fetching => FETCHING,
+            PeerStatus::Busy => BUSY,
+        };
+        let sent = match stream.send(Bytes::copy_from_slice(&[byte])).await {
             Err(e) => Err(e),
+            Ok(()) if status == PeerStatus::Busy => {
+                self.cache.count_refused();
+                stream.finish().await
+            }
             Ok(()) => match store
                 .read_for_peer(&location, read.size, &read.e_tag, range)
                 .await

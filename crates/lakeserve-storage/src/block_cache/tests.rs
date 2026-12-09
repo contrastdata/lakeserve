@@ -110,7 +110,7 @@ async fn flush() {
 /// has written each block waiting to be written, or given up on it: a fetch that ends leaves the
 /// blocks being fetched only after it hands its bytes to its readers, and a read in between
 /// takes them.
-async fn settled(store: &TestStore) {
+async fn settled(store: &BlockCacheObjectStore) {
     loop {
         flush().await;
         let fetching = !store
@@ -119,7 +119,8 @@ async fn settled(store: &TestStore) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty();
-        if !fetching && store.files().queued_bytes() == 0 {
+        let files = store.cache.files.as_ref().unwrap();
+        if !fetching && files.queued_bytes() == 0 {
             return;
         }
     }
@@ -3452,8 +3453,13 @@ impl PeerReads for TestPeer {
         let (owner, answer) = (self.owner.clone(), self.answer);
         Some(
             async move {
-                let held = owner.cached_bytes(&read.location, std::slice::from_ref(&read.range))
-                    == read.range.end - read.range.start;
+                let held = match owner.peer_status(&read.location, &read.range) {
+                    super::PeerStatus::Held => true,
+                    super::PeerStatus::Fetching => false,
+                    super::PeerStatus::Busy => {
+                        return Err(Box::new(super::PeerDeclined) as super::PeerReadError);
+                    }
+                };
                 let bytes = async move {
                     if answer == PeerAnswer::Slow {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -3579,6 +3585,80 @@ fn a_peer_slower_than_the_store_is_raced_by_it() {
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         let stats = store.cache.peer_read_stats();
         assert_eq!((stats.hedged, stats.store_won), (2, 2));
+    })
+}
+
+#[test]
+fn an_owner_without_room_to_fetch_declines_and_the_read_goes_to_the_store_at_once() {
+    run(async {
+        let size = 2 * BLOCK_SIZE as usize;
+        let (store, data, peer, owner_requests, _dir) =
+            store_with_peer(size, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        store.learn().await;
+        // The owner fetches as much as it may.
+        let owner = &peer.owner.cache;
+        let busy = owner
+            .fetches
+            .acquire_many(owner.fetches.available_permits() as u32)
+            .await
+            .unwrap();
+        let before = gets(&store.counters);
+        let started = std::time::Instant::now();
+        let bytes = store.get_range(&path, 0..2 * BLOCK_SIZE).await.unwrap();
+        assert_eq!(&bytes[..], &data[..]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let stats = store.cache.peer_read_stats();
+        let reads = peer.reads.load(Ordering::Relaxed);
+        assert!(reads >= 1);
+        assert_eq!((stats.declined, stats.failed, stats.hedged), (reads, 0, 0));
+        // This cache fetched the blocks itself, and the owner nothing.
+        assert_eq!(gets(&store.counters), before + reads);
+        assert_eq!(gets(&owner_requests), 0);
+        drop(busy);
+        settled(&store).await;
+        assert!(store.block_file(0).is_some());
+    })
+}
+
+#[test]
+fn an_owner_tells_whether_it_holds_fetches_or_declines_a_read() {
+    run(async {
+        let size = 3 * BLOCK_SIZE as usize;
+        let (store, _, peer, _, _dir) = store_with_peer(size, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        let owner = &peer.owner;
+        let first = 0..BLOCK_SIZE;
+        assert_eq!(
+            owner.peer_status(&path, &first),
+            super::PeerStatus::Fetching
+        );
+        owner.get_range(&path, first.clone()).await.unwrap();
+        settled(owner).await;
+        assert_eq!(owner.peer_status(&path, &first), super::PeerStatus::Held);
+        assert_eq!(
+            owner.peer_status(&path, &(10..100)),
+            super::PeerStatus::Held
+        );
+        // Of blocks it lacks, with no room to fetch them, or as many peers' reads as it may.
+        let rest = BLOCK_SIZE..3 * BLOCK_SIZE;
+        assert_eq!(owner.peer_status(&path, &rest), super::PeerStatus::Fetching);
+        let fetches = &owner.cache.fetches;
+        let busy = fetches
+            .acquire_many(fetches.available_permits() as u32)
+            .await
+            .unwrap();
+        assert_eq!(owner.peer_status(&path, &rest), super::PeerStatus::Busy);
+        assert_eq!(owner.peer_status(&path, &first), super::PeerStatus::Held);
+        drop(busy);
+        let serving = &owner.cache.peer_serving;
+        let all = serving
+            .acquire_many(serving.available_permits() as u32)
+            .await
+            .unwrap();
+        assert_eq!(owner.peer_status(&path, &first), super::PeerStatus::Busy);
+        drop(all);
+        drop(store);
     })
 }
 
