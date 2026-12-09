@@ -253,7 +253,13 @@ impl DistributedJobRunner {
                 .distributed
                 .rerun_stall_timeout_secs,
         );
-        let priority = QueryPriority::of(&plan, self.background.scan_bytes_threshold);
+        // A session that runs the server's own work, such as table maintenance, asks for the
+        // background whatever its plans read.
+        let priority = if QueryPolicy::of(ctx.state_ref().read().config()).background {
+            QueryPriority::Background
+        } else {
+            QueryPriority::of(&plan, self.background.scan_bytes_threshold)
+        };
         // The memory first, holding nothing else meanwhile: a query that waits for memory keeps
         // no background query's slot, nor a rerun's exclusive hold waiting.
         let mut admitted = self
