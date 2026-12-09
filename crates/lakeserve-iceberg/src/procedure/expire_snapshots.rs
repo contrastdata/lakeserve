@@ -32,6 +32,7 @@ use super::reachable::{
 };
 use super::snapshot::{PreparedSnapshotOperation, commit_prepared_operation};
 use super::table::load_current_metadata;
+use crate::operations::commit_retry::commit_turn;
 use crate::operations::statistics_file::{
     BASE_SNAPSHOT_ID, THETA_SKETCH_BLOB, UNREFLECTED_ROWS, file_base_snapshot_id,
     file_unreflected_rows, listed_column_groups, statistics_entry,
@@ -559,6 +560,7 @@ async fn execute_expire(
         return Ok((0, vec![]));
     }
     let expired_count = expired.len();
+    let _turn = commit_turn(ctx.session_config(), table_url.as_str()).await;
     // From here on the snapshots are gone from the table. Whatever goes wrong only leaves
     // files behind, so it is logged and the call reports what it did delete.
     let current = load_current_metadata(ctx, table_url, table_properties, lakehouse_table).await;
@@ -581,6 +583,8 @@ async fn execute_expire(
         .object_store_registry
         .get_store(table_url)
         .map_err(crate::utils::external_error)?;
+    #[cfg(test)]
+    tests::pause_before_delete(ctx).await;
     // Content files go first and manifest lists last, so that if the deletion stops halfway,
     // the files it leaves can still be found from the manifest lists that earlier metadata
     // versions name, as `DROP TABLE ... PURGE` finds them.

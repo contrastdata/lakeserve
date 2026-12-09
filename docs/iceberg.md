@@ -476,10 +476,15 @@ The procedure commits the new metadata first, and deletes files only after that:
 - It deletes data files, position and equality delete files, deletion vector files, manifests,
   manifest lists and statistics files that no remaining snapshot reaches. A file that an expired
   snapshot shares with a remaining snapshot, branch or tag stays.
-- It decides what to delete from the table's metadata as it is after the commit, so a snapshot
-  that another writer committed in between keeps its files. As in Iceberg's Spark procedure,
-  the reachability scan and the object deletes are not atomic. Do not reimport an expired
-  file path (for example with Spark's `add_files`) while expiry is running.
+- It takes the table's commit turn, reloads metadata, and holds the turn through the last
+  delete. A snapshot committed since expiry keeps its files; writers sharing the server's
+  turn cannot commit between that read and a delete. Other processes do not share the turn.
+  Write new files at fresh paths: Iceberg [discourages but does not forbid adding deleted
+  files back](https://iceberg.apache.org/spec/#deleting-files). Reimporting a path with
+  another engine is not atomic with object deletion. Disable GC before sharing files or
+  reimporting old paths. This includes catalog aliases: set `gc.enabled=false` on **every**
+  table that shares the files, including the source. A catalog entry registered over existing
+  metadata does not copy or independently own its files.
 - It reads the manifest list of every remaining snapshot, and the manifests that only expired
   snapshots named. If those manifests name files, it reads every remaining manifest too.
 - If it cannot read what the remaining snapshots reach, or the server stops between the commit

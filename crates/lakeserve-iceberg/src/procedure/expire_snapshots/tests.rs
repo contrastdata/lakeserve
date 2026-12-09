@@ -6,6 +6,19 @@
 
 use super::*;
 
+#[derive(Debug, Default)]
+struct DeletionPause {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+pub(super) async fn pause_before_delete(ctx: &TaskContext) {
+    if let Some(pause) = ctx.session_config().get_extension::<DeletionPause>() {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
 /// A call at time 1000 that expires what is older than time 500.
 fn call() -> ExpireSnapshots {
     ExpireSnapshots {
@@ -609,6 +622,75 @@ pub(in crate::procedure) mod files {
                 (bucket(&manifest_list(1)), FileKind::ManifestList),
                 (bucket(&statistics("one")), FileKind::Statistics),
             ])
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_cannot_delete_a_file_reintroduced_after_the_reachability_read() {
+        use futures::FutureExt;
+
+        use crate::operations::commit_retry::{CommitTurns, commit_turn};
+
+        let (table, base) = two_snapshots().await;
+        let path = data("first");
+        table.put(&path, vec![1]).await;
+        let version = |n| format!("{TABLE}/metadata/v{n}.metadata.json");
+        table
+            .put(&version(1), serde_json::to_vec(&base).expect("base"))
+            .await;
+        let again = table
+            .manifest("again", &[(DataContentType::Data, path.clone())])
+            .await;
+        table.snapshot(3, &[&again]).await;
+        let pause = Arc::new(super::DeletionPause::default());
+        let config = table
+            .ctx
+            .session_config()
+            .clone()
+            .with_extension(Arc::new(CommitTurns::default()))
+            .with_extension(Arc::clone(&pause));
+        let ctx = TaskContext::default()
+            .with_runtime(table.ctx.runtime_env())
+            .with_session_config(config);
+        let call = super::call();
+        let expire = super::execute_expire(&ctx, &table.url, &[], None, &call);
+        let writer = async {
+            pause.reached.notified().await;
+            let turn = commit_turn(ctx.session_config(), table.url.as_str());
+            tokio::pin!(turn);
+            let _turn = match turn.as_mut().now_or_never() {
+                Some(guard) => guard,
+                None => {
+                    pause.resume.notify_one();
+                    turn.await
+                }
+            }
+            .expect("writer's commit turn");
+            let path = "t/data/first.parquet".into();
+            let published = if table.store.head(&path).await.is_ok() {
+                table
+                    .put(
+                        &version(3),
+                        serde_json::to_vec(&with_snapshots(&[2, 3])).expect("reintroduced"),
+                    )
+                    .await;
+                true
+            } else {
+                false
+            };
+            pause.resume.notify_one();
+            published
+        };
+        let (expired, published) = tokio::join!(expire, writer);
+        assert_eq!(expired.expect("expiry").0, 1);
+        assert!(
+            !published
+                || table
+                    .store
+                    .head(&"t/data/first.parquet".into())
+                    .await
+                    .is_ok(),
+            "expiry deleted data from snapshot 3"
         );
     }
 
