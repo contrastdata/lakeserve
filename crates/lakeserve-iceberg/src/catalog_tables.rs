@@ -19,9 +19,6 @@ use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table};
 use crate::table::Table;
 use crate::utils::external_error;
 
-/// The deepest database that [`list_iceberg_tables`] looks into.
-const MAX_DATABASE_DEPTH: usize = 8;
-
 /// An Iceberg table that a listing of its catalog found.
 #[derive(Debug, Clone)]
 pub struct ListedTable {
@@ -46,7 +43,7 @@ pub async fn list_iceberg_tables(ctx: &SessionContext, catalog: &str) -> Result<
         for database in listed {
             let mut name = vec![catalog.to_string()];
             name.extend(database.database);
-            if name.len() > MAX_DATABASE_DEPTH + 1 || !seen.insert(name.clone()) {
+            if !seen.insert(name.clone()) {
                 continue;
             }
             pending.push(name.clone());

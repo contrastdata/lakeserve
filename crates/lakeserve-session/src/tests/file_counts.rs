@@ -67,6 +67,30 @@ async fn snapshot_ids(tables: &Tables) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
+async fn discovery_includes_deep_namespaces() -> Result<()> {
+    let tables = local().await?;
+    let namespace = "a.b.c.d.e.f.g.h.i";
+    let mut prefix = String::from("spark_catalog");
+    for part in namespace.split('.') {
+        prefix.push('.');
+        prefix.push_str(part);
+        tables.sql(&format!("CREATE DATABASE {prefix}")).await?;
+    }
+    tables
+        .sql(&format!("CREATE TABLE {prefix}.t (id INT) USING iceberg"))
+        .await?;
+    let listed =
+        lakeserve_iceberg::catalog_tables::list_iceberg_tables(&tables.session, "spark_catalog")
+            .await?;
+    assert!(
+        listed
+            .iter()
+            .any(|table| table.name.join(".") == format!("{prefix}.t"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unchanged_metadata_reuses_cached_files() -> Result<()> {
     let tables = local().await?;
     tables.sql("CREATE TABLE t (id INT) USING iceberg").await?;
