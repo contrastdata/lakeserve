@@ -82,8 +82,13 @@ Snapshot expiry collects files named by expired snapshots, not all past versions
 metadata. A superseded Puffin no longer listed by any snapshot is a candidate for
 `remove_orphan_files` after its `older_than` cutoff, subject to the catalog's deletion policy.
 
-A first `CREATE TABLE` can be killed after writing its initial metadata JSON but before
-the catalog records the table. A successful retry at the same location puts that file
+A standalone `CREATE TABLE` that has to upload metadata before registering the table
+writes it under `metadata/lakeserve-create/`. The catalog uses the exact file URI;
+schema-less registration by directory only considers immediate children of `metadata/`,
+so it cannot adopt another creator's pending file.
+
+A first `CREATE TABLE` can be killed after writing that JSON but before the catalog
+records the table. A successful retry at the same location puts that file
 within the table's orphan sweep: it can be reclaimed after the age cutoff under the
 [usual catalog deletion policy](iceberg.md#remove_orphan_files). CREATE itself doesn't
 delete old metadata just because a table name is absent; another table could use the
