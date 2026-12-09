@@ -89,8 +89,9 @@ owner are recorded as readers of the range. Footers and page indexes stay in eac
 An owner that would make a read wait, because it neither holds the bytes nor can start fetching
 them at once, or because it serves as many peers' reads as it may, declines it, and the worker
 fetches the bytes from object storage itself without waiting. Otherwise a read is due as soon as
-an object storage request would bring the bytes, or in twice that time when the owner must fetch
-them first. Past that, the worker asks object storage as well and takes whichever answers first.
+a typical object storage request (at the median latency measured lately) would bring the bytes,
+or, when the owner must fetch them first, as soon as all but the slowest twentieth of such
+requests would. Past that, the worker asks object storage as well and takes whichever answers first.
 An owner that fails, or loses such a race, is left alone for a while. With peer reads, the cost
 of running small work on a worker that does not hold its ranges is that of reading them from their
 owners, so a busy owner hands work to an idle worker more readily, and the owner pays for serving

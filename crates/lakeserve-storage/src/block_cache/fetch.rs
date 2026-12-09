@@ -369,15 +369,18 @@ impl BlockCacheObjectStore {
             }
         };
         let begun = tokio::time::Instant::now();
-        let first_byte = self.cache.io.first_byte();
-        let store_time = peers::store_time(first_byte, bytes);
-        // The owner is due to answer as the store would: what it holds as soon as a request to
-        // the store would bring it, and what it fetches first in two such requests' time.
+        // The owner is due to answer as the store would: what it holds as soon as a typical
+        // request to the store (the median) would bring it, and what it fetches first as soon as
+        // all but the slowest twentieth of such requests would, as a request is hedged past the
+        // 95th percentile of its kind's latency (Dean and Barroso).
+        let median = self.cache.io.first_byte_quantile(0.5);
+        let store_time = peers::store_time(median, bytes);
+        let slow_store_time = peers::store_time(self.cache.io.first_byte_quantile(0.95), bytes);
         let (mut body, wait, held) =
-            match tokio::time::timeout(peers::store_first_byte(first_byte), &mut read).await {
+            match tokio::time::timeout(peers::store_first_byte(median), &mut read).await {
                 Ok(Ok(answer)) => match answer.held {
                     true => (answer.bytes, store_time, true),
-                    false => (answer.bytes, 2 * store_time, false),
+                    false => (answer.bytes, slow_store_time, false),
                 },
                 Ok(Err(e)) => return answered(Err(e)),
                 Err(_) => {
