@@ -28,7 +28,7 @@ use datafusion::execution::memory_pool::{
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SessionStateBuilder, TaskContext};
 use lakeserve_common_datafusion::session::policy::{Grant, QueryPolicy};
-use lakeserve_memory::{MemoryExceeded, QueryMemory};
+use lakeserve_memory::{MemoryExceeded, QueryMemory, Work};
 use log::{info, warn};
 
 pub mod grants;
@@ -1070,9 +1070,17 @@ pub fn cancelled(e: MemoryExceeded) -> DataFusionError {
 
 /// The task context of one query of the session `state` builds, which counts what the query holds
 /// in a [`QueryMemory`] of its own: with a memory pool of its own within the server's too, if the
-/// session runs in a server's pool, which holds the grant of the session's [`QueryPolicy`].
+/// session runs in a server's pool, which holds the grant of the session's [`QueryPolicy`]. A
+/// session whose configuration holds a [`Work`] runs its queries as queries of that work.
 pub fn query_task_context(mut state: SessionStateBuilder) -> Result<Arc<TaskContext>> {
-    let memory = QueryMemory::new();
+    let memory = match state
+        .config()
+        .as_ref()
+        .and_then(|c| c.get_extension::<Work>())
+    {
+        Some(work) => work.query(),
+        None => QueryMemory::new(),
+    };
     let policy = state
         .config()
         .as_ref()

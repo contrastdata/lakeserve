@@ -19,7 +19,13 @@ lakeserve-data-source = { path = "../lakeserve-data-source" }
 lakeserve-plan = { path = "../lakeserve-plan" }
 lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 lakeserve-session = { path = "../lakeserve-session" }
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-execution = { path = "../lakeserve-execution" }
 lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-ingest = { path = "../lakeserve-ingest" }
+lakeserve-maintenance = { path = "../lakeserve-maintenance" }
+flate2 = { workspace = true }
+url = { workspace = true }
 lakeserve-maintenance-service = { path = "../lakeserve-maintenance-service" }
 
 thiserror = { workspace = true }
@@ -56,8 +62,6 @@ hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["server", "tokio"] }
 
 [dev-dependencies]
-lakeserve-execution = { path = "../lakeserve-execution" }
-lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 parquet = { workspace = true }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 lakeserve-source = { path = "../lakeserve-source" }

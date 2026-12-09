@@ -90,6 +90,19 @@ Present when `admission.cpu_slots.mode` is not `off` (on by default).
 | `lakeserve_cpu_slots_waiting_tasks` | gauge | | Tasks waiting for a CPU slot at the last division. | Experimental |
 | `lakeserve_cpu_slots_contended` | gauge | | `1` if the last division limited a query, else `0`. | Experimental |
 
+### Inserts
+
+Present on a server that buffers inserts (see [inserting rows](ingest.md)).
+
+| Metric | Type | Labels | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve_insert_statements_total` | counter | | Inserts whose rows were buffered to be committed together. | Experimental |
+| `lakeserve_insert_rows_total` | counter | | Rows of those inserts. | Experimental |
+| `lakeserve_insert_commits_total` | counter | `outcome`: `committed`, `failed` | Commits of buffered inserts. | Experimental |
+| `lakeserve_insert_refused_total` | counter | | Inserts refused with a retryable error, as the buffer or the table's backlog of small files was full. | Experimental |
+| `lakeserve_insert_buffered_bytes` | gauge | | Bytes of inserted rows waiting for their commit. | Experimental |
+| `lakeserve_insert_tables` | gauge | | Tables whose inserts the server buffers. | Experimental |
+
 ### Object storage and block cache
 
 Object store counters count requests to remote (S3) stores.

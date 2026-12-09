@@ -8,6 +8,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `INSERT ... VALUES` into an Iceberg table, and inserts of a Spark Connect client's local
+  relation, are buffered by the server and committed with the other inserts into the same table
+  that arrive within `insert.interval_ms` (500 ms), as one snapshot. Each statement is still
+  answered only once its rows are committed, with its own row count, and fails alone if its own
+  rows do not fit the table. A burst of small inserts makes few snapshots and files instead of one
+  per statement; a lone insert after another into the same table may wait up to the interval.
+  Turn it off per session with `SET lakeserve.async_insert = false`. See
+  [inserting rows](docs/ingest.md).
 - Every query, interactive as well as background, waits for the memory its plan needs before it
   starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
   workers alike. Most interactive plans need little and start at once. With
@@ -99,6 +107,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `POST /v1/ingest?table=<name>` (Experimental) appends newline-delimited JSON or an Arrow IPC
+  stream, optionally gzip-compressed, to an Iceberg table through the insert buffer, and answers
+  the rows and the snapshot that holds them. Inserts into tables with
+  `lakeserve.maintenance.enabled = true` slow down and then are refused with `Retry-After` while
+  a partition's small files outrun maintenance. New settings `insert.interval_ms`,
+  `insert.commit_size` and `insert.buffer_size`, and `lakeserve_insert_*` metrics. See
+  [inserting rows](docs/ingest.md).
 - Background table maintenance (Experimental). A coordinator with `maintenance.enabled` maintains
   the Iceberg tables that set `lakeserve.maintenance.enabled`: it merges their small data files,
   partition by partition, with a merge selector after ClickHouse's that bounds how often a byte

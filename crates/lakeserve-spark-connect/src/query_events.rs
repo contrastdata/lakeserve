@@ -5,11 +5,12 @@
 //! not contend on the logger; one that failed or was cancelled, at `info`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use lakeserve_common_datafusion::session::activity::RunningOperation;
 use log::{debug, info};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 /// A server's queries by how they ended, and the time they took in all.
 #[derive(Debug, Default)]
@@ -126,9 +127,13 @@ pub(crate) struct Execution {
     counters: Arc<QueryCounters>,
     /// Started when the first response stream attaches.
     event: OnceLock<QueryEvent>,
-    _admitted: Box<dyn Send + Sync>,
+    /// The place admission gave the request, which it holds until it ends or waits on work
+    /// that holds a place of its own, as a buffered insert waits for its commit.
+    admitted: Mutex<Option<Box<dyn Send + Sync>>>,
     /// Keeps the session from being closed as idle while the execution lasts.
     _operation: Option<RunningOperation>,
+    /// Counts the execution among those a stopping server lets finish.
+    _tracked: Option<TaskTrackerToken>,
 }
 
 impl Execution {
@@ -143,9 +148,27 @@ impl Execution {
             operation_id,
             counters,
             event: OnceLock::new(),
-            _admitted: admitted,
+            admitted: Mutex::new(Some(admitted)),
             _operation: None,
+            _tracked: None,
         }
+    }
+
+    /// The execution, counted among those a stopping server lets finish while `token` lives.
+    pub(crate) fn with_token(mut self, token: TaskTrackerToken) -> Self {
+        self._tracked = Some(token);
+        self
+    }
+
+    /// Gives back the place admission gave the request, while it waits for work that holds a
+    /// place of its own.
+    pub(crate) fn release_admission(&self) {
+        let admitted = self
+            .admitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(admitted);
     }
 
     /// The execution, counted as `operation` of its session while it lasts.

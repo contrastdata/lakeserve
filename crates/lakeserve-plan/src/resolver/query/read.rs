@@ -862,7 +862,7 @@ impl PlanResolver<'_> {
         )
     }
 
-    pub(super) fn resolve_table_provider_with_rename(
+    pub(in crate::resolver) fn resolve_table_provider_with_rename(
         &self,
         table_provider: Arc<dyn TableProvider>,
         table_reference: impl Into<TableReference>,
