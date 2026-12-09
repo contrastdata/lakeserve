@@ -515,8 +515,9 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_a_detached_catalog_attempt_only_reclaims_before_its_send() {
-        use crate::publication;
         use tokio::sync::oneshot;
+
+        use crate::publication;
 
         for (tracked, sent, rejected) in [
             (false, false, false),
