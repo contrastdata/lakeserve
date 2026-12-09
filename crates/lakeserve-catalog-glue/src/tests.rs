@@ -175,6 +175,165 @@ async fn publish_deadline_rejects_registration_without_sending_create_table() {
 }
 
 #[tokio::test]
+async fn staged_create_if_not_exists_uses_the_attempt_outcome_not_the_current_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (location, first, advanced) = table_files(&dir);
+    for (already_visible, lost_answer) in [(true, false), (false, false), (false, true)] {
+        if lost_answer {
+            let mut head: serde_json::Value =
+                serde_json::from_str(&metadata_json(&location, "Grp")).unwrap();
+            head["metadata-log"] =
+                serde_json::json!([{ "timestamp-ms": 1, "metadata-file": first }]);
+            std::fs::write(
+                dir.path().join("t/metadata/00001-b.metadata.json"),
+                head.to_string(),
+            )
+            .unwrap();
+        }
+        let server = MockServer::start().await;
+        if !already_visible {
+            Mock::given(target("GetTable"))
+                .respond_with(glue_error("EntityNotFoundException"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&advanced, "2")))
+            .mount(&server)
+            .await;
+        Mock::given(target("CreateTable"))
+            .respond_with(if lost_answer {
+                ResponseTemplate::new(503)
+            } else {
+                glue_error("AlreadyExistsException")
+            })
+            .expect(u64::from(!already_visible))
+            .mount(&server)
+            .await;
+        let mut options = create_options();
+        options
+            .properties
+            .push(("metadata_location".into(), first.clone()));
+        options.mode = lakeserve_common::spec::CreateTableMode::CreateIfNotExists;
+        options.is_write_precondition = false;
+        options.publish_deadline = Some(PublishDeadline::start());
+        let mut submitted = false;
+        let status = lakeserve_catalog::publication::track(
+            &mut submitted,
+            provider(&server).create_table(&db(), "t", options),
+        )
+        .await
+        .unwrap();
+        let TableKind::Table { properties, .. } = status.kind else {
+            panic!("expected table");
+        };
+        assert!(properties.contains(&("metadata_location".into(), advanced.clone())));
+        assert_eq!(submitted, lost_answer);
+    }
+}
+
+#[tokio::test]
+async fn staged_create_clears_only_a_definite_glue_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    for (reply, unknown) in [
+        (glue_error("AccessDeniedException"), false),
+        (ResponseTemplate::new(503), true),
+        (
+            ResponseTemplate::new(200).set_body_raw("{", "application/json"),
+            true,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(target("CreateTable"))
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("GetTable"))
+            .respond_with(glue_error("AccessDeniedException"))
+            .expect(u64::from(unknown))
+            .mount(&server)
+            .await;
+        let mut options = create_options();
+        options
+            .properties
+            .push(("metadata_location".into(), first.clone()));
+        options.is_write_precondition = false;
+        options.publish_deadline = Some(PublishDeadline::start());
+        let mut submitted = false;
+        let error = lakeserve_catalog::publication::track(
+            &mut submitted,
+            provider(&server).create_table(&db(), "t", options),
+        )
+        .await
+        .unwrap_err();
+        if unknown {
+            assert!(
+                matches!(error, CatalogError::CommitStateUnknown(_)),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, CatalogError::Forbidden(_)), "{error}");
+        }
+        assert_eq!(submitted, unknown);
+    }
+}
+
+#[tokio::test]
+async fn staged_alter_clears_a_denied_update_but_not_a_denied_outcome_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, previous, new) = table_files(&dir);
+    for unknown in [false, true] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&previous, "1")))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("GetTable"))
+            .respond_with(glue_error("AccessDeniedException"))
+            .expect(u64::from(unknown))
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(if unknown {
+                ResponseTemplate::new(503)
+            } else {
+                glue_error("AccessDeniedException")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = AlterTableOptions::PublishMetadataLocation {
+            properties: vec![
+                ("metadata_location".into(), new.clone()),
+                ("previous_metadata_location".into(), previous.clone()),
+            ],
+            publish_deadline: PublishDeadline::start(),
+        };
+        let mut submitted = false;
+        let error = lakeserve_catalog::publication::track(
+            &mut submitted,
+            provider(&server).alter_table(&db(), "t", options),
+        )
+        .await
+        .unwrap_err();
+        if unknown {
+            assert!(
+                matches!(error, CatalogError::CommitStateUnknown(_)),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, CatalogError::Forbidden(_)), "{error}");
+        }
+        assert_eq!(submitted, unknown);
+    }
+}
+
+#[tokio::test]
 async fn publish_deadline_after_a_swap_attempt_blocks_throttle_retries_but_not_outcome_checks() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let dir = tempfile::tempdir().unwrap();

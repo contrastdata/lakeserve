@@ -1509,6 +1509,19 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 options.format
             )));
         }
+        let metadata_location =
+            lakeserve_common_datafusion::catalog::managed::metadata_location_value(
+                options
+                    .properties
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            );
+        if !options.is_write_precondition
+            && metadata_location.is_some()
+            && options.publish_deadline.is_some()
+        {
+            lakeserve_catalog::publication::preparing();
+        }
         let catalog_config = self.resolved_catalog_config().await?;
 
         if options.mode.ignore_if_exists()
@@ -1521,14 +1534,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             return Ok(planned_table_status(&self.name, database, table, options));
         }
 
-        if let Some(metadata_location) =
-            lakeserve_common_datafusion::catalog::managed::metadata_location_value(
-                options
-                    .properties
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value.as_str())),
-            )
-        {
+        if let Some(metadata_location) = metadata_location {
             self.validate_glue_metadata_location(metadata_location)
                 .await?;
             let request = crate::r#gen::RegisterTableRequest {
@@ -1545,10 +1551,34 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     let request = request.clone();
                     async move { client.register_table(prefix, namespace, request).await }
                 })
-                .await?
-                .map_err(|error| {
-                    CatalogError::External(format!("Failed to register Iceberg table: {error}"))
-                })?;
+                .await?;
+            let result = match result {
+                Ok(response) => response,
+                Err(error) => {
+                    let status = error.status().map(|status| status.as_u16());
+                    if options.publish_deadline.is_some()
+                        && matches!(status, Some(400 | 401 | 403 | 404 | 409 | 419 | 422 | 429))
+                    {
+                        lakeserve_catalog::publication::preparing_retry();
+                    }
+                    if status == Some(409) {
+                        if options.mode.ignore_if_exists() {
+                            return self.get_table_for_commit(database, table).await;
+                        }
+                        return Err(CatalogError::AlreadyExists(
+                            CatalogObject::Table,
+                            format!(
+                                "{}.{}",
+                                quote_namespace_if_needed(database),
+                                quote_name_if_needed(table)
+                            ),
+                        ));
+                    }
+                    return Err(CatalogError::External(format!(
+                        "Failed to register Iceberg table: {error}"
+                    )));
+                }
+            };
             self.forget_table_state(database, table).await?;
             return Self::load_table_result_to_status(&self.name, database, table, &result.inner);
         }

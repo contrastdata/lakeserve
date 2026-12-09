@@ -49,6 +49,12 @@ impl Default for UncommittedFiles {
     }
 }
 
+impl lakeserve_source::lakesource::StagedTableMetadata for UncommittedFiles {
+    fn submitted(&mut self) -> &mut bool {
+        &mut self.submitted
+    }
+}
+
 impl UncommittedFiles {
     pub(crate) fn checkpoint(&self) -> usize {
         self.files.len()

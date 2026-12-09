@@ -311,20 +311,22 @@ impl GlueCatalogProvider {
                     .await
             }
         };
-        match result {
-            Ok(()) => {}
-            Err(e) if e.state_unknown() => {
+        if let Err(e) = result {
+            if e.state_unknown() {
                 return self
                     .check_commit(database, table, previous, new, &metadata, e)
                     .await;
             }
-            Err(e) if e.is_concurrent_modification() || e.is_already_exists() => {
+            if publish_deadline.is_some() {
+                lakeserve_catalog::publication::preparing_retry();
+            }
+            if e.is_concurrent_modification() || e.is_already_exists() {
                 return Err(CatalogError::Conflict(format!(
                     "{}: {e}",
                     qualified(database, table)
                 )));
             }
-            Err(e) => return Err(table_error(database, table, e)),
+            return Err(table_error(database, table, e));
         }
         // The table is now what this commit made it: the next statement reads it from here.
         let committed = Table {
@@ -588,6 +590,18 @@ impl CatalogProvider for GlueCatalogProvider {
                 self.name, options.format
             )));
         }
+        let location = metadata_location_value(
+            options
+                .properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        if !options.is_write_precondition
+            && location.is_some()
+            && options.publish_deadline.is_some()
+        {
+            lakeserve_catalog::publication::preparing();
+        }
         let name = database_name(database)?;
         if options.mode.ignore_if_exists()
             && let Ok(existing) = self.status(database, table).await
@@ -598,13 +612,7 @@ impl CatalogProvider for GlueCatalogProvider {
             // The write's commit creates the table together with its first snapshot.
             return Ok(self.planned_table_status(database, table, options));
         }
-        let Some(location) = metadata_location_value(
-            options
-                .properties
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        )
-        .map(ToString::to_string) else {
+        let Some(location) = location else {
             return Err(CatalogError::Internal(
                 "a Glue table is created from the metadata file the engine wrote".to_string(),
             ));
@@ -626,20 +634,28 @@ impl CatalogProvider for GlueCatalogProvider {
         } else {
             None
         };
-        self.swap_metadata_location(
-            &name,
-            table,
-            previous.as_deref(),
-            &location,
-            options.publish_deadline,
-        )
-        .await
-        .map_err(|e| match e {
-            CatalogError::Conflict(_) if previous.is_none() => {
-                CatalogError::AlreadyExists(CatalogObject::Table, qualified(&name, table))
+        match self
+            .swap_metadata_location(
+                &name,
+                table,
+                previous.as_deref(),
+                location,
+                options.publish_deadline,
+            )
+            .await
+        {
+            Err(CatalogError::Conflict(_)) if previous.is_none() => {
+                if options.mode.ignore_if_exists() {
+                    self.forget(&name, table);
+                    return self.status(database, table).await;
+                }
+                return Err(CatalogError::AlreadyExists(
+                    CatalogObject::Table,
+                    qualified(&name, table),
+                ));
             }
-            e => e,
-        })?;
+            result => result?,
+        }
         self.held_status(database, table).await
     }
 

@@ -2171,6 +2171,98 @@ fn metadata_location(status: &TableStatus) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
+#[tokio::test]
+async fn staged_register_if_not_exists_tracks_the_register_response() {
+    for (code, malformed) in [
+        (200, false),
+        (200, true),
+        (403, false),
+        (408, false),
+        (409, false),
+        (503, false),
+    ] {
+        let ctx = TestContext::new(None).await;
+        let table = "/v1/namespaces/db1/tables/table1";
+        Mock::given(method("GET"))
+            .and(path(table))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {"message": "absent", "type": "NoSuchTableException", "code": 404}
+            })))
+            .up_to_n_times(1)
+            .mount(&ctx.server)
+            .await;
+        let status = create_table_response_with_access_session_hints();
+        Mock::given(method("GET"))
+            .and(path(table))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&status))
+            .expect(u64::from(code == 409))
+            .mount(&ctx.server)
+            .await;
+        let response = match code {
+            200 if malformed => serde_json::json!({}),
+            200 => status.clone(),
+            409 => serde_json::json!({
+                "error": {"message": "exists", "type": "AlreadyExistsException", "code": code}
+            }),
+            _ => serde_json::json!({
+                "error": {"message": "register failed", "type": "RESTException", "code": code}
+            }),
+        };
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register"))
+            .respond_with(ResponseTemplate::new(code).set_body_json(response))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let mut options = simple_create_table_options();
+        options.properties.push((
+            METADATA_LOCATION_KEY.into(),
+            "s3://bucket/table/metadata/staged.metadata.json".into(),
+        ));
+        options.mode = spec::CreateTableMode::CreateIfNotExists;
+        options.is_write_precondition = false;
+        options.publish_deadline = Some(PublishDeadline::start());
+        let mut submitted = false;
+        let result = lakeserve_catalog::publication::track(
+            &mut submitted,
+            ctx.catalog.create_table(&namespace, "table1", options),
+        )
+        .await;
+        if malformed || !matches!(code, 200 | 409) {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(
+                metadata_location(&result.unwrap()).as_deref(),
+                status["metadata-location"].as_str()
+            );
+        }
+        assert_eq!(submitted, !matches!(code, 403 | 409));
+    }
+}
+
+#[tokio::test]
+async fn staged_register_can_be_cancelled_during_catalog_bootstrap() {
+    let ctx = TestContext::new(None).await;
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    let mut options = simple_create_table_options();
+    options.properties.push((
+        METADATA_LOCATION_KEY.into(),
+        "s3://bucket/table/metadata/staged.metadata.json".into(),
+    ));
+    options.is_write_precondition = false;
+    options.publish_deadline = Some(PublishDeadline::start());
+    let mut submitted = false;
+    let mut create = Box::pin(lakeserve_catalog::publication::track(
+        &mut submitted,
+        ctx.catalog.create_table(&namespace, "table1", options),
+    ));
+    assert!(futures::poll!(&mut create).is_pending());
+    drop(create);
+    assert!(ctx.catalog.resolved_catalog_config.get().is_none());
+    assert!(!submitted);
+}
+
 async fn mount_commit(server: &MockServer, response: ResponseTemplate, times: u64) {
     Mock::given(method("POST"))
         .and(path("/v1/namespaces/db1/tables/table1"))
