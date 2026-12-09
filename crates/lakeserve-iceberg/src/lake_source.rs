@@ -328,8 +328,10 @@ impl LakeSource for IcebergLakeSource {
         ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
+        let scan = build_iceberg_scan(ctx, info).await?;
         Ok(LakeSourceMetadata {
-            schema: self.infer_schema(ctx, info).await?,
+            schema: scan.schema(),
+            iceberg_schema_version: scan.iceberg_schema_version(),
             properties: vec![],
             partition_by: None,
         })
@@ -1144,6 +1146,16 @@ pub(crate) async fn plan_iceberg_write(
         && table.as_ref().and_then(|table| table.metadata().table_uuid) != Some(expected)
     {
         return Err(replaced_table_error(&table_url));
+    }
+    if expected_table_uuid.is_some()
+        && let Some((_, schema_id)) = lakehouse_table
+            .as_ref()
+            .and_then(|t| t.iceberg_schema_version)
+        && table
+            .as_ref()
+            .is_none_or(|t| t.metadata().current_schema_id != schema_id)
+    {
+        return plan_err!("table schema changed before the buffered insert committed");
     }
     let staged_table = if defer_commit || pointer_catalog_table.is_none() {
         None

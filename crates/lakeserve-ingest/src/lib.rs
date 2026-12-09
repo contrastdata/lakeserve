@@ -41,6 +41,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableKey {
     pub uuid: Uuid,
+    pub schema_id: i32,
     pub name: Vec<String>,
 }
 

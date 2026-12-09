@@ -559,6 +559,38 @@ fn a_replaced_table_fails_waiting_statements_as_not_found() {
 }
 
 #[test]
+fn a_buffered_insert_does_not_write_a_replacement_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(4), 256 << 20);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT, x BIGINT)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t VALUES (0, 0)")
+                .await
+                .unwrap();
+            let other = connect(at.pg).await;
+            let waiting =
+                tokio::spawn(async move { affected(&other, "INSERT INTO t VALUES (1, 42)").await });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            client
+                .batch_execute("ALTER TABLE t DROP COLUMN x")
+                .await
+                .unwrap();
+            client
+                .batch_execute("ALTER TABLE t ADD COLUMN x BIGINT")
+                .await
+                .unwrap();
+            assert!(waiting.await.unwrap().is_err());
+            assert_eq!(value(&client, "SELECT count(x) FROM t").await, "0");
+        })
+    });
+}
+
+#[test]
 fn stopping_commits_what_is_buffered() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(60), 256 << 20);

@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use datafusion::catalog::Session;
 use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::{MemTable, source_as_provider};
@@ -17,17 +16,14 @@ use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::datasource::{OptionLayer, SinkMode};
 use uuid::Uuid;
 
-use crate::lake_source::{
-    IcebergWriteNode, WriteTarget, catalog_managed_iceberg_from_options,
-    metadata_location_from_options,
-};
-use crate::table::Table;
+use crate::lake_source::IcebergWriteNode;
 
 /// An append that a server may buffer.
 #[derive(Debug, Clone)]
 pub struct BufferableAppend {
     /// The table, as the statement named it.
     pub table: Vec<String>,
+    pub version: (Uuid, i32),
     /// The statement's rows, cast and fitted to the table.
     pub input: Arc<LogicalPlan>,
     /// What the statement answers.
@@ -39,6 +35,7 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
     let node = iceberg_write(plan)?;
     let options = node.options();
     let lakehouse_table = options.lakehouse_table.as_ref()?;
+    let version = lakehouse_table.iceberg_schema_version?;
     let eligible = matches!(options.mode, SinkMode::Append)
         && matches!(options.output, CommandOutput::Empty | CommandOutput::Count)
         && lakehouse_table.format == LakehouseFormat::Iceberg
@@ -62,6 +59,7 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
     let input = node_input(node);
     (eligible && rows_come_with_the_statement(&input)).then(|| BufferableAppend {
         table: lakehouse_table.catalog_table().to_vec(),
+        version,
         input,
         output: options.output,
     })
@@ -110,35 +108,6 @@ fn rows_come_with_the_statement(plan: &LogicalPlan) -> bool {
         })
     });
     only_rows
-}
-
-/// The UUID of the table that `plan`, a bufferable append, goes to, as the table is now; `None`
-/// if the table does not exist or has none.
-pub async fn append_table_uuid(ctx: &dyn Session, plan: &LogicalPlan) -> Result<Option<Uuid>> {
-    let Some(node) = iceberg_write(plan) else {
-        return Ok(None);
-    };
-    let options = node.options();
-    let target = WriteTarget::find(
-        ctx,
-        options.path.clone(),
-        None,
-        metadata_location_from_options(&options.options).as_deref(),
-        catalog_managed_iceberg_from_options(&options.options),
-        options.lakehouse_table.as_ref(),
-    )
-    .await?;
-    let Ok(metadata_path) = target.metadata_path else {
-        return Ok(None);
-    };
-    let table = Table::load_with_metadata_location(
-        ctx.runtime_env().as_ref(),
-        crate::cache::IcebergMetadataCache::of(ctx.config())?.as_ref(),
-        target.table_url,
-        Some(metadata_path),
-    )
-    .await?;
-    Ok(table.metadata().table_uuid)
 }
 
 /// `plan`, a bufferable append, as the commit of buffered rows into the table with `uuid`: it
@@ -205,6 +174,7 @@ mod tests {
             remote_signing_enabled: false,
             vended_credentials: Default::default(),
         });
+        target.iceberg_schema_version = Some((Uuid::new_v4(), 0));
         let plan = crate::lake_source::IcebergLakeSource
             .create_writer(
                 &SessionContext::new().state(),

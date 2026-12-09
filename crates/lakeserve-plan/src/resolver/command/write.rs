@@ -674,7 +674,7 @@ impl PlanResolver<'_> {
                     .iter()
                     .map(|part| part.as_ref().to_string())
                     .collect::<Vec<_>>();
-                let lakehouse_table = self
+                let mut lakehouse_table = self
                     .resolve_lakehouse_table_context(
                         &catalog_table,
                         LakehouseOperation::Read,
@@ -726,6 +726,7 @@ impl PlanResolver<'_> {
                                 ))
                             })?;
                         columns = Self::merge_format_columns(columns, metadata.schema.as_ref());
+                        lakehouse_table.iceberg_schema_version = metadata.iceberg_schema_version;
                         Self::use_column_names(
                             &columns,
                             &mut partition_by,

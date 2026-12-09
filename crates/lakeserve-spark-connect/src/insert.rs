@@ -31,7 +31,7 @@ use lakeserve_common_datafusion::error::UnavailableError;
 use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_execution::options::LakeserveOptions;
-use lakeserve_iceberg::buffered_append::{append_table_uuid, bufferable_append, buffered_append};
+use lakeserve_iceberg::buffered_append::{bufferable_append, buffered_append};
 use lakeserve_iceberg::file_counts::FileCounts;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
@@ -211,14 +211,16 @@ async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prep
     let Some(append) = bufferable_append(plan) else {
         return Ok(None);
     };
-    let Some(uuid) = append_table_uuid(&ctx.state(), plan).await? else {
-        return Ok(None);
-    };
+    let (uuid, schema_id) = append.version;
     let name = ctx
         .extension::<CatalogManager>()?
         .resolve_fully_qualified_object_name(&append.table)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let key = TableKey { uuid, name };
+    let key = TableKey {
+        uuid,
+        schema_id,
+        name,
+    };
     let Some(work) = inserts.work(&key) else {
         return Ok(None);
     };
@@ -403,11 +405,16 @@ async fn commit_rows(
         .resolve_append(&table.name, schema, batches)
         .await
         .map_err(plan_error)?;
-    if bufferable_append(&plan).is_none() {
+    let Some(append) = bufferable_append(&plan) else {
         return Err(DataFusionError::Plan(format!(
             "{} is no longer an Iceberg table that buffered inserts append to",
             table.name.join(".")
         )));
+    };
+    if append.version.0 == table.uuid && append.version.1 != table.schema_id {
+        return Err(DataFusionError::Plan(
+            "table schema changed before the buffered insert committed".to_string(),
+        ));
     }
     let plan = buffered_append(plan, table.uuid)?;
     let answer = run_plan(ctx, plan).await?;

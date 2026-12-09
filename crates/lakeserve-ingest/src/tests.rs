@@ -115,6 +115,7 @@ impl Pressure for Set {
 fn key(name: &str) -> TableKey {
     TableKey {
         uuid: Uuid::new_v4(),
+        schema_id: 0,
         name: vec!["c".into(), "db".into(), name.into()],
     }
 }
