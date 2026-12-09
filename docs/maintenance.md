@@ -10,7 +10,8 @@ maintain tables. The feature is Experimental; the Status column is defined in
 
 Each action is the SQL procedure that does the same by hand, run in a session of the server's
 own: [`rewrite_data_files`](iceberg.md#rewrite_data_files),
-[`expire_snapshots`](iceberg.md#snapshot-expiry) and `compute_table_stats`. Tables stay
+[`expire_snapshots`](iceberg.md#snapshot-expiry), [`remove_orphan_files`](iceberg.md#remove_orphan_files)
+and `compute_table_stats`. Tables stay
 ordinary Iceberg tables that other engines read and write as before, and a compacted file is
 written as an insert writes one: with the table's write properties, sort order, column bounds and
 Bloom filters.
@@ -67,6 +68,7 @@ over all tables. Actions run as [background queries](capacity.md#background-quer
 | Delete clean-up | A partition has `delete-files` (16) delete files, or they delete `delete-ratio` (30%) of its rows; at most every `delete-min-interval-ms` (10 minutes). | `rewrite_data_files` with Iceberg's delete thresholds and `remove-dangling-deletes`. |
 | Snapshot expiry | The table holds a tenth more snapshots than `max-snapshots` (500), or a snapshot is older than `history.expire.max-snapshot-age-ms` (5 days, checked hourly). Never with `gc.enabled=false`. | `expire_snapshots`, down to `max-snapshots` snapshots when the count asks. Iceberg's retention rules, branches and tags hold. |
 | Statistics | The table has rows and no statistics, or row-level changes and appends since its statistics reach `stats-changed-ratio` (10%) of its rows; at most every `stats-min-interval-ms` (5 minutes). | `compute_table_stats` of the current snapshot. |
+| Orphan check | Once per day per table, including idle tables, unless `gc.enabled=false`. Override with `lakeserve.maintenance.orphan-interval-ms`. | `remove_orphan_files` checks files older than three days. A candidate on a catalog without a writer fence is reported in `last_error`, not unlinked. Failed checks also wait for the interval. |
 
 A partition under pressure (below) is compacted before anything else of its table.
 
@@ -128,6 +130,7 @@ default.
 | `lakeserve.maintenance.reject-retry-after-ms` | `10000` | Retry hint of a rejected insert. |
 | `lakeserve.maintenance.max-snapshots` | `500` | Snapshots kept however young they are. |
 | `lakeserve.maintenance.expire-interval-ms` | `3600000` | Least time between expiries by age. |
+| `lakeserve.maintenance.orphan-interval-ms` | `86400000` | Least time between checks for orphan files. |
 | `lakeserve.maintenance.stats-changed-ratio` | `0.1` | Share of rows changed since the statistics that has them computed again. |
 | `lakeserve.maintenance.stats-min-interval-ms` | `300000` | Least time between two computations of statistics. |
 | `lakeserve.maintenance.delete-files` | `16` | Delete files of a partition that have its files rewritten. |
@@ -158,12 +161,12 @@ from `lakeserve_maintenance_service`.
   afresh. Other failures wait 5 seconds, doubling up to 5 minutes, and show in `last_error`.
 - Cancellation does not roll back a commit that already reached the catalog. See
   [commit state unknown](consistency.md) for commits whose outcome cannot be confirmed.
-  Cancelling a statistics computation after it uploads its statistics file can leave that
-  file unreferenced.
+  Cancelling a statistics computation before publication removes its uploaded statistics file.
 - A stopping server starts no new action and gives running ones up to
   `maintenance.shutdown_grace_secs` (5) to finish, counted from the signal, then cancels them.
 - The service keeps nothing that a restart needs: it rebuilds what it knows from table metadata.
   A server killed during a compaction leaves the table at its last commit, plus the files that
-  compaction had written, which nothing references.
+  compaction had written. Use [`remove_orphan_files`](iceberg.md#remove_orphan_files) to list
+  unpublished files old enough to investigate without endangering another writer.
 
 Every setting is listed under [Maintenance](configuration.md#maintenance).

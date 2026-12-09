@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- Interrupted Iceberg writes and statistics jobs clean up unpublished uploads. A merged
+  deletion vector stays available to readers after its commit. Maintained tables check for
+  old, unreferenced files daily. [`remove_orphan_files`](docs/iceberg.md#remove_orphan_files)
+  can list the candidates; a catalog without a writer fence cannot safely unlink them.
 - `INSERT ... VALUES` into an Iceberg table, and inserts of a Spark Connect client's local
   relation, are buffered by the server and committed with the other inserts into the same table
   that arrive within `insert.interval_ms` (500 ms), as one snapshot. Each statement is still

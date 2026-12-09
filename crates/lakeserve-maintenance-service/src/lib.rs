@@ -540,6 +540,9 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     let ids = Arc::new(GeneratedSnapshotIds::default());
     if let Some(state) = shared.lock().get_mut(name) {
         state.running = Some(action.kind());
+        if matches!(action, Action::RemoveOrphanFiles) {
+            state.last_runs.orphan_ms = Some(now);
+        }
         state.own = Arc::clone(&ids);
     }
     let sql = match execute::statement(name, &action, &policy, counts.sorted) {
@@ -582,6 +585,7 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
                         state.last_runs.stats_ms = Some(finished);
                     }
                 }
+                Action::RemoveOrphanFiles => {}
             }
             Outcome::Acted
         }
@@ -594,7 +598,7 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
                     Action::ExpireSnapshots { .. } => state.last_runs.expire_ms = Some(finished),
                     Action::ComputeStats => state.last_runs.stats_ms = Some(finished),
                     Action::RemoveDeletes { .. } => state.last_runs.deletes_ms = Some(finished),
-                    Action::Compact { .. } => {}
+                    Action::Compact { .. } | Action::RemoveOrphanFiles => {}
                 }
             }
             Outcome::Failed(error.to_string())
