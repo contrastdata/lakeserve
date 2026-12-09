@@ -296,7 +296,12 @@ impl PlanResolver<'_> {
                 table,
                 column_match,
             } => {
-                let info = self.resolve_table_info(&table).await?;
+                let mut info = self.resolve_table_info(&table).await?;
+                if !insert_partition.is_empty()
+                    && let Some(context) = info.as_mut().and_then(|i| i.lakehouse_table.as_mut())
+                {
+                    context.iceberg_schema_version = None;
+                }
 
                 // Return early if the target exists and the mode says to skip
                 if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {

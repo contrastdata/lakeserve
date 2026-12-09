@@ -722,6 +722,26 @@ fn a_maintained_tables_backlog_refuses_inserts_with_retry() {
 }
 
 #[test]
+fn a_partition_specific_insert_does_not_use_the_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 256 << 20);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, counts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT, p INT) USING iceberg PARTITIONED BY (p)")
+                .await
+                .unwrap();
+            affected(&client, "INSERT INTO t PARTITION (p = 7) VALUES (42)")
+                .await
+                .unwrap();
+            assert!(counts.all().is_empty());
+            assert_eq!(value(&client, "SELECT p FROM t").await, "7");
+        })
+    });
+}
+
+#[test]
 fn a_session_may_turn_async_insert_off() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(60), 256 << 20);
