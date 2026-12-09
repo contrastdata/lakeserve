@@ -5,6 +5,16 @@ use super::*;
 #[tokio::test]
 async fn delayed_catalog_response_does_not_regress_the_counts()
 -> Result<(), Box<dyn std::error::Error>> {
+    delayed_catalog_response(false).await
+}
+
+#[tokio::test]
+async fn delayed_catalog_response_after_a_cache_hit_does_not_regress_the_counts()
+-> Result<(), Box<dyn std::error::Error>> {
+    delayed_catalog_response(true).await
+}
+
+async fn delayed_catalog_response(warm_cache: bool) -> Result<(), Box<dyn std::error::Error>> {
     use futures::FutureExt;
 
     let ctx = SessionContext::new();
@@ -32,6 +42,11 @@ async fn delayed_catalog_response_does_not_regress_the_counts()
         )
     };
     let counts = FileCounts::new();
+    if warm_cache {
+        counts
+            .refresh_with(&[], || async { load("new").await.map(Some) })
+            .await?;
+    }
     let (resume, pause) = tokio::sync::oneshot::channel();
     let mut pause = Some(pause);
     let mut delayed = Box::pin(counts.refresh_with(&[], || {

@@ -95,8 +95,8 @@ impl FileCounts {
         while let Some(mut head) = loaded {
             let uuid = table_uuid(&head);
             let entry = self.tables.get_with(uuid, Arc::default);
-            let mut published = entry.refresh.lock().await;
-            if published.as_ref().is_some_and(|(at, location)| {
+            let mut confirmed = entry.refresh.lock().await;
+            if confirmed.as_ref().is_some_and(|(at, location)| {
                 *at >= started && location != head.metadata_location()
             }) {
                 loaded = load().await?;
@@ -106,16 +106,15 @@ impl FileCounts {
                 }
             }
             let previous = entry.latest();
-            if published
-                .as_ref()
-                .is_some_and(|(_, loc)| loc == head.metadata_location())
-                && let Some(counts) = &previous
-                && counts.name == table
+            if let Some((at, location)) = confirmed.as_mut()
+                && location == head.metadata_location()
+                && previous.as_ref().is_some_and(|counts| counts.name == table)
             {
-                return Ok(Some(Arc::clone(counts)));
+                *at = Instant::now();
+                return Ok(previous);
             }
             let counts = Arc::new(count(&head, table, uuid, previous.as_deref()).await?);
-            *published = Some((Instant::now(), head.metadata_location().to_owned()));
+            *confirmed = Some((Instant::now(), head.metadata_location().to_owned()));
             *entry.latest.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(Arc::clone(&counts));
             return Ok(Some(counts));
