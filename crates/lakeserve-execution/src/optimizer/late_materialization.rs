@@ -16,6 +16,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinSide, Result, ScalarValue, Statistics};
@@ -38,7 +39,7 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
-use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
+use lakeserve_common_datafusion::scan::{ParquetScanMetadata, RowGroupStatistics, parquet_scan};
 
 use crate::options::LakeserveOptions;
 use crate::reuse_rows::recompute;
@@ -175,10 +176,22 @@ impl Demand {
     }
 }
 
+/// The order of a top-N by its first key, a column of the nodes under it, all of whose rows
+/// reach it.
+#[derive(Debug, Clone, Copy)]
+struct OrderKey {
+    column: usize,
+    options: SortOptions,
+    /// The rows that the top-N keeps.
+    rows: usize,
+}
+
 /// A Parquet scan under a top-N and what the nodes above need of its columns.
 struct ScanDemand {
     scan: Arc<dyn ExecutionPlan>,
     demand: Vec<Demand>,
+    /// The order of the top-N, if by a column of the scan whose every row reaches it.
+    key: Option<OrderKey>,
     /// How many times the plan reaches it.
     seen: usize,
 }
@@ -190,10 +203,16 @@ struct Walk {
 }
 
 impl Walk {
-    /// Walks `node`, whose output columns the nodes above need as `demand`, down to its scans.
-    /// A node that is not one of those that pass on rows as they are stops the walk: its columns
-    /// are its own, and the scans under it are left as they are.
-    fn node(&mut self, node: &Arc<dyn ExecutionPlan>, demand: Vec<Demand>) -> Result<()> {
+    /// Walks `node`, whose output columns the nodes above need as `demand`, and by whose column
+    /// `key` the top-N orders, if it does, down to its scans. A node that is not one of those
+    /// that pass on rows as they are stops the walk: its columns are its own, and the scans
+    /// under it are left as they are.
+    fn node(
+        &mut self,
+        node: &Arc<dyn ExecutionPlan>,
+        demand: Vec<Demand>,
+        key: Option<OrderKey>,
+    ) -> Result<()> {
         if parquet_scan(node).is_some() {
             let address = Arc::as_ptr(node) as *const () as usize;
             match self
@@ -203,6 +222,7 @@ impl Walk {
             {
                 Some(scan) => {
                     scan.seen += 1;
+                    scan.key = None;
                     for (column, demand) in scan.demand.iter_mut().zip(&demand) {
                         column.add(demand);
                     }
@@ -210,6 +230,7 @@ impl Walk {
                 None => self.scans.push(ScanDemand {
                     scan: Arc::clone(node),
                     demand,
+                    key,
                     seen: 1,
                 }),
             }
@@ -232,7 +253,16 @@ impl Walk {
                     None => read(&mut input, &expr.expr),
                 }
             }
-            return self.node(projection.input(), input);
+            let key = key.and_then(|key| {
+                let column = projection.expr()[key.column]
+                    .expr
+                    .downcast_ref::<Column>()?;
+                Some(OrderKey {
+                    column: column.index(),
+                    ..key
+                })
+            });
+            return self.node(projection.input(), input, key);
         }
         if let Some(filter) = node.downcast_ref::<FilterExec>() {
             let mut input = vec![Demand::None; width(filter.input())];
@@ -249,7 +279,8 @@ impl Walk {
                 }
             }
             read(&mut input, filter.predicate());
-            return self.node(filter.input(), input);
+            // Its rows do not all reach the top-N.
+            return self.node(filter.input(), input, None);
         }
         if let Some(join) = node.downcast_ref::<HashJoinExec>() {
             let (left, right) = (join.left(), join.right());
@@ -284,10 +315,11 @@ impl Walk {
                 }
             }
             let [left_demand, right_demand] = sides;
-            self.node(left, left_demand)?;
-            return self.node(right, right_demand);
+            self.node(left, left_demand, None)?;
+            return self.node(right, right_demand, None);
         }
         let mut input = demand;
+        let mut key = key;
         let reads: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> =
             if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
                 let mut exprs = match repartition.partitioning() {
@@ -302,6 +334,14 @@ impl Walk {
                 }
                 exprs
             } else if let Some(sort) = node.downcast_ref::<SortExec>() {
+                if let Some(rows) = sort.fetch() {
+                    let first = sort.expr().first();
+                    key = first.expr.downcast_ref::<Column>().map(|column| OrderKey {
+                        column: column.index(),
+                        options: first.options,
+                        rows,
+                    });
+                }
                 sort.expr()
                     .iter()
                     .map(|sort| Arc::clone(&sort.expr))
@@ -312,10 +352,11 @@ impl Walk {
                     .iter()
                     .map(|sort| Arc::clone(&sort.expr))
                     .collect()
-            } else if node.is::<CoalescePartitionsExec>()
-                || node.is::<GlobalLimitExec>()
-                || node.is::<LocalLimitExec>()
-            {
+            } else if node.is::<CoalescePartitionsExec>() {
+                vec![]
+            } else if node.is::<GlobalLimitExec>() || node.is::<LocalLimitExec>() {
+                // Under a top-N, a limit cuts the rows that reach it.
+                key = None;
                 vec![]
             } else {
                 return Ok(());
@@ -327,7 +368,7 @@ impl Walk {
         let [child] = children.as_slice() else {
             return Ok(());
         };
-        self.node(child, input)
+        self.node(child, input, key)
     }
 }
 
@@ -344,7 +385,7 @@ fn fetched_late(
         .map(|position| Demand::Passed(BTreeSet::from([position])))
         .collect();
     let mut walk = Walk::default();
-    walk.node(top, demand)?;
+    walk.node(top, demand, None)?;
     // A scan that the plan reaches twice, by the walk or under a node it stopped at, reads rows
     // for each: it is left as it is.
     let mut reached = HashMap::<usize, usize>::new();
@@ -359,7 +400,9 @@ fn fetched_late(
     };
     let mut narrowed = vec![];
     for scan in walk.scans.iter().filter(once) {
-        if let Some(scan) = NarrowedScan::of(&scan.scan, &scan.demand, rows, min_bytes, config)? {
+        if let Some(scan) =
+            NarrowedScan::of(&scan.scan, &scan.demand, scan.key, rows, min_bytes, config)?
+        {
             narrowed.push(scan);
         }
     }
@@ -488,6 +531,7 @@ impl NarrowedScan {
     fn of(
         scan: &Arc<dyn ExecutionPlan>,
         demand: &[Demand],
+        key: Option<OrderKey>,
         rows: usize,
         min_bytes: u64,
         config: &Arc<ConfigOptions>,
@@ -535,7 +579,11 @@ impl NarrowedScan {
             .iter()
             .map(|&column| table_schema.field(read[column]).name().as_str())
             .collect();
-        if min_bytes > 0 && !worth_fetching(file_scan, &names, rows, min_bytes) {
+        let key = key.map(|key| OrderKey {
+            column: read[key.column],
+            ..key
+        });
+        if min_bytes > 0 && !worth_fetching(file_scan, &names, key, rows, min_bytes) {
             log::debug!(
                 "not fetching a scan's rows late: reading {names:?} for {rows} rows is not worth it"
             );
@@ -679,42 +727,65 @@ const PAGE_BYTES: u64 = 1 << 20;
 const ROWS_WITHOUT_SIZES: usize = 100;
 
 /// Whether the columns `names` of the scan `file_scan` are worth reading for the `rows` rows
-/// that a top-N keeps only, rather than for every row in the scan.
+/// that a top-N keeps only, rather than for every row in the scan it reads.
 ///
 /// The scan reads the columns of each row group it reads; the fetch reads, for each row, the
 /// page of each column that holds it, or the column's whole chunk in a file without an offset
 /// index, at most each once. Late reading is worth it where it reads a fraction
 /// ([`FETCH_SHARE`]) of the scan's bytes of the columns, and saves a round trip's worth of
-/// them at least (`min_bytes`). A scan whose files planning did not size reads its
-/// columns late for few rows ([`ROWS_WITHOUT_SIZES`]).
-fn worth_fetching(file_scan: &FileScanConfig, names: &[&str], rows: usize, min_bytes: u64) -> bool {
-    // The bytes of the columns in the row groups the scan reads, and the units of them that a
-    // read of one row reads.
+/// them at least (`min_bytes`). A scan whose files planning did not size reads its columns
+/// late for few rows ([`ROWS_WITHOUT_SIZES`]).
+///
+/// A top-N in the order of a column of the scan (`key`, a column of its table) reads only the
+/// files that may hold its rows once it holds as many, by the bounds of the column in each
+/// file ([`candidate_files`]): the filter it derives from its rows prunes the others. Where the
+/// files are clustered by the column, those are few.
+fn worth_fetching(
+    file_scan: &FileScanConfig,
+    names: &[&str],
+    key: Option<OrderKey>,
+    rows: usize,
+    min_bytes: u64,
+) -> bool {
+    let candidates = key.and_then(|key| candidate_files(file_scan, &key));
+    // The bytes of the columns in the row groups the scan holds, and in those that it reads,
+    // and the units of them that a read of one row reads.
     let mut scanned = 0u64;
+    let mut read = 0u64;
     let mut units = 0u64;
-    for file in file_scan.file_groups.iter().flat_map(FileGroup::iter) {
-        let Some(metadata) = file.extensions.get::<ParquetScanMetadata>() else {
-            return rows <= ROWS_WITHOUT_SIZES;
-        };
-        let range = match &file.range {
-            Some(range) => range.start.max(0) as u64..range.end.max(0) as u64,
-            None => 0..file.object_meta.size,
-        };
-        for (index, group) in metadata.row_groups.iter().enumerate() {
-            // A row group belongs to the range its first page is in.
-            if !u64::try_from(group.offset).is_ok_and(|offset| range.contains(&offset)) {
-                continue;
-            }
-            let bytes = metadata.read_bytes(index, Some(names));
-            scanned += bytes;
-            units += match metadata.offset_index {
-                true => group
-                    .num_rows
-                    .div_ceil(PAGE_ROWS)
-                    .max(bytes.div_ceil(PAGE_BYTES * names.len().max(1) as u64))
-                    .max(1),
-                false => 1,
+    for group in &file_scan.file_groups {
+        for (position, file) in group.iter().enumerate() {
+            let Some(metadata) = file.extensions.get::<ParquetScanMetadata>() else {
+                return rows <= ROWS_WITHOUT_SIZES;
             };
+            // Each partition reads its first file before the top-N holds any rows.
+            let reads = position == 0
+                || candidates
+                    .as_ref()
+                    .is_none_or(|files| files.contains(file.object_meta.location.as_ref()));
+            let range = match &file.range {
+                Some(range) => range.start.max(0) as u64..range.end.max(0) as u64,
+                None => 0..file.object_meta.size,
+            };
+            for (index, group) in metadata.row_groups.iter().enumerate() {
+                // A row group belongs to the range its first page is in.
+                if !u64::try_from(group.offset).is_ok_and(|offset| range.contains(&offset)) {
+                    continue;
+                }
+                let bytes = metadata.read_bytes(index, Some(names));
+                scanned += bytes;
+                if reads {
+                    read += bytes;
+                }
+                units += match metadata.offset_index {
+                    true => group
+                        .num_rows
+                        .div_ceil(PAGE_ROWS)
+                        .max(bytes.div_ceil(PAGE_BYTES * names.len().max(1) as u64))
+                        .max(1),
+                    false => 1,
+                };
+            }
         }
     }
     // The rows kept, at worst each in a unit of its own.
@@ -722,7 +793,95 @@ fn worth_fetching(file_scan: &FileScanConfig, names: &[&str], rows: usize, min_b
         0 => 0,
         units => scanned / units * (rows as u64).min(units),
     };
-    scanned >= min_bytes && fetched.saturating_mul(FETCH_SHARE) <= scanned
+    read >= min_bytes && fetched.saturating_mul(FETCH_SHARE) <= read
+}
+
+/// The lower and upper bounds of a column in a file, and the rows of the file.
+type FileBounds = (ScalarValue, ScalarValue, u64);
+
+/// The bound of `file` that no value of it is later than in an order, descending or not.
+fn last(file: &FileBounds, descending: bool) -> &ScalarValue {
+    if descending { &file.0 } else { &file.1 }
+}
+
+/// The bound of `file` that no value of it is earlier than in an order, descending or not.
+fn first(file: &FileBounds, descending: bool) -> &ScalarValue {
+    if descending { &file.1 } else { &file.0 }
+}
+
+/// The files of `file_scan` that may hold the first rows of the order `key`, by the bounds of
+/// its column in each: those whose bounds reach past the last of them in the files that hold
+/// as many rows wholly before it. `None` if a file has no bounds or rows of the column, or if
+/// the files hold fewer rows.
+fn candidate_files<'a>(file_scan: &'a FileScanConfig, key: &OrderKey) -> Option<HashSet<&'a str>> {
+    // The bounds and the fewest rows of each file, which the parts of a file planning splits it
+    // into may each name with their own rows.
+    let mut files = HashMap::<&str, FileBounds>::new();
+    for file in file_scan.file_groups.iter().flat_map(FileGroup::iter) {
+        let statistics = match &file.statistics {
+            Some(statistics) => Arc::clone(statistics),
+            None => Arc::clone(&file.extensions.get::<RowGroupStatistics>()?.0),
+        };
+        let column = statistics.column_statistics.get(key.column)?;
+        if key.options.nulls_first && column.null_count.get_value() != Some(&0) {
+            return None;
+        }
+        let (min, max) = (
+            column.min_value.get_value()?.clone(),
+            column.max_value.get_value()?.clone(),
+        );
+        let rows = u64::try_from(*statistics.num_rows.get_value()?).ok()?;
+        if min.is_null() || max.is_null() {
+            return None;
+        }
+        let entry = files
+            .entry(file.object_meta.location.as_ref())
+            .or_insert_with(|| (min.clone(), max.clone(), rows));
+        if min.partial_cmp(&entry.0)?.is_lt() {
+            entry.0 = min;
+        }
+        if max.partial_cmp(&entry.1)?.is_gt() {
+            entry.1 = max;
+        }
+        entry.2 = entry.2.max(rows);
+    }
+    // In the order of the top-N, the value of each row of a file is at least as early as its
+    // last (its lower bound descending, its upper one ascending), and none is earlier than its
+    // first.
+    let descending = key.options.descending;
+    let earlier = |a: &ScalarValue, b: &ScalarValue| {
+        a.partial_cmp(b).map(|order| {
+            if descending {
+                order.is_gt()
+            } else {
+                order.is_lt()
+            }
+        })
+    };
+    let mut by_last: Vec<_> = files.values().collect();
+    for file in &by_last {
+        // Values that do not compare cannot be ordered.
+        last(file, descending).partial_cmp(last(by_last[0], descending))?;
+    }
+    by_last.sort_by(|a, b| {
+        let order = last(a, descending)
+            .partial_cmp(last(b, descending))
+            .unwrap_or(std::cmp::Ordering::Equal);
+        if descending { order.reverse() } else { order }
+    });
+    // The top-N holds rows no later than the last value of the files whose rows are as many.
+    let mut held = 0u64;
+    let bound = by_last.iter().find_map(|file| {
+        held += file.2;
+        (held >= key.rows as u64).then(|| last(file, descending))
+    })?;
+    let mut candidates = HashSet::new();
+    for (location, file) in &files {
+        if !earlier(bound, first(file, descending))? {
+            candidates.insert(*location);
+        }
+    }
+    Some(candidates)
 }
 
 /// The scan of `columns` of the output of the scan `file_scan` with the source `parquet`, of
@@ -1220,5 +1379,76 @@ mod tests {
         // Rows past 2^50 in a file leave too few bits for a key.
         assert_eq!(file_bits(&hashes, Some(1 << 50)), None);
         assert_eq!(file_bits(&hashes[..1], Some(10)), Some(16));
+    }
+
+    #[test]
+    fn a_top_n_reads_the_files_its_rows_may_be_in_by_the_bounds_of_its_key() {
+        use datafusion::common::ColumnStatistics;
+        use datafusion::common::stats::Precision;
+        let schema = Arc::new(Schema::new(vec![Field::new("t", DataType::Int32, true)]));
+        let file = |name: &str, (min, max): (i32, i32), nulls: usize| {
+            let mut statistics = Statistics::new_unknown(&schema);
+            statistics.num_rows = Precision::Exact(1_000);
+            statistics.column_statistics = vec![
+                ColumnStatistics::new_unknown()
+                    .with_min_value(Precision::Exact(ScalarValue::Int32(Some(min))))
+                    .with_max_value(Precision::Exact(ScalarValue::Int32(Some(max))))
+                    .with_null_count(Precision::Exact(nulls)),
+            ];
+            PartitionedFile::new(name.to_string(), 100).with_statistics(Arc::new(statistics))
+        };
+        let candidates = |files: Vec<PartitionedFile>, descending: bool, rows: usize| {
+            let config = FileScanConfigBuilder::new(
+                url(),
+                Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            )
+            .with_file_groups(vec![FileGroup::new(files)])
+            .build();
+            let key = OrderKey {
+                column: 0,
+                options: SortOptions {
+                    descending,
+                    nulls_first: descending,
+                },
+                rows,
+            };
+            candidate_files(&config, &key).map(|files| {
+                let mut files: Vec<String> = files.into_iter().map(str::to_string).collect();
+                files.sort();
+                files
+            })
+        };
+        // Files of a time each: the last two hold the hundred latest rows, which the one
+        // before them may hold too, at its bound.
+        let clustered = || {
+            (0..10)
+                .map(|day| file(&format!("d{day}"), (day * 10, day * 10 + 10), 0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            candidates(clustered(), true, 1_500),
+            Some(vec!["d8".to_string(), "d9".to_string()])
+        );
+        assert_eq!(
+            candidates(clustered(), true, 100),
+            Some(vec!["d9".to_string()])
+        );
+        assert_eq!(
+            candidates(clustered(), false, 100),
+            Some(vec!["d0".to_string()])
+        );
+        // Files that each hold the whole range may each hold them.
+        let spread: Vec<_> = (0..4)
+            .map(|n| file(&format!("s{n}"), (0, 100), 0))
+            .collect();
+        assert_eq!(
+            candidates(spread, true, 100).map(|files| files.len()),
+            Some(4)
+        );
+        // So do all of them, if fewer rows than the top-N keeps.
+        assert_eq!(candidates(clustered(), true, 20_000), None);
+        // NULLs come first descending, but the bounds do not tell of them.
+        let nulls = vec![file("a", (0, 10), 1), file("b", (10, 20), 0)];
+        assert_eq!(candidates(nulls, true, 100), None);
     }
 }
