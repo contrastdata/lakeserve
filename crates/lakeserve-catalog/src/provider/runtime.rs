@@ -60,7 +60,7 @@ async fn run_in<T: Send + 'static>(
     match first {
         Poll::Ready(result) => result,
         Poll::Pending => handle
-            .spawn(operation)
+            .spawn(crate::publication::inheriting(operation))
             .await
             .map_err(|e| CatalogError::External(format!("Failed to execute {name}: {e}")))?,
     }
@@ -511,5 +511,50 @@ mod tests {
         assert!(
             matches!(result, Err(CatalogError::Internal(message)) if message == "failed after waiting")
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_detached_catalog_attempt_only_reclaims_before_its_send() {
+        use crate::publication;
+        use tokio::sync::oneshot;
+
+        for (tracked, sent, rejected) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let (waiting, entered) = oneshot::channel();
+            let (release, resume) = oneshot::channel();
+            let (finished, outcome) = oneshot::channel();
+            let mut submitted = false;
+            let handle = Handle::current();
+            let work = run_in(&handle, "publish", async move {
+                if tracked {
+                    publication::preparing();
+                }
+                if sent {
+                    publication::submitting()?;
+                }
+                if rejected {
+                    publication::preparing_retry();
+                }
+                waiting.send(()).unwrap();
+                resume.await.unwrap();
+                finished
+                    .send(!tracked || publication::submitting().is_ok())
+                    .unwrap();
+                Ok(())
+            });
+            let mut call = Box::pin(publication::track(&mut submitted, work));
+            tokio::select! {
+                result = &mut call => unreachable!("publish returned early: {result:?}"),
+                result = entered => result.unwrap(),
+            }
+            drop(call);
+            assert_eq!(submitted, !tracked || (sent && !rejected));
+            release.send(()).unwrap();
+            assert_eq!(outcome.await.unwrap(), !tracked);
+        }
     }
 }

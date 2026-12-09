@@ -88,7 +88,7 @@ pub struct CommitStatement {
     /// objects it created unless it commits them.
     written: Vec<String>,
     /// Whether a publication is in flight or ended with an unknown outcome.
-    publishing: bool,
+    pub(crate) publishing: bool,
     finished: bool,
     /// The cache that the committed snapshot's files are loaded into, for the scans after it.
     metadata_cache: Option<Arc<IcebergMetadataCache>>,

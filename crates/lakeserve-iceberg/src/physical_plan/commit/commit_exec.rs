@@ -530,7 +530,7 @@ impl IcebergCommitExec {
                 updates,
                 None,
                 statement.publish_deadline(),
-                || statement.publication_started(),
+                &mut statement.publishing,
             )
             .await;
         if result
@@ -556,7 +556,7 @@ impl IcebergCommitExec {
                 previous_metadata_location,
                 new_metadata_location,
                 statement.publish_deadline(),
-                || statement.publication_started(),
+                &mut statement.publishing,
             )
             .await;
         if result
@@ -586,7 +586,7 @@ impl IcebergCommitExec {
                 previous_metadata_location,
                 new_metadata_location,
                 publish_deadline,
-                || {},
+                &mut true,
             )
             .await
         {

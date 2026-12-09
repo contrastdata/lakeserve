@@ -183,7 +183,7 @@ where
                     prepared.updates.clone(),
                     metadata_location.clone().filter(|_| require_exact_base),
                     deadline,
-                    || uploads.submitted = true,
+                    &mut uploads.submitted,
                 )
                 .await;
             if matches!(result, Ok(CatalogCommitOutcome::NotSupported))
@@ -318,7 +318,7 @@ where
                     recorded_metadata_location.as_deref(),
                     prepared_metadata.location(),
                     deadline,
-                    || uploads.submitted = true,
+                    &mut uploads.submitted,
                 )
                 .await;
             match recorded {

@@ -256,6 +256,9 @@ impl GlueCatalogProvider {
         new: &str,
         publish_deadline: Option<PublishDeadline>,
     ) -> CatalogResult<()> {
+        if publish_deadline.is_some() {
+            lakeserve_catalog::publication::preparing();
+        }
         let key = (database.to_string(), table.to_string());
         let recent = self.recent.remove(&key);
         self.forget(database, table);

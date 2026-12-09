@@ -191,6 +191,7 @@ pub struct IcebergRestCatalogOptions {
 /// A catalog base URL with what each request needs to authenticate.
 #[derive(Debug)]
 struct Endpoint {
+    publication: bool,
     base: String,
     credentials: Arc<dyn CatalogCredentials>,
     http_client: reqwest::Client,
@@ -218,6 +219,7 @@ impl RequestSigner for PublicationSigner {
             None => request,
         };
         self.deadline.check()?;
+        lakeserve_catalog::publication::submitting()?;
         Ok(request)
     }
 }
@@ -269,6 +271,9 @@ impl Endpoint {
     {
         let result = call(self.client().await?).await;
         if matches!(&result, Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)) {
+            if self.publication {
+                lakeserve_catalog::publication::preparing_retry();
+            }
             return Ok(call(self.client().await?).await);
         }
         Ok(result)
@@ -361,6 +366,7 @@ impl IcebergRestCatalogProvider {
             ))
         })?;
         Ok(Endpoint {
+            publication: false,
             base,
             credentials: Arc::clone(&self.options.credentials),
             http_client: self.http_client.clone(),
@@ -421,6 +427,7 @@ impl IcebergRestCatalogProvider {
         let unsubmitted = |error| before_publication(publish_deadline, error);
         let config = self.resolved_catalog_config().await.map_err(unsubmitted)?;
         let mut endpoint = Endpoint {
+            publication: publish_deadline.is_some(),
             http_client: self.write_http_client.clone(),
             ..self.endpoint(config).map_err(unsubmitted)?
         };
@@ -1737,6 +1744,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
+        if options.publish_deadline().is_some() {
+            lakeserve_catalog::publication::preparing();
+        }
         let mut attempts = None;
         loop {
             let result = self
@@ -1826,6 +1836,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
+        if request.context.publish_deadline.is_some() {
+            lakeserve_catalog::publication::preparing();
+        }
         let LakehouseCommitRequest {
             context,
             format,
