@@ -1079,6 +1079,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         TableCreationDefaults {
             format: Some("iceberg".to_string()),
             assigns_location: true,
+            properties: vec![],
         }
     }
 

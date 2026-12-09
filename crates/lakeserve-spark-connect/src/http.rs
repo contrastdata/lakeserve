@@ -458,6 +458,9 @@ async fn respond(
             page(contrast_link),
         ),
         (&Method::POST, "/v1/query") => query(server, request).await,
+        (&Method::GET, "/v1/maintenance") => {
+            crate::maintenance::status(server.maintenance().map(Arc::as_ref))
+        }
         _ => response(StatusCode::NOT_FOUND, "text/plain", "not found\n"),
     }
 }
@@ -557,7 +560,7 @@ fn is_commit_state_unknown(status: &Status) -> bool {
 
 /// Runs `sql` in `session` in one execution: a query returns its rows, and a command runs to its
 /// end before its result, so that reading only part of a result never stops a command.
-async fn run_sql(
+pub async fn run_sql(
     server: &SparkConnectServer,
     session: &str,
     sql: String,
@@ -597,9 +600,9 @@ async fn run_sql(
 
 /// A result as JSON: its columns, and up to [`MAX_ROWS`] rows of values as text.
 #[derive(Default)]
-struct Table {
+pub struct Table {
     columns: Vec<Value>,
-    rows: Vec<Vec<Value>>,
+    pub rows: Vec<Vec<Value>>,
     truncated: bool,
     /// The types of the TIME columns, by position, which the Arrow batches send in nanoseconds
     /// whatever their precision.
@@ -705,7 +708,7 @@ fn response(
     response
 }
 
-fn json_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
+pub(crate) fn json_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
     response(status, "application/json", value.to_string())
 }
 

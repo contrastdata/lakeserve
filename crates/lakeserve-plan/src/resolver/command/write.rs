@@ -424,7 +424,7 @@ impl PlanResolver<'_> {
                     {
                         *items = super::catalog::table::with_default_owner(
                             &write_format,
-                            std::mem::take(items),
+                            defaults.table_properties(&write_format, std::mem::take(items)),
                         );
                     }
                     if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {

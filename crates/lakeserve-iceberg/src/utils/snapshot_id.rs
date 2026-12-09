@@ -10,9 +10,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
+
+use datafusion::prelude::SessionConfig;
 use uuid::Uuid;
 
 use crate::spec::TableMetadata;
+
+/// The IDs of the snapshots that statements of the sessions holding this extension planned, by
+/// which a server subsystem that commits through those sessions, such as table maintenance,
+/// recognises its own commits among a table's snapshots.
+#[derive(Debug, Default)]
+pub struct GeneratedSnapshotIds {
+    ids: Mutex<HashSet<i64>>,
+}
+
+impl GeneratedSnapshotIds {
+    /// Whether a statement of these sessions planned the snapshot `snapshot_id`.
+    pub fn contains(&self, snapshot_id: i64) -> bool {
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&snapshot_id)
+    }
+
+    /// Forgets the IDs that `keep` rejects, such as those of snapshots already seen.
+    pub fn retain(&self, keep: impl FnMut(&i64) -> bool) {
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(keep);
+    }
+
+    fn insert(&self, snapshot_id: i64) {
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(snapshot_id);
+    }
+}
+
+/// A new snapshot ID for a statement of a session with `config`, recorded in its
+/// [`GeneratedSnapshotIds`] if it has them.
+pub fn generate_session_snapshot_id(config: &SessionConfig) -> i64 {
+    let snapshot_id = generate_snapshot_id();
+    if let Some(ids) = config.get_extension::<GeneratedSnapshotIds>() {
+        ids.insert(snapshot_id);
+    }
+    snapshot_id
+}
 
 /// Generate a unique snapshot ID from a UUID.
 pub fn generate_snapshot_id() -> i64 {
