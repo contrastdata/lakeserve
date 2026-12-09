@@ -1,5 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::stream::BoxStream;
@@ -146,6 +147,10 @@ async fn rest_table(credentials: Arc<dyn CatalogCredentials>) -> Result<RestTabl
             vended_credentials: false,
         },
     )?;
+    let catalog = lakeserve_catalog::provider::RuntimeAwareCatalogProvider::try_new(
+        || Ok(catalog),
+        tokio::runtime::Handle::current(),
+    )?;
     let tables = Tables::sharing(Arc::new(catalog), Arc::default())?;
     let memory = Arc::new(InMemory::new());
     let original = Path::from("t/metadata/original.stats");
@@ -172,7 +177,7 @@ async fn rest_table(credentials: Arc<dyn CatalogCredentials>) -> Result<RestTabl
 
 #[tokio::test]
 async fn a_cancelled_rest_expiry_removes_a_carried_puffin_that_lands_late() -> Result<()> {
-    check_unsubmitted_copy(None).await
+    check_unsubmitted_copy(None, None).await
 }
 
 #[tokio::test]
@@ -180,13 +185,40 @@ async fn a_rest_expiry_that_cannot_read_its_submit_credentials_discards_its_copy
     let dir = tempfile::tempdir()?;
     let token = dir.path().join("token");
     std::fs::write(&token, b"fixture")?;
-    check_unsubmitted_copy(Some(&token)).await
+    check_unsubmitted_copy(Some(&token), None).await
 }
 
-async fn check_unsubmitted_copy(token: Option<&std::path::Path>) -> Result<()> {
-    let credentials: Arc<dyn CatalogCredentials> = match token {
-        Some(token) => Arc::new(FileCatalogCredentials::new(token)),
-        None => Arc::new(EmptyCatalogCredentials),
+#[derive(Debug, Default)]
+struct BlockedCredentials {
+    hold: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait::async_trait]
+impl CatalogCredentials for BlockedCredentials {
+    async fn retrieve(&self) -> lakeserve_catalog::error::CatalogResult<Option<String>> {
+        if self.hold.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_rest_submit_credentials_discards_the_unsubmitted_copy() -> Result<()> {
+    check_unsubmitted_copy(None, Some(Arc::default())).await
+}
+
+async fn check_unsubmitted_copy(
+    token: Option<&std::path::Path>,
+    blocked: Option<Arc<BlockedCredentials>>,
+) -> Result<()> {
+    let credentials: Arc<dyn CatalogCredentials> = match (token, &blocked) {
+        (Some(token), _) => Arc::new(FileCatalogCredentials::new(token)),
+        (_, Some(gate)) => gate.clone(),
+        _ => Arc::new(EmptyCatalogCredentials),
     };
     let RestTable {
         tables,
@@ -220,7 +252,17 @@ async fn check_unsubmitted_copy(token: Option<&std::path::Path>) -> Result<()> {
     };
     assert_eq!(source, original);
     assert_ne!(source, dest);
-    if let Some(token) = token {
+    if let Some(gate) = blocked {
+        gate.hold.store(true, Ordering::SeqCst);
+        store.release.notify_one();
+        tokio::select! {
+            result = &mut expiry => return Err(format!("expiry returned before submit: {result:?}").into()),
+            () = gate.entered.notified() => {}
+        }
+        drop(expiry);
+        gate.release.notify_one();
+        tokio::time::pause();
+    } else if let Some(token) = token {
         std::fs::remove_file(token)?;
         store.release.notify_one();
         let error = expiry
@@ -252,43 +294,65 @@ async fn check_unsubmitted_copy(token: Option<&std::path::Path>) -> Result<()> {
 
 #[tokio::test]
 async fn a_reconciled_rest_conflict_discards_each_unsuccessful_puffin_copy() -> Result<()> {
-    check_submitted_copies(409).await
+    check_submitted_copies(409, false).await
 }
 
 #[tokio::test]
 async fn a_forbidden_rest_expiry_discards_its_rejected_puffin_copy() -> Result<()> {
-    check_submitted_copies(403).await
+    check_submitted_copies(403, false).await
 }
 
 #[tokio::test]
 async fn a_rest_expiry_with_an_unknown_outcome_keeps_its_submitted_puffin_copy() -> Result<()> {
-    check_submitted_copies(500).await
+    check_submitted_copies(500, false).await
 }
 
-async fn check_submitted_copies(status: u16) -> Result<()> {
+#[tokio::test]
+async fn cancellation_after_the_rest_post_keeps_its_submitted_copy() -> Result<()> {
+    check_submitted_copies(500, true).await
+}
+
+async fn check_submitted_copies(status: u16, cancel_after_post: bool) -> Result<()> {
     let fixture = rest_table(Arc::new(EmptyCatalogCredentials)).await?;
+    let received = Arc::new(Notify::new());
+    let posted = Arc::clone(&received);
     Mock::given(method("POST"))
         .and(path("/v1/namespaces/default/tables/t"))
-        .respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({
-            "error": {"code": status, "message": "injected commit response", "type": "CatalogException"}
-        })))
+        .respond_with(move |_: &wiremock::Request| {
+            posted.notify_one();
+            let response = ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                "error": {"code": status, "message": "injected commit response", "type": "CatalogException"}
+            }));
+            if cancel_after_post {
+                response.set_delay(Duration::from_secs(3600))
+            } else {
+                response
+            }
+        })
         .mount(&fixture.rest)
         .await;
-    let error = fixture
-        .tables
-        .sql(&fixture.call)
-        .await
-        .err()
-        .ok_or("expiry unexpectedly published")?
-        .to_string();
-    assert!(
-        error.contains(match status {
-            403 => "403",
-            409 => "concurrent metadata updates",
-            _ => "may have succeeded",
-        }),
-        "{error}"
-    );
+    let mut expiry = Box::pin(fixture.tables.sql(&fixture.call));
+    if cancel_after_post {
+        tokio::select! {
+            result = &mut expiry => return Err(format!("expiry returned before delayed reply: {result:?}").into()),
+            () = received.notified() => {}
+        }
+        drop(expiry);
+    } else {
+        let error = expiry
+            .await
+            .err()
+            .ok_or("expiry unexpectedly published")?
+            .to_string();
+        assert!(
+            error.contains(match status {
+                403 => "403",
+                409 => "concurrent metadata updates",
+                _ => "may have succeeded",
+            }),
+            "{error}"
+        );
+    }
     let requests = fixture
         .rest
         .received_requests()

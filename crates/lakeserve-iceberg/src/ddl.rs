@@ -76,7 +76,7 @@ pub(crate) async fn alter_catalog_table(
                 &next,
                 changes,
                 deadline,
-                || uploads.submitted = true,
+                &mut uploads.submitted,
             )
             .await;
         match outcome {

@@ -4,6 +4,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use lakeserve_catalog::error::CatalogError;
+use lakeserve_catalog::lakehouse::LakehouseCapability;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, PublishDeadline};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -165,7 +166,7 @@ where
                     .any(|update| matches!(update, TableUpdate::SetStatistics { .. }))
                 && !ctx
                     .extension::<CatalogManager>()?
-                    .supports_exact_iceberg_commit_base(table)
+                    .has_lakehouse_capability(table, LakehouseCapability::ExactIcebergCommitBase)
                     .map_err(external_error)?
             {
                 crate::procedure::expire_snapshots::copy_carried_statistics(
@@ -183,7 +184,7 @@ where
                     prepared.updates.clone(),
                     metadata_location.clone().filter(|_| require_exact_base),
                     deadline,
-                    || uploads.submitted = true,
+                    &mut uploads.submitted,
                 )
                 .await;
             if matches!(result, Ok(CatalogCommitOutcome::NotSupported))
@@ -318,7 +319,7 @@ where
                     recorded_metadata_location.as_deref(),
                     prepared_metadata.location(),
                     deadline,
-                    || uploads.submitted = true,
+                    &mut uploads.submitted,
                 )
                 .await;
             match recorded {

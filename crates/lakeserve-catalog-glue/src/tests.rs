@@ -71,13 +71,20 @@ fn table_files(dir: &tempfile::TempDir) -> (String, String, String) {
 }
 
 fn provider(server: &MockServer) -> GlueCatalogProvider {
+    provider_with_credentials(server, Arc::new(StaticCredentials))
+}
+
+fn provider_with_credentials(
+    server: &MockServer,
+    credentials: Arc<dyn GlueCredentials>,
+) -> GlueCatalogProvider {
     let client = GlueClient::new(
         GlueClientOptions {
             region: "us-west-2".to_string(),
             catalog_id: Some("123".to_string()),
             endpoint: Some(server.uri()),
         },
-        Arc::new(StaticCredentials),
+        credentials,
     )
     .unwrap();
     GlueCatalogProvider::new(
@@ -205,6 +212,69 @@ async fn publish_deadline_after_a_swap_attempt_blocks_throttle_retries_but_not_o
             assert!(matches!(err, CatalogError::CommitStateUnknown(_)), "{err}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_glue_swap_cannot_submit_after_signing_resumes() {
+    use lakeserve_catalog::provider::RuntimeAwareCatalogProvider;
+    use tokio::sync::Notify;
+
+    #[derive(Default, Debug)]
+    struct Gate {
+        signing: Notify,
+        release: Notify,
+        finished: Notify,
+    }
+    #[derive(Debug)]
+    struct Credentials(Arc<Gate>);
+    #[async_trait::async_trait]
+    impl GlueCredentials for Credentials {
+        async fn identity(&self) -> GlueResult<Identity> {
+            self.0.signing.notify_one();
+            self.0.release.notified().await;
+            StaticCredentials.identity().await
+        }
+    }
+    impl Drop for Credentials {
+        fn drop(&mut self) {
+            self.0.finished.notify_one();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    let server = MockServer::start().await;
+    let gate = Arc::new(Gate::default());
+    let catalog = RuntimeAwareCatalogProvider::try_new(
+        || {
+            Ok(provider_with_credentials(
+                &server,
+                Arc::new(Credentials(Arc::clone(&gate))),
+            ))
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let options = AlterTableOptions::PublishMetadataLocation {
+        properties: vec![("metadata_location".into(), first)],
+        publish_deadline: PublishDeadline::start(),
+    };
+    let mut submitted = false;
+    let database = db();
+    let mut swap = Box::pin(lakeserve_catalog::publication::track(
+        &mut submitted,
+        catalog.alter_table(&database, "t", options),
+    ));
+    tokio::select! {
+        result = &mut swap => panic!("swap returned before signing: {result:?}"),
+        () = gate.signing.notified() => {}
+    }
+    drop(swap);
+    assert!(!submitted);
+    drop(catalog);
+    gate.release.notify_one();
+    gate.finished.notified().await;
+    assert!(requests(&server, "CreateTable").await.is_empty());
 }
 
 #[tokio::test]

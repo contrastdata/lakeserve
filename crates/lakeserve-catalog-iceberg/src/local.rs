@@ -781,6 +781,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         vec![
             LakehouseCapability::IcebergRestCommit,
             LakehouseCapability::ExactIcebergCommitBase,
+            LakehouseCapability::HadoopMetadataHistory,
         ]
     }
 

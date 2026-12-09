@@ -475,6 +475,9 @@ impl GlueClient {
                     return Err(error);
                 }
                 Err(error) if attempt < ATTEMPTS && error.retryable() => {
+                    if publish_deadline.is_some() {
+                        lakeserve_catalog::publication::preparing_retry();
+                    }
                     log::debug!("retrying Glue {operation} after {error}");
                     tokio::time::sleep(jitter(backoff)).await;
                     backoff *= 2;
@@ -508,6 +511,8 @@ impl GlueClient {
         if let Some(deadline) = publish_deadline {
             deadline
                 .check()
+                .map_err(|e| GlueError::CommitRejected(e.to_string()))?;
+            lakeserve_catalog::publication::submitting()
                 .map_err(|e| GlueError::CommitRejected(e.to_string()))?;
         }
         let response = http

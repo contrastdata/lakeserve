@@ -351,8 +351,10 @@ CALL local.system.remove_orphan_files(table => 'default.events', dry_run => true
 Returns one `orphan_file_location` per file listed or successfully deleted. `older_than` defaults to three days ago;
 files modified at or after the cutoff are excluded. `location` restricts the listing to a
 directory inside the table or its configured `write.data.path`. The procedure checks **all** snapshots, not just the current
-branch. It excludes their manifests, data and delete files, statistics, metadata versions
-and the version hint. Unreadable manifests fail the call; `gc.enabled=false` disables it.
+branch. It excludes their manifests, data and delete files, statistics, the current metadata
+file and its metadata-log entries. Hadoop-layout tables also retain numbered metadata versions
+and the version hint. An unpublished UUID metadata file can be reclaimed like an abandoned data
+file. Unreadable manifests fail the call; `gc.enabled=false` disables it.
 
 `equal_schemes` and `equal_authorities` map comma-separated aliases to one name
 (e.g. `map('s3a,s3n', 's3')`, the default scheme mapping). For paths with conflicting URI

@@ -193,7 +193,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         updates: Vec<TableUpdate>,
         expected_local_metadata_location: Option<String>,
         publish_deadline: PublishDeadline,
-        submitting: impl FnOnce(),
+        submitted: &mut bool,
     ) -> Result<CatalogCommitOutcome> {
         let manager = self.context.extension::<CatalogManager>()?;
         let requirements = requirements
@@ -209,9 +209,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         let mut context = lakehouse_table.clone();
         context.publish_deadline = Some(publish_deadline);
         publish_deadline.check()?;
-        submitting();
-        match manager
-            .commit_lakehouse_table(
+        match lakeserve_catalog::publication::track(
+            submitted,
+            manager.commit_lakehouse_table(
                 self.catalog_table,
                 LakehouseCommitRequest {
                     context,
@@ -221,8 +221,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                     updates,
                     payload: None,
                 },
-            )
-            .await
+            ),
+        )
+        .await
         {
             Ok(outcome) => match outcome {
                 LakehouseCommitOutcome::Committed { payload, .. } => Ok(
@@ -260,7 +261,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         previous_metadata_location: Option<&str>,
         new_metadata_location: &str,
         publish_deadline: PublishDeadline,
-        submitting: impl FnOnce(),
+        submitted: &mut bool,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
         let options = metadata_location_update_options(
@@ -272,11 +273,12 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         publish_deadline
             .check()
             .map_err(|error| external_error(CatalogError::CommitRejected(error.to_string())))?;
-        submitting();
-        manager
-            .alter_table(self.catalog_table, options)
-            .await
-            .map_err(external_error)
+        lakeserve_catalog::publication::track(
+            submitted,
+            manager.alter_table(self.catalog_table, options),
+        )
+        .await
+        .map_err(external_error)
     }
 
     pub(crate) async fn update_metadata_location_with_alter(
@@ -286,7 +288,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         new_metadata_location: &str,
         changes: Vec<AlterTableOptions>,
         publish_deadline: PublishDeadline,
-        submitting: impl FnOnce(),
+        submitted: &mut bool,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
         let mut options = vec![metadata_location_update_options(
@@ -299,11 +301,12 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         publish_deadline
             .check()
             .map_err(|error| external_error(CatalogError::CommitRejected(error.to_string())))?;
-        submitting();
-        manager
-            .alter_table_atomically(self.catalog_table, options)
-            .await
-            .map_err(external_error)
+        lakeserve_catalog::publication::track(
+            submitted,
+            manager.alter_table_atomically(self.catalog_table, options),
+        )
+        .await
+        .map_err(external_error)
     }
 }
 
