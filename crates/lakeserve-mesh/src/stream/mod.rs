@@ -349,6 +349,7 @@ mod tests {
         let (mut receiver, mut sender) = start(&consumer, &mut control).await;
         let message = Bytes::from(vec![3u8; 3 * INITIAL_WINDOW as usize + 5]);
         receiver.expect(message.len() as u64).await.unwrap();
+        let expected = receiver.window;
         // All of it goes out before the consumer reads any of it.
         tokio::time::timeout(Duration::from_secs(10), sender.send(message.clone()))
             .await
@@ -357,6 +358,8 @@ mod tests {
         sender.finish().await.unwrap();
         assert_eq!(receiver.next().await.unwrap().unwrap(), message);
         assert!(receiver.next().await.is_none());
+        // Its window grew no further than it asked.
+        assert_eq!(receiver.window, expected);
         // The window grows no further than the largest, and returns its growth when dropped.
         let (mut large, _) = start(&consumer, &mut control).await;
         large.expect(4 * MAX_WINDOW).await.unwrap();
