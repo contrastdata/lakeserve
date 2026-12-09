@@ -1554,23 +1554,26 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 .await?;
             let result = match result {
                 Ok(response) => response,
-                Err(e) if e.status() == Some(reqwest::StatusCode::CONFLICT) => {
-                    if options.publish_deadline.is_some() {
+                Err(error) => {
+                    let status = error.status().map(|status| status.as_u16());
+                    if options.publish_deadline.is_some()
+                        && matches!(status, Some(400 | 401 | 403 | 404 | 409 | 419 | 422 | 429))
+                    {
                         lakeserve_catalog::publication::preparing_retry();
                     }
-                    if options.mode.ignore_if_exists() {
-                        return self.get_table_for_commit(database, table).await;
+                    if status == Some(409) {
+                        if options.mode.ignore_if_exists() {
+                            return self.get_table_for_commit(database, table).await;
+                        }
+                        return Err(CatalogError::AlreadyExists(
+                            CatalogObject::Table,
+                            format!(
+                                "{}.{}",
+                                quote_namespace_if_needed(database),
+                                quote_name_if_needed(table)
+                            ),
+                        ));
                     }
-                    return Err(CatalogError::AlreadyExists(
-                        CatalogObject::Table,
-                        format!(
-                            "{}.{}",
-                            quote_namespace_if_needed(database),
-                            quote_name_if_needed(table)
-                        ),
-                    ));
-                }
-                Err(error) => {
                     return Err(CatalogError::External(format!(
                         "Failed to register Iceberg table: {error}"
                     )));

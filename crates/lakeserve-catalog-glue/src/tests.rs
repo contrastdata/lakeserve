@@ -234,6 +234,54 @@ async fn staged_create_if_not_exists_uses_the_attempt_outcome_not_the_current_po
 }
 
 #[tokio::test]
+async fn staged_create_clears_only_a_definite_glue_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    for (reply, unknown) in [
+        (glue_error("AccessDeniedException"), false),
+        (ResponseTemplate::new(503), true),
+        (
+            ResponseTemplate::new(200).set_body_raw("{", "application/json"),
+            true,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(target("CreateTable"))
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("GetTable"))
+            .respond_with(glue_error("AccessDeniedException"))
+            .expect(u64::from(unknown))
+            .mount(&server)
+            .await;
+        let mut options = create_options();
+        options
+            .properties
+            .push(("metadata_location".into(), first.clone()));
+        options.is_write_precondition = false;
+        options.publish_deadline = Some(PublishDeadline::start());
+        let mut submitted = false;
+        let error = lakeserve_catalog::publication::track(
+            &mut submitted,
+            provider(&server).create_table(&db(), "t", options),
+        )
+        .await
+        .unwrap_err();
+        if unknown {
+            assert!(
+                matches!(error, CatalogError::CommitStateUnknown(_)),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, CatalogError::Forbidden(_)), "{error}");
+        }
+        assert_eq!(submitted, unknown);
+    }
+}
+
+#[tokio::test]
 async fn publish_deadline_after_a_swap_attempt_blocks_throttle_retries_but_not_outcome_checks() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let dir = tempfile::tempdir().unwrap();

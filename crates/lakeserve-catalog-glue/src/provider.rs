@@ -256,6 +256,26 @@ impl GlueCatalogProvider {
         new: &str,
         publish_deadline: Option<PublishDeadline>,
     ) -> CatalogResult<()> {
+        self.swap_metadata_location_with_rejection(
+            database,
+            table,
+            previous,
+            new,
+            publish_deadline,
+            || {},
+        )
+        .await
+    }
+
+    async fn swap_metadata_location_with_rejection(
+        &self,
+        database: &str,
+        table: &str,
+        previous: Option<&str>,
+        new: &str,
+        publish_deadline: Option<PublishDeadline>,
+        rejected: impl FnOnce() + Send,
+    ) -> CatalogResult<()> {
         if publish_deadline.is_some() {
             lakeserve_catalog::publication::preparing();
         }
@@ -311,20 +331,20 @@ impl GlueCatalogProvider {
                     .await
             }
         };
-        match result {
-            Ok(()) => {}
-            Err(e) if e.state_unknown() => {
+        if let Err(e) = result {
+            if e.state_unknown() {
                 return self
                     .check_commit(database, table, previous, new, &metadata, e)
                     .await;
             }
-            Err(e) if e.is_concurrent_modification() || e.is_already_exists() => {
+            rejected();
+            if e.is_concurrent_modification() || e.is_already_exists() {
                 return Err(CatalogError::Conflict(format!(
                     "{}: {e}",
                     qualified(database, table)
                 )));
             }
-            Err(e) => return Err(table_error(database, table, e)),
+            return Err(table_error(database, table, e));
         }
         // The table is now what this commit made it: the next statement reads it from here.
         let committed = Table {
@@ -632,19 +652,21 @@ impl CatalogProvider for GlueCatalogProvider {
         } else {
             None
         };
-        let result = self
-            .swap_metadata_location(
+        match self
+            .swap_metadata_location_with_rejection(
                 &name,
                 table,
                 previous.as_deref(),
                 location,
                 options.publish_deadline,
+                || {
+                    if options.publish_deadline.is_some() {
+                        lakeserve_catalog::publication::preparing_retry();
+                    }
+                },
             )
-            .await;
-        if options.publish_deadline.is_some() && matches!(result, Err(CatalogError::Conflict(_))) {
-            lakeserve_catalog::publication::preparing_retry();
-        }
-        match result {
+            .await
+        {
             Err(CatalogError::Conflict(_)) if previous.is_none() => {
                 if options.mode.ignore_if_exists() {
                     self.forget(&name, table);
