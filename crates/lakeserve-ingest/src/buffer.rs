@@ -47,7 +47,7 @@ struct Tables<A: Append> {
 
 /// One table's buffer, kept by the task that commits to it.
 struct Table<A: Append> {
-    key: TableKey,
+    uuid: Uuid,
     /// What the table's inserts are ranked by among the work of the server's queries.
     work: Arc<Work>,
     pending: Mutex<Vec<Statement<A>>>,
@@ -56,6 +56,7 @@ struct Table<A: Append> {
 }
 
 struct Statement<A: Append> {
+    key: TableKey,
     batches: Vec<RecordBatch>,
     bytes: usize,
     answer: oneshot::Sender<Result<i64, Arc<A::Error>>>,
@@ -163,17 +164,18 @@ impl<A: Append> Buffer<A> {
         let (answer, answered) = oneshot::channel();
         {
             let mut tables = lock(&inner.tables);
-            let Some(table) = inner.table(&mut tables, table) else {
+            let Some(buffer) = inner.table(&mut tables, table) else {
                 drop(tables);
                 inner.release(bytes);
                 return Err(InsertError::Closed);
             };
-            lock(&table.pending).push(Statement {
+            lock(&buffer.pending).push(Statement {
+                key: table.clone(),
                 batches,
                 bytes,
                 answer,
             });
-            table.arrived.notify_one();
+            buffer.arrived.notify_one();
         }
         inner.counters.statements.fetch_add(1, Ordering::Relaxed);
         inner.counters.rows.fetch_add(rows, Ordering::Relaxed);
@@ -224,7 +226,7 @@ impl<A: Append> Inner<A> {
             return Some(Arc::clone(table));
         }
         let table = Arc::new(Table {
-            key: key.clone(),
+            uuid: key.uuid,
             work: Arc::new(Work::new()),
             pending: Mutex::new(Vec::new()),
             arrived: Notify::new(),
@@ -263,12 +265,12 @@ impl<A: Append> Inner<A> {
     async fn commit_loop(self: Arc<Self>, table: Arc<Table<A>>) {
         let mut last_commit: Option<Instant> = None;
         loop {
-            if !self.wait_for_rows(&table).await {
+            let Some(key) = self.wait_for_rows(&table).await else {
                 return;
-            }
+            };
             let mut extra = std::time::Duration::ZERO;
             if !self.closing.is_cancelled() {
-                match self.pressure.refresh(&table.key).await {
+                match self.pressure.refresh(&key).await {
                     InsertPressure::None => {}
                     InsertPressure::Slow { extra_interval } => extra = extra_interval,
                     InsertPressure::Reject { retry_after } => extra = retry_after,
@@ -287,11 +289,14 @@ impl<A: Append> Inner<A> {
                     }
                 }
             }
-            let statements = std::mem::take(&mut *lock(&table.pending));
-            if statements.is_empty() {
-                continue;
-            }
-            self.commit(&table, statements).await;
+            let statements = {
+                let mut pending = lock(&table.pending);
+                match pending.iter().position(|s| s.key != key) {
+                    Some(n) => pending.drain(..n).collect(),
+                    None => std::mem::take(&mut *pending),
+                }
+            };
+            self.commit(&key, &table.work, statements).await;
             last_commit = Some(Instant::now());
         }
     }
@@ -300,12 +305,12 @@ impl<A: Append> Inner<A> {
         lock(&table.pending).iter().map(|s| s.bytes).sum()
     }
 
-    /// Waits until `table` has rows: false once it is to stop, having been idle or with the
+    /// Waits until `table` has rows: `None` once it is to stop, having been idle or with the
     /// buffer closed, and the buffer no longer keeps it.
-    async fn wait_for_rows(&self, table: &Arc<Table<A>>) -> bool {
+    async fn wait_for_rows(&self, table: &Arc<Table<A>>) -> Option<TableKey> {
         loop {
-            if !lock(&table.pending).is_empty() {
-                return true;
+            if let Some(first) = lock(&table.pending).first() {
+                return Some(first.key.clone());
             }
             let idle = self.closing.is_cancelled()
                 || timeout(self.options.idle, async {
@@ -319,17 +324,17 @@ impl<A: Append> Inner<A> {
             if idle {
                 let mut tables = lock(&self.tables);
                 if lock(&table.pending).is_empty() {
-                    tables.by_uuid.remove(&table.key.uuid);
+                    tables.by_uuid.remove(&table.uuid);
                     self.counters
                         .tables
                         .store(tables.by_uuid.len(), Ordering::Relaxed);
-                    return false;
+                    return None;
                 }
             }
         }
     }
 
-    async fn commit(&self, table: &Table<A>, statements: Vec<Statement<A>>) {
+    async fn commit(&self, key: &TableKey, work: &Arc<Work>, statements: Vec<Statement<A>>) {
         let bytes: usize = statements.iter().map(|s| s.bytes).sum();
         let mut batches = Vec::new();
         let mut answers = Vec::with_capacity(statements.len());
@@ -339,7 +344,7 @@ impl<A: Append> Inner<A> {
         }
         let result = self
             .append
-            .append(&table.key, &table.work, batches)
+            .append(key, work, batches)
             .await
             .map_err(Arc::new);
         self.release(bytes);
@@ -349,7 +354,7 @@ impl<A: Append> Inner<A> {
                 log::warn!(
                     "a commit of {} buffered inserts into {} failed: {e}",
                     answers.len(),
-                    table.key
+                    key
                 );
                 self.counters.failed_commits.fetch_add(1, Ordering::Relaxed)
             }

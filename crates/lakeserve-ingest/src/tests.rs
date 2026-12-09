@@ -33,6 +33,7 @@ struct Seen {
     started: Instant,
     ended: Instant,
     table: Uuid,
+    name: Vec<String>,
     rows: Vec<usize>,
 }
 
@@ -86,6 +87,7 @@ impl Append for Fake {
             started,
             ended: Instant::now(),
             table: table.uuid,
+            name: table.name.clone(),
             rows: batches.iter().map(RecordBatch::num_rows).collect(),
         });
         match self.fail.lock().unwrap().clone() {
@@ -284,6 +286,18 @@ async fn tables_commit_apart() {
     let mut expected = vec![a.uuid, b.uuid];
     expected.sort();
     assert_eq!(tables, expected);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renamed_tables_next_commit_uses_its_new_name() {
+    let fake = Fake::new();
+    let buffer = buffer(&fake, options());
+    let mut table = key("old");
+    buffer.insert(&table, rows(1), 1).await.unwrap();
+    table.name = key("new").name;
+    buffer.insert(&table, rows(1), 1).await.unwrap();
+    assert_eq!(fake.seen()[1].name, table.name);
     buffer.close().await;
 }
 
