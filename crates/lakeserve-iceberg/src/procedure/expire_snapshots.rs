@@ -21,6 +21,7 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
+use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, PublishDeadline};
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use object_store::path::Path;
@@ -512,7 +513,8 @@ pub(super) async fn verify_expiry_predecessor(
         return Ok(());
     }
     if let Ok(url) = Url::parse(previous)
-        && (url.scheme(), url.authority()) == (table_url.scheme(), table_url.authority())
+        && store_scope(url.scheme(), url.authority())
+            == store_scope(table_url.scheme(), table_url.authority())
         && let Ok(store) = ctx.runtime_env().object_store_registry.get_store(table_url)
         && let Ok(bytes) = load_metadata_file_bytes(&store, previous).await
         && let Ok(before) = TableMetadata::from_json(&bytes)

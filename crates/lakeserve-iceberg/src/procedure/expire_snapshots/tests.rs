@@ -99,7 +99,7 @@ async fn expiry_racing_a_new_tag_reports_the_lost_ref_and_refuses_deletion() -> 
     let mut current = base;
     current.refs.insert("new".into(), tag(10, None));
     check_requirements(Some(&current), &requirements)?;
-    let previous = "s3://bucket/t/metadata/tagged.metadata.json";
+    let previous = "s3a://bucket/t/metadata/tagged.metadata.json";
     table
         .put(previous, serde_json::to_vec(&current).expect("metadata"))
         .await;
@@ -136,7 +136,9 @@ async fn expiry_racing_a_new_tag_reports_the_lost_ref_and_refuses_deletion() -> 
 async fn an_unverifiable_expiry_commit_never_starts_garbage_collection() -> Result<()> {
     let table = files::Table::new();
     let base = "s3://bucket/t/metadata/base.metadata.json";
-    let unreadable = serde_json::json!({"metadata":{"metadata-log":[{"metadata-file":"s3://bucket/t/metadata/gone.metadata.json"}]}});
+    let unreadable = serde_json::json!({"metadata":{"metadata-log":[
+        {"metadata-file":base}, {"metadata-file":"s3://bucket/t/metadata/gone.metadata.json"}
+    ]}});
     let absent = serde_json::json!({"metadata":{"metadata-log":[]}});
     for response in [Some(&unreadable), Some(&absent), None] {
         let error = verify_expiry_predecessor(&table.ctx, &table.url, Some(base), response, &[])
