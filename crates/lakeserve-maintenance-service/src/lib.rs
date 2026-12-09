@@ -546,9 +546,6 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     let ids = Arc::new(GeneratedSnapshotIds::default());
     if let Some(state) = shared.lock().get_mut(name) {
         state.running = Some(action.kind());
-        if matches!(action, Action::RemoveOrphanFiles) {
-            state.last_runs.orphan_ms = Some(now);
-        }
         state.own = Arc::clone(&ids);
     }
     let sql = match execute::statement(name, &action, &policy, counts.sorted) {
@@ -561,20 +558,21 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
 }
 
 fn finish(shared: &Shared, name: &[String], action: Action, result: Result<u64>) -> Outcome {
-    if result.as_ref().is_err_and(execute::is_conflict) {
-        return Outcome::Conflict;
-    }
+    let conflict = result.as_ref().is_err_and(execute::is_conflict);
     let finished = shared.now();
     if let Some(state) = shared.lock().get_mut(name) {
         match action {
+            Action::RemoveOrphanFiles => state.last_runs.orphan_ms = Some(finished),
+            _ if conflict => {}
             Action::ExpireSnapshots { .. } => state.last_runs.expire_ms = Some(finished),
             Action::ComputeStats => state.last_runs.stats_ms = Some(finished),
             Action::RemoveDeletes { .. } => state.last_runs.deletes_ms = Some(finished),
-            Action::Compact { .. } | Action::RemoveOrphanFiles => {}
+            Action::Compact { .. } => {}
         }
     }
     let rows = match result {
         Ok(rows) => rows,
+        Err(_) if conflict => return Outcome::Conflict,
         Err(error) => return Outcome::Failed(error.to_string()),
     };
     let counters = &shared.counters;
