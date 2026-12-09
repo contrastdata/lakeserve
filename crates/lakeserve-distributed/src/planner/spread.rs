@@ -11,11 +11,12 @@
 //! What each costs depends on where the ranges were read and on how busy the workers are:
 //!
 //! - Where: the coordinator records the workers that read each column of each range
-//!   ([`ReadLocality`]). A range is warm on the workers that read every column the work reads,
-//!   and cold elsewhere. A range no worker is known to have read
-//!   is cold anywhere: spreading it is not credited with fetching it faster, so work whose data is
-//!   nowhere warm stays whole, and is warm on its worker when it runs again. Data starts out warm
-//!   on its owners when it is written through the cluster, or read by a stage that fans out.
+//!   ([`ReadLocality`]). Of each range, the columns the work reads are warm on the workers that read
+//!   them, and cold elsewhere: a worker that other queries had read some of them on holds that part.
+//!   What no worker is known to have read is cold anywhere: spreading it is not credited with
+//!   fetching it faster, so work whose data is nowhere warm stays whole, and is warm on its worker
+//!   when it runs again. Data starts out warm on its owners when it is written through the cluster,
+//!   or read by a stage that fans out.
 //! - How busy: the coordinator times the tasks it runs on each worker ([`TaskTimes`]). Under
 //!   load a task waits before and while it runs, and that wait is about as long for a small task
 //!   as for one many times its size and varies widely from task to task. Work spread over several
@@ -134,25 +135,47 @@ pub(super) fn choose(
         );
     }
     let bits: Vec<u64> = workers.iter().map(|w| worker_bit(&w.id)).collect();
-    let holders: Vec<u64> = locality.holders(
+    // The share of each range's columns that each worker read, its columns taken as alike in size,
+    // and the most that any worker read.
+    let readers = locality.readers(
         weighed
             .iter()
             .map(|split| (location(&split.file), split.range, &split.columns[..])),
     );
+    let read: Vec<Vec<f64>> = readers
+        .iter()
+        .map(|columns| {
+            bits.iter()
+                .map(|&bit| {
+                    let held = columns
+                        .iter()
+                        .filter(|&&readers| readers & bit != 0)
+                        .count();
+                    held as f64 / columns.len().max(1) as f64
+                })
+                .collect()
+        })
+        .collect();
+    let most: Vec<f64> = read
+        .iter()
+        .map(|shares| shares.iter().copied().fold(0.0, f64::max))
+        .collect();
     // Spread, each range goes where a fanned-out stage places it.
     let owners = spread_owners(workers, &weighed, bound);
     // A worker holds what it read, and is taken to hold what it owns and no worker is known to
     // have read, as owners do once a stage reads it.
     let mut held = vec![0u64; workers.len()];
-    for ((split, &holding), &owner) in weighed.iter().zip(&holders).zip(&owners) {
-        for (worker, &bit) in bits.iter().enumerate() {
-            if holding & bit != 0 || (holding == 0 && worker == owner) {
-                held[worker] += split.bytes;
-            }
+    for (i, (split, &owner)) in weighed.iter().zip(&owners).enumerate() {
+        for (worker, held) in held.iter_mut().enumerate() {
+            let unread = if worker == owner { 1.0 - most[i] } else { 0.0 };
+            *held += (split.bytes as f64 * (read[i][worker] + unread)).round() as u64;
         }
     }
     let decoded_of = |split: &Split| decoded as f64 * split.bytes as f64 / total as f64;
-    // What each worker would do, its ranges where they are held now or, `warmed`, once it read them.
+    // What each worker would do, its ranges where they are held now or, `warmed`, once it read
+    // them: of each range, the columns it read are warm, those that only another worker read are
+    // elsewhere, and those that none read nowhere, the most read by one worker standing for all
+    // that any read.
     let shares = |runner: &dyn Fn(usize) -> usize, warmed: bool| {
         let mut shares = vec![Share::default(); workers.len()];
         for (i, split) in weighed.iter().enumerate() {
@@ -160,12 +183,14 @@ pub(super) fn choose(
             let share = &mut shares[worker];
             share.tasked = true;
             let bytes = decoded_of(split);
-            match holders[i] {
-                _ if warmed => share.warm += bytes,
-                0 => share.nowhere += bytes,
-                holding if holding & bits[worker] != 0 => share.warm += bytes,
-                _ => share.elsewhere += bytes,
+            if warmed {
+                share.warm += bytes;
+                continue;
             }
+            let own = read[i][worker];
+            share.warm += bytes * own;
+            share.elsewhere += bytes * (most[i] - own);
+            share.nowhere += bytes * (1.0 - most[i]);
         }
         shares
     };
@@ -513,6 +538,51 @@ mod tests {
             (2, 12 * (8 << 20)),
             "the worker that read it all"
         );
+    }
+
+    #[test]
+    fn work_runs_whole_where_other_queries_read_most_of_its_columns() {
+        let workers = workers();
+        let columns = |names: &[&str]| -> std::sync::Arc<[std::sync::Arc<str>]> {
+            names
+                .iter()
+                .map(|&name| std::sync::Arc::from(name))
+                .collect()
+        };
+        let splits = split::reading(splits(4, 8 << 20), &columns(&["x", "y", "z"]));
+        // Another query read two of its three columns on "c", and a third the other on "a".
+        let locality = ReadLocality::default();
+        let read = |worker: &str, names: &[&str]| {
+            let splits = split::reading(splits.clone(), &columns(names));
+            locality.record(worker, &split::reads(&splits)[..]);
+        };
+        read("c", &["x", "y"]);
+        read("a", &["z"]);
+        let refs: Vec<&Split> = splits.iter().collect();
+        let choice = pick(&refs, 30 << 20, 1, &workers, &[0.0; 4], &locality, None);
+        assert_eq!(order(&choice)[..2], [2, 0], "{choice:?}");
+        let Choice::Whole(ranking) = choice else {
+            return;
+        };
+        // It holds two thirds of each range, and the third that no worker read of those it owns.
+        let held = |worker: usize| {
+            ranking
+                .iter()
+                .find(|&&(w, _)| w == worker)
+                .map_or(0, |&(_, held)| held)
+        };
+        let range = (8u64 << 20) as f64;
+        let owned = |worker: usize| {
+            let owners = spread_owners(&workers, &refs, BOUND);
+            owners.iter().filter(|&&owner| owner == worker).count() as f64
+        };
+        for (worker, read) in [(2, 2.0 / 3.0), (0, 1.0 / 3.0), (1, 0.0)] {
+            let expected = range * (4.0 * read + owned(worker) / 3.0);
+            assert!(
+                (held(worker) as f64 - expected).abs() < 4.0,
+                "{worker}: {ranking:?}"
+            );
+        }
     }
 
     /// The workers of a whole choice, the first first.

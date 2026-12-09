@@ -5,9 +5,11 @@
 //! worker, a query run whole on one worker reads all its ranges there, and warming after a write
 //! puts each written range in its owner's cache. Keeping the readers of each column of each range
 //! lets placement weigh where a query's data is cached instead of assuming it. A cache holds the
-//! column chunks that were read, not whole ranges, so a range is taken as held by a worker only for
-//! a query whose columns that worker read, every one of them. A worker that read a range keeps
-//! holding it when another reads it too: caches hold far more than one query reads.
+//! column chunks that were read, not whole ranges, so a worker holds of a range, for a query, the
+//! columns of it that the worker read: all of the range for a query whose columns it read every one
+//! of, and part of it for one whose columns other queries read only some of there. A worker that
+//! read a range keeps holding it when another reads it too: caches hold far more than one query
+//! reads.
 //!
 //! The record is a hint, bounded in memory. Reads are kept by a hash of their file, range and
 //! column, with the set of workers that read it as bits of a word, a worker's bit chosen by a hash
@@ -83,10 +85,23 @@ impl ReadLocality {
 
     /// The workers that hold each of `reads`, as [`worker_bit`]s: those that read every one of its
     /// columns, or every column of its range.
+    #[cfg(test)]
     pub(crate) fn holders<'a>(
         &self,
         reads: impl IntoIterator<Item = (&'a str, u64, &'a [Arc<str>])>,
     ) -> Vec<u64> {
+        self.readers(reads)
+            .into_iter()
+            .map(|columns| columns.into_iter().fold(u64::MAX, |held, read| held & read))
+            .collect()
+    }
+
+    /// The workers that read each column of each of `reads`, as [`worker_bit`]s, or every column of
+    /// its range; for a read of no columns named, a single entry of those that read its range whole.
+    pub(crate) fn readers<'a>(
+        &self,
+        reads: impl IntoIterator<Item = (&'a str, u64, &'a [Arc<str>])>,
+    ) -> Vec<Vec<u64>> {
         let reads: Vec<(u64, Vec<u64>)> = reads
             .into_iter()
             .map(|(location, range, columns)| {
@@ -102,13 +117,13 @@ impl ReadLocality {
             .into_iter()
             .map(|(whole, columns)| {
                 let whole = generations.get(whole);
-                columns
-                    .into_iter()
-                    .fold(None, |held: Option<u64>, column| {
-                        let read = generations.get(column) | whole;
-                        Some(held.map_or(read, |held| held & read))
-                    })
-                    .unwrap_or(whole)
+                match columns.is_empty() {
+                    true => vec![whole],
+                    false => columns
+                        .into_iter()
+                        .map(|column| generations.get(column) | whole)
+                        .collect(),
+                }
             })
             .collect()
     }
@@ -174,6 +189,24 @@ mod tests {
                 ("t/1", 0, &x[..]),
             ]),
             [a, a | b, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn the_readers_of_each_column_are_known_apart() {
+        let locality = ReadLocality::default();
+        let (a, b) = (worker_bit("a"), worker_bit("b"));
+        locality.record("a", &[read("t/0", 0, &["x", "y"])]);
+        locality.record("b", &[read("t/0", 0, &["y"]), read("t/1", 0, &[])]);
+        let (xyz, none) = (columns(&["x", "y", "z"]), columns(&[]));
+        assert_eq!(
+            locality.readers([
+                ("t/0", 0, &xyz[..]),
+                ("t/1", 0, &xyz[..]),
+                ("t/1", 0, &none[..]),
+                ("t/2", 0, &none[..]),
+            ]),
+            [vec![a, a | b, 0], vec![b, b, b], vec![b], vec![0]]
         );
     }
 

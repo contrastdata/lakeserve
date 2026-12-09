@@ -316,7 +316,7 @@ mod tests {
                 beside,
             }
             .delay()
-            .unwrap()
+            .unwrap_or(f64::NAN)
         };
         // Alone, it took longer than estimated for what the estimate leaves out, such as the joins
         // of a query run whole: it waited for nothing.
@@ -337,25 +337,31 @@ mod tests {
     #[test]
     fn the_tasks_beside_a_task_are_those_that_ran_on_its_worker_meanwhile() {
         let times = Arc::new(TaskTimes::default());
-        let last = |worker: &str| *times.workers()[worker].finished.back().unwrap();
+        // The seconds beside the last task finished on `worker`, and its own.
+        let last = |worker: &str| {
+            times.workers()[worker]
+                .finished
+                .back()
+                .map_or((f64::NAN, f64::NAN), |task| (task.beside, task.took))
+        };
         times.start("a", 0.0).finish(Some(1.0), 0.0);
-        assert!(last("a").beside < 1e-9, "{:?}", last("a"));
+        assert!(last("a").0 < 1e-9, "{:?}", last("a"));
         let task = times.start("a", 0.0);
         let other = times.start("a", 0.0);
         let elsewhere = times.start("b", 0.0);
         std::thread::sleep(Duration::from_millis(20));
         task.finish(Some(1.0), 0.0);
-        let finished = last("a");
+        let (beside, took) = last("a");
         // The other task ran beside it from just after its start; the one on "b" did not.
-        assert!(finished.beside > 0.0, "{finished:?}");
-        assert!(finished.beside <= finished.took + 1e-9, "{finished:?}");
+        assert!(beside > 0.0, "{beside} beside in {took}");
+        assert!(beside <= took + 1e-9, "{beside} beside in {took}");
         drop((other, elsewhere));
         // Other coordinators' tasks count as they ran at its start and end.
         times.start("c", 2.0).finish(Some(1.0), 4.0);
-        let finished = last("c");
+        let (beside, took) = last("c");
         assert!(
-            (finished.beside - 3.0 * finished.took).abs() < 1e-9,
-            "{finished:?}"
+            (beside - 3.0 * took).abs() < 1e-9,
+            "{beside} beside in {took}"
         );
     }
 
