@@ -59,7 +59,7 @@ impl UnavailableError {
 
     /// The [`UnavailableError`] that caused `error`, if one did.
     pub fn of(error: &DataFusionError) -> Option<&Self> {
-        match error.find_root() {
+        match CommonErrorCause::retryable_root(error)? {
             DataFusionError::External(e) => e.downcast_ref::<UnavailableError>(),
             _ => None,
         }
@@ -139,6 +139,10 @@ impl fmt::Display for CommonErrorCause {
 impl CommonErrorCause {
     pub fn is_retryable(&self) -> bool {
         !matches!(self, Self::CommitStateUnknown(_))
+    }
+
+    pub fn retryable_root(error: &DataFusionError) -> Option<&DataFusionError> {
+        Self::new(error).is_retryable().then(|| error.find_root())
     }
 
     fn build(
