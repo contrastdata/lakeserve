@@ -2491,8 +2491,8 @@ fn page(offset: usize, rows: usize) -> String {
 
 impl Reusing {
     /// Has the session read the scan under a top-N of few rows with late materialization, as
-    /// the sessions of a server do.
-    fn materializing_late(&mut self) {
+    /// the sessions of a server do for larger scans.
+    fn materializing_late(&mut self) -> Result<()> {
         let rules = PhysicalOptimizerOptions {
             before_filter_pushdown: vec![Arc::new(LateMaterialization)],
             ..Default::default()
@@ -2501,6 +2501,8 @@ impl Reusing {
             .with_physical_optimizer_rules(get_physical_optimizers(rules))
             .build();
         self.tables.session = SessionContext::new_with_state(state);
+        // Whatever the size of its columns.
+        self.set("lakeserve.optimizer.late_materialization_min_bytes", "0")
     }
 }
 
@@ -2532,7 +2534,7 @@ async fn spread(window: usize) -> Result<Reusing> {
         );
         reusing.sql(&insert).await?;
     }
-    reusing.materializing_late();
+    reusing.materializing_late()?;
     Ok(reusing)
 }
 

@@ -58,9 +58,11 @@ impl PhysicalOptimizerRule for LateMaterialization {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let max_rows = LakeserveOptions::of(config)?
-            .optimizer
-            .late_materialization_max_rows;
+        let options = &LakeserveOptions::of(config)?.optimizer;
+        let (max_rows, min_bytes) = (
+            options.late_materialization_max_rows,
+            options.late_materialization_min_bytes,
+        );
         if max_rows == 0 {
             return Ok(plan);
         }
@@ -68,7 +70,7 @@ impl PhysicalOptimizerRule for LateMaterialization {
         plan.transform_down(|node| {
             let rewritten = match kept_rows(&node) {
                 // A plan that cannot be rewritten runs as it is.
-                Some(rows) if rows <= max_rows => fetched_late(&node, rows, &config)
+                Some(rows) if rows <= max_rows => fetched_late(&node, rows, min_bytes, &config)
                     .unwrap_or_else(|error| {
                         log::warn!("not reading the rows of a top-N late: {error}");
                         None
@@ -313,6 +315,7 @@ impl Walk {
 fn fetched_late(
     top: &Arc<dyn ExecutionPlan>,
     rows: usize,
+    min_bytes: u64,
     config: &Arc<ConfigOptions>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let schema = top.schema();
@@ -335,7 +338,7 @@ fn fetched_late(
     };
     let mut narrowed = vec![];
     for scan in walk.scans.iter().filter(once) {
-        if let Some(scan) = NarrowedScan::of(&scan.scan, &scan.demand, rows, config)? {
+        if let Some(scan) = NarrowedScan::of(&scan.scan, &scan.demand, rows, min_bytes, config)? {
             narrowed.push(scan);
         }
     }
@@ -461,6 +464,7 @@ impl NarrowedScan {
         scan: &Arc<dyn ExecutionPlan>,
         demand: &[Demand],
         rows: usize,
+        min_bytes: u64,
         config: &Arc<ConfigOptions>,
     ) -> Result<Option<Self>> {
         let Some((file_scan, parquet)) = parquet_scan(scan) else {
@@ -504,7 +508,7 @@ impl NarrowedScan {
             .iter()
             .map(|&column| table_schema.field(read[column]).name().as_str())
             .collect();
-        if !worth_fetching(file_scan, &names, rows) {
+        if !worth_fetching(file_scan, &names, rows, min_bytes) {
             log::debug!("not fetching a scan's rows late: reading {names:?} for {rows} rows is not worth it");
             return Ok(None);
         }
@@ -629,10 +633,6 @@ fn plain_columns(projection: &ProjectionExprs) -> Option<Vec<usize>> {
 /// in the scan.
 const FETCH_SHARE: u64 = 4;
 
-/// The fewest bytes of the columns in the scan for which reading them late is worth its round
-/// trip to the store and its row ids.
-const MIN_SAVED_BYTES: u64 = 16 << 20;
-
 /// The most rows of a page of a column, as writers cut them: Parquet's default.
 const PAGE_ROWS: u64 = 20_000;
 
@@ -650,9 +650,9 @@ const ROWS_WITHOUT_SIZES: usize = 100;
 /// page of each column that holds it, or the column's whole chunk in a file without an offset
 /// index, at most each once. Late reading is worth it where it reads a fraction
 /// ([`FETCH_SHARE`]) of the scan's bytes of the columns, and saves a round trip's worth of
-/// them at least ([`MIN_SAVED_BYTES`]). A scan whose files planning did not size reads its
+/// them at least (`min_bytes`). A scan whose files planning did not size reads its
 /// columns late for few rows ([`ROWS_WITHOUT_SIZES`]).
-fn worth_fetching(file_scan: &FileScanConfig, names: &[&str], rows: usize) -> bool {
+fn worth_fetching(file_scan: &FileScanConfig, names: &[&str], rows: usize, min_bytes: u64) -> bool {
     // The bytes of the columns in the row groups the scan reads, and the units of them that a
     // read of one row reads.
     let mut scanned = 0u64;
@@ -687,7 +687,7 @@ fn worth_fetching(file_scan: &FileScanConfig, names: &[&str], rows: usize) -> bo
         0 => 0,
         units => scanned / units * (rows as u64).min(units),
     };
-    scanned >= MIN_SAVED_BYTES && fetched.saturating_mul(FETCH_SHARE) <= scanned
+    scanned >= min_bytes && fetched.saturating_mul(FETCH_SHARE) <= scanned
 }
 
 /// The scan of `columns` of the output of the scan `file_scan` with the source `parquet`, of
