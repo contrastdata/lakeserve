@@ -42,6 +42,12 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
     let eligible = matches!(options.mode, SinkMode::Append)
         && matches!(options.output, CommandOutput::Empty | CommandOutput::Count)
         && lakehouse_table.format == LakehouseFormat::Iceberg
+        && !lakehouse_table
+            .rest_session
+            .as_ref()
+            .is_some_and(|session| {
+                session.storage_credential_count > 0 || session.vended_credentials.get().is_some()
+            })
         && !options.defer_commit
         && options.planned_metadata_location.is_none()
         && options.target_file_size.is_none()
@@ -168,6 +174,55 @@ mod tests {
             let plan = LogicalPlanBuilder::scan(name, Arc::clone(&source), None)?.build()?;
             assert_eq!(rows_come_with_the_statement(&plan), inline);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_table_with_session_storage_credentials_is_not_buffered() -> Result<()> {
+        use datafusion::prelude::SessionContext;
+        use lakeserve_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, IcebergRestTableSessionRef,
+            LakehouseAuthority, LakehouseExecutionContext, LakehouseOperation, ScanAuthority,
+        };
+        use lakeserve_source::datasource::{DataSource, SinkInfo};
+
+        let mut target = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("rest".into()),
+            vec!["t".into()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: None,
+            },
+            LakehouseOperation::Write,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::PathManaged,
+            ScanAuthority::ClientLakeSource,
+        );
+        target.rest_session = Some(IcebergRestTableSessionRef {
+            fingerprint: "session".into(),
+            storage_credential_count: 1,
+            scan_planning_mode: None,
+            remote_signing_enabled: false,
+            vended_credentials: Default::default(),
+        });
+        let plan = crate::lake_source::IcebergLakeSource
+            .create_writer(
+                &SessionContext::new().state(),
+                SinkInfo {
+                    input: LogicalPlanBuilder::empty(true).build()?,
+                    sql_insert: true,
+                    mode: SinkMode::Append,
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![OptionLayer::OptionList {
+                        items: vec![("path".into(), "file:///t".into())],
+                    }],
+                    lakehouse_table: Some(target),
+                },
+            )
+            .await?;
+        assert!(bufferable_append(&plan).is_none());
         Ok(())
     }
 }
