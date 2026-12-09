@@ -63,6 +63,7 @@ enum AfterRefusal {
     /// That it has no such table.
     NotFound,
     RenamedAfterUnknown,
+    LostPointerResponse,
     /// Not at all.
     Fails,
 }
@@ -91,7 +92,7 @@ impl RefusingCatalog {
             AfterRefusal::Answers
         };
         let properties = match answer {
-            AfterRefusal::Answers => vec![(
+            AfterRefusal::Answers | AfterRefusal::LostPointerResponse => vec![(
                 "metadata_location".to_string(),
                 self.metadata_location.clone(),
             )],
@@ -201,6 +202,9 @@ impl CatalogProvider for RefusingCatalog {
     ) -> CatalogResult<()> {
         assert_eq!(options.publish_deadline(), Some(self.writer_deadline));
         self.refused.store(true, Ordering::SeqCst);
+        if self.after_refusal == AfterRefusal::LostPointerResponse {
+            return Err(CatalogError::External("pointer request interrupted".into()));
+        }
         if self.after_refusal == AfterRefusal::RenamedAfterUnknown {
             return Err(CatalogError::CommitStateUnknown(
                 "lost pointer update answer".to_string().into(),
@@ -529,6 +533,22 @@ async fn expired_publication_abandons_staged_and_ordinary_writer_files() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn an_unclassified_submitted_pointer_error_does_not_delete_staged_files() {
+    let (kept, error) = refused_write(
+        table(false, 1).await,
+        AfterRefusal::LostPointerResponse,
+        lakehouse_table(
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        ),
+        true,
+    )
+    .await;
+    assert!(kept, "{error}");
+    assert!(error.contains("commit state unknown"), "{error}");
 }
 
 #[tokio::test]

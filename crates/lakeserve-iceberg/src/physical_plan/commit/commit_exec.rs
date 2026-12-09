@@ -533,13 +533,7 @@ impl IcebergCommitExec {
                 &mut statement.publishing,
             )
             .await;
-        if result
-            .as_ref()
-            .is_err_and(crate::catalog_support::commit::definitely_rejected)
-        {
-            statement.publication_did_not_happen();
-        }
-        result
+        classify_submission(result, statement)
     }
 
     async fn update_catalog_metadata_location(
@@ -559,13 +553,7 @@ impl IcebergCommitExec {
                 &mut statement.publishing,
             )
             .await;
-        if result
-            .as_ref()
-            .is_err_and(crate::catalog_support::commit::definitely_rejected)
-        {
-            statement.publication_did_not_happen();
-        }
-        result
+        classify_submission(result, statement)
     }
 
     /// Records the metadata location of a path table, which its metadata directory and not the
@@ -787,7 +775,7 @@ impl IcebergCommitExec {
                 }
                 Err(error)
             }
-            Err(error) if crate::catalog_support::commit::definitely_rejected(&error) => Err(error),
+            Err(error) if !is_catalog_conflict(&error) => Err(error),
             Err(error) => {
                 // The files are deleted only once the table is known not to have this
                 // commit's snapshot; a table that cannot be read keeps them.
@@ -813,9 +801,6 @@ impl IcebergCommitExec {
                     log::warn!("cannot remove unpublished metadata {path}: {delete}");
                 }
                 prepared.cleanup(statement).await;
-                if !is_catalog_conflict(&error) {
-                    return Err(error);
-                }
                 if creates_table {
                     plan_err!("Iceberg table was created concurrently: {table_url}")
                 } else {
@@ -2281,6 +2266,22 @@ fn is_commit_state_unknown(error: &DataFusionError) -> bool {
         DataFusionError::External(error)
             if matches!(error.downcast_ref::<CatalogError>(), Some(CatalogError::CommitStateUnknown(_)))
     )
+}
+
+fn classify_submission<T>(result: Result<T>, statement: &mut CommitStatement) -> Result<T> {
+    result.map_err(|error| {
+        if crate::catalog_support::commit::definitely_rejected(&error) {
+            statement.publication_did_not_happen();
+        } else if statement.publishing
+            && !is_catalog_conflict(&error)
+            && !is_commit_state_unknown(&error)
+        {
+            return DataFusionError::External(Box::new(CatalogError::CommitStateUnknown(
+                error.to_string().into(),
+            )));
+        }
+        error
+    })
 }
 
 /// Whether a catalog rejected a metadata location update because the location moved.
