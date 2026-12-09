@@ -1178,8 +1178,17 @@ impl ExecutionPlan for IcebergCommitExec {
                     .await
                     {
                         Ok(()) => {}
-                        Err(error) if is_catalog_conflict(&error) || is_commit_state_unknown(&error) => {
-                            return match Self::commit_outcome(&context, catalog_table, &object_store, snapshot_id).await {
+                        Err(error)
+                            if is_catalog_conflict(&error) || is_commit_state_unknown(&error) =>
+                        {
+                            return match Self::commit_outcome(
+                                &context,
+                                catalog_table,
+                                &object_store,
+                                snapshot_id,
+                            )
+                            .await
+                            {
                                 Some(true) => {
                                     statement.keep_all();
                                     commit_output_batch(schema, &output, commit_info.row_count)
@@ -1242,7 +1251,8 @@ impl ExecutionPlan for IcebergCommitExec {
                     let catalog_metadata_location = if first_attempt {
                         catalog_metadata_location.clone()
                     } else if let Some(catalog_table) = catalog_metadata_table {
-                        let location = Self::load_catalog_metadata_location(&context, catalog_table).await?;
+                        let location =
+                            Self::load_catalog_metadata_location(&context, catalog_table).await?;
                         if location.is_none() {
                             // Only NotFound means the table is gone, rather than unreadable.
                             return Ok(None);
@@ -1261,11 +1271,22 @@ impl ExecutionPlan for IcebergCommitExec {
                     let bytes = load_metadata_file_bytes(&object_store, &latest_meta).await?;
                     let table_meta = TableMetadata::from_json(&bytes)
                         .map_err(external_error)?;
-                    Ok::<_, DataFusionError>(Some((catalog_metadata_location, latest_meta, table_meta)))
+                    Ok::<_, DataFusionError>(Some((
+                        catalog_metadata_location,
+                        latest_meta,
+                        table_meta,
+                    )))
                 }
                 .await;
                 let (catalog_metadata_location, latest_meta, mut table_meta) = match read {
                     Ok(Some(read)) => read,
+                    // Our swap may have landed before the table was dropped: keep the files.
+                    Ok(None) if previous_outcome_unknown => {
+                        return Err(commit_state_unknown_error(
+                            "the catalog refused the commit and the table no longer exists",
+                            None,
+                        ));
+                    }
                     Ok(None) => {
                         statement.publication_did_not_happen();
                         return plan_err!("catalog-authoritative Iceberg table no longer exists");
@@ -1570,12 +1591,16 @@ impl ExecutionPlan for IcebergCommitExec {
                         .await
                         {
                             Ok(()) => {}
-                            Err(error) if is_catalog_conflict(&error) || is_commit_state_unknown(&error) => {
+                            Err(error)
+                                if is_catalog_conflict(&error) || is_commit_state_unknown(&error) =>
+                            {
                                 if is_catalog_conflict(&error) && attempts.retry().await {
                                     // The swap may have taken effect. Resolve it on the next
                                     // authoritative read, without an extra outcome lookup.
                                     last_outcome_unknown = true;
-                                    log::warn!("Iceberg metadata location update conflict: {error}");
+                                    log::warn!(
+                                        "Iceberg metadata location update conflict: {error}"
+                                    );
                                     continue;
                                 }
                                 return match Self::commit_outcome(
@@ -1590,7 +1615,9 @@ impl ExecutionPlan for IcebergCommitExec {
                                         statement.keep_all();
                                         commit_output_batch(schema, &output, commit_info.row_count)
                                     }
-                                    Some(false) if is_catalog_conflict(&error) => Err(commit_conflict_error(attempts)),
+                                    Some(false) if is_catalog_conflict(&error) => {
+                                        Err(commit_conflict_error(attempts))
+                                    }
                                     Some(false) => Err(error),
                                     None => Err(commit_state_unknown_error(
                                         "the catalog refused the metadata location update",

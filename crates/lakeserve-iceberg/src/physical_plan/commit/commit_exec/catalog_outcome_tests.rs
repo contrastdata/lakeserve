@@ -694,7 +694,10 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                             } else {
                                 1
                             };
-                            let unknown = !answer.tells();
+                            // A retry that finds the table gone cannot tell whether the
+                            // refused swap landed before the drop.
+                            let unknown = !answer.tells()
+                                || (retries > 0 && answer == AfterRefusal::NotFound);
                             let actual = (
                                 attempts,
                                 kept,
@@ -729,7 +732,9 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                     } else {
                         1
                     };
-                    let unknown = !outcome_answer.tells() && (!retries || !retry_answer.tells());
+                    // A table gone on retry cannot tell whether the refused commit landed first.
+                    let unknown = !outcome_answer.tells()
+                        && (!retries || retry_answer != AfterRefusal::Answers);
                     let actual = (
                         attempts,
                         kept,
