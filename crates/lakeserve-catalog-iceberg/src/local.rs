@@ -187,14 +187,17 @@ impl IcebergLocalCatalogProvider {
         table: Option<&Url>,
     ) -> CatalogResult<(std::fs::File, Option<std::fs::File>)> {
         let root = self.writable_root()?;
-        let gate = lock_file(&root, ".lakeserve-warehouse.lock", table.is_none()).await?;
+        tokio::fs::create_dir_all(&root).await.map_err(|e| {
+            CatalogError::External(format!("cannot open warehouse {}: {e}", root.display()))
+        })?;
+        let gate = lock_file(&root.join(".lakeserve-warehouse.lock"), table.is_none()).await?;
         let writer = match table {
             Some(url) => {
                 let path = file_url_to_local_path(url)?;
                 let relative = path
                     .strip_prefix(&root)
                     .map_err(|e| CatalogError::Internal(e.to_string()))?;
-                Some(lock_file(&root, &table_lock_name(relative), true).await?)
+                Some(lock_file(&root.join(table_lock_name(relative)), true).await?)
             }
             None => None,
         };
@@ -1300,14 +1303,10 @@ fn same_location(location: &str, url: &Url) -> bool {
         .is_some_and(|location| table_location(&location) == table_location(url))
 }
 
-/// The path of a directory of a local warehouse: where the local object store keeps the
-/// directory's objects, so that the directory and its objects are the same.
 fn local_path(url: &Url) -> CatalogResult<Option<std::path::PathBuf>> {
-    if url.scheme() != "file" {
-        return Ok(None);
-    }
-    file_url_to_local_path(url)
-        .map(Some)
+    (url.scheme() == "file")
+        .then(|| file_url_to_local_path(url))
+        .transpose()
         .map_err(|e| CatalogError::InvalidArgument(format!("{url} is not a local path: {e}")))
 }
 
@@ -1322,21 +1321,15 @@ fn table_lock_name(relative: &std::path::Path) -> String {
     format!(".lakeserve-table-{:02x}.lock", hash as u8)
 }
 
-async fn lock_file(
-    directory: &std::path::Path,
-    name: &str,
-    exclusive: bool,
-) -> CatalogResult<std::fs::File> {
-    let path = directory.join(name);
+async fn lock_file(path: &std::path::Path, exclusive: bool) -> CatalogResult<std::fs::File> {
     let failed =
         |e: std::io::Error| CatalogError::External(format!("cannot lock {}: {e}", path.display()));
-    tokio::fs::create_dir_all(directory).await.map_err(failed)?;
     let file = tokio::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&path)
+        .open(path)
         .await
         .map_err(failed)?
         .into_std()
