@@ -38,6 +38,10 @@ impl DecodedMetadata {
                 iceberg.position_deletes_memory_used(),
             ),
             (
+                iceberg.table_metadata_memory_limit(),
+                iceberg.table_metadata_memory_used(),
+            ),
+            (
                 self.footers.cache_limit() as u64,
                 self.footers.memory_used() as u64,
             ),

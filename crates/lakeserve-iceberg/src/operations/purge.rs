@@ -196,7 +196,7 @@ where
 }
 
 /// Whether `error` says that an object does not exist.
-fn is_not_found(error: &DataFusionError) -> bool {
+pub fn is_not_found(error: &DataFusionError) -> bool {
     match error {
         DataFusionError::ObjectStore(e) => matches!(**e, object_store::Error::NotFound { .. }),
         DataFusionError::External(e) => e

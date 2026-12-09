@@ -397,6 +397,54 @@ async fn sorting_retains_physical_delete_positions() -> Result<()> {
     Ok(())
 }
 
+/// A position-delete file is read a batch at a time: a data file's deletes hold no more than
+/// one batch of the paths they name, however many rows the delete file has.
+#[tokio::test]
+async fn loading_position_deletes_holds_one_batch_of_paths() -> Result<()> {
+    let url = Url::parse("file:///table/data/").unwrap();
+    let store = StoreContext::new(Arc::new(InMemory::new()), &url)?;
+    let data_file = format!("file:///table/data/{}.parquet", "x".repeat(1000));
+    let rows = 100_000;
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new(POS_DELETE_FILE_PATH_COL, DataType::Utf8, false),
+        Field::new(POS_DELETE_POS_COL, DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![data_file.as_str(); rows])),
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+        ],
+    )?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, schema, None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    drop(batch);
+    let delete_path = "file:///table/data/delete.parquet";
+    let (object_store, path) = store.resolve(delete_path)?;
+    let size = bytes.len() as u64;
+    object_store
+        .put(&path, bytes.into())
+        .await
+        .map_err(external_error)?;
+    let delete = PositionDeleteFile::Parquet {
+        path: delete_path.to_string(),
+        size,
+    };
+
+    let query = lakeserve_memory::QueryMemory::new();
+    let positions = lakeserve_memory::Tracked::new(
+        load_deleted_positions(&store, &[delete], &data_file),
+        Arc::clone(&query),
+    )
+    .await?;
+    assert_eq!(positions.len(), rows as u64);
+    let peak = query.allocated().peak();
+    assert!(peak < 16 << 20, "loading the deletes held {peak} bytes");
+    Ok(())
+}
+
 fn make_batch() -> RecordBatch {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", DataType::Int64, false),

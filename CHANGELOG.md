@@ -55,6 +55,41 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   groups the scan has yet to read is now applied to them as it arrives, as Impala, Doris and
   Trino apply late filters. Any other is still left to the stage's writer, which tests each row
   by it either way.
+- `MERGE` into an Iceberg table builds its hash join on the smaller side. The scan of the target
+  reported no row count, so a source too large to broadcast always put the whole target, with
+  the file path and metadata of every row, on the build side.
+- Row-level writes to an Iceberg table with many data files that have deletes no longer spread
+  every file over its own set of partitions: a `MERGE` into a table with 230 such files ran 3,735
+  streams and failed with `the server ran out of memory` under a 20 GiB limit.
+- A row-level write reads each Parquet position-delete file a batch at a time, instead of holding
+  all of its rows, whose data-file paths the server's memory limit did not count, while it
+  collects the positions of one data file.
+- A write into many partitions of an Iceberg table closes its least recently written files when
+  the memory pool refuses what its open files hold, instead of failing with `Failed to allocate
+  additional ... for IcebergWriter`. Each open file holds the Bloom filters of its integer and
+  string columns, so a few hundred open files could fill a server's pool. A small write sizes
+  those filters by its rows, and small files of values that compress well reach their target
+  size instead of ending at the uncompressed estimate of their first row group.
+- A statement on an Iceberg table whose old metadata files are deleted after each commit
+  (`write.metadata.delete-after-commit.enabled`) retries from the table's current metadata, or
+  fails as a commit conflict, when later commits deleted the metadata file it started from. It
+  failed with `No such file`. A server makes its commit attempts to one table one at a time.
+- A commit to an `iceberg_local` table that was dropped while the commit ran fails with
+  not-found instead of bringing the table back with files the drop deleted.
+- Decoded Iceberg table metadata files take at most `iceberg.metadata_cache.size_limit` bytes,
+  a sixty-fourth of the server's memory unless set, rather than up to 4,096 files of any size: a
+  table that commits every second kept thousands of versions of its snapshot list.
+- `CREATE TABLE` with a `VARIANT` column in an Iceberg REST or local catalog stores Iceberg's
+  `variant` type, as `ALTER TABLE ... ADD COLUMN` does. It stored a
+  `struct<value: binary, metadata: binary>`, which other engines read as a struct.
+- `compute_table_stats` skips `VARIANT` columns, as Iceberg's action skips every non-primitive
+  column, instead of failing with `iceberg_theta_sketch does not support input type`.
+- `UPDATE` and `MERGE` can write a `VARIANT` value computed from the row, and any struct whose
+  table type has required fields. They failed with `Unsupported CAST from Struct(...)`.
+- `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
+  data files each hold one value in every column, such as a table partitioned by the columns
+  that vary, or one of single-row inserts. They failed with `Physical input schema should be
+  the same as the one converted from logical input schema`.
 - A filter that holds a list of a column's values and another condition on that column, as
   `year IN (1999, 2000) AND year = 1999` does where an outer query's filter meets a subquery's or
   CTE's, is reduced to the values both admit (`year = 1999`). Estimates took the two as independent
