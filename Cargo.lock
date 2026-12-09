@@ -5035,6 +5035,7 @@ dependencies = [
  "lakeserve-execution",
  "lakeserve-iceberg",
  "lakeserve-maintenance",
+ "lakeserve-memory",
  "lakeserve-mesh",
  "lakeserve-session",
  "lakeserve-spark-connect",

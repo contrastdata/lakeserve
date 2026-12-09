@@ -23,6 +23,11 @@ Every other write, and every insert into a path table, commits on its own as bef
 
 ## How a buffered insert runs
 
+Requests of 64 KiB or more share a CPU-slot identity while the server parses and plans their
+SQL, before it knows which table to charge. PostgreSQL includes the prepared statement and
+estimates the size of its substituted parameters. Once resolved, a buffered insert fits its
+rows and commits them as work of its table. Small statements do not wait for a planning slot.
+
 1. The statement's rows are computed, cast and fitted to the table in the statement's own session,
    as for any insert. A row that fails (a cast, a `NOT NULL` column, a `CHECK` constraint, a
    function's error) fails that statement alone.

@@ -404,6 +404,52 @@ fn values(from: usize, rows: usize) -> String {
 }
 
 #[test]
+fn large_values_planning_is_charged_before_execution_on_every_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(3), 256 << 20);
+    lakeserve_execution::admission::CpuSlotsConfig::default().install(4);
+    run(&config, || {
+        with_server_inspecting(Arc::clone(&config), |at, server, _| async move {
+            let sql = format!("INSERT INTO missing VALUES ('{}", "x".repeat(128 << 10));
+            let client = connect(at.pg).await;
+            let work = server
+                .plan_request(sql.len(), async {
+                    Arc::clone(lakeserve_memory::current().unwrap().slots())
+                })
+                .await;
+            let before = work.ran();
+            assert_eq!(value(&client, "SELECT 1").await, "1");
+            assert_eq!(work.ran(), before, "small queries bypass the planning slot");
+            assert!(client.simple_query(&sql).await.is_err());
+            assert!(work.ran() > before, "PostgreSQL simple query");
+            let before = work.ran();
+            assert!(client.prepare(&sql).await.is_err());
+            assert!(work.ran() > before, "PostgreSQL extended query");
+            let before = work.ran();
+            assert!(
+                spark_sql(at.spark, &uuid::Uuid::new_v4().to_string(), &sql)
+                    .await
+                    .is_err()
+            );
+            assert!(work.ran() > before, "Spark Connect SQL command");
+            let body = serde_json::json!({"sql": sql}).to_string();
+            let mut http = TcpStream::connect(at.http).await.unwrap();
+            let request = format!(
+                "POST /v1/query HTTP/1.1\r\nhost: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                at.http,
+                body.len()
+            );
+            let before = work.ran();
+            http.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            http.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(work.ran() > before, "HTTP SQL");
+        })
+    });
+}
+
+#[test]
 fn inserts_from_every_client_land_in_one_commit() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(3), 256 << 20);

@@ -11,9 +11,11 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::activity::{ActivityTracker, RunningOperation};
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_maintenance_service::MaintenanceService;
+use lakeserve_memory::{Tracked, Work};
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::session_manager::SessionManager;
 use log::{Level, debug, log_enabled};
+use prost::Message;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 use tonic::codegen::tokio_stream::StreamExt;
@@ -47,6 +49,7 @@ pub struct SparkConnectServer {
     session_manager: SessionManager,
     admission: AdmissionControl,
     queries: Arc<QueryCounters>,
+    planning_work: Arc<Work>,
     /// The executions that cannot be reattached, each tracked until it ends, so that a stopping
     /// server lets them finish within its grace period whatever endpoint started them.
     executions: TaskTracker,
@@ -71,6 +74,7 @@ impl SparkConnectServer {
             session_manager,
             admission,
             queries,
+            planning_work: Work::new(),
             executions: TaskTracker::new(),
             file_counts: Arc::default(),
             maintenance: OnceLock::new(),
@@ -80,6 +84,15 @@ impl SparkConnectServer {
     /// The per-partition file counts of the server's Iceberg tables.
     pub fn file_counts(&self) -> &Arc<FileCounts> {
         &self.file_counts
+    }
+
+    /// Runs large request planning under the server's slots, before the target table is known.
+    pub async fn plan_request<F: Future>(&self, bytes: usize, plan: F) -> F::Output {
+        if bytes < crate::insert::SMALL_WORK {
+            plan.await
+        } else {
+            Tracked::gated(plan, self.planning_work.query()).await
+        }
     }
 
     /// Table maintenance, if the server runs it.
@@ -118,7 +131,9 @@ impl SparkConnectServer {
                 None,
             )
             .await?;
-        let stream = service::handle_execute_sql(&ctx, sql, metadata).await?;
+        let stream = self
+            .plan_request(sql.len(), service::handle_execute_sql(&ctx, sql, metadata))
+            .await?;
         Ok(stream.with_execution(Some(execution)))
     }
 
@@ -150,7 +165,9 @@ impl SparkConnectServer {
             .get_or_create_session_context(session_id, user_id)
             .await
             .map_err(SparkError::from)?;
-        Ok(service::analyze_sql_schema(&ctx, sql).await?)
+        Ok(self
+            .plan_request(sql.len(), service::analyze_sql_schema(&ctx, sql))
+            .await?)
     }
 
     /// The sessions of the server, which endpoints in this process share.
@@ -347,14 +364,11 @@ fn checked_session(ctx: &SessionContext, observed: Option<&str>) -> SparkResult<
     Ok(spark)
 }
 
-#[tonic::async_trait]
-impl SparkConnectService for SparkConnectServer {
-    type ExecutePlanStream = ExecutePlanResponseStream;
-
-    async fn execute_plan(
+impl SparkConnectServer {
+    async fn execute_request(
         &self,
         request: Request<ExecutePlanRequest>,
-    ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+    ) -> Result<Response<ExecutePlanResponseStream>, Status> {
         let timeout = grpc_timeout(request.metadata());
         let request = request.into_inner();
         debug_redacted(&request);
@@ -397,7 +411,7 @@ impl SparkConnectService for SparkConnectServer {
         Ok(Response::new(stream.with_execution(Some(execution))))
     }
 
-    async fn analyze_plan(
+    async fn analyze_request(
         &self,
         request: Request<AnalyzePlanRequest>,
     ) -> Result<Response<AnalyzePlanResponse>, Status> {
@@ -483,6 +497,33 @@ impl SparkConnectService for SparkConnectServer {
         };
         debug_redacted(&response);
         Ok(Response::new(response))
+    }
+}
+
+#[tonic::async_trait]
+impl SparkConnectService for SparkConnectServer {
+    type ExecutePlanStream = ExecutePlanResponseStream;
+
+    async fn execute_plan(
+        &self,
+        request: Request<ExecutePlanRequest>,
+    ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+        self.plan_request(
+            request.get_ref().encoded_len(),
+            self.execute_request(request),
+        )
+        .await
+    }
+
+    async fn analyze_plan(
+        &self,
+        request: Request<AnalyzePlanRequest>,
+    ) -> Result<Response<AnalyzePlanResponse>, Status> {
+        self.plan_request(
+            request.get_ref().encoded_len(),
+            self.analyze_request(request),
+        )
+        .await
     }
 
     async fn config(
