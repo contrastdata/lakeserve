@@ -23,8 +23,8 @@ use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
 use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use object_store::{ObjectStoreExt, PutMode};
 use url::Url;
 
 use super::reachable::{
@@ -542,7 +542,8 @@ pub(super) async fn copy_carried_statistics(
     store: &StoreContext,
     table_url: &Url,
     updates: &mut [TableUpdate],
-) -> Result<UncommittedFiles> {
+    uploads: &mut UncommittedFiles,
+) -> Result<()> {
     let store = store.clone().restrict_to_store(
         lakeserve_common::storage_credentials::store_scope(
             table_url.scheme(),
@@ -550,7 +551,6 @@ pub(super) async fn copy_carried_statistics(
         )
         .into(),
     );
-    let mut copies = UncommittedFiles::default();
     for update in updates {
         let TableUpdate::SetStatistics { statistics } = update else {
             continue;
@@ -563,15 +563,13 @@ pub(super) async fn copy_carried_statistics(
         );
         let location = absolute_location(table_url, &name);
         let dest = store.resolve_to_absolute_path(&location)?;
-        store
-            .base
-            .put_opts(&dest, Default::default(), PutMode::Create.into())
+        uploads
+            .create(&store.base, dest.clone(), Default::default())
             .await?;
-        copies.push(&store.base, dest.clone());
         store.base.copy(&source, &dest).await?;
         statistics.statistics_path = location;
     }
-    Ok(copies)
+    Ok(())
 }
 
 async fn execute_expire(
@@ -591,6 +589,7 @@ async fn execute_expire(
         lakehouse_table,
         true,
         uuid,
+        Default::default(),
         |metadata| async move { call.prepare(ctx, table_url, &metadata).await },
     )
     .await?;
@@ -761,7 +760,7 @@ async fn unreachable_files(
 
 /// The locations of the statistics and partition statistics files of the snapshots of
 /// `metadata` that `of` selects.
-fn statistics_files(
+pub(super) fn statistics_files(
     metadata: &TableMetadata,
     of: impl Fn(i64) -> bool,
 ) -> impl Iterator<Item = &str> {

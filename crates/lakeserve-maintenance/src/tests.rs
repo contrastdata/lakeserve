@@ -62,6 +62,44 @@ fn refreshing_counts_reuses_unchanged_partition_keys() -> Result<(), &'static st
 }
 
 #[test]
+fn a_maintained_table_is_checked_for_orphan_files_even_if_its_snapshot_never_changes() {
+    let policy = Policy::default();
+    assert!(
+        plan(&table(&policy), &policy, 48 * HOUR_MS, &LastRuns::default())
+            .actions
+            .iter()
+            .any(|action| action.kind() == "remove_orphan_files")
+    );
+    let last = LastRuns {
+        orphan_ms: Some(HOUR_MS),
+        ..Default::default()
+    };
+    let due = |policy: &Policy, now| {
+        plan(&table(policy), policy, now, &last)
+            .actions
+            .contains(&Action::RemoveOrphanFiles)
+    };
+    assert!(!due(&policy, 25 * HOUR_MS - 1));
+    assert!(due(&policy, 25 * HOUR_MS));
+    let fast = Policy::for_table(
+        &[(
+            "lakeserve.maintenance.orphan-interval-ms".into(),
+            "50".into(),
+        )]
+        .into(),
+    );
+    assert!(!due(&fast, HOUR_MS + 49));
+    assert!(due(&fast, HOUR_MS + 50));
+    assert!(!due(
+        &Policy {
+            gc_enabled: false,
+            ..fast
+        },
+        HOUR_MS + 50
+    ));
+}
+
+#[test]
 fn table_properties_override_the_policy() {
     let properties: HashMap<String, String> = [
         ("write.target-file-size-bytes", "1000"),

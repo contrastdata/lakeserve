@@ -52,6 +52,7 @@ use crate::operations::statistics_file::{
     read_snapshot_sketches, snapshot_statistics_file, statistics_blobs, statistics_entry,
     statistics_file,
 };
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::catalog::TableUpdate;
 use crate::spec::{BlobMetadata, PrimitiveType, Snapshot, StatisticsFile, TableMetadata, Type};
 use crate::utils::external_error;
@@ -784,8 +785,9 @@ pub(crate) async fn commit_table_stats(
     let path =
         crate::utils::url_to_object_path(&url::Url::parse(&location).map_err(external_error)?)?;
     let file_size = puffin.len();
-    store
-        .put(&path, puffin.into())
+    let mut uploads = UncommittedFiles::default();
+    uploads
+        .create(&store, path, puffin.into())
         .await
         .map_err(external_error)?;
     let statistics = statistics_file(
@@ -804,6 +806,7 @@ pub(crate) async fn commit_table_stats(
         table.lakehouse_table(),
         false,
         snapshot.table_uuid,
+        uploads,
         |metadata| {
             let statistics = statistics.clone();
             async move {

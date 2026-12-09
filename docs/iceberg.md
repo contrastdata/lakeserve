@@ -331,15 +331,40 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
+| `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Reports old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |
 
 These procedures are Not implemented:
 
-- `rewrite_manifests`, `remove_orphan_files`, and `rewrite_position_delete_files` fail with an
+- `rewrite_manifests` and `rewrite_position_delete_files` fail with an
   error pointing to Spark or the catalog's table optimizers.
 - `cherrypick_snapshot`, `publish_changes`, `add_files`, `migrate`, `snapshot`, `register_table`,
   `create_changelog_view`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
+
+### `remove_orphan_files`
+
+```sql
+CALL local.system.remove_orphan_files(table => 'default.events', dry_run => true);
+```
+
+Returns one `orphan_file_location` per candidate. `older_than` defaults to three days ago;
+files modified at or after the cutoff are excluded. `location` restricts the listing to a
+directory inside the table or its configured `write.data.path`. The procedure checks **all** snapshots, not just the current
+branch. It excludes their manifests, data and delete files, statistics, metadata versions
+and the version hint. Unreadable manifests fail the call; `gc.enabled=false` disables it.
+
+`equal_schemes` and `equal_authorities` are maps from comma-separated aliases to one name
+(e.g. `map('s3a,s3n', 's3')`, the default scheme mapping). For paths with conflicting URI
+prefixes, `prefix_mismatch_mode` is `ERROR` by default; `IGNORE` skips them and `DELETE`
+includes them as candidates. None of these options authorizes unsafe deletion.
+
+A live REST catalog or Hadoop warehouse cannot prove an old unreferenced file is abandoned:
+a writer can upload, pause for longer than `older_than`, and then publish a manifest naming it.
+Neither catalog checks for a concurrent storage deletion when it publishes. With `dry_run`
+omitted or `false`, the procedure therefore fails without deleting anything when it finds a
+candidate. Reclamation requires stopping **all** publishers, including external engines,
+and checking reachability again before removing the files offline.
 
 ### `rewrite_data_files`
 
@@ -417,7 +442,7 @@ Lakeserve deletes files only in these cases, and when it drops a table in an
 - With `write.metadata.delete-after-commit.enabled`, a commit deletes the metadata files it drops
   from the metadata log.
 - `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` delete superseded statistics files.
-  If the new file's commit fails, it stays as an orphan.
+  Cancellation before publication removes the new file; an unknown commit outcome keeps it.
 - `DROP TABLE ... PURGE` drops the table from the catalog, then deletes every file its metadata
   versions reach (data, delete, manifest, manifest list, statistics and metadata files). A table
   with `gc.enabled=false` is not dropped.

@@ -76,6 +76,7 @@ pub fn statement(
                 .unwrap_or_default(),
         ),
         Action::ComputeStats => call("compute_table_stats", String::new()),
+        Action::RemoveOrphanFiles => call("remove_orphan_files", String::new()),
     })
 }
 

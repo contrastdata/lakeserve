@@ -19,15 +19,22 @@ const EXPIRE_FOR_COUNT_INTERVAL: Duration = Duration::from_secs(60);
 pub enum Action {
     /// `rewrite_data_files` over exactly the files of these runs, into files of the target
     /// size, sorted in the table's sort order when it has one.
-    Compact { runs: Vec<Run> },
+    Compact {
+        runs: Vec<Run>,
+    },
     /// `rewrite_data_files` of the data files with too many deletes, in the named partitions,
     /// and the removal of the delete files that no longer apply.
-    RemoveDeletes { partitions: Vec<String> },
+    RemoveDeletes {
+        partitions: Vec<String>,
+    },
     /// `expire_snapshots` by the table's retention, and of the snapshots older than
     /// `older_than_ms` if set, as the cap on their count asks.
-    ExpireSnapshots { older_than_ms: Option<i64> },
+    ExpireSnapshots {
+        older_than_ms: Option<i64>,
+    },
     /// `compute_table_stats` of the current snapshot.
     ComputeStats,
+    RemoveOrphanFiles,
 }
 
 impl Action {
@@ -38,6 +45,7 @@ impl Action {
             Action::RemoveDeletes { .. } => "remove_deletes",
             Action::ExpireSnapshots { .. } => "expire_snapshots",
             Action::ComputeStats => "compute_stats",
+            Action::RemoveOrphanFiles => "remove_orphan_files",
         }
     }
 }
@@ -49,6 +57,7 @@ pub struct LastRuns {
     pub expire_ms: Option<i64>,
     pub stats_ms: Option<i64>,
     pub deletes_ms: Option<i64>,
+    pub orphan_ms: Option<i64>,
 }
 
 /// The maintenance a table is behind on.
@@ -137,6 +146,15 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
     }
     if let Some(expiry) = expiry(counts, policy, now_ms, last) {
         actions.push(expiry);
+    }
+    if counts.maintained
+        && policy.gc_enabled
+        && elapsed(
+            Some(last.orphan_ms.unwrap_or_default()),
+            policy.orphan_interval,
+        )
+    {
+        actions.push(Action::RemoveOrphanFiles);
     }
     if stale_statistics && elapsed(last.stats_ms, policy.stats_min_interval) {
         actions.push(Action::ComputeStats);

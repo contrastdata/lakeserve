@@ -62,6 +62,7 @@ pub struct BootstrapResult {
     pub metadata_file: String,
     /// The metadata as JSON, before the file's codec.
     pub metadata_json: Vec<u8>,
+    pub(crate) kept: std::collections::HashSet<String>,
 }
 
 struct PreparedMetadataVersion {
@@ -114,6 +115,7 @@ fn prepare_metadata_version(
 async fn publish_metadata_version(
     store_ctx: &StoreContext,
     prepared: PreparedMetadataVersion,
+    pending: Option<&mut CommitStatement>,
 ) -> Result<BootstrapResult> {
     let PreparedMetadataVersion {
         metadata_json,
@@ -123,24 +125,36 @@ async fn publish_metadata_version(
         metadata_path,
         metadata_bytes,
     } = prepared;
-    store_ctx
-        .prefixed
-        .put_opts(
+    let payload = Bytes::from(metadata_bytes).into();
+    let options = object_store::PutOptions {
+        mode: object_store::PutMode::Create,
+        ..Default::default()
+    };
+    if let Some(statement) = pending {
+        let result = crate::operations::write::uncommitted::UncommittedFiles::put(
+            &store_ctx.prefixed,
             &metadata_path,
-            object_store::PutPayload::from(Bytes::from(metadata_bytes)),
-            object_store::PutOptions {
-                mode: object_store::PutMode::Create,
-                ..Default::default()
-            },
+            payload,
+            options,
         )
-        .await
-        .map_err(external_error)?;
-    write_version_hint(&store_ctx.prefixed, &version_hint).await;
+        .await;
+        if !matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
+            statement.created(metadata_file.clone());
+        }
+        result?;
+    } else {
+        store_ctx
+            .prefixed
+            .put_opts(&metadata_path, payload, options)
+            .await?;
+        write_version_hint(&store_ctx.prefixed, &version_hint).await;
+    }
 
     Ok(BootstrapResult {
         table_metadata,
         metadata_file,
         metadata_json,
+        kept: Default::default(),
     })
 }
 
@@ -151,7 +165,7 @@ async fn write_metadata_version(
     metadata_style: NewTableMetadataStyle,
 ) -> Result<BootstrapResult> {
     let prepared = prepare_metadata_version(table_metadata, version, metadata_style)?;
-    publish_metadata_version(store_ctx, prepared).await
+    publish_metadata_version(store_ctx, prepared, None).await
 }
 
 pub(crate) async fn prepare_bootstrap_snapshot(
@@ -368,12 +382,14 @@ pub async fn bootstrap_new_table_with_style(
             return Err(error);
         }
     };
-    statement.publication_started();
-    let metadata_result = publish_metadata_version(store_ctx, prepared_metadata).await;
-    if metadata_result.is_ok() {
-        prepared_snapshot.commit_succeeded(statement).await;
-    }
-    metadata_result
+    finish_bootstrap(
+        store_ctx,
+        prepared_metadata,
+        prepared_snapshot,
+        metadata_style,
+        statement,
+    )
+    .await
 }
 
 pub async fn bootstrap_empty_table_metadata(
@@ -614,12 +630,34 @@ pub async fn bootstrap_first_snapshot(
             return Err(error);
         }
     };
-    statement.publication_started();
-    let metadata_result = publish_metadata_version(store_ctx, prepared_metadata).await;
-    if metadata_result.is_ok() {
-        prepared_snapshot.commit_succeeded(statement).await;
+    finish_bootstrap(
+        store_ctx,
+        prepared_metadata,
+        prepared_snapshot,
+        metadata_style,
+        statement,
+    )
+    .await
+}
+
+async fn finish_bootstrap(
+    store: &StoreContext,
+    metadata: PreparedMetadataVersion,
+    snapshot: PreparedSnapshotCommit,
+    style: NewTableMetadataStyle,
+    statement: &mut CommitStatement,
+) -> Result<BootstrapResult> {
+    if style == NewTableMetadataStyle::Uuid {
+        let mut result = publish_metadata_version(store, metadata, Some(statement)).await?;
+        result.kept = snapshot.kept_files();
+        result.kept.insert(result.metadata_file.clone());
+        Ok(result)
+    } else {
+        statement.publication_started();
+        let result = publish_metadata_version(store, metadata, None).await?;
+        snapshot.commit_succeeded(statement).await;
+        Ok(result)
     }
-    metadata_result
 }
 
 /// Writes the metadata file of a staged create or replace with its first snapshot, for a
@@ -679,8 +717,7 @@ pub(crate) async fn publish_staged_snapshot(
         .map(|version| version + 1)
         .unwrap_or(0);
     let prepared = prepare_metadata_version(table_metadata, version, NewTableMetadataStyle::Uuid)?;
-    statement.publication_started();
-    publish_metadata_version(store_ctx, prepared).await
+    publish_metadata_version(store_ctx, prepared, Some(statement)).await
 }
 
 /// The sketches of the rows a write wrote, which are all the rows of the first snapshot of a
@@ -964,6 +1001,57 @@ mod tests {
                 "snapshot artifacts were removed after uncertain publication: {remaining:?}"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn abandoning_a_staged_first_snapshot_removes_metadata_and_manifests() {
+        let url = Url::parse("memory:///table/").expect("table URL");
+        let ctx = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)
+            .expect("store");
+        let info = IcebergCommitInfo {
+            table_uri: url.to_string(),
+            row_count: 0,
+            data_files: vec![],
+            delete_files: vec![],
+            manifest_path: String::new(),
+            manifest_list_path: String::new(),
+            updates: vec![],
+            requirements: vec![],
+            action_summary: None,
+            table_properties: vec![],
+            lakehouse_table: None,
+            snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+            schema: Some(IcebergSchema::builder().build().expect("schema")),
+            partition_spec: None,
+            statistics: None,
+        };
+        let mut statement = CommitStatement::new(1);
+        bootstrap_new_table_with_style(
+            &url,
+            &ctx,
+            &info,
+            NewTableMetadataStyle::Uuid,
+            &mut statement,
+        )
+        .await
+        .expect("staged");
+        assert!(
+            !ctx.prefixed
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list")
+                .is_empty()
+        );
+        statement.abandon().await;
+        assert!(
+            ctx.prefixed
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list")
+                .is_empty()
+        );
     }
 
     #[test]

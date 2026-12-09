@@ -1036,9 +1036,9 @@ pub(in crate::procedure) mod files {
             .await?;
         let store: Arc<dyn ObjectStore> = table.store.clone();
         let files = crate::io::StoreContext::new(store.clone(), &table.url)?;
-        super::copy_carried_statistics(&files, &table.url, &mut b.updates)
-            .await?
-            .hand_on();
+        let mut uploads = super::UncommittedFiles::default();
+        super::copy_carried_statistics(&files, &table.url, &mut b.updates, &mut uploads).await?;
+        uploads.hand_on();
         let (first, _) = apply_table_updates(Some((&base, "base")), &a.updates)?;
         assert!(first.statistics.is_empty());
         let queued = unreachable_files(&table.ctx, &table.url, &base, &first, &a.output).await?;

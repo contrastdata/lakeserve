@@ -44,6 +44,10 @@ If a table is renamed after an ambiguous response, its absence under the old nam
 prove the commit failed. The files stay in storage. Check the table under its new name before
 retrying.
 
+Before publication, cancelling a write also cancels its claim on uploaded files. This includes
+buffered inserts, compactions, row-level writes and statistics. Writing a uniquely named
+metadata file for a catalog is not publication: the catalog still has to accept its pointer.
+
 ## Sessions and operations
 
 - **Each operation runs once.** A Spark Connect `ExecutePlan` with the ID of an operation the

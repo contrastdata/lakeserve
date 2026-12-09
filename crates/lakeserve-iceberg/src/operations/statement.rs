@@ -9,12 +9,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
-use lakeserve_object_store::cleanup;
-use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 
 use crate::cache::IcebergMetadataCache;
 use crate::io::StoreContext;
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::manifest::ManifestEntry;
 use crate::spec::{DataFile, ManifestFile, ManifestStatus};
 
@@ -157,11 +156,37 @@ impl CommitStatement {
         self.created.push(location);
     }
 
+    pub(crate) fn published(&mut self, location: &str) {
+        self.created.retain(|created| created != location);
+    }
+
     /// Records data or delete files the statement's writers wrote in `store`.
     pub(crate) fn wrote(&mut self, store: &StoreContext, files: &[DataFile]) {
         self.store.get_or_insert_with(|| store.clone());
         self.written
             .extend(files.iter().map(|file| file.file_path().to_string()));
+    }
+
+    pub(crate) fn merged_vectors(
+        &mut self,
+        inputs: &[DataFile],
+        files: &[DataFile],
+        new: Vec<String>,
+    ) {
+        if new.is_empty() {
+            return;
+        }
+        let kept: HashSet<_> = files.iter().map(DataFile::file_path).collect();
+        let unused: HashSet<_> = inputs
+            .iter()
+            .map(DataFile::file_path)
+            .filter(|path| !kept.contains(path))
+            .collect();
+        self.created.extend(
+            self.written
+                .extract_if(.., |path| unused.contains(path.as_str())),
+        );
+        self.written.extend(new);
     }
 
     /// Uploads the pending manifests among `manifests` that are not uploaded yet, together with
@@ -264,10 +289,7 @@ impl Drop for CommitStatement {
         let Some(store) = self.store.clone().filter(|_| !paths.is_empty()) else {
             return;
         };
-        // A server that stops waits for the deletes.
-        if !cleanup::process().spawn(async move { delete_objects(&store, &paths).await }) {
-            log::warn!("cannot remove the objects of a failed Iceberg commit: no runtime");
-        }
+        drop(owned_files(&store, &paths));
     }
 }
 
@@ -276,45 +298,40 @@ pub(crate) async fn put(
     path: ObjectPath,
     bytes: Bytes,
 ) -> Result<(), String> {
-    store
-        .prefixed
-        .put(&path, object_store::PutPayload::from(bytes.clone()))
-        .await
-        .map_err(|error| format!("failed to write Iceberg metadata {path}: {error}"))?;
+    UncommittedFiles::put(
+        &store.prefixed,
+        &path,
+        bytes.clone().into(),
+        Default::default(),
+    )
+    .await
+    .map_err(|error| format!("failed to write Iceberg metadata {path}: {error}"))?;
     crate::io::remember_written(store, &path, &bytes);
     Ok(())
 }
 
-async fn delete_object(store: &StoreContext, location: &str) {
-    let result = match store.resolve(location) {
-        Ok((store, path)) => store.delete(&path).await,
-        Err(error) => {
-            log::warn!("cannot resolve uncommitted Iceberg object {location}: {error}");
-            return;
+fn owned_files(store: &StoreContext, locations: &[String]) -> UncommittedFiles {
+    let mut files = UncommittedFiles::default();
+    for location in locations {
+        match store.resolve(location) {
+            Ok((store, path)) => files.push(store, path),
+            Err(error) => {
+                log::warn!("cannot resolve uncommitted Iceberg object {location}: {error}")
+            }
         }
-    };
-    match result {
-        Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-        Err(error) => log::warn!("failed to remove uncommitted Iceberg object {location}: {error}"),
     }
+    files
 }
 
 async fn delete_objects(store: &StoreContext, locations: &[String]) {
-    let deletes = locations
-        .iter()
-        .map(|location| delete_object(store, location))
-        .collect::<Vec<_>>();
-    stream::iter(deletes)
-        .buffer_unordered(OBJECT_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
+    owned_files(store, locations).delete().await;
 }
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
     use object_store::memory::InMemory;
-    use object_store::{ObjectStore, PutPayload};
+    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use url::Url;
 
     use super::*;

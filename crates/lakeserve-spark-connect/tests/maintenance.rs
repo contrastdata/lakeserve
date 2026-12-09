@@ -40,6 +40,50 @@ static TELEMETRY: Once = Once::new();
 /// The longest the service may take to do what a test waits for.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+async fn commit_gate(server: &Server) -> tokio::sync::OwnedMutexGuard<()> {
+    table_gate(server, server.dir.path()).await
+}
+
+async fn table_gate(server: &Server, root: &std::path::Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let ctx = server
+        .sessions
+        .get_or_create_session_context("gate".into(), "test".into())
+        .await
+        .unwrap();
+    let path = root.join("warehouse/default/t");
+    let url = lakeserve_iceberg::lake_source::IcebergLakeSource::parse_table_url(vec![
+        path.to_str().unwrap().into(),
+    ])
+    .await
+    .unwrap();
+    lakeserve_iceberg::operations::commit_retry::commit_turn(ctx.state().config(), url.as_str())
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repro_cancelled_stats_leaves_no_precommit_upload() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let gate = commit_gate(&server).await;
+    let service = server.service();
+    let count = || {
+        std::fs::read_dir(server.dir.path().join("warehouse/default/t/metadata"))
+            .unwrap()
+            .flatten()
+            .filter(|item| item.path().extension().is_some_and(|e| e == "stats"))
+            .count()
+    };
+    assert!(eventually(|| async { count() > 0 }).await);
+    service.cancel_running();
+    service.shutdown().await;
+    drop(gate);
+    assert!(!server.counts("t").await.statistics.present);
+    assert_eq!(count(), 0);
+}
+
 async fn pending_expiry(
     server: &Server,
 ) -> (Arc<MaintenanceService>, tokio::sync::OwnedMutexGuard<()>) {
@@ -73,6 +117,175 @@ async fn pending_expiry(
         .await
     );
     (service, gate)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_distinguishes_age_but_cannot_delete_a_pending_publishers_file() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    let gate = commit_gate(&server).await;
+    let second = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    let mut insert = Box::pin(server.sql("INSERT INTO local.default.t VALUES (2)"));
+    let before = server.stored_files("t");
+    tokio::select! {
+        _ = &mut insert => unreachable!("commit gate is held"),
+        ready = eventually(|| async { server.stored_files("t").len() > before.len() }) => assert!(ready),
+    }
+    let old = server
+        .stored_files("t")
+        .difference(&before)
+        .next()
+        .unwrap()
+        .clone();
+    let call = "CALL local.system.remove_orphan_files(table => 'default.t'";
+    assert!(
+        second
+            .rows(&format!("{call}, dry_run => true)"))
+            .await
+            .is_empty()
+    );
+    std::fs::File::open(&old)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    let listed = second.rows(&format!("{call}, dry_run => true)")).await;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|path| local_path(path))
+            .collect::<Vec<_>>(),
+        [old]
+    );
+    let result = run_sql(&second.server, "sweep", format!("{call})"), None).await;
+    assert!(
+        result
+            .err()
+            .is_some_and(|error| error.to_string().contains("cannot fence writers"))
+    );
+    drop(gate);
+    insert.await;
+    assert!(
+        second
+            .rows(&format!("{call}, dry_run => true)"))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        second.rows("SELECT sum(id) FROM local.default.t").await,
+        ["3"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_list() {
+    const CHILD: &str = "LAKESERVE_TEST_COMPACTION_WAREHOUSE";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = std::path::Path::new(&path);
+        let server = Server::in_warehouse(false, 1024, Some(root)).await;
+        let _gate = table_gate(&server, root).await;
+        server.sql("CALL local.system.rewrite_data_files(table => 'default.t', options => map('rewrite-all', 'true'))").await;
+        unreachable!("commit gate is held");
+    }
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    server.sql("INSERT INTO local.default.t VALUES (2)").await;
+    let before = server.stored_files("t");
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_killed_compaction_leaves_only_its_unpublished_output_on_the_orphan_list",
+        ])
+        .env(CHILD, server.dir.path())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(eventually(|| async { server.stored_files("t").len() > before.len() }).await);
+    child.kill().await.unwrap();
+    let fresh = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    let orphan = server
+        .stored_files("t")
+        .difference(&before)
+        .next()
+        .unwrap()
+        .clone();
+    let listed = fresh.rows("CALL local.system.remove_orphan_files(table => 'default.t', dry_run => true, older_than => TIMESTAMP '2100-01-01 00:00:00')").await;
+    assert_eq!(
+        listed.iter().map(|p| local_path(p)).collect::<Vec<_>>(),
+        [orphan]
+    );
+    assert_eq!(
+        fresh
+            .rows("SELECT id FROM local.default.t ORDER BY id")
+            .await,
+        ["1", "2"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orphan_candidates_with_a_matching_path_use_sparks_prefix_rules() {
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    server
+        .sql("CALL local.system.compute_table_stats(table => 'default.t')")
+        .await;
+    let directory = server.dir.path().join("warehouse/default/t/metadata");
+    let version = std::fs::read_to_string(directory.join("version-hint.text")).unwrap();
+    let file = directory.join(format!("v{}.metadata.json", version.trim()));
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let statistics = meta["statistics"][0]["statistics-path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    meta["statistics"][0]["statistics-path"] =
+        Value::String(statistics.replacen("file://", "legacy://old-bucket", 1));
+    std::fs::write(&file, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let fresh = Server::in_warehouse(false, 1024, Some(server.dir.path())).await;
+    let call = "CALL local.system.remove_orphan_files(table => 'default.t', location => 'metadata/', older_than => TIMESTAMP '2100-01-01 00:00:00', dry_run => true";
+    let error = run_sql(&fresh.server, "prefix-error", format!("{call})"), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("Conflicting scheme or authority"),
+        "{error}"
+    );
+    assert!(
+        fresh
+            .rows(&format!("{call}, prefix_mismatch_mode => 'IGNORE')"))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        fresh
+            .rows(&format!("{call}, prefix_mismatch_mode => 'DELETE')"))
+            .await,
+        [statistics]
+    );
+    assert!(fresh.rows(&format!("{call}, equal_schemes => map('legacy,legacy2', 'file'), equal_authorities => map('old-bucket', ''))")).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orphan_detection_accepts_a_tables_separate_data_directory() {
+    let server = Server::new(false).await;
+    let data = server.dir.path().join("objects");
+    let data = data.to_str().unwrap();
+    server.sql(&format!("CREATE TABLE local.default.t (id INT) USING iceberg TBLPROPERTIES ('write.data.path' = '{data}')")).await;
+    server.sql("INSERT INTO local.default.t VALUES (1)").await;
+    let orphan = std::path::Path::new(data).join("unpublished.parquet");
+    std::fs::write(&orphan, b"unpublished").unwrap();
+    let listed = server.rows(&format!("CALL local.system.remove_orphan_files(table => 'default.t', location => '{data}', older_than => TIMESTAMP '2100-01-01 00:00:00', dry_run => true)")).await;
+    assert_eq!(
+        listed.iter().map(|p| local_path(p)).collect::<Vec<_>>(),
+        [orphan.to_string_lossy()]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

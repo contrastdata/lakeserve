@@ -10,6 +10,7 @@ use crate::io::StoreContext;
 use crate::io::deletion_vector::{
     DeletionVector, TARGET_PUFFIN_SIZE, read_deletion_vector, write_deletion_vectors,
 };
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::DataFile;
 
 /// Returns `files` with the deletion vectors of each data file combined into one, and the
@@ -40,6 +41,7 @@ pub(crate) async fn merge_duplicate_deletion_vectors(
         }
     }
     let mut written = Vec::new();
+    let mut uploads = UncommittedFiles::default();
     for (path, vectors) in duplicates {
         let mut positions = RoaringTreemap::new();
         for vector in &vectors {
@@ -82,9 +84,11 @@ pub(crate) async fn merge_duplicate_deletion_vectors(
         )
         .await
         .map_err(|error| error.to_string())?;
+        uploads.add(&directory_store, &files);
         written.extend(files.iter().map(|file| file.file_path.clone()));
         merged.append(&mut files);
     }
+    uploads.hand_on();
     Ok((merged, written))
 }
 
