@@ -20,7 +20,7 @@ use lakeserve_common_datafusion::catalog::managed::{
     metadata_location_update, metadata_location_value, previous_metadata_location_update,
 };
 use lakeserve_common_datafusion::catalog::{
-    DatabaseStatus, TableColumnStatus, TableKind, TableStatus,
+    DatabaseStatus, PublishDeadline, TableColumnStatus, TableKind, TableStatus,
 };
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::spec::TableMetadata;
@@ -254,6 +254,7 @@ impl GlueCatalogProvider {
         table: &str,
         previous: Option<&str>,
         new: &str,
+        publish_deadline: Option<PublishDeadline>,
     ) -> CatalogResult<()> {
         let key = (database.to_string(), table.to_string());
         let recent = self.recent.remove(&key);
@@ -290,7 +291,11 @@ impl GlueCatalogProvider {
             }
         };
         let result = match &current {
-            None => self.client.create_table(database, &input).await,
+            None => {
+                self.client
+                    .create_table(database, &input, publish_deadline)
+                    .await
+            }
             Some(glue) => {
                 self.client
                     .update_table(
@@ -298,6 +303,7 @@ impl GlueCatalogProvider {
                         &input,
                         glue.version_id.as_deref(),
                         self.options.skip_archive,
+                        publish_deadline,
                     )
                     .await
             }
@@ -617,14 +623,20 @@ impl CatalogProvider for GlueCatalogProvider {
         } else {
             None
         };
-        self.swap_metadata_location(&name, table, previous.as_deref(), &location)
-            .await
-            .map_err(|e| match e {
-                CatalogError::Conflict(_) if previous.is_none() => {
-                    CatalogError::AlreadyExists(CatalogObject::Table, qualified(&name, table))
-                }
-                e => e,
-            })?;
+        self.swap_metadata_location(
+            &name,
+            table,
+            previous.as_deref(),
+            &location,
+            options.publish_deadline,
+        )
+        .await
+        .map_err(|e| match e {
+            CatalogError::Conflict(_) if previous.is_none() => {
+                CatalogError::AlreadyExists(CatalogObject::Table, qualified(&name, table))
+            }
+            e => e,
+        })?;
         self.held_status(database, table).await
     }
 
@@ -767,7 +779,7 @@ impl CatalogProvider for GlueCatalogProvider {
         let (glue, _) = self.iceberg_table(&from, table).await?;
         match self
             .client
-            .create_table(&to, &renamed_input(&glue, destination_table))
+            .create_table(&to, &renamed_input(&glue, destination_table), None)
             .await
         {
             Ok(()) => {}
@@ -814,8 +826,13 @@ impl CatalogProvider for GlueCatalogProvider {
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let name = database_name(database)?;
+        let publish_deadline = options
+            .iter()
+            .filter_map(AlterTableOptions::publish_deadline)
+            .min();
         let pointer = options.iter().find_map(|option| match option {
-            AlterTableOptions::SetTableProperties { properties } => {
+            AlterTableOptions::SetTableProperties { properties }
+            | AlterTableOptions::PublishMetadataLocation { properties, .. } => {
                 metadata_location_update(properties).map(|new| {
                     (
                         new.to_string(),
@@ -831,7 +848,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 qualified(&name, table)
             )));
         };
-        self.swap_metadata_location(&name, table, previous.as_deref(), &new)
+        self.swap_metadata_location(&name, table, previous.as_deref(), &new, publish_deadline)
             .await
     }
 
@@ -920,6 +937,9 @@ fn table_error(database: &str, table: &str, error: GlueError) -> CatalogError {
 }
 
 fn catalog_error(error: GlueError) -> CatalogError {
+    if let GlueError::CommitRejected(message) = error {
+        return CatalogError::CommitRejected(message);
+    }
     match error.kind() {
         Some("AccessDeniedException") => CatalogError::Forbidden(error.to_string()),
         Some("ThrottlingException") => CatalogError::RateLimited(error.to_string()),

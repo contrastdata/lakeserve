@@ -68,6 +68,7 @@ fn create_options(properties: Vec<(String, String)>) -> CreateTableOptions {
         properties,
         is_external: false,
         is_write_precondition: false,
+        publish_deadline: None,
     }
 }
 
