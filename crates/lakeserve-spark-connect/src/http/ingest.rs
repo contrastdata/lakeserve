@@ -10,7 +10,7 @@
 //! a form the endpoint does not read, and 503 with `Retry-After` while the server buffers as
 //! much as it may or the table's backlog of small files is full.
 
-use std::io::{Cursor, Read};
+use std::io::{self, Read};
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
@@ -339,11 +339,31 @@ impl Body {
 
 /// Decodes an Arrow IPC stream.
 fn decode_ipc_stream(data: &[u8]) -> Result<Vec<RecordBatch>, String> {
+    struct Input<'a>(&'a [u8]);
+    impl Read for Input<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+        fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            if !self.0.is_empty() && self.0.len() < buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated Arrow stream",
+                ));
+            }
+            self.0.read_exact(buf)
+        }
+    }
     let invalid = |error: ArrowError| format!("Arrow IPC stream: {error}");
-    StreamReader::try_new(Cursor::new(data), None)
-        .map_err(invalid)?
+    let mut reader = StreamReader::try_new(Input(data), None).map_err(invalid)?;
+    let batches = reader
+        .by_ref()
         .collect::<Result<Vec<_>, _>>()
-        .map_err(invalid)
+        .map_err(invalid)?;
+    if !reader.get_ref().0.is_empty() {
+        return Err("Arrow IPC stream: bytes after the end of the stream".into());
+    }
+    Ok(batches)
 }
 
 /// Decodes newline-delimited JSON objects into batches of `schema`. A key that names no column
@@ -436,6 +456,19 @@ mod tests {
             headers.append(&name, HeaderValue::from_static(first));
             assert!(Body::of(&headers).is_err());
         }
+    }
+
+    #[test]
+    fn an_arrow_body_must_be_one_complete_stream() {
+        use datafusion::arrow::ipc::writer::StreamWriter;
+        let mut data = vec![];
+        let mut writer = StreamWriter::try_new(&mut data, &Schema::empty()).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        assert!(decode_ipc_stream(&data).is_ok());
+        assert!(decode_ipc_stream(&data.repeat(2)).is_err());
+        data.truncate(data.len() - 7);
+        assert!(decode_ipc_stream(&data).is_err());
     }
 
     #[test]
