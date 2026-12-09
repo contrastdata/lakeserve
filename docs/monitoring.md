@@ -169,6 +169,28 @@ Present on coordinators started with `--mesh-secret-file`.
 | `lakeserve_fanout_placed_bytes_total` | counter | `worker`: `owner`, `other` | File bytes of the stages whose scans the workers split, by whether each range went to the worker that caches it when no worker is loaded (`owner`) or elsewhere (`other`): past its worker's bound, or away from a loaded worker. A rising `other` share means more reads miss the block cache. | Stable |
 | `lakeserve_fanout_stages_total` | counter | `placement`: `shed`, `cores` | Stages whose scans the workers split, by whether a worker whose CPU stayed much busier than the others' took a smaller share of them (`shed`, see `lakeserve.distributed.fanout_load_aware`) or cores alone placed them (`cores`). | Stable |
 
+### Table maintenance
+
+Present on coordinators that run [background table maintenance](maintenance.md).
+
+| Metric | Type | Labels | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve_maintenance_checks_total` | counter | | Looks at a table's current snapshot. | Experimental |
+| `lakeserve_maintenance_compactions_total` | counter | | Compactions committed. | Experimental |
+| `lakeserve_maintenance_compacted_files_total` | counter | | Data files that compactions replaced. | Experimental |
+| `lakeserve_maintenance_compacted_bytes_total` | counter | | Bytes of the data files that compactions replaced. | Experimental |
+| `lakeserve_maintenance_delete_rewrites_total` | counter | | Rewrites of data files for their deletes. | Experimental |
+| `lakeserve_maintenance_expiries_total` | counter | | Snapshot expiries run. | Experimental |
+| `lakeserve_maintenance_statistics_total` | counter | | Statistics computations run. | Experimental |
+| `lakeserve_maintenance_conflicts_total` | counter | | Actions whose commit lost to another commit; they are tried again. | Experimental |
+| `lakeserve_maintenance_failures_total` | counter | | Actions that failed otherwise. | Experimental |
+| `lakeserve_maintenance_cancelled_total` | counter | | Actions cancelled by a stopping server. | Experimental |
+| `lakeserve_maintenance_tables` | gauge | | Tables that maintenance looks after. | Experimental |
+| `lakeserve_maintenance_running` | gauge | | Maintenance actions running now. | Experimental |
+| `lakeserve_maintenance_unfinished_files` | gauge | | Data files below the size at which a file is done, over the maintained tables. | Experimental |
+| `lakeserve_maintenance_peak_mergeable_files` | gauge | | The most unfinished files that compaction could merge in one partition of a maintained table; [pressure](maintenance.md#pressure) follows it. | Experimental |
+| `lakeserve_maintenance_snapshots` | gauge | | Snapshots of the maintained tables. | Experimental |
+
 ### Join pruning
 
 Present on every node. The counters move only when `lakeserve.distributed.join_pruning` (off by
