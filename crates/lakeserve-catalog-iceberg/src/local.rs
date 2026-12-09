@@ -978,7 +978,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
                 base,
                 &staged.requirements,
                 &staged.updates,
-                None,
+                options.publish_deadline,
             )
             .await
         {

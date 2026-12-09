@@ -232,6 +232,22 @@ async fn review_table_churn_uses_bounded_warehouse_lock_files() {
 }
 
 #[tokio::test]
+async fn review_a_local_create_checks_its_publication_deadline() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    let mut options = create_options(vec![]);
+    options.publish_deadline = Some(PublishDeadline::from_unix_millis(0));
+    let result = catalog.create_table(&db, "t", options).await;
+    assert!(
+        matches!(result, Err(CatalogError::CommitRejected(_))),
+        "{result:?}"
+    );
+    assert!(!dir.path().join("db/t/metadata/v1.metadata.json").exists());
+}
+
+#[tokio::test]
 async fn the_current_version_follows_the_hint_to_the_last_version() {
     let dir = TempDir::new().unwrap();
     let metadata = dir.path().join("metadata");
