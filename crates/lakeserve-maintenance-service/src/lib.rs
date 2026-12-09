@@ -117,6 +117,7 @@ pub struct Counters {
     pub compacted_bytes: AtomicU64,
     pub delete_rewrites: AtomicU64,
     pub expiries: AtomicU64,
+    pub orphan_candidates: AtomicU64,
     pub statistics: AtomicU64,
     pub conflicts: AtomicU64,
     pub failures: AtomicU64,
@@ -157,6 +158,11 @@ impl Counters {
                 "expiries_total",
                 "Snapshot expiries run.",
                 get(&self.expiries),
+            ),
+            (
+                "orphan_candidates_total",
+                "Candidate files reported by successful orphan sweeps, whether deleted or not.",
+                get(&self.orphan_candidates),
             ),
             (
                 "statistics_total",
@@ -553,7 +559,7 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     let result = execute::run(&action_session(&ctx, ids, target), &sql).await;
     let finished = shared.now();
     match result {
-        Ok(()) => {
+        Ok(rows) => {
             let counters = &shared.counters;
             let mut tables = shared.lock();
             let state = tables.get_mut(name);
@@ -585,7 +591,11 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
                         state.last_runs.stats_ms = Some(finished);
                     }
                 }
-                Action::RemoveOrphanFiles => {}
+                Action::RemoveOrphanFiles => {
+                    counters
+                        .orphan_candidates
+                        .fetch_add(rows, Ordering::Relaxed);
+                }
             }
             Outcome::Acted
         }

@@ -1021,3 +1021,31 @@ async fn an_idle_partition_converges_to_few_files_without_new_inserts() {
     server.no_stray_files("quiet").await;
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_reports_each_candidate_returned_by_its_orphan_sweep() {
+    let server = Server::new(true).await;
+    server
+        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
+        .await;
+    for file in ["first.parquet", "second.parquet"] {
+        std::fs::File::create(
+            server
+                .dir
+                .path()
+                .join("warehouse/default/t/data")
+                .join(file),
+        )
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    }
+    let service = server.service();
+    assert!(
+        eventually(|| async { counter(&service, "orphan_candidates_total") == 2 }).await,
+        "{:?}",
+        service.status()
+    );
+    service.shutdown().await;
+    server.stop().await;
+}
