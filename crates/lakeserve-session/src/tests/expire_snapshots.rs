@@ -1052,9 +1052,10 @@ async fn statistics_outlive_the_expiry_of_the_snapshots_they_were_computed_of() 
         &format!(", older_than => {FAR_FUTURE}, retain_last => 1"),
     )
     .await?;
-    assert_eq!(after.snapshot_ids().into_iter().collect::<Vec<_>>(), [
-        compacted.ok_or("no compaction")?
-    ]);
+    assert_eq!(
+        after.snapshot_ids().into_iter().collect::<Vec<_>>(),
+        [compacted.ok_or("no compaction")?]
+    );
     let entries = statistics_entries(&after.metadata);
     assert_eq!(entries.len(), 1, "{entries:?}");
     let (snapshot, base, unreflected) = entries[0];

@@ -94,19 +94,6 @@ pub(crate) struct RewriteDataFilesNode {
 }
 
 impl RewriteDataFilesNode {
-    pub(crate) fn new(
-        scan: Arc<IcebergScan>,
-        groups: Vec<Vec<IcebergFileScanTask>>,
-        write: RewriteWrite,
-    ) -> Result<Self> {
-        Ok(Self {
-            scan,
-            groups,
-            write,
-            schema: Arc::new(DFSchema::try_from(CommandOutput::Count.schema())?),
-        })
-    }
-
     pub(crate) fn scan(&self) -> &IcebergScan {
         &self.scan
     }
