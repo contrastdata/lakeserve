@@ -6,12 +6,27 @@ use datafusion::arrow::array::{Int32Array, RecordBatch};
 use datafusion::common::DataFusionError;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
+use lakeserve_common_datafusion::error::{CommitStateUnknownError, CommitValidationError};
 use lakeserve_maintenance::compaction::Run;
 use lakeserve_maintenance::{Action, PartitionId, Policy};
 use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 
 use super::{count_rows, statement};
+
+#[test]
+fn an_ambiguous_commit_is_not_a_conflict_even_after_a_validation_error() {
+    let conflict = || DataFusionError::External(Box::new(CommitValidationError("conflict".into())));
+    assert!(super::is_conflict(&conflict()));
+    let unknown = DataFusionError::External(Box::new(CommitStateUnknownError("timeout".into())));
+    assert!(super::is_conflict(&DataFusionError::Collection(vec![
+        conflict(),
+        conflict()
+    ])));
+    let mixed = DataFusionError::Collection(vec![conflict(), unknown]);
+    assert!(!super::is_conflict(&mixed));
+    assert!(!super::is_conflict(&mixed.context("maintenance")));
+}
 
 #[tokio::test]
 async fn counts_result_rows_across_batches_only_if_the_stream_finishes() {

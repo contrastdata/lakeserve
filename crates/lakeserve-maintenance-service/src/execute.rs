@@ -10,7 +10,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
-use lakeserve_common_datafusion::error::CommitValidationError;
+use lakeserve_common_datafusion::error::CommonErrorCause;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_maintenance::{Action, Policy};
@@ -110,18 +110,16 @@ async fn count_rows(mut stream: SendableRecordBatchStream) -> Result<u64> {
 pub fn is_conflict(error: &DataFusionError) -> bool {
     let mut current: &(dyn std::error::Error + 'static) = error;
     loop {
-        if current.is::<CommitValidationError>() {
-            return true;
+        if let Some(DataFusionError::Collection(errors)) = current.downcast_ref() {
+            return !errors.is_empty() && errors.iter().all(is_conflict);
         }
-        if let Some(DataFusionError::External(inner)) = current.downcast_ref::<DataFusionError>()
-            && inner.is::<CommitValidationError>()
-        {
-            return true;
-        }
-        match current.source() {
-            Some(source) => current = source,
-            None => return false,
-        }
+        let Some(source) = current.source() else {
+            return matches!(
+                CommonErrorCause::new(current),
+                CommonErrorCause::CommitValidation(_)
+            );
+        };
+        current = source;
     }
 }
 
