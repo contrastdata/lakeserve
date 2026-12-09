@@ -508,7 +508,7 @@ impl NarrowedScan {
             .iter()
             .map(|&column| table_schema.field(read[column]).name().as_str())
             .collect();
-        if !worth_fetching(file_scan, &names, rows, min_bytes) {
+        if min_bytes > 0 && !worth_fetching(file_scan, &names, rows, min_bytes) {
             log::debug!("not fetching a scan's rows late: reading {names:?} for {rows} rows is not worth it");
             return Ok(None);
         }

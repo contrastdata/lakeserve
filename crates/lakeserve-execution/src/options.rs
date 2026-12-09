@@ -418,7 +418,8 @@ config_namespace! {
         pub late_materialization_max_rows: usize, default = 100
         /// The fewest compressed bytes of the columns a scan under a top-N passes on without
         /// reading for which it leaves them for the rows the top-N keeps: below, reading them
-        /// in the scan costs less than the round trip that reads them late.
+        /// in the scan costs less than the round trip that reads them late. 0 leaves them out
+        /// of any scan, however few of its bytes the top-N would save.
         pub late_materialization_min_bytes: u64, default = 16 * 1024 * 1024
         /// The most groups of a grouped aggregation under a limit without an ordering for which
         /// it aggregates only the first groups any of its partitions sees, each over all of its
