@@ -360,6 +360,26 @@ fn backpressure_grows_with_the_mergeable_files_of_one_partition() {
 }
 
 #[test]
+fn compaction_relaxes_insert_pressure_before_spending_the_byte_budget_elsewhere() {
+    let policy = Policy {
+        slow_files: 4,
+        reject_files: 4,
+        max_bytes_per_run: 40 * MIB,
+        ..Policy::default()
+    };
+    let mut counts = table(&policy);
+    append(&mut counts, 0, &[MIB; 2], 0);
+    append(&mut counts, 1, &[10 * MIB; 4], 0);
+    assert!(matches!(
+        insert_pressure(&counts, &policy),
+        InsertPressure::Reject { .. }
+    ));
+    let runs = select(&counts, &policy, HOUR_MS);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].partition, partition(1));
+}
+
+#[test]
 fn compaction_under_pressure_comes_before_the_other_actions() {
     let policy = Policy::default();
     let mut counts = table(&policy);
