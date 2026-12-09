@@ -32,6 +32,7 @@ use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_common_datafusion::statistics::SessionRegistry;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
+use lakeserve_iceberg::operations::commit_retry::CommitTurns;
 use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
 use lakeserve_object_store::DynamicObjectStoreRegistry;
 use lakeserve_physical_optimizer::{
@@ -91,6 +92,9 @@ pub struct ServerSessionFactory {
     /// The states of tables that the queries of sessions with a maximum staleness read.
     table_pins: Arc<TablePins>,
     iceberg_cache: Arc<IcebergMetadataCache>,
+    /// The turns of the sessions' commit attempts, so that the server commits to a table one
+    /// attempt at a time.
+    commit_turns: Arc<CommitTurns>,
     cardinality_history: Option<Arc<CardinalityHistory>>,
     parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
     plan_artifacts: Option<Arc<ArtifactCache>>,
@@ -158,6 +162,7 @@ impl ServerSessionFactory {
             global_temporary_views: Arc::default(),
             table_pins: Arc::default(),
             iceberg_cache,
+            commit_turns: Arc::default(),
             cardinality_history,
             parquet_reader_factory,
             plan_artifacts,
@@ -209,6 +214,7 @@ impl ServerSessionFactory {
                 .with_table_pins(Arc::clone(&self.table_pins)),
             ))
             .with_extension(Arc::clone(&self.iceberg_cache))
+            .with_extension(Arc::clone(&self.commit_turns))
             .with_extension(Arc::new(ActivityTracker::new()))
             .with_extension(Arc::new(JobService::new(job_runner)))
             .with_extension(Arc::new(Parallelism::new(self.parallelism_configured)))

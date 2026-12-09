@@ -97,6 +97,10 @@ impl MetadataFileCommit {
         &self.location
     }
 
+    pub fn json_bytes(&self) -> usize {
+        self.json.len()
+    }
+
     /// Holds the written metadata in `cache` under its location.
     pub(crate) fn remember(&self, cache: &crate::cache::IcebergMetadataCache) {
         cache.insert_written_metadata(&self.location, &self.json);

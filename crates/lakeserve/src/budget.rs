@@ -18,6 +18,9 @@ const MANIFEST_SHARE: f64 = 1.0 / 16.0;
 const FOOTER_SHARE: f64 = 1.0 / 64.0;
 /// Decoded Iceberg position deletes take at most this share of a node's memory unless configured.
 const POSITION_DELETE_SHARE: f64 = 1.0 / 64.0;
+/// Decoded Iceberg table metadata files take at most this share of a node's memory unless
+/// configured.
+const TABLE_METADATA_SHARE: f64 = 1.0 / 64.0;
 /// Decompressed Parquet pages hold at most this share of a node's memory unless configured; they
 /// take it only while queries leave it and it saves time.
 const PAGE_SHARE: f64 = 1.0 / 4.0;
@@ -125,6 +128,7 @@ pub(crate) struct MemoryBudget {
     /// governor counts what they hold with the memory nothing accounts for.
     pub iceberg_manifests: usize,
     pub iceberg_position_deletes: usize,
+    pub iceberg_table_metadata: usize,
     pub parquet_footers: usize,
     /// The most the rows observed of scans and joins hold, which only a coordinator keeps, to
     /// plan with; the governor counts them with decoded metadata.
@@ -166,6 +170,8 @@ impl MemoryBudget {
             app.iceberg.position_delete_cache.size_limit,
             POSITION_DELETE_SHARE,
         );
+        let iceberg_table_metadata =
+            sized(app.iceberg.metadata_cache.size_limit, TABLE_METADATA_SHARE);
         let parquet_footers = match app.parquet.file_metadata_cache.r#type {
             CacheType::None => 0.0,
             CacheType::Global | CacheType::Session => {
@@ -181,8 +187,11 @@ impl MemoryBudget {
             NodeRole::Coordinator | NodeRole::Worker => 0.0,
         };
         // Queries take the server's memory but the room left to decoded metadata.
-        let metadata =
-            iceberg_manifests + iceberg_position_deletes + parquet_footers + cardinality_history;
+        let metadata = iceberg_manifests
+            + iceberg_position_deletes
+            + iceberg_table_metadata
+            + parquet_footers
+            + cardinality_history;
         let metadata_room = metadata.min(server * METADATA_ROOM_SHARE);
         let execution = server - metadata_room;
         if server - metadata < 1.0 {
@@ -197,6 +206,7 @@ impl MemoryBudget {
             server: server as usize,
             iceberg_manifests: iceberg_manifests as usize,
             iceberg_position_deletes: iceberg_position_deletes as usize,
+            iceberg_table_metadata: iceberg_table_metadata as usize,
             parquet_footers: parquet_footers as usize,
             cardinality_history: cardinality_history as usize,
             parquet_pages: match &app.parquet.decompressed_pages {
@@ -220,6 +230,7 @@ impl MemoryBudget {
         IcebergMetadataCacheOptions {
             metadata_max_entries: iceberg.metadata_cache.max_entries,
             metadata_max_idle: Duration::from_secs(iceberg.metadata_cache.max_idle_secs),
+            metadata_size_limit: self.iceberg_table_metadata as u64,
             snapshot_max_entries: iceberg.snapshot_cache.max_entries,
             snapshot_max_idle: Duration::from_secs(iceberg.snapshot_cache.max_idle_secs),
             // A sixteenth of the manifests' share, at most 64 MiB, for the files commits wrote,
@@ -311,13 +322,14 @@ mod tests {
         // Small limits leave queries what the room of larger ones would take.
         config.app.iceberg.manifest_cache.size_limit = Some(1 << 20);
         config.app.iceberg.position_delete_cache.size_limit = Some(1 << 20);
+        config.app.iceberg.metadata_cache.size_limit = Some(1 << 20);
         config.app.parquet.file_metadata_cache.size_limit = Some(1 << 20);
         config.app.optimizer.history_statistics.size_limit = Some(1 << 20);
         let small = MemoryBudget::new(&config, 10 << 30, NodeRole::Coordinator).unwrap();
-        assert_eq!(small.metadata_room, 4 << 20);
+        assert_eq!(small.metadata_room, 5 << 20);
         assert_eq!(
             small.execution,
-            budget.execution + budget.metadata_room - (4 << 20)
+            budget.execution + budget.metadata_room - (5 << 20)
         );
     }
 

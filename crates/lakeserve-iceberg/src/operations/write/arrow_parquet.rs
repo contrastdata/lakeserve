@@ -47,7 +47,9 @@ use tokio::sync::mpsc;
 
 use crate::datasource::type_converter::{iceberg_field_id, is_uuid_arrow_field};
 use crate::operations::write::compression::column_compressions;
-use crate::operations::write::encoding::{byte_array_dictionaries, integer_encodings};
+use crate::operations::write::encoding::{
+    bounded_by_rows, byte_array_dictionaries, integer_encodings, row_group_fixed_bytes,
+};
 use crate::operations::write::memory::{
     UPLOAD_CONCURRENCY, UPLOAD_PART_SIZE, UploadReservation, WriterOutput,
 };
@@ -270,6 +272,8 @@ fn nan_count<T: Copy>(values: &[T], nulls: Option<&NullBuffer>, is_nan: fn(T) ->
 /// file takes the cores of several writers without being split into several files.
 pub struct ArrowParquetWriter<W: AsyncFileWriter = Vec<u8>> {
     factory: Arc<RowGroupFactory>,
+    /// What each row group allocates before it holds a value.
+    row_group_fixed_bytes: usize,
     encoding: Encoding<W>,
     storage_schema: SchemaRef,
     nan_counts: NanCounts,
@@ -322,7 +326,7 @@ enum Encoding<W: AsyncFileWriter> {
     /// The row group in progress, encoded by the writer itself, and the file.
     Inline {
         encoder: Option<RowGroupEncoder>,
-        file: ParquetFile<W>,
+        file: Box<ParquetFile<W>>,
     },
     Tasks(EncoderTasks<W>),
 }
@@ -520,10 +524,14 @@ struct ParquetFile<W> {
     /// The leaf columns, by index, whose small Bloom filters are not written: those that get a
     /// filter by default rather than because the table names them.
     small_bloom_filters_dropped: Vec<usize>,
+    /// The bytes the last row group appended took, and what it was estimated to take before.
+    last_row_group: (usize, usize),
 }
 
 impl<W: AsyncFileWriter> ParquetFile<W> {
     async fn append(&mut self, row_group: FilledRowGroup) -> Result<(), String> {
+        let before = self.file.bytes_written();
+        let estimated = row_group.estimated;
         let mut writer = self
             .file
             .next_row_group()
@@ -553,6 +561,7 @@ impl<W: AsyncFileWriter> ParquetFile<W> {
             }
         }
         writer.close().map_err(|e| format!("parquet write: {e}"))?;
+        self.last_row_group = (self.file.bytes_written().saturating_sub(before), estimated);
         self.write_buffered().await
     }
 
@@ -745,12 +754,14 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
         props: WriterProperties,
         output: W,
     ) -> Result<Self, String> {
-        Self::try_new_with_pages(schema, props, output, None, None, false)
+        Self::try_new_with_pages(schema, props, output, None, None, false, None)
     }
 
     /// A writer that buffers the completed pages of its row groups in `pages`, or in memory,
     /// and encodes integer columns as suits `sample`, the file's first batch, if given, and if
-    /// `adaptive_compression`, writes uncompressed the columns their codec barely shrinks in it.
+    /// `adaptive_compression`, writes uncompressed the columns their codec barely shrinks in it,
+    /// and sizes what a row group holds before its first value for `max_rows` rows at most, if
+    /// given ([`bounded_by_rows`]).
     pub fn try_new_with_pages(
         schema: &datafusion::arrow::datatypes::Schema,
         props: WriterProperties,
@@ -758,6 +769,7 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
         pages: Option<Arc<dyn PageStoreFactory>>,
         sample: Option<&RecordBatch>,
         adaptive_compression: bool,
+        max_rows: Option<u64>,
     ) -> Result<Self, String> {
         let fields = schema
             .fields()
@@ -771,11 +783,13 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
         let nan_counts = NanCounts::new(&storage_schema)?;
         let parquet_schema = parquet_schema(&storage_schema, &props)?;
         let props = integer_encodings(props, &parquet_schema, sample);
+        let props = bounded_by_rows(props, &parquet_schema, max_rows);
         let props = byte_array_dictionaries(props, &parquet_schema, sample);
         let props = match sample {
             Some(sample) if adaptive_compression => column_compressions(props, sample),
             _ => props,
         };
+        let row_group_fixed_bytes = row_group_fixed_bytes(&props, &parquet_schema);
         let max_rows = props.max_row_group_row_count();
         let max_bytes = props.max_row_group_bytes();
         // Readers take the types from the Iceberg schema, as for Spark's files.
@@ -799,14 +813,16 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
                 max_rows,
                 max_bytes,
             }),
+            row_group_fixed_bytes,
             encoding: Encoding::Inline {
                 encoder: None,
-                file: ParquetFile {
+                file: Box::new(ParquetFile {
                     file,
                     buffer,
                     output,
                     small_bloom_filters_dropped: vec![],
-                },
+                    last_row_group: (0, 0),
+                }),
             },
             storage_schema,
             nan_counts,
@@ -844,7 +860,7 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
             return self;
         };
         let encoding = if encoders > 1 {
-            Encoding::Tasks(EncoderTasks::new(file, encoders))
+            Encoding::Tasks(EncoderTasks::new(*file, encoders))
         } else {
             Encoding::Inline {
                 encoder: None,
@@ -929,6 +945,11 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
         }
     }
 
+    /// What a row group of the file allocates before it holds a value.
+    pub fn row_group_fixed_bytes(&self) -> usize {
+        self.row_group_fixed_bytes
+    }
+
     /// The memory the row groups in progress hold, their resident pages included.
     pub fn memory_size(&self) -> usize {
         self.row_group_sizes()
@@ -958,6 +979,32 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
             .saturating_add(written) as u64
     }
 
+    /// The size the file would take if it were closed now: what it wrote, and the row group in
+    /// progress as its last row group took against its estimate. Until a row group is written,
+    /// the estimate of the row group in progress, whose pages are mostly not compressed yet: a
+    /// small file of values that compress well would end far below its target size.
+    pub fn expected_size(&self) -> u64 {
+        let Encoding::Inline { encoder, file } = &self.encoding else {
+            return self.estimated_size();
+        };
+        let in_progress = encoder.as_ref().map_or(0, RowGroupEncoder::estimated_size);
+        let in_progress = match file.last_row_group {
+            (written, estimated) if estimated > 0 => {
+                (in_progress as u128 * written as u128 / estimated as u128) as usize
+            }
+            _ => in_progress,
+        };
+        file.file.bytes_written().saturating_add(in_progress) as u64
+    }
+
+    /// The bytes the file has written.
+    pub fn written_size(&self) -> u64 {
+        match &self.encoding {
+            Encoding::Inline { file, .. } => file.file.bytes_written() as u64,
+            Encoding::Tasks(_) => self.estimated_size(),
+        }
+    }
+
     /// Ends the row group in progress, which moves out to the file, smaller than its limits
     /// would have made it; returns whether there was one. A writer encoding row groups on tasks of
     /// its own keeps them.
@@ -982,7 +1029,7 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
                         .map_err(|e| format!("parquet finish: {e}"))?;
                     file.append(row_group).await?;
                 }
-                file
+                *file
             }
             Encoding::Tasks(tasks) => tasks.finish().await?,
         };
