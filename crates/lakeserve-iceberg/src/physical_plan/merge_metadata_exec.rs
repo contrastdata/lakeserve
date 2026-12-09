@@ -33,18 +33,19 @@ use crate::row_level_metadata::{
 };
 
 /// Manifest counts for a whole-file Parquet scan, optionally behind schema projections.
-fn scanned_rows(mut input: &Arc<dyn ExecutionPlan>, partition: Option<usize>) -> Precision<usize> {
+fn scanned_rows(
+    mut input: &Arc<dyn ExecutionPlan>,
+    partition: Option<usize>,
+) -> Option<Precision<usize>> {
     while let Some(projection) = input.downcast_ref::<ProjectionExec>() {
         input = projection.input();
     }
-    let Some(config) = input
-        .downcast_ref::<DataSourceExec>()
-        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
-    else {
-        return Precision::Absent;
-    };
+    let config = input
+        .downcast_ref::<DataSourceExec>()?
+        .data_source()
+        .downcast_ref::<FileScanConfig>()?;
     if !config.file_source.is::<ParquetSource>() || config.limit.is_some() {
-        return Precision::Absent;
+        return None;
     }
     let groups = match partition {
         Some(_)
@@ -52,20 +53,14 @@ fn scanned_rows(mut input: &Arc<dyn ExecutionPlan>, partition: Option<usize>) ->
                 && !config.preserves_file_order()
                 && config.output_partitioning.is_none() =>
         {
-            return Precision::Absent;
+            return None;
         }
-        Some(index) => {
-            let Some(group) = config.file_groups.get(index) else {
-                return Precision::Absent;
-            };
-            std::slice::from_ref(group)
-        }
+        Some(index) => std::slice::from_ref(config.file_groups.get(index)?),
         None => config.file_groups.as_slice(),
     };
-    let rows = groups
-        .iter()
-        .flat_map(|group| group.iter())
-        .try_fold(Precision::Exact(0), |sum, file| {
+    let rows = groups.iter().flat_map(|group| group.iter()).try_fold(
+        Precision::Exact(0),
+        |sum, file| {
             if file.range.is_some()
                 || file.extensions.contains::<ParquetAccessPlan>()
                 || file.extensions.contains::<ParquetRowSelection>()
@@ -74,13 +69,13 @@ fn scanned_rows(mut input: &Arc<dyn ExecutionPlan>, partition: Option<usize>) ->
                 return None;
             }
             Some(sum.add(&file.statistics.as_ref()?.num_rows))
-        })
-        .unwrap_or(Precision::Absent);
-    if config.file_source.filter().is_some() {
+        },
+    )?;
+    Some(if config.file_source.filter().is_some() {
         rows.to_inexact()
     } else {
         rows
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -356,7 +351,7 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
         let input = input_stats[0].as_ref();
         let mut statistics = Statistics::new_unknown(&self.output_schema);
         statistics.num_rows = match input.num_rows {
-            Precision::Absent => scanned_rows(&self.input, args.partition()),
+            Precision::Absent => scanned_rows(&self.input, args.partition()).unwrap_or_default(),
             rows => rows,
         };
         if self.row_lineage.is_none() && self.file_lineage.is_empty() {
