@@ -597,6 +597,7 @@ impl RemoteExecutionCodec {
                 ),
                 dynamic_partition_overwrite: iceberg_commit_exec.dynamic_partition_overwrite(),
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
+                remove_dangling_deletes: iceberg_commit_exec.remove_dangling_deletes(),
                 snapshot_id: iceberg_commit_exec.snapshot_id(),
                 validation_json: iceberg_commit_exec
                     .validation()

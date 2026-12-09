@@ -111,6 +111,8 @@ pub struct LakehouseScanPlanningResponse {
 pub struct LakehouseCommitRequest {
     pub context: LakehouseExecutionContext,
     pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_local_metadata_location: Option<String>,
     pub requirements: Vec<serde_json::Value>,
     pub updates: Vec<serde_json::Value>,
     pub payload: Option<serde_json::Value>,

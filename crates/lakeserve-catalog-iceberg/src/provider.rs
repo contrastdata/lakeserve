@@ -1706,6 +1706,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             .map(serde_json::to_value)
                             .collect::<Result<_, _>>()
                             .map_err(|error| CatalogError::External(error.to_string()))?,
+                        expected_local_metadata_location: None,
                         payload: None,
                     },
                 )
@@ -1748,6 +1749,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             requirements,
             updates,
             payload,
+            ..
         } = request;
         if !format.eq_ignore_ascii_case("iceberg") {
             return Err(CatalogError::NotSupported(format!(

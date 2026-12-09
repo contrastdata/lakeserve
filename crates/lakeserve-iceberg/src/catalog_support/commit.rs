@@ -187,6 +187,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         lakehouse_table: &LakehouseExecutionContext,
         requirements: Vec<TableRequirement>,
         updates: Vec<TableUpdate>,
+        expected_local_metadata_location: Option<String>,
     ) -> Result<CatalogCommitOutcome> {
         let manager = self.context.extension::<CatalogManager>()?;
         let requirements = requirements
@@ -205,6 +206,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 LakehouseCommitRequest {
                     context: lakehouse_table.clone(),
                     format: "iceberg".to_string(),
+                    expected_local_metadata_location,
                     requirements,
                     updates,
                     payload: None,

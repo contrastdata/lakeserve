@@ -12,7 +12,7 @@ use lakeserve_sql_parser::options::ParserOptions;
 use lakeserve_sql_parser::parser::{
     create_data_type_parser, create_expression_parser, create_interval_literal_parser,
     create_named_expression_parser, create_object_name_parser, create_parser,
-    create_qualified_wildcard_parser,
+    create_qualified_wildcard_parser, create_sort_order_parser,
 };
 use lakeserve_sql_parser::token::{Punctuation, Token};
 
@@ -109,6 +109,13 @@ pub fn parse_data_type(s: &str) -> SqlResult<DataType> {
 
 pub fn parse_expression(s: &str) -> SqlResult<Expr> {
     parse!(s, create_expression_parser)
+}
+
+pub fn parse_sort_order(s: &str) -> SqlResult<Vec<spec::SortOrder>> {
+    parse!(s, create_sort_order_parser)?
+        .into_iter()
+        .map(crate::expression::from_ast_order_by)
+        .collect()
 }
 
 /// Ignores SQL comments and decodes string literals for native configuration settings.

@@ -640,6 +640,7 @@ pub(crate) async fn commit_table_stats(
         &table_url,
         &table.table_properties,
         table.lakehouse_table(),
+        false,
         |metadata| {
             let statistics = statistics.clone();
             async move {

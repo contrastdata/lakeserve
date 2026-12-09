@@ -55,3 +55,14 @@ pub(super) fn optional_string(
         value => plan_err!("Procedure argument '{name}' is not a string: {value:?}"),
     }
 }
+
+pub(super) fn optional_string_map(
+    invocation: &LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    match invocation.argument(name) {
+        Some(LakeProcedureValue::StringMap(value)) => Ok(Some(value.clone())),
+        Some(LakeProcedureValue::Null) | None => Ok(None),
+        value => plan_err!("Procedure argument '{name}' is not a map of strings: {value:?}"),
+    }
+}
