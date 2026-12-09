@@ -31,7 +31,7 @@ use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_iceberg::catalog_tables::list_iceberg_tables;
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_iceberg::utils::snapshot_id::GeneratedSnapshotIds;
-use lakeserve_maintenance::{Action, Backlog, LastRuns, Policy, TableFileCounts, plan};
+use lakeserve_maintenance::{Action, Backlog, LastRuns, Policy, plan};
 use log::{debug, info, warn};
 use serde::Serialize;
 use tokio::sync::Notify;
@@ -192,7 +192,7 @@ struct TableState {
     idle_wait: Duration,
     last_seen: Option<i64>,
     own: Arc<GeneratedSnapshotIds>,
-    counts: Option<Arc<TableFileCounts>>,
+    uuid: Option<String>,
     backlog: Option<Backlog>,
     next: Option<&'static str>,
     last_runs: LastRuns,
@@ -497,10 +497,18 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     let policy = Policy::for_table(&counts.properties);
     let now = shared.now();
     let (last_seen, last_runs, own) = {
-        let tables = shared.lock();
-        let Some(state) = tables.get(name) else {
+        let mut tables = shared.lock();
+        let Some(state) = tables.get_mut(name) else {
             return Outcome::Gone;
         };
+        if state.uuid != counts.uuid {
+            *state = TableState {
+                busy: true,
+                uuid: counts.uuid.clone(),
+                idle_wait: FAST_CHECK,
+                ..TableState::default()
+            };
+        }
         (state.last_seen, state.last_runs, Arc::clone(&state.own))
     };
     let changed = counts.snapshot_id != last_seen
@@ -514,7 +522,6 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         let mut tables = shared.lock();
         if let Some(state) = tables.get_mut(name) {
             state.last_seen = counts.snapshot_id;
-            state.counts = Some(Arc::clone(&counts));
             state.backlog = Some(planned.backlog.clone());
             state.next = planned.next().map(Action::kind);
         }

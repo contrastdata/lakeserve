@@ -379,6 +379,26 @@ async fn maintenance_targets_a_namespace_named_after_a_catalog() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recreated_table_does_not_inherit_statistics_throttle() {
+    let server = Server::new(false).await;
+    let create = "CREATE TABLE local.default.s USING iceberg AS SELECT 1 AS id";
+    server.sql(create).await;
+    let service = server.service();
+    assert!(eventually(|| async { counter(&service, "statistics_total") == 1 }).await);
+    assert!(eventually(|| async { service.status().tables[0].next.is_none() }).await);
+    server.sql("DROP TABLE local.default.s").await;
+    server.sql(create).await;
+    service.wake();
+    assert!(
+        eventually(|| async { counter(&service, "statistics_total") == 2 }).await,
+        "{:?}",
+        service.status()
+    );
+    service.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn statistics_are_computed_without_analyze() {
     let server = Server::new(false).await;
     server
