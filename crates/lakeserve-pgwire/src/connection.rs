@@ -2549,9 +2549,11 @@ impl Connection {
                 if bound.planning_bytes < small
                     && largest.saturating_mul(sql.len()) >= small - sql.len()
                 {
-                    let expanded = largest
-                        .saturating_mul(2)
-                        .saturating_mul(sql.matches('$').count());
+                    let references = significant(sql)?
+                        .iter()
+                        .filter(|t| t.param().is_some())
+                        .count();
+                    let expanded = largest.saturating_mul(2).saturating_mul(references);
                     bound.planning_bytes =
                         bound.planning_bytes.max(sql.len().saturating_add(expanded));
                 }

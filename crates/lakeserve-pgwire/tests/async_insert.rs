@@ -420,6 +420,11 @@ fn large_values_planning_is_charged_before_execution_on_every_endpoint() {
             let before = work.ran();
             assert_eq!(value(&client, "SELECT 1").await, "1");
             assert_eq!(work.ran(), before, "small queries bypass the planning slot");
+            let small = format!("SELECT $1::text /* {} */", "$".repeat(4096));
+            let prepared = client.prepare(&small).await.unwrap();
+            let row = client.query_one(&prepared, &[&"small"]).await.unwrap();
+            assert_eq!(row.get::<_, String>(0), "small");
+            assert_eq!(work.ran(), before, "only parameter tokens expand");
             assert!(client.simple_query(&sql).await.is_err());
             assert!(work.ran() > before, "PostgreSQL simple query");
             let before = work.ran();
