@@ -22,10 +22,12 @@ static GLOBAL: lakeserve_memory::TrackingAllocator<std::alloc::System> =
 mod bloom_workload;
 pub mod cache;
 pub(crate) mod catalog_support;
+pub mod catalog_tables;
 pub mod datasource;
 pub mod ddl;
 mod equality_schema;
 pub mod error;
+pub mod file_counts;
 pub mod io;
 pub mod lake_source;
 pub mod logical;

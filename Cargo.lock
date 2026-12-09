@@ -4849,6 +4849,7 @@ dependencies = [
  "lakeserve-data-source",
  "lakeserve-function",
  "lakeserve-logical-plan",
+ "lakeserve-maintenance",
  "lakeserve-memory",
  "lakeserve-object-store",
  "lakeserve-physical-optimizer",
@@ -4910,6 +4911,13 @@ dependencies = [
  "lakeserve-function",
  "lakeserve-source",
  "log",
+]
+
+[[package]]
+name = "lakeserve-maintenance"
+version = "0.2.1"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -5129,6 +5137,7 @@ dependencies = [
  "lakeserve-iceberg",
  "lakeserve-logical-optimizer",
  "lakeserve-logical-plan",
+ "lakeserve-maintenance",
  "lakeserve-object-store",
  "lakeserve-physical-optimizer",
  "lakeserve-physical-plan",
