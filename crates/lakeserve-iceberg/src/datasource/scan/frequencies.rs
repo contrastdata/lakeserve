@@ -542,7 +542,7 @@ impl IcebergScan {
         };
         if self.top_n.is_some()
             || self.copy_on_write_predicate.is_some()
-            || self.file_sample.is_some()
+            || self.selected_files.is_some()
         {
             return;
         }

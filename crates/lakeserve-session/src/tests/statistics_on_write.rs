@@ -70,6 +70,74 @@ pub(super) async fn estimated_rows(tables: &Tables, sql: &str) -> Result<Precisi
 }
 
 #[tokio::test]
+async fn maintenance_sketches_only_the_files_appended_since_complete_statistics() -> Result<()> {
+    use lakeserve_iceberg::catalog_tables::MaintenanceTarget;
+
+    let tables = Tables::new()?;
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(IcebergMetadataCache::new(
+            &IcebergMetadataCacheOptions {
+                statistics_on_write: false,
+                ..Default::default()
+            },
+        )));
+    let dir = tables.dir.path().join("t");
+    tables.sql(&format!(
+        "CREATE TABLE t (id INT, p INT) USING iceberg LOCATION '{}' TBLPROPERTIES ('lakeserve.maintenance.enabled'='true')",
+        dir.display()
+    )).await?;
+    tables.sql("INSERT INTO t VALUES (1, 0), (2, 0)").await?;
+    let compute = "CALL spark_catalog.system.compute_table_stats(table => 't')";
+    tables.sql("CALL spark_catalog.system.compute_table_stats(table => 't', column_groups => array('id,p'))").await?;
+    let base = metadata(&tables, "t")?;
+    let old = std::fs::read_dir(dir.join("data"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|ext| ext == "parquet"))
+        .ok_or("no base parquet")?;
+    tables.sql("INSERT INTO t VALUES (2, 1), (3, 0)").await?;
+    tables.sql("INSERT INTO t VALUES (4, 0)").await?;
+    std::fs::rename(&old, old.with_extension("hidden"))?;
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(MaintenanceTarget(
+            base.table_uuid.ok_or("no table UUID")?,
+        )));
+    tables.sql(compute).await?;
+    let current = metadata(&tables, "t")?;
+    assert_eq!(
+        ndv(&current, 1),
+        Some((4, current.current_snapshot_id.ok_or("no head")?))
+    );
+    let file = current
+        .statistics
+        .iter()
+        .find(|f| Some(f.snapshot_id) == current.current_snapshot_id)
+        .ok_or("missing statistics")?;
+    assert!(file.blob_metadata.iter().any(|b| {
+        b.properties
+            .get("lakeserve.column-groups")
+            .is_some_and(|g| g == "1,2:5")
+    }));
+    std::fs::rename(old.with_extension("hidden"), &old)?;
+    tables.sql("DELETE FROM t WHERE id = 2").await?;
+    tables.sql("INSERT INTO t VALUES (1, 0)").await?;
+    tables.sql(compute).await?;
+    let current = metadata(&tables, "t")?;
+    assert_eq!(
+        ndv(&current, 1),
+        Some((3, current.current_snapshot_id.ok_or("no head")?))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn membership_can_read_frequencies_when_files_prove_the_filter() -> Result<()> {
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::logical_expr::LogicalPlan;

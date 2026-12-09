@@ -1013,7 +1013,7 @@ fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
                 .find(|table| table.name.last().map(String::as_str) == Some("p"))
                 .expect("the server counted no files of the table");
             assert!(table.maintained);
-            assert_eq!(table.partitions.len(), 1024);
+            assert_eq!(table.partitions.size(), 1024);
             assert!(
                 table.unfinished_files() >= 3 * 1024,
                 "{}",

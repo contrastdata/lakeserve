@@ -727,7 +727,7 @@ async fn a_table_of_many_partitions_of_one_small_file_has_no_backpressure() {
     assert_eq!(server.data_files("wide").await.len(), 1024);
     let counts = server.counts("wide").await;
     assert!(counts.maintained);
-    assert_eq!(counts.partitions.len(), 1024);
+    assert_eq!(counts.partitions.size(), 1024);
     assert_eq!(counts.unfinished_files(), 1024);
     let policy = Policy::for_table(&counts.properties);
     assert_eq!(insert_pressure(&counts, &policy), InsertPressure::None);

@@ -54,7 +54,10 @@ saw, every 2 seconds for a table that changed recently and up to every 60 second
 has not changed for a while. When the snapshot moved, it reads only the manifests added since,
 and the whole table again when its counts are not cached, its size threshold changed, or the
 snapshot it saw is no longer in the table's history. The cache starts empty, keeps at most 256
-tables, and forgets tables not checked for an hour.
+tables, and forgets tables not checked for an hour. A refresh shares the partition index with
+the previous count and copies only the changed partitions and their paths through the index.
+If overlapping catalog reads return different versions, the late reader
+checks the head again before changing the cache.
 
 ## What runs
 
@@ -80,6 +83,13 @@ Snapshot expiry collects files named by expired snapshots, not all past versions
 metadata. A superseded Puffin no longer listed by any snapshot is reclaimed by age-based
 `remove_orphan_files` after its `older_than` cutoff.
 
+When only appends followed complete, compatible statistics, maintenance reads the newly added
+data files and merges their distinct-value, frequent-value and column-group sketches. It scans
+the current snapshot instead if it cannot identify all the added files or reuse every required
+sketch, including after row-level changes or schema changes.
+An append planned before a column group was adopted counts its rows as unreflected if it
+could not update that group's sketch.
+
 ### Compaction
 
 A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of
@@ -87,7 +97,7 @@ A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of
 Within a partition, the service picks the run of consecutive unfinished files, oldest first, that
 removes the most files for the bytes it rewrites, as ClickHouse's merge selector does:
 
-- A run is weighed as its bytes plus `file-cost-bytes` (4 MiB) per file, so that tiny files are
+- A run is weighed as its bytes plus `file-cost-bytes` (1 MiB) per file, so that tiny files are
   neither free to keep nor free to merge.
 - It may be merged only if that weight is at least `base` (8) times its largest file's, so that
   each byte is rewritten few times. Many unfinished files (`urgent-files-from` 16 to
@@ -102,6 +112,10 @@ removes the most files for the bytes it rewrites, as ClickHouse's merge selector
 A table of 1,024 partitions holding one small file each has nothing to merge, and is under no
 pressure.
 
+The sequence order above is among unfinished files. A finished file between two inputs stays in
+place: the rewrite reads each input with its applicable deletes and gives the output the starting
+snapshot's data sequence number. An old equality delete is not reapplied to a later insert.
+
 ### Pressure
 
 Pressure is counted per partition, from the unfinished files that a compaction could merge:
@@ -112,7 +126,9 @@ Pressure is counted per partition, from the unfinished files that a compaction c
 | `slow` | `slow-inserts-files` (150) | Inserts should wait up to `slow-inserts-max-delay-ms` (2 seconds) longer between commits. |
 | `reject` | `reject-inserts-files` (300) | Inserts should be rejected, to be retried after `reject-retry-after-ms` (10 seconds). |
 
-The `slow` and `reject` levels are computed and reported; inserts do not act on them yet.
+Buffered inserts refresh the file counts before each commit and recheck the backlog before
+accepting rows if the last pressure is unknown or was `reject`. The insert path keeps at most
+256 last-known pressures and forgets those idle for an hour, independently of the scheduler.
 
 ## Table properties
 
@@ -128,7 +144,7 @@ default.
 | `lakeserve.maintenance.max-bytes-per-compaction` | `4294967296` | Most bytes one compaction reads. |
 | `lakeserve.maintenance.base` | `8` | How much larger than its largest file a run must be to merge. |
 | `lakeserve.maintenance.min-base` | `2` | The base that urgency lowers it to. |
-| `lakeserve.maintenance.file-cost-bytes` | `4194304` | Bytes added to each file when runs are weighed. |
+| `lakeserve.maintenance.file-cost-bytes` | `1048576` | Bytes added to each file when runs are weighed. |
 | `lakeserve.maintenance.urgent-files-from`, `-to` | `16`, `64` | Unfinished files of a partition over which the base falls. |
 | `lakeserve.maintenance.urgent-age-from-ms`, `-to-ms` | `10000`, `3600000` | Ages of a run's youngest file over which the base falls. |
 | `lakeserve.maintenance.idle-after-ms` | `3600000` | Time without an append after which any run of a partition may merge. |

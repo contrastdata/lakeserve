@@ -114,7 +114,7 @@ impl Default for Policy {
             max_bytes_per_run: 4 << 30,
             base: 8.0,
             min_base: 2.0,
-            file_cost: 4 * MIB,
+            file_cost: MIB,
             urgent_files: (16, 64),
             urgent_age: (Duration::from_secs(10), Duration::from_secs(60 * 60)),
             idle_after: Duration::from_secs(60 * 60),

@@ -101,10 +101,7 @@ impl AsyncInserts {
             sessions: Arc::clone(&sessions),
             admission,
         };
-        let pressure = FilePressure {
-            sessions: Arc::clone(&sessions),
-            known: Mutex::default(),
-        };
+        let pressure = FilePressure::new(Arc::clone(&sessions));
         let memory = Box::new(PoolReserve(
             MemoryConsumer::new("buffered inserts").register(memory_pool),
         ));
@@ -500,35 +497,42 @@ impl Reserve for PoolReserve {
 struct FilePressure {
     sessions: Arc<Mutex<Option<Started>>>,
     /// The pressure of each table as last read.
-    known: Mutex<std::collections::HashMap<Uuid, InsertPressure>>,
+    known: moka::sync::Cache<Uuid, InsertPressure>,
 }
 
 #[async_trait]
 impl Pressure for FilePressure {
-    fn current(&self, table: &TableKey) -> InsertPressure {
-        self.known
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&table.uuid)
-            .copied()
-            .unwrap_or(InsertPressure::None)
+    fn current(&self, table: &TableKey) -> Option<InsertPressure> {
+        self.known.get(&table.uuid)
     }
 
     async fn refresh(&self, table: &TableKey) -> InsertPressure {
-        let pressure = self.read(table).await.unwrap_or_else(|e| {
-            log::debug!("the file counts of {table} could not be read: {e}");
-            InsertPressure::None
-        });
-        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        match pressure {
-            InsertPressure::None => known.remove(&table.uuid),
-            pressure => known.insert(table.uuid, pressure),
-        };
-        pressure
+        match self.read(table).await {
+            Ok(pressure) => {
+                self.known.insert(table.uuid, pressure);
+                pressure
+            }
+            Err(e) => {
+                log::debug!("the file counts of {table} could not be read: {e}");
+                self.known.invalidate(&table.uuid);
+                InsertPressure::None
+            }
+        }
     }
 }
 
 impl FilePressure {
+    fn new(sessions: Arc<Mutex<Option<Started>>>) -> Self {
+        let limits = lakeserve_iceberg::cache::IcebergMetadataCacheOptions::default();
+        Self {
+            sessions,
+            known: moka::sync::Cache::builder()
+                .max_capacity(limits.snapshot_max_entries)
+                .time_to_idle(limits.snapshot_max_idle)
+                .build(),
+        }
+    }
+
     async fn read(&self, table: &TableKey) -> Result<InsertPressure> {
         let Some(Started {
             sessions,
@@ -560,6 +564,34 @@ mod tests {
     use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array};
 
     use super::*;
+
+    #[test]
+    fn dropped_pressured_tables_do_not_accumulate() {
+        let pressure = FilePressure::new(Arc::default());
+        let limit =
+            lakeserve_iceberg::cache::IcebergMetadataCacheOptions::default().snapshot_max_entries;
+        let keys: Vec<_> = (0..=limit)
+            .map(|_| TableKey {
+                uuid: Uuid::new_v4(),
+                name: vec![],
+                schema_id: 0,
+            })
+            .collect();
+        for key in &keys {
+            pressure.known.insert(
+                key.uuid,
+                InsertPressure::Reject {
+                    retry_after: std::time::Duration::from_secs(1),
+                },
+            );
+        }
+        pressure.known.run_pending_tasks();
+        let retained = keys
+            .iter()
+            .filter(|key| pressure.current(key).is_some())
+            .count();
+        assert!(retained > 0 && retained <= limit as usize, "{retained}");
+    }
 
     #[test]
     fn schema_changes_cannot_relabel_or_narrow_buffered_values() -> Result<()> {

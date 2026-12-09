@@ -136,7 +136,10 @@ them:
   wait ahead of it. Interactive queries wait ahead of background ones, each in the order they
   came, but a background query that waited more than 10 seconds waits ahead of all. A background
   query that waited for memory and then for a place to run waits for memory again in the place it
-  came to. A query whose plan needs at most an eighth of the floor starts as soon as its need fits
+  came to. If memory is still available, it starts in the execution slot it just received. If
+  not, it releases the slot for other work, then keeps its renewed memory grant for one bounded
+  wait in the execution queue. Two waiters cannot keep passing the same free slot back and forth.
+  A query whose plan needs at most an eighth of the floor starts as soon as its need fits
   beside what the running queries use, however long the others waited. One that needs no more
   than a light query holds, as a plan that streams its rows, starts at once.
 - The first waiting query starts while only such small queries run, or none, so a query that

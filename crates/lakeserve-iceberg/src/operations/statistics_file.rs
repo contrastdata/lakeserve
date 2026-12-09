@@ -106,10 +106,9 @@ impl SnapshotSketches {
     /// Adds the rows that an append sketched, `appended`, to these statistics of the rows it
     /// appends to, as [`Self::merge`] does, except that a group that only these hold keeps its
     /// sketch: `compute_table_stats` counted it after the append's planning chose the groups to
-    /// sketch. Its count then lags by the appended rows until the statistics are next computed;
-    /// a file tells one staleness ([`UNREFLECTED_ROWS`]) for all its sketches, which a group's
-    /// own can't tell apart, so that only the next computation corrects it. A group that only
-    /// the append sketched still goes: its sketch would miss the rows appended to.
+    /// sketch. Its count then lags by the appended rows until maintenance refreshes it;
+    /// [`snapshot_statistics`] counts those rows in the file's shared [`UNREFLECTED_ROWS`].
+    /// A group that only the append sketched still goes: its sketch would miss the rows appended to.
     pub fn merge_appended(&mut self, appended: &SnapshotSketches) -> Result<()> {
         self.merge_groups(appended, true)
     }
@@ -646,6 +645,13 @@ pub(crate) async fn snapshot_statistics(
         .cloned()
         .collect::<Vec<_>>();
     let same_stride = base.stride.is_some() && base.stride == sketches.stride;
+    if base
+        .groups
+        .iter()
+        .any(|(fields, _)| !sketches.groups.iter().any(|(added, _)| added == fields))
+    {
+        base.unreflected_rows = base.unreflected_rows.saturating_add(rows);
+    }
     base.merge_appended(&sketches)?;
     for (id, mut sketch) in added {
         if !same_stride {
