@@ -583,6 +583,22 @@ impl Morsel for InputFileMetadataMorsel {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
+/// Whether `expr` may return other values each time it is evaluated over the same rows, as
+/// DataFusion's `is_volatile`, but for the name of the file that a scan reads a row from and
+/// the row's index there (`input_file_name()`, `file_row_index()`): the scan reads them alike
+/// each time it reads the row, as late materialization relies on.
+pub fn is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.exists(|expr| Ok(is_volatile_node(expr.as_ref())))
+        .unwrap_or(true)
+}
+
+/// Whether `expr` itself, not its children, is volatile, as [`is_volatile`] tells.
+pub fn is_volatile_node(expr: &dyn PhysicalExpr) -> bool {
+    expr.is_volatile_node()
+        && ScalarFunctionExpr::try_downcast_func::<InputFileNameFunc>(expr).is_none()
+        && ScalarFunctionExpr::try_downcast_func::<FileRowIndexFunc>(expr).is_none()
+}
+
 mod tests {
     use datafusion_datasource::{FileRange, PartitionedFile};
 
@@ -635,20 +651,4 @@ mod tests {
 
         assert!(InputFileMetadata::try_new(&ObjectStoreUrl::local_filesystem(), &file).is_err());
     }
-}
-
-/// Whether `expr` may return other values each time it is evaluated over the same rows, as
-/// DataFusion's `is_volatile`, but for the name of the file that a scan reads a row from and
-/// the row's index there (`input_file_name()`, `file_row_index()`): the scan reads them alike
-/// each time it reads the row, as late materialization relies on.
-pub fn is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    expr.exists(|expr| Ok(is_volatile_node(expr.as_ref())))
-        .unwrap_or(true)
-}
-
-/// Whether `expr` itself, not its children, is volatile, as [`is_volatile`] tells.
-pub fn is_volatile_node(expr: &dyn PhysicalExpr) -> bool {
-    expr.is_volatile_node()
-        && ScalarFunctionExpr::try_downcast_func::<InputFileNameFunc>(expr).is_none()
-        && ScalarFunctionExpr::try_downcast_func::<FileRowIndexFunc>(expr).is_none()
 }
