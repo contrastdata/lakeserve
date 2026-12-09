@@ -13,6 +13,7 @@ mod ipc;
 mod key_outcomes;
 mod large_scans;
 mod load;
+mod locality;
 mod options;
 mod orderings;
 mod partitioned_union;
@@ -34,6 +35,7 @@ mod shedding;
 mod shuffle;
 mod spilling;
 mod stage_input;
+mod task_times;
 #[cfg(test)]
 pub(crate) mod test;
 mod topology;

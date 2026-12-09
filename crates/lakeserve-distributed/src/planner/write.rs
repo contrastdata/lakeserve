@@ -152,6 +152,7 @@ mod tests {
         Assignment {
             worker,
             fallbacks: vec![],
+            expected: None,
             groups: None,
             splits: BTreeMap::from([(
                 0,
@@ -159,6 +160,7 @@ mod tests {
                     file: PartitionedFile::new(format!("{worker}.parquet"), bytes),
                     range: 0,
                     bytes,
+                    columns: std::sync::Arc::new([]),
                 }],
             )]),
         }

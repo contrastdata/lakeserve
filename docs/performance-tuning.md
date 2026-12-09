@@ -52,6 +52,32 @@ within the caps. `EXPLAIN ANALYZE` reports adapted joins under "Join pruning".
 
 Keys: [joins: distribution](sql-settings.md#joins-distribution).
 
+## Small queries on a cluster
+
+A query whose scans decode at most `lakeserve.distributed.single_worker_threshold` (128 MiB) can
+run whole on one worker, which saves starting tasks on every worker and gathering their partial
+results. The stages of larger queries read each file range on the worker that owns it, which then
+caches it, so the one worker of a small query would read the ranges other workers cache from
+object storage.
+
+The coordinator records which workers read each column of each file range, and times the tasks it
+runs on each worker. For a query, and for each stage, small enough for one worker, it estimates both
+ways: whole on one worker, which reads the ranges it holds and fetches the rest; or spread over the
+owners of its ranges, each reading its own. Under load a task waits before it runs, and work spread
+over several workers waits for the slowest of them, so each way is costed by the expected time of
+its slowest task, from the waits that recent tasks on each worker met, scaled by the tasks it runs
+now against those it ran on average. A task counts as having waited only as far as other tasks ran
+beside it: one that ran alone and took longer than estimated, such as a whole query's joins, waited
+for nothing. To that it adds the core time it takes from the tasks running there. On an idle cluster
+a small query whose ranges other workers hold is spread; on a busy one it stays whole, unless
+reading the ranges elsewhere costs more than the waits spreading adds. Whole, it runs on the worker
+where it is expected to finish first: one that holds its ranges, unless that worker waits longer
+than another takes to fetch them, and the least busy of several that hold them. Data that no worker
+has read is read whole by the worker that owns most of it, which then holds it. A query keeps the
+way it runs until the other, once its data is warm, would have saved as much as its first, colder
+run costs.
+`lakeserve.distributed.spread_by_cost = false` keeps every such query whole.
+
 ## Bucketed tables and window limits
 
 - **Bucket-aware joins** (`lakeserve.optimizer.bucket_aware_joins`) read each bucket of a table

@@ -34,6 +34,7 @@ use super::write::{resize_leaf_writer, size_writer_assignments, writer_partition
 use super::{Reason, StagePlanner, WhyNot};
 use crate::codec::StageCodec;
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
+use crate::locality::RangeRead;
 use crate::proto::{
     RemoteExecutionCodec, encode_remote_physical_expr, encode_remote_physical_plan,
 };
@@ -76,7 +77,22 @@ struct Producers {
     builds_by_worker: Vec<Vec<Arc<SharedRows>>>,
     /// The workers that produce each exchange.
     by_exchange: BTreeMap<u32, Vec<usize>>,
+    /// What the stages each worker runs read of file ranges.
+    reads_by_worker: Vec<Vec<RangeRead>>,
     partition_counts: BTreeMap<u32, usize>,
+}
+
+impl Producers {
+    /// Nothing produced yet, for `workers` workers.
+    fn for_workers(workers: usize) -> Self {
+        Self {
+            by_worker: vec![vec![]; workers],
+            builds_by_worker: vec![vec![]; workers],
+            by_exchange: BTreeMap::new(),
+            reads_by_worker: vec![vec![]; workers],
+            partition_counts: BTreeMap::new(),
+        }
+    }
 }
 
 impl StagePlanner<'_> {
@@ -107,6 +123,8 @@ impl StagePlanner<'_> {
         };
         for (assignment, writers) in assignments {
             let planned_files = planned_files(assignment.files(&urls));
+            let reads = assignment.reads();
+            let expected = assignment.expected;
             let (splits, bytes) = (assignment.split_count(), assignment.bytes());
             let placement = Placement::Fixed {
                 worker: self.workers[assignment.worker].id.clone(),
@@ -131,6 +149,8 @@ impl StagePlanner<'_> {
                 file_tables,
                 shared_builds: encoded.builds,
                 routing_builds: encoded.routing_builds,
+                reads,
+                expected,
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
             });
         }
@@ -172,12 +192,7 @@ impl StagePlanner<'_> {
         gather: GatherMode,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let owners = self.workers.len();
-        let mut producers = Producers {
-            by_worker: vec![vec![]; owners],
-            builds_by_worker: vec![vec![]; owners],
-            by_exchange: BTreeMap::new(),
-            partition_counts: BTreeMap::new(),
-        };
+        let mut producers = Producers::for_workers(owners);
         let mut filters = runtime_filters(plan, inputs, 0, self.scan_filters(), &self.estimates)?;
         if !self.collect_producers(inputs, partitions, &mut producers, &mut filters)? {
             return Ok(None);
@@ -189,6 +204,7 @@ impl StagePlanner<'_> {
             by_worker,
             builds_by_worker,
             by_exchange,
+            reads_by_worker,
             partition_counts,
         } = producers;
         let max_bytes = self.options.runtime_filter_max_size;
@@ -221,7 +237,11 @@ impl StagePlanner<'_> {
             histories: &histories,
         };
         let mut tasks = vec![];
-        for (index, (stages, mut builds)) in by_worker.into_iter().zip(builds_by_worker).enumerate()
+        for (index, ((stages, mut builds), reads)) in by_worker
+            .into_iter()
+            .zip(builds_by_worker)
+            .zip(reads_by_worker)
+            .enumerate()
         {
             let stage = gather.on_worker(self.bind_stage_inputs(plan, inputs, index, partitions)?);
             // The table versions of the stage's own scans, as a build side's, for what it
@@ -262,6 +282,7 @@ impl StagePlanner<'_> {
                 filter_builds,
                 filter_uses,
                 routing_builds: encoded.routing_builds,
+                reads: reads.into(),
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
             });
         }
@@ -400,7 +421,13 @@ impl StagePlanner<'_> {
                     waits = true;
                 }
             }
-            for (worker, plan) in self.producer_plans(&exchange.input)? {
+            for ProducerPlan {
+                worker,
+                plan,
+                reads,
+            } in self.producer_plans(&exchange.input)?
+            {
+                producers.reads_by_worker[worker].extend(reads.iter().cloned());
                 let plan = inject_scan_filters(plan, &injected)?;
                 let file_tables = self.file_tables(&plan);
                 let Some(encoded) = encode_stage_keeping(plan, self.build_session, &filled)? else {
@@ -552,23 +579,34 @@ impl StagePlanner<'_> {
         false
     }
 
-    /// The plan each worker runs of a stage that feeds an exchange.
-    fn producer_plans(
-        &self,
-        stage: &StagePlan<'_>,
-    ) -> Result<Vec<(usize, Arc<dyn ExecutionPlan>)>> {
+    /// The plan each worker runs of a stage that feeds an exchange, and the file ranges it reads.
+    fn producer_plans(&self, stage: &StagePlan<'_>) -> Result<Vec<ProducerPlan>> {
         match stage {
             StagePlan::Leaf { plan, partitioned } => self
                 .place_leaf(partitioned, writer_partitions(plan)?.is_some())
                 .into_iter()
-                .map(|a| Ok((a.worker, self.with_splits(plan, partitioned, a)?)))
+                .map(|a| {
+                    let reads = a.reads();
+                    Ok(ProducerPlan {
+                        worker: a.worker,
+                        plan: self.with_splits(plan, partitioned, a)?,
+                        reads,
+                    })
+                })
                 .collect(),
             StagePlan::Intermediate {
                 plan,
                 inputs,
                 partitions,
             } => (0..self.workers.len())
-                .map(|w| Ok((w, self.bind_stage_inputs(plan, inputs, w, *partitions)?)))
+                .map(|w| {
+                    let plan = self.bind_stage_inputs(plan, inputs, w, *partitions)?;
+                    Ok(ProducerPlan {
+                        worker: w,
+                        plan,
+                        reads: Arc::from([]),
+                    })
+                })
                 .collect(),
         }
     }
@@ -810,6 +848,14 @@ impl Read<'_> {
         };
         self.producers.iter().map(input).collect()
     }
+}
+
+/// The plan a worker runs of a stage that feeds an exchange.
+struct ProducerPlan {
+    worker: usize,
+    plan: Arc<dyn ExecutionPlan>,
+    /// The file ranges it reads.
+    reads: Arc<[RangeRead]>,
 }
 
 /// A runtime filter that the coordinator places in the scans of the stage that produces its
@@ -1681,12 +1727,7 @@ mod tests {
         assert_eq!(filters[0].probe, 2);
         if let Some(partitions) = partitions {
             let workers = planner.workers.len();
-            let mut producers = Producers {
-                by_worker: vec![vec![]; workers],
-                builds_by_worker: vec![vec![]; workers],
-                by_exchange: BTreeMap::new(),
-                partition_counts: BTreeMap::new(),
-            };
+            let mut producers = Producers::for_workers(workers);
             // Whether the stages could be encoded decides nothing of the filters.
             let _ = planner
                 .collect_producers(&inputs, partitions, &mut producers, &mut filters)
@@ -1929,12 +1970,7 @@ mod tests {
         )
         .unwrap();
         let workers = planner.workers.len();
-        let mut producers = Producers {
-            by_worker: vec![vec![]; workers],
-            builds_by_worker: vec![vec![]; workers],
-            by_exchange: BTreeMap::new(),
-            partition_counts: BTreeMap::new(),
-        };
+        let mut producers = Producers::for_workers(workers);
         let _ = planner
             .collect_producers(&inputs, 4, &mut producers, &mut filters)
             .unwrap();

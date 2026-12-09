@@ -80,6 +80,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   ran on the coordinator over gathered rows, without the runtime filters that the join's other
   side sends to its scans. TPC-DS q23a and q23b at SF=10 on a coordinator and two workers, once
   the history has planned them: 1.4-2.3 s to 0.57 s and 1.6 s to 0.69 s.
+- On a cluster, a query small enough for one worker no longer reads from object storage the file
+  ranges that other workers cache: when the workers that read its ranges are idle enough, it
+  runs on them, each reading its own. The choice weighs where the ranges were read, the waits that
+  recent tasks met on each worker, which a spread query meets at its slowest worker, and the core
+  time its tasks take from the queries already running (`lakeserve.distributed.spread_by_cost`).
+  Run whole, it goes to the worker where it is expected to finish first, rather than always to the
+  one that holds the most of its data: a busy holder hands small queries to a less busy worker,
+  and a query whose data several workers hold runs on the least busy of them.
 
 ## 0.2.1 (2026-12-08)
 

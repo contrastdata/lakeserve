@@ -678,6 +678,16 @@ pub(super) fn replicated_scan_bytes(config: &FileScanConfig, files: &[&Partition
 }
 
 /// The table columns a scan decodes: those of its projection and of its filter.
+/// The names of the columns a scan of `config` reads, as its splits record them.
+pub(super) fn read_column_names(config: &FileScanConfig) -> Arc<[Arc<str>]> {
+    let schema = config.file_schema();
+    read_columns(config)
+        .into_iter()
+        .filter_map(|index| schema.fields().get(index))
+        .map(|field| Arc::from(field.name().as_str()))
+        .collect()
+}
+
 fn read_columns(config: &FileScanConfig) -> Vec<usize> {
     let source = config.file_source();
     let mut columns = match source.projection() {

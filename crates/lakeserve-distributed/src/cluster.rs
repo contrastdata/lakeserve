@@ -19,10 +19,12 @@ use tokio::sync::watch;
 use crate::analyze::StageMetricsReports;
 use crate::key_outcomes::KeyOutcomes;
 use crate::load::{Running, WorkerLoad};
+use crate::locality::ReadLocality;
 use crate::options::{OptionChanges, changed_options, default_entries};
 use crate::placements::Placements;
 use crate::reports::Reports;
 use crate::shedding::{Shares, Shedding};
+use crate::task_times::{Recent, TaskTimer, TaskTimes};
 
 /// The coordinator's handle on the cluster; cheap to clone.
 #[derive(Clone)]
@@ -41,6 +43,12 @@ struct State {
     load: Arc<WorkerLoad>,
     /// Which workers shed, across this coordinator's queries.
     shedding: Shedding,
+    /// The workers known to have read each file range.
+    locality: ReadLocality,
+    /// How long the tasks of this coordinator took on each worker lately.
+    task_times: Arc<TaskTimes>,
+    /// Whether each piece of work small enough for one worker was last spread.
+    choices: std::sync::Mutex<HashMap<u64, crate::planner::Memory>>,
     /// What the workers' stages observe, for the coordinator's history, if it keeps one.
     reports: Option<Arc<Reports>>,
     /// What the stages of queries that run for EXPLAIN ANALYZE measured.
@@ -117,6 +125,9 @@ impl Cluster {
             next_query: AtomicU64::new(1),
             load: Arc::default(),
             shedding: Shedding::default(),
+            locality: ReadLocality::default(),
+            task_times: Arc::default(),
+            choices: std::sync::Mutex::default(),
             reports,
             metrics,
             placements,
@@ -154,6 +165,85 @@ impl Cluster {
     /// The work this coordinator has running on each worker.
     pub(crate) fn load(&self) -> &Arc<WorkerLoad> {
         &self.0.load
+    }
+
+    /// The workers known to have read each file range.
+    pub(crate) fn locality(&self) -> &ReadLocality {
+        &self.0.locality
+    }
+
+    /// Counts a task as running on `worker` until the returned timer finishes or drops.
+    pub(crate) fn start_task(&self, worker: &str) -> TaskTimer {
+        self.0.task_times.start(worker, self.others_running(worker))
+    }
+
+    /// Records that the task of `timer` finished now, estimated to take `expected` seconds on an
+    /// idle worker, if it was.
+    pub(crate) fn finish_task(&self, timer: TaskTimer, expected: Option<f64>) {
+        let others = self.others_running(timer.worker());
+        timer.finish(expected, others);
+    }
+
+    /// The tasks that other coordinators run on `worker`, as its last report gave them; none if
+    /// it serves this coordinator alone.
+    fn others_running(&self, worker: &str) -> f64 {
+        let workers = self.workers();
+        let Some(info) = workers
+            .iter()
+            .find(|info| info.id == worker && info.coordinators > 1)
+        else {
+            return 0.0;
+        };
+        let reports = self.0.coordinator.routing();
+        reports.get(worker).map_or(0.0, |report| {
+            tasks_of_others(report.routing.other_running, info)
+        })
+    }
+
+    /// What the latest tasks on each of `workers` show of its load; on a worker that serves
+    /// several coordinators, with the others' work as its last report gave it, a task of theirs
+    /// counted as all of the worker's cores and a whole query as one.
+    pub(crate) fn recent(&self, workers: &[WorkerInfo]) -> Vec<Recent> {
+        let reports = if workers.iter().any(|w| w.coordinators > 1) {
+            self.0.coordinator.routing()
+        } else {
+            HashMap::new()
+        };
+        workers
+            .iter()
+            .map(|worker| {
+                let others = reports.get(&worker.id).map_or(0.0, |report| {
+                    tasks_of_others(report.routing.other_running, worker)
+                });
+                let mut recent = self.0.task_times.recent(&worker.id);
+                recent.jobs += others;
+                recent.running += others;
+                recent
+            })
+            .collect()
+    }
+
+    /// Whether the work of `key` was last spread, if it was weighed before.
+    pub(crate) fn previous_choice(&self, key: u64) -> Option<crate::planner::Memory> {
+        self.0
+            .choices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .copied()
+    }
+
+    /// Remembers whether the work of `key` was spread; a bounded memory, forgotten when full.
+    pub(crate) fn remember_choice(&self, key: u64, memory: crate::planner::Memory) {
+        let mut choices = self
+            .0
+            .choices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if choices.len() >= 1 << 16 {
+            choices.clear();
+        }
+        choices.insert(key, memory);
     }
 
     /// The share each worker takes of work placed on the workers now, from how busy their CPUs
@@ -367,6 +457,12 @@ fn saved_build_bytes(report: &WorkerRouting, needed: &HashSet<Fingerprint>) -> u
             })
         })
         .sum()
+}
+
+/// The tasks of other coordinators on `worker` that it reports as `running`, where a task of theirs
+/// counts as all of the worker's cores and a whole query as one.
+fn tasks_of_others(running: u32, worker: &WorkerInfo) -> f64 {
+    (running as usize).div_ceil(worker.cores.max(1) as usize) as f64
 }
 
 #[cfg(test)]

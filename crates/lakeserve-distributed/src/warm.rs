@@ -21,6 +21,7 @@ use lakeserve_mesh::{Frame, FrameKind, WorkerInfo};
 use lakeserve_storage::BlockCache;
 
 use crate::cluster::Cluster;
+use crate::locality::RangeRead;
 use crate::planner::{RANGE_BYTES, placement_ranges, ranked_workers, run_bounds};
 
 /// The files a frame asks a worker to warm at most, well within the largest frame.
@@ -32,6 +33,21 @@ pub(crate) fn warm_written(cluster: &Cluster, files: &[WrittenFile]) {
     let owned = owned_ranges(&workers, files);
     if owned.is_empty() {
         return;
+    }
+    // The owners will hold the ranges they warm: placement weighs the next queries with it.
+    let mut readers = BTreeMap::<&str, Vec<RangeRead>>::new();
+    for (owner, file, index, _) in range_owners(&workers, files) {
+        readers
+            .entry(owner.id.as_str())
+            .or_default()
+            .push(RangeRead {
+                location: file.location.clone(),
+                range: index,
+                columns: Arc::new([]),
+            });
+    }
+    for (owner, ranges) in readers {
+        cluster.locality().record(owner, &ranges);
     }
     let cluster = cluster.clone();
     tokio::spawn(async move {
@@ -52,47 +68,56 @@ pub(crate) fn warm_written(cluster: &Cluster, files: &[WrittenFile]) {
     });
 }
 
+/// Each range of `files` with the worker that owns it: the worker, the file, the range's index in
+/// it and its bytes.
+fn range_owners<'a>(
+    workers: &'a [WorkerInfo],
+    files: &'a [WrittenFile],
+) -> impl Iterator<Item = (&'a WorkerInfo, &'a WrittenFile, u64, std::ops::Range<u64>)> + 'a {
+    let files = if workers.is_empty() { &[][..] } else { files };
+    files
+        .iter()
+        // A store registered for a read with storage credentials of its own is not the workers'.
+        .filter(|file| {
+            !file
+                .store
+                .split_once(':')
+                .is_some_and(|(scheme, _)| is_scoped_scheme(scheme))
+        })
+        .flat_map(move |file| {
+            // Without its row group starts, a file is placed alike only if it is a single range.
+            let bounds = if file.row_groups.is_empty() {
+                (file.size <= RANGE_BYTES).then(|| vec![0, file.size])
+            } else {
+                run_bounds(&file.row_groups, file.size)
+            };
+            bounds
+                .map(|bounds| placement_ranges(&bounds).collect::<Vec<_>>())
+                .into_iter()
+                .flatten()
+                .filter(|(_, range)| !range.is_empty())
+                .map(move |(index, range)| {
+                    let owner = &workers[ranked_workers(workers, &file.location, index)[0]];
+                    (owner, file, index, range)
+                })
+        })
+}
+
 /// The ranges of `files` by the worker that owns them.
 fn owned_ranges(workers: &[WorkerInfo], files: &[WrittenFile]) -> BTreeMap<String, Vec<WarmFile>> {
     let mut owned = BTreeMap::<String, Vec<WarmFile>>::new();
-    if workers.is_empty() {
-        return owned;
-    }
-    for file in files {
-        // A store registered for a read with storage credentials of its own is not the workers'.
-        if file
-            .store
-            .split_once(':')
-            .is_some_and(|(scheme, _)| is_scoped_scheme(scheme))
-        {
-            continue;
-        }
-        // Without its row group starts, a file is placed alike only if it is a single range.
-        let bounds = if file.row_groups.is_empty() {
-            (file.size <= RANGE_BYTES).then(|| vec![0, file.size])
-        } else {
-            run_bounds(&file.row_groups, file.size)
-        };
-        let Some(bounds) = bounds else {
-            continue;
-        };
-        for (index, range) in placement_ranges(&bounds) {
-            if range.is_empty() {
-                continue;
+    for (owner, file, _, range) in range_owners(workers, files) {
+        let warmed = owned.entry(owner.id.clone()).or_default();
+        match warmed.last_mut() {
+            Some(last) if last.location == file.location => {
+                last.bounds.extend([range.start, range.end]);
             }
-            let owner = &workers[ranked_workers(workers, &file.location, index)[0]].id;
-            let warmed = owned.entry(owner.clone()).or_default();
-            match warmed.last_mut() {
-                Some(last) if last.location == file.location => {
-                    last.bounds.extend([range.start, range.end]);
-                }
-                _ => warmed.push(WarmFile {
-                    store: file.store.clone(),
-                    location: file.location.clone(),
-                    size: file.size,
-                    bounds: vec![range.start, range.end],
-                }),
-            }
+            _ => warmed.push(WarmFile {
+                store: file.store.clone(),
+                location: file.location.clone(),
+                size: file.size,
+                bounds: vec![range.start, range.end],
+            }),
         }
     }
     owned
