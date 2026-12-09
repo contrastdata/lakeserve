@@ -735,15 +735,13 @@ mod tests {
             Self { store, context }
         }
 
-        /// A scan, in a partition each, of files named `names`, each of the Int32 columns
-        /// `columns` given their file's number and row index, filtered by `filter` over the
-        /// scan's columns if any.
-        async fn scan(
+        /// A table of files named `names`, each of the Int32 columns `columns` given their
+        /// file's number and row index.
+        async fn table(
             &self,
             names: &[&str],
             columns: &[(&str, fn(i32, i32) -> Option<i32>)],
-            filter: Option<Arc<dyn PhysicalExpr>>,
-        ) -> Arc<dyn ExecutionPlan> {
+        ) -> Table {
             let mut files = vec![];
             for (number, name) in names.iter().enumerate() {
                 let batch = RecordBatch::try_from_iter(columns.iter().map(|(column, value)| {
@@ -772,13 +770,28 @@ mod tests {
                     .map(|(name, _)| Field::new(*name, DataType::Int32, true))
                     .collect::<Vec<_>>(),
             ));
-            let mut source = ParquetSource::new(schema);
+            Table { files, schema }
+        }
+    }
+
+    /// Files of a table.
+    struct Table {
+        files: Vec<PartitionedFile>,
+        schema: Arc<Schema>,
+    }
+
+    impl Table {
+        /// A scan of the table, a partition per file, filtered by `filter` over its columns if
+        /// any.
+        fn scan(&self, filter: Option<Arc<dyn PhysicalExpr>>) -> Arc<dyn ExecutionPlan> {
+            let mut source = ParquetSource::new(Arc::clone(&self.schema));
             if let Some(filter) = filter {
                 source = source.with_predicate(filter).with_pushdown_filters(true);
             }
-            let groups = files
-                .into_iter()
-                .map(|file| FileGroup::new(vec![file]))
+            let groups = self
+                .files
+                .iter()
+                .map(|file| FileGroup::new(vec![file.clone()]))
                 .collect();
             let config = FileScanConfigBuilder::new(url(), Arc::new(source))
                 .with_file_groups(groups)
@@ -882,6 +895,17 @@ mod tests {
         scans
     }
 
+    /// The rows of `plan()` and of `plan()` optimized, each a plan of its own: a plan runs once.
+    async fn same_rows(
+        plan: impl Fn() -> Arc<dyn ExecutionPlan>,
+        max_rows: usize,
+        context: &Arc<TaskContext>,
+    ) -> String {
+        let expected = rows(&plan(), context).await;
+        assert_eq!(rows(&optimize(&plan(), max_rows), context).await, expected);
+        expected
+    }
+
     async fn rows(plan: &Arc<dyn ExecutionPlan>, context: &Arc<TaskContext>) -> String {
         let batches = collect(Arc::clone(plan), Arc::clone(context)).await.unwrap();
         pretty_format_batches(&batches).unwrap().to_string()
@@ -906,9 +930,9 @@ mod tests {
     #[tokio::test]
     async fn top_n_of_partitions_reads_other_columns_late() {
         let tables = Tables::new();
-        let scan = tables.scan(&["x.parquet", "y.parquet"], &ABC, b_under(3000)).await;
-        let plan = top(scan, "a", "b", Some(5));
-        let optimized = optimize(&plan, 100);
+        let table = tables.table(&["x.parquet", "y.parquet"], &ABC).await;
+        let plan = || top(table.scan(b_under(3000)), "a", "b", Some(5));
+        let optimized = optimize(&plan(), 100);
         assert_eq!(
             nodes(&optimized),
             [
@@ -929,34 +953,31 @@ mod tests {
                 ("c".to_string(), DataType::Int64),
             ]
         );
-        assert_eq!(optimized.schema(), plan.schema());
-        let expected = rows(&plan, &tables.context).await;
+        assert_eq!(optimized.schema(), plan().schema());
+        let expected = same_rows(plan, 100, &tables.context).await;
         assert!(expected.contains("| 9999 | 2 "), "{expected}");
-        assert_eq!(rows(&optimized, &tables.context).await, expected);
     }
 
     #[tokio::test]
     async fn top_n_of_one_partition_reads_other_columns_late() {
         let tables = Tables::new();
-        let scan = tables.scan(&["x.parquet"], &ABC, None).await;
-        let plan = top(scan, "c", "a", Some(3));
-        let optimized = optimize(&plan, 100);
+        let table = tables.table(&["x.parquet"], &ABC).await;
+        let plan = || top(table.scan(None), "c", "a", Some(3));
+        let optimized = optimize(&plan(), 100);
         assert_eq!(
             nodes(&optimized),
             ["RowFetchExec", "SortExec(TopK)", "DataSourceExec"]
         );
         // `b` holds the row id: `c` and `a` are ordered by.
         assert_eq!(scans(&optimized)[0][1].1, DataType::Int64);
-        assert_eq!(
-            rows(&optimized, &tables.context).await,
-            rows(&plan, &tables.context).await
-        );
+        same_rows(plan, 100, &tables.context).await;
     }
 
     #[tokio::test]
     async fn other_plans_read_every_column_in_the_scan() {
         let tables = Tables::new();
-        let scan = tables.scan(&["x.parquet", "y.parquet"], &ABC, b_under(3000)).await;
+        let table = tables.table(&["x.parquet", "y.parquet"], &ABC).await;
+        let scan = table.scan(b_under(3000));
         let unchanged =
             |plan: Arc<dyn ExecutionPlan>, max_rows| Arc::ptr_eq(&optimize(&plan, max_rows), &plan);
         // More rows than the setting, or the setting off.
@@ -995,14 +1016,16 @@ mod tests {
     #[tokio::test]
     async fn top_n_of_a_join_reads_the_columns_of_both_sides_late() {
         let tables = Tables::new();
-        let left = tables.scan(&["l1.parquet", "l2.parquet"], &KBC, None).await;
-        let right = tables.scan(&["r1.parquet", "r2.parquet"], &KVW, None).await;
+        let left = tables.table(&["l1.parquet", "l2.parquet"], &KBC).await;
+        let right = tables.table(&["r1.parquet", "r2.parquet"], &KVW).await;
         for join_type in [JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full] {
-            let joined = join(Arc::clone(&left), Arc::clone(&right), "k", join_type);
             // By `b` of the left side and `v` of the right side, NULL for rows without a match:
             // `c` and `w` are left out, and both keys stay for the join.
-            let plan = top(joined, "b", "v", Some(7));
-            let optimized = optimize(&plan, 100);
+            let plan = || {
+                let joined = join(left.scan(None), right.scan(None), "k", join_type);
+                top(joined, "b", "v", Some(7))
+            };
+            let optimized = optimize(&plan(), 100);
             let names = nodes(&optimized);
             assert_eq!(
                 names.iter().filter(|name| *name == "RowFetchExec").count(),
@@ -1013,54 +1036,48 @@ mod tests {
                 let types: Vec<_> = scan.iter().map(|(_, data_type)| data_type.clone()).collect();
                 assert_eq!(types, [DataType::Int32, DataType::Int32, DataType::Int64]);
             }
-            assert_eq!(optimized.schema(), plan.schema());
-            assert_eq!(
-                rows(&optimized, &tables.context).await,
-                rows(&plan, &tables.context).await,
-                "{join_type}"
-            );
+            assert_eq!(optimized.schema(), plan().schema());
+            same_rows(plan, 100, &tables.context).await;
         }
     }
 
     #[tokio::test]
     async fn rows_without_a_match_read_null_columns() {
         let tables = Tables::new();
-        let left = tables.scan(&["l1.parquet"], &KBC, None).await;
-        let right = tables.scan(&["r1.parquet"], &KVW, None).await;
+        let left = tables.table(&["l1.parquet"], &KBC).await;
+        let right = tables.table(&["r1.parquet"], &KVW).await;
         // The left rows of odd keys have no match: ordered first by `b`, they come with NULLs
         // of the right side's `w`, which is read late.
-        let joined = join(left, right, "k", JoinType::Left);
-        let plan = top(joined, "b", "k", Some(4));
-        let optimized = optimize(&plan, 100);
+        let plan = || {
+            let joined = join(left.scan(None), right.scan(None), "k", JoinType::Left);
+            top(joined, "b", "k", Some(4))
+        };
+        let optimized = optimize(&plan(), 100);
         assert!(nodes(&optimized).contains(&"RowFetchExec".to_string()));
         let batches = collect(Arc::clone(&optimized), Arc::clone(&tables.context))
             .await
             .unwrap();
         let w = optimized.schema().index_of("w").unwrap();
         assert!(batches.iter().any(|batch| batch.column(w).null_count() > 0));
-        assert_eq!(
-            rows(&optimized, &tables.context).await,
-            rows(&plan, &tables.context).await
-        );
+        same_rows(plan, 100, &tables.context).await;
     }
 
     #[tokio::test]
     async fn a_column_read_above_the_scan_stays_in_it() {
         let tables = Tables::new();
-        let left = tables.scan(&["l1.parquet"], &KBC, None).await;
-        let right = tables.scan(&["r1.parquet"], &KVW, None).await;
-        let joined = join(left, right, "k", JoinType::Inner);
+        let left = tables.table(&["l1.parquet"], &KBC).await;
+        let right = tables.table(&["r1.parquet"], &KVW).await;
         // A filter on `w` of the right side reads it: only `c` of the left is left out.
-        let w = column(&joined, "w");
-        let filtered: Arc<dyn ExecutionPlan> = Arc::new(
-            FilterExec::try_new(
-                Arc::new(BinaryExpr::new(w, Operator::Lt, lit(-100))),
-                joined,
-            )
-            .unwrap(),
-        );
-        let plan = top(filtered, "b", "v", Some(5));
-        let optimized = optimize(&plan, 100);
+        let plan = || {
+            let joined = join(left.scan(None), right.scan(None), "k", JoinType::Inner);
+            let w = column(&joined, "w");
+            let filtered: Arc<dyn ExecutionPlan> = Arc::new(
+                FilterExec::try_new(Arc::new(BinaryExpr::new(w, Operator::Lt, lit(-100))), joined)
+                    .unwrap(),
+            );
+            top(filtered, "b", "v", Some(5))
+        };
+        let optimized = optimize(&plan(), 100);
         let names = nodes(&optimized);
         assert_eq!(
             names.iter().filter(|name| *name == "RowFetchExec").count(),
@@ -1070,27 +1087,23 @@ mod tests {
         let scans = scans(&optimized);
         assert_eq!(scans[0][2].1, DataType::Int64);
         assert_eq!(scans[1][2].1, DataType::Int32);
-        assert_eq!(
-            rows(&optimized, &tables.context).await,
-            rows(&plan, &tables.context).await
-        );
+        same_rows(plan, 100, &tables.context).await;
     }
 
     #[tokio::test]
     async fn a_page_past_an_offset_reads_its_own_rows_late() {
         let tables = Tables::new();
-        let scan = tables.scan(&["x.parquet", "y.parquet"], &ABC, None).await;
-        let topn = top(scan, "b", "a", Some(25));
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(topn, 20, Some(5)));
-        let optimized = optimize(&plan, 100);
+        let table = tables.table(&["x.parquet", "y.parquet"], &ABC).await;
+        let plan = || -> Arc<dyn ExecutionPlan> {
+            let topn = top(table.scan(None), "b", "a", Some(25));
+            Arc::new(GlobalLimitExec::new(topn, 20, Some(5)))
+        };
+        let optimized = optimize(&plan(), 100);
         assert_eq!(
             nodes(&optimized)[..3],
             ["RowFetchExec", "GlobalLimitExec", "SortPreservingMergeExec"]
         );
-        assert_eq!(
-            rows(&optimized, &tables.context).await,
-            rows(&plan, &tables.context).await
-        );
+        same_rows(plan, 100, &tables.context).await;
     }
 
     #[test]
