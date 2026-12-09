@@ -68,10 +68,17 @@ impl CatalogProvider for PointerCatalog {
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
         publication::preparing();
-        let prepared = self.prepared.lock().unwrap().take();
+        let prepared = self
+            .prepared
+            .lock()
+            .map_err(|e| CatalogError::Internal(e.to_string()))?
+            .take();
         if let Some(prepared) = prepared {
-            let uri = metadata_location_update(&options.properties).expect("no staged metadata");
-            prepared.send(uri.to_owned()).expect("statement abandoned");
+            let uri = metadata_location_update(&options.properties)
+                .ok_or_else(|| CatalogError::Internal("no staged metadata".into()))?;
+            prepared
+                .send(uri.to_owned())
+                .map_err(|_| CatalogError::Internal("statement abandoned".into()))?;
             self.gate.release.notified().await;
         }
         let result = async {
@@ -297,7 +304,8 @@ async fn a_schema_less_competitor_cannot_adopt_prepared_catalog_metadata() -> Re
         .tables
         .sql("CREATE TABLE t USING iceberg LOCATION 's3://bucket/t'")
         .await
-        .unwrap_err()
+        .err()
+        .ok_or("schema-less CREATE adopted a pending table")?
         .to_string();
     assert!(error.contains("requires at least one column"), "{error}");
     assert_eq!(f.head().await?, None);
@@ -365,7 +373,11 @@ async fn ambiguous_send_preserves_the_published_object() -> Result<()> {
     let file = staged(prepared, &mut create).await?;
     let id = f.metadata(&file).await?.table_uuid;
     f.gate.release.notify_one();
-    let err = create.await.unwrap_err().to_string();
+    let err = create
+        .await
+        .err()
+        .ok_or("CREATE unexpectedly succeeded")?
+        .to_string();
     assert!(err.contains("lost CREATE reply"), "{err}");
     tokio::time::pause();
     tokio::time::sleep(Duration::from_secs(5)).await;
