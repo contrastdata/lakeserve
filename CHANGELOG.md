@@ -55,6 +55,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   groups the scan has yet to read is now applied to them as it arrives, as Impala, Doris and
   Trino apply late filters. Any other is still left to the stage's writer, which tests each row
   by it either way.
+- A filter that holds a list of a column's values and another condition on that column, as
+  `year IN (1999, 2000) AND year = 1999` does where an outer query's filter meets a subquery's or
+  CTE's, is reduced to the values both admit (`year = 1999`). Estimates took the two as independent
+  conditions, so a dimension filtered this way was estimated at a small fraction of the rows it
+  keeps, and so were the joins above it. Join order and the choice of each join's build side
+  followed those estimates on a statement's first run, before history corrected them.
 
 ### Faster
 
