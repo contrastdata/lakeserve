@@ -74,6 +74,15 @@ fn table_properties_override_the_policy() {
 }
 
 #[test]
+fn done_threshold_uses_the_writers_target() {
+    for (size, min) in [(1, 0), (7, 5), (1023, 767)] {
+        let policy =
+            Policy::for_table(&[(crate::TARGET_FILE_SIZE.into(), size.to_string())].into());
+        assert_eq!((policy.target_file_size, policy.min_file_size), (size, min));
+    }
+}
+
+#[test]
 fn invalid_float_properties_keep_the_default_policy() {
     let defaults = Policy::default();
     for value in ["NaN", "-inf", "inf", "-1"] {

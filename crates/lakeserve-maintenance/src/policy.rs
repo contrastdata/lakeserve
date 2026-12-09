@@ -158,10 +158,10 @@ impl Policy {
         };
         let target = get(TARGET_FILE_SIZE)
             .and_then(|value| value.parse::<u64>().ok())
-            .filter(|size| *size > 1);
+            .filter(|size| *size > 0);
         if let Some(target) = target {
             self.target_file_size = target;
-            self.min_file_size = target / 4 * 3;
+            self.min_file_size = target - target.div_ceil(4);
         }
         set(&mut self.min_file_size, own("min-file-size-bytes"));
         self.min_file_size = self.min_file_size.min(self.target_file_size - 1);
