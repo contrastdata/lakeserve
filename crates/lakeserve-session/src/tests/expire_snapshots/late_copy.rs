@@ -256,6 +256,11 @@ async fn a_reconciled_rest_conflict_discards_each_unsuccessful_puffin_copy() -> 
 }
 
 #[tokio::test]
+async fn a_forbidden_rest_expiry_discards_its_rejected_puffin_copy() -> Result<()> {
+    check_submitted_copies(403).await
+}
+
+#[tokio::test]
 async fn a_rest_expiry_with_an_unknown_outcome_keeps_its_submitted_puffin_copy() -> Result<()> {
     check_submitted_copies(500).await
 }
@@ -277,10 +282,10 @@ async fn check_submitted_copies(status: u16) -> Result<()> {
         .ok_or("expiry unexpectedly published")?
         .to_string();
     assert!(
-        error.contains(if status == 409 {
-            "concurrent metadata updates"
-        } else {
-            "may have succeeded"
+        error.contains(match status {
+            403 => "403",
+            409 => "concurrent metadata updates",
+            _ => "may have succeeded",
         }),
         "{error}"
     );
@@ -316,13 +321,13 @@ async fn check_submitted_copies(status: u16) -> Result<()> {
         assert_eq!(copies.len(), 1, "ambiguous publication was retried");
     }
     for copy in copies {
-        if status == 409 {
+        if status != 500 {
             assert!(
                 matches!(
                     fixture.memory.head(&copy).await,
                     Err(object_store::Error::NotFound { .. })
                 ),
-                "conflicting expiry retained {copy}"
+                "rejected expiry retained {copy}"
             );
         } else {
             assert_eq!(
