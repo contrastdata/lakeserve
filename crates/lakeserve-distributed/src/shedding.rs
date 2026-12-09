@@ -8,6 +8,15 @@
 //! its worker's cores however small, a single-worker query as one however heavy, and neither sees
 //! what runs outside, so the counts move with every small query while the CPU stays even.
 //!
+//! Busy time stops at all of the CPU, so under load, with the median near it, no worker could lead
+//! by much: the workers also report their CPU's demand
+//! ([`WorkerRouting::cpu_demand_permille`]), which adds the tasks that waited for a CPU and so
+//! goes on beyond a busy CPU, as Lakeserve's threads do behind another program that keeps its
+//! cores. It is about the busy share wherever little waits. The lead is the demand's where every
+//! worker that reports reports it, and the busy share's otherwise, so that a worker that cannot
+//! count waits, which would read lightest when it is the busiest, is not compared with those that
+//! can.
+//!
 //! A worker's lead over the median decides its [`Shares`] in coarse steps ([`STEPS`]), entered
 //! only after the lead has held for [`SHED_HOLD`] and left only after it has stayed
 //! [`RELEASE_MARGIN`] lower for the release hold. Load spread about evenly moves nothing, so the
@@ -20,6 +29,7 @@
 //! ([`Shares::uncounted`]): one whose own process would not lead the median by a step.
 //!
 //! [`WorkerRouting::cpu_busy_permille`]: lakeserve_mesh::proto::WorkerRouting::cpu_busy_permille
+//! [`WorkerRouting::cpu_demand_permille`]: lakeserve_mesh::proto::WorkerRouting::cpu_demand_permille
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -30,8 +40,9 @@ use lakeserve_mesh::{RoutingReport, WorkerInfo};
 
 /// The shares a worker takes, smallest last, with how much busier than the median its CPU must be,
 /// as a share of its CPU time, to take each: about a quarter more, almost a half, and two thirds,
-/// as when it is nearly saturated while the others idle. A quarter is the floor, so that no
-/// worker is ever taken out.
+/// as when it is nearly saturated while the others idle, or when its tasks want two thirds of its
+/// CPU beyond what the median worker's do. A quarter is the floor, so that no worker is ever taken
+/// out.
 const STEPS: [(f64, f64); 3] = [(0.75, 0.25), (0.5, 0.45), (0.25, 0.65)];
 
 /// How far below its entry a worker's lead must fall for it to take a larger share again.
@@ -114,26 +125,40 @@ impl Shedding {
             .iter()
             .map(|worker| permille(worker, |r| r.cpu_busy_permille))
             .collect();
+        let demand: Vec<Option<f64>> = members
+            .iter()
+            .map(|worker| permille(worker, |r| r.cpu_demand_permille))
+            .collect();
+        let (load, signal) = match busy
+            .iter()
+            .zip(&demand)
+            .all(|(b, d)| b.is_none() || d.is_some())
+        {
+            true => (&demand, "demand"),
+            false => (&busy, "busy share"),
+        };
         let mut sheds = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         sheds.retain(|id, _| members.iter().any(|w| &w.id == id));
-        let Some(median) = median(busy.iter().flatten().copied().collect()) else {
+        let Some(median) = median(load.iter().flatten().copied().collect()) else {
             return Shares::default();
         };
         Shares(
             members
                 .iter()
-                .zip(&busy)
-                .map(|(worker, busy)| {
+                .zip(load.iter().zip(&busy))
+                .map(|(worker, (load, busy))| {
                     let shed = sheds.entry(worker.id.clone()).or_default();
                     let before = shed.share;
                     let own = permille(worker, |r| r.process_busy_permille);
-                    if shed.update(busy.map_or(0.0, |busy| busy - median), now) {
+                    if shed.update(load.map_or(0.0, |load| load - median), now) {
                         log::info!(
                             "placement: worker {} takes {} of its share from now (was {before}): \
-                             its CPU is {:.0}% busy ({:.0}% by the worker itself) against a \
-                             median of {:.0}%",
+                             its CPU's {} is {:.0}% ({:.0}% busy, {:.0}% by the worker itself) \
+                             against a median of {:.0}%",
                             worker.id,
                             shed.share,
+                            signal,
+                            load.unwrap_or(0.0) * 100.0,
                             busy.unwrap_or(0.0) * 100.0,
                             own.unwrap_or(0.0) * 100.0,
                             median * 100.0
@@ -281,6 +306,28 @@ mod tests {
             .collect()
     }
 
+    /// Reports of how busy each worker is and, where given, its CPU's demand, in thousandths.
+    fn busy_demand(
+        permille: &[(u32, Option<u32>)],
+        received: Instant,
+    ) -> HashMap<String, RoutingReport> {
+        permille
+            .iter()
+            .enumerate()
+            .map(|(i, &(busy, demand))| {
+                let report = RoutingReport {
+                    received,
+                    routing: Arc::new(WorkerRouting {
+                        cpu_busy_permille: Some(busy),
+                        cpu_demand_permille: demand,
+                        ..Default::default()
+                    }),
+                };
+                (format!("w{i}"), report)
+            })
+            .collect()
+    }
+
     fn four() -> Vec<WorkerInfo> {
         (0..4).map(|i| worker(&format!("w{i}"), 16)).collect()
     }
@@ -347,6 +394,124 @@ mod tests {
             Some(vec![0.75, 1.0, 1.0, 1.0])
         );
         assert_eq!(shares(&[450, 400, 450, 380], 42), None);
+    }
+
+    #[test]
+    fn under_load_a_worker_whose_cpu_others_want_far_beyond_it_sheds() {
+        let workers = four();
+        let start = Instant::now();
+        // The median worker is 85% busy: busy shares alone cannot lead by a step.
+        let saturated = [1000, 850, 850, 860];
+        let busy_only = Shedding::default();
+        let shares = |shedding: &Shedding, reports: &HashMap<String, RoutingReport>, s: u64| {
+            shedding
+                .shares(&workers, reports, at(start, s * 1000))
+                .of(&workers)
+        };
+        let reports = busy(&saturated, start);
+        assert_eq!(shares(&busy_only, &reports, 0), None);
+        assert_eq!(shares(&busy_only, &reports, 10), None);
+        // Twelve threads of another program on the first worker's sixteen cores leave a third of
+        // its CPU's worth of them waiting beside the worker's own work: it sheds half.
+        let with_demand = Shedding::default();
+        let reports = busy_demand(
+            &[
+                (1000, Some(1320)),
+                (850, Some(850)),
+                (850, Some(850)),
+                (860, Some(860)),
+            ],
+            start,
+        );
+        assert_eq!(shares(&with_demand, &reports, 0), None);
+        assert_eq!(
+            shares(&with_demand, &reports, 3),
+            Some(vec![0.5, 1.0, 1.0, 1.0])
+        );
+        // As others' demand falls back to about the CPU, the worker takes its share back.
+        let reports = busy_demand(
+            &[
+                (1000, Some(1000)),
+                (850, Some(850)),
+                (850, Some(850)),
+                (860, Some(860)),
+            ],
+            start,
+        );
+        assert_eq!(
+            shares(&with_demand, &reports, 4),
+            Some(vec![0.5, 1.0, 1.0, 1.0])
+        );
+        assert_eq!(shares(&with_demand, &reports, 15), None);
+    }
+
+    #[test]
+    fn workers_that_all_want_more_cpu_than_they_have_shed_nothing() {
+        let shedding = Shedding::default();
+        let workers = four();
+        let start = Instant::now();
+        let reports = busy_demand(
+            &[
+                (1000, Some(1600)),
+                (1000, Some(1500)),
+                (1000, Some(1550)),
+                (1000, Some(1500)),
+            ],
+            start,
+        );
+        for s in [0, 5, 30] {
+            assert_eq!(
+                shedding
+                    .shares(&workers, &reports, at(start, s * 1000))
+                    .of(&workers),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn demand_counts_only_where_every_reporting_worker_gives_it() {
+        let workers = four();
+        let start = Instant::now();
+        // One worker cannot count waits: all are compared by their busy shares, so the others'
+        // demands, beyond a busy CPU, do not make it look lightest.
+        let shedding = Shedding::default();
+        let reports = busy_demand(
+            &[
+                (1000, Some(1750)),
+                (850, None),
+                (850, Some(850)),
+                (860, Some(860)),
+            ],
+            start,
+        );
+        for s in [0, 5, 30] {
+            assert_eq!(
+                shedding
+                    .shares(&workers, &reports, at(start, s * 1000))
+                    .of(&workers),
+                None
+            );
+        }
+        // Below saturation, demand is the busy share, and moves workers as the busy share does.
+        let by_busy = Shedding::default();
+        let by_demand = Shedding::default();
+        let trace: [[u32; 4]; 6] = [
+            [900, 400, 450, 380],
+            [900, 400, 450, 380],
+            [950, 300, 450, 380],
+            [700, 400, 450, 380],
+            [450, 400, 450, 380],
+            [450, 400, 450, 380],
+        ];
+        for (i, permille) in trace.iter().enumerate() {
+            let now = at(start, i as u64 * 4000);
+            let with = permille.map(|p| (p, Some(p)));
+            assert_eq!(
+                by_busy.shares(&workers, &busy(permille, start), now),
+                by_demand.shares(&workers, &busy_demand(&with, start), now),
+            );
+        }
     }
 
     #[test]

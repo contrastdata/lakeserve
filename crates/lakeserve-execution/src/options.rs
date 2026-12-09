@@ -142,7 +142,8 @@ config_namespace! {
         pub scan_partitions_per_core: usize, default = 4
         /// Whether a stage whose scans are split between the workers gives a smaller share of
         /// their bytes to a worker whose CPU has stayed much busier than the workers' median, as
-        /// the workers report it: three quarters, half or a quarter of its cores' share, giving
+        /// the workers report it, counting beyond a busy CPU the tasks that wait for it: three
+        /// quarters, half or a quarter of its cores' share, giving
         /// up the same ranges whatever the query. Stages that write, that fit one worker, or that
         /// split into few ranges are placed by cores alone.
         pub fanout_load_aware: bool, default = true
