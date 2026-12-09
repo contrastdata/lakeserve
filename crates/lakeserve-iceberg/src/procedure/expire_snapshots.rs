@@ -545,18 +545,14 @@ pub(super) async fn copy_carried_statistics(
     updates: &mut [TableUpdate],
     uploads: &mut UncommittedFiles,
 ) -> Result<()> {
-    let store = store.clone().restrict_to_store(
-        lakeserve_common::storage_credentials::store_scope(
-            table_url.scheme(),
-            table_url.authority(),
-        )
-        .into(),
-    );
+    let store = store
+        .clone()
+        .restrict_to_store(store_scope(table_url.scheme(), table_url.authority()).into());
     for update in updates {
         let TableUpdate::SetStatistics { statistics } = update else {
             continue;
         };
-        let source = store.resolve_to_absolute_path(&statistics.statistics_path)?;
+        let source = store.metadata_object_path(&statistics.statistics_path)?;
         let name = format!(
             "metadata/{}-{}.stats",
             statistics.snapshot_id,

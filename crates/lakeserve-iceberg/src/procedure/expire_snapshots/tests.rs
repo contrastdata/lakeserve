@@ -996,10 +996,14 @@ pub(in crate::procedure) mod files {
     async fn a_retried_expiry_discards_only_its_private_statistics_copy()
     -> datafusion::common::Result<()> {
         let table = Table::new();
-        let original = statistics_file(1, "original");
+        let original = statistics_file(1, "old%3Asketch");
         table.put(&original.statistics_path, vec![42]).await;
+        table.put(&statistics("old%253Asketch"), vec![99]).await;
         let mut updates = [crate::spec::TableUpdate::SetStatistics {
-            statistics: original.clone(),
+            statistics: StatisticsFile {
+                statistics_path: "metadata/old%3Asketch.stats".into(),
+                ..original.clone()
+            },
         }];
         let store: Arc<dyn ObjectStore> = table.store.clone();
         let files = crate::io::StoreContext::new(store.clone(), &table.url)?;
@@ -1010,7 +1014,7 @@ pub(in crate::procedure) mod files {
             unreachable!()
         };
         let copy = files.resolve_to_absolute_path(&statistics.statistics_path)?;
-        store.head(&copy).await?;
+        assert_eq!(store.get(&copy).await?.bytes().await?[..], [42]);
         uploads.discard_after(checkpoint).await;
         assert!(matches!(
             store.head(&copy).await,
