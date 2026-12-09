@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used, clippy::panic)]
+
 use lakeserve_maintenance::compaction::Run;
 use lakeserve_maintenance::{Action, PartitionId, Policy};
 use lakeserve_sql_analyzer::parser::parse_one_statement;
