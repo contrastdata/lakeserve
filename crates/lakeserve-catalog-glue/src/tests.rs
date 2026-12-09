@@ -175,6 +175,50 @@ async fn publish_deadline_rejects_registration_without_sending_create_table() {
 }
 
 #[tokio::test]
+async fn review_replace_prepared_against_absence_cannot_overwrite_a_new_glue_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, staged, winner) = table_files(&dir);
+    let server = MockServer::start().await;
+    let catalog = provider(&server);
+    Mock::given(target("GetTable"))
+        .respond_with(glue_error("EntityNotFoundException"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        catalog.get_table_for_commit(&db(), "t").await,
+        Err(CatalogError::NotFound(..))
+    ));
+    let mut options = create_options();
+    options
+        .properties
+        .push(("metadata_location".into(), staged));
+    options.mode = lakeserve_common::spec::CreateTableMode::CreateOrReplace;
+    options.is_write_precondition = false;
+    options.publish_deadline = Some(PublishDeadline::start());
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&winner, "9")))
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateTable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(target("CreateTable"))
+        .respond_with(glue_error("AlreadyExistsException"))
+        .mount(&server)
+        .await;
+    catalog.refresh_table(&db(), "t").await.unwrap();
+    let result = catalog.create_table(&db(), "t", options).await;
+    assert!(
+        requests(&server, "UpdateTable").await.is_empty(),
+        "{result:?}"
+    );
+    assert!(matches!(result, Err(CatalogError::Conflict(_))));
+    assert_eq!(requests(&server, "CreateTable").await.len(), 1);
+}
+
+#[tokio::test]
 async fn staged_create_if_not_exists_uses_the_attempt_outcome_not_the_current_pointer() {
     let dir = tempfile::tempdir().unwrap();
     let (location, first, advanced) = table_files(&dir);

@@ -618,32 +618,18 @@ impl CatalogProvider for GlueCatalogProvider {
         };
         // The table points at the metadata file the statement wrote: a replace swaps the
         // pointer from the metadata it replaced, a create registers it.
-        let replaced =
-            previous_metadata_location_update(&options.properties).map(ToString::to_string);
-        let previous = if replaced.is_some() {
-            replaced
-        } else if options.mode.is_replace() {
-            match self.iceberg_table(&name, table).await {
-                Ok((_, previous)) => Some(previous),
-                Err(CatalogError::NotFound(..)) if !options.mode.replace_requires_existing() => {
-                    None
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            None
-        };
+        let previous = previous_metadata_location_update(&options.properties);
+        if previous.is_none() && options.mode.replace_requires_existing() {
+            return Err(CatalogError::NotFound(
+                CatalogObject::Table,
+                qualified(&name, table),
+            ));
+        }
         match self
-            .swap_metadata_location(
-                &name,
-                table,
-                previous.as_deref(),
-                location,
-                options.publish_deadline,
-            )
+            .swap_metadata_location(&name, table, previous, location, options.publish_deadline)
             .await
         {
-            Err(CatalogError::Conflict(_)) if previous.is_none() => {
+            Err(CatalogError::Conflict(_)) if previous.is_none() && !options.mode.is_replace() => {
                 if options.mode.ignore_if_exists() {
                     self.forget(&name, table);
                     return self.status(database, table).await;
