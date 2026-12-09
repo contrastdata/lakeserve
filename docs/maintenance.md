@@ -77,7 +77,7 @@ A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of
 Within a partition, the service picks the run of consecutive unfinished files, oldest first, that
 removes the most files for the bytes it rewrites, as ClickHouse's merge selector does:
 
-- A run is weighed as its bytes plus `file-cost-bytes` (4 MiB) per file, so that tiny files are
+- A run is weighed as its bytes plus `file-cost-bytes` (1 MiB) per file, so that tiny files are
   neither free to keep nor free to merge.
 - It may be merged only if that weight is at least `base` (8) times its largest file's, so that
   each byte is rewritten few times. Many unfinished files (`urgent-files-from` 16 to
@@ -118,7 +118,7 @@ default.
 | `lakeserve.maintenance.max-bytes-per-compaction` | `4294967296` | Most bytes one compaction reads. |
 | `lakeserve.maintenance.base` | `8` | How much larger than its largest file a run must be to merge. |
 | `lakeserve.maintenance.min-base` | `2` | The base that urgency lowers it to. |
-| `lakeserve.maintenance.file-cost-bytes` | `4194304` | Bytes added to each file when runs are weighed. |
+| `lakeserve.maintenance.file-cost-bytes` | `1048576` | Bytes added to each file when runs are weighed. |
 | `lakeserve.maintenance.urgent-files-from`, `-to` | `16`, `64` | Unfinished files of a partition over which the base falls. |
 | `lakeserve.maintenance.urgent-age-from-ms`, `-to-ms` | `10000`, `3600000` | Ages of a run's youngest file over which the base falls. |
 | `lakeserve.maintenance.idle-after-ms` | `3600000` | Time without an append after which any run of a partition may merge. |
