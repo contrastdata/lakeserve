@@ -765,6 +765,9 @@ mod tests {
     use super::*;
     use crate::options::default_session_options;
 
+    /// The value of a column in a file at a row, if not NULL.
+    type Values = fn(i32, i32) -> Option<i32>;
+
     const ROWS: i32 = 5_000;
 
     /// A store of Parquet files and a context that reads them.
@@ -789,7 +792,7 @@ mod tests {
         async fn table(
             &self,
             names: &[&str],
-            columns: &[(&str, fn(i32, i32) -> Option<i32>)],
+            columns: &[(&str, Values)],
         ) -> Table {
             let mut files = vec![];
             for (number, name) in names.iter().enumerate() {
@@ -962,7 +965,7 @@ mod tests {
 
     /// Columns `a`, `b` and `c` of the row's index, shifted apart by file: `a` ascending, `b`
     /// descending, `c` a multiple of `a`.
-    const ABC: [(&str, fn(i32, i32) -> Option<i32>); 3] = [
+    const ABC: [(&str, Values); 3] = [
         ("a", |file, row| Some(2 * row + file)),
         ("b", |file, row| Some(ROWS - row + file)),
         ("c", |file, row| Some(3 * (2 * row + file))),
@@ -1049,14 +1052,14 @@ mod tests {
     }
 
     /// Columns of a table joined to [`ABC`] on `k`: `k` of every other `a`, and `v`, `w`.
-    const KVW: [(&str, fn(i32, i32) -> Option<i32>); 3] = [
+    const KVW: [(&str, Values); 3] = [
         ("k", |file, row| Some(4 * row + file)),
         ("v", |_, row| Some(row % 7)),
         ("w", |file, row| Some(-(4 * row + file))),
     ];
 
     /// `ABC` renamed for a join on `k` = `a`.
-    const KBC: [(&str, fn(i32, i32) -> Option<i32>); 3] = [
+    const KBC: [(&str, Values); 3] = [
         ("k", |file, row| Some(2 * row + file)),
         ("b", |file, row| Some(ROWS - row + file)),
         ("c", |file, row| Some(3 * (2 * row + file))),
