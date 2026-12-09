@@ -814,7 +814,10 @@ fn ingest_requests_share_one_session() {
     run(&config, || {
         with_server(Arc::clone(&config), |at| async move {
             let client = connect(at.pg).await;
-            client.batch_execute("CREATE TABLE t (id BIGINT)").await.unwrap();
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
             for id in 0..20 {
                 let body = format!("{{\"id\": {id}}}\n");
                 let (status, answer) = ingest(at.http, "t", &[NDJSON], body.as_bytes()).await;
