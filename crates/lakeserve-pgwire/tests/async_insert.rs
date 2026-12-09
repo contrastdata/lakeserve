@@ -873,3 +873,25 @@ fn ingest_requests_share_one_session() {
         })
     });
 }
+
+#[test]
+fn ingest_survives_the_idle_session_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = (*config(dir.path(), Duration::ZERO, 1 << 20)).clone();
+    config.spark.session_timeout_secs = 1;
+    let config = Arc::new(config);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let (status, answer) = ingest(at.http, "t", &[NDJSON], br#"{"id":1}"#).await;
+                assert_eq!(status, 200, "{answer}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+    });
+}

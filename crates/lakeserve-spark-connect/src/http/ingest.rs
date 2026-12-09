@@ -45,12 +45,6 @@ const NDJSON: [&str; 3] = [
 ];
 const JSON_BATCH_ROWS: usize = 8192;
 
-/// The session that every request runs in, with the default settings. It belongs to a user of its
-/// own, which no client is, and all requests share it rather than each holding one of the
-/// server's sessions.
-const SESSION: &str = "00000000-0000-4000-8000-0000000016e5";
-const SESSION_USER: &str = "lakeserve-ingest";
-
 pub(super) async fn ingest(
     server: &SparkConnectServer,
     request: Request<Incoming>,
@@ -110,8 +104,7 @@ async fn append(
 ) -> Result<(u64, Option<i64>), Refused> {
     let (ctx, _metadata, execution) = server
         .start_execution(
-            SESSION.to_string(),
-            SESSION_USER.to_string(),
+            server.ingest_session.context(),
             None,
             vec![],
             false,

@@ -40,6 +40,7 @@ use lakeserve_ingest::{
     TableKey, Work,
 };
 use lakeserve_maintenance::{Policy, insert_pressure};
+use lakeserve_maintenance_service::Sessions;
 use lakeserve_memory::Tracked;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::{NamedPlan, plan_replannable};
@@ -47,6 +48,7 @@ use lakeserve_session::session_manager::SessionManager;
 use uuid::Uuid;
 
 use crate::entrypoint::AdmissionControl;
+use crate::maintenance::ServerSessions;
 use crate::query_events::Execution;
 use crate::session::SparkSession;
 
@@ -70,7 +72,7 @@ pub fn buffer_options(config: &InsertConfig) -> BufferOptions {
 /// What the buffer works through once the server has started.
 #[derive(Clone)]
 struct Started {
-    sessions: SessionManager,
+    sessions: Arc<ServerSessions>,
     file_counts: Arc<FileCounts>,
 }
 
@@ -98,7 +100,6 @@ impl AsyncInserts {
         let sessions = Arc::default();
         let append = SessionAppend {
             sessions: Arc::clone(&sessions),
-            session_id: Mutex::new(Uuid::new_v4().to_string()),
             admission,
         };
         let pressure: Box<dyn Pressure> = Box::new(FilePressure {
@@ -121,7 +122,7 @@ impl AsyncInserts {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert(Started {
-                sessions,
+                sessions: Arc::new(ServerSessions::for_user(sessions, USER_ID)),
                 file_counts,
             });
     }
@@ -342,7 +343,6 @@ pub(crate) async fn run_as_work<R: Send + 'static>(
 /// job runner.
 struct SessionAppend {
     sessions: Arc<Mutex<Option<Started>>>,
-    session_id: Mutex<String>,
     admission: AdmissionControl,
 }
 
@@ -357,32 +357,7 @@ impl SessionAppend {
         else {
             return internal_err!("the server's sessions have not started");
         };
-        let current = || {
-            self.session_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-        };
-        let id = current();
-        if let Ok(ctx) = sessions
-            .get_or_create_session_context(id.clone(), USER_ID.to_string())
-            .await
-        {
-            return Ok(ctx);
-        }
-        {
-            let mut held = self
-                .session_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if *held == id {
-                *held = Uuid::new_v4().to_string();
-            }
-        }
-        sessions
-            .get_or_create_session_context(current(), USER_ID.to_string())
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))
+        sessions.session().await
     }
 }
 
@@ -551,10 +526,7 @@ impl FilePressure {
         else {
             return Ok(InsertPressure::None);
         };
-        let ctx = sessions
-            .get_or_create_session_context(PRESSURE_SESSION.to_string(), USER_ID.to_string())
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let ctx = sessions.session().await?;
         let Some(counts) = file_counts.refresh(&ctx, &table.name).await? else {
             return Ok(InsertPressure::None);
         };
@@ -567,6 +539,3 @@ impl FilePressure {
         ))
     }
 }
-
-/// The server's session for reading file counts.
-const PRESSURE_SESSION: &str = "00000000-0000-4000-8000-00000000f11e";
