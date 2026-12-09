@@ -172,7 +172,9 @@ pub fn file_hashes<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Result<
 /// of `hashes`, which hold at most `max_rows` rows each if known; `None` if there are none.
 pub fn file_bits(hashes: &[i64], max_rows: Option<u64>) -> Option<u32> {
     // A file of unknown rows has fewer than 2^32.
-    let index_bits = max_rows.map_or(32, |rows| 64 - rows.leading_zeros()).max(24);
+    let index_bits = max_rows
+        .map_or(32, |rows| 64 - rows.leading_zeros())
+        .max(24);
     let most = MAX_FILE_BITS.min(64 - index_bits);
     (16..=most).find(|&bits| {
         let mask = file_mask(bits);
@@ -230,8 +232,14 @@ impl RowFetchExec {
             return internal_err!(
                 "a row fetch reads Int64 row ids, not {:?} at {row_id} of its input or {:?} \
                  at the end of its source",
-                input_schema.fields().get(row_id).map(|field| field.data_type()),
-                source_schema.fields().get(read).map(|field| field.data_type())
+                input_schema
+                    .fields()
+                    .get(row_id)
+                    .map(|field| field.data_type()),
+                source_schema
+                    .fields()
+                    .get(read)
+                    .map(|field| field.data_type())
             );
         }
         if !(1..=MAX_FILE_BITS).contains(&file_bits) {
@@ -504,8 +512,12 @@ impl RowFetch {
 
     /// The files of `ids`, each a group that selects its rows.
     async fn file_groups(&self, ids: &Int64Array, context: &TaskContext) -> Result<Vec<FileGroup>> {
-        let files: Vec<&PartitionedFile> =
-            self.config.file_groups.iter().flat_map(FileGroup::iter).collect();
+        let files: Vec<&PartitionedFile> = self
+            .config
+            .file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .collect();
         let hashes = file_hashes(files.iter().map(|file| file.object_meta.location.as_ref()))?;
         let by_key: HashMap<i64, &PartitionedFile> = hashes
             .iter()
@@ -514,7 +526,10 @@ impl RowFetch {
             .collect();
         let mut indexes = BTreeMap::<i64, Vec<i64>>::new();
         for id in ids.iter().flatten() {
-            indexes.entry(id & self.mask).or_default().push(id & !self.mask);
+            indexes
+                .entry(id & self.mask)
+                .or_default()
+                .push(id & !self.mask);
         }
         let store = context
             .runtime_env()
@@ -588,10 +603,7 @@ impl RowFetch {
                 found_in[column] = (split, index);
             }
             let batch = concat_batches(schema, batches)?;
-            let Some(read) = batch
-                .column(columns.len())
-                .as_primitive_opt::<Int64Type>()
-            else {
+            let Some(read) = batch.column(columns.len()).as_primitive_opt::<Int64Type>() else {
                 return internal_err!("a row fetch reads Int64 row ids");
             };
             let at: HashMap<i64, u32> = read
@@ -615,7 +627,9 @@ impl RowFetch {
             let field = self.schema.field(position);
             columns[position] = match splits.is_empty() {
                 // Every row has a NULL id.
-                true => datafusion::arrow::array::new_null_array(field.data_type(), rows.num_rows()),
+                true => {
+                    datafusion::arrow::array::new_null_array(field.data_type(), rows.num_rows())
+                }
                 false => {
                     let (split, index) = found_in[column];
                     let (batch, indices) = &splits[split];

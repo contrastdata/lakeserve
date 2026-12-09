@@ -131,7 +131,10 @@ fn kept_rows(node: &Arc<dyn ExecutionPlan>, window: Option<usize>) -> Option<usi
     // The top-N: a sort with a fetch, under nodes that keep its rows.
     let mut below = Arc::clone(limit.input());
     loop {
-        if below.downcast_ref::<SortExec>().is_some_and(|sort| sort.fetch().is_some()) {
+        if below
+            .downcast_ref::<SortExec>()
+            .is_some_and(|sort| sort.fetch().is_some())
+        {
             return Some(rows);
         }
         let keeps = below.is::<LocalLimitExec>()
@@ -213,7 +216,8 @@ impl Walk {
             return Ok(());
         }
         let width = |plan: &Arc<dyn ExecutionPlan>| plan.schema().fields().len();
-        let read = |columns: &mut [Demand], expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>| {
+        let read = |columns: &mut [Demand],
+                    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>| {
             for column in collect_columns(expr) {
                 if let Some(demand) = columns.get_mut(column.index()) {
                     *demand = Demand::Read;
@@ -250,7 +254,10 @@ impl Walk {
         if let Some(join) = node.downcast_ref::<HashJoinExec>() {
             let (left, right) = (join.left(), join.right());
             let (_, origins) = build_join_schema(&left.schema(), &right.schema(), join.join_type());
-            let mut sides = [vec![Demand::None; width(left)], vec![Demand::None; width(right)]];
+            let mut sides = [
+                vec![Demand::None; width(left)],
+                vec![Demand::None; width(right)],
+            ];
             for (position, demand) in demand.iter().enumerate() {
                 let index = match &join.projection {
                     Some(projection) => projection[position],
@@ -295,9 +302,16 @@ impl Walk {
                 }
                 exprs
             } else if let Some(sort) = node.downcast_ref::<SortExec>() {
-                sort.expr().iter().map(|sort| Arc::clone(&sort.expr)).collect()
+                sort.expr()
+                    .iter()
+                    .map(|sort| Arc::clone(&sort.expr))
+                    .collect()
             } else if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
-                merge.expr().iter().map(|sort| Arc::clone(&sort.expr)).collect()
+                merge
+                    .expr()
+                    .iter()
+                    .map(|sort| Arc::clone(&sort.expr))
+                    .collect()
             } else if node.is::<CoalescePartitionsExec>()
                 || node.is::<GlobalLimitExec>()
                 || node.is::<LocalLimitExec>()
@@ -371,15 +385,14 @@ fn fetched_late(
             }
         }
         let fields = (0..input_schema.fields().len())
-            .map(|position| match fills.iter().any(|(filled, _)| *filled == position) {
-                true => Arc::clone(&schema.fields()[position]),
-                false => Arc::clone(&input_schema.fields()[position]),
-            })
+            .map(
+                |position| match fills.iter().any(|(filled, _)| *filled == position) {
+                    true => Arc::clone(&schema.fields()[position]),
+                    false => Arc::clone(&input_schema.fields()[position]),
+                },
+            )
             .collect::<Vec<_>>();
-        let output = Arc::new(Schema::new_with_metadata(
-            fields,
-            schema.metadata().clone(),
-        ));
+        let output = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
         plan = Arc::new(RowFetchExec::try_new(
             plan,
             scan.source,
@@ -396,7 +409,9 @@ fn fetched_late(
     // Over a merge of sorted partitions, the fetch is merged again: where the partitions run on
     // workers that the merge gathers, each fetches the rows of its own top-N, of files it reads.
     if let Some(merge) = top.downcast_ref::<SortPreservingMergeExec>() {
-        plan = Arc::new(SortPreservingMergeExec::new(merge.expr().clone(), plan).with_fetch(merge.fetch()));
+        plan = Arc::new(
+            SortPreservingMergeExec::new(merge.expr().clone(), plan).with_fetch(merge.fetch()),
+        );
     }
     Ok(Some(plan))
 }
@@ -429,10 +444,13 @@ fn rebuilt(
     if let Some(projection) = node.downcast_ref::<ProjectionExec>()
         && let [input] = children.as_slice()
     {
-        let projection = ProjectionExec::try_new(projection.expr().iter().cloned(), Arc::clone(input))?;
+        let projection =
+            ProjectionExec::try_new(projection.expr().iter().cloned(), Arc::clone(input))?;
         return Ok(Some(Arc::new(projection)));
     }
-    Ok(Some(Arc::clone(node).replace_children(children, recompute())?))
+    Ok(Some(
+        Arc::clone(node).replace_children(children, recompute())?,
+    ))
 }
 
 /// A Parquet scan with the columns that no node reads left out, and how to read them.
@@ -507,7 +525,9 @@ impl NarrowedScan {
             .filter(|&column| matches!(&demand[column], Demand::Passed(_)))
             .collect();
         let Some(&slot) = fetched.first() else {
-            log::debug!("not fetching a scan's rows late: the top reads or drops every column it could leave out");
+            log::debug!(
+                "not fetching a scan's rows late: the top reads or drops every column it could leave out"
+            );
             return Ok(None);
         };
         let table_schema = parquet.table_schema().table_schema();
@@ -516,7 +536,9 @@ impl NarrowedScan {
             .map(|&column| table_schema.field(read[column]).name().as_str())
             .collect();
         if min_bytes > 0 && !worth_fetching(file_scan, &names, rows, min_bytes) {
-            log::debug!("not fetching a scan's rows late: reading {names:?} for {rows} rows is not worth it");
+            log::debug!(
+                "not fetching a scan's rows late: reading {names:?} for {rows} rows is not worth it"
+            );
             return Ok(None);
         }
         let mut seen = HashSet::new();
@@ -591,7 +613,8 @@ impl NarrowedScan {
                 row_id_expr(file_bits, config),
                 "__row_id".to_string(),
             )]);
-        let Some(source) = unfiltered_scan(file_scan, parquet, ProjectionExprs::new(source_columns))?
+        let Some(source) =
+            unfiltered_scan(file_scan, parquet, ProjectionExprs::new(source_columns))?
         else {
             return Ok(None);
         };
@@ -609,7 +632,12 @@ impl NarrowedScan {
 
 /// Whether `narrow` is `schema` with an `Int64` row id in column `slot` and the other columns
 /// `left_out` NULL placeholders.
-fn is_placeholder_schema(narrow: &Schema, schema: &Schema, slot: usize, left_out: &[usize]) -> bool {
+fn is_placeholder_schema(
+    narrow: &Schema,
+    schema: &Schema,
+    slot: usize,
+    left_out: &[usize],
+) -> bool {
     narrow.fields().len() == schema.fields().len()
         && (0..schema.fields().len()).all(|position| {
             let expected = if position == slot {
@@ -780,20 +808,15 @@ mod tests {
         fn new() -> Self {
             let store = Arc::new(InMemory::new());
             let context = Arc::new(TaskContext::default());
-            context.runtime_env().register_object_store(
-                url().as_ref(),
-                Arc::clone(&store) as Arc<dyn ObjectStore>,
-            );
+            context
+                .runtime_env()
+                .register_object_store(url().as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
             Self { store, context }
         }
 
         /// A table of files named `names`, each of the Int32 columns `columns` given their
         /// file's number and row index.
-        async fn table(
-            &self,
-            names: &[&str],
-            columns: &[(&str, Values)],
-        ) -> Table {
+        async fn table(&self, names: &[&str], columns: &[(&str, Values)]) -> Table {
             let mut files = vec![];
             for (number, name) in names.iter().enumerate() {
                 let batch = RecordBatch::try_from_iter(columns.iter().map(|(column, value)| {
@@ -814,7 +837,10 @@ mod tests {
                 writer.write(&batch).unwrap();
                 writer.close().unwrap();
                 files.push(PartitionedFile::new(name.to_string(), bytes.len() as u64));
-                self.store.put(&Path::from(*name), bytes.into()).await.unwrap();
+                self.store
+                    .put(&Path::from(*name), bytes.into())
+                    .await
+                    .unwrap();
             }
             let schema = Arc::new(Schema::new(
                 columns
@@ -895,7 +921,9 @@ mod tests {
         let partitions = left.output_partitioning().partition_count();
         let hash = |plan: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
             let key = column(&plan, "k");
-            Arc::new(RepartitionExec::try_new(plan, Partitioning::Hash(vec![key], partitions)).unwrap())
+            Arc::new(
+                RepartitionExec::try_new(plan, Partitioning::Hash(vec![key], partitions)).unwrap(),
+            )
         };
         Arc::new(
             HashJoinExecBuilder::new(hash(left), hash(right), on, join_type)
@@ -959,7 +987,9 @@ mod tests {
     }
 
     async fn rows(plan: &Arc<dyn ExecutionPlan>, context: &Arc<TaskContext>) -> String {
-        let batches = collect(Arc::clone(plan), Arc::clone(context)).await.unwrap();
+        let batches = collect(Arc::clone(plan), Arc::clone(context))
+            .await
+            .unwrap();
         pretty_format_batches(&batches).unwrap().to_string()
     }
 
@@ -1070,7 +1100,12 @@ mod tests {
         let tables = Tables::new();
         let left = tables.table(&["l1.parquet", "l2.parquet"], &KBC).await;
         let right = tables.table(&["r1.parquet", "r2.parquet"], &KVW).await;
-        for join_type in [JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full] {
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+        ] {
             // By `b` of the left side and `v` of the right side, NULL for rows without a match:
             // `c` and `w` are left out, and both keys stay for the join.
             let plan = || {
@@ -1093,7 +1128,10 @@ mod tests {
                 "{join_type}: {names:?}"
             );
             for scan in scans(&optimized) {
-                let types: Vec<_> = scan.iter().map(|(_, data_type)| data_type.clone()).collect();
+                let types: Vec<_> = scan
+                    .iter()
+                    .map(|(_, data_type)| data_type.clone())
+                    .collect();
                 assert_eq!(types, [DataType::Int32, DataType::Int32, DataType::Int64]);
             }
             // The columns of the row ids were Int32: the projection above them takes their type.
@@ -1134,8 +1172,11 @@ mod tests {
             let joined = join(left.scan(None), right.scan(None), "k", JoinType::Inner);
             let w = column(&joined, "w");
             let filtered: Arc<dyn ExecutionPlan> = Arc::new(
-                FilterExec::try_new(Arc::new(BinaryExpr::new(w, Operator::Lt, lit(-100))), joined)
-                    .unwrap(),
+                FilterExec::try_new(
+                    Arc::new(BinaryExpr::new(w, Operator::Lt, lit(-100))),
+                    joined,
+                )
+                .unwrap(),
             );
             top(filtered, "b", "v", Some(5))
         };
@@ -1170,7 +1211,9 @@ mod tests {
 
     #[test]
     fn file_keys_tell_files_apart_in_few_bits() {
-        let names: Vec<String> = (0..1000).map(|file| format!("data/{file}.parquet")).collect();
+        let names: Vec<String> = (0..1000)
+            .map(|file| format!("data/{file}.parquet"))
+            .collect();
         let hashes = file_hashes(names.iter().map(String::as_str)).unwrap();
         let bits = file_bits(&hashes, None).unwrap();
         assert!((16..=32).contains(&bits), "{bits}");
