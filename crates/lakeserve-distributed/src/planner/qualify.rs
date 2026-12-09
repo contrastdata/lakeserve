@@ -333,10 +333,12 @@ pub(super) fn fetched_top_n<'a>(
     ordering: &LexOrdering,
     fetch: usize,
 ) -> Option<&'a Arc<dyn ExecutionPlan>> {
-    let merge = plan
-        .downcast_ref::<RowFetchExec>()?
-        .input()
-        .downcast_ref::<SortPreservingMergeExec>()?;
+    // The fetches of the rows of each narrowed scan, stacked.
+    let mut below = plan.downcast_ref::<RowFetchExec>()?.input();
+    while let Some(fetch) = below.downcast_ref::<RowFetchExec>() {
+        below = fetch.input();
+    }
+    let merge = below.downcast_ref::<SortPreservingMergeExec>()?;
     (merge.fetch().is_some_and(|rows| fetch <= rows)
         && plan.properties().output_ordering() == Some(ordering))
     .then(|| merge.input())

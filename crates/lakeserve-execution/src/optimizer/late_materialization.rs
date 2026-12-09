@@ -102,8 +102,12 @@ fn kept_rows(node: &Arc<dyn ExecutionPlan>) -> Option<usize> {
         return None;
     }
     if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
-        return merge
-            .input()
+        // The sorted partitions of a top-N, under nodes that pass on their rows.
+        let mut below = Arc::clone(merge.input());
+        while below.is::<ProjectionExec>() || below.is::<CoalesceBatchesExec>() {
+            below = Arc::clone(below.children()[0]);
+        }
+        return below
             .downcast_ref::<SortExec>()
             .filter(|sort| sort.fetch().is_some() && sort.preserve_partitioning())
             .and(merge.fetch());
@@ -463,9 +467,11 @@ impl NarrowedScan {
             return Ok(None);
         };
         if file_scan.limit.is_some() {
+            log::debug!("not fetching a scan's rows late: it has a limit");
             return Ok(None);
         }
         let Some(read) = parquet.projection().and_then(plain_columns) else {
+            log::debug!("not fetching a scan's rows late: it projects expressions");
             return Ok(None);
         };
         // The columns that the scan filters on, which it decodes anyway, and those of an order
@@ -490,6 +496,7 @@ impl NarrowedScan {
             .filter(|&column| matches!(&demand[column], Demand::Passed(_)))
             .collect();
         let Some(&slot) = fetched.first() else {
+            log::debug!("not fetching a scan's rows late: the top reads or drops every column it could leave out");
             return Ok(None);
         };
         let table_schema = parquet.table_schema().table_schema();
@@ -498,6 +505,7 @@ impl NarrowedScan {
             .map(|&column| table_schema.field(read[column]).name().as_str())
             .collect();
         if !worth_fetching(file_scan, &names, rows) {
+            log::debug!("not fetching a scan's rows late: reading {names:?} for {rows} rows is not worth it");
             return Ok(None);
         }
         let mut seen = HashSet::new();
@@ -553,6 +561,7 @@ impl NarrowedScan {
             })
             .transpose()?
         else {
+            log::debug!("not fetching a scan's rows late: it takes no projection");
             return Ok(None);
         };
         let narrow: Arc<dyn ExecutionPlan> = Arc::new(DataSourceExec::new(narrow));
@@ -560,6 +569,7 @@ impl NarrowedScan {
             != scan.output_partitioning().partition_count()
             || !is_placeholder_schema(&narrow.schema(), &schema, slot, &left_out)
         {
+            log::debug!("not fetching a scan's rows late: its narrowed scan differs");
             return Ok(None);
         }
         let source_columns = fetched
