@@ -282,6 +282,28 @@ async fn if_not_exists_race_discards_only_the_loser() -> Result<()> {
 }
 
 #[tokio::test]
+async fn if_not_exists_preserves_metadata_registered_by_a_schema_less_competitor() -> Result<()> {
+    let (f, prepared) = Fixture::new(false)?;
+    let mut create = Box::pin(f.tables.sql(IF_ABSENT));
+    let file = staged(prepared, &mut create).await?;
+    let id = f.metadata(&file).await?.table_uuid;
+    assert_eq!(f.head().await?, None);
+
+    f.tables
+        .sql("CREATE TABLE t USING iceberg LOCATION 's3://bucket/t'")
+        .await?;
+    assert_eq!(f.head().await?, Some(file.clone()));
+    f.gate.release.notify_one();
+    create.await?;
+
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(f.head().await?, Some(file.clone()));
+    assert_eq!(f.metadata(&file).await?.table_uuid, id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn ambiguous_send_preserves_the_published_object() -> Result<()> {
     let (f, prepared) = Fixture::new(true)?;
     let mut create = Box::pin(f.tables.sql(CREATE));
