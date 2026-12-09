@@ -100,6 +100,19 @@ fn a_maintained_table_is_checked_for_orphan_files_even_if_its_snapshot_never_cha
 }
 
 #[test]
+fn maintenance_only_schedules_gc_when_the_procedure_allows_it() {
+    for (property, enabled) in [(" FALSE ", false), ("bad", false), (" TrUe ", true)] {
+        let policy = Policy::for_table(&[("gc.enabled".into(), property.into())].into());
+        let actions = plan(&table(&policy), &policy, 48 * HOUR_MS, &LastRuns::default()).actions;
+        assert_eq!(
+            actions.contains(&Action::RemoveOrphanFiles),
+            enabled,
+            "{property}"
+        );
+    }
+}
+
+#[test]
 fn table_properties_override_the_policy() {
     let properties: HashMap<String, String> = [
         ("write.target-file-size-bytes", "1000"),

@@ -203,7 +203,7 @@ impl Policy {
             self.max_snapshot_age = Duration::from_millis(age);
         }
         if let Some(enabled) = get(GC_ENABLED) {
-            self.gc_enabled = !enabled.eq_ignore_ascii_case("false");
+            self.gc_enabled = enabled.eq_ignore_ascii_case("true");
         }
         if let Some(interval) = ms("expire-interval-ms") {
             self.expire_interval = interval;
