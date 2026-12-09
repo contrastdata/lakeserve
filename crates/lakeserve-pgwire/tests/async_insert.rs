@@ -93,14 +93,14 @@ where
     F: FnOnce(Addresses) -> Fut,
     Fut: Future<Output = ()>,
 {
-    with_server_counting(config, |at, _| test(at)).await;
+    with_server_counting(config, |at, _, _| test(at)).await;
 }
 
 /// Serves as [`with_server`] does, and runs `test` with the addresses and the server's counts of
 /// table files.
 async fn with_server_counting<F, Fut>(config: Arc<AppConfig>, test: F)
 where
-    F: FnOnce(Addresses, Arc<FileCounts>) -> Fut,
+    F: FnOnce(Addresses, Arc<FileCounts>, Arc<AsyncInserts>) -> Fut,
     Fut: Future<Output = ()>,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -125,7 +125,7 @@ where
         admission: admit_all(),
         queries: Arc::default(),
         password: None,
-        inserts: Some(inserts),
+        inserts: Some(Arc::clone(&inserts)),
         maintenance: Arc::default(),
     };
     let http = HttpEndpoint {
@@ -143,7 +143,7 @@ where
     );
     let test = async move {
         let file_counts = server_rx.await.unwrap();
-        tokio::time::timeout(TIMEOUT, test(addresses, file_counts))
+        tokio::time::timeout(TIMEOUT, test(addresses, file_counts, inserts))
             .await
             .expect("the test timed out");
     };
@@ -806,7 +806,7 @@ fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_millis(100), 256 << 20);
     run(&config, || {
-        with_server_counting(Arc::clone(&config), |at, counts| async move {
+        with_server_counting(Arc::clone(&config), |at, counts, _| async move {
             spark_sql(
                 at.spark,
                 "6a7c1e0d-5d2b-4c8e-9f3a-0b1c2d3e4f50",
@@ -846,6 +846,29 @@ fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
             assert!(table.unfinished_files() > policy.slow_files);
             assert_eq!(insert_pressure(&table, &policy), InsertPressure::None);
             assert_eq!(value(&client, "SELECT count(*) FROM p").await, "4096");
+        })
+    });
+}
+
+#[test]
+fn a_closed_buffer_does_not_fall_back_to_an_ordinary_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 1 << 20);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            inserts.close().await;
+            let error = affected(&client, "INSERT INTO t VALUES (1)")
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::TOO_MANY_CONNECTIONS);
+            let (status, _) = ingest(at.http, "t", &[NDJSON], br#"{"id":2}"#).await;
+            assert_eq!(status, 503);
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
         })
     });
 }

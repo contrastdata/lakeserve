@@ -229,9 +229,9 @@ async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prep
         .resolve_fully_qualified_object_name(&append.table)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let key = TableKey { uuid, name };
-    let Some(work) = inserts.work(&key) else {
-        return Ok(None);
-    };
+    let work = inserts
+        .work(&key)
+        .ok_or_else(|| insert_error(InsertError::Closed))?;
     Ok(Some(Prepared {
         inserts,
         key,
