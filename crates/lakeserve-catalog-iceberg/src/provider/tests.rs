@@ -3155,6 +3155,60 @@ async fn a_written_table_takes_the_location_the_catalog_stages() {
 }
 
 #[tokio::test]
+async fn review_create_and_replace_report_ambiguous_rest_outcomes() {
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    let mut failures = Vec::new();
+    for mode in [
+        spec::CreateTableMode::Create,
+        spec::CreateTableMode::Replace,
+    ] {
+        for status in [503, 408, 200, 409] {
+            let ctx = TestContext::new(None).await;
+            let mut options = simple_create_table_options();
+            options.mode = mode;
+            options.location = Some("s3://bucket/table/".into());
+            options.is_write_precondition = false;
+            let endpoint = if mode.is_replace() {
+                Mock::given(method("GET"))
+                    .and(path("/v1/namespaces/db1/tables/table1"))
+                    .respond_with(table_loaded())
+                    .mount(&ctx.server)
+                    .await;
+                "/v1/namespaces/db1/tables/table1"
+            } else {
+                "/v1/namespaces/db1/tables"
+            };
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+            let error = ctx
+                .catalog
+                .create_table(&namespace, "table1", options)
+                .await
+                .unwrap_err();
+            if !matches!(
+                (status, mode, &error),
+                (
+                    409,
+                    spec::CreateTableMode::Create,
+                    CatalogError::AlreadyExists(..)
+                ) | (
+                    409,
+                    spec::CreateTableMode::Replace,
+                    CatalogError::Conflict(_)
+                ) | (200 | 408 | 503, _, CatalogError::CommitStateUnknown(_))
+            ) {
+                failures.push(format!("{mode:?} {status}: {error}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
 async fn create_or_replace_table_commits_a_replace_transaction() {
     let ctx = TestContext::new(Some("test")).await;
     let uuid = "12345678-1234-1234-1234-123456789012";

@@ -154,6 +154,11 @@ impl IcebergRestCatalogProvider {
         .await?
         .map(|response| response.inner)
         .map_err(|e| match e.status() {
+            _ if request.stage_create != Some(true) && Self::commit_state_is_unknown(&e) => {
+                CatalogError::CommitStateUnknown(
+                    format!("creation of {} may have succeeded: {e}", request.name).into(),
+                )
+            }
             Some(reqwest::StatusCode::CONFLICT) => CatalogError::AlreadyExists(
                 CatalogObject::Table,
                 format!(
@@ -359,6 +364,11 @@ fn commit_error(database: &Namespace, table: &str, error: CommitError) -> Catalo
         quote_name_if_needed(table)
     );
     match error.status() {
+        _ if IcebergRestCatalogProvider::commit_state_is_unknown(&error) => {
+            CatalogError::CommitStateUnknown(
+                format!("commit to {name} may have succeeded: {error}").into(),
+            )
+        }
         Some(reqwest::StatusCode::NOT_FOUND) => CatalogError::NotFound(CatalogObject::Table, name),
         Some(reqwest::StatusCode::CONFLICT) => CatalogError::Conflict(format!(
             "Iceberg REST catalog commit conflict for {name}: {error}"
