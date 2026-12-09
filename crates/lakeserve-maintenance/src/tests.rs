@@ -89,6 +89,27 @@ fn invalid_float_properties_keep_the_default_policy() {
 }
 
 #[test]
+fn largest_snapshot_cap_never_expires_young_snapshots() {
+    let policy = Policy {
+        max_snapshots: usize::MAX,
+        ..Policy::default()
+    };
+    let mut counts = table(&policy);
+    for id in [1, 2] {
+        counts.snapshots.push(SnapshotInfo {
+            id,
+            parent_id: None,
+            timestamp_ms: 0,
+        });
+    }
+    assert!(
+        plan(&counts, &policy, 1, &LastRuns::default())
+            .actions
+            .is_empty()
+    );
+}
+
+#[test]
 fn pressure_excludes_files_that_no_capped_run_can_reduce() {
     let policy = Policy {
         target_file_size: 100,

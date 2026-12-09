@@ -181,7 +181,7 @@ fn expiry(
         .expire_ms
         .map(|at| Duration::from_millis(u64::try_from(now_ms.saturating_sub(at)).unwrap_or(0)));
     let slack = policy.max_snapshots / 10;
-    if counts.snapshots.len() > policy.max_snapshots + slack
+    if counts.snapshots.len() > policy.max_snapshots.saturating_add(slack)
         && since_last.is_none_or(|since| since >= EXPIRE_FOR_COUNT_INTERVAL)
     {
         let history = counts.history();
