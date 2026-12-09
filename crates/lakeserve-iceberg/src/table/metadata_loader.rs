@@ -268,7 +268,14 @@ pub async fn find_latest_metadata_file(
                 );
                 Ok(latest_file.clone())
             } else {
-                plan_err!("No metadata files found in table location: {}", table_url)
+                Err(external_error(
+                    lakeserve_catalog::error::CatalogError::NotFound(
+                        lakeserve_catalog::error::CatalogObject::Table,
+                        format!(
+                            "[TABLE_OR_VIEW_NOT_FOUND] No metadata files found in table location: {table_url}"
+                        ),
+                    ),
+                ))
             }
         }
         Err(e) => {

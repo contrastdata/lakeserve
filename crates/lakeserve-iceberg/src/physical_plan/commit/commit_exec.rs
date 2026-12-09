@@ -1232,6 +1232,9 @@ impl ExecutionPlan for IcebergCommitExec {
             let initial_latest_meta = if let Some(Ok(path)) = latest_meta_res {
                 path
             } else {
+                if expected_table_uuid.is_some() {
+                    return Err(latest_meta_res.and_then(Result::err).unwrap_or_else(|| replaced_table_error(&table_url)));
+                }
                 check_requirements(None, &commit_info.requirements)?;
                 if let Some(catalog_table) = catalog_metadata_update_table {
                     let bootstrap_result = bootstrap_new_table_with_style(
