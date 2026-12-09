@@ -54,6 +54,10 @@ message WorkerRouting {
   optional uint32 cpu_busy_permille = 4;
   // The share of the same CPU time that the worker's own process used, as cpu_busy_permille.
   optional uint32 process_busy_permille = 5;
+  // cpu_busy_permille plus the runnable tasks that waited for a CPU, per core, as the same average,
+  // at most 2000: the CPU's demand, which goes on beyond a busy CPU. Other processes' tasks count
+  // as far as the worker's own wait alike. Absent where the kernel does not count waits.
+  optional uint32 cpu_demand_permille = 6;
 }
 
 // A worker's query memory. `free` and `room` count what the worker holds beyond what its
