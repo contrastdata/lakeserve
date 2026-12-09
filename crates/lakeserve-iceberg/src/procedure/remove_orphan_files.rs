@@ -211,8 +211,6 @@ pub(super) async fn sweep(
     if !old.is_empty() {
         let files = TableFiles::new(ctx, table_url, &metadata, None)?;
         let snapshots = metadata.snapshots.iter().collect::<Vec<_>>();
-        let mut manifests = HashSet::new();
-        let mut retained = Vec::new();
         let at = |raw: &str| {
             parse_absolute_url(raw)
                 .filter(|url| prefixes.agrees(url, table_url))
@@ -221,35 +219,27 @@ pub(super) async fn sweep(
                     |url| format!("{}{}", &table_url[..url::Position::BeforePath], url.path()),
                 )
         };
-        for list in files
+        let lists = files
             .snapshot_manifests_at(&snapshots, Missing::Fails, at)
-            .await?
-        {
-            retained.extend(list.list);
-            manifests.extend(list.manifests);
-        }
-        retained.extend(manifests.iter().cloned());
-        retained.extend(
-            files
-                .live_files(
-                    manifests.into_iter().map(|s| at(&s)).collect::<Vec<_>>(),
-                    Missing::Fails,
-                    None,
-                )
-                .await?
-                .into_iter()
-                .map(|(_, raw)| raw),
-        );
-        retained.extend(statistics_files(&metadata, |_| true).map(str::to_owned));
-        retained.extend(
-            metadata
-                .metadata_log
-                .iter()
-                .map(|log| log.metadata_file.clone()),
-        );
+            .await?;
+        let manifests: HashSet<_> = lists.iter().flat_map(|l| &l.manifests).collect();
+        let read: Vec<_> = manifests.iter().map(|s| at(s)).collect();
+        let live = files.live_files(read, Missing::Fails, None).await?;
+        let retained = lists
+            .iter()
+            .filter_map(|l| l.list.as_deref())
+            .chain(manifests.into_iter().map(String::as_str))
+            .chain(live.iter().map(|(_, path)| path.as_str()))
+            .chain(statistics_files(&metadata, |_| true))
+            .chain(
+                metadata
+                    .metadata_log
+                    .iter()
+                    .map(|log| log.metadata_file.as_str()),
+            );
         let mut conflicts = HashSet::new();
         for raw in retained {
-            if let Some(url) = parse_absolute_url(&raw) {
+            if let Some(url) = parse_absolute_url(raw) {
                 let path = url_to_object_path(&url)?;
                 if lock.is_some() {
                     local_reachable.push(path.clone());
@@ -260,7 +250,7 @@ pub(super) async fn sweep(
                     conflicts.insert(path);
                 }
             } else {
-                for path in files.paths(&raw)? {
+                for path in files.paths(raw)? {
                     old.remove(&path);
                     if lock.is_some() {
                         local_reachable.push(path);
