@@ -511,37 +511,6 @@ fn commit_aggregates_action_summaries_before_comparing_metadata() -> Result<()> 
 }
 
 #[tokio::test]
-async fn a_buffered_append_cannot_bootstrap_a_missing_table() -> Result<()> {
-    let url = Url::parse("file:///missing/").expect("table URL");
-    let meta = encode_commit_meta(CommitMeta {
-        table_uri: url.to_string(),
-        requirements: vec![TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: 0,
-        }],
-        ..Default::default()
-    })?;
-    let input = MemorySourceConfig::try_new_exec(&[vec![meta]], iceberg_action_schema()?, None)?;
-    let commit = IcebergCommitExec::new(input, url, None, SnapshotUpdateKind::FastAppend)
-        .with_expected_table_uuid(Some(uuid::Uuid::new_v4()));
-    let session = SessionContext::new();
-    session.runtime_env().register_object_store(
-        &Url::parse("file:///").expect("file URL"),
-        Arc::new(object_store::memory::InMemory::new()),
-    );
-    let error = commit
-        .execute(0, session.task_ctx())?
-        .next()
-        .await
-        .expect("commit result")
-        .expect_err("missing table");
-    assert!(
-        error.to_string().contains("TABLE_OR_VIEW_NOT_FOUND"),
-        "{error}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_superseded_attempt_cannot_commit() {
     let schema = iceberg_action_schema().expect("action schema");
     let input = MemorySourceConfig::try_new_exec(&[vec![]], schema, None).expect("input");

@@ -60,5 +60,4 @@ tempfile = { workspace = true }
 [dev-dependencies]
 figment = { workspace = true, features = ["test"] }
 futures = { workspace = true }
-tokio-postgres = { workspace = true }
 tonic = { workspace = true }

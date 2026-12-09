@@ -231,7 +231,6 @@ mod tests {
                 handle.clone(),
                 ServerResources::default(),
                 Box::new(LocalJobRunners),
-                None,
                 &mut system,
             )
         })?;

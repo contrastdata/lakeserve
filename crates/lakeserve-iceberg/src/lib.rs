@@ -20,7 +20,6 @@ static GLOBAL: lakeserve_memory::TrackingAllocator<std::alloc::System> =
     lakeserve_memory::TrackingAllocator::new(std::alloc::System, &lakeserve_memory::SERVER);
 
 mod bloom_workload;
-pub mod buffered_append;
 pub mod cache;
 pub(crate) mod catalog_support;
 pub mod catalog_tables;

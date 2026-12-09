@@ -519,10 +519,6 @@ impl IcebergScan {
         &self.table_uri
     }
 
-    pub(crate) fn iceberg_schema_version(&self) -> Option<(uuid::Uuid, i32)> {
-        Some((self.table_id.parse().ok()?, self.schema.schema_id()))
-    }
-
     /// This scan of a table read with storage credentials of its own, through `scoped`.
     pub(crate) fn with_scoped_read(mut self, scoped: Option<crate::scoped::ScopedRead>) -> Self {
         if scoped.is_some() {

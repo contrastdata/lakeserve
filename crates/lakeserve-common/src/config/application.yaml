@@ -888,34 +888,6 @@
     stop before it kills it.
   experimental: true
 
-- key: insert.interval_ms
-  type: number
-  default: "500"
-  description: |
-    The least time, in milliseconds, from the end of one commit of buffered inserts to a table
-    to the start of the next. Inserts that arrive meanwhile are committed together, so a steady
-    stream of small inserts makes one snapshot per interval. An insert into a table with no
-    commit in this time commits at once.
-  experimental: false
-
-- key: insert.commit_size
-  type: number
-  default: "67108864"
-  description: |
-    The bytes of buffered rows, in memory, at which a table's next commit starts without
-    waiting for `insert.interval_ms`.
-  experimental: false
-
-- key: insert.buffer_size
-  type: number
-  default: "268435456"
-  description: |
-    The most bytes of rows, in memory, that inserts waiting for their commit hold over all
-    tables, reserved from the query memory. A full buffer refuses inserts with a retry hint;
-    a single statement larger than the buffer commits on its own. A `POST /v1/ingest` body
-    over the limit, before or after gzip decompression, is refused with HTTP 413.
-  experimental: false
-
 - key: iceberg.manifest_prefetch
   type: boolean
   default: "false"

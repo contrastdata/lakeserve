@@ -109,30 +109,14 @@ fn commit_schema(kind: SnapshotUpdateKind, output: CommandOutput) -> SchemaRef {
     }
 }
 
-/// The commit's result: the rows it wrote, and for a buffered append the snapshot it added, if
-/// it added one.
 fn commit_output_batch(
     schema: SchemaRef,
     output: &CommandOutput,
     row_count: u64,
-    snapshot_id: Option<i64>,
 ) -> Result<RecordBatch> {
     match output {
         CommandOutput::Empty => Ok(RecordBatch::new_empty(schema)),
         CommandOutput::Count => commit_count_batch(schema, row_count),
-        CommandOutput::Appended => {
-            let rows = i64::try_from(row_count).map_err(|e| {
-                DataFusionError::Execution(format!("Iceberg commit row count overflow: {e}"))
-            })?;
-            RecordBatch::try_new(
-                schema,
-                vec![
-                    Arc::new(Int64Array::from(vec![rows])),
-                    Arc::new(Int64Array::from(vec![snapshot_id])),
-                ],
-            )
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-        }
         _ => internal_err!("unsupported Iceberg command result"),
     }
 }
@@ -231,9 +215,6 @@ pub struct IcebergCommitExec {
     /// file once it commits.
     remove_dangling_deletes: bool,
     staged_table: Option<Box<StagedTable>>,
-    /// The table the write was planned for, by its UUID: a commit that finds another table, one
-    /// that replaced it, fails as if the table were not found.
-    expected_table_uuid: Option<uuid::Uuid>,
     output: CommandOutput,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
@@ -266,7 +247,6 @@ impl IcebergCommitExec {
             dynamic_partition_overwrite: false,
             remove_dangling_deletes: false,
             staged_table: None,
-            expected_table_uuid: None,
             output: CommandOutput::Count,
             metrics: ExecutionPlanMetricsSet::new(),
             cache,
@@ -375,17 +355,6 @@ impl IcebergCommitExec {
 
     pub fn snapshot_id(&self) -> i64 {
         self.snapshot_id
-    }
-
-    /// Has the commit fail as if the table were not found unless the table has `uuid`, as when
-    /// it was dropped or replaced since the write was planned.
-    pub fn with_expected_table_uuid(mut self, uuid: Option<uuid::Uuid>) -> Self {
-        self.expected_table_uuid = uuid;
-        self
-    }
-
-    pub fn expected_table_uuid(&self) -> Option<uuid::Uuid> {
-        self.expected_table_uuid
     }
 
     fn apply_schema_update(
@@ -1028,7 +997,6 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
         .with_remove_dangling_deletes(self.remove_dangling_deletes)
         .with_staged_table(self.staged_table.as_deref().cloned())
-        .with_expected_table_uuid(self.expected_table_uuid)
         .with_output(self.output);
         Ok(Arc::new(commit))
     }
@@ -1073,17 +1041,11 @@ impl ExecutionPlan for IcebergCommitExec {
         let schema = self.schema();
         let metrics = CommitMetrics::new(&self.metrics);
         let snapshot_id = self.snapshot_id;
-        let expected_table_uuid = self.expected_table_uuid;
         let permit = self.permit.clone();
         let future = async move {
-            let output_batch = |rows, added: bool, snapshot: Option<&Snapshot>| {
+            let output_batch = |rows, snapshot: Option<&Snapshot>| {
                 if snapshot_update_kind != SnapshotUpdateKind::RewriteDataFiles {
-                    return commit_output_batch(
-                        Arc::clone(&schema),
-                        &output,
-                        rows,
-                        added.then_some(snapshot_id),
-                    );
+                    return commit_output_batch(Arc::clone(&schema), &output, rows);
                 }
                 let count = |key: &str| -> Result<_> {
                     let value = snapshot
@@ -1141,7 +1103,7 @@ impl ExecutionPlan for IcebergCommitExec {
             // No-op path (e.g. IgnoreIfExists on existing table): no rows, no meta.
             if commit_meta.is_none() && added_data_files.is_empty() && added_delete_files.is_empty()
             {
-                return output_batch(0, false, None);
+                return output_batch(0, None);
             }
 
             let commit_meta = commit_meta.ok_or_else(|| {
@@ -1178,7 +1140,7 @@ impl ExecutionPlan for IcebergCommitExec {
             if let Some(staged) = staged_table {
                 Self::commit_staged_table(&context, &table_url, &store_ctx, &commit_info, *staged, &mut statement)
                     .await?;
-                return output_batch(commit_info.row_count, true, None);
+                return output_batch(commit_info.row_count, None);
             }
             if !snapshot_update_kind.is_targeted_rewrite()
                 && (dynamic_partition_overwrite || !removed_data_file_paths.is_empty())
@@ -1268,9 +1230,6 @@ impl ExecutionPlan for IcebergCommitExec {
             let initial_latest_meta = if let Some(Ok(path)) = latest_meta_res {
                 path
             } else {
-                if expected_table_uuid.is_some() {
-                    return Err(latest_meta_res.and_then(Result::err).unwrap_or_else(|| replaced_table_error(&table_url)));
-                }
                 check_requirements(None, &commit_info.requirements)?;
                 if let Some(catalog_table) = catalog_metadata_update_table {
                     let bootstrap_result = bootstrap_new_table_with_style(
@@ -1331,7 +1290,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                 }
 
-                return output_batch(commit_info.row_count, true, None);
+                return output_batch(commit_info.row_count, None);
             };
 
             let mut attempts: Option<CommitAttempts> = None;
@@ -1411,15 +1370,10 @@ impl ExecutionPlan for IcebergCommitExec {
                     }
                     Err(error) => return Err(error),
                 };
-                if let Some(expected) = expected_table_uuid
-                    && table_meta.table_uuid != Some(expected)
-                {
-                    return Err(replaced_table_error(&table_url));
-                }
                 if let Some(snapshot) = table_meta.snapshots.iter().find(|s| s.snapshot_id() == snapshot_id) {
                     // An attempt whose outcome was lost, or an earlier run of this plan, committed.
                     statement.keep_all();
-                    return output_batch(commit_info.row_count, true, Some(snapshot));
+                    return output_batch(commit_info.row_count, Some(snapshot));
                 }
                 let attempts = match &mut attempts {
                     Some(attempts) => attempts,
@@ -1504,7 +1458,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     && removed_data_file_paths.is_empty()
                     && removed_delete_files.is_empty()
                 {
-                    return output_batch(commit_info.row_count, false, None);
+                    return output_batch(commit_info.row_count, None);
                 }
                 let mut metadata_updates = Vec::new();
                 if let Some(new_schema) = commit_info.schema.clone() {
@@ -1613,7 +1567,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                     .await
                                 {
                                     statement.keep_all();
-                                    return output_batch(commit_info.row_count, true, None);
+                                    return output_batch(commit_info.row_count, None);
                                 }
                                 return Err(error);
                             }
@@ -1630,7 +1584,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                     log::trace!("Iceberg catalog commit returned a payload");
                                 }
                                 prepared_snapshot.commit_succeeded(&mut statement).await;
-                                return output_batch(commit_info.row_count, true, None);
+                                return output_batch(commit_info.row_count, None);
                             }
                             CatalogCommitOutcome::NotSupported => {
                                 statement.publication_did_not_happen();
@@ -1662,7 +1616,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                 {
                                     Some(true) => {
                                         statement.keep_all();
-                                        return output_batch(commit_info.row_count, true, None);
+                                        return output_batch(commit_info.row_count, None);
                                     }
                                     Some(false) => {
                                         statement.publication_did_not_happen();
@@ -1760,7 +1714,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         .await;
                     }
 
-                    return output_batch(commit_info.row_count, true, None);
+                    return output_batch(commit_info.row_count, None);
                 }
 
                 let snapshot = maybe_snapshot.ok_or_else(|| {
@@ -1863,7 +1817,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     return Err(error);
                 }
                 let action_updates = prepared_snapshot.action_commit().updates().to_vec();
-                let result_batch = output_batch(commit_info.row_count, true, action_updates.iter().find_map(|update| {
+                let result_batch = output_batch(commit_info.row_count, action_updates.iter().find_map(|update| {
                     match update {
                         TableUpdate::AddSnapshot { snapshot } => Some(snapshot),
                         _ => None,
@@ -2239,18 +2193,6 @@ fn commit_state_unknown_error(failure: &str, cause: Option<&DataFusionError>) ->
         message.push_str(&format!(": {cause}"));
     }
     DataFusionError::External(Box::new(CatalogError::CommitStateUnknown(message.into())))
-}
-
-/// The error of a commit to a table that was dropped, or dropped and created again, since the
-/// write was planned.
-pub(crate) fn replaced_table_error(table_url: &Url) -> DataFusionError {
-    DataFusionError::External(Box::new(CatalogError::NotFound(
-        lakeserve_catalog::error::CatalogObject::Table,
-        format!(
-            "[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: the table at {table_url} was \
-             dropped or replaced before the write committed"
-        ),
-    )))
 }
 
 fn commit_conflict_error(attempts: &CommitAttempts) -> DataFusionError {

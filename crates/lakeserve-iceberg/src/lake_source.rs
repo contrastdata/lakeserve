@@ -77,7 +77,6 @@ use crate::operations::statistics_file::{
 };
 use crate::options::r#gen::{IcebergReadOptions, IcebergWriteOptions};
 use crate::physical_plan::action_schema::iceberg_action_schema;
-use crate::physical_plan::commit::commit_exec::replaced_table_error;
 use crate::physical_plan::commit::validation::{CommitValidation, ConflictFilter, IsolationLevel};
 use crate::physical_plan::plan_builder::{IcebergPlanBuilder, IcebergTableConfig};
 use crate::physical_plan::write_context::{
@@ -183,7 +182,6 @@ impl DataSource for IcebergLakeSource {
                     defer_commit: false,
                     target_file_size: None,
                     preserve_input_partitions: false,
-                    expected_table_uuid: None,
                 },
             )?),
         }))
@@ -328,10 +326,8 @@ impl LakeSource for IcebergLakeSource {
         ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
-        let scan = build_iceberg_scan(ctx, info).await?;
         Ok(LakeSourceMetadata {
-            schema: scan.schema(),
-            iceberg_schema_version: scan.iceberg_schema_version(),
+            schema: self.infer_schema(ctx, info).await?,
             properties: vec![],
             partition_by: None,
         })
@@ -626,9 +622,6 @@ pub struct IcebergWriteNodeOptions {
     pub target_file_size: Option<u64>,
     /// Keep independently planned file groups together through their writers.
     pub preserve_input_partitions: bool,
-    /// The UUID the table must have when the write commits: a buffered append, planned once its
-    /// table is known by its UUID, fails as if the table were not found if it was replaced.
-    pub expected_table_uuid: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1064,7 +1057,6 @@ pub(crate) async fn plan_iceberg_write(
         defer_commit,
         target_file_size,
         preserve_input_partitions,
-        expected_table_uuid,
     } = node.options().clone();
 
     let replace = matches!(mode, SinkMode::Replace);
@@ -1101,20 +1093,50 @@ pub(crate) async fn plan_iceberg_write(
         }
     }
 
-    let WriteTarget {
-        table_url,
-        pointer_catalog_table,
-        catalog_pointer,
-        metadata_path: exists_res,
-    } = WriteTarget::find(
-        ctx,
-        path,
-        planned_metadata_location.as_deref(),
-        metadata_location.as_deref(),
-        catalog_managed_table,
-        lakehouse_table.as_ref(),
-    )
-    .await?;
+    let table_url = IcebergLakeSource::parse_table_url(vec![path]).await?;
+
+    let store = ctx
+        .runtime_env()
+        .object_store_registry
+        .get_store(&table_url)
+        .map_err(external_error)?;
+    // A catalog that holds the table's metadata pointer (an Iceberg REST catalog, or one that
+    // swaps the pointer itself) decides whether the table exists, whatever files its location
+    // holds; it creates and replaces tables together with their first snapshot.
+    let pointer_catalog_table = lakehouse_table
+        .as_ref()
+        .filter(|context| {
+            matches!(
+                context.commit,
+                CommitAuthority::IcebergRestCommit | CommitAuthority::IcebergMetadataLocationCas
+            )
+        })
+        .map(|context| context.catalog_table().to_vec());
+    let mut catalog_pointer = None;
+    let exists_res = match planned_metadata_location
+        .as_deref()
+        .or(metadata_location.as_deref())
+    {
+        Some(location) if planned_metadata_location.is_some() || catalog_managed_table => {
+            catalog_pointer = Some(location.to_string());
+            metadata_location_to_object_path_string(location)
+        }
+        _ => match &pointer_catalog_table {
+            Some(catalog_table) => {
+                match IcebergCatalogCommitCoordinator::load_metadata_location(&ctx, catalog_table)
+                    .await?
+                {
+                    Some(location) => {
+                        let path = metadata_location_to_object_path_string(&location);
+                        catalog_pointer = Some(location);
+                        path
+                    }
+                    None => plan_err!("Iceberg table does not exist: {table_url}"),
+                }
+            }
+            None => find_latest_metadata_file(&store, &table_url).await,
+        },
+    };
     let table_exists = exists_res.is_ok();
 
     match mode {
@@ -1142,33 +1164,6 @@ pub(crate) async fn plan_iceberg_write(
     } else {
         None
     };
-    if let Some(expected) = expected_table_uuid
-        && table.as_ref().and_then(|table| table.metadata().table_uuid) != Some(expected)
-    {
-        return Err(replaced_table_error(&table_url));
-    }
-    if expected_table_uuid.is_some()
-        && let Some((_, schema_id)) = lakehouse_table
-            .as_ref()
-            .and_then(|t| t.iceberg_schema_version)
-        && let Some(metadata) = table.as_ref().map(|t| t.metadata())
-        && metadata.current_schema_id != schema_id
-    {
-        let prior = metadata.schemas.iter().find(|s| s.schema_id() == schema_id);
-        let same_fields = prior
-            .zip(metadata.current_schema())
-            .is_some_and(|(before, now)| {
-                before.fields().len() == now.fields().len()
-                    && before
-                        .fields()
-                        .iter()
-                        .all(|f| now.as_struct().field_by_id(f.id) == Some(f))
-                    && before.identifier_field_ids().eq(now.identifier_field_ids())
-            });
-        if !same_fields {
-            return plan_err!("table schema changed before the buffered insert committed");
-        }
-    }
     let staged_table = if defer_commit || pointer_catalog_table.is_none() {
         None
     } else {
@@ -1381,9 +1376,8 @@ pub(crate) async fn plan_iceberg_write(
         write_context,
     };
 
-    let mut builder = IcebergPlanBuilder::new(physical_input, table_config, mode.clone())
-        .with_output(output)
-        .with_expected_table_uuid(expected_table_uuid);
+    let mut builder =
+        IcebergPlanBuilder::new(physical_input, table_config, mode.clone()).with_output(output);
     if preserve_input_partitions {
         builder = builder.preserve_input_partitions();
     }
@@ -1405,79 +1399,6 @@ pub(crate) async fn plan_iceberg_write(
         builder.build_writer(ctx).await
     } else {
         builder.build(ctx).await
-    }
-}
-
-/// Where a write finds its table: the table's URL, the name of the table in the catalog
-/// that holds its metadata pointer if one does, and the path of its current metadata file, with
-/// that file's location as the catalog names it.
-pub(crate) struct WriteTarget {
-    pub(crate) table_url: Url,
-    pub(crate) pointer_catalog_table: Option<Vec<String>>,
-    pub(crate) catalog_pointer: Option<String>,
-    /// The path of the current metadata file, or the error that the table has none.
-    pub(crate) metadata_path: Result<String>,
-}
-
-impl WriteTarget {
-    pub(crate) async fn find(
-        ctx: &dyn Session,
-        path: String,
-        planned_metadata_location: Option<&str>,
-        metadata_location: Option<&str>,
-        catalog_managed_table: bool,
-        lakehouse_table: Option<&LakehouseExecutionContext>,
-    ) -> Result<Self> {
-        let table_url = IcebergLakeSource::parse_table_url(vec![path]).await?;
-
-        let store = ctx
-            .runtime_env()
-            .object_store_registry
-            .get_store(&table_url)
-            .map_err(external_error)?;
-        // A catalog that holds the table's metadata pointer (an Iceberg REST catalog, or one that
-        // swaps the pointer itself) decides whether the table exists, whatever files its location
-        // holds; it creates and replaces tables together with their first snapshot.
-        let pointer_catalog_table = lakehouse_table
-            .filter(|context| {
-                matches!(
-                    context.commit,
-                    CommitAuthority::IcebergRestCommit
-                        | CommitAuthority::IcebergMetadataLocationCas
-                )
-            })
-            .map(|context| context.catalog_table().to_vec());
-        let mut catalog_pointer = None;
-        let metadata_path = match planned_metadata_location.or(metadata_location) {
-            Some(location) if planned_metadata_location.is_some() || catalog_managed_table => {
-                catalog_pointer = Some(location.to_string());
-                metadata_location_to_object_path_string(location)
-            }
-            _ => match &pointer_catalog_table {
-                Some(catalog_table) => {
-                    match IcebergCatalogCommitCoordinator::load_metadata_location(
-                        &ctx,
-                        catalog_table,
-                    )
-                    .await?
-                    {
-                        Some(location) => {
-                            let path = metadata_location_to_object_path_string(&location);
-                            catalog_pointer = Some(location);
-                            path
-                        }
-                        None => plan_err!("Iceberg table does not exist: {table_url}"),
-                    }
-                }
-                None => find_latest_metadata_file(&store, &table_url).await,
-            },
-        };
-        Ok(Self {
-            table_url,
-            pointer_catalog_table,
-            catalog_pointer,
-            metadata_path,
-        })
     }
 }
 
@@ -2254,7 +2175,6 @@ mod tests {
                         defer_commit,
                         target_file_size: None,
                         preserve_input_partitions: false,
-                        expected_table_uuid: None,
                     },
                 )?;
                 let expected = if defer_commit {

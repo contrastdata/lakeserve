@@ -183,17 +183,6 @@ impl From<datafusion::arrow::error::ArrowError> for PgError {
 pub(crate) fn from_status(status: &Status) -> PgError {
     let message = redact(status.message()).into_owned();
     let info = status.get_details_error_info();
-    if status.code() == Code::Unavailable
-        && info
-            .as_ref()
-            .is_some_and(|i| i.domain == "lakeserve" && i.reason == "INSERT_REFUSED")
-    {
-        let error = PgError::new(code::TOO_MANY_CONNECTIONS, message);
-        return match status.get_details_retry_info().and_then(|i| i.retry_delay) {
-            Some(delay) => error.with_hint(format!("Retry after {} ms.", delay.as_millis())),
-            None => error,
-        };
-    }
     let condition = info
         .as_ref()
         .and_then(|info| info.metadata.get("errorClass").cloned());

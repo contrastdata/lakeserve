@@ -11,7 +11,6 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::activity::{ActivityTracker, RunningOperation};
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_maintenance_service::MaintenanceService;
-use lakeserve_session::error::SessionResult;
 use lakeserve_session::session_manager::SessionManager;
 use log::{Level, debug, log_enabled};
 use tokio::time::Instant;
@@ -23,7 +22,6 @@ use uuid::Uuid;
 use crate::entrypoint::AdmissionControl;
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
 use crate::executor::ExecutorMetadata;
-use crate::maintenance::ServerSessions;
 use crate::proto::expression::udf_kind;
 use crate::query_events::{Execution, QueryCounters};
 use crate::service;
@@ -43,7 +41,6 @@ use crate::spark::connect::{
 };
 
 pub struct SparkConnectServer {
-    pub(crate) ingest_session: ServerSessions,
     session_manager: SessionManager,
     admission: AdmissionControl,
     queries: Arc<QueryCounters>,
@@ -64,10 +61,6 @@ impl SparkConnectServer {
         queries: Arc<QueryCounters>,
     ) -> Self {
         Self {
-            ingest_session: ServerSessions::for_user(
-                session_manager.server_owned(),
-                "lakeserve-ingest",
-            ),
             session_manager,
             admission,
             queries,
@@ -108,15 +101,7 @@ impl SparkConnectServer {
         deadline: Option<Instant>,
     ) -> SparkResult<ExecutePlanResponseStream> {
         let (ctx, metadata, execution) = self
-            .start_execution(
-                self.session_manager
-                    .get_or_create_session_context(session_id, user_id),
-                None,
-                vec![],
-                false,
-                deadline,
-                None,
-            )
+            .start_execution(session_id, user_id, None, vec![], false, deadline, None)
             .await?;
         let stream = service::handle_execute_sql(&ctx, sql, metadata).await?;
         Ok(stream.with_execution(Some(execution)))
@@ -191,9 +176,10 @@ impl SparkConnectServer {
     /// Admits an execution in a session, and gets the session's context. Admission comes first, so
     /// that a server at capacity refuses a request before it plans it; the execution keeps its
     /// place until its responses are sent. It waits for a place until `deadline` at the latest.
-    pub(crate) async fn start_execution(
+    async fn start_execution(
         &self,
-        session: impl Future<Output = SessionResult<SessionContext>>,
+        session_id: String,
+        user_id: String,
         operation_id: Option<String>,
         tags: Vec<String>,
         reattachable: bool,
@@ -204,24 +190,29 @@ impl SparkConnectServer {
         // An execution that cannot be reattached ends with its client's request, which a
         // stopping server waits for; one that can be reattached may run on without a request,
         // and is interrupted once the other executions have ended.
-        let token = (!reattachable).then(|| self.executions.token());
+        let admitted: Box<dyn Send + Sync> = if reattachable {
+            admitted
+        } else {
+            Box::new((admitted, self.executions.token()))
+        };
         let operation_id = operation_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let ctx = session.await?;
-        let spark = checked_session(&ctx, observed_server_side_session_id.as_deref())?;
+        let ctx = self
+            .session_manager
+            .get_or_create_session_context(session_id.clone(), user_id)
+            .await?;
+        checked_session(&ctx, observed_server_side_session_id.as_deref())?;
         // The session counts the execution as running from here to the end of its last response
         // stream, so that neither its idle timeout nor a new session closes it meanwhile.
         let operation = running_operation(&ctx);
-        let mut execution = Execution::new(
-            spark.session_id().to_string(),
-            operation_id.clone(),
-            admitted,
-            Arc::clone(&self.queries),
-        )
-        .with_operation(operation);
-        if let Some(token) = token {
-            execution = execution.with_token(token);
-        }
-        let execution = Arc::new(execution);
+        let execution = Arc::new(
+            Execution::new(
+                session_id,
+                operation_id.clone(),
+                admitted,
+                Arc::clone(&self.queries),
+            )
+            .with_operation(operation),
+        );
         let metadata = ExecutorMetadata {
             operation_id,
             tags,
@@ -367,10 +358,8 @@ impl SparkConnectService for SparkConnectServer {
             .map(|timeout| Instant::now() + timeout);
         let (ctx, metadata, execution) = self
             .start_execution(
-                self.session_manager.get_or_create_session_context(
-                    request.session_id,
-                    request.user_context.map(|u| u.user_id).unwrap_or_default(),
-                ),
+                request.session_id,
+                request.user_context.map(|u| u.user_id).unwrap_or_default(),
                 request.operation_id,
                 request.tags,
                 reattachable,

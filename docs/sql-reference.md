@@ -51,7 +51,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 
 | Statement | Status | Notes |
 |---|---|---|
-| `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)` (Iceberg tables only), a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. An insert of `VALUES` into an Iceberg table is buffered and committed with other inserts into the table (see [inserting rows](ingest.md)). |
+| `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)` (Iceberg tables only), a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. |
 | `INSERT OVERWRITE` | Stable | As `INSERT INTO`. Static or dynamic partition overwrite (`spark.sql.sources.partitionOverwriteMode`). `IF NOT EXISTS` is rejected. |
 | `INSERT INTO ... REPLACE WHERE` | Stable | Replaces the rows that match the condition. |
 | `INSERT OVERWRITE [LOCAL] DIRECTORY` | Experimental | `USING` a format with `OPTIONS`, or `STORED AS` a format. `ROW FORMAT` and `STORED AS INPUTFORMAT` are rejected. |

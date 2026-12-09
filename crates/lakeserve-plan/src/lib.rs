@@ -24,7 +24,7 @@ use lakeserve_execution::options::LakeserveOptions;
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
-pub use crate::resolver::plan::NamedPlan;
+use crate::resolver::plan::NamedPlan;
 
 pub mod catalog;
 pub mod config;
@@ -65,36 +65,13 @@ pub async fn resolve_and_execute_plan_replannable(
     ctx: &SessionContext,
     config: Arc<PlanConfig>,
     plan: spec::Plan,
-) -> PlanResult<Replannable> {
-    let named = resolve_logical_plan(ctx, config, plan).await?;
-    plan_replannable(ctx, named).await
-}
-
-/// A physical plan, what plans it again, how much of the history it was planned with and how to
-/// time its run: see [`resolve_and_execute_plan_replannable`].
-pub type Replannable = (
+) -> PlanResult<(
     Arc<dyn ExecutionPlan>,
     Replan,
     HistoryScope,
     Option<Validation>,
-);
-
-/// The logical plan that `plan` resolves to, before it is optimized, with the names of its output
-/// fields: what [`plan_replannable`] plans, unless the caller runs it otherwise.
-pub async fn resolve_logical_plan(
-    ctx: &SessionContext,
-    config: Arc<PlanConfig>,
-    plan: spec::Plan,
-) -> PlanResult<NamedPlan> {
-    PlanResolver::new(ctx, config)
-        .resolve_named_plan(plan)
-        .await
-}
-
-/// The physical plan of the resolved plan `named`, as [`resolve_and_execute_plan_replannable`]
-/// plans it.
-pub async fn plan_replannable(ctx: &SessionContext, named: NamedPlan) -> PlanResult<Replannable> {
-    let (physical, (state, logical, fields)) = plan_named(ctx, named, None).await?;
+)> {
+    let (physical, (state, logical, fields)) = resolve_plan(ctx, config, plan, None).await?;
     let (mode, validation) = planning(&state, &logical);
     let validation = validation.map(|(history, query)| Validation {
         history,
@@ -232,22 +209,10 @@ async fn resolve_plan(
     ctx: &SessionContext,
     config: Arc<PlanConfig>,
     plan: spec::Plan,
-    info: Option<&mut Vec<StringifiedPlan>>,
-) -> PlanResult<(Arc<dyn ExecutionPlan>, PlannedFrom)> {
-    let named = PlanResolver::new(ctx, config)
-        .resolve_named_plan(plan)
-        .await?;
-    plan_named(ctx, named, info).await
-}
-
-/// The physical plan of the resolved plan `named`, and what it was planned from; the plans along
-/// the way are described in `info` if given.
-async fn plan_named(
-    ctx: &SessionContext,
-    named: NamedPlan,
     mut info: Option<&mut Vec<StringifiedPlan>>,
 ) -> PlanResult<(Arc<dyn ExecutionPlan>, PlannedFrom)> {
-    let NamedPlan { plan, fields } = named;
+    let resolver = PlanResolver::new(ctx, config);
+    let NamedPlan { plan, fields } = resolver.resolve_named_plan(plan).await?;
     if let Some(info) = info.as_deref_mut() {
         info.push(plan.to_stringified(PlanType::InitialLogicalPlan));
     }

@@ -95,8 +95,6 @@ const MAX_REQUEST_BYTES: usize = 1 << 20;
 /// The user that HTTP sessions belong to.
 const USER_ID: &str = "http";
 
-mod ingest;
-
 /// The most connections the endpoint serves at once; further clients wait to be accepted.
 const MAX_CONNECTIONS: usize = 1024;
 
@@ -460,7 +458,6 @@ async fn respond(
             page(contrast_link),
         ),
         (&Method::POST, "/v1/query") => query(server, request).await,
-        (&Method::POST, "/v1/ingest") => ingest::ingest(server, request).await,
         (&Method::GET, "/v1/maintenance") => {
             crate::maintenance::status(server.maintenance().map(Arc::as_ref))
         }
@@ -510,13 +507,13 @@ async fn query(server: &SparkConnectServer, request: Request<Incoming>) -> Respo
                 "truncated": table.truncated,
             }),
         ),
-        Err(status) => failed(&status, Some(&session)),
+        Err(status) => failed(&status, &session),
     }
 }
 
 /// The response to a request that failed with `status`: 503 when the server is at capacity, with
 /// how long to wait before a retry if the server names it, and 400 otherwise.
-fn failed(status: &Status, session: Option<&str>) -> Response<Full<Bytes>> {
+fn failed(status: &Status, session: &str) -> Response<Full<Bytes>> {
     let code = match status.code() {
         Code::Unavailable | Code::ResourceExhausted => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
@@ -549,7 +546,7 @@ fn failed(status: &Status, session: Option<&str>) -> Response<Full<Bytes>> {
                 "commit_state_unknown": true,
             }),
         ),
-        _ => error(code, session, status.message()),
+        _ => error(code, Some(session), status.message()),
     }
 }
 
@@ -1063,10 +1060,7 @@ mod tests {
             "the server is at capacity",
             Duration::from_millis(1500),
         )));
-        let response = failed(
-            &Status::from(SparkError::DataFusionError(refused)),
-            Some("s"),
-        );
+        let response = failed(&Status::from(SparkError::DataFusionError(refused)), "s");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[RETRY_AFTER], "2");
         let json = body(response);
@@ -1074,10 +1068,10 @@ mod tests {
         assert_eq!(json["session"], "s");
         // One that names no delay, and any other failure, say nothing of retrying.
         let busy = DataFusionError::External(Box::new(UnavailableError::new("busy")));
-        let response = failed(&Status::from(SparkError::DataFusionError(busy)), Some("s"));
+        let response = failed(&Status::from(SparkError::DataFusionError(busy)), "s");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().get(RETRY_AFTER).is_none());
-        let response = failed(&Status::invalid_argument("bad"), Some("s"));
+        let response = failed(&Status::invalid_argument("bad"), "s");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(body(response).get("retry_after_ms").is_none());
     }
@@ -1089,10 +1083,7 @@ mod tests {
                 "the catalog did not answer".to_string(),
             ),
         ));
-        let response = failed(
-            &Status::from(SparkError::DataFusionError(unknown)),
-            Some("s"),
-        );
+        let response = failed(&Status::from(SparkError::DataFusionError(unknown)), "s");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let json = body(response);
         assert_eq!(json["commit_state_unknown"], true);
@@ -1102,7 +1093,7 @@ mod tests {
                 .unwrap()
                 .contains("the catalog did not answer")
         );
-        let response = failed(&Status::invalid_argument("bad"), Some("s"));
+        let response = failed(&Status::invalid_argument("bad"), "s");
         assert!(body(response).get("commit_state_unknown").is_none());
     }
 }

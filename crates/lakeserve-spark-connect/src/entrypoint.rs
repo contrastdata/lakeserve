@@ -27,7 +27,6 @@ use tonic::transport::server::TcpConnectInfo;
 use crate::auth::{Authenticator, Password, Verdict, presented, too_many_attempts};
 use crate::grpc::{ServerBuilder, ServerBuilderOptions};
 use crate::http::{HttpEndpoint, serve_http};
-use crate::insert::AsyncInserts;
 use crate::query_events::QueryCounters;
 use crate::server::SparkConnectServer;
 use crate::session::SparkSession;
@@ -53,8 +52,6 @@ pub struct ServerServices {
     pub queries: Arc<QueryCounters>,
     /// The password clients must present, if any.
     pub password: Option<Password>,
-    /// The buffer of the inserts that the server commits together, if it buffers them.
-    pub inserts: Option<Arc<AsyncInserts>>,
     /// Where the server puts its table maintenance once it starts it, which it does when
     /// `maintenance.enabled` is set, for the metrics.
     pub maintenance: Arc<OnceLock<Arc<MaintenanceService>>>,
@@ -119,7 +116,6 @@ where
         admission,
         queries,
         password,
-        inserts,
         maintenance: maintenance_slot,
     } = services;
     // Both endpoints share one authenticator, so that they share its accepted password and its
@@ -133,7 +129,6 @@ where
         runtime,
         resources,
         job_runners,
-        inserts.clone(),
         &mut system,
     )?;
     let server = Arc::new(SparkConnectServer::new(
@@ -141,16 +136,6 @@ where
         admission,
         queries,
     ));
-    // Told to stop, the server takes no more inserted rows, and commits those it buffers: the
-    // statements waiting for them are answered within the grace period.
-    if let Some(inserts) = &inserts {
-        inserts.start(session_manager.clone(), Arc::clone(server.file_counts()));
-        let (inserts, stopping) = (Arc::clone(inserts), shutdown.stopping.clone());
-        tokio::spawn(async move {
-            stopping.cancelled().await;
-            inserts.close().await;
-        });
-    }
     // Table maintenance works through a session of the server's own, and stops with the
     // server's signal, its running actions getting their grace from then.
     let maintenance = crate::maintenance::start(
@@ -275,9 +260,6 @@ where
             endpoint.abort();
         }
         futures::future::join_all(endpoints).await;
-    }
-    if let Some(inserts) = &inserts {
-        inserts.close().await;
     }
     if let Some(stopped) = maintenance_stopped {
         let _ = stopped.await;

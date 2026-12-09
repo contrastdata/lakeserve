@@ -193,8 +193,6 @@ impl PartialOrd for VendedStorageCredentials {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CapabilityFingerprint(pub String);
 
-pub type IcebergSchemaVersion = (uuid::Uuid, i32);
-
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct LakehouseExecutionContext {
     pub catalog_provider_id: CatalogProviderId,
@@ -209,8 +207,6 @@ pub struct LakehouseExecutionContext {
     pub access_session: Option<TableAccessSessionRef>,
     pub rest_session: Option<IcebergRestTableSessionRef>,
     pub capability_fingerprint: CapabilityFingerprint,
-    #[serde(skip)]
-    pub iceberg_schema_version: Option<IcebergSchemaVersion>,
 }
 
 /// Stable catalog/table binding captured in a logical plan.
@@ -308,7 +304,6 @@ impl LakehouseExecutionContext {
             access_session: None,
             rest_session: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
-            iceberg_schema_version: None,
         }
     }
 

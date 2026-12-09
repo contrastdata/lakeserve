@@ -599,9 +599,6 @@ impl RemoteExecutionCodec {
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
                 remove_dangling_deletes: iceberg_commit_exec.remove_dangling_deletes(),
                 snapshot_id: iceberg_commit_exec.snapshot_id(),
-                expected_table_uuid: iceberg_commit_exec
-                    .expected_table_uuid()
-                    .map(|uuid| uuid.to_string()),
                 validation_json: iceberg_commit_exec
                     .validation()
                     .map(|validation| self.try_encode_json(validation, "Iceberg commit validation"))

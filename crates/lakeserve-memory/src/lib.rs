@@ -32,7 +32,7 @@ mod tracker;
 pub use allocator::{FLUSH_BYTES, TrackingAllocator};
 pub use charged::{Charged, Shared};
 pub use gate::{GatePermit, ScanGate};
-pub use query::{MemoryExceeded, QueryMemory, Work};
+pub use query::{MemoryExceeded, QueryMemory};
 pub use scope::{current, detached, hand_to_caller, handed, in_scope, inheriting, works_for};
 pub use tracked::{Tracked, run_blocking};
 pub use tracker::{MemoryTracker, SERVER, ServerMemory};

@@ -48,24 +48,21 @@ pub(crate) fn start(
 /// A session of the server's own, held open by a lease, and opened again if the server closed it.
 pub struct ServerSessions {
     sessions: SessionManager,
-    user: &'static str,
     held: Mutex<Option<(SessionContext, SessionLease)>>,
 }
 
 impl ServerSessions {
     pub fn new(sessions: SessionManager) -> Self {
-        Self::for_user(sessions.for_background_jobs(), USER_ID)
-    }
-
-    pub(crate) fn for_user(sessions: SessionManager, user: &'static str) -> Self {
         Self {
-            sessions,
-            user,
+            sessions: sessions.for_server_sessions(),
             held: Mutex::new(None),
         }
     }
+}
 
-    pub(crate) async fn context(&self) -> lakeserve_session::error::SessionResult<SessionContext> {
+#[async_trait]
+impl Sessions for ServerSessions {
+    async fn session(&self) -> Result<SessionContext> {
         let mut held = self.held.lock().await;
         if let Some((ctx, lease)) = held.as_ref()
             && !lease.is_closed()
@@ -74,19 +71,11 @@ impl ServerSessions {
         }
         let (ctx, lease) = self
             .sessions
-            .lease_session(Uuid::new_v4().to_string(), self.user.to_string())
-            .await?;
+            .lease_session(Uuid::new_v4().to_string(), USER_ID.to_string())
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
         *held = Some((ctx.clone(), lease));
         Ok(ctx)
-    }
-}
-
-#[async_trait]
-impl Sessions for ServerSessions {
-    async fn session(&self) -> Result<SessionContext> {
-        self.context()
-            .await
-            .map_err(|error| DataFusionError::External(Box::new(error)))
     }
 }
 

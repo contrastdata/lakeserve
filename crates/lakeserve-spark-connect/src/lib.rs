@@ -10,7 +10,6 @@ mod error;
 mod executor;
 mod grpc;
 pub mod http;
-pub mod insert;
 pub mod local;
 pub mod maintenance;
 mod proto;

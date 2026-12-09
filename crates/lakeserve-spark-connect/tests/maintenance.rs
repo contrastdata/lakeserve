@@ -172,7 +172,6 @@ impl Server {
             RuntimeHandle::new(Handle::current(), Handle::current()),
             resources,
             Box::new(LocalJobs),
-            None,
             &mut system,
         )
         .unwrap();

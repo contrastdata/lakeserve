@@ -46,18 +46,11 @@ impl LocalServer {
             admission,
             queries,
             password: _,
-            inserts: _,
             maintenance: _,
         } = services;
         let mut system = ActorSystem::new();
-        let sessions = create_spark_session_manager(
-            config,
-            runtime,
-            resources,
-            job_runners,
-            None,
-            &mut system,
-        )?;
+        let sessions =
+            create_spark_session_manager(config, runtime, resources, job_runners, &mut system)?;
         let server = SparkConnectServer::new(sessions.clone(), admission, queries);
         Ok(Self {
             server,

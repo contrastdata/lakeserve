@@ -851,7 +851,6 @@ impl RemoteExecutionCodec {
                 snapshot_id,
                 staged_table_json,
                 remove_dangling_deletes,
-                expected_table_uuid,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -868,12 +867,6 @@ impl RemoteExecutionCodec {
                 let lakehouse_table = self.try_decode_lakehouse_table(&lakehouse_table_json)?;
                 let snapshot_update_kind =
                     Self::try_decode_iceberg_snapshot_update_kind(snapshot_update_kind)?;
-                let expected_table_uuid = expected_table_uuid
-                    .map(|uuid| {
-                        uuid::Uuid::parse_str(&uuid)
-                            .map_err(|e| plan_datafusion_err!("invalid table UUID: {e}"))
-                    })
-                    .transpose()?;
 
                 let commit =
                     IcebergCommitExec::new(input, table_url, lakehouse_table, snapshot_update_kind)
@@ -885,16 +878,12 @@ impl RemoteExecutionCodec {
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
                         .with_removed_data_file_paths(removed_data_file_paths)
                         .with_remove_dangling_deletes(remove_dangling_deletes)
-                        .with_staged_table(staged_table)
-                        .with_expected_table_uuid(expected_table_uuid);
+                        .with_staged_table(staged_table);
                 use r#gen::iceberg_commit_exec_node::Output;
                 let commit = match output {
                     Some(Output::CommandOutput(output)) => {
                         let output = Self::try_decode_command_output(output)?;
-                        if !matches!(
-                            output,
-                            CommandOutput::Empty | CommandOutput::Count | CommandOutput::Appended
-                        ) {
+                        if !matches!(output, CommandOutput::Empty | CommandOutput::Count) {
                             return plan_err!("unsupported Iceberg command output");
                         }
                         commit.with_output(output)

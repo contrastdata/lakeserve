@@ -87,7 +87,6 @@ async fn with_server<F, Fut>(
         admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
         queries: Arc::default(),
         password,
-        inserts: None,
         maintenance: Default::default(),
     };
     let test = async move {
@@ -1341,7 +1340,6 @@ where
         admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
         queries: Arc::default(),
         password: None,
-        inserts: None,
         maintenance: Default::default(),
     };
     let (server_tx, server_rx) = tokio::sync::oneshot::channel();
@@ -3077,7 +3075,6 @@ async fn with_server_admitting<F, Fut>(
         }),
         queries: Arc::default(),
         password: None,
-        inserts: None,
         maintenance: Default::default(),
     };
     let test = async move {
@@ -4702,7 +4699,6 @@ fn a_long_join_delays_neither_connections_nor_other_queries_nor_its_cancellation
             admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
             queries: Arc::default(),
             password: None,
-            inserts: None,
             maintenance: Default::default(),
         };
         let http = lakeserve_spark_connect::http::HttpEndpoint {
@@ -4847,7 +4843,6 @@ fn a_stopping_server_closes_its_http_connections() {
                 }),
                 queries: Arc::default(),
                 password: None,
-                inserts: None,
                 maintenance: Default::default(),
             };
             let http = lakeserve_spark_connect::http::HttpEndpoint {
