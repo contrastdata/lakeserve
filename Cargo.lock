@@ -5253,6 +5253,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "log",
+ "moka",
  "monostate",
  "parquet",
  "pbjson",
