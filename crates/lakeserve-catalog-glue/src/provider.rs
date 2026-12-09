@@ -367,19 +367,16 @@ impl GlueCatalogProvider {
         proposed: &TableMetadata,
         error: GlueError,
     ) -> CatalogResult<()> {
+        let name = qualified(database, table);
         let unknown = |state: &str| {
             Err(CatalogError::CommitStateUnknown(
-                format!(
-                    "commit to {} may still take effect: {error}; the table {state}",
-                    qualified(database, table)
-                )
-                .into(),
+                format!("commit to {name} may still take effect: {error}; {state}").into(),
             ))
         };
         match self.client.get_table(database, table).await {
             Ok(glue) if metadata_location(&glue) == Some(new) => Ok(()),
             Ok(glue) if previous.is_some() && metadata_location(&glue) == previous => {
-                unknown("still points at the previous metadata")
+                unknown("the table still points at the previous metadata")
             }
             Ok(glue) => {
                 if let Some(location) = metadata_location(&glue)
@@ -387,34 +384,26 @@ impl GlueCatalogProvider {
                     && proposed.table_uuid.is_some()
                     && head.table_uuid == proposed.table_uuid
                 {
-                    if head
-                        .metadata_log
-                        .iter()
-                        .any(|entry| entry.metadata_file == new)
-                    {
+                    let retained = |file: &str| {
+                        head.metadata_log
+                            .iter()
+                            .any(|entry| entry.metadata_file == file)
+                    };
+                    if retained(new) {
                         return Ok(());
                     }
-                    if head
-                        .metadata_log
-                        .iter()
-                        .any(|entry| Some(entry.metadata_file.as_str()) == previous)
-                    {
+                    if previous.is_some_and(retained) {
                         return Err(CatalogError::Conflict(format!(
-                            "another commit advanced {} from the previous metadata: {error}",
-                            qualified(database, table)
+                            "another commit advanced {name} from the previous metadata: {error}"
                         )));
                     }
                 }
-                unknown("no longer identifies the attempted commit or its base")
+                unknown("the table no longer identifies the attempted commit or its base")
             }
-            Err(e) if e.is_not_found() => unknown("cannot be found under its original name"),
-            Err(check) => Err(CatalogError::CommitStateUnknown(
-                format!(
-                    "commit to {} may have succeeded: {error}; checking failed: {check}",
-                    qualified(database, table)
-                )
-                .into(),
-            )),
+            Err(e) if e.is_not_found() => {
+                unknown("the table cannot be found under its original name")
+            }
+            Err(check) => unknown(&format!("checking failed: {check}")),
         }
     }
 
