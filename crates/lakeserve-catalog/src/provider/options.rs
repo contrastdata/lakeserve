@@ -26,7 +26,44 @@ pub struct TableCreationDefaults {
     pub format: Option<String>,
     /// Whether the catalog chooses the location of a table created without one.
     pub assigns_location: bool,
+    /// The properties of a new table that the statement creating it does not set, as Iceberg's
+    /// `table-default.*` catalog properties give them.
+    pub properties: Vec<(String, String)>,
 }
+
+impl TableCreationDefaults {
+    /// The properties of a new table of `format` whose statement sets `properties`: those and
+    /// the catalog's defaults that they do not set. A new Iceberg table that Lakeserve maintains
+    /// also deletes its old metadata files after each commit unless it says otherwise, as the
+    /// commits of its maintenance would otherwise pile them up.
+    pub fn table_properties(
+        &self,
+        format: &str,
+        mut properties: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        for (key, value) in &self.properties {
+            if !properties.iter().any(|(set, _)| set == key) {
+                properties.push((key.clone(), value.clone()));
+            }
+        }
+        let maintained = properties.iter().any(|(key, value)| {
+            key == lakeserve_maintenance::MAINTAINED_PROPERTY
+                && value.trim().eq_ignore_ascii_case("true")
+        });
+        if format.eq_ignore_ascii_case("iceberg")
+            && maintained
+            && !properties
+                .iter()
+                .any(|(key, _)| key == METADATA_DELETE_AFTER_COMMIT)
+        {
+            properties.push((METADATA_DELETE_AFTER_COMMIT.to_string(), "true".to_string()));
+        }
+        properties
+    }
+}
+
+/// Iceberg's table property that deletes old metadata files after each commit.
+const METADATA_DELETE_AFTER_COMMIT: &str = "write.metadata.delete-after-commit.enabled";
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct DropDatabaseOptions {

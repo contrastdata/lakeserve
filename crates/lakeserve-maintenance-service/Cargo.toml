@@ -1,0 +1,27 @@
+[package]
+name = "lakeserve-maintenance-service"
+version = { workspace = true }
+description = "Background maintenance of Iceberg tables: scheduling and running compaction, snapshot expiry and statistics"
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+publish = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-iceberg = { path = "../lakeserve-iceberg" }
+lakeserve-maintenance = { path = "../lakeserve-maintenance" }
+lakeserve-plan = { path = "../lakeserve-plan" }
+lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
+
+async-trait = { workspace = true }
+datafusion = { workspace = true }
+futures = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }

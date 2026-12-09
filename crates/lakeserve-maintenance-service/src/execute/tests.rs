@@ -1,0 +1,91 @@
+#![expect(clippy::unwrap_used, clippy::panic)]
+
+use lakeserve_maintenance::compaction::Run;
+use lakeserve_maintenance::{Action, PartitionId, Policy};
+use lakeserve_sql_analyzer::parser::parse_one_statement;
+use lakeserve_sql_analyzer::statement::from_ast_statement;
+
+use super::statement;
+
+fn table() -> Vec<String> {
+    ["my cat", "db", "t`x"].map(String::from).to_vec()
+}
+
+/// `sql` parses and converts to a plan, as `run` needs.
+fn plans(sql: &str) {
+    let parsed = parse_one_statement(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    from_ast_statement(parsed).unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+#[test]
+fn a_compaction_names_exactly_its_files_and_the_strategy_of_the_sort_order() {
+    let run = |paths: &[&str]| Run {
+        partition: PartitionId {
+            spec_id: 0,
+            key: vec![],
+        },
+        partition_name: String::new(),
+        paths: paths.iter().map(|path| path.to_string()).collect(),
+        bytes: 10,
+        outputs: 1,
+        score: 1.0,
+    };
+    let action = Action::Compact {
+        runs: vec![
+            run(&["s3://b/a.parquet", "s3://b/it's.parquet"]),
+            run(&["s3://b/c.parquet"]),
+        ],
+    };
+    let sql = statement(&table(), &action, &Policy::default(), false).unwrap();
+    assert_eq!(
+        sql,
+        "CALL `my cat`.system.rewrite_data_files(table => '`my cat`.`db`.`t``x`', strategy => 'binpack', \
+         files => array('s3://b/a.parquet', 's3://b/it\\'s.parquet', 's3://b/c.parquet'))"
+    );
+    plans(&sql);
+    let sorted = statement(&table(), &action, &Policy::default(), true).unwrap();
+    assert!(sorted.contains("strategy => 'sort'"), "{sorted}");
+    plans(&sorted);
+}
+
+#[test]
+fn the_other_actions_are_their_procedures() {
+    let policy = Policy::default();
+    let expire = Action::ExpireSnapshots {
+        older_than_ms: Some(1_765_000_000_000),
+    };
+    let sql = statement(&table(), &expire, &policy, false).unwrap();
+    assert!(
+        sql.ends_with("expire_snapshots(table => '`my cat`.`db`.`t``x`', older_than => timestamp_millis(1765000000000))"),
+        "{sql}"
+    );
+    plans(&sql);
+    for action in [
+        Action::ExpireSnapshots {
+            older_than_ms: None,
+        },
+        Action::ComputeStats,
+        Action::RemoveDeletes {
+            partitions: vec!["day=1".to_string()],
+        },
+    ] {
+        let sql = statement(&table(), &action, &policy, false).unwrap();
+        plans(&sql);
+    }
+    let deletes = statement(
+        &table(),
+        &Action::RemoveDeletes { partitions: vec![] },
+        &policy,
+        false,
+    )
+    .unwrap();
+    assert!(
+        deletes.contains("'delete-file-threshold', '16'"),
+        "{deletes}"
+    );
+    assert!(
+        deletes.contains("'remove-dangling-deletes', 'true'"),
+        "{deletes}"
+    );
+    assert!(statement(&[], &Action::ComputeStats, &policy, false).is_err());
+}
