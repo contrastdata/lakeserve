@@ -1,6 +1,7 @@
+use datafusion_common::Result;
+
 use crate::io::StoreContext;
 use crate::table::metadata_loader::list_metadata_versions;
-use datafusion_common::Result;
 
 /// List all metadata files in the table's `metadata/` prefix that correspond to the
 /// given version number.
