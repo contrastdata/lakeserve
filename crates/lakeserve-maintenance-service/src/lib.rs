@@ -1,0 +1,615 @@
+//! Background maintenance of the Iceberg tables that Lakeserve maintains: compaction of small
+//! files, delete clean-up, snapshot expiry and statistics upkeep.
+//!
+//! The service learns of changes only by reading table metadata through the catalog. A slow loop
+//! lists the allowed catalogs for tables that set [`MAINTAINED_PROPERTY`]; a fast loop
+//! compares each table's current snapshot with the last one seen, every few seconds for tables
+//! that changed recently and less often for idle ones. It recognises its own commits by the
+//! snapshot IDs that its session planned. For each table it refreshes the
+//! [`FileCounts`], asks [`lakeserve_maintenance::plan`] for the next action and runs it as
+//! the SQL procedure that does the same ([`execute`]).
+//!
+//! It needs only catalog access and a job runner (through [`Sessions`]), a [`Clock`] and the
+//! tables' policies. It never calls the insert path. It keeps nothing that a restart loses and
+//! correctness needs: counts, the last snapshot seen and backoff timers are rebuilt or reset
+//! from table metadata. Two services on one table are safe: the one whose commit loses retries
+//! later, and its written files are deleted.
+
+pub mod execute;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use datafusion::common::Result;
+use datafusion::prelude::SessionContext;
+use lakeserve_common_datafusion::session::policy::QueryPolicy;
+use lakeserve_iceberg::catalog_tables::list_iceberg_tables;
+use lakeserve_iceberg::file_counts::FileCounts;
+use lakeserve_iceberg::utils::snapshot_id::GeneratedSnapshotIds;
+use lakeserve_maintenance::{
+    Action, Backlog, LastRuns, MAINTAINED_PROPERTY, Policy, TableFileCounts, plan,
+};
+use log::{debug, info, warn};
+use serde::Serialize;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+/// How often the catalogs are listed for maintained tables.
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(60);
+/// How often a table that changed recently is looked at, and the longest a table that has not
+/// changed for a while waits between looks.
+const FAST_CHECK: Duration = Duration::from_secs(2);
+const IDLE_CHECK: Duration = Duration::from_secs(60);
+/// The wait after a commit lost to another one, and the waits after failures, doubling.
+const CONFLICT_BACKOFF: Duration = Duration::from_secs(2);
+const FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(5);
+const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+/// The step of the fast loop.
+const TICK: Duration = Duration::from_millis(500);
+
+/// Where the service gets the session it reads catalogs and runs procedures in.
+#[async_trait]
+pub trait Sessions: Send + Sync {
+    /// A session of the server's own, whose job runner runs what the service plans.
+    async fn session(&self) -> Result<SessionContext>;
+}
+
+/// The time, in milliseconds since the epoch.
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> i64;
+}
+
+/// The system's clock.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+            })
+    }
+}
+
+/// What the service is set up with.
+#[derive(Debug, Clone)]
+pub struct MaintenanceOptions {
+    /// The catalogs whose tables may be maintained.
+    pub catalogs: Vec<String>,
+    /// The actions that run at once over all tables. A table runs one at a time.
+    pub concurrency: usize,
+    /// How long a stopping service waits for running actions before it cancels them.
+    pub shutdown_grace: Duration,
+}
+
+/// What the service reports of itself, for `GET /v1/maintenance`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceStatus {
+    pub enabled: bool,
+    pub catalogs: Vec<String>,
+    pub running: usize,
+    pub tables: Vec<TableStatus>,
+}
+
+/// What the service knows of one maintained table.
+#[derive(Debug, Clone, Serialize)]
+pub struct TableStatus {
+    pub table: String,
+    pub snapshot_id: Option<i64>,
+    pub running: Option<&'static str>,
+    pub backlog: Option<Backlog>,
+    pub next: Option<&'static str>,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+}
+
+/// Counts of what the service did, for Prometheus.
+#[derive(Debug, Default)]
+pub struct Counters {
+    pub checks: AtomicU64,
+    pub compactions: AtomicU64,
+    pub compacted_files: AtomicU64,
+    pub compacted_bytes: AtomicU64,
+    pub delete_rewrites: AtomicU64,
+    pub expiries: AtomicU64,
+    pub statistics: AtomicU64,
+    pub conflicts: AtomicU64,
+    pub failures: AtomicU64,
+    pub cancelled: AtomicU64,
+}
+
+impl Counters {
+    /// The counters as `(name, help, value)`.
+    pub fn described(&self) -> Vec<(&'static str, &'static str, u64)> {
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        vec![
+            (
+                "checks_total",
+                "Looks at a table's current snapshot.",
+                get(&self.checks),
+            ),
+            (
+                "compactions_total",
+                "Compactions committed.",
+                get(&self.compactions),
+            ),
+            (
+                "compacted_files_total",
+                "Data files that compactions replaced.",
+                get(&self.compacted_files),
+            ),
+            (
+                "compacted_bytes_total",
+                "Bytes of the data files that compactions replaced.",
+                get(&self.compacted_bytes),
+            ),
+            (
+                "delete_rewrites_total",
+                "Rewrites of data files for their deletes.",
+                get(&self.delete_rewrites),
+            ),
+            (
+                "expiries_total",
+                "Snapshot expiries run.",
+                get(&self.expiries),
+            ),
+            (
+                "statistics_total",
+                "Statistics computations run.",
+                get(&self.statistics),
+            ),
+            (
+                "conflicts_total",
+                "Actions whose commit lost to another commit.",
+                get(&self.conflicts),
+            ),
+            (
+                "failures_total",
+                "Actions that failed otherwise.",
+                get(&self.failures),
+            ),
+            (
+                "cancelled_total",
+                "Actions cancelled by a stopping server.",
+                get(&self.cancelled),
+            ),
+        ]
+    }
+}
+
+#[derive(Debug, Default)]
+struct TableState {
+    /// Whether a task looks at or acts on the table now.
+    busy: bool,
+    running: Option<&'static str>,
+    next_check_ms: i64,
+    /// The wait before the next look while the table does not change.
+    idle_wait: Duration,
+    last_seen: Option<i64>,
+    counts: Option<Arc<TableFileCounts>>,
+    backlog: Option<Backlog>,
+    next: Option<&'static str>,
+    last_runs: LastRuns,
+    consecutive_failures: u32,
+    last_error: Option<String>,
+}
+
+struct Shared {
+    options: MaintenanceOptions,
+    sessions: Arc<dyn Sessions>,
+    counts: Arc<FileCounts>,
+    clock: Arc<dyn Clock>,
+    own: Arc<GeneratedSnapshotIds>,
+    tables: Mutex<HashMap<Vec<String>, TableState>>,
+    actions: Semaphore,
+    counters: Counters,
+    wake: Notify,
+    /// Set to list the catalogs again at once.
+    rediscover: AtomicBool,
+    stopping: CancellationToken,
+    cancel: CancellationToken,
+}
+
+impl Shared {
+    fn now(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    /// The service's session: its statements run at background priority, and the snapshots
+    /// they plan are recorded as its own.
+    async fn session(&self) -> Result<SessionContext> {
+        let ctx = self.sessions.session().await?;
+        {
+            let state = ctx.state_ref();
+            let mut state = state.write();
+            let config = state.config_mut();
+            QueryPolicy {
+                background: true,
+                ..QueryPolicy::of(config)
+            }
+            .install(config);
+            config.set_extension(Arc::clone(&self.own));
+        }
+        Ok(ctx)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Vec<String>, TableState>> {
+        self.tables.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The background maintenance of the tables of some catalogs.
+pub struct MaintenanceService {
+    shared: Arc<Shared>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl MaintenanceService {
+    /// Starts maintaining the maintained tables of `options.catalogs`, keeping their counts in
+    /// `counts`.
+    pub fn start(
+        options: MaintenanceOptions,
+        sessions: Arc<dyn Sessions>,
+        counts: Arc<FileCounts>,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
+        let concurrency = options.concurrency.max(1);
+        let shared = Arc::new(Shared {
+            options,
+            sessions,
+            counts,
+            clock,
+            own: Arc::default(),
+            tables: Mutex::default(),
+            actions: Semaphore::new(concurrency),
+            counters: Counters::default(),
+            wake: Notify::new(),
+            rediscover: AtomicBool::new(false),
+            stopping: CancellationToken::new(),
+            cancel: CancellationToken::new(),
+        });
+        info!(
+            "table maintenance started for catalogs {:?}",
+            shared.options.catalogs
+        );
+        let task = tokio::spawn(run(Arc::clone(&shared)));
+        Arc::new(Self {
+            shared,
+            task: Mutex::new(Some(task)),
+        })
+    }
+
+    /// Stops looking at tables, waits up to the shutdown grace for running actions, then cancels
+    /// those still running: a cancelled action commits nothing and deletes the files it wrote.
+    pub async fn shutdown(&self) {
+        self.shared.stopping.cancel();
+        self.shared.wake.notify_one();
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    /// Cancels the running actions at once, as a server killed during them would leave them.
+    pub fn cancel_running(&self) {
+        self.shared.cancel.cancel();
+    }
+
+    /// Asks for an immediate listing of the catalogs and look at every table.
+    pub fn wake(&self) {
+        self.shared.rediscover.store(true, Ordering::Release);
+        for state in self.shared.lock().values_mut() {
+            state.next_check_ms = 0;
+        }
+        self.shared.wake.notify_one();
+    }
+
+    pub fn status(&self) -> ServiceStatus {
+        let tables = self.shared.lock();
+        let mut listed: Vec<TableStatus> = tables
+            .iter()
+            .map(|(name, state)| TableStatus {
+                table: name.join("."),
+                snapshot_id: state.last_seen,
+                running: state.running,
+                backlog: state.backlog.clone(),
+                next: state.next,
+                consecutive_failures: state.consecutive_failures,
+                last_error: state.last_error.clone(),
+            })
+            .collect();
+        listed.sort_by(|a, b| a.table.cmp(&b.table));
+        ServiceStatus {
+            enabled: true,
+            catalogs: self.shared.options.catalogs.clone(),
+            running: tables
+                .values()
+                .filter(|state| state.running.is_some())
+                .count(),
+            tables: listed,
+        }
+    }
+
+    pub fn counters(&self) -> &Counters {
+        &self.shared.counters
+    }
+}
+
+async fn run(shared: Arc<Shared>) {
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut next_discovery = 0i64;
+    loop {
+        if shared.stopping.is_cancelled() {
+            break;
+        }
+        let now = shared.now();
+        if now >= next_discovery || shared.rediscover.swap(false, Ordering::AcqRel) {
+            discover(&shared).await;
+            next_discovery = shared.now() + millis(DISCOVERY_INTERVAL);
+        }
+        let due: Vec<Vec<String>> = {
+            let mut tables = shared.lock();
+            tables
+                .iter_mut()
+                .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
+                .map(|(name, state)| {
+                    state.busy = true;
+                    name.clone()
+                })
+                .collect()
+        };
+        for name in due {
+            tasks.spawn(check(Arc::clone(&shared), name));
+        }
+        while tasks.try_join_next().is_some() {}
+        tokio::select! {
+            () = shared.stopping.cancelled() => break,
+            () = shared.wake.notified() => {}
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            () = tokio::time::sleep(TICK) => {}
+        }
+    }
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(shared.options.shutdown_grace, drain)
+        .await
+        .is_err()
+    {
+        shared.cancel.cancel();
+        while tasks.join_next().await.is_some() {}
+    }
+    info!("table maintenance stopped");
+}
+
+/// Lists the allowed catalogs for maintained tables, and forgets the tables no longer there.
+async fn discover(shared: &Shared) {
+    let ctx = match shared.session().await {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            warn!("table maintenance cannot open its session: {error}");
+            return;
+        }
+    };
+    let mut found = HashSet::new();
+    let mut listed = HashSet::new();
+    for catalog in &shared.options.catalogs {
+        match list_iceberg_tables(&ctx, catalog).await {
+            Ok(tables) => {
+                listed.insert(catalog.clone());
+                for table in tables {
+                    // A catalog that lists tables without their properties leaves the check to
+                    // the table's metadata.
+                    let maintained = table.properties.is_empty()
+                        || table.properties.iter().any(|(key, value)| {
+                            key == MAINTAINED_PROPERTY && value.trim().eq_ignore_ascii_case("true")
+                        });
+                    if maintained {
+                        found.insert(table.name);
+                    }
+                }
+            }
+            Err(error) => warn!("table maintenance cannot list catalog {catalog}: {error}"),
+        }
+    }
+    let mut tables = shared.lock();
+    tables.retain(|name, state| {
+        state.busy
+            || found.contains(name)
+            || name
+                .first()
+                .is_some_and(|catalog| !listed.contains(catalog))
+    });
+    for name in found {
+        tables.entry(name).or_insert_with(|| TableState {
+            idle_wait: FAST_CHECK,
+            ..TableState::default()
+        });
+    }
+}
+
+/// What a look at a table ended with.
+enum Outcome {
+    /// The table is gone or not maintained.
+    Gone,
+    /// Nothing to do; `changed` if others committed since the last look.
+    Idle {
+        changed: bool,
+    },
+    /// An action ran; look again soon.
+    Acted,
+    /// An action is due but all action slots are taken.
+    Waiting,
+    Conflict,
+    Failed(String),
+    Cancelled,
+}
+
+/// Looks at one table and runs its next action if one is due.
+async fn check(shared: Arc<Shared>, name: Vec<String>) {
+    shared.counters.checks.fetch_add(1, Ordering::Relaxed);
+    let outcome = look(&shared, &name).await;
+    let now = shared.now();
+    let mut tables = shared.lock();
+    if matches!(outcome, Outcome::Gone) {
+        tables.remove(&name);
+        return;
+    }
+    let Some(state) = tables.get_mut(&name) else {
+        return;
+    };
+    state.busy = false;
+    state.running = None;
+    let wait = match outcome {
+        Outcome::Gone => return,
+        Outcome::Idle { changed: true } => {
+            state.idle_wait = FAST_CHECK;
+            FAST_CHECK
+        }
+        Outcome::Idle { changed: false } => {
+            state.idle_wait = (state.idle_wait * 2).clamp(FAST_CHECK, IDLE_CHECK);
+            state.idle_wait
+        }
+        Outcome::Acted => {
+            state.consecutive_failures = 0;
+            state.last_error = None;
+            Duration::ZERO
+        }
+        Outcome::Waiting => TICK,
+        Outcome::Conflict => {
+            shared.counters.conflicts.fetch_add(1, Ordering::Relaxed);
+            CONFLICT_BACKOFF
+        }
+        Outcome::Failed(error) => {
+            shared.counters.failures.fetch_add(1, Ordering::Relaxed);
+            warn!("table maintenance of {} failed: {error}", name.join("."));
+            state.consecutive_failures += 1;
+            state.last_error = Some(error);
+            let doublings = state.consecutive_failures.saturating_sub(1).min(16);
+            (FAILURE_BACKOFF_MIN * 2u32.pow(doublings)).min(FAILURE_BACKOFF_MAX)
+        }
+        Outcome::Cancelled => {
+            shared.counters.cancelled.fetch_add(1, Ordering::Relaxed);
+            Duration::ZERO
+        }
+    };
+    state.next_check_ms = now + millis(wait);
+}
+
+async fn look(shared: &Shared, name: &[String]) -> Outcome {
+    let ctx = match shared.session().await {
+        Ok(ctx) => ctx,
+        Err(error) => return Outcome::Failed(error.to_string()),
+    };
+    let counts = match shared.counts.refresh(&ctx, name).await {
+        Ok(Some(counts)) if counts.maintained => counts,
+        Ok(_) => return Outcome::Gone,
+        Err(error) => return Outcome::Failed(error.to_string()),
+    };
+    let policy = Policy::for_table(&counts.properties);
+    let now = shared.now();
+    let (last_seen, last_runs) = {
+        let tables = shared.lock();
+        let Some(state) = tables.get(name) else {
+            return Outcome::Gone;
+        };
+        (state.last_seen, state.last_runs)
+    };
+    let changed = counts.snapshot_id != last_seen
+        && counts
+            .history()
+            .iter()
+            .take_while(|snapshot| Some(snapshot.id) != last_seen)
+            .any(|snapshot| !shared.own.contains(snapshot.id));
+    let planned = plan(&counts, &policy, now, &last_runs);
+    {
+        let mut tables = shared.lock();
+        if let Some(state) = tables.get_mut(name) {
+            state.last_seen = counts.snapshot_id;
+            state.counts = Some(Arc::clone(&counts));
+            state.backlog = Some(planned.backlog.clone());
+            state.next = planned.next().map(Action::kind);
+        }
+    }
+    let Some(action) = planned.actions.into_iter().next() else {
+        return Outcome::Idle { changed };
+    };
+    let Ok(_slot) = shared.actions.try_acquire() else {
+        return Outcome::Waiting;
+    };
+    if let Some(state) = shared.lock().get_mut(name) {
+        state.running = Some(action.kind());
+    }
+    let sql = match execute::statement(name, &action, &policy, counts.sorted) {
+        Ok(sql) => sql,
+        Err(error) => return Outcome::Failed(error.to_string()),
+    };
+    debug!("table maintenance of {}: {sql}", name.join("."));
+    let result = tokio::select! {
+        result = execute::run(&ctx, &sql) => result,
+        () = shared.cancel.cancelled() => return Outcome::Cancelled,
+    };
+    let finished = shared.now();
+    match result {
+        Ok(()) => {
+            let counters = &shared.counters;
+            let mut tables = shared.lock();
+            let state = tables.get_mut(name);
+            match &action {
+                Action::Compact { runs } => {
+                    counters.compactions.fetch_add(1, Ordering::Relaxed);
+                    let files: usize = runs.iter().map(|run| run.paths.len()).sum();
+                    let bytes: u64 = runs.iter().map(|run| run.bytes).sum();
+                    counters
+                        .compacted_files
+                        .fetch_add(files as u64, Ordering::Relaxed);
+                    counters.compacted_bytes.fetch_add(bytes, Ordering::Relaxed);
+                }
+                Action::RemoveDeletes { .. } => {
+                    counters.delete_rewrites.fetch_add(1, Ordering::Relaxed);
+                    if let Some(state) = state {
+                        state.last_runs.deletes_ms = Some(finished);
+                    }
+                }
+                Action::ExpireSnapshots { .. } => {
+                    counters.expiries.fetch_add(1, Ordering::Relaxed);
+                    if let Some(state) = state {
+                        state.last_runs.expire_ms = Some(finished);
+                    }
+                }
+                Action::ComputeStats => {
+                    counters.statistics.fetch_add(1, Ordering::Relaxed);
+                    if let Some(state) = state {
+                        state.last_runs.stats_ms = Some(finished);
+                    }
+                }
+            }
+            Outcome::Acted
+        }
+        Err(error) if execute::is_conflict(&error) => Outcome::Conflict,
+        Err(error) => {
+            // An expiry or a computation of statistics that fails is not tried again before its
+            // interval, so that it does not keep the table's other actions waiting.
+            if let Some(state) = shared.lock().get_mut(name) {
+                match action {
+                    Action::ExpireSnapshots { .. } => state.last_runs.expire_ms = Some(finished),
+                    Action::ComputeStats => state.last_runs.stats_ms = Some(finished),
+                    Action::RemoveDeletes { .. } => state.last_runs.deletes_ms = Some(finished),
+                    Action::Compact { .. } => {}
+                }
+            }
+            Outcome::Failed(error.to_string())
+        }
+    }
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
