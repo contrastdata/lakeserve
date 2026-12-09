@@ -227,7 +227,7 @@ impl<A: Append> Inner<A> {
         }
         let table = Arc::new(Table {
             uuid: key.uuid,
-            work: Arc::new(Work::new()),
+            work: Work::new(),
             pending: Mutex::new(Vec::new()),
             arrived: Notify::new(),
         });

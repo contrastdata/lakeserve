@@ -39,6 +39,16 @@ fn wait() {
 }
 
 #[test]
+fn a_query_outliving_its_work_releases_its_slot_identity() {
+    runtime().block_on(async {
+        let query = lakeserve_memory::Work::new().query();
+        let slots = std::sync::Arc::downgrade(query.slots());
+        Tracked::gated(async {}, query).await;
+        assert!(slots.upgrade().is_none());
+    });
+}
+
+#[test]
 fn work_nested_in_an_ungated_poll_counts_once() {
     runtime().block_on(async {
         let query = QueryMemory::new();

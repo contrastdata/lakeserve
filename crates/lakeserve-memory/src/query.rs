@@ -22,19 +22,18 @@ pub struct QueryMemory {
     held_when_cancelled: OnceLock<usize>,
     /// What the CPU slots know of the query: see [`slots`](crate::slots).
     slots: Arc<QuerySlots>,
-    /// Whether the query's end is the end of what the slots know of it, as it is unless the
-    /// query is one of long-lived [`Work`].
-    ends_slots: bool,
+    /// Keeps shared work registered until its last query has ended.
+    work: Option<Arc<Work>>,
 }
 
 impl Default for QueryMemory {
     fn default() -> Self {
-        Self::with_slots(Arc::new(QuerySlots::default()), true)
+        Self::with_slots(Arc::new(QuerySlots::default()), None)
     }
 }
 
 impl QueryMemory {
-    fn with_slots(slots: Arc<QuerySlots>, ends_slots: bool) -> Self {
+    fn with_slots(slots: Arc<QuerySlots>, work: Option<Arc<Work>>) -> Self {
         Self {
             allocated: MemoryTracker::default(),
             adopted: AtomicUsize::new(0),
@@ -42,14 +41,14 @@ impl QueryMemory {
             fetches: AtomicUsize::new(0),
             held_when_cancelled: OnceLock::new(),
             slots,
-            ends_slots,
+            work,
         }
     }
 }
 
 impl Drop for QueryMemory {
     fn drop(&mut self) {
-        if self.ends_slots {
+        if self.work.is_none() {
             slots::query_ended(&self.slots);
         }
     }
@@ -65,13 +64,16 @@ pub struct Work {
 }
 
 impl Work {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new() -> Arc<Self> {
+        Arc::default()
     }
 
     /// The memory of a new query of the work.
-    pub fn query(&self) -> Arc<QueryMemory> {
-        Arc::new(QueryMemory::with_slots(Arc::clone(&self.slots), false))
+    pub fn query(self: &Arc<Self>) -> Arc<QueryMemory> {
+        Arc::new(QueryMemory::with_slots(
+            Arc::clone(&self.slots),
+            Some(Arc::clone(self)),
+        ))
     }
 
     /// The time the work's queries ran on this node.
