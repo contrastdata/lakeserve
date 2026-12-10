@@ -4734,6 +4734,7 @@ dependencies = [
  "lakeserve-storage",
  "lakeserve-system-store",
  "lakeserve-telemetry",
+ "libc",
  "log",
  "object_store",
  "prost",

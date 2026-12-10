@@ -405,6 +405,10 @@ async fn serve(mut registration: Registration, worker: &Arc<Worker>, coordinator
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
+mod peer_read_bench;
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod block_read_tests {
     use lakeserve_mesh::proto::{OwnedRange, Peer};
     use lakeserve_storage::{BlockCacheConfig, BlockCacheDiskConfig, PeerRead, PeerReads};
