@@ -12,7 +12,7 @@ use datafusion::execution::cache::condition_cache::ConditionCache;
 use datafusion::execution::memory_pool::MemoryLimit;
 use lakeserve_catalog_glue::GlueCatalogFactory;
 use lakeserve_common::config::AppConfig;
-use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager, ask_latency_slice};
+use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager, ask_latency_slice_once};
 use lakeserve_common_datafusion::history::{CardinalityHistory, HistoryOptions};
 use lakeserve_common_datafusion::scan::{CreateParquetReaderFactory, ParquetReaderFactoryProvider};
 use lakeserve_common_datafusion::session::topology::ProcessResources;
@@ -57,7 +57,7 @@ pub(crate) struct Runtimes {
     operators: Runtime,
     mesh: Runtime,
     background: Runtime,
-    serving: Runtime,
+    serving: Option<Runtime>,
 }
 
 /// The threads that serve other workers' reads of the block cache. A read of held bytes copies a
@@ -67,21 +67,31 @@ const SERVING_THREADS: usize = 4;
 
 impl Runtimes {
     /// The runtimes, with `mesh_threads` threads for the mesh's connections: they never wait for
-    /// threads that query operators hold.
-    pub(crate) fn try_new(config: &AppConfig, mesh_threads: usize) -> Result<Self, Box<dyn Error>> {
+    /// threads that query operators hold. Only a worker, which serves peers' reads of its block
+    /// cache, has `serving` threads.
+    pub(crate) fn try_new(
+        config: &AppConfig,
+        mesh_threads: usize,
+        serving: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let slice = config.runtime.latency_slice_us;
         let mesh = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(mesh_threads.max(1))
             .thread_name("mesh")
             .enable_all()
-            .on_thread_start(move || ask_latency_slice(slice))
+            .on_thread_park(move || ask_latency_slice_once(slice))
             .build()?;
-        let serving = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(SERVING_THREADS)
-            .thread_name("peer-serve")
-            .enable_all()
-            .on_thread_start(move || ask_latency_slice(slice))
-            .build()?;
+        let serving = match serving {
+            true => Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(SERVING_THREADS)
+                    .thread_name("peer-serve")
+                    .enable_all()
+                    .on_thread_park(move || ask_latency_slice_once(slice))
+                    .build()?,
+            ),
+            false => None,
+        };
         let operators = tokio::runtime::Builder::new_multi_thread()
             .thread_stack_size(config.runtime.stack_size)
             .thread_name("operators")
@@ -110,9 +120,9 @@ impl Runtimes {
         self.mesh.handle()
     }
 
-    /// Where the block cache serves other workers' reads of its blocks.
-    pub(crate) fn serving(&self) -> &Handle {
-        self.serving.handle()
+    /// Where the block cache serves other workers' reads of its blocks, on a worker.
+    pub(crate) fn serving(&self) -> Option<&Handle> {
+        self.serving.as_ref().map(Runtime::handle)
     }
 
     /// Where queries that read much run, at a lower priority than short ones.

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 
 use tokio::runtime::{Handle, Runtime};
 
@@ -23,7 +23,7 @@ impl RuntimeManager {
             .thread_stack_size(config.stack_size)
             .thread_name("io")
             .enable_all()
-            .on_thread_start(move || ask_latency_slice(slice))
+            .on_thread_park(move || ask_latency_slice_once(slice))
             .build()
             .map_err(|e| CommonError::internal(e.to_string()))?;
         Ok(Self { primary, io })
@@ -70,7 +70,10 @@ impl RuntimeHandle {
 /// that thread's slice to end: threads that move data between nodes and the block cache, each
 /// briefly, then do not wait behind query threads for milliseconds. Earlier kernels keep their
 /// own slice. A failure is logged once.
+#[cfg(target_os = "linux")]
 pub fn ask_latency_slice(micros: u64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     static WARNED: AtomicBool = AtomicBool::new(false);
     if micros == 0 {
         return;
@@ -79,6 +82,22 @@ pub fn ask_latency_slice(micros: u64) {
         && !WARNED.swap(true, Ordering::Relaxed)
     {
         log::warn!("threads keep the kernel's time slice: {e}");
+    }
+}
+
+/// Elsewhere threads keep the system's scheduling.
+#[cfg(not(target_os = "linux"))]
+pub fn ask_latency_slice(_: u64) {}
+
+/// [`ask_latency_slice`] once per thread, for a runtime's `on_thread_park`: tokio runs that on its
+/// worker threads alone, whereas `on_thread_start` also runs on its blocking pool's, whose file
+/// writes and other long work should not preempt query threads.
+pub fn ask_latency_slice_once(micros: u64) {
+    thread_local! {
+        static ASKED: Cell<bool> = const { Cell::new(false) };
+    }
+    if !ASKED.replace(true) {
+        ask_latency_slice(micros);
     }
 }
 
@@ -123,17 +142,26 @@ fn set_slice(micros: u64) -> std::io::Result<()> {
     if nice == -1 && error.raw_os_error() != Some(0) {
         return Err(error);
     }
+    /// `SCHED_FLAG_RESET_ON_FORK` of `sched_setattr(2)`.
+    const RESET_ON_FORK: u64 = 0x01;
     // SAFETY: no memory-safety preconditions; 0 is the calling thread.
-    let policy = match unsafe { libc::sched_getscheduler(0) } {
+    let scheduler = unsafe { libc::sched_getscheduler(0) };
+    if scheduler == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let flags = match scheduler & libc::SCHED_RESET_ON_FORK {
+        0 => 0,
+        _ => RESET_ON_FORK,
+    };
+    let policy = match scheduler & !libc::SCHED_RESET_ON_FORK {
         // A slice is the fair classes' alone.
         policy @ (libc::SCHED_OTHER | libc::SCHED_BATCH) => policy as u32,
-        -1 => return Err(std::io::Error::last_os_error()),
         _ => return Ok(()),
     };
     let attr = SchedAttr {
         size: std::mem::size_of::<SchedAttr>() as u32,
         policy,
-        flags: 0,
+        flags,
         nice,
         priority: 0,
         runtime: micros.saturating_mul(1000),
@@ -147,11 +175,6 @@ fn set_slice(micros: u64) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn set_slice(_: u64) -> std::io::Result<()> {
-    Err(std::io::Error::other("time slices are only set on Linux"))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -170,21 +193,50 @@ mod tests {
             unsafe {
                 libc::setpriority(libc::PRIO_PROCESS, libc::syscall(libc::SYS_gettid) as _, 5)
             };
-            // Kernels before 6.12 keep their own slice.
             let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
             let mut version = release
                 .split(['.', '-'])
                 .map(|part| part.parse::<u32>().ok());
             let (major, minor) = (version.next().flatten(), version.next().flatten());
-            if (major.unwrap(), minor.unwrap()) >= (6, 12) {
-                set_slice(250).unwrap();
-                assert_eq!(current_slice(), Some(250_000));
-            } else {
-                let _ = set_slice(250);
+            match set_slice(250) {
+                // A sandbox may refuse the call (seccomp).
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => return,
+                result => result.unwrap(),
+            }
+            // Kernels before 6.12 keep their own slice; /proc shows it only where the kernel
+            // keeps scheduler statistics there.
+            if (major.unwrap(), minor.unwrap()) >= (6, 12)
+                && let Some(slice) = current_slice()
+            {
+                assert_eq!(slice, 250_000);
             }
             assert_eq!(nice(), 5);
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn a_runtime_s_workers_get_the_slice_and_its_blocking_threads_do_not() {
+        let Some(default) = current_slice() else {
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .on_thread_park(|| ask_latency_slice_once(250))
+            .build()
+            .unwrap();
+        let (worker, blocking) = runtime.block_on(async {
+            // Both workers park once they find nothing to run.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let worker = tokio::spawn(async { current_slice() }).await.unwrap();
+            let blocking = tokio::task::spawn_blocking(current_slice).await.unwrap();
+            (worker, blocking)
+        });
+        assert_eq!(blocking, Some(default));
+        if set_slice(250).is_ok() && current_slice() == Some(250_000) {
+            assert_eq!(worker, Some(250_000));
+        }
     }
 }
