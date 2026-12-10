@@ -20,12 +20,14 @@ use lakeserve_execution::memory_pool::{ServerMemoryPool, query_memory};
 use lakeserve_memory::Tracked;
 use lakeserve_mesh::proto::{
     BlockRead, EndQuery, ErrorMessage, RuntimeFilterPart, ShuffleRead, StartTask, WarmFiles,
+    WorkRelease,
 };
 use lakeserve_mesh::{
     Connection, ControlFrame, FrameKind, MeshCompression, MeshError, MeshResult, Mux, Registration,
     Secret, WorkerInfo, accept_connections, bind_listener, register,
 };
 use lakeserve_storage::BlockCache;
+use prost::Message;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
@@ -42,6 +44,7 @@ use crate::peers::Peers;
 use crate::runtime_filter::RuntimeFilterRegistry;
 use crate::shared_build::SharedBuildStore;
 use crate::shuffle::{ExchangeKey, ExchangeRegistry};
+use crate::steer::SteeredQueues;
 use crate::warm::warm;
 
 /// How long a worker waits before it registers again with a coordinator it lost or cannot reach.
@@ -88,6 +91,8 @@ struct Worker {
     grants: WorkerGrants,
     /// How busy the CPU is, which every coordinator's reports read.
     cpu: CpuWatch,
+    /// The queues of the steered scans that run here, which coordinators ask to give up pieces.
+    steered: Arc<SteeredQueues>,
 }
 
 /// A query on this worker.
@@ -185,6 +190,7 @@ pub async fn run_worker_until(
         shared: info.coordinators > 1,
         grants,
         cpu: CpuWatch::start(),
+        steered: Arc::default(),
     });
     // Coordinators share nothing but their workers: each places the work of its own queries.
     let coordinators = options.coordinators.iter().map(|coordinator| {
@@ -361,6 +367,34 @@ async fn serve(mut registration: Registration, worker: &Arc<Worker>, coordinator
                     Ok(end) => worker.end_query(&end.query_id),
                     Err(e) => log::warn!("ignoring the end of a query: {e}"),
                 }
+                continue;
+            }
+            (FrameKind::WorkRelease, Some(sender)) => {
+                // Deciding what to give up reads the queue: off this loop.
+                let (queues, coordinator) = (Arc::clone(&worker.steered), coordinator.to_string());
+                tokio::spawn(async move {
+                    let answered = match frame.decode_message::<WorkRelease>() {
+                        Ok(release) => {
+                            let released = queues.release(&coordinator, &release);
+                            let mut sender = sender;
+                            match sender.send(released.encode_to_vec().into()).await {
+                                Ok(()) => sender.finish().await,
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => {
+                            sender
+                                .fail(ErrorMessage {
+                                    message: e.to_string(),
+                                    ..Default::default()
+                                })
+                                .await
+                        }
+                    };
+                    if let Err(e) = answered {
+                        log::debug!("cannot answer a release: {e}");
+                    }
+                });
                 continue;
             }
             (FrameKind::WarmFiles, None) => {

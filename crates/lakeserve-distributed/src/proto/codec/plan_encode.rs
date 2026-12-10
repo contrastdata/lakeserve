@@ -356,6 +356,12 @@ impl RemoteExecutionCodec {
                             .collect::<Result<Vec<_>>>()?,
                         position_deletes: Self::try_encode_position_deletes(file_scan)?,
                         statistics_bounds: parquet_source.statistics_bounds(),
+                        steered: lakeserve_common_datafusion::scan::steered(file_scan).map(
+                            |steered| r#gen::SteeredScanTag {
+                                scan: steered.scan,
+                                task: steered.task,
+                            },
+                        ),
                     })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(

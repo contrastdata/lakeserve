@@ -291,12 +291,20 @@ impl RuntimeFilterBuilder {
         };
         // An atomic filter of the most keys takes up to twice their bits, rounded up to a power
         // of two.
+        // An owner of more partitions than an equal share holds more keys, in the same bytes of
+        // all owners' parts: its part gets its share of the bytes, rounded down to a power of two
+        // as any part is, so that the parts together stay within `max_bytes`.
+        let owned_share = match build.share {
+            share if share > 0.0 && share.is_finite() && !build.local => share,
+            _ => 1.0,
+        };
+        let owned_bytes = (max_bytes as f64 * owned_share) as usize;
         let max_keys = targets
             .iter()
             .map(|t| t.max_keys)
             .max()
             .unwrap_or(0)
-            .min(max_filter_keys(owners as usize, max_bytes))
+            .min(max_filter_keys(owners as usize, owned_bytes))
             .min(share.min(max_bytes) * 8 / (2 * BITS_PER_KEY));
         let metrics = ExecutionPlanMetricsSet::new();
         let measured = BuildMetrics::new(&metrics);
@@ -1399,7 +1407,7 @@ mod tests {
         // partition that nothing reads.
         let parts = filter.ready().unwrap();
         let hashes = [hash(7), hash(8), hash(7), hash(8)];
-        let kept = contains_by_owner(parts, &[0, 0, 1, 1], &hashes);
+        let kept = contains_by_owner(parts, None, &[0, 0, 1, 1], &hashes);
         assert_eq!(kept.iter().collect::<Vec<_>>(), [true, false, false, false]);
     }
 

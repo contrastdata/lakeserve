@@ -49,6 +49,7 @@ use crate::query::{Query, encode_policy, encode_role};
 use crate::runner::{JOIN_PRUNING, JoinPruningCounters};
 use crate::shared_build::SharedRows;
 use crate::stage_input::exchanged;
+use crate::steer::TaskSteering;
 use crate::task_times::TaskTimer;
 use crate::write_output::WriteOutput;
 
@@ -223,6 +224,8 @@ pub(crate) struct StageTask {
     /// The ranges of data files the task's stages read, with the workers that own them: the
     /// worker that runs the task reads those it does not own from their owners' caches.
     pub(crate) owned_ranges: Arc<[OwnedRange]>,
+    /// The steered scans of the task's stages, whose brokers live as long as the task.
+    pub(crate) steering: Vec<TaskSteering>,
 }
 
 impl StageTask {
@@ -249,6 +252,7 @@ impl StageTask {
             reads: Arc::new([]),
             expected: None,
             owned_ranges: Arc::new([]),
+            steering: vec![],
         }
     }
 
@@ -410,21 +414,39 @@ impl DisplayAs for GatherExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let splits: usize = self.tasks.iter().map(|t| t.splits).sum();
         let bytes: u64 = self.tasks.iter().map(|t| t.bytes).sum();
+        // The scans whose pieces move between the tasks as they run.
+        let mut steered: Vec<u32> = self
+            .tasks
+            .iter()
+            .flat_map(|t| t.steering.iter().map(|s| s.broker.scan()))
+            .collect();
+        steered.sort_unstable();
+        steered.dedup();
         match t {
-            DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
-                f,
-                "{}: query={}, mode={}, workers={}, splits={splits}, bytes={bytes}",
-                self.name(),
-                self.query.id,
-                self.mode.name(),
-                self.tasks.len(),
-            ),
+            DisplayFormatType::Default | DisplayFormatType::Verbose => {
+                write!(
+                    f,
+                    "{}: query={}, mode={}, workers={}, splits={splits}, bytes={bytes}",
+                    self.name(),
+                    self.query.id,
+                    self.mode.name(),
+                    self.tasks.len(),
+                )?;
+                if !steered.is_empty() {
+                    write!(f, ", steered={}", steered.len())?;
+                }
+                Ok(())
+            }
             DisplayFormatType::TreeRender => {
                 writeln!(f, "query={}", self.query.id)?;
                 writeln!(f, "mode={}", self.mode.name())?;
                 writeln!(f, "workers={}", self.tasks.len())?;
                 writeln!(f, "splits={splits}")?;
-                writeln!(f, "bytes={bytes}")
+                writeln!(f, "bytes={bytes}")?;
+                if !steered.is_empty() {
+                    writeln!(f, "steered={}", steered.len())?;
+                }
+                Ok(())
             }
         }
     }
@@ -533,6 +555,11 @@ impl ExecutionPlan for GatherExec {
         let Some(task) = self.tasks.get(partition) else {
             return internal_err!("{} has no partition {partition}", self.name());
         };
+        // The task will start once its stream is read: requests of the other tasks of its steered
+        // scans wait for it.
+        for steered in &task.steering {
+            steered.broker.expect(steered.task);
+        }
         let (worker, running) = task
             .placement
             .first(
@@ -552,6 +579,7 @@ impl ExecutionPlan for GatherExec {
             running: Some(running),
             timer: Some(timer),
             attempt: 0,
+            instances: vec![],
             receiver: None,
             decoder: BatchDecoder::new(self.schema()),
             emitted: false,
@@ -595,6 +623,9 @@ struct TaskStream {
     /// The task timed on `worker`.
     timer: Option<TaskTimer>,
     attempt: u32,
+    /// The run of each of the task's steered scans that its current attempt is, as their
+    /// brokers numbered it.
+    instances: Vec<u32>,
     receiver: Option<StreamReceiver>,
     decoder: BatchDecoder,
     emitted: bool,
@@ -677,6 +708,14 @@ impl TaskStream {
                 }
                 None => {
                     self.receiver = Some(receiver);
+                    // A task of a steered scan that failed did not read all it should have.
+                    let steering = self.tasks.get(self.index).map_or(&[][..], |t| &t.steering);
+                    for (steered, instance) in steering.iter().zip(&self.instances) {
+                        if let Err(e) = steered.broker.check() {
+                            return Some(Err(e));
+                        }
+                        steered.broker.ended(steered.task, *instance);
+                    }
                     if let Some(output) = self.write_output.take() {
                         match output.finish() {
                             Ok(stream) => self.published = Some(stream),
@@ -726,7 +765,7 @@ impl TaskStream {
         if let Some(grant) = self.query.policy.worker_grant {
             self.query.cluster.grant_sent(&self.worker, grant.id);
         }
-        let request = StartTask {
+        let mut request = StartTask {
             query_id: self.query.id.to_string(),
             plan: task.plan.to_vec(),
             attempt: self.attempt,
@@ -748,7 +787,31 @@ impl TaskStream {
                 .filter(|range| range.owner != self.worker)
                 .cloned()
                 .collect(),
+            steered: vec![],
         };
+        // What the task holds of its steered scans: as planned on its first run, and on a rerun,
+        // what its first run held when it was lost.
+        let mut instances = Vec::with_capacity(task.steering.len());
+        for steered in &task.steering {
+            let entry = steered
+                .broker
+                .start(steered.task, &self.worker)
+                .map_err(|e| MeshError::Protocol(e.to_string()))?;
+            instances.push(entry.instance);
+            match steered.producer {
+                Some(producer) => match request.producers.get_mut(producer) {
+                    Some(stage) => stage.steered.push(entry),
+                    None => {
+                        return Err(MeshError::Protocol(format!(
+                            "a steered scan of producer {producer}, of {}",
+                            request.producers.len()
+                        )));
+                    }
+                },
+                None => request.steered.push(entry),
+            }
+        }
+        self.instances = instances;
         mux.send(Frame::new(
             FrameKind::StartTask,
             receiver.id(),

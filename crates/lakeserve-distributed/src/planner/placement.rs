@@ -14,7 +14,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::ExecutionPlan;
-use lakeserve_common_datafusion::scan::{MAX_PLANNED_FILES, PlannedReads};
+use lakeserve_common_datafusion::scan::{MAX_PLANNED_FILES, PlannedReads, Steered};
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::{PlannedFile, PlannedRead};
@@ -238,11 +238,24 @@ impl StagePlanner<'_> {
     /// once, and each partition holds the bytes and pages of the row group it decodes, which no
     /// reservation counts, while the writers encode slower than the scan decodes: in more
     /// partitions than cores, a worker would hold far more than its memory budget.
+    #[cfg(test)]
     pub(super) fn with_splits(
         &self,
         stage: &Arc<dyn ExecutionPlan>,
         partitioned: &[PartitionedScan<'_>],
         assignment: Assignment,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.with_steered_splits(stage, partitioned, assignment, &BTreeMap::new())
+    }
+
+    /// As [`Self::with_splits`], with the scans of `steered` reading the pieces their
+    /// assignment holds as they are: [`Self::steer_leaf`] divided them already.
+    pub(super) fn with_steered_splits(
+        &self,
+        stage: &Arc<dyn ExecutionPlan>,
+        partitioned: &[PartitionedScan<'_>],
+        assignment: Assignment,
+        steered: &BTreeMap<usize, Steered>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let per_core = match writer_partitions(stage)? {
             Some(_) => 1,
@@ -270,6 +283,7 @@ impl StagePlanner<'_> {
                             false => FileGroup::new(vec![]),
                         })
                         .collect(),
+                    None if steered.contains_key(&id) => group_splits(mine, partitions),
                     None => group_splits(divide_splits(mine, partitions), partitions),
                 };
                 let config = FileScanConfigBuilder::from(scan.config.clone())

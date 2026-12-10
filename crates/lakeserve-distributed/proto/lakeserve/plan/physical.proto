@@ -651,6 +651,14 @@ message ParquetExecNode {
   // Whether the files' inexact column minimums and maximums bound their values (Iceberg's file
   // metrics), so that files are pruned by them when they are opened.
   bool statistics_bounds = 9;
+  // If the scan's files move between the workers that run its stage as they run it, which
+  // scan of the query it is and which of its tasks this one; every file of the scan is marked.
+  SteeredScanTag steered = 10;
+}
+
+message SteeredScanTag {
+  uint32 scan = 1;
+  uint32 task = 2;
 }
 
 // The position deletes that a scan of an Iceberg table's files applies as it opens them.

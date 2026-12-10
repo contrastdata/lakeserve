@@ -170,6 +170,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   unchanged. `lakeserve.optimizer.late_materialization_max_rows` (now 1000, was 100) caps the
   rows, and `lakeserve.optimizer.late_materialization_min_bytes` (16 MiB) the bytes a scan must
   save.
+- On a cluster, a worker that turns slow while a query runs no longer sets the end of its stages
+  alone. The file ranges of a stage's scans that no worker started move to workers that ran out
+  of their own (`lakeserve.distributed.dynamic_scans`, experimental, on by default), when the
+  slow worker's measured rate says the other would read them, cold, sooner than it would, net of
+  the work that adds to a busy cluster. And the partitions of an exchange are owned in proportion
+  to the workers' cores, memory and load when the stage starts
+  (`lakeserve.distributed.weighted_shuffle_ownership`). On clusters of four 16- and 8-vCPU
+  workers with a CPU hog switched on and off on one of them, long queries in concurrent mixes ran
+  13-26% faster on average; steady mixes and the TPC-H and ClickBench suites stayed within 2.4%,
+  and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A moved range is
+  read from the object store by a worker that does not cache it: under mixed concurrent load the
+  cluster read up to 8% more bytes from the store. Turn `dynamic_scans` off where store reads
+  cost more than tail latency.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
   their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
   `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only

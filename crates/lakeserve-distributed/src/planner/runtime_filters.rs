@@ -197,13 +197,16 @@ impl PlannedFilter {
     }
 
     /// The filter as worker `owner` of `owners` builds it, sending a partitioned join's parts to
-    /// the producers of the probe exchange.
+    /// the producers of the probe exchange; the owner holds `share` times an equal share of the
+    /// probe exchange's partitions, and so of a partitioned join's build keys.
     pub(super) fn build_message(
         &self,
         owner: usize,
         owners: usize,
+        share: f64,
         producers: &BTreeMap<u32, Vec<String>>,
     ) -> RuntimeFilterBuild {
+        let share = if self.local { 1.0 } else { share };
         // The producers of the exchanges it is forwarded to hold its parts too.
         let producers = match producers.get(&self.probe) {
             Some(probe) if !self.local => {
@@ -226,7 +229,8 @@ impl PlannedFilter {
             owners: owners as u32,
             stage: self.stage,
             join: self.join,
-            max_keys: self.max_keys as u64,
+            max_keys: (self.max_keys as f64 * share) as u64,
+            share,
             filter: self.filter,
             local: self.local,
             summarize: self.summarize,
@@ -250,6 +254,7 @@ impl PlannedFilter {
             scan_wait_ms: self.scan_wait_ms,
             scan_exchange: None,
             partitions: 0,
+            partition_owners: vec![],
             // Late, the filter spares the scans only the files and row groups its summaries rule
             // out, and until it arrives their test keeps every row it decodes: the writer tests
             // each row by its keys either way.
@@ -268,6 +273,7 @@ impl PlannedFilter {
             scan_wait_ms: self.forwarded_wait_ms,
             scan_exchange: Some(exchange),
             partitions: self.probe_partitions as u32,
+            partition_owners: vec![],
             // No writer applies the filter for these scans.
             apply_late: true,
         }

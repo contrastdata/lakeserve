@@ -14,7 +14,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use lakeserve_distributed::{
-    JOIN_PRUNING, MEMORY_ADMISSION, MemoryAdmissionCounters, Placements, REPEATED_PARTS,
+    JOIN_PRUNING, MEMORY_ADMISSION, MemoryAdmissionCounters, Placements, REPEATED_PARTS, STEERING,
     WAIT_BUCKETS,
 };
 use lakeserve_execution::admission::Admission;
@@ -332,6 +332,71 @@ impl Metrics {
         }
         let pruning = &JOIN_PRUNING;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let steering = &STEERING;
+        for (name, help, value) in [
+            (
+                "lakeserve_steered_scans_total",
+                "Scans planned so that their pieces move between the workers that run them.",
+                load(&steering.scans),
+            ),
+            (
+                "lakeserve_steered_requests_total",
+                "Requests for more pieces that this process's workers sent their coordinators.",
+                load(&steering.requests),
+            ),
+            (
+                "lakeserve_steered_reports_total",
+                "Progress that this process's workers told their coordinators unasked.",
+                load(&steering.reports),
+            ),
+            (
+                "lakeserve_steered_granted_pieces_total",
+                "Pieces that this coordinator granted to workers that asked for more.",
+                load(&steering.granted_pieces),
+            ),
+            (
+                "lakeserve_steered_home_pieces_total",
+                "Granted pieces that the coordinator held back for the worker that asked.",
+                load(&steering.home_pieces),
+            ),
+            (
+                "lakeserve_steered_remote_pieces_total",
+                "Granted pieces that the coordinator held back for another worker.",
+                load(&steering.remote_pieces),
+            ),
+            (
+                "lakeserve_steered_stolen_pieces_total",
+                "Granted pieces that another worker gave up from its queue.",
+                load(&steering.stolen_pieces),
+            ),
+            (
+                "lakeserve_steered_moved_bytes_total",
+                "Bytes of granted pieces that a worker other than their own read.",
+                load(&steering.moved_bytes),
+            ),
+            (
+                "lakeserve_steered_releases_total",
+                "Asks to a worker to give up unstarted pieces for another.",
+                load(&steering.releases),
+            ),
+            (
+                "lakeserve_steered_releases_empty_total",
+                "Asks to give up pieces that a worker answered with none.",
+                load(&steering.releases_empty),
+            ),
+            (
+                "lakeserve_steered_releases_skipped_total",
+                "Asks to give up pieces that the coordinator did not send, as none could pass.",
+                load(&steering.releases_skipped),
+            ),
+            (
+                "lakeserve_steered_released_pieces_total",
+                "Pieces that this process's workers gave up for others.",
+                load(&steering.released_pieces),
+            ),
+        ] {
+            write_metric(out, "counter", name, help, value);
+        }
         let repeated = &REPEATED_PARTS;
         for (name, help, value) in [
             (

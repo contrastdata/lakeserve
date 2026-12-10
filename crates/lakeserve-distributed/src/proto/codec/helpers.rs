@@ -114,9 +114,17 @@ impl RemoteExecutionCodec {
     pub(super) fn try_encode_position_deletes(
         file_scan: &FileScanConfig,
     ) -> Result<Option<r#gen::IcebergPositionDeletes>> {
+        Self::try_encode_files_position_deletes(
+            file_scan.file_groups.iter().flat_map(FileGroup::iter),
+        )
+    }
+
+    /// The position deletes of `scanned`, files of one Iceberg table, by their position.
+    pub(crate) fn try_encode_files_position_deletes<'a>(
+        scanned: impl Iterator<Item = &'a datafusion::datasource::listing::PartitionedFile>,
+    ) -> Result<Option<r#gen::IcebergPositionDeletes>> {
         let mut table_url = None;
         let mut files = vec![];
-        let scanned = file_scan.file_groups.iter().flat_map(FileGroup::iter);
         for (index, file) in scanned.enumerate() {
             let Some(deletes) = PositionDeletes::of(file) else {
                 continue;
@@ -132,7 +140,7 @@ impl RemoteExecutionCodec {
     }
 
     /// `file_groups` with `position_deletes` attached to the files they belong to.
-    pub(super) fn try_decode_position_deletes(
+    pub(crate) fn try_decode_position_deletes(
         ctx: &TaskContext,
         file_groups: Vec<FileGroup>,
         position_deletes: r#gen::IcebergPositionDeletes,

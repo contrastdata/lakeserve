@@ -245,13 +245,32 @@ fn prefetch<T>(value: &T) {
 }
 
 /// Whether the keys of each row may be in the filter of the worker that owns the row's exchange
-/// partition, `owners[partition_ids[row] % owners.len()]`, given the rows' key `hashes`.
+/// partition, given the rows' key `hashes`: `owners[owner_of[partition]]`, or with no `owner_of`,
+/// `owners[partition % owners.len()]`. `owner_of` holds every partition of `partition_ids`.
 pub(crate) fn contains_by_owner(
     owners: &[Bloom],
+    owner_of: Option<&[u32]>,
     partition_ids: &[u32],
     hashes: &[u64],
 ) -> BooleanBuffer {
-    let owner = |row: usize| &owners[partition_ids[row] as usize % owners.len()];
+    match owner_of {
+        Some(owner_of) => contains_by(owners, partition_ids, hashes, |partition| {
+            owner_of[partition as usize] as usize
+        }),
+        None => contains_by(owners, partition_ids, hashes, |partition| {
+            partition as usize % owners.len()
+        }),
+    }
+}
+
+/// [`contains_by_owner`], with the owner of each partition by `owner_of`.
+fn contains_by(
+    owners: &[Bloom],
+    partition_ids: &[u32],
+    hashes: &[u64],
+    owner_of: impl Fn(u32) -> usize,
+) -> BooleanBuffer {
+    let owner = |row: usize| &owners[owner_of(partition_ids[row])];
     // The rows of one batch reach every owner's filter, which together decide whether checks miss
     // the caches.
     if owners.iter().map(Bloom::bytes).sum::<usize>() <= PREFETCH_ABOVE_BYTES {
@@ -438,7 +457,7 @@ mod tests {
             for (row, hash) in hashes.iter().enumerate().step_by(2) {
                 blooms[partition_ids[row] as usize % owners].insert(*hash);
             }
-            let kept = contains_by_owner(&blooms, &partition_ids, &hashes);
+            let kept = contains_by_owner(&blooms, None, &partition_ids, &hashes);
             for (row, hash) in hashes.iter().enumerate() {
                 let owner = &blooms[partition_ids[row] as usize % owners];
                 assert_eq!(kept.value(row), owner.contains(*hash));
@@ -492,6 +511,33 @@ mod tests {
         assert_eq!(
             Bloom::for_keys(usize::MAX).words.len(),
             1 << (MAX_BITS_LOG2 - 6)
+        );
+    }
+
+    #[test]
+    fn owners_of_unequal_shares_hold_their_parts_within_what_a_producer_holds() {
+        let max_bytes = 64 << 20;
+        // Each owner's part gets its share of the bytes, as a build sizes it: the parts together
+        // stay within `max_bytes` however the shares round.
+        for shares in [
+            &[1.5, 1.5, 0.5, 0.5][..],
+            &[2.4, 0.3, 0.3],
+            &[3.25, 0.25, 0.25, 0.25],
+            &[1.0, 1.0, 1.0],
+        ] {
+            let owners = shares.len();
+            let bytes: usize = shares
+                .iter()
+                .map(|share| {
+                    let owned = (max_bytes as f64 * share) as usize;
+                    Bloom::for_keys(max_filter_keys(owners, owned)).bytes()
+                })
+                .sum();
+            assert!(bytes <= max_bytes, "{shares:?}: {bytes} bytes");
+        }
+        // A larger share holds more keys.
+        assert!(
+            max_filter_keys(4, (max_bytes as f64 * 3.25) as usize) > max_filter_keys(4, max_bytes)
         );
     }
 

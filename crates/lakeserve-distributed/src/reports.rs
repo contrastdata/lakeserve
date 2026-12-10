@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::PhysicalExpr;
@@ -49,28 +50,7 @@ pub(crate) fn file_tables(plan: &Arc<dyn ExecutionPlan>, reuse: bool) -> Vec<Fil
             && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
         {
             for file in config.file_groups.iter().flat_map(FileGroup::iter) {
-                let table = file.extensions.get::<ScanTable>();
-                if reuse || table.is_some() {
-                    tables.push(FileTable {
-                        location: file.object_meta.location.to_string(),
-                        store: config.object_store_url.as_str().to_string(),
-                        e_tag: if reuse {
-                            file.object_meta.e_tag.clone()
-                        } else {
-                            None
-                        },
-                        version: if reuse {
-                            file.object_meta.version.clone()
-                        } else {
-                            None
-                        },
-                        table: table.map(|table| TableVersion {
-                            table: table.table.to_string(),
-                            snapshot: table.snapshot,
-                            rows: table.rows,
-                        }),
-                    });
-                }
+                tables.extend(file_table(config.object_store_url.as_str(), file, reuse));
             }
         }
         Ok(TreeNodeRecursion::Continue)
@@ -88,6 +68,45 @@ pub(crate) fn file_tables(plan: &Arc<dyn ExecutionPlan>, reuse: bool) -> Vec<Fil
                 .then(|| first.clone())
         })
         .collect()
+}
+
+/// The table version of `file`, read through the object store `store`, which the worker that
+/// reads it attaches to it (see [`attach_file_table`]): if it has one, or if `reuse` keys what is
+/// computed of it by its identity.
+pub(crate) fn file_table(store: &str, file: &PartitionedFile, reuse: bool) -> Option<FileTable> {
+    let table = file.extensions.get::<ScanTable>();
+    (reuse || table.is_some()).then(|| FileTable {
+        location: file.object_meta.location.to_string(),
+        store: store.to_string(),
+        e_tag: if reuse {
+            file.object_meta.e_tag.clone()
+        } else {
+            None
+        },
+        version: if reuse {
+            file.object_meta.version.clone()
+        } else {
+            None
+        },
+        table: table.map(|table| TableVersion {
+            table: table.table.to_string(),
+            snapshot: table.snapshot,
+            rows: table.rows,
+        }),
+    })
+}
+
+/// Attaches to `file` the table version that `entry`, its [`file_table`], names.
+pub(crate) fn attach_file_table(file: &mut PartitionedFile, entry: &FileTable) {
+    if let Some(table) = &entry.table {
+        file.extensions.insert(ScanTable {
+            table: Arc::from(table.table.as_str()),
+            snapshot: table.snapshot,
+            rows: table.rows,
+        });
+    }
+    file.object_meta.e_tag.clone_from(&entry.e_tag);
+    file.object_meta.version.clone_from(&entry.version);
 }
 
 /// `plan` with the table version of each of its scans' files that `tables` names attached to it.
@@ -119,15 +138,7 @@ pub(crate) fn attach_file_tables(
                     config.object_store_url.as_str(),
                     file.object_meta.location.as_ref(),
                 )) {
-                    if let Some(table) = &entry.table {
-                        file.extensions.insert(ScanTable {
-                            table: Arc::from(table.table.as_str()),
-                            snapshot: table.snapshot,
-                            rows: table.rows,
-                        });
-                    }
-                    file.object_meta.e_tag.clone_from(&entry.e_tag);
-                    file.object_meta.version.clone_from(&entry.version);
+                    attach_file_table(file, entry);
                     attached = true;
                 }
             }

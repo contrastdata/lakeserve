@@ -16,6 +16,7 @@ mod load;
 mod locality;
 mod options;
 mod orderings;
+mod ownership;
 mod partitioned_union;
 mod parts;
 mod peer_blocks;
@@ -36,6 +37,7 @@ mod shedding;
 mod shuffle;
 mod spilling;
 mod stage_input;
+mod steer;
 mod task_times;
 #[cfg(test)]
 pub(crate) mod test;
@@ -53,4 +55,5 @@ pub use runner::{
     MEMORY_ADMISSION, MemoryAdmissionCounters, REPEATED_PARTS, RepeatedPartsCounters, WAIT_BUCKETS,
     WaitHistogram,
 };
+pub use steer::{STEERING, SteeringCounters};
 pub use worker::{WorkerOptions, run_worker, run_worker_until};

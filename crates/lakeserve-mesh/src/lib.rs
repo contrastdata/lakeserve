@@ -25,7 +25,8 @@ pub use connection::{Connection, Secret, accept_connections};
 pub use error::{MeshError, MeshResult};
 pub use frame::{Frame, FrameKind};
 pub use membership::{
-    Coordinator, Membership, Registration, ReportSink, RoutingReport, WorkerInfo, register,
+    Coordinator, Membership, Registration, ReportSink, RequestSink, RoutingReport, WorkerInfo,
+    register,
 };
 pub use runtime::bind_listener;
 pub use stream::{ControlFrame, Mux, StreamReceiver, StreamSender};

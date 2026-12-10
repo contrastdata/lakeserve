@@ -36,12 +36,14 @@ use super::{Reason, StagePlanner, WhyNot};
 use crate::codec::StageCodec;
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
 use crate::locality::RangeRead;
+use crate::ownership::Ownership;
 use crate::proto::{
     RemoteExecutionCodec, encode_remote_physical_expr, encode_remote_physical_plan,
 };
 use crate::reports::{UNKNOWN_REDUCTION, history_read};
 use crate::shared_build::{SharedRows, with_shared_references};
 use crate::stage_input::{StageInputExec, exchanged};
+use crate::steer::TaskSteering;
 
 /// How a subtree runs on the workers, so that the union of their outputs is its output.
 pub(super) enum StagePlan<'a> {
@@ -76,13 +78,16 @@ struct Producers {
     by_worker: Vec<Vec<ShuffleStage>>,
     /// The shared builds those stages read.
     builds_by_worker: Vec<Vec<Arc<SharedRows>>>,
+    /// The steered scans of those stages, by the stage of each.
+    steering_by_worker: Vec<Vec<TaskSteering>>,
     /// The workers that produce each exchange.
     by_exchange: BTreeMap<u32, Vec<usize>>,
     /// What the stages each worker runs read of file ranges.
     reads_by_worker: Vec<Vec<RangeRead>>,
     /// The ranges those stages read that other workers own, with their owners.
     owned_by_worker: Vec<Vec<OwnedRange>>,
-    partition_counts: BTreeMap<u32, usize>,
+    /// The owners of each exchange's partitions.
+    ownerships: BTreeMap<u32, Ownership>,
 }
 
 impl Producers {
@@ -91,10 +96,11 @@ impl Producers {
         Self {
             by_worker: vec![vec![]; workers],
             builds_by_worker: vec![vec![]; workers],
+            steering_by_worker: vec![vec![]; workers],
             by_exchange: BTreeMap::new(),
             reads_by_worker: vec![vec![]; workers],
             owned_by_worker: vec![vec![]; workers],
-            partition_counts: BTreeMap::new(),
+            ownerships: BTreeMap::new(),
         }
     }
 }
@@ -125,17 +131,40 @@ impl StagePlanner<'_> {
                 .map(|assignment| (assignment, None))
                 .collect::<Vec<_>>(),
         };
-        for (assignment, writers) in assignments {
-            let planned_files = planned_files(assignment.files(&urls));
-            let reads = assignment.reads();
-            let expected = assignment.expected;
-            let (splits, bytes) = (assignment.split_count(), assignment.bytes());
+        // What planning read of each task's files, its size and its estimate, before steering
+        // holds back a tail of them, which may come back to the task.
+        let sized: Vec<_> = assignments
+            .iter()
+            .map(|(assignment, _)| Sized {
+                planned_files: planned_files(assignment.files(&urls)),
+                expected: assignment.expected,
+                splits: assignment.split_count(),
+                bytes: assignment.bytes(),
+            })
+            .collect();
+        let (mut assignments, writers): (Vec<_>, Vec<_>) = assignments.into_iter().unzip();
+        let steering = self.steer_leaf(plan, partitioned, &mut assignments)?;
+        let steered = steering.marks.into_iter().zip(steering.tasks);
+        for (((assignment, writers), sized), (marks, steering)) in
+            assignments.into_iter().zip(writers).zip(sized).zip(steered)
+        {
+            let Sized {
+                planned_files,
+                expected,
+                splits,
+                bytes,
+            } = sized;
             let placement = Placement::Fixed {
                 worker: self.workers[assignment.worker].id.clone(),
+                // A rerun reads what the task held when its worker was lost, as the coordinator's
+                // ledger of its steered scans holds it.
                 fallbacks: self.worker_ids(&assignment.fallbacks),
             };
             let worker = assignment.worker;
-            let stage = self.with_splits(plan, partitioned, assignment)?;
+            // The ranges the task reads from the start; those of its tail are recorded as read by
+            // the worker that is given them.
+            let reads = assignment.reads();
+            let stage = self.with_steered_splits(plan, partitioned, assignment, &marks)?;
             let owned_ranges = self.owned_ranges(&stage, Some(worker));
             let stage = match writers {
                 Some(writers) => resize_leaf_writer(stage, writers)?,
@@ -158,6 +187,7 @@ impl StagePlanner<'_> {
                 reads,
                 expected,
                 owned_ranges: owned_ranges.into(),
+                steering,
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
             });
         }
@@ -223,8 +253,9 @@ impl StagePlanner<'_> {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let owners = self.workers.len();
         let mut producers = Producers::for_workers(owners);
+        let ownership = self.ownership(partitions, writer_partitions(plan)?.is_some());
         let mut filters = runtime_filters(plan, inputs, 0, self.scan_filters(), &self.estimates)?;
-        if !self.collect_producers(inputs, partitions, &mut producers, &mut filters)? {
+        if !self.collect_producers(inputs, &ownership, &mut producers, &mut filters)? {
             return Ok(None);
         }
         if !self.options.enable_runtime_filters {
@@ -233,10 +264,11 @@ impl StagePlanner<'_> {
         let Producers {
             by_worker,
             builds_by_worker,
+            steering_by_worker,
             by_exchange,
             reads_by_worker,
             owned_by_worker,
-            partition_counts,
+            ownerships,
         } = producers;
         let max_bytes = self.options.runtime_filter_max_size;
         size_filters(
@@ -262,20 +294,20 @@ impl StagePlanner<'_> {
         }
         let read = Read {
             producers: &producer_ids,
-            partition_counts: &partition_counts,
+            ownerships: &ownerships,
             fingerprints: &fingerprints,
             filters: if self.reuse.is_some() { &filters } else { &[] },
             histories: &histories,
         };
         let mut tasks = vec![];
-        for (index, (((stages, mut builds), reads), mut owned)) in by_worker
+        let workers = by_worker
             .into_iter()
             .zip(builds_by_worker)
             .zip(reads_by_worker)
             .zip(owned_by_worker)
-            .enumerate()
-        {
-            let stage = gather.on_worker(self.bind_stage_inputs(plan, inputs, index, partitions)?);
+            .zip(steering_by_worker);
+        for (index, ((((stages, mut builds), reads), mut owned), steering)) in workers.enumerate() {
+            let stage = gather.on_worker(self.bind_stage_inputs(plan, inputs, index, &ownership)?);
             owned.extend(self.owned_ranges(&stage, Some(index)));
             // The table versions of the stage's own scans, as a build side's, for what it
             // observes; not their identities, which reuse would read (see `file_tables`).
@@ -298,7 +330,7 @@ impl StagePlanner<'_> {
                 owners,
                 &by_exchange,
                 &producer_ids,
-                &partition_counts,
+                &ownerships,
             );
             // Rows streamed through an exchange cannot be read again: no task of a query with
             // exchanges reruns on its own.
@@ -309,7 +341,7 @@ impl StagePlanner<'_> {
             tasks.push(StageTask {
                 producers: stages,
                 shared_builds: builds,
-                inputs: read.inputs(index, owners),
+                inputs: read.inputs(index),
                 observe: self.observes(&file_tables, true),
                 file_tables,
                 filter_builds,
@@ -317,6 +349,7 @@ impl StagePlanner<'_> {
                 routing_builds: encoded.routing_builds,
                 reads: reads.into(),
                 owned_ranges: owned.into(),
+                steering,
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
             });
         }
@@ -355,12 +388,13 @@ impl StagePlanner<'_> {
     fn collect_producers(
         &self,
         inputs: &[PlannedExchange<'_>],
-        partitions: usize,
+        ownership: &Ownership,
         producers: &mut Producers,
         filters: &mut Vec<PlannedFilter>,
     ) -> Result<bool> {
+        let partitions = ownership.partitions();
         for exchange in inputs {
-            producers.partition_counts.insert(exchange.id, partitions);
+            producers.ownerships.insert(exchange.id, ownership.clone());
             let Some(hash_exprs) = exchange
                 .hash_exprs
                 .iter()
@@ -385,7 +419,7 @@ impl StagePlanner<'_> {
             {
                 // A partitioned join's filter needs a part from every worker, which only a worker
                 // that owns a partition of the exchange builds.
-                if !filter.local && partitions < self.workers.len() {
+                if !filter.local && !ownership.every_owner(self.workers.len()) {
                     filter.not_in_scans();
                     continue;
                 }
@@ -459,6 +493,7 @@ impl StagePlanner<'_> {
                 worker,
                 plan,
                 reads,
+                steering,
             } in self.producer_plans(&exchange.input)?
             {
                 producers.reads_by_worker[worker].extend(reads.iter().cloned());
@@ -475,12 +510,20 @@ impl StagePlanner<'_> {
                         builds.push(build);
                     }
                 }
+                let producer = producers.by_worker[worker].len();
+                producers.steering_by_worker[worker].extend(steering.into_iter().map(|steered| {
+                    TaskSteering {
+                        producer: Some(producer),
+                        ..steered
+                    }
+                }));
                 producers.by_worker[worker].push(ShuffleStage {
                     exchange: exchange.id,
                     plan: encoded.plan,
                     routing_builds: encoded.routing_builds,
                     hash_exprs: hash_exprs.clone(),
                     partition_count: partitions as u32,
+                    steered: vec![],
                     observe: self.observes(
                         &file_tables,
                         matches!(exchange.input, StagePlan::Intermediate { .. }),
@@ -512,7 +555,8 @@ impl StagePlanner<'_> {
                     scans,
                     &self.estimates,
                 )?);
-                if !self.collect_producers(inputs, *input_partitions, producers, filters)? {
+                let owners = self.ownership(*input_partitions, writer_partitions(plan)?.is_some());
+                if !self.collect_producers(inputs, &owners, producers, filters)? {
                     return Ok(false);
                 }
             }
@@ -614,35 +658,46 @@ impl StagePlanner<'_> {
         false
     }
 
-    /// The plan each worker runs of a stage that feeds an exchange, and the file ranges it reads.
+    /// The plan each worker runs of a stage that feeds an exchange, the file ranges it reads and
+    /// its steered scans.
     fn producer_plans(&self, stage: &StagePlan<'_>) -> Result<Vec<ProducerPlan>> {
         match stage {
-            StagePlan::Leaf { plan, partitioned } => self
-                .place_leaf(partitioned, writer_partitions(plan)?.is_some())
-                .into_iter()
-                .map(|a| {
-                    let reads = a.reads();
-                    Ok(ProducerPlan {
-                        worker: a.worker,
-                        plan: self.with_splits(plan, partitioned, a)?,
-                        reads,
+            StagePlan::Leaf { plan, partitioned } => {
+                let mut assignments =
+                    self.place_leaf(partitioned, writer_partitions(plan)?.is_some());
+                let steering = self.steer_leaf(plan, partitioned, &mut assignments)?;
+                assignments
+                    .into_iter()
+                    .zip(steering.marks.into_iter().zip(steering.tasks))
+                    .map(|(a, (marks, steering))| {
+                        let (worker, reads) = (a.worker, a.reads());
+                        Ok(ProducerPlan {
+                            worker,
+                            plan: self.with_steered_splits(plan, partitioned, a, &marks)?,
+                            reads,
+                            steering,
+                        })
                     })
-                })
-                .collect(),
+                    .collect()
+            }
             StagePlan::Intermediate {
                 plan,
                 inputs,
                 partitions,
-            } => (0..self.workers.len())
-                .map(|w| {
-                    let plan = self.bind_stage_inputs(plan, inputs, w, *partitions)?;
-                    Ok(ProducerPlan {
-                        worker: w,
-                        plan,
-                        reads: Arc::from([]),
+            } => {
+                let ownership = self.ownership(*partitions, writer_partitions(plan)?.is_some());
+                (0..self.workers.len())
+                    .map(|w| {
+                        let plan = self.bind_stage_inputs(plan, inputs, w, &ownership)?;
+                        Ok(ProducerPlan {
+                            worker: w,
+                            plan,
+                            reads: Arc::from([]),
+                            steering: vec![],
+                        })
                     })
-                })
-                .collect(),
+                    .collect()
+            }
         }
     }
 
@@ -653,9 +708,9 @@ impl StagePlanner<'_> {
         plan: &Arc<dyn ExecutionPlan>,
         inputs: &[PlannedExchange<'_>],
         index: usize,
-        partitions: usize,
+        ownership: &Ownership,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let owned = owned_partitions(index, partitions, self.workers.len()).len();
+        let owned = ownership.owned(index).len();
         Arc::clone(plan)
             .transform_up(|node| {
                 let Some(exchange) = inputs.iter().find(|x| x.node == node_id(&node)) else {
@@ -789,51 +844,56 @@ fn scanned_tables(plan: &Arc<dyn ExecutionPlan>, id: u64) -> impl Iterator<Item 
 }
 
 /// The runtime filters worker `index` of `owners` builds, and those its producers apply;
-/// `producers` and `producer_ids` are the workers that produce each exchange, `partition_counts`
-/// the partitions of each.
+/// `producers` and `producer_ids` are the workers that produce each exchange, `ownerships` the
+/// owners of the partitions of each.
 fn task_filters(
     filters: &[PlannedFilter],
     index: usize,
     owners: usize,
     producers: &BTreeMap<u32, Vec<usize>>,
     producer_ids: &BTreeMap<u32, Vec<String>>,
-    partition_counts: &BTreeMap<u32, usize>,
+    ownerships: &BTreeMap<u32, Ownership>,
 ) -> (Vec<RuntimeFilterBuild>, Vec<RuntimeFilterUse>) {
+    let ownership = |exchange: &u32| ownerships.get(exchange);
     let builds = filters
         .iter()
-        .map(|filter| filter.build_message(index, owners, producer_ids))
+        .map(|filter| {
+            let share = ownership(&filter.probe).map_or(1.0, |o| o.relative_share(index));
+            filter.build_message(index, owners, share, producer_ids)
+        })
         .collect();
     let produces = |exchange: &u32| producers.get(exchange).is_some_and(|w| w.contains(&index));
-    // A partitioned join's filter needs every worker's part: only an exchange of at least a
-    // partition per worker has them all.
+    // The join's stage reads the probe exchange's partitions: a worker that owns none runs no
+    // partition of the join, which builds no part of its filter. A collected join's filter is
+    // this worker's own; a partitioned join's needs every worker's part.
     let builds_here = |filter: &PlannedFilter| {
-        let partitions = partition_counts.get(&filter.probe).copied().unwrap_or(0);
-        match filter.local {
-            true => index < partitions,
-            false => partitions >= owners,
-        }
+        ownership(&filter.probe).is_some_and(|ownership| match filter.local {
+            true => !ownership.owned(index).is_empty(),
+            false => ownership.every_owner(owners),
+        })
+    };
+    // A partitioned join's part holds the keys of its owner's partitions.
+    let owners_of = |filter: &PlannedFilter| match filter.local {
+        true => vec![],
+        false => ownership(&filter.probe).map_or(vec![], Ownership::message),
     };
     let forwarded = filters.iter().flat_map(|filter| {
         filter
             .forwarded
             .iter()
             .filter(|exchange| produces(exchange) && builds_here(filter))
-            .map(|&exchange| filter.forwarded_use_message(owners, exchange))
+            .map(|&exchange| RuntimeFilterUse {
+                partition_owners: owners_of(filter),
+                ..filter.forwarded_use_message(owners, exchange)
+            })
     });
     let uses = filters
         .iter()
         .filter(|filter| produces(&filter.probe))
         .map(|filter| {
             let mut used = filter.use_message(owners);
-            // The join's stage reads the probe exchange's partitions: a worker that owns none
-            // runs no partition of the join, which builds no part of its filter. A collected
-            // join's filter is this worker's own; a partitioned join's needs every worker's part.
-            let partitions = partition_counts.get(&filter.probe).copied().unwrap_or(0);
-            let builds_here = match filter.local {
-                true => index < partitions,
-                false => partitions >= owners,
-            };
-            if !builds_here {
+            used.partition_owners = owners_of(filter);
+            if !builds_here(filter) {
                 used.scan_filter = None;
                 used.scan_wait_ms = 0;
             }
@@ -848,7 +908,8 @@ fn task_filters(
 struct Read<'a> {
     /// The workers that produce each exchange.
     producers: &'a BTreeMap<u32, Vec<String>>,
-    partition_counts: &'a BTreeMap<u32, usize>,
+    /// The owners of each exchange's partitions.
+    ownerships: &'a BTreeMap<u32, Ownership>,
     /// The fingerprint of the rows of each exchange that has one, and whether they are the
     /// states of an aggregation.
     fingerprints: &'a BTreeMap<u32, (Fingerprint, bool)>,
@@ -862,7 +923,7 @@ struct Read<'a> {
 impl Read<'_> {
     /// What `worker` of `workers` reads of each exchange: the partitions it owns, from every
     /// producer.
-    fn inputs(&self, worker: usize, workers: usize) -> Vec<ShuffleInput> {
+    fn inputs(&self, worker: usize) -> Vec<ShuffleInput> {
         let input = |(&exchange, producers): (&u32, &Vec<String>)| {
             let fingerprint = self.fingerprints.get(&exchange);
             // Rows its producers' scans filtered by a forwarded filter are told apart as well.
@@ -872,9 +933,9 @@ impl Read<'_> {
                 .filter(|filter| filter.probe == exchange || filter.forwarded.contains(&exchange));
             ShuffleInput {
                 exchange,
-                partitions: owned_partitions(worker, self.partition_counts[&exchange], workers),
+                partitions: self.ownerships[&exchange].owned(worker),
                 producers: producers.clone(),
-                partition_count: self.partition_counts[&exchange] as u32,
+                partition_count: self.ownerships[&exchange].partitions() as u32,
                 fingerprint: fingerprint.map_or(vec![], |(rows, _)| rows.as_bytes().to_vec()),
                 partial: fingerprint.is_some_and(|(_, partial)| *partial),
                 filters: filters.map(PlannedFilter::id).collect(),
@@ -891,6 +952,16 @@ struct ProducerPlan {
     plan: Arc<dyn ExecutionPlan>,
     /// The file ranges it reads.
     reads: Arc<[RangeRead]>,
+    /// Its steered scans.
+    steering: Vec<TaskSteering>,
+}
+
+/// What planning gave a leaf stage's task, before steering held back a tail of its ranges.
+struct Sized {
+    planned_files: Vec<lakeserve_mesh::proto::PlannedFile>,
+    expected: Option<f64>,
+    splits: usize,
+    bytes: u64,
 }
 
 /// A runtime filter that the coordinator places in the scans of the stage that produces its
@@ -1127,14 +1198,6 @@ impl StageScans {
                     .iter()
                     .all(|&place| self.scans.get(place).is_some_and(|(_, gated)| *gated)))
     }
-}
-
-/// The partitions of each exchange that worker `index` of `workers` reads.
-fn owned_partitions(index: usize, partitions: usize, workers: usize) -> Vec<u32> {
-    (index..partitions)
-        .step_by(workers)
-        .map(|p| p as u32)
-        .collect()
 }
 
 /// A stage's plan encoded for a worker, or `None` if the remote codec cannot encode one of its
@@ -1764,8 +1827,9 @@ mod tests {
             let workers = planner.workers.len();
             let mut producers = Producers::for_workers(workers);
             // Whether the stages could be encoded decides nothing of the filters.
+            let ownership = Ownership::round_robin(partitions, workers);
             let _ = planner
-                .collect_producers(&inputs, partitions, &mut producers, &mut filters)
+                .collect_producers(&inputs, &ownership, &mut producers, &mut filters)
                 .unwrap();
         }
         filters
@@ -1876,7 +1940,7 @@ mod tests {
         let producers = BTreeMap::from([(2, vec![0, 1])]);
         let producer_ids = BTreeMap::from([(2, vec!["a".to_string(), "b".to_string()])]);
         let uses = |partitions: usize| {
-            let counts = BTreeMap::from([(2, partitions)]);
+            let counts = BTreeMap::from([(2, Ownership::round_robin(partitions, workers.len()))]);
             (0..workers.len())
                 .map(|index| {
                     let (_, uses) = task_filters(
@@ -1949,6 +2013,19 @@ mod tests {
         rows: usize,
         build_stage: Arc<dyn ExecutionPlan>,
     ) -> (Vec<PlannedFilter>, Vec<Vec<RuntimeFilterUse>>) {
+        let ownership = Ownership::round_robin(4, planner.workers.len());
+        filters_through_an_aggregation_owned(planner, filter, rows, build_stage, &ownership)
+    }
+
+    /// [`filters_through_an_aggregation_building`] with the workers owning the partitions of
+    /// both exchanges as `ownership` says.
+    fn filters_through_an_aggregation_owned(
+        planner: &StagePlanner<'_>,
+        filter: &Arc<DynamicFilterPhysicalExpr>,
+        rows: usize,
+        build_stage: Arc<dyn ExecutionPlan>,
+        ownership: &Ownership,
+    ) -> (Vec<PlannedFilter>, Vec<Vec<RuntimeFilterUse>>) {
         let scan = counted_scan_with(Arc::clone(filter) as Arc<dyn PhysicalExpr>, rows);
         let partial = grouped_by_a(AggregateMode::Partial, &scan);
         let shuffled = hashed_by_first(&partial);
@@ -2007,13 +2084,13 @@ mod tests {
         let workers = planner.workers.len();
         let mut producers = Producers::for_workers(workers);
         let _ = planner
-            .collect_producers(&inputs, 4, &mut producers, &mut filters)
+            .collect_producers(&inputs, ownership, &mut producers, &mut filters)
             .unwrap();
         let every = vec![0, 1];
         let by_exchange = BTreeMap::from([(2, every.clone()), (3, every)]);
         let ids = vec!["a".to_string(), "b".to_string()];
         let producer_ids = BTreeMap::from([(2, ids.clone()), (3, ids)]);
-        let counts = BTreeMap::from([(2, 4), (3, 4)]);
+        let counts = BTreeMap::from([(2, ownership.clone()), (3, ownership.clone())]);
         let uses = (0..workers)
             .map(|index| {
                 task_filters(
@@ -2028,6 +2105,43 @@ mod tests {
             })
             .collect();
         (filters, uses)
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_filter_finds_a_row_s_owner_as_the_probe_exchange_s_owners_say() {
+        let workers = [worker("a", 4), worker("b", 4)];
+        let options = DistributedOptions::default();
+        let planner = planner(&workers, &options).await;
+        let filter = filter_of_a();
+        // The second worker owns three of the probe exchange's four partitions.
+        let ownership = Ownership::weighted(4, &[1.0, 3.0]);
+        let owners = ownership.message();
+        assert!(!owners.is_empty());
+        let (filters, uses) = filters_through_an_aggregation_owned(
+            &planner,
+            &filter,
+            1_000_000,
+            ten_rows(),
+            &ownership,
+        );
+        assert_eq!(filters[0].forwarded, [3]);
+        // The scans under the aggregation check a row against the part of the owner of its
+        // partition of the probe exchange, as the probe exchange's writers do.
+        for uses in &uses {
+            for used in uses.iter().filter(|used| used.owners > 1) {
+                assert_eq!(used.partition_owners, owners, "{used:?}");
+            }
+            let forwarded = uses
+                .iter()
+                .find(|used| used.scan_exchange.is_some())
+                .unwrap();
+            assert_eq!(forwarded.partitions, 4);
+        }
+        // Each owner's part holds keys in proportion to its partitions.
+        let producers = BTreeMap::from([(2, vec!["a".to_string()]), (3, vec!["b".to_string()])]);
+        let light = filters[0].build_message(0, 2, ownership.relative_share(0), &producers);
+        let heavy = filters[0].build_message(1, 2, ownership.relative_share(1), &producers);
+        assert_eq!((light.share, heavy.share), (0.5, 1.5));
     }
 
     #[tokio::test]
@@ -2068,6 +2182,7 @@ mod tests {
         let build = filters[0].build_message(
             0,
             2,
+            1.0,
             &BTreeMap::from([(2, vec!["a".to_string()]), (3, vec!["b".to_string()])]),
         );
         assert_eq!(build.producers, ["a", "b"]);
@@ -2076,12 +2191,15 @@ mod tests {
         let ids = vec!["a".to_string(), "b".to_string()];
         let read = Read {
             producers: &BTreeMap::from([(2, ids.clone()), (3, ids)]),
-            partition_counts: &BTreeMap::from([(2, 4), (3, 4)]),
+            ownerships: &BTreeMap::from([
+                (2, Ownership::round_robin(4, 2)),
+                (3, Ownership::round_robin(4, 2)),
+            ]),
             fingerprints: &BTreeMap::new(),
             filters: &filters,
             histories: &BTreeMap::new(),
         };
-        for input in read.inputs(0, 2) {
+        for input in read.inputs(0) {
             assert_eq!(
                 input.filters,
                 [filters[0].id()],
@@ -2163,7 +2281,8 @@ mod tests {
 
     #[test]
     fn workers_own_every_partition_once() {
-        let owned: Vec<Vec<u32>> = (0..3).map(|w| owned_partitions(w, 8, 3)).collect();
+        let ownership = Ownership::round_robin(8, 3);
+        let owned: Vec<Vec<u32>> = (0..3).map(|w| ownership.owned(w)).collect();
         assert_eq!(owned, [vec![0, 3, 6], vec![1, 4, 7], vec![2, 5]]);
     }
 }
