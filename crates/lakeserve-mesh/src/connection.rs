@@ -55,9 +55,11 @@ const UNACKNOWLEDGED_TIMEOUT: Duration = Duration::from_secs(10);
 const NONCE_LEN: usize = 32;
 /// Frames queued per connection and direction before senders wait.
 pub(crate) const QUEUE_FRAMES: usize = 1024;
-/// The most frames, and bytes, that one write of the writer task sends.
+/// The most frames, and bytes, that one write of the writer task sends: many small frames go in
+/// one system call, while a control frame queued during a write waits for a few data frames at
+/// most.
 const WRITE_FRAMES: usize = 64;
-const WRITE_BYTES: usize = 4 << 20;
+const WRITE_BYTES: usize = 512 << 10;
 
 /// The mesh's shared secret.
 #[derive(Clone)]
