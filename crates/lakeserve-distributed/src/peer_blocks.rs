@@ -22,7 +22,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::FutureExt;
 use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_mesh::proto::{BlockRead, ErrorMessage, OwnedRange, Peer};
-use lakeserve_mesh::{Frame, FrameKind, StreamSender};
+use lakeserve_mesh::{Frame, FrameKind, MeshResult, StreamSender};
 use lakeserve_storage::{
     BlockCache, BlockCacheObjectStore, PeerAnswer, PeerDeclined, PeerRead, PeerReadError,
     PeerReads, PeerReply, PeerStatus,
@@ -376,11 +376,14 @@ impl BlockServer {
         }
     }
 
-    /// Serves `read` on `stream`, without waiting for it.
+    /// Serves `read` on `stream`, without waiting for it: on the runtime of the caller, the
+    /// mesh's router, so that a read of held bytes starts as soon as the router yields, rather
+    /// than once a thread of the cache's runtime wakes. Waits for the disk and fetches from the
+    /// store run on the cache's runtime all the same.
     pub(crate) fn serve(&self, read: BlockRead, stream: StreamSender) {
         let server = self.clone();
-        self.runtime
-            .spawn(async move { server.serve_read(read, stream).await });
+        let runtime = Handle::try_current().unwrap_or_else(|_| self.runtime.clone());
+        runtime.spawn(async move { server.serve_read(read, stream).await });
     }
 
     /// The cached store whose objects `scope` names, opening it as a scan would.
@@ -433,19 +436,43 @@ impl BlockServer {
                 self.cache.count_refused();
                 stream.finish().await
             }
+            // Bytes it fetches first are read on the cache's runtime, where the store's client
+            // runs.
+            (Ok(()), Some(serving)) if byte == FETCHING => {
+                self.runtime.spawn(async move {
+                    let fetched = store
+                        .read_for_peer(&location, read.size, &read.e_tag, range, &serving)
+                        .await;
+                    if let Err(e) = send_bytes(fetched, stream).await {
+                        log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
+                    }
+                });
+                return;
+            }
             (Ok(()), Some(serving)) => {
-                let read = store.read_for_peer(&location, read.size, &read.e_tag, range, &serving);
-                match read.await {
-                    Ok(bytes) => match stream.send(bytes).await {
-                        Ok(()) => stream.finish().await,
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => stream.fail(fail(e.to_string())).await,
-                }
+                let held = store.read_for_peer(&location, read.size, &read.e_tag, range, &serving);
+                send_bytes(held.await, stream).await
             }
         };
         if let Err(e) = sent {
             log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
+        }
+    }
+}
+
+/// Sends the bytes of a read, or why it failed, and ends the stream.
+async fn send_bytes(read: object_store::Result<Bytes>, mut stream: StreamSender) -> MeshResult<()> {
+    match read {
+        Ok(bytes) => {
+            stream.send(bytes).await?;
+            stream.finish().await
+        }
+        Err(e) => {
+            let error = ErrorMessage {
+                message: e.to_string(),
+                ..Default::default()
+            };
+            stream.fail(error).await
         }
     }
 }

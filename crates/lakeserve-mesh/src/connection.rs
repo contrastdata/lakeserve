@@ -515,7 +515,11 @@ mod tests {
                     .unwrap();
                 if i % 50 == 0 {
                     sender
-                        .send(Frame::new(FrameKind::Credit, i, 7u64.to_le_bytes().to_vec()))
+                        .send(Frame::new(
+                            FrameKind::Credit,
+                            i,
+                            7u64.to_le_bytes().to_vec(),
+                        ))
                         .await
                         .unwrap();
                 }
