@@ -71,7 +71,7 @@ over all tables. Actions run as [background queries](capacity.md#background-quer
 | Delete clean-up | A partition has `delete-files` (16) delete files, or they delete `delete-ratio` (30%) of its rows; at most every `delete-min-interval-ms` (10 minutes). | `rewrite_data_files` with Iceberg's delete thresholds and `remove-dangling-deletes`. |
 | Snapshot expiry | The table holds a tenth more snapshots than `max-snapshots` (500), or a snapshot is older than `history.expire.max-snapshot-age-ms` (5 days, checked hourly). Never with `gc.enabled=false`. | `expire_snapshots`, down to `max-snapshots` snapshots when the count asks. Iceberg's retention rules, branches and tags hold. |
 | Statistics | The table has rows and no statistics, or row-level changes and appends since its statistics reach `stats-changed-ratio` (10%) of its rows; at most every `stats-min-interval-ms` (5 minutes). | `compute_table_stats` of the current snapshot. |
-| Orphan check | Once per day per table, including idle tables, unless `gc.enabled=false`. Override with `lakeserve.maintenance.orphan-interval-ms`. | `remove_orphan_files` reclaims files older than three days in local warehouses and reports candidates on Glue or REST by default. `lakeserve_maintenance_orphan_candidates_total` counts results, not necessarily deletes. Failed checks also wait for the interval. |
+| Orphan check | Once per day per table, including idle tables, unless `gc.enabled=false`. First run after startup is spread randomly across the interval; compaction of tables that need it takes priority. Override with `lakeserve.maintenance.orphan-interval-ms`. | `remove_orphan_files` deletes unreferenced files older than three days on local, Glue and REST catalogs (under Iceberg's standard orphan-retention contract). `lakeserve_maintenance_orphan_candidates_total`, `lakeserve_maintenance_orphan_bytes_found_total` and `lakeserve_maintenance_orphan_bytes_deleted_total` track what sweeps find and reclaim. Failed checks also wait for the interval. |
 
 A partition under pressure (below) is compacted before anything else of its table.
 
@@ -85,10 +85,6 @@ Snapshot expiry collects files named by expired snapshots, not all past versions
 metadata. A superseded Puffin no longer listed by any snapshot is a candidate for
 `remove_orphan_files` after its `older_than` cutoff, subject to the catalog's deletion policy.
 
-When only appends followed complete, compatible statistics, maintenance reads the newly added
-data files and merges their distinct-value, frequent-value and column-group sketches. It scans
-the current snapshot instead if it cannot identify all the added files or reuse every required
-sketch, including after row-level changes or schema changes.
 An append planned before a column group was adopted counts its rows as unreflected if it
 could not update that group's sketch.
 
@@ -112,7 +108,7 @@ A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of
 Within a partition, the service picks the run of consecutive unfinished files, oldest first, that
 removes the most files for the bytes it rewrites, as ClickHouse's merge selector does:
 
-- A run is weighed as its bytes plus `file-cost-bytes` (1 MiB) per file, so that tiny files are
+- A run is weighed as its bytes plus `file-cost-bytes` (4 MiB) per file, so that tiny files are
   neither free to keep nor free to merge.
 - It may be merged only if that weight is at least `base` (8) times its largest file's, so that
   each byte is rewritten few times. Many unfinished files (`urgent-files-from` 16 to
@@ -141,8 +137,9 @@ Pressure is counted per partition, from the unfinished files that a compaction c
 | `slow` | `slow-inserts-files` (150) | Inserts should wait up to `slow-inserts-max-delay-ms` (2 seconds) longer between commits. |
 | `reject` | `reject-inserts-files` (300) | Inserts should be rejected, to be retried after `reject-retry-after-ms` (10 seconds). |
 
-Buffered inserts refresh the file counts before each commit and recheck the backlog before
-accepting rows if the last pressure is unknown or was `reject`. The insert path keeps at most
+Buffered inserts refresh the file counts in the background when a table's pressure is unknown
+(accepting the insert rather than blocking on a manifest scan) and recheck the backlog before
+accepting rows when the last known pressure was `reject`. The insert path keeps at most
 256 last-known pressures and forgets those idle for an hour, independently of the scheduler.
 
 ## Table properties
@@ -159,7 +156,7 @@ default.
 | `lakeserve.maintenance.max-bytes-per-compaction` | `4294967296` | Most bytes one compaction reads. |
 | `lakeserve.maintenance.base` | `8` | How much larger than its largest file a run must be to merge. |
 | `lakeserve.maintenance.min-base` | `2` | The base that urgency lowers it to. |
-| `lakeserve.maintenance.file-cost-bytes` | `1048576` | Bytes added to each file when runs are weighed. |
+| `lakeserve.maintenance.file-cost-bytes` | `4194304` | Bytes added to each file when runs are weighed. |
 | `lakeserve.maintenance.urgent-files-from`, `-to` | `16`, `64` | Unfinished files of a partition over which the base falls. |
 | `lakeserve.maintenance.urgent-age-from-ms`, `-to-ms` | `10000`, `3600000` | Ages of a run's youngest file over which the base falls. |
 | `lakeserve.maintenance.idle-after-ms` | `3600000` | Time without an append after which any run of a partition may merge. |
@@ -170,7 +167,6 @@ default.
 | `lakeserve.maintenance.max-snapshots` | `500` | Snapshots kept however young they are. |
 | `lakeserve.maintenance.expire-interval-ms` | `3600000` | Least time between expiries by age. |
 | `lakeserve.maintenance.orphan-interval-ms` | `86400000` | Least time between checks for orphan files. |
-| `lakeserve.maintenance.orphan-delete-without-lock` | `false` | Opt in to deleting orphan candidates on Glue/REST **only** under the [bounded-publication conditions](iceberg.md#remove_orphan_files). |
 | `lakeserve.maintenance.stats-changed-ratio` | `0.1` | Share of rows changed since the statistics that has them computed again. |
 | `lakeserve.maintenance.stats-min-interval-ms` | `300000` | Least time between two computations of statistics. |
 | `lakeserve.maintenance.delete-files` | `16` | Delete files of a partition that have its files rewritten. |

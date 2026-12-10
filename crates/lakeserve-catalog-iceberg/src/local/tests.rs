@@ -1682,3 +1682,30 @@ async fn create_or_replace_keeps_the_table_uuid() {
     };
     assert!(partition_by.is_empty());
 }
+
+#[tokio::test]
+async fn lock_file_times_out_with_retryable_unavailable_error() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(".lakeserve-table-00.lock");
+    let held = lock_file_with_timeout(&path, true, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let error = lock_file_with_timeout(&path, true, std::time::Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CatalogError::Unavailable(_)),
+        "expected retryable CatalogError::Unavailable, got {error:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "lock wait should have timed out promptly"
+    );
+    drop(held);
+    // Once released, acquiring the lock succeeds immediately.
+    let acquired = lock_file_with_timeout(&path, true, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    drop(acquired);
+}

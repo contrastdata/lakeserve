@@ -1,6 +1,6 @@
 #![expect(clippy::unwrap_used, clippy::panic)]
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -397,34 +397,72 @@ async fn rows_the_server_has_no_memory_for_are_refused() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pressure_cache_miss_checks_the_backlog_before_accepting_rows() {
-    struct Miss;
+async fn unknown_pressure_accepts_the_insert_and_refreshes_in_the_background() {
+    struct Unknown {
+        known: Mutex<Option<InsertPressure>>,
+        refreshes: AtomicUsize,
+        gate: Arc<tokio::sync::Notify>,
+    }
     #[async_trait]
-    impl Pressure for Miss {
+    impl Pressure for Unknown {
         fn current(&self, _: &TableKey) -> Option<InsertPressure> {
-            None
+            *self.known.lock().unwrap()
         }
         async fn refresh(&self, _: &TableKey) -> InsertPressure {
-            InsertPressure::Reject {
+            self.refreshes.fetch_add(1, Ordering::Relaxed);
+            self.gate.notified().await;
+            let pressure = InsertPressure::Reject {
                 retry_after: Duration::from_secs(1),
-            }
+            };
+            *self.known.lock().unwrap() = Some(pressure);
+            pressure
+        }
+    }
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pressure = Arc::new(Unknown {
+        known: Mutex::new(None),
+        refreshes: AtomicUsize::new(0),
+        gate: Arc::clone(&gate),
+    });
+    struct Ref(Arc<Unknown>);
+    #[async_trait]
+    impl Pressure for Ref {
+        fn current(&self, k: &TableKey) -> Option<InsertPressure> {
+            self.0.current(k)
+        }
+        async fn refresh(&self, k: &TableKey) -> InsertPressure {
+            self.0.refresh(k).await
         }
     }
     let fake = Fake::new();
     let buffer = Buffer::new(
         fake.clone(),
-        Box::new(Miss),
+        Box::new(Ref(Arc::clone(&pressure))),
         Box::new(Unreserved),
         options(),
     );
+    // Even while the background pressure refresh is blocked, the insert with unknown pressure
+    // commits without waiting on it.
+    buffer.insert(&key("t"), rows(1), 1).await.unwrap();
+    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(pressure.refreshes.load(Ordering::Relaxed), 1);
+
+    // Once the background refresh finishes and records Reject, the next insert is refused.
+    gate.notify_waiters();
+    settle().await;
+    let checking = tokio::spawn({
+        let buffer = buffer.clone();
+        async move { buffer.insert(&key("t"), rows(1), 1).await }
+    });
+    settle().await;
+    gate.notify_waiters();
     assert!(matches!(
-        buffer.insert(&key("t"), rows(1), 1).await,
+        checking.await.unwrap(),
         Err(InsertError::Busy {
             reason: Busy::Backlog,
             ..
         })
     ));
-    assert!(fake.seen().is_empty());
     buffer.close().await;
 }
 
@@ -559,7 +597,13 @@ async fn closing_does_not_wait_for_stalled_pressure_reads() {
     #[async_trait]
     impl Pressure for Stalled {
         fn current(&self, table: &TableKey) -> Option<InsertPressure> {
-            (table.name.last()?.as_str() == "accepted").then_some(InsertPressure::None)
+            if table.name.last()?.as_str() == "checking" {
+                Some(InsertPressure::Reject {
+                    retry_after: Duration::from_secs(1),
+                })
+            } else {
+                None
+            }
         }
         async fn refresh(&self, _: &TableKey) -> InsertPressure {
             self.0.wait().await;

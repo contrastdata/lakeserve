@@ -46,22 +46,6 @@ fn append(counts: &mut TableFileCounts, index: u32, sizes: &[u64], added_ms: i64
 }
 
 #[test]
-fn refreshing_counts_reuses_unchanged_partition_keys() -> Result<(), &'static str> {
-    let mut before = table(&Policy::default());
-    append(&mut before, 0, &[10], 0);
-    append(&mut before, 1, &[10], 0);
-    let mut after = before.clone();
-    append(&mut after, 1, &[10], 10);
-    let (key, _) = before
-        .partitions
-        .get_key_value(&partition(0))
-        .ok_or("no p=0")?;
-    let (after_key, _) = after.partitions.get_key_value(key).ok_or("lost p=0")?;
-    assert!(std::ptr::eq(key, after_key));
-    Ok(())
-}
-
-#[test]
 fn a_maintained_table_is_checked_for_orphan_files_even_if_its_snapshot_never_changes() {
     let policy = Policy::default();
     assert!(

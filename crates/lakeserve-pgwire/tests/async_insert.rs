@@ -6,6 +6,7 @@ use std::future::Future;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -110,10 +111,10 @@ fn services(config: &AppConfig) -> (ServerServices, Arc<AsyncInserts>) {
 #[test]
 fn local_sql_buffers_eligible_inserts_by_default() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path(), Duration::ZERO, 256 << 20);
-    run(&config, || async {
-        let (services, inserts) = services(&config);
-        let server = LocalServer::try_new(Arc::clone(&config), services).unwrap();
+    let cfg = config(dir.path(), Duration::from_millis(500), 256 << 20);
+    run(&cfg, || async {
+        let (services, _) = services(&cfg);
+        let server = LocalServer::try_new(Arc::clone(&cfg), services).unwrap();
         for sql in [
             "CREATE TABLE t (id BIGINT)",
             "INSERT INTO t VALUES (1), (2)",
@@ -122,10 +123,224 @@ fn local_sql_buffers_eligible_inserts_by_default() {
         ] {
             server.run(sql.to_string(), |_| Ok(())).await.unwrap();
         }
-        server.shutdown().await.unwrap();
-        let stats = inserts.stats();
+        let stats = server.insert_stats();
         assert_eq!((stats.statements, stats.rows, stats.commits), (1, 2, 1));
         assert_eq!(stats.tables, 0);
+        server.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn local_script_batches_1000_sequential_inserts_without_waiting_on_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let cfg = config(dir.path(), Duration::from_millis(500), 256 << 20);
+    run(&cfg, || async {
+        let (services, _) = services(&cfg);
+        let server = LocalServer::try_new(Arc::clone(&cfg), services).unwrap();
+        server
+            .run("CREATE TABLE t (id BIGINT)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        let started = Instant::now();
+        for id in 0..1_000_i64 {
+            server
+                .run(format!("INSERT INTO t VALUES ({id})"), |_| Ok(()))
+                .await
+                .unwrap();
+        }
+        let mut seen = Vec::new();
+        server
+            .run("SELECT COUNT(*), SUM(id) FROM t".to_string(), |batch| {
+                let count = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap()
+                    .value(0);
+                let sum = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .unwrap()
+                    .value(0);
+                seen.push((count, sum));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        let stats = server.insert_stats();
+        server.shutdown().await.unwrap();
+
+        assert_eq!(seen, vec![(1_000, 499_500)]);
+        assert_eq!(stats.statements, 1_000);
+        assert_eq!(stats.rows, 1_000);
+        let snaps = snapshots(&path, "t").len();
+        // With 500 ms interval, commits happen only as wall-clock intervals elapse — never once
+        // per statement and with zero idle sleep between sequential INSERTs.
+        let max_interval_commits = (elapsed.as_millis() / 500) as usize + 3;
+        assert!(
+            snaps >= 1 && snaps <= max_interval_commits.min(100),
+            "expected far fewer than 1000 snapshots (<= {max_interval_commits}), got {snaps} (commits={}, elapsed={elapsed:?})",
+            stats.commits
+        );
+        // 1,000 sequential waits on a 500 ms interval would take ~500 s.
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "sequential local inserts waited on insert.interval_ms: {elapsed:?}"
+        );
+    });
+
+    // With a long interval, all 1,000 sequential INSERTs land in a single snapshot and finish
+    // without waiting on the interval at all.
+    let dir2 = tempfile::tempdir().unwrap();
+    let path2 = dir2.path().to_path_buf();
+    let cfg2 = config(dir2.path(), Duration::from_secs(60), 256 << 20);
+    run(&cfg2, || async {
+        let (services, _) = services(&cfg2);
+        let server = LocalServer::try_new(Arc::clone(&cfg2), services).unwrap();
+        server
+            .run("CREATE TABLE t (id BIGINT)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        let started = Instant::now();
+        for id in 0..1_000_i64 {
+            server
+                .run(format!("INSERT INTO t VALUES ({id})"), |_| Ok(()))
+                .await
+                .unwrap();
+        }
+        let mut count = None;
+        server
+            .run("SELECT COUNT(*) FROM t".to_string(), |batch| {
+                count = Some(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                        .unwrap()
+                        .value(0),
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        server.shutdown().await.unwrap();
+        assert_eq!(count, Some(1_000));
+        assert_eq!(snapshots(&path2, "t").len(), 1);
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "1000 local inserts waited on 60s interval: {elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn local_insert_fitting_errors_fail_immediately_and_commit_errors_name_lost_statements() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let cfg = config(dir.path(), Duration::from_secs(60), 256 << 20);
+    run(&cfg, || async {
+        let (services, _) = services(&cfg);
+        let server = LocalServer::try_new(Arc::clone(&cfg), services).unwrap();
+        server
+            .run(
+                "CREATE TABLE t (id BIGINT NOT NULL)".to_string(),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        // Buffer two valid inserts (not yet committed because interval is 60s).
+        server
+            .run("INSERT INTO t VALUES (10)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        server
+            .run("INSERT INTO t VALUES (20)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(server.insert_stats().commits, 0);
+
+        // NOT NULL violation fails immediately on this statement without losing the buffered rows.
+        let err = server
+            .run("INSERT INTO t VALUES (NULL)".to_string(), |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("NOT_NULL") || err.contains("null") || err.contains("NULL"),
+            "expected NOT NULL error, got: {err}"
+        );
+
+        // SELECT flushes the two valid buffered inserts and sees both rows.
+        let mut count = None;
+        server
+            .run("SELECT COUNT(*) FROM t".to_string(), |batch| {
+                count = Some(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                        .unwrap()
+                        .value(0),
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, Some(2));
+        assert_eq!(server.insert_stats().commits, 1);
+
+        // Buffer two more inserts, then break the table directory so the commit triggered by SELECT
+        // fails and names the lost statements.
+        server
+            .run("INSERT INTO t VALUES (30)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        server
+            .run("INSERT INTO t VALUES (40)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        let table_dir = path.join("warehouse").join("default").join("t");
+        std::fs::remove_dir_all(&table_dir).unwrap();
+        let err = server
+            .run("SELECT COUNT(*) FROM t".to_string(), |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("INSERT INTO t VALUES (30)") && err.contains("INSERT INTO t VALUES (40)"),
+            "expected lost statements to be named in statement-triggered commit error, got: {err}"
+        );
+        server.shutdown().await.unwrap();
+    });
+
+    // Also verify exit-time commit failure reports the lost statements from shutdown().
+    let dir2 = tempfile::tempdir().unwrap();
+    let path2 = dir2.path().to_path_buf();
+    let config2 = config(dir2.path(), Duration::from_secs(60), 256 << 20);
+    run(&config2, || async {
+        let (services, _) = services(&config2);
+        let server = LocalServer::try_new(Arc::clone(&config2), services).unwrap();
+        server
+            .run("CREATE TABLE t (id BIGINT)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        server
+            .run("INSERT INTO t VALUES (101)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        server
+            .run("INSERT INTO t VALUES (102)".to_string(), |_| Ok(()))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(path2.join("warehouse").join("default").join("t")).unwrap();
+        let err = server.shutdown().await.unwrap_err().to_string();
+        assert!(
+            err.contains("INSERT INTO t VALUES (101)")
+                && err.contains("INSERT INTO t VALUES (102)"),
+            "expected lost statements to be named in exit commit error, got: {err}"
+        );
     });
 }
 
@@ -412,31 +627,51 @@ fn large_values_planning_is_charged_before_execution_on_every_endpoint() {
         with_server_inspecting(Arc::clone(&config), |at, server, _| async move {
             let sql = format!("INSERT INTO missing VALUES ('{}", "x".repeat(128 << 10));
             let client = connect(at.pg).await;
-            let work = server
+            let first = server
                 .plan_request(sql.len(), async {
                     Arc::clone(lakeserve_memory::current().unwrap().slots())
                 })
                 .await;
-            let before = work.ran();
-            assert_eq!(value(&client, "SELECT 1").await, "1");
-            assert_eq!(work.ran(), before, "small queries bypass the planning slot");
+            let second = server
+                .plan_request(sql.len(), async {
+                    Arc::clone(lakeserve_memory::current().unwrap().slots())
+                })
+                .await;
+            assert!(
+                !Arc::ptr_eq(&first, &second),
+                "each large request must get its own CPU-slot identity"
+            );
+            let large_plans = || server.large_plans();
+            let before = large_plans();
+            assert!(
+                client
+                    .simple_query("INSERT INTO missing VALUES ('x')")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                large_plans(),
+                before,
+                "small queries bypass the planning slot"
+            );
             let small = format!("SELECT $1::text /* {} */", "$".repeat(4096));
             let prepared = client.prepare(&small).await.unwrap();
+            assert_eq!(large_plans(), before, "only parameter tokens expand");
             let row = client.query_one(&prepared, &[&"small"]).await.unwrap();
             assert_eq!(row.get::<_, String>(0), "small");
-            assert_eq!(work.ran(), before, "only parameter tokens expand");
+            let before = large_plans();
             assert!(client.simple_query(&sql).await.is_err());
-            assert!(work.ran() > before, "PostgreSQL simple query");
-            let before = work.ran();
+            assert!(large_plans() > before, "PostgreSQL simple query");
+            let before = large_plans();
             assert!(client.prepare(&sql).await.is_err());
-            assert!(work.ran() > before, "PostgreSQL extended query");
-            let before = work.ran();
+            assert!(large_plans() > before, "PostgreSQL extended query");
+            let before = large_plans();
             assert!(
                 spark_sql(at.spark, &uuid::Uuid::new_v4().to_string(), &sql)
                     .await
                     .is_err()
             );
-            assert!(work.ran() > before, "Spark Connect SQL command");
+            assert!(large_plans() > before, "Spark Connect SQL command");
             let body = serde_json::json!({"sql": sql}).to_string();
             let mut http = TcpStream::connect(at.http).await.unwrap();
             let request = format!(
@@ -444,12 +679,118 @@ fn large_values_planning_is_charged_before_execution_on_every_endpoint() {
                 at.http,
                 body.len()
             );
-            let before = work.ran();
+            let before = large_plans();
             http.write_all(request.as_bytes()).await.unwrap();
             let mut response = String::new();
             http.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-            assert!(work.ran() > before, "HTTP SQL");
+            assert!(large_plans() > before, "HTTP SQL");
+        })
+    });
+}
+
+#[test]
+fn large_select_is_not_slowed_by_other_clients_large_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_millis(50), 256 << 20);
+    lakeserve_execution::admission::CpuSlotsConfig::default().install(4);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let setup = connect(at.pg).await;
+            setup
+                .batch_execute("CREATE TABLE items (id INT, note VARCHAR) USING iceberg")
+                .await
+                .unwrap();
+            setup
+                .batch_execute("CREATE TABLE flood (id INT, body VARCHAR) USING iceberg")
+                .await
+                .unwrap();
+            let tag =
+                |id: usize| format!("item-{id:06}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            let seed = (1..=100)
+                .map(|id| format!("({id}, '{}')", tag(id)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            setup
+                .batch_execute(&format!("INSERT INTO items VALUES {seed}"))
+                .await
+                .unwrap();
+
+            // ~105 KiB SELECT ... WHERE note IN (...)
+            let in_list = (1..=1_800)
+                .map(|id| format!("'{}'", tag(id)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let select_sql = format!("SELECT COUNT(*) FROM items WHERE note IN ({in_list})");
+            assert!(
+                select_sql.len() >= 100 << 10,
+                "expected ~100 KiB SELECT, got {} bytes",
+                select_sql.len()
+            );
+
+            // Warm up and measure solo latency.
+            let reader = connect(at.pg).await;
+            assert_eq!(value(&reader, &select_sql).await, "100");
+            let mut solo = Vec::new();
+            for _ in 0..3 {
+                let start = Instant::now();
+                assert_eq!(value(&reader, &select_sql).await, "100");
+                solo.push(start.elapsed());
+            }
+            solo.sort();
+            let solo_median = solo[solo.len() / 2];
+
+            // Flood the server from other clients with ~128 KiB INSERT ... VALUES statements.
+            let large_insert = format!("INSERT INTO flood VALUES {}", values(0, 2200));
+            assert!(large_insert.len() >= 120 << 10);
+            let stop = Arc::new(AtomicBool::new(false));
+            let inserts_done = Arc::new(AtomicUsize::new(0));
+            let mut writers = Vec::new();
+            for _ in 0..4 {
+                let addr = at.pg;
+                let sql = large_insert.clone();
+                let stop = Arc::clone(&stop);
+                let done = Arc::clone(&inserts_done);
+                writers.push(tokio::spawn(async move {
+                    let client = connect(addr).await;
+                    while !stop.load(Ordering::Relaxed) {
+                        if client.batch_execute(&sql).await.is_ok() {
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }));
+            }
+
+            // Wait until the writers are actively submitting large inserts.
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while inserts_done.load(Ordering::Relaxed) < 4 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                inserts_done.load(Ordering::Relaxed) >= 4,
+                "writers should have completed large inserts"
+            );
+
+            let mut contended = Vec::new();
+            for _ in 0..3 {
+                let start = Instant::now();
+                assert_eq!(value(&reader, &select_sql).await, "100");
+                contended.push(start.elapsed());
+            }
+            stop.store(true, Ordering::Relaxed);
+            for writer in writers {
+                let _ = writer.await;
+            }
+
+            contended.sort();
+            let contended_median = contended[contended.len() / 2];
+            let limit = solo_median
+                .mul_f64(3.0)
+                .max(solo_median + Duration::from_millis(250));
+            assert!(
+                contended_median <= limit,
+                "large SELECT median slowed under concurrent large INSERTs: solo={solo_median:?}, contended={contended_median:?}, limit={limit:?}"
+            );
         })
     });
 }
@@ -1167,7 +1508,7 @@ fn a_maintained_table_of_many_partitions_is_not_pushed_back_on() {
                 .find(|table| table.name.last().map(String::as_str) == Some("p"))
                 .expect("the server counted no files of the table");
             assert!(table.maintained);
-            assert_eq!(table.partitions.size(), 1024);
+            assert_eq!(table.partitions.len(), 1024);
             assert!(
                 table.unfinished_files() >= 3 * 1024,
                 "{}",

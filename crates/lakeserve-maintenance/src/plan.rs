@@ -107,7 +107,7 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
                 && counts.statistics.unreflected_rows as f64
                     >= policy.stats_changed_ratio * counts.records as f64);
     let mut backlog = Backlog {
-        partitions: counts.partitions.size(),
+        partitions: counts.partitions.len(),
         snapshots: counts.snapshots.len(),
         stale_statistics,
         ..Default::default()
@@ -128,6 +128,15 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
     if let Some(expiry) = expiry(counts, policy, now_ms, last) {
         actions.push(expiry);
     }
+    let runs = select(counts, policy, now_ms);
+    if !runs.is_empty() {
+        let at = if backlog.pressure >= Some(PressureLevel::Compact) {
+            0
+        } else {
+            actions.len()
+        };
+        actions.insert(at, Action::Compact { runs });
+    }
     if counts.maintained
         && policy.gc_enabled
         && elapsed(
@@ -139,15 +148,6 @@ pub fn plan(counts: &TableFileCounts, policy: &Policy, now_ms: i64, last: &LastR
     }
     if stale_statistics && elapsed(last.stats_ms, policy.stats_min_interval) {
         actions.push(Action::ComputeStats);
-    }
-    let runs = select(counts, policy, now_ms);
-    if !runs.is_empty() {
-        let at = if backlog.pressure >= Some(PressureLevel::Compact) {
-            0
-        } else {
-            actions.len()
-        };
-        actions.insert(at, Action::Compact { runs });
     }
     let deletes: Vec<String> = counts
         .partitions

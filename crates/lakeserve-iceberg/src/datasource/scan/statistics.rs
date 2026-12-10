@@ -112,10 +112,7 @@ impl IcebergScan {
     /// the share of them a file sample expects to read, and the distinct values of the columns
     /// the table has statistics for.
     pub(crate) fn table_statistics(&self) -> Statistics {
-        let fraction = match &self.selected_files {
-            Some(super::SelectedFiles::Sample(sample)) => sample.fraction(),
-            _ => 1.0,
-        };
+        let fraction = self.file_sample.map_or(1.0, |sample| sample.fraction());
         let num_rows = self
             .snapshot
             .as_ref()

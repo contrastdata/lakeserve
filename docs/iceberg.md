@@ -361,30 +361,24 @@ file. Unreadable manifests fail the call; `gc.enabled=false` disables it.
 prefixes, `prefix_mismatch_mode` is `ERROR` by default; `IGNORE` skips them and `DELETE`
 includes them as candidates. None of these options authorizes unsafe deletion.
 
-In a local warehouse the default is to **delete**. The sweep holds the same warehouse and
-table locks as publication, reads the catalog head under the lock, and holds the locks until
-the deletes finish. Local writers have one day from the start of their uploads to publish,
-including retries and time asleep. A writer suspended inside publication holds the lock;
-a writer waiting outside it must pass the deadline check after acquiring it. A destructive
-local sweep rejects cutoffs less than 2 days old. Readers and writers must use the
-[local catalog's locking protocol](#iceberg_local-catalogs).
+On local, Glue and REST catalogs the default is to **delete** unreferenced files older than
+`older_than` (3 days by default, and at least 3 days for any destructive sweep), matching
+Spark's `remove_orphan_files` and Iceberg's
+[orphan-file retention contract](https://iceberg.apache.org/docs/latest/maintenance/#delete-orphan-files):
 
-On Glue or REST the default is to **list, not delete**. Setting the table property
-`lakeserve.maintenance.orphan-delete-without-lock=true` enables destructive sweeps on its
-object store. Only enable this if **all** of the following hold:
+- Every writer (including external engines) finishes publishing well within the 3-day cutoff.
+  Lakeserve writers enforce a 1-day publish deadline from their first upload and never delete
+  files owned by in-flight writes in the same process.
+- No writer imports or revives an old unreferenced file path during a sweep.
 
-- The catalog applies or definitively rejects a submitted commit within one day. An HTTP
-  timeout alone does **not** provide this guarantee: a timed-out request may still publish.
-- Every writer, including external engines, finishes publishing before its files can age
-  into the sweep; none imports or revives an old unreferenced file during the sweep.
-  This is the [Iceberg orphan-file retention contract](https://iceberg.apache.org/docs/latest/maintenance/#delete-orphan-files).
-- Storage and writer clocks differ by less than a day. Destructive remote sweeps enforce
-  a minimum interval of 3 days: the writer's day, the catalog's day, and a day for skew.
+On local catalogs, the sweep lists files and scans manifests without holding the publication
+lock, acquires the lock only briefly to recheck the current head version (re-reading only
+snapshots added since), and deletes with the lock released.
 
-Without that guarantee, leave the property unset. `dry_run => true` always lists; an explicit
-`dry_run => false` fails if deletion is not enabled. Deletions are restricted to the table
-directory, not a separate data directory. Do not share that directory or files with another
-table unless garbage collection is disabled (`gc.enabled=false`).
+`dry_run => true` lists candidates without deleting them. `gc.enabled=false` disables the
+procedure. Deletions are restricted to the table directory, not a separate data directory. Do
+not share that directory or files with another table unless garbage collection is disabled
+(`gc.enabled=false`).
 
 ### `rewrite_data_files`
 

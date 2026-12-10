@@ -87,6 +87,9 @@ pub struct CommitStatement {
     /// The locations of the data and delete files its writers wrote, which it deletes with the
     /// objects it created unless it commits them.
     written: Vec<String>,
+    /// Process-wide in-flight registrations keeping active write files protected from orphan sweeps
+    /// until this commit finishes or is abandoned.
+    in_flight: Vec<super::write::uncommitted::InFlightGuard>,
     /// Whether a publication is in flight or ended with an unknown outcome.
     pub(crate) publishing: bool,
     finished: bool,
@@ -117,6 +120,7 @@ impl CommitStatement {
             added_delete_files: None,
             created: Vec::new(),
             written: Vec::new(),
+            in_flight: Vec::new(),
             publishing: false,
             finished: false,
             metadata_cache: None,
@@ -156,8 +160,24 @@ impl CommitStatement {
         self.attempts
     }
 
+    fn track_in_flight(&mut self, location: &str) {
+        if let Some(path) = self
+            .store
+            .as_ref()
+            .and_then(|s| s.resolve(location).ok().map(|(_, p)| p))
+            .or_else(|| {
+                crate::utils::parse_absolute_url(location)
+                    .and_then(|url| crate::utils::url_to_object_path(&url).ok())
+            })
+        {
+            self.in_flight
+                .push(super::write::uncommitted::InFlightGuard::new(path));
+        }
+    }
+
     pub(crate) fn add_pending(&mut self, manifest: PendingManifest) -> String {
         let location = manifest.file.manifest_path.clone();
+        self.track_in_flight(&location);
         self.created.push(location.clone());
         self.pending.insert(location.clone(), manifest);
         location
@@ -169,6 +189,7 @@ impl CommitStatement {
 
     /// Records an object the statement created, such as a manifest list or a merged DV.
     pub(crate) fn created(&mut self, location: String) {
+        self.track_in_flight(&location);
         self.created.push(location);
     }
 
@@ -179,8 +200,10 @@ impl CommitStatement {
     /// Records data or delete files the statement's writers wrote in `store`.
     pub(crate) fn wrote(&mut self, store: &StoreContext, files: &[DataFile]) {
         self.store.get_or_insert_with(|| store.clone());
-        self.written
-            .extend(files.iter().map(|file| file.file_path().to_string()));
+        for file in files {
+            self.track_in_flight(file.file_path());
+            self.written.push(file.file_path().to_string());
+        }
     }
 
     pub(crate) fn merged_vectors(
@@ -200,6 +223,9 @@ impl CommitStatement {
             self.written
                 .extract_if(.., |path| unused.contains(path.as_str())),
         );
+        for loc in &new {
+            self.track_in_flight(loc);
+        }
         self.written.extend(new);
     }
 
@@ -258,6 +284,7 @@ impl CommitStatement {
     pub(crate) async fn committed(&mut self, kept: &HashSet<String>) {
         self.finished = true;
         self.written.clear();
+        self.in_flight.clear();
         let Some(store) = self.store.clone() else {
             return;
         };
@@ -273,11 +300,13 @@ impl CommitStatement {
     pub async fn abandon(&mut self) {
         self.finished = true;
         if self.publishing {
+            self.in_flight.clear();
             return;
         }
         if let Some(store) = self.store.clone() {
             delete_objects(&store, &self.take_unpublished()).await;
         }
+        self.in_flight.clear();
     }
 
     /// The objects the statement created and the files its writers wrote.
@@ -297,6 +326,7 @@ impl CommitStatement {
         self.finished = true;
         self.created.clear();
         self.written.clear();
+        self.in_flight.clear();
     }
 }
 

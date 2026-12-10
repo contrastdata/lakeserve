@@ -18,15 +18,21 @@ An insert is buffered when all of these hold:
   [session settings](sql-settings.md#inserts)).
 
 Spark Connect, PostgreSQL and `POST /v1/query` statements go through the same buffer, so their
-rows into one table share commits. `lakeserve local` uses the same buffer in its own process.
+rows into one table share commits. `lakeserve local` batches sequential inserts locally in its
+own session: each eligible `INSERT ... VALUES` is answered once its rows are fitted and
+buffered, and the buffer commits when `insert.interval_ms` elapses, `insert.commit_size` is
+reached, another statement (such as a `SELECT`, DDL, or insert into another table) is about to
+run, or the process exits.
 Every other write, and every insert into a path table, commits on its own as before.
 
 ## How a buffered insert runs
 
-Requests of 64 KiB or more share a CPU-slot identity while the server parses and plans their
-SQL, before it knows which table to charge. PostgreSQL includes the prepared statement and
-estimates the size of its substituted parameters. Once resolved, a buffered insert fits its
-rows and commits them as work of its table. Small statements do not wait for a planning slot.
+Requests of 64 KiB or more get their own CPU-slot identity while the server parses and plans
+their SQL, carried into execution so planning time counts toward that statement's own fair
+share. PostgreSQL includes the prepared statement and estimates the size of its substituted
+parameters, gating parsing and planning without wrapping result streaming. Once resolved, a
+buffered insert fits its rows and commits them as work of its table. Small statements do not
+wait for a planning slot.
 
 1. The statement's rows are computed, cast and fitted to the table in the statement's own session,
    as for any insert. A row that fails (a cast, a `NOT NULL` column, a `CHECK` constraint, a

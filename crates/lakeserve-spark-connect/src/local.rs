@@ -11,11 +11,12 @@ use datafusion::arrow::ipc::reader::StreamReader;
 use futures::StreamExt;
 use lakeserve_common::actor::ActorSystem;
 use lakeserve_common::config::AppConfig;
+use lakeserve_ingest::BufferStats;
 use tonic::Status;
 use uuid::Uuid;
 
 use crate::entrypoint::ServerServices;
-use crate::insert::AsyncInserts;
+use crate::local_insert::LocalInserts;
 use crate::server::SparkConnectServer;
 use crate::session_manager::create_spark_session_manager;
 use crate::spark::connect::execute_plan_response::{ResponseType, SqlCommandResult};
@@ -28,7 +29,7 @@ const USER_ID: &str = "local";
 /// that `USE`, `SET` and temporary views carry over from one to the next.
 pub struct LocalServer {
     server: SparkConnectServer,
-    inserts: Option<Arc<AsyncInserts>>,
+    inserts: Arc<LocalInserts>,
     system: ActorSystem,
     session: String,
 }
@@ -45,31 +46,30 @@ impl LocalServer {
             job_runners,
             admission,
             queries,
-            inserts,
             ..
         } = services;
+        let inserts = LocalInserts::new(&config.insert);
         let mut system = ActorSystem::new();
         let sessions = create_spark_session_manager(
             config,
             runtime,
             resources,
             job_runners,
-            inserts.clone(),
+            None,
             &mut system,
         )?;
         let server = SparkConnectServer::new(sessions, admission, queries);
-        if let Some(inserts) = &inserts {
-            inserts.start(
-                server.session_manager().clone(),
-                Arc::clone(server.file_counts()),
-            );
-        }
         Ok(Self {
             server,
             inserts,
             system,
             session: Uuid::new_v4().to_string(),
         })
+    }
+
+    /// Statistics for local insert buffering in this session.
+    pub fn insert_stats(&self) -> BufferStats {
+        self.inserts.stats()
     }
 
     /// Runs the statement `sql` and gives each batch of its result to `rows` as it arrives: the
@@ -81,6 +81,20 @@ impl LocalServer {
         F: FnMut(RecordBatch) -> Result<(), String>,
     {
         let message = |status: Status| status.message().to_string();
+        let ctx = self
+            .server
+            .session_manager()
+            .get_or_create_session_context(self.session.clone(), USER_ID.to_string())
+            .await
+            .map_err(|e| e.to_string())?;
+        {
+            let state_ref = ctx.state_ref();
+            let mut state = state_ref.write();
+            if state.config().get_extension::<LocalInserts>().is_none() {
+                state.config_mut().set_extension(Arc::clone(&self.inserts));
+            }
+        }
+        self.inserts.prepare_for_statement(&ctx, &sql).await?;
         let mut responses = self
             .server
             .execute_sql(self.session.clone(), USER_ID.to_string(), sql, None)
@@ -115,13 +129,13 @@ impl LocalServer {
         Ok(())
     }
 
-    /// Ends the session, and waits for what the server runs in the background to stop.
+    /// Ends the session, flushing any buffered inserts, and waits for background work to stop.
     pub async fn shutdown(mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(inserts) = self.inserts {
-            inserts.close().await;
-        }
-        self.server.session_manager().shutdown().await?;
+        let flush = self.inserts.flush_on_exit().await;
+        let session = self.server.session_manager().shutdown().await;
         self.system.join().await;
+        flush.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        session?;
         Ok(())
     }
 }

@@ -95,6 +95,7 @@ impl Metrics {
                 render_maintenance(&mut out, maintenance);
             }
         }
+        render_orphan_sweeps(&mut out, lakeserve_iceberg::process_orphan_sweep_stats());
         out
     }
 
@@ -909,6 +910,24 @@ fn render_maintenance(out: &mut String, maintenance: &MaintenanceService) {
             help,
             value,
         );
+    }
+}
+
+/// What `remove_orphan_files` found and deleted across all sweeps on this node.
+fn render_orphan_sweeps(out: &mut String, stats: &lakeserve_iceberg::OrphanSweepStats) {
+    for (name, help, value) in [
+        (
+            "lakeserve_orphan_bytes_found_total",
+            "Bytes of candidate orphan files found by remove_orphan_files sweeps.",
+            stats.bytes_found(),
+        ),
+        (
+            "lakeserve_orphan_bytes_deleted_total",
+            "Bytes of orphan files deleted by remove_orphan_files sweeps.",
+            stats.bytes_deleted(),
+        ),
+    ] {
+        write_metric(out, "counter", name, help, value);
     }
 }
 

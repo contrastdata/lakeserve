@@ -484,8 +484,9 @@ async fn query(server: &SparkConnectServer, request: Request<Incoming>) -> Respo
         Err(e) => return error(StatusCode::BAD_REQUEST, None, &e.to_string()),
     };
     let size = body.remaining();
+    let work = server.planning_work(size);
     let decoded = server
-        .plan_request(size, async {
+        .plan_work(size, work.as_ref(), async {
             serde_json::from_slice(&body.copy_to_bytes(size))
         })
         .await;
@@ -506,7 +507,7 @@ async fn query(server: &SparkConnectServer, request: Request<Incoming>) -> Respo
     let deadline = request
         .max_wait_ms
         .map(|wait| Instant::now() + Duration::from_millis(wait));
-    match run_sql(server, &session, request.sql, deadline).await {
+    match run_sql_with_work(server, &session, request.sql, deadline, size, work).await {
         Ok(table) => json_response(
             StatusCode::OK,
             json!({
@@ -575,8 +576,25 @@ pub async fn run_sql(
     sql: String,
     deadline: Option<Instant>,
 ) -> Result<Table, Status> {
+    let bytes = sql.len();
+    run_sql_with_work(server, session, sql, deadline, bytes, None).await
+}
+
+async fn run_sql_with_work(
+    server: &SparkConnectServer,
+    session: &str,
+    sql: String,
+    deadline: Option<Instant>,
+    request_bytes: usize,
+    work: Option<Arc<lakeserve_memory::Work>>,
+) -> Result<Table, Status> {
+    let planning_bytes = request_bytes.max(sql.len());
     let mut responses = server
-        .execute_sql(session.to_string(), USER_ID.to_string(), sql, deadline)
+        .plan_work(
+            planning_bytes,
+            work.as_ref(),
+            server.execute_sql(session.to_string(), USER_ID.to_string(), sql, deadline),
+        )
         .await?;
     let mut table = Table::default();
     while let Some(response) = responses.next().await {

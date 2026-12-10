@@ -10,29 +10,32 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - Interrupted Iceberg writes and statistics jobs clean up unpublished uploads. A merged
   deletion vector stays available to readers after its commit. Maintained tables check for
-  old, unreferenced files daily. [`remove_orphan_files`](docs/iceberg.md#remove_orphan_files)
-  reclaims abandoned uploads in local warehouses. Glue and REST tables report candidates
-  without deleting them unless the table explicitly opts in to bounded publication. A write
-  must submit its commit within one day of its first upload, so that a sweep with the default
-  three-day cutoff never deletes the files of a write that may still publish.
+  old, unreferenced files daily (with each table's first check spread randomly across the
+  interval so restarts do not sweep every table at once). [`remove_orphan_files`](docs/iceberg.md#remove_orphan_files)
+  reclaims abandoned uploads older than three days by default on local, Glue and REST catalogs
+  (`dry_run => true` lists only; `gc.enabled=false` disables it). A write must submit its
+  commit within one day of its first upload, so that a sweep with the default three-day cutoff
+  never deletes the files of a write that may still publish.
 - `iceberg_local` serializes publication and drops across Lakeserve processes using the same
-  warehouse directory. A stale writer cannot restore a deleted metadata version or a dropped
+  warehouse directory, with a bounded lock-wait timeout that fails with a retryable error
+  instead of hanging. A stale writer cannot restore a deleted metadata version or a dropped
   table. Object-storage warehouses in this catalog are now read-only; use Glue or Iceberg REST
   to write tables on object storage.
 - If Glue loses the answer to a write and the table is then renamed, the write reports an
   unknown outcome and keeps its files instead of treating the missing old name as a failure.
-- Background maintenance merges statistics over append-only changes when the previous sketches
-  are complete and compatible. Its default fixed cost per compacted file is now 1 MiB instead of
-  4 MiB, reducing rewrites of tiny files on many-partition tables. File-count refreshes share
-  untouched partitions and no longer regress on delayed catalog responses. Insert pressure for
-  dropped tables ages out, and background jobs keep their turn under execution-slot contention.
+- File-count refreshes no longer regress on delayed catalog responses, insert pressure for
+  dropped tables ages out without blocking inserts on unknown pressure, compaction relieves
+  pressured partitions before spending budget on unpressured ones, and background jobs keep
+  their turn under execution-slot contention.
 - `INSERT ... VALUES` into an Iceberg table, and inserts of a Spark Connect client's local
   relation, are buffered by the server and committed with the other inserts into the same table
   that arrive within `insert.interval_ms` (500 ms), as one snapshot. Each statement is still
   answered only once its rows are committed, with its own row count, and fails alone if its own
   rows do not fit the table. A burst of small inserts makes few snapshots and files instead of one
   per statement; a lone insert after another into the same table may wait up to the interval.
-  This applies to `lakeserve local` too. Turn it off per session with
+  In `lakeserve local`, eligible `INSERT ... VALUES` are answered once fitted and buffered, and
+  commit on interval, `insert.commit_size`, before any other statement, or at process exit so
+  sequential scripts batch inserts without waiting on the interval. Turn it off per session with
   `SET lakeserve.async_insert = false`. See [inserting rows](docs/ingest.md).
 - Every query, interactive as well as background, waits for the memory its plan needs before it
   starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
@@ -77,8 +80,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
   for operators that change which rows are returned.
-- Large SQL requests, including `INSERT ... VALUES`, now share CPU slots while being parsed and
-  planned. Small requests still bypass the planning gate.
+- Large SQL requests (64 KiB or more), including `INSERT ... VALUES`, now run parsing and
+  planning under their own per-request CPU-slot identity (carried into execution) so noisy
+  neighbours do not starve other large queries. Small requests still bypass the planning gate.
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on while it still read its build side, as when it ran out of memory or held more keys than the
   filter may, waited until the worker read its partitions to their end: they now learn it at once.

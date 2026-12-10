@@ -267,7 +267,7 @@ async fn an_expired_writer_handoff_discards_its_parquet_upload() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_destructive_sweep_lists_candidates_under_the_publication_lock() {
+async fn a_destructive_sweep_lists_without_the_lock_and_rechecks_head_briefly() {
     let server = Server::new(false).await;
     server
         .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
@@ -292,17 +292,21 @@ async fn a_destructive_sweep_lists_candidates_under_the_publication_lock() {
     let mut sweep =
         Box::pin(server.rows("CALL local.system.remove_orphan_files(table => 'default.t')"));
     tokio::select! {
-        _ = &mut sweep => unreachable!("sweep completed with the table locked"),
+        _ = &mut sweep => unreachable!("sweep completed without rechecking head under the table lock"),
         waiting = eventually(|| async {
             match warehouse_lock.try_lock() {
                 Ok(()) => { warehouse_lock.unlock().unwrap(); false }
                 Err(std::fs::TryLockError::WouldBlock) => true,
                 Err(std::fs::TryLockError::Error(error)) => unreachable!("{error}"),
             }
-        }) => assert!(waiting, "sweep never acquired its shared warehouse lock"),
+        }) => assert!(waiting, "sweep never reached its brief head-recheck lock"),
     }
-    let moved = orphan.with_file_name("another-unpublished.parquet");
-    std::fs::rename(&orphan, &moved).unwrap();
+    // Listing already finished before the sweep waited on the table lock, so a file created now
+    // was not in the candidate set, whereas the previously listed orphan is deleted after the
+    // brief head recheck completes.
+    let later = orphan.with_file_name("added-while-locked.parquet");
+    std::fs::write(&later, b"later").unwrap();
+    backdate(&later);
     drop(table_lock);
     let removed = sweep.await;
     assert_eq!(
@@ -310,9 +314,10 @@ async fn a_destructive_sweep_lists_candidates_under_the_publication_lock() {
             .iter()
             .map(|path| local_path(path))
             .collect::<Vec<_>>(),
-        [moved.to_string_lossy()]
+        [orphan.to_string_lossy()]
     );
-    assert!(!moved.exists());
+    assert!(!orphan.exists());
+    assert!(later.exists());
     assert_eq!(server.rows("SELECT id FROM local.default.t").await, ["1"]);
 }
 
@@ -322,14 +327,22 @@ async fn a_destructive_sweep_enforces_the_minimum_age_and_defaults_to_three_days
     server
         .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
         .await;
-    let orphan = server
+    let young_orphan = server
         .dir
         .path()
-        .join("warehouse/default/t/data/unpublished.parquet");
+        .join("warehouse/default/t/data/young-unpublished.parquet");
+    let old_orphan = server
+        .dir
+        .path()
+        .join("warehouse/default/t/data/old-unpublished.parquet");
     let now = SystemTime::now();
-    std::fs::File::create(&orphan)
+    std::fs::File::create(&young_orphan)
         .unwrap()
         .set_modified(now - Duration::from_secs(60 * 3600))
+        .unwrap();
+    std::fs::File::create(&old_orphan)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(80 * 3600))
         .unwrap();
     let cutoff = |hours: u64| {
         let epoch_seconds = (now - Duration::from_secs(hours * 3600))
@@ -341,8 +354,12 @@ async fn a_destructive_sweep_enforces_the_minimum_age_and_defaults_to_three_days
             .to_string()
     };
     let call = "CALL local.system.remove_orphan_files(table => 'default.t'";
-    assert!(server.rows(&format!("{call})")).await.is_empty());
-    for unsafe_cutoff in ["2100-01-01 00:00:00".to_string(), cutoff(24), cutoff(47)] {
+    for unsafe_cutoff in [
+        "2100-01-01 00:00:00".to_string(),
+        cutoff(24),
+        cutoff(47),
+        cutoff(71),
+    ] {
         let error = run_sql(
             &server.server,
             "unsafe-cutoff",
@@ -353,22 +370,19 @@ async fn a_destructive_sweep_enforces_the_minimum_age_and_defaults_to_three_days
         .err()
         .unwrap();
         assert!(error.to_string().contains("older_than"), "{error}");
-        assert!(orphan.is_file());
+        assert!(young_orphan.is_file());
+        assert!(old_orphan.is_file());
     }
-    let removed = server
-        .rows(&format!(
-            "{call}, older_than => TIMESTAMP '{}')",
-            cutoff(49)
-        ))
-        .await;
+    let removed = server.rows(&format!("{call})")).await;
     assert_eq!(
         removed
             .iter()
             .map(|path| local_path(path))
             .collect::<Vec<_>>(),
-        [orphan.to_string_lossy()]
+        [old_orphan.to_string_lossy()]
     );
-    assert!(!orphan.exists());
+    assert!(!old_orphan.exists());
+    assert!(young_orphan.is_file());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1206,7 +1220,7 @@ async fn a_table_of_many_partitions_of_one_small_file_has_no_backpressure() {
     assert_eq!(server.data_files("wide").await.len(), 1024);
     let counts = server.counts("wide").await;
     assert!(counts.maintained);
-    assert_eq!(counts.partitions.size(), 1024);
+    assert_eq!(counts.partitions.len(), 1024);
     assert_eq!(counts.unfinished_files(), 1024);
     let policy = Policy::for_table(&counts.properties);
     assert_eq!(insert_pressure(&counts, &policy), InsertPressure::None);
@@ -1292,19 +1306,26 @@ async fn an_idle_partition_converges_to_few_files_without_new_inserts() {
 async fn maintenance_reports_each_candidate_returned_by_its_orphan_sweep() {
     let server = Server::new(true).await;
     server
-        .sql("CREATE TABLE local.default.t USING iceberg AS SELECT 1 AS id")
-        .await;
-    for file in ["first.parquet", "second.parquet"] {
-        std::fs::File::create(
-            server
-                .dir
-                .path()
-                .join("warehouse/default/t/data")
-                .join(file),
+        .sql(
+            "CREATE TABLE local.default.t USING iceberg \
+             TBLPROPERTIES ('lakeserve.maintenance.orphan-interval-ms' = '1') \
+             AS SELECT 1 AS id",
         )
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
-        .unwrap();
+        .await;
+    for (file, bytes) in [
+        ("first.parquet", b"abcdef".as_slice()),
+        ("second.parquet", b"0123456789".as_slice()),
+    ] {
+        let path = server
+            .dir
+            .path()
+            .join("warehouse/default/t/data")
+            .join(file);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
     }
     let service = server.service();
     assert!(
@@ -1312,6 +1333,8 @@ async fn maintenance_reports_each_candidate_returned_by_its_orphan_sweep() {
         "{:?}",
         service.status()
     );
+    assert_eq!(counter(&service, "orphan_bytes_found_total"), 16);
+    assert_eq!(counter(&service, "orphan_bytes_deleted_total"), 16);
     service.shutdown().await;
     server.stop().await;
 }

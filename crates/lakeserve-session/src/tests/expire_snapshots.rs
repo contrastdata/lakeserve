@@ -163,7 +163,7 @@ async fn sweeps_keep_relative_statistics_with_an_escaped_key() -> Result<()> {
 }
 
 #[tokio::test]
-async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -> Result<()> {
+async fn rest_orphan_sweeps_delete_by_default_unless_dry_run_or_gc_disabled() -> Result<()> {
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
@@ -175,7 +175,7 @@ async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -
 
     let seed = local().await?;
     seed.sql("CREATE TABLE t (id BIGINT) USING iceberg").await?;
-    for opt_in in [false, true] {
+    for gc_enabled in [true, false] {
         let mut head = metadata(&seed, "default/t")?;
         head.location = "s3://bucket/t".into();
         let retained = "s3://bucket/t/metadata/00001-retained.metadata.json";
@@ -184,10 +184,9 @@ async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -
                 timestamp_ms: head.last_updated_ms,
                 metadata_file: retained.into(),
             });
-        head.properties.insert(
-            "lakeserve.maintenance.orphan-delete-without-lock".into(),
-            opt_in.to_string(),
-        );
+        if !gc_enabled {
+            head.properties.insert("gc.enabled".into(), "false".into());
+        }
         let bytes = head.to_json()?;
         let rest = MockServer::start().await;
         Mock::given(method("GET"))
@@ -241,22 +240,29 @@ async fn rest_orphan_sweeps_report_without_deleting_unless_the_table_opts_in() -
         std::fs::write(&file, b"unpublished")?;
         std::fs::File::open(&file)?.set_modified(UNIX_EPOCH)?;
         let call = "CALL spark_catalog.system.remove_orphan_files(table => 't'";
+        if !gc_enabled {
+            assert!(tables.sql(&format!("{call})")).await.is_err());
+            assert!(file.exists());
+            assert!(dir.join(metadata_file).exists());
+            continue;
+        }
+        // dry_run => true only lists.
         assert_eq!(
             rows_of(&tables.sql(&format!("{call}, dry_run => true)")).await?)?,
             expected
         );
         assert!(file.exists());
-        if !opt_in {
-            assert!(
-                tables
-                    .sql(&format!("{call}, dry_run => false)"))
-                    .await
-                    .is_err()
-            );
-        }
+        // A cutoff younger than 3 days is rejected for destructive sweeps.
+        assert!(
+            tables
+                .sql(&format!("{call}, older_than => current_timestamp())"))
+                .await
+                .is_err()
+        );
+        // Default deletes on REST without requiring any opt-in property.
         assert_eq!(rows_of(&tables.sql(&format!("{call})")).await?)?, expected);
-        assert_eq!(file.exists(), !opt_in);
-        assert_eq!(dir.join(metadata_file).exists(), !opt_in);
+        assert!(!file.exists());
+        assert!(!dir.join(metadata_file).exists());
         assert!(reachable.iter().all(|name| dir.join(name).exists()));
     }
     Ok(())

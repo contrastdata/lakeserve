@@ -25,7 +25,7 @@ use lakeserve_common_datafusion::session::activity::SessionLease;
 use lakeserve_session::error::SessionError;
 use lakeserve_spark_connect::auth::{Authenticator, Verdict, too_many_attempts};
 use lakeserve_spark_connect::entrypoint::{Endpoint, EndpointShutdown};
-use lakeserve_spark_connect::server::SparkConnectServer;
+use lakeserve_spark_connect::server::{PlanningWork, SparkConnectServer};
 use lakeserve_spark_connect::spark::connect::execute_plan_response::{
     ResponseType, SqlCommandResult,
 };
@@ -2187,8 +2187,9 @@ impl Connection {
             }
             let incoming = incoming?;
             let size = incoming.body.len();
+            let request_work = server.planning_work(size);
             let message = server
-                .plan_request(size, async {
+                .plan_work(size, request_work.as_ref(), async {
                     parse_frontend(incoming.tag, incoming.body.clone())
                 })
                 .await?;
@@ -2220,9 +2221,7 @@ impl Connection {
                 _ if skipping => {}
                 Frontend::Flush => self.flush().await?,
                 Frontend::Query(sql) => {
-                    server
-                        .plan_request(sql.len(), self.simple_query(&sql))
-                        .await?;
+                    Box::pin(self.simple_query(&sql, request_work)).await?;
                     self.out.ready_for_query(self.transaction.status());
                     self.flush().await?;
                 }
@@ -2239,24 +2238,7 @@ impl Connection {
                 }
                 Frontend::CopyData | Frontend::CopyDone | Frontend::CopyFail => {}
                 message => {
-                    let retained = match &message {
-                        Frontend::Bind {
-                            statement: name, ..
-                        }
-                        | Frontend::Describe {
-                            portal: false,
-                            name,
-                        } => self.statements.get(name).map_or(0, |s| s.sql.len()),
-                        Frontend::Describe { portal: true, name }
-                        | Frontend::Execute { portal: name, .. } => {
-                            self.portals.get(name).map_or(0, |p| p.planning_bytes)
-                        }
-                        _ => 0,
-                    };
-                    if let Err(error) = server
-                        .plan_request(size.saturating_add(retained), self.extended(message))
-                        .await
-                    {
+                    if let Err(error) = Box::pin(self.extended(message, size, request_work)).await {
                         if error.severity == Severity::Fatal {
                             return Err(error);
                         }
@@ -2293,11 +2275,11 @@ impl Connection {
         }
     }
 
-    async fn simple_query(&mut self, sql: &str) -> Result<(), PgError> {
+    async fn simple_query(&mut self, sql: &str, work: Option<PlanningWork>) -> Result<(), PgError> {
         // A simple query ends the unnamed statement and portal, as PostgreSQL's does.
         self.statements.remove("");
         self.portals.remove("");
-        let result = self.simple_statements(sql).await;
+        let result = self.simple_statements(sql, work).await;
         // Outside a transaction block a simple query runs in a transaction of its own, whose
         // end closes the portals.
         if self.transaction == Transaction::Idle {
@@ -2306,43 +2288,56 @@ impl Connection {
         result
     }
 
-    async fn simple_statements(&mut self, sql: &str) -> Result<(), PgError> {
-        let statements = match crate::lexer::split_statements(sql) {
-            Ok(statements) => statements,
-            Err(error) => {
-                self.fail_statement(&error, sql);
+    async fn simple_statements(
+        &mut self,
+        sql: &str,
+        work: Option<PlanningWork>,
+    ) -> Result<(), PgError> {
+        let server = Arc::clone(&self.shared.server);
+        let mut parse_work = work.or_else(|| server.planning_work(sql.len()));
+        // Gate only parsing, classification and pre-execution write checks here, never execution
+        // or result streaming.
+        let parsed = server
+            .plan_work(sql.len(), parse_work.as_ref(), async {
+                let statements = match crate::lexer::split_statements(sql) {
+                    Ok(statements) => statements,
+                    Err(error) => return Ok(Err((error, sql))),
+                };
+                if statements.iter().all(|s| s.trim().is_empty()) {
+                    return Ok(Ok(None));
+                }
+                let mut kinds = Vec::with_capacity(statements.len());
+                for statement in &statements {
+                    match classify(statement) {
+                        Ok(Kind::Empty) => {}
+                        Ok(kind) => kinds.push((*statement, kind)),
+                        Err(error) => return Ok(Err((error, *statement))),
+                    }
+                }
+                // What is planned before the statements run is stopped as a statement is. The
+                // session in Lakeserve is set again from the settings before each statement that
+                // runs there, so that a session command among them may set what cannot be.
+                let guard = self.guard();
+                let prepared = guard.run(self.check_writes(&kinds)).await;
+                self.unguard();
+                match prepared {
+                    Ok(()) => Ok(Ok(Some(kinds))),
+                    Err(error) if error.severity == Severity::Fatal => Err(error),
+                    Err(error) => Ok(Err((error, sql))),
+                }
+            })
+            .await?;
+        let kinds = match parsed {
+            Ok(Some(kinds)) => kinds,
+            Ok(None) => {
+                self.out.empty_query_response();
+                return Ok(());
+            }
+            Err((error, text)) => {
+                self.fail_statement(&error, text);
                 return Ok(());
             }
         };
-        if statements.iter().all(|s| s.trim().is_empty()) {
-            self.out.empty_query_response();
-            return Ok(());
-        }
-        let mut kinds = Vec::with_capacity(statements.len());
-        for statement in &statements {
-            match classify(statement) {
-                Ok(Kind::Empty) => {}
-                Ok(kind) => kinds.push((*statement, kind)),
-                Err(error) => {
-                    self.fail_statement(&error, statement);
-                    return Ok(());
-                }
-            }
-        }
-        // What is planned before the statements run is stopped as a statement is. The session in
-        // Lakeserve is set again from the settings before each statement that runs there, so
-        // that a session command among them may set what cannot be.
-        let guard = self.guard();
-        let prepared = guard.run(self.check_writes(&kinds)).await;
-        self.unguard();
-        match prepared {
-            Ok(()) => {}
-            Err(error) if error.severity == Severity::Fatal => return Err(error),
-            Err(error) => {
-                self.fail_statement(&error, sql);
-                return Ok(());
-            }
-        }
         // Several statements outside a transaction block run in an implicit transaction, whose
         // failure undoes the settings they made. A statement that ends a transaction or opens a
         // block ends it, and one that leaves the connection outside a block opens another for
@@ -2363,11 +2358,12 @@ impl Connection {
             if boundary {
                 implicit = None;
             }
+            let stmt_work = if count == 1 { parse_work.take() } else { None };
             let prepared = Arc::new(Prepared::new(statement.to_string(), kind, vec![]));
             let mut portal = Portal::new(prepared, vec![], vec![]);
             let guard = self.guard();
             self.implicit_block = several && self.transaction == Transaction::Idle;
-            let result = self.execute(&mut portal, 0, true, &guard).await;
+            let result = Box::pin(self.execute(&mut portal, 0, true, &guard, stmt_work)).await;
             self.implicit_block = false;
             self.unguard();
             match result {
@@ -2435,7 +2431,13 @@ impl Connection {
         self.fail(error);
     }
 
-    async fn extended(&mut self, message: Frontend) -> Result<(), PgError> {
+    async fn extended(
+        &mut self,
+        message: Frontend,
+        size: usize,
+        request_work: Option<PlanningWork>,
+    ) -> Result<(), PgError> {
+        let server = Arc::clone(&self.shared.server);
         match message {
             Frontend::Parse { name, query, types } => {
                 // The unnamed statement goes first, as in PostgreSQL, so that a Parse that
@@ -2454,8 +2456,15 @@ impl Connection {
                 }
                 // Planning what a statement's parameters are can read tables: it is stopped as
                 // a statement is.
+                let bytes = size.max(query.len());
                 let guard = self.guard();
-                let prepared = guard.run(self.prepare(&query, &types)).await;
+                let prepared = guard
+                    .run(server.plan_work(
+                        bytes,
+                        request_work.as_ref(),
+                        self.prepare(&query, &types),
+                    ))
+                    .await;
                 self.unguard();
                 let mut prepared = prepared?;
                 // The name is kept as the statement's key, and charged with it.
@@ -2515,48 +2524,54 @@ impl Connection {
                     ));
                 }
                 let time_zone = self.settings.time_zone;
-                let values = params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, value)| match value {
-                        None => Ok(Value::Null),
-                        Some(bytes) => decode_param(
-                            prepared.param_types[i],
-                            is_binary(&param_formats, i),
-                            bytes,
-                            &time_zone,
-                        ),
+                let bind_bytes = size.saturating_add(prepared.sql.len());
+                let (values, parameter_bytes, planning_bytes) = server
+                    .plan_work(bind_bytes, request_work.as_ref(), async {
+                        let values = params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, value)| match value {
+                                None => Ok(Value::Null),
+                                Some(bytes) => decode_param(
+                                    prepared.param_types[i],
+                                    is_binary(&param_formats, i),
+                                    bytes,
+                                    &time_zone,
+                                ),
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let (parameter_bytes, largest) = values
+                            .iter()
+                            .map(value_bytes)
+                            .fold((0usize, 0usize), |(sum, max), bytes| {
+                                (sum + bytes, max.max(bytes))
+                            });
+                        let sql = &prepared.sql;
+                        let small = lakeserve_spark_connect::insert::SMALL_WORK;
+                        let mut planning_bytes = sql.len().saturating_add(parameter_bytes);
+                        if planning_bytes < small
+                            && largest.saturating_mul(sql.len()) >= small - sql.len()
+                        {
+                            let references = significant(sql)?
+                                .iter()
+                                .filter(|t| t.param().is_some())
+                                .count();
+                            let expanded = largest.saturating_mul(2).saturating_mul(references);
+                            planning_bytes = planning_bytes.max(sql.len().saturating_add(expanded));
+                        }
+                        Ok::<_, PgError>((values, parameter_bytes, planning_bytes))
                     })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .await?;
                 if self.transaction == Transaction::Failed && !is_transaction_end(&prepared.kind) {
                     return Err(aborted());
                 }
-                let (parameter_bytes, largest) = values
-                    .iter()
-                    .map(value_bytes)
-                    .fold((0usize, 0usize), |(sum, max), bytes| {
-                        (sum + bytes, max.max(bytes))
-                    });
                 let bytes = RETAINED_COST
                     + portal.len()
                     + parameter_bytes
                     + result_formats.len() * size_of::<i16>();
                 let retained = self.retain(bytes)?;
                 let mut bound = Portal::new(prepared, values, result_formats);
-                let sql = &bound.statement.sql;
-                let small = lakeserve_spark_connect::insert::SMALL_WORK;
-                bound.planning_bytes = sql.len().saturating_add(parameter_bytes);
-                if bound.planning_bytes < small
-                    && largest.saturating_mul(sql.len()) >= small - sql.len()
-                {
-                    let references = significant(sql)?
-                        .iter()
-                        .filter(|t| t.param().is_some())
-                        .count();
-                    let expanded = largest.saturating_mul(2).saturating_mul(references);
-                    bound.planning_bytes =
-                        bound.planning_bytes.max(sql.len().saturating_add(expanded));
-                }
+                bound.planning_bytes = planning_bytes;
                 bound.seq = self.next_portal;
                 bound._retained = Some(retained);
                 self.next_portal += 1;
@@ -2570,8 +2585,17 @@ impl Connection {
                 let prepared = self.statement(&name)?;
                 let literals = null_literals(&prepared.param_types);
                 let guard = self.guard();
+                let describe_bytes = size.saturating_add(prepared.sql.len());
                 let schema = match guard.run(self.ensure_synced_for(&prepared.kind)).await {
-                    Ok(()) => guard.run(self.describe(&prepared, &literals, &guard)).await,
+                    Ok(()) => {
+                        guard
+                            .run(server.plan_work(
+                                describe_bytes,
+                                request_work.as_ref(),
+                                self.describe(&prepared, &literals, &guard),
+                            ))
+                            .await
+                    }
                     Err(error) => Err(error),
                 };
                 self.unguard();
@@ -2600,8 +2624,13 @@ impl Connection {
                             Literals(literals_of(&portal.params, &portal.statement.param_types));
                         let statement = Arc::clone(&portal.statement);
                         let guard = self.guard();
+                        let describe_bytes = size.saturating_add(portal.planning_bytes);
                         let schema = guard
-                            .run(self.describe(&statement, &literals, &guard))
+                            .run(server.plan_work(
+                                describe_bytes,
+                                request_work.as_ref(),
+                                self.describe(&statement, &literals, &guard),
+                            ))
                             .await;
                         self.unguard();
                         schema
@@ -2648,7 +2677,7 @@ impl Connection {
                 })?;
                 let guard = self.guard();
                 let max = usize::try_from(max_rows).unwrap_or(0);
-                let result = self.execute(&mut portal, max, false, &guard).await;
+                let result = Box::pin(self.execute(&mut portal, max, false, &guard, None)).await;
                 self.unguard();
                 if !matches!(result, Ok(true)) {
                     portal.running = None;
@@ -2985,6 +3014,7 @@ impl Connection {
         max: usize,
         describe: bool,
         guard: &Guard,
+        work: Option<PlanningWork>,
     ) -> Result<bool, PgError> {
         let statement = Arc::clone(&portal.statement);
         if self.transaction == Transaction::Failed && !is_transaction_end(&statement.kind) {
@@ -3036,16 +3066,22 @@ impl Connection {
                             statement.sql.clone(),
                             Shape::Query,
                         ),
-                        None => match self.start_lakeserve(&statement, portal, guard).await? {
-                            Some(running) => running,
-                            None => return Ok(false),
-                        },
+                        None => {
+                            match Box::pin(self.start_lakeserve(&statement, portal, guard, work))
+                                .await?
+                            {
+                                Some(running) => running,
+                                None => return Ok(false),
+                            }
+                        }
                     }
                 }
-                Kind::Lakeserve => match self.start_lakeserve(&statement, portal, guard).await? {
-                    Some(running) => running,
-                    None => return Ok(false),
-                },
+                Kind::Lakeserve => {
+                    match Box::pin(self.start_lakeserve(&statement, portal, guard, work)).await? {
+                        Some(running) => running,
+                        None => return Ok(false),
+                    }
+                }
             };
             portal.running = Some(running);
         }
@@ -3105,15 +3141,19 @@ impl Connection {
         statement: &Prepared,
         portal: &Portal,
         guard: &Guard,
+        work: Option<PlanningWork>,
     ) -> Result<Option<Running>, PgError> {
+        let server = Arc::clone(&self.shared.server);
         let sql = &statement.sql;
+        let planning_bytes = portal.planning_bytes.max(sql.len());
+        let work = work.or_else(|| server.planning_work(planning_bytes));
         let literals = Literals(literals_of(&portal.params, &statement.param_types));
         let translation = guard
-            .run(async {
+            .run(server.plan_work(planning_bytes, work.as_ref(), async {
                 let database = self.database().await?;
                 let casts = self.insert_casts(sql, &database).await?;
                 translate_with_literals(sql, &literals, &database, &casts)
-            })
+            }))
             .await?;
         let shape = Shape::of(&translation.sql, sql);
         if shape.is_write() && self.settings.read_only() {
@@ -3130,7 +3170,7 @@ impl Connection {
             self.out.error(notice);
         }
         let started = self
-            .run_lakeserve(sql, &translation.sql, shape, guard)
+            .run_lakeserve(sql, &translation.sql, shape, guard, planning_bytes, work)
             .await;
         // A command such as `USE` may have changed the session's database, however it ended.
         if shape == Shape::Command {
@@ -3157,9 +3197,12 @@ impl Connection {
         spark_sql: &str,
         shape: Shape,
         guard: &Guard,
+        planning_bytes: usize,
+        work: Option<PlanningWork>,
     ) -> Result<Option<Running>, PgError> {
+        let server = Arc::clone(&self.shared.server);
         let stream = guard
-            .run(async {
+            .run(server.plan_work(planning_bytes, work.as_ref(), async {
                 self.server()
                     .execute_sql_responses(
                         self.session_id.clone(),
@@ -3169,7 +3212,7 @@ impl Connection {
                     )
                     .await
                     .map_err(|status| from_status(&status))
-            })
+            }))
             .await?;
         let mut rows = Rows::spark(stream);
         if !shape.returns_rows() {

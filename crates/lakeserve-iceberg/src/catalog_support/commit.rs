@@ -251,6 +251,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 log::warn!("Iceberg catalog commit conflict: {err}");
                 Ok(CatalogCommitOutcome::Conflict)
             }
+            Err(CatalogError::Unavailable(err)) => Err(DataFusionError::External(Box::new(
+                lakeserve_common_datafusion::error::UnavailableError::new(err),
+            ))),
             Err(err) => Err(external_error(err)),
         }
     }

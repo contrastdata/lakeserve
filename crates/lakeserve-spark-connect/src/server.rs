@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -44,12 +45,14 @@ use crate::spark::connect::{
     ReleaseExecuteResponse, ReleaseSessionRequest, ReleaseSessionResponse, config_request, plan,
 };
 
+/// Per-request CPU-slot identity carried from parsing through planning and execution.
+pub type PlanningWork = Arc<Work>;
+
 pub struct SparkConnectServer {
     pub(crate) ingest_session: ServerSessions,
     session_manager: SessionManager,
     admission: AdmissionControl,
     queries: Arc<QueryCounters>,
-    planning_work: Arc<Work>,
     /// The executions that cannot be reattached, each tracked until it ends, so that a stopping
     /// server lets them finish within its grace period whatever endpoint started them.
     executions: TaskTracker,
@@ -58,6 +61,8 @@ pub struct SparkConnectServer {
     file_counts: Arc<FileCounts>,
     /// Table maintenance, once the server has started it.
     maintenance: OnceLock<Arc<MaintenanceService>>,
+    /// Count of large-request planning scopes gated under CPU slots on this server.
+    large_plans: AtomicU64,
 }
 
 impl SparkConnectServer {
@@ -74,10 +79,10 @@ impl SparkConnectServer {
             session_manager,
             admission,
             queries,
-            planning_work: Work::new(),
             executions: TaskTracker::new(),
             file_counts: Arc::default(),
             maintenance: OnceLock::new(),
+            large_plans: AtomicU64::new(0),
         }
     }
 
@@ -86,12 +91,37 @@ impl SparkConnectServer {
         &self.file_counts
     }
 
-    /// Runs large request planning under the server's slots, before the target table is known.
+    /// Creates a per-request CPU-slot identity when a request is large enough to be gated during
+    /// parsing and planning.
+    pub fn planning_work(&self, bytes: usize) -> Option<Arc<Work>> {
+        (bytes >= crate::insert::SMALL_WORK).then(Work::new)
+    }
+
+    /// Runs large request planning under the server's CPU slots with an identity of its own,
+    /// unless the caller already runs under one.
     pub async fn plan_request<F: Future>(&self, bytes: usize, plan: F) -> F::Output {
-        if bytes < crate::insert::SMALL_WORK {
+        self.plan_work(bytes, None, plan).await
+    }
+
+    /// Number of large-request planning scopes gated under CPU slots on this server.
+    pub fn large_plans(&self) -> u64 {
+        self.large_plans.load(Ordering::Relaxed)
+    }
+
+    /// Runs large request planning under `work` (or a fresh identity if `None`), unless `bytes` is
+    /// small or the caller already runs under a query identity.
+    pub async fn plan_work<F: Future>(
+        &self,
+        bytes: usize,
+        work: Option<&Arc<Work>>,
+        plan: F,
+    ) -> F::Output {
+        if bytes < crate::insert::SMALL_WORK || lakeserve_memory::current().is_some() {
             plan.await
         } else {
-            Tracked::gated(plan, self.planning_work.query()).await
+            self.large_plans.fetch_add(1, Ordering::Relaxed);
+            let query = work.map_or_else(|| Work::new().query(), Work::query);
+            Tracked::gated(plan, query).await
         }
     }
 

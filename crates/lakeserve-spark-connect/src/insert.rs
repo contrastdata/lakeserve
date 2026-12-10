@@ -158,6 +158,9 @@ pub(crate) async fn buffered(
     plan: &LogicalPlan,
     execution: Weak<Execution>,
 ) -> Result<Option<SendableRecordBatchStream>> {
+    if let Ok(local) = ctx.extension::<crate::local_insert::LocalInserts>() {
+        return crate::local_insert::buffered_local(ctx, local, plan).await;
+    }
     let enabled = LakeserveOptions::of(ctx.state_ref().read().config().options())?.async_insert;
     if !enabled {
         return Ok(None);
@@ -308,14 +311,14 @@ fn insert_error(error: InsertError<DataFusionError>) -> DataFusionError {
 }
 
 /// The session of `ctx`, with its queries run as queries of `work`.
-fn with_work(ctx: &SessionContext, work: &Arc<Work>) -> SessionContext {
+pub(crate) fn with_work(ctx: &SessionContext, work: &Arc<Work>) -> SessionContext {
     let mut state = ctx.state();
     state.config_mut().set_extension(Arc::clone(work));
     SessionContext::new_with_state(state)
 }
 
 /// Plans `plan` and runs it to its end through the session's job runner.
-async fn run_plan(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
+pub(crate) async fn run_plan(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
     let (physical, ..) = plan_replannable(ctx, NamedPlan { plan, fields: None })
         .await
         .map_err(plan_error)?;
@@ -392,7 +395,7 @@ impl Append for SessionAppend {
 
 /// Commits `batches` to `table` in the session of `ctx` with an ordinary insert plan, provided
 /// that the table still has the UUID of `table`, and answers the snapshot that holds them.
-async fn commit_rows(
+pub(crate) async fn commit_rows(
     ctx: &SessionContext,
     table: &TableKey,
     batches: Vec<RecordBatch>,

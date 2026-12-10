@@ -30,6 +30,7 @@ use arguments::{
 pub(crate) use compute_table_stats::commit_table_stats;
 use descriptor::IcebergProcedureType;
 pub(crate) use logical::{IcebergProcedureNode, ProcedureInput};
+pub use remove_orphan_files::{OrphanSweepStats, process_orphan_sweep_stats};
 pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
 use table::{ProcedureTable, load_current_metadata};

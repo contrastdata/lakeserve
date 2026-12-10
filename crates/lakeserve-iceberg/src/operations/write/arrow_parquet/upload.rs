@@ -21,7 +21,7 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 
-use crate::operations::write::uncommitted::{UncommittedFiles, finish_upload};
+use crate::operations::write::uncommitted::{InFlightGuard, UncommittedFiles, finish_upload};
 
 /// A part in flight when its upload is aborted may still land, and S3 then keeps the upload with
 /// the parts that landed: an aborted upload is aborted again after each of these.
@@ -104,16 +104,19 @@ struct AbortOnDropUpload {
     cleanups: &'static Cleanups,
     store: Arc<dyn ObjectStore>,
     path: Path,
+    _in_flight: InFlightGuard,
     completing: bool,
 }
 
 impl AbortOnDropUpload {
     fn new(upload: Box<dyn MultipartUpload>, store: Arc<dyn ObjectStore>, path: Path) -> Self {
+        let in_flight = InFlightGuard::new(path.clone());
         Self {
             inner: Some(upload),
             cleanups: cleanup::process(),
             store,
             path,
+            _in_flight: in_flight,
             completing: false,
         }
     }

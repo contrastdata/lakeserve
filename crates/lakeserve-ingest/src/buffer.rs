@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use arrow::array::RecordBatch;
@@ -53,6 +53,8 @@ struct Table<A: Append> {
     pending: Mutex<Vec<Statement<A>>>,
     /// Told when a statement's rows arrive.
     arrived: Notify,
+    /// Whether a background pressure refresh is already running for this table.
+    refreshing: AtomicBool,
 }
 
 struct Statement<A: Append> {
@@ -183,7 +185,7 @@ impl<A: Append> Buffer<A> {
         };
         if matches!(
             inner.pressure.current(table),
-            None | Some(InsertPressure::Reject { .. })
+            Some(InsertPressure::Reject { .. })
         ) {
             self.check_direct_insert(table).await?;
         }
@@ -247,6 +249,31 @@ impl<A: Append> Inner<A> {
             .await
     }
 
+    /// Refreshes pressure in the background, at most one read per table at a time, so unknown or
+    /// failed pressure reads never block an insert inline.
+    fn spawn_refresh(self: &Arc<Self>, table: &Arc<Table<A>>, key: TableKey) {
+        if self.closing.is_cancelled()
+            || table
+                .refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let inner = Arc::clone(self);
+        let table = Arc::clone(table);
+        self.tasks.spawn(async move {
+            struct Clear<'a>(&'a AtomicBool);
+            impl Drop for Clear<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _clear = Clear(&table.refreshing);
+            let _ = inner.refresh(&key).await;
+        });
+    }
+
     /// The buffer of `key`, kept from now on by a task of its own; `None` once closed.
     fn table(self: &Arc<Self>, tables: &mut Tables<A>, key: &TableKey) -> Option<Arc<Table<A>>> {
         if tables.closed {
@@ -260,6 +287,7 @@ impl<A: Append> Inner<A> {
             work: Work::new(),
             pending: Mutex::new(Vec::new()),
             arrived: Notify::new(),
+            refreshing: AtomicBool::new(false),
         });
         tables.by_uuid.insert(key.uuid, Arc::clone(&table));
         self.counters
@@ -296,10 +324,15 @@ impl<A: Append> Inner<A> {
             let Some(key) = self.wait_for_rows(&table).await else {
                 return;
             };
-            let extra = match self.refresh(&key).await {
-                Some(InsertPressure::Slow { extra_interval }) => extra_interval,
-                Some(InsertPressure::Reject { retry_after }) => retry_after,
-                _ => std::time::Duration::ZERO,
+            let extra = if last_commit.is_some() && self.pressure.current(&key).is_some() {
+                match self.refresh(&key).await {
+                    Some(InsertPressure::Slow { extra_interval }) => extra_interval,
+                    Some(InsertPressure::Reject { retry_after }) => retry_after,
+                    _ => std::time::Duration::ZERO,
+                }
+            } else {
+                self.spawn_refresh(&table, key.clone());
+                std::time::Duration::ZERO
             };
             if let Some(last) = last_commit {
                 let due = last + self.options.interval + extra;

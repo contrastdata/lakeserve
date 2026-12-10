@@ -7,6 +7,19 @@
 use super::*;
 
 #[derive(Debug, Default)]
+struct ReachabilityPause {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+pub(super) async fn pause_after_reachability(ctx: &TaskContext) {
+    if let Some(pause) = ctx.session_config().get_extension::<ReachabilityPause>() {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
+#[derive(Debug, Default)]
 struct DeletionPause {
     reached: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -765,55 +778,61 @@ pub(in crate::procedure) mod files {
             .manifest("again", &[(DataContentType::Data, path.clone())])
             .await;
         table.snapshot(3, &[&again]).await;
-        let pause = Arc::new(super::DeletionPause::default());
+        let reach_pause = Arc::new(super::ReachabilityPause::default());
+        let delete_pause = Arc::new(super::DeletionPause::default());
         let config = table
             .ctx
             .session_config()
             .clone()
             .with_extension(Arc::new(CommitTurns::default()))
-            .with_extension(Arc::clone(&pause));
+            .with_extension(Arc::clone(&reach_pause))
+            .with_extension(Arc::clone(&delete_pause));
         let ctx = TaskContext::default()
             .with_runtime(table.ctx.runtime_env())
             .with_session_config(config);
         let call = super::call();
         let expire = super::execute_expire(&ctx, &table.url, &[], None, &call);
         let writer = async {
-            pause.reached.notified().await;
+            // While expiry is between reachability read and brief version recheck, `commit_turn`
+            // is NOT held, so the writer acquires it immediately and publishes snapshot 3.
+            reach_pause.reached.notified().await;
             let turn = commit_turn(ctx.session_config(), table.url.as_str());
             tokio::pin!(turn);
-            let _turn = match turn.as_mut().now_or_never() {
-                Some(guard) => guard,
-                None => {
-                    pause.resume.notify_one();
-                    turn.await
-                }
-            }
-            .expect("writer's commit turn");
-            let path = "t/data/first.parquet".into();
-            let published = if table.store.head(&path).await.is_ok() {
-                table
-                    .put(
-                        &version(3),
-                        serde_json::to_vec(&with_snapshots(&[2, 3])).expect("reintroduced"),
-                    )
-                    .await;
-                true
-            } else {
-                false
-            };
-            pause.resume.notify_one();
-            published
+            let _turn = turn
+                .as_mut()
+                .now_or_never()
+                .expect("commit_turn must not be held during reachability scan")
+                .expect("writer's commit turn");
+            table
+                .put(
+                    &version(3),
+                    serde_json::to_vec(&with_snapshots(&[2, 3])).expect("reintroduced"),
+                )
+                .await;
+            drop(_turn);
+            reach_pause.resume.notify_one();
+
+            // During the delete phase, `commit_turn` is also NOT held.
+            delete_pause.reached.notified().await;
+            let turn = commit_turn(ctx.session_config(), table.url.as_str());
+            tokio::pin!(turn);
+            assert!(
+                turn.as_mut().now_or_never().is_some(),
+                "commit_turn must not be held during file deletion"
+            );
+            delete_pause.resume.notify_one();
+            true
         };
         let (expired, published) = tokio::join!(expire, writer);
         assert_eq!(expired.expect("expiry").0, 1);
+        assert!(published);
         assert!(
-            !published
-                || table
-                    .store
-                    .head(&"t/data/first.parquet".into())
-                    .await
-                    .is_ok(),
-            "expiry deleted data from snapshot 3"
+            table
+                .store
+                .head(&"t/data/first.parquet".into())
+                .await
+                .is_ok(),
+            "expiry deleted data from snapshot 3 despite brief version recheck"
         );
     }
 

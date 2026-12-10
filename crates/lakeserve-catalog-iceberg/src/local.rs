@@ -1313,7 +1313,19 @@ fn table_lock_name(relative: &std::path::Path) -> String {
     format!(".lakeserve-table-{:02x}.lock", hash as u8)
 }
 
+/// Maximum time a local catalog operation waits to acquire an OS file lock before failing with a
+/// retryable [`CatalogError::Unavailable`].
+const LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn lock_file(path: &std::path::Path, exclusive: bool) -> CatalogResult<std::fs::File> {
+    lock_file_with_timeout(path, exclusive, LOCK_WAIT_TIMEOUT).await
+}
+
+async fn lock_file_with_timeout(
+    path: &std::path::Path,
+    exclusive: bool,
+    timeout: std::time::Duration,
+) -> CatalogResult<std::fs::File> {
     let failed =
         |e: std::io::Error| CatalogError::External(format!("cannot lock {}: {e}", path.display()));
     let file = tokio::fs::OpenOptions::new()
@@ -1326,6 +1338,7 @@ async fn lock_file(path: &std::path::Path, exclusive: bool) -> CatalogResult<std
         .map_err(failed)?
         .into_std()
         .await;
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let lock = if exclusive {
             file.try_lock()
@@ -1335,7 +1348,16 @@ async fn lock_file(path: &std::path::Path, exclusive: bool) -> CatalogResult<std
         match lock {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(CatalogError::Unavailable(format!(
+                        "timed out waiting {}ms for local catalog lock {}: retry later",
+                        timeout.as_millis(),
+                        path.display()
+                    )));
+                }
+                let step = std::time::Duration::from_millis(10).min(deadline - now);
+                tokio::time::sleep(step).await;
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
         }

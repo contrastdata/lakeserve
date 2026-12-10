@@ -125,7 +125,6 @@ percent-encoding = "2.3.2"
 dashmap = "6.2.1"
 itertools = "0.15.0"
 moka = { version = "0.12.15", features = ["sync", "future"] }
-rpds = { version = "1.2.1", features = ["serde"] }
 quick_cache = { version = "0.6.24", default-features = false }
 rustix = { version = "1.1.4" }
 bytes = "1.11.1"
