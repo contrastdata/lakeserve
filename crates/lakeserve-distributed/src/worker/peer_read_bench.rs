@@ -229,6 +229,7 @@ fn peer_read_bench() {
     let owner_mesh = runtime("owner-mesh", mesh_threads, &owner_cpus);
     let owner_io = runtime("owner-io", io_threads, &owner_cpus);
     let serving_threads = env("SERVING_THREADS", 4);
+    let connections = env("CONNECTIONS", 8);
     let owner_serving = runtime("owner-serve", serving_threads, &owner_cpus);
     let reader_mesh = runtime("reader-mesh", mesh_threads, &reader_cpus);
     let reader_io = runtime("reader-io", io_threads, &reader_cpus);
@@ -285,7 +286,7 @@ fn peer_read_bench() {
     // The reader, which knows the owner of the file's one range.
     let peers = Arc::new(
         Peers::new(Secret::new(&[7; 32]), reader_mesh.handle().clone())
-            .with_connections_per_peer(env("CONNECTIONS", 8)),
+            .with_connections_per_peer(connections),
     );
     let blocks = Arc::new(PeerBlocks::new("a".into(), peers));
     blocks.learn(
@@ -318,7 +319,8 @@ fn peer_read_bench() {
             range: start..start + bytes,
         }
     };
-    // Waits until the owner answers that it holds what it read, and warms the connections.
+    // Waits until the owner answers that it holds what it read, then opens every connection to
+    // it: reads take them in turn, and the first read on each also sets it up.
     reader_io.block_on(async {
         for attempt in 0.. {
             let answer = blocks.read(read(0)).unwrap().await.unwrap();
@@ -330,6 +332,14 @@ fn peer_read_bench() {
             assert!(attempt < 200, "the owner never held the file");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        let mut firsts = vec![];
+        for _ in 0..2 * connections {
+            let begun = Instant::now();
+            let answer = blocks.read(read(0)).unwrap().await.unwrap();
+            answer.bytes.await.unwrap();
+            firsts.push(begun.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("warm-up reads, ms: {firsts:.2?}");
     });
 
     let stop = Arc::new(AtomicBool::new(false));
