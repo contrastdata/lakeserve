@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use datafusion::error::Result;
 use datafusion::physical_plan::joins::PartitionMode;
 
+use crate::join_reorder::cardinality_estimator::SetStatistics;
 use crate::join_reorder::join_set::JoinSet;
 
 /// An entry in the DP table representing a join subplan.
@@ -22,6 +25,9 @@ pub struct DPPlan {
     /// The mode of the hash join at its root, which the reorder decides and costs (see
     /// [`crate::join_shape`]); `None` for a leaf.
     pub mode: Option<PartitionMode>,
+    /// The statistics of its output, from which those of the joins above it are estimated; of
+    /// `cardinality` rows and no known columns if `None`.
+    pub statistics: Option<Arc<SetStatistics>>,
 }
 
 /// A relation whose rows stream through the joins of a plan, as their probe sides.
@@ -46,6 +52,7 @@ impl DPPlan {
             plan_type: PlanType::Leaf { relation_id },
             streams: vec![],
             mode: None,
+            statistics: None,
         })
     }
 
@@ -69,7 +76,20 @@ impl DPPlan {
             },
             streams: vec![],
             mode: None,
+            statistics: None,
         }
+    }
+
+    pub fn with_statistics(mut self, statistics: Arc<SetStatistics>) -> Self {
+        self.statistics = Some(statistics);
+        self
+    }
+
+    /// The statistics of its output.
+    pub fn output_statistics(&self) -> Arc<SetStatistics> {
+        self.statistics
+            .clone()
+            .unwrap_or_else(|| Arc::new(SetStatistics::of_rows(self.cardinality)))
     }
 
     pub fn with_mode(mut self, mode: PartitionMode) -> Self {

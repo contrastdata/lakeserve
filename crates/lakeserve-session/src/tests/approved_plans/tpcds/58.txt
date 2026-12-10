@@ -36,18 +36,19 @@ ScalarSubqueryExec: subqueries=3
                                   DataSourceExec: projection=[cs_sold_date_sk, cs_item_sk, cs_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                               DataSourceExec: projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                 AggregateExec: mode=FinalPartitioned, gby=[#15@0 as #15], aggr=[sum(store_sales.#12)]
-                  RepartitionExec: partitioning=Hash([#15@0], 64), input_partitions=3
+                  RepartitionExec: partitioning=Hash([#15@0], 64), input_partitions=64
                     AggregateExec: mode=Partial, gby=[#15@1 as #15], aggr=[sum(store_sales.#12)]
                       ProjectionExec: expr=[ss_ext_sales_price@0 as #12, i_item_id@1 as #15]
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ss_item_sk@0, i_item_sk@0)], projection=[ss_ext_sales_price@1, i_item_id@3], key_summaries=off
-                          CoalescePartitionsExec
+                        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(ss_item_sk@0, i_item_sk@0)], projection=[ss_ext_sales_price@1, i_item_id@3], key_summaries=off
+                          RepartitionExec: partitioning=Hash([ss_item_sk@0], 64), input_partitions=64
                             HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_ext_sales_price@3]
                               CoalescePartitionsExec
                                 HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#20@0, d_date@1)], projection=[d_date_sk@0], key_summaries=off
                                   DataSourceExec: projection=[d_date@2 as #20], file_type=parquet, predicate=d_week_seq@4 = scalar_subquery(<pending>), pruning_predicate=d_week_seq_null_count@2 != row_count@3 AND d_week_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_week_seq_max@1, required_guarantees=[]
                                   DataSourceExec: projection=[d_date_sk, d_date], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                               DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                          DataSourceExec: projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                          RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
+                            DataSourceExec: projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
   DataSourceExec: projection=[d_week_seq@4 as #21], file_type=parquet, predicate=d_date@2 = 1998-02-19, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 1998-02-19 AND 1998-02-19 <= d_date_max@1, required_guarantees=[d_date in (1998-02-19)]
   DataSourceExec: projection=[d_week_seq@4 as #22], file_type=parquet, predicate=d_date@2 = 1998-02-19, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 1998-02-19 AND 1998-02-19 <= d_date_max@1, required_guarantees=[d_date in (1998-02-19)]
   DataSourceExec: projection=[d_week_seq@4 as #23], file_type=parquet, predicate=d_date@2 = 1998-02-19, pruning_predicate=d_date_null_count@2 != row_count@3 AND d_date_min@0 <= 1998-02-19 AND 1998-02-19 <= d_date_max@1, required_guarantees=[d_date in (1998-02-19)]

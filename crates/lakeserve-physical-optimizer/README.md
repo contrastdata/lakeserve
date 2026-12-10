@@ -18,7 +18,7 @@ The estimates they plan with come from the session's statistics registry in `src
   clustering check that every rule deciding a shape applies, and `disagreements`, which finds the
   joins whose shapes changed between two plans.
 - `src/join_reorder/`: the cost-based join reorder. `builder.rs` turns a region of inner joins
-  into a query graph, `cardinality_estimator.rs` estimates the graph's join sets, `enumerator.rs`
+  into a query graph, `cardinality_estimator.rs` estimates the joins it considers, `enumerator.rs`
   and `enumerator/` search the orders (dynamic programming, greedy beyond its limit),
   `cost_model.rs` costs them, and `reconstructor.rs` builds the plan. `early_filter/` is
   `EarlySemiJoinReduction`, which runs earlier.
@@ -35,10 +35,11 @@ These keep one decision in one place, so that a rule doesn't quietly undo what a
   `lakeserve-session/src/tests/server_plans.rs` with the reason.
 - **Estimates.** Read rows and distinct values through `session_statistics`, and improve an
   estimate as a provider in `src/statistics/`, where every rule sees it. The join reorder
-  estimates each join of two of its relations with the session's join estimate
-  (`equi_join_selectivity` in `statistics/join.rs`), so a better estimate of joins belongs there.
-  The reorder's own estimator only combines those estimates over its sets of relations, counting
-  one join for each pair that a class of equal keys holds.
+  estimates every join it considers with `join_statistics` (`statistics/join/estimate.rs`), the
+  function that the session's statistics estimate a join of a plan with, from the statistics of
+  the plans it joins. A better estimate of joins belongs there, and reaches the reorder and every
+  later rule alike. Keep what that function reads of its inputs in their statistics or in a key's
+  `KeyLineage`, which the reorder carries for the plans it has not built yet.
 - **Placement.** Put a rule in `get_physical_optimizers` next to the rules it depends on, and
   say why in a comment if its place matters.
 
@@ -60,9 +61,8 @@ These keep one decision in one place, so that a rule doesn't quietly undo what a
     ```
 
   - `the_rules_after_the_join_reorder_keep_its_shapes_and_estimates` fails if a rule after the
-    reorder changes the shape of a join it decided. It also counts the joins that the reorder and
-    the session's statistics estimate more than ten times apart, against `DIVERGENT_JOINS`. Lower
-    that count when a change narrows the gap.
+    reorder changes the shape of a join it decided, or if the reorder's estimate of a join it
+    planned differs from the session's estimate of the join as planned.
   - `print_plan` (ignored) prints one statement's plan, after each rule with `PLAN_RULES` set:
     `PLAN_QUERY=72 PLAN_RULES=1 cargo test -p lakeserve-session --lib print_plan -- --ignored
     --nocapture`.

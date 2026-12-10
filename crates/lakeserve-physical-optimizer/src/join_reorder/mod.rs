@@ -108,8 +108,8 @@ pub struct JoinReorder {
 }
 
 /// The rows that the reorder estimates of a join it planned, beside the session's estimate of the
-/// join as planned. The reorder decides the join's shape by its own estimate; every later rule
-/// reads the session's.
+/// join as planned. The reorder decides the join's shape by its estimate, and every later rule by
+/// the session's: without a history, both come from one estimate of joins, and agree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinEstimate {
     /// The relations of the region that the join joins.
@@ -428,7 +428,7 @@ impl JoinReorder {
             displayable(join_tree.as_ref()).indent(true)
         );
         // The modes chosen above rest on the enumerator's estimates; the session's estimates of
-        // the same joins are what every other rule sees. A wide gap points at the model.
+        // the same joins are what every other rule sees.
         if log::log_enabled!(log::Level::Debug) || self.estimates.is_some() {
             let mut estimates = vec![];
             for (set, join) in reconstructor.joins() {

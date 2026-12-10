@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -73,6 +72,9 @@ pub struct RelationNode {
     pub base_cardinality: f64,
     /// Statistics provided by DataFusion.
     pub statistics: Statistics,
+    /// The session's statistics of `plan`, as the rules after the reorder read them, if the
+    /// reorder has the session's statistics registry.
+    pub session_statistics: Option<Arc<Statistics>>,
 }
 
 impl RelationNode {
@@ -89,7 +91,13 @@ impl RelationNode {
             initial_cardinality,
             base_cardinality,
             statistics,
+            session_statistics: None,
         }
+    }
+
+    pub fn with_session_statistics(mut self, statistics: Option<Arc<Statistics>>) -> Self {
+        self.session_statistics = statistics;
+        self
     }
 }
 
@@ -113,9 +121,6 @@ pub struct JoinEdge {
     // pub selectivity: f64,
     /// Parsed equi-join pairs from the join condition
     pub equi_pairs: Vec<(StableColumn, StableColumn)>,
-    /// What the edge keeps of the product of its relations' rows by its equalities, as the
-    /// session's statistics estimate a join of the same keys, if they do.
-    pub session_selectivity: Option<f64>,
 }
 
 impl JoinEdge {
@@ -134,7 +139,6 @@ impl JoinEdge {
             join_type,
             null_equality: NullEquality::NullEqualsNothing,
             equi_pairs,
-            session_selectivity: None,
         }
     }
 }
@@ -145,9 +149,6 @@ pub struct QueryGraph {
     pub relations: Vec<RelationNode>,
     /// Original edges vector for backward compatibility and edge access by index
     pub edges: Vec<JoinEdge>,
-    /// The distinct values each key of an equality can hold, as the session's statistics count
-    /// them for a join (see `crate::statistics::key_domain`), where they do.
-    pub key_domains: HashMap<StableColumn, f64>,
     /// Cache for neighbor lookups before applying the caller's forbidden set.
     neighbor_cache: JoinSetMap<Vec<JoinSet>>,
 }

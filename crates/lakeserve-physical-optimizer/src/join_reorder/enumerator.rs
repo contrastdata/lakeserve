@@ -8,7 +8,7 @@ use datafusion::physical_plan::joins::PartitionMode;
 use lakeserve_common_datafusion::history::Feedback;
 use log::{trace, warn};
 
-use crate::join_reorder::cardinality_estimator::CardinalityEstimator;
+use crate::join_reorder::cardinality_estimator::{CardinalityEstimator, SetStatistics};
 use crate::join_reorder::corrections::{Corrections, Observed};
 use crate::join_reorder::cost_model::{CostModel, ProbeFilter};
 use crate::join_reorder::dp_plan::{DPPlan, PlanType, Stream};
@@ -70,8 +70,6 @@ pub struct PlanEnumerator {
     history: Option<HistoryLookup>,
     /// The corrections of the graph's edges from the joins of it the history observed.
     corrections: Option<Corrections>,
-    /// The rows of each set considered so far.
-    cardinalities: JoinSetMap<f64>,
     /// The enumerator of the same graph without the history, which costs every pair this one
     /// emits in a table of its own: the join order planning picks without the history, found
     /// in the same enumeration.
@@ -274,7 +272,7 @@ impl PlanEnumerator {
                         Observed {
                             set,
                             rows,
-                            estimate: cardinality_estimator.set_cardinality(set),
+                            estimate: cardinality_estimator.estimate(set).rows(),
                             exact,
                         }
                     })
@@ -315,7 +313,6 @@ impl PlanEnumerator {
             enable_fact_anchor_heuristic,
             history,
             corrections,
-            cardinalities: JoinSetMap::default(),
             twin: None,
             #[cfg(test)]
             emitted_pairs: Vec::new(),
@@ -456,7 +453,8 @@ impl PlanEnumerator {
                 let left = self.costed(child(left_set)?.as_ref(), table)?;
                 let right = self.costed(child(right_set)?.as_ref(), table)?;
                 let parent = *left_set | *right_set;
-                let cardinality = self.cardinality_of(parent);
+                let statistics = self.joined(&left, &right, edge_indices);
+                let cardinality = statistics.rows();
                 let (mut cost, streams, mode) =
                     self.join_cost(&left, &right, edge_indices, cardinality);
                 if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
@@ -472,7 +470,8 @@ impl PlanEnumerator {
                     )
                     .with_width(left.width + right.width)
                     .with_streams(streams)
-                    .with_mode(mode),
+                    .with_mode(mode)
+                    .with_statistics(statistics),
                 ))
             }
         }
@@ -550,12 +549,11 @@ impl PlanEnumerator {
                 continue;
             }
 
-            // Estimate cardinality for single relation
-            let cardinality = self.cardinality_estimator.estimate_cardinality(join_set)?;
-
-            // Create leaf plan (cost is set to cardinality in DPPlan::new_leaf)
+            let statistics = self.cardinality_estimator.leaf(relation_id);
             let plan = Arc::new(
-                DPPlan::new_leaf(relation_id, cardinality)?.with_width(self.widths[relation_id]),
+                DPPlan::new_leaf(relation_id, statistics.rows())?
+                    .with_width(self.widths[relation_id])
+                    .with_statistics(statistics),
             );
 
             // Insert into DP table
@@ -571,12 +569,11 @@ impl PlanEnumerator {
             let relation_id = relation.relation_id;
             let join_set = JoinSet::new_singleton(relation_id)?;
 
-            // Estimate cardinality for single relation
-            let cardinality = self.cardinality_estimator.estimate_cardinality(join_set)?;
-
-            // Create leaf plan (cost is set to cardinality in DPPlan::new_leaf)
+            let statistics = self.cardinality_estimator.leaf(relation_id);
             let plan = Arc::new(
-                DPPlan::new_leaf(relation_id, cardinality)?.with_width(self.widths[relation_id]),
+                DPPlan::new_leaf(relation_id, statistics.rows())?
+                    .with_width(self.widths[relation_id])
+                    .with_statistics(statistics),
             );
 
             // Insert into DP table
@@ -796,7 +793,8 @@ impl PlanEnumerator {
         }
 
         // Estimate join cardinality and cost
-        let new_cardinality = self.cardinality_of(parent);
+        let statistics = self.joined(&left_plan, &right_plan, edge_indices);
+        let new_cardinality = statistics.rows();
         let (swapped, (mut new_cost, streams, mode)) =
             self.cheaper_order(&left_plan, &right_plan, edge_indices, new_cardinality);
         let (physical_left, physical_right) = if swapped {
@@ -818,7 +816,8 @@ impl PlanEnumerator {
             )
             .with_width(left_plan.width + right_plan.width)
             .with_streams(streams)
-            .with_mode(mode),
+            .with_mode(mode)
+            .with_statistics(statistics),
         );
 
         // Update DP table if cost is better
@@ -878,9 +877,14 @@ impl PlanEnumerator {
         if probe_keys.iter().any(|key| key.relation_id != relation) {
             return None;
         }
-        let build_keys = self
-            .cardinality_estimator
-            .key_distinct(&build_keys)
+        // The build's distinct keys: of one key, as the statistics of the build count them, and
+        // of several, as their relation's statistics count their combinations.
+        let distinct = match build_keys.as_slice() {
+            [key] => build.output_statistics().distinct(key),
+            _ => None,
+        };
+        let build_keys = distinct
+            .or_else(|| self.cardinality_estimator.key_distinct(&build_keys))
             .map_or(build.cardinality, |distinct| {
                 distinct.min(build.cardinality)
             });
@@ -936,20 +940,29 @@ impl PlanEnumerator {
         JoinSet::from_iter(0..relation_count)
     }
 
-    /// The rows of `set`: what the history observed of them, else its estimate without the
-    /// history corrected by the factors of its edges, whichever pair joins it.
-    fn cardinality_of(&mut self, set: JoinSet) -> f64 {
-        if let Some(&rows) = self.cardinalities.get(&set) {
-            return rows;
-        }
-        let estimate = self.cardinality_estimator.set_cardinality(set);
-        let estimate = self
+    /// The statistics of `left` and `right` joined by `edges`: the session's estimate of the join
+    /// (see [`CardinalityEstimator::join`]) from theirs, corrected by the factors of the edges it
+    /// joins on, or what the history observed of the set it joins.
+    fn joined(&mut self, left: &DPPlan, right: &DPPlan, edges: &[usize]) -> Arc<SetStatistics> {
+        let parent = left.join_set | right.join_set;
+        let estimate = self.cardinality_estimator.join(
+            (left.join_set, &left.output_statistics()),
+            (right.join_set, &right.output_statistics()),
+            edges,
+        );
+        let corrected = self
             .corrections
             .as_ref()
-            .map_or(estimate, |corrections| estimate * corrections.factor(set));
-        let rows = self.observed(set, estimate);
-        self.cardinalities.insert(set, rows);
-        rows
+            .map_or(estimate.rows(), |corrections| {
+                estimate.rows() * corrections.factor(parent)
+                    / (corrections.factor(left.join_set) * corrections.factor(right.join_set))
+            });
+        let rows = self.observed(parent, corrected);
+        Arc::new(if rows == estimate.rows() {
+            estimate
+        } else {
+            estimate.with_rows(rows)
+        })
     }
 
     /// `estimate` of the rows of `set` joined, or what earlier queries observed of them.
@@ -1028,6 +1041,7 @@ impl PlanEnumerator {
             let mut best_cardinality = f64::INFINITY;
             let mut best_cost = f64::INFINITY;
             let mut best_join = (false, vec![], PartitionMode::Partitioned);
+            let mut best_statistics = None;
 
             // Prefer connected extensions first.
             for next_rel in remaining.iter() {
@@ -1047,7 +1061,8 @@ impl PlanEnumerator {
                 }
 
                 let next_plan = Arc::clone(next_plan);
-                let new_cardinality = self.cardinality_of(current_set | next_set);
+                let statistics = self.joined(&current_plan, &next_plan, &edge_indices);
+                let new_cardinality = statistics.rows();
                 let (swapped, (new_cost, streams, mode)) =
                     self.cheaper_order(&current_plan, &next_plan, &edge_indices, new_cardinality);
 
@@ -1059,6 +1074,7 @@ impl PlanEnumerator {
                     best_cardinality = new_cardinality;
                     best_cost = new_cost;
                     best_join = (swapped, streams, mode);
+                    best_statistics = Some(statistics);
                 }
             }
 
@@ -1073,9 +1089,11 @@ impl PlanEnumerator {
                         ))
                     })?;
 
-                    let new_cardinality = current_plan.cardinality * next_plan.cardinality;
+                    let next_plan = Arc::clone(next_plan);
+                    let statistics = self.joined(&current_plan, &next_plan, &[]);
+                    let new_cardinality = statistics.rows();
                     let (swapped, (new_cost, streams, mode)) =
-                        self.cheaper_order(&current_plan, next_plan, &[], new_cardinality);
+                        self.cheaper_order(&current_plan, &next_plan, &[], new_cardinality);
                     let new_cost = new_cost + 1_000_000.0;
 
                     if new_cardinality < best_cardinality
@@ -1086,6 +1104,7 @@ impl PlanEnumerator {
                         best_cardinality = new_cardinality;
                         best_cost = new_cost;
                         best_join = (swapped, streams, mode);
+                        best_statistics = Some(statistics);
                     }
                 }
             }
@@ -1105,12 +1124,15 @@ impl PlanEnumerator {
             } else {
                 (current_set, next_set)
             };
-            let new_plan = Arc::new(
+            let mut new_plan =
                 DPPlan::new_join(build, probe, best_edges, best_cost, best_cardinality)
                     .with_width(current_plan.width + next_width)
                     .with_streams(streams)
-                    .with_mode(mode),
-            );
+                    .with_mode(mode);
+            if let Some(statistics) = best_statistics {
+                new_plan = new_plan.with_statistics(statistics);
+            }
+            let new_plan = Arc::new(new_plan);
 
             self.dp_table.insert(next_join_set, new_plan.clone());
             current_set = next_join_set;

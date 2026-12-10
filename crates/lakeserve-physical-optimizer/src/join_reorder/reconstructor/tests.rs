@@ -716,6 +716,7 @@ fn test_reconstruct_cartesian_product_uses_cross_join_exec() -> Result<()> {
         width: 2.0,
         streams: vec![],
         mode: None,
+        statistics: None,
     });
     dp_table.insert(join01.join_set, Arc::clone(&join01));
 
@@ -732,6 +733,7 @@ fn test_reconstruct_cartesian_product_uses_cross_join_exec() -> Result<()> {
         width: 3.0,
         streams: vec![],
         mode: None,
+        statistics: None,
     });
     dp_table.insert(join012.join_set, Arc::clone(&join012));
 
@@ -799,6 +801,7 @@ fn test_reconstruct_theta_join_uses_nested_loop_join_exec() -> Result<()> {
         width: 2.0,
         streams: vec![],
         mode: None,
+        statistics: None,
     });
     dp_table.insert(join01.join_set, Arc::clone(&join01));
 

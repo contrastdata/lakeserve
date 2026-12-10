@@ -136,7 +136,8 @@ impl PlanEnumerator {
         } else {
             b
         };
-        let Some(keys) = self.cardinality_estimator.key_distinct(&[key]) else {
+        // The distinct values of the build's key, as join selection reads them of the build.
+        let Some(keys) = build.output_statistics().distinct(key) else {
             return false;
         };
         let hashed = match &probe.plan_type {
