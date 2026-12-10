@@ -101,6 +101,7 @@ impl PlanResolver<'_> {
                 properties,
                 is_external,
                 is_write_precondition: false,
+                publish_deadline: None,
             },
         };
         self.resolve_catalog_command(command)

@@ -114,8 +114,15 @@ impl TestContext {
     }
 
     async fn commit_table(&self) -> CatalogResult<LakehouseCommitOutcome> {
+        self.commit_with_deadline(None).await
+    }
+
+    async fn commit_with_deadline(
+        &self,
+        publish_deadline: Option<PublishDeadline>,
+    ) -> CatalogResult<LakehouseCommitOutcome> {
         let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
-        let context = LakehouseExecutionContext::catalog_table_context(
+        let mut context = LakehouseExecutionContext::catalog_table_context(
             CatalogProviderId(self.name.clone()),
             vec![self.name.clone(), "db1".to_string(), "table1".to_string()],
             CatalogTableIdentity {
@@ -131,6 +138,7 @@ impl TestContext {
             },
             ScanAuthority::ClientLakeSource,
         );
+        context.publish_deadline = publish_deadline;
         self.catalog
             .commit_lakehouse_table(
                 &namespace,
@@ -183,6 +191,7 @@ fn simple_create_table_options() -> CreateTableOptions {
         properties: vec![],
         is_external: false,
         is_write_precondition: true,
+        publish_deadline: None,
     }
 }
 
@@ -957,7 +966,7 @@ async fn a_listing_that_times_out_is_retryable() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
+        rest_http_client(reqwest::Client::builder(), Duration::from_millis(100), true).unwrap();
     Mock::given(method("GET"))
         .and(path(ctx.path("/namespaces/ns1/tables")))
         .respond_with(
@@ -2162,6 +2171,125 @@ fn metadata_location(status: &TableStatus) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
+#[tokio::test]
+async fn staged_register_if_not_exists_tracks_the_register_response() {
+    for (code, malformed) in [
+        (200, false),
+        (200, true),
+        (403, false),
+        (408, false),
+        (409, false),
+        (503, false),
+    ] {
+        let ctx = TestContext::new(None).await;
+        let table = "/v1/namespaces/db1/tables/table1";
+        Mock::given(method("GET"))
+            .and(path(table))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {"message": "absent", "type": "NoSuchTableException", "code": 404}
+            })))
+            .up_to_n_times(1)
+            .mount(&ctx.server)
+            .await;
+        let status = create_table_response_with_access_session_hints();
+        Mock::given(method("GET"))
+            .and(path(table))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&status))
+            .expect(u64::from(code == 409))
+            .mount(&ctx.server)
+            .await;
+        let response = match code {
+            200 if malformed => serde_json::json!({}),
+            200 => status.clone(),
+            409 => serde_json::json!({
+                "error": {"message": "exists", "type": "AlreadyExistsException", "code": code}
+            }),
+            _ => serde_json::json!({
+                "error": {"message": "register failed", "type": "RESTException", "code": code}
+            }),
+        };
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register"))
+            .respond_with(ResponseTemplate::new(code).set_body_json(response))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let mut options = simple_create_table_options();
+        options.properties.push((
+            METADATA_LOCATION_KEY.into(),
+            "s3://bucket/table/metadata/staged.metadata.json".into(),
+        ));
+        options.mode = spec::CreateTableMode::CreateIfNotExists;
+        options.is_write_precondition = false;
+        options.publish_deadline = Some(PublishDeadline::start());
+        let mut submitted = false;
+        let result = lakeserve_catalog::publication::track(
+            &mut submitted,
+            ctx.catalog.create_table(&namespace, "table1", options),
+        )
+        .await;
+        if malformed || !matches!(code, 200 | 409) {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(
+                metadata_location(&result.unwrap()).as_deref(),
+                status["metadata-location"].as_str()
+            );
+        }
+        assert_eq!(submitted, !matches!(code, 403 | 409));
+    }
+}
+
+#[tokio::test]
+async fn review_register_reports_an_ambiguous_response_as_unknown() {
+    let ctx = TestContext::new(None).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/namespaces/db1/register"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&ctx.server)
+        .await;
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    let mut options = simple_create_table_options();
+    options.properties.push((
+        METADATA_LOCATION_KEY.into(),
+        "s3://bucket/table/metadata/staged.metadata.json".into(),
+    ));
+    options.is_write_precondition = false;
+    options.publish_deadline = Some(PublishDeadline::start());
+    let error = ctx
+        .catalog
+        .create_table(&namespace, "table1", options)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CatalogError::CommitStateUnknown(_)),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn staged_register_can_be_cancelled_during_catalog_bootstrap() {
+    let ctx = TestContext::new(None).await;
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    let mut options = simple_create_table_options();
+    options.properties.push((
+        METADATA_LOCATION_KEY.into(),
+        "s3://bucket/table/metadata/staged.metadata.json".into(),
+    ));
+    options.is_write_precondition = false;
+    options.publish_deadline = Some(PublishDeadline::start());
+    let mut submitted = false;
+    let mut create = Box::pin(lakeserve_catalog::publication::track(
+        &mut submitted,
+        ctx.catalog.create_table(&namespace, "table1", options),
+    ));
+    assert!(futures::poll!(&mut create).is_pending());
+    drop(create);
+    assert!(ctx.catalog.resolved_catalog_config.get().is_none());
+    assert!(!submitted);
+}
+
 async fn mount_commit(server: &MockServer, response: ResponseTemplate, times: u64) {
     Mock::given(method("POST"))
         .and(path("/v1/namespaces/db1/tables/table1"))
@@ -3027,6 +3155,60 @@ async fn a_written_table_takes_the_location_the_catalog_stages() {
 }
 
 #[tokio::test]
+async fn review_create_and_replace_report_ambiguous_rest_outcomes() {
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    let mut failures = Vec::new();
+    for mode in [
+        spec::CreateTableMode::Create,
+        spec::CreateTableMode::Replace,
+    ] {
+        for status in [503, 408, 200, 409] {
+            let ctx = TestContext::new(None).await;
+            let mut options = simple_create_table_options();
+            options.mode = mode;
+            options.location = Some("s3://bucket/table/".into());
+            options.is_write_precondition = false;
+            let endpoint = if mode.is_replace() {
+                Mock::given(method("GET"))
+                    .and(path("/v1/namespaces/db1/tables/table1"))
+                    .respond_with(table_loaded())
+                    .mount(&ctx.server)
+                    .await;
+                "/v1/namespaces/db1/tables/table1"
+            } else {
+                "/v1/namespaces/db1/tables"
+            };
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&ctx.server)
+                .await;
+            let error = ctx
+                .catalog
+                .create_table(&namespace, "table1", options)
+                .await
+                .unwrap_err();
+            if !matches!(
+                (status, mode, &error),
+                (
+                    409,
+                    spec::CreateTableMode::Create,
+                    CatalogError::AlreadyExists(..)
+                ) | (
+                    409,
+                    spec::CreateTableMode::Replace,
+                    CatalogError::Conflict(_)
+                ) | (200 | 408 | 503, _, CatalogError::CommitStateUnknown(_))
+            ) {
+                failures.push(format!("{mode:?} {status}: {error}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
 async fn create_or_replace_table_commits_a_replace_transaction() {
     let ctx = TestContext::new(Some("test")).await;
     let uuid = "12345678-1234-1234-1234-123456789012";
@@ -3337,6 +3519,74 @@ async fn begin_table_access_carries_the_credentials_the_catalog_vended() {
         for secret in ["AKIA-VENDED", "vended-secret", "vended-session"] {
             assert!(!text.contains(secret), "{text}");
         }
+    }
+}
+
+#[tokio::test]
+async fn appends_to_a_table_with_vended_credentials_do_not_enter_the_shared_buffer() {
+    use datafusion::logical_expr::LogicalPlanBuilder;
+    use datafusion::prelude::SessionContext;
+    use lakeserve_iceberg::IcebergLakeSource;
+    use lakeserve_iceberg::buffered_append::bufferable_append;
+    use lakeserve_source::datasource::{DataSource, OptionLayer, SinkInfo, SinkMode};
+
+    for in_config in [true, false] {
+        let ctx = TestContext::new(Some("test")).await;
+        let credentials = serde_json::json!({
+            "s3.access-key-id": "mock",
+            "s3.secret-access-key": "mock",
+        });
+        let mut response = vended_load_table_response(credentials.clone());
+        if in_config {
+            response["config"] = credentials;
+            response
+                .as_object_mut()
+                .unwrap()
+                .remove("storage-credentials");
+        }
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/table1")))
+            .and(header(
+                "X-Iceberg-Access-Delegation",
+                REST_ACCESS_DELEGATION_VENDED_CREDENTIALS,
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        let mut target = begin_read_access(&ctx)
+            .await
+            .context
+            .for_operation(LakehouseOperation::Write);
+        assert!(
+            target
+                .rest_session
+                .as_ref()
+                .unwrap()
+                .vended_credentials
+                .get()
+                .is_some()
+        );
+        target.iceberg_schema_version = Some((uuid::Uuid::new_v4(), 0));
+        let plan = IcebergLakeSource
+            .create_writer(
+                &SessionContext::new().state(),
+                SinkInfo {
+                    input: LogicalPlanBuilder::empty(true).build().unwrap(),
+                    sql_insert: true,
+                    mode: SinkMode::Append,
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![OptionLayer::OptionList {
+                        items: vec![("path".into(), "s3://bucket/table".into())],
+                    }],
+                    lakehouse_table: Some(target),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(bufferable_append(&plan).is_none());
     }
 }
 
@@ -3885,6 +4135,80 @@ async fn test_get_database() {
 }
 
 #[tokio::test]
+async fn publish_deadline_is_checked_after_signing_even_on_the_auth_retry() {
+    #[derive(Debug)]
+    struct Signer(AtomicUsize);
+    #[async_trait::async_trait]
+    impl RequestSigner for Signer {
+        async fn sign(
+            &self,
+            request: reqwest::Request,
+        ) -> Result<reqwest::Request, Box<dyn std::error::Error + Send + Sync>> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 1 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(request)
+        }
+    }
+    let mut ctx = TestContext::new(Some("test")).await;
+    ctx.catalog.resolved_catalog_config().await.unwrap();
+    let signer = Arc::new(Signer(AtomicUsize::new(0)));
+    ctx.catalog.signer = Some(signer.clone());
+    Mock::given(method("POST"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&ctx.server)
+        .await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let deadline = PublishDeadline::from_unix_millis(now.as_millis() as i64 + 1000);
+    let err = ctx.commit_with_deadline(Some(deadline)).await.unwrap_err();
+    assert!(matches!(err, CatalogError::CommitRejected(_)), "{err}");
+    assert_eq!(signer.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn review_commit_does_not_follow_a_write_redirect_without_a_deadline() {
+    let ctx = TestContext::new(Some("test")).await;
+    Mock::given(method("POST"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/replayed"))
+        .mount(&ctx.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/replayed"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(create_table_response_with_access_session_hints()),
+        )
+        .expect(0)
+        .mount(&ctx.server)
+        .await;
+    let _ = ctx.commit_table().await;
+}
+
+#[tokio::test]
+async fn review_gateway_timeout_and_unrecognized_server_errors_are_unknown() {
+    for status in [408, 507, 599] {
+        let ctx = TestContext::new(Some("test")).await;
+        Mock::given(method("POST"))
+            .and(path(ctx.path("/namespaces/db1/tables/table1")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&ctx.server)
+            .await;
+        assert!(
+            matches!(
+                ctx.commit_table().await,
+                Ok(LakehouseCommitOutcome::StateUnknown { .. })
+            ),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn commit_reports_unknown_state_without_retrying() {
     for status in [200, 500, 502, 503, 504] {
         for json_body in [false, true] {
@@ -3944,7 +4268,7 @@ async fn commit_response_timeout_is_unknown() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
+        rest_http_client(reqwest::Client::builder(), Duration::from_millis(100), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -3967,9 +4291,9 @@ async fn a_commit_is_not_cut_off_at_the_time_limit_of_reads() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
+        rest_http_client(reqwest::Client::builder(), Duration::from_millis(100), true).unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_secs(5), true).unwrap();
+        rest_http_client(reqwest::Client::builder(), Duration::from_secs(5), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -4449,7 +4773,7 @@ async fn glue_schema_guard_checks_create_replace_and_nested_requested_schemas() 
         let request = create_table_request("new", options.clone()).unwrap();
         let error = context
             .catalog
-            .send_create_table(&namespace, &request)
+            .send_create_table(&namespace, &request, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Inner"), "{error}");

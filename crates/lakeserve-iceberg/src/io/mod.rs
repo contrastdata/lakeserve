@@ -110,6 +110,15 @@ impl StoreContext {
         ))
     }
 
+    pub(crate) fn metadata_object_path(&self, raw: &str) -> Result<ObjectPath, DataFusionError> {
+        let (store, path) = self.resolve(raw)?;
+        Ok(if Arc::ptr_eq(store, &self.prefixed) {
+            self.prefix_path.parts().chain(path.parts()).collect()
+        } else {
+            path
+        })
+    }
+
     pub fn resolve_to_absolute_path(&self, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(raw_path) {
             self.check_scope(&url)?;

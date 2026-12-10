@@ -125,6 +125,7 @@ async fn commit_version_3_column(format_version: &str) -> Result<TableMetadata> 
         writer_partitions: 1,
         writer_id: "test".into(),
         writer_partition: 0,
+        publish_deadline: None,
         statistics: None,
     })
     .expect("commit metadata action");
@@ -342,6 +343,8 @@ fn empty_predicate_overwrite_keeps_delete_intent() {
 enum MetadataWriteFault {
     Conflict(Bytes),
     LostAcknowledgement,
+    UnreadableHead,
+    UnlistableHead,
 }
 
 #[derive(Debug)]
@@ -381,6 +384,7 @@ impl ObjectStore for FaultInjectingMetadataStore {
                         source: std::io::Error::other("lost metadata write acknowledgement").into(),
                     });
                 }
+                MetadataWriteFault::UnreadableHead | MetadataWriteFault::UnlistableHead => {}
             }
         }
         self.memory_store.put_opts(location, payload, opts).await
@@ -399,6 +403,14 @@ impl ObjectStore for FaultInjectingMetadataStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if matches!(self.fault, MetadataWriteFault::UnreadableHead)
+            && location.as_ref().ends_with(".metadata.json")
+        {
+            return Err(object_store::Error::Generic {
+                store: "fault injection",
+                source: "temporarily unreadable metadata".into(),
+            });
+        }
         self.memory_store.get_opts(location, options).await
     }
 
@@ -422,6 +434,12 @@ impl ObjectStore for FaultInjectingMetadataStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        if matches!(self.fault, MetadataWriteFault::UnlistableHead) {
+            return Err(object_store::Error::Generic {
+                store: "fault injection",
+                source: "temporarily unreadable metadata".into(),
+            });
+        }
         self.memory_store.list_with_delimiter(prefix).await
     }
 
@@ -433,6 +451,30 @@ impl ObjectStore for FaultInjectingMetadataStore {
     ) -> object_store::Result<()> {
         self.memory_store.copy_opts(from, to, options).await
     }
+}
+
+#[test]
+fn oldest_writer_deadline_wins_in_any_arrival_order() -> Result<()> {
+    let early = Some(PublishDeadline::from_unix_millis(1));
+    let late = Some(PublishDeadline::from_unix_millis(2));
+    for inputs in [
+        [early, None, late],
+        [None, late, early],
+        [late, early, None],
+    ] {
+        let mut accumulated = None;
+        for publish_deadline in inputs {
+            IcebergCommitExec::merge_writer_commit_meta(
+                &mut accumulated,
+                CommitMeta {
+                    publish_deadline,
+                    ..Default::default()
+                },
+            )?;
+        }
+        assert_eq!(accumulated.and_then(|meta| meta.publish_deadline), early);
+    }
+    Ok(())
 }
 
 #[test]
@@ -716,6 +758,7 @@ fn empty_predicate_overwrite_validates_expected_snapshot() {
                 writer_partitions: 1,
                 writer_id: "test".into(),
                 writer_partition: 0,
+                publish_deadline: None,
                 statistics: None,
             })
             .expect("commit metadata action");
@@ -879,11 +922,37 @@ fn replayed_commit_keeps_files_published_by_the_previous_attempt() {
                 .await
                 .expect("a replay of a committed plan succeeds");
             assert_eq!(batches[0].num_rows(), 1);
-            store_ctx
-                .prefixed
-                .head(&task_path)
-                .await
-                .expect("a replay must retain the published task file");
+            for fault in [
+                MetadataWriteFault::UnreadableHead,
+                MetadataWriteFault::UnlistableHead,
+            ] {
+                let offline = SessionContext::new();
+                offline.runtime_env().register_object_store(
+                    &table_url,
+                    Arc::new(FaultInjectingMetadataStore {
+                        memory_store: Arc::clone(&memory),
+                        fault,
+                        fault_injected: AtomicBool::new(false),
+                    }),
+                );
+                let error = commit
+                    .execute(0, offline.task_ctx())
+                    .expect("replay")
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .expect_err("head is unavailable");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("temporarily unreadable metadata"),
+                    "{error}"
+                );
+                store_ctx
+                    .prefixed
+                    .head(&task_path)
+                    .await
+                    .expect("a replay must retain the published task file");
+            }
             let store: Arc<dyn ObjectStore> = memory;
             let location = crate::table::find_latest_metadata_file(&store, &table_url)
                 .await
@@ -1033,6 +1102,7 @@ async fn metadata_conflict_refreshes_listing_and_commits_the_next_version() {
                     writer_partitions: 1,
                     writer_id: "test".into(),
                     writer_partition: 0,
+                    publish_deadline: None,
                     statistics: None,
                 })
                 .expect("commit metadata action"),

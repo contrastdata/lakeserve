@@ -342,16 +342,20 @@ impl PreparedSnapshotCommit {
             load_snapshot_files_in_background(
                 Arc::clone(cache),
                 table_url,
-                self.store_ctx,
+                self.store_ctx.clone(),
                 self.manifest_list.clone(),
                 self.format_version,
                 cache.manifest_prefetch,
             );
         }
+        statement.committed(&self.kept_files()).await;
+    }
+
+    pub(crate) fn kept_files(self) -> HashSet<String> {
         let mut kept = self.manifests;
         kept.insert(self.manifest_list);
         kept.extend(self.statistics_file);
-        statement.committed(&kept).await;
+        kept
     }
 }
 
@@ -630,9 +634,7 @@ impl<'a> SnapshotProducer<'a> {
                     self.added_delete_files.clone(),
                 )
                 .await?;
-                for location in written {
-                    statement.created(location);
-                }
+                statement.merged_vectors(&self.added_delete_files, &files, written);
                 statement.added_delete_files = Some(files.clone());
                 files
             }

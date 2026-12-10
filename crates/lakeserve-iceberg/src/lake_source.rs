@@ -26,7 +26,9 @@ use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use lakeserve_common::storage_credentials::StorageCredentials;
 use lakeserve_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
-use lakeserve_common_datafusion::catalog::managed::metadata_location_value;
+use lakeserve_common_datafusion::catalog::managed::{
+    METADATA_LOCATION_UNDERSCORE_KEY, PREVIOUS_METADATA_LOCATION_KEY, metadata_location_value,
+};
 use lakeserve_common_datafusion::catalog::{
     BucketBy, CatalogPartitionField, CommitAuthority, LakehouseExecutionContext,
     MetadataPointerAuthority, ScanAuthority,
@@ -64,7 +66,7 @@ use crate::io::StoreContext;
 use crate::logical::IcebergTableSource;
 use crate::metadata_relation::{IcebergMetadataRelationType, metadata_relation_provider};
 use crate::operations::bootstrap::{
-    NewTableMetadataStyle, bootstrap_empty_table_metadata, replace_empty_table_metadata,
+    NewTableMetadataStyle, prepare_empty_table_metadata, prepare_empty_table_replacement,
 };
 use crate::operations::metadata_commit::{
     PreviousMetadataFile, delete_removed_metadata_files, previous_metadata_log_entry,
@@ -408,10 +410,6 @@ impl LakeSource for IcebergLakeSource {
         {
             properties.push(("comment".to_string(), comment));
         }
-        let catalog_table = lakehouse_table
-            .as_ref()
-            .map(|context| context.catalog_table().to_vec());
-
         let table_url = Self::parse_table_url(vec![path]).await?;
         let object_store = runtime_env
             .object_store_registry
@@ -420,32 +418,30 @@ impl LakeSource for IcebergLakeSource {
         // A catalog that holds the table's metadata pointer decides whether the table exists:
         // a replace starts from the metadata it points at, and files a dropped table left at
         // the location do not stop a create.
-        let pointer_catalog_table = lakehouse_table
-            .as_ref()
-            .filter(|context| context.commit == CommitAuthority::IcebergMetadataLocationCas)
-            .map(|context| context.catalog_table().to_vec());
-        if let Some(catalog_table) = pointer_catalog_table.filter(|_| !columns.is_empty()) {
-            let base = if replace {
-                catalog_pointer_metadata(config, &catalog_table, &object_store).await?
-            } else {
-                None
-            };
-            return create_catalog_table_metadata(
-                config,
-                &table_url,
-                object_store,
-                columns,
-                partition_by,
-                properties,
-                base,
-            )
-            .await;
-        }
-        let existing_metadata = match find_latest_metadata_file(&object_store, &table_url).await {
-            Ok(metadata_file) if columns.is_empty() && !replace => {
-                let metadata_location = table_metadata_location(&table_url, &metadata_file)?;
-                let bytes = load_metadata_file_bytes(&object_store, &metadata_file).await?;
-                let metadata = TableMetadata::from_json(&bytes).map_err(external_error)?;
+        let pointer_catalog = lakehouse_table.as_ref().filter(|context| {
+            context.commit == CommitAuthority::IcebergMetadataLocationCas && !columns.is_empty()
+        });
+        let previous_pointer = match pointer_catalog.filter(|_| replace) {
+            Some(context) => catalog_pointer_location(config, context.catalog_table()).await?,
+            None => None,
+        };
+        let metadata_file = if pointer_catalog.is_some() {
+            previous_pointer
+                .as_deref()
+                .map(metadata_location_to_object_path_string)
+                .transpose()?
+        } else {
+            match find_latest_metadata_file(&object_store, &table_url).await {
+                Ok(file) => Some(file),
+                Err(err) if err.to_string().contains("No metadata files found") => None,
+                Err(err) => return Err(err),
+            }
+        };
+        let existing_metadata = if let Some(file) = metadata_file {
+            let bytes = load_metadata_file_bytes(&object_store, &file).await?;
+            let metadata = TableMetadata::from_json(&bytes).map_err(external_error)?;
+            if columns.is_empty() && !replace {
+                let location = table_metadata_location(&table_url, &file)?;
                 let schema = metadata
                     .current_schema()
                     .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".to_string()))?;
@@ -454,32 +450,19 @@ impl LakeSource for IcebergLakeSource {
                         crate::datasource::type_converter::iceberg_schema_to_spark_arrow(schema)?,
                     )),
                     partition_by: Some(partition_columns_from_table_metadata(&metadata)?),
-                    properties: vec![(
-                        lakeserve_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
-                            .to_string(),
-                        metadata_location,
-                    )],
+                    properties: vec![(METADATA_LOCATION_UNDERSCORE_KEY.to_string(), location)],
+                    ..Default::default()
                 });
             }
-            Ok(metadata_file) => {
-                let metadata_data = load_metadata_file_bytes(&object_store, &metadata_file).await?;
-                let metadata = TableMetadata::from_json(&metadata_data).map_err(external_error)?;
-                if !replace {
-                    return plan_err!("Iceberg table metadata already exists at path: {table_url}");
-                }
-                Some((metadata_file, metadata))
+            if !replace {
+                return plan_err!("Iceberg table metadata already exists at path: {table_url}");
             }
-            Err(err)
-                if err.to_string().contains("No metadata files found")
-                    && columns.is_empty()
-                    && !replace =>
-            {
-                return plan_err!("Iceberg CREATE TABLE requires at least one column");
-            }
-            Err(err) if err.to_string().contains("No metadata files found") => None,
-            Err(err) => return Err(err),
+            Some((file, metadata))
+        } else if columns.is_empty() && !replace {
+            return plan_err!("Iceberg CREATE TABLE requires at least one column");
+        } else {
+            None
         };
-
         let arrow_schema = create_table_arrow_schema(columns)?;
         let mut iceberg_schema = arrow_schema_to_iceberg(&arrow_schema)?;
         iceberg_schema = if let Some((_, metadata)) = existing_metadata.as_ref() {
@@ -499,51 +482,56 @@ impl LakeSource for IcebergLakeSource {
         }
         let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
         let store_ctx = StoreContext::new(object_store, &table_url)?;
-        let metadata_style = if catalog_table.is_some() {
+        let style = if lakehouse_table.is_some() {
             NewTableMetadataStyle::Uuid
         } else {
             NewTableMetadataStyle::Hadoop
         };
-        let bootstrap = if let Some((metadata_file, previous_metadata)) = existing_metadata.as_ref()
+        let prepared = if let Some((metadata_file, previous_metadata)) = existing_metadata.as_ref()
         {
-            replace_empty_table_metadata(
+            prepare_empty_table_replacement(
                 &table_url,
-                &store_ctx,
                 iceberg_schema,
                 partition_spec,
                 &table_properties,
                 previous_metadata,
                 metadata_file,
-                metadata_style,
-            )
-            .await?
+                style,
+            )?
         } else {
-            bootstrap_empty_table_metadata(
+            prepare_empty_table_metadata(
                 &table_url,
-                &store_ctx,
                 iceberg_schema,
                 partition_spec,
                 &table_properties,
-                metadata_style,
-            )
-            .await?
+                style,
+            )?
         };
-        let metadata_location = table_url
-            .join(&bootstrap.metadata_file)
-            .map_err(external_error)?
-            .to_string();
+        let mut result = LakeSourceCreateTableResult::default();
+        let (file, json) = if style == NewTableMetadataStyle::Uuid {
+            let deadline = lakeserve_common_datafusion::catalog::PublishDeadline::start();
+            let mut uploads = crate::operations::write::uncommitted::UncommittedFiles::default();
+            let written = prepared.stage(&store_ctx, &mut uploads).await?;
+            result.staged_metadata = Some((Box::new(uploads), deadline));
+            written
+        } else {
+            let written = prepared.publish(&store_ctx).await?;
+            (written.metadata_file, written.metadata_json)
+        };
+        let metadata_location = table_url.join(&file).map_err(external_error)?.to_string();
         if let Some(cache) = config.get_extension::<crate::cache::IcebergMetadataCache>() {
-            cache.insert_written_metadata(&metadata_location, &bootstrap.metadata_json);
+            cache.insert_written_metadata(&metadata_location, &json);
         }
-
-        Ok(LakeSourceCreateTableResult {
-            properties: vec![(
-                lakeserve_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY
-                    .to_string(),
-                metadata_location,
-            )],
-            ..Default::default()
-        })
+        result.properties.push((
+            METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
+            metadata_location,
+        ));
+        if let Some(location) = previous_pointer {
+            result
+                .properties
+                .push((PREVIOUS_METADATA_LOCATION_KEY.to_string(), location));
+        }
+        Ok(result)
     }
 
     async fn alter_table(
@@ -841,13 +829,11 @@ fn validate_scoped_overwrite_table(mode: &PhysicalSinkMode, table_exists: bool) 
     Ok(())
 }
 
-/// The metadata a pointer-holding catalog records for `catalog_table`, with its location, or
-/// `None` when the catalog does not know the table.
-async fn catalog_pointer_metadata(
+/// The metadata location the catalog records, or `None` if it does not know the table.
+async fn catalog_pointer_location(
     config: &datafusion::prelude::SessionConfig,
     catalog_table: &[String],
-    object_store: &Arc<dyn object_store::ObjectStore>,
-) -> Result<Option<(String, TableMetadata)>> {
+) -> Result<Option<String>> {
     let manager = config
         .get_extension::<lakeserve_catalog::manager::CatalogManager>()
         .ok_or_else(|| DataFusionError::Internal("catalog manager not found".to_string()))?;
@@ -868,91 +854,7 @@ async fn catalog_pointer_metadata(
             catalog_table.join(".")
         );
     };
-    let bytes = load_metadata_file_bytes(
-        object_store,
-        &metadata_location_to_object_path_string(location)?,
-    )
-    .await?;
-    let metadata = TableMetadata::from_json(&bytes).map_err(external_error)?;
-    Ok(Some((location.to_string(), metadata)))
-}
-
-/// Writes the first metadata file of a table that a pointer-holding catalog creates, or of the
-/// replacement of `base`; the result names the catalog's current pointer as the one the swap
-/// expects, so a concurrent change fails the replace.
-async fn create_catalog_table_metadata(
-    config: &datafusion::prelude::SessionConfig,
-    table_url: &Url,
-    object_store: Arc<dyn object_store::ObjectStore>,
-    columns: Vec<LakeSourceCreateTableColumn>,
-    partition_by: Vec<CatalogPartitionField>,
-    properties: Vec<(String, String)>,
-    base: Option<(String, TableMetadata)>,
-) -> Result<LakeSourceCreateTableResult> {
-    let arrow_schema = create_table_arrow_schema(columns)?;
-    let iceberg_schema = arrow_schema_to_iceberg(&arrow_schema)?;
-    let iceberg_schema = match &base {
-        Some((_, metadata)) => {
-            SchemaEvolver::assign_replacement_schema_ids(&iceberg_schema, metadata)?
-        }
-        None => SchemaEvolver::assign_schema_field_ids(&iceberg_schema)?,
-    };
-    let mut partition_spec = create_table_partition_spec(&iceberg_schema, &partition_by)?;
-    if let Some((_, metadata)) = &base {
-        partition_spec = partition_spec
-            .assign_ids(metadata)
-            .map_err(DataFusionError::Plan)?;
-    }
-    let table_properties = iceberg_table_properties_from_catalog_create(properties)?;
-    let store_ctx = StoreContext::new(object_store, table_url)?;
-    let bootstrap = match &base {
-        Some((location, metadata)) => {
-            replace_empty_table_metadata(
-                table_url,
-                &store_ctx,
-                iceberg_schema,
-                partition_spec,
-                &table_properties,
-                metadata,
-                &metadata_location_to_object_path_string(location)?,
-                NewTableMetadataStyle::Uuid,
-            )
-            .await?
-        }
-        None => {
-            bootstrap_empty_table_metadata(
-                table_url,
-                &store_ctx,
-                iceberg_schema,
-                partition_spec,
-                &table_properties,
-                NewTableMetadataStyle::Uuid,
-            )
-            .await?
-        }
-    };
-    let metadata_location = table_url
-        .join(&bootstrap.metadata_file)
-        .map_err(external_error)?
-        .to_string();
-    if let Some(cache) = config.get_extension::<crate::cache::IcebergMetadataCache>() {
-        cache.insert_written_metadata(&metadata_location, &bootstrap.metadata_json);
-    }
-    let mut result_properties = vec![(
-        lakeserve_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY.to_string(),
-        metadata_location,
-    )];
-    if let Some((location, _)) = base {
-        result_properties.push((
-            lakeserve_common_datafusion::catalog::managed::PREVIOUS_METADATA_LOCATION_KEY
-                .to_string(),
-            location,
-        ));
-    }
-    Ok(LakeSourceCreateTableResult {
-        properties: result_properties,
-        ..Default::default()
-    })
+    Ok(Some(location.to_string()))
 }
 
 /// Whether the server keeps the statistics of the snapshots its writes commit

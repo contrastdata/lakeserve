@@ -14,14 +14,17 @@
 //! between leaves files that nothing names, which `remove_orphan_files` deletes, and never
 //! a snapshot that names a deleted file.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{DataFusionError, Result, plan_err};
+use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
-use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
+use lakeserve_common::storage_credentials::{
+    canonical_store_scheme, is_scoped_scheme, store_scope,
+};
+use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, PublishDeadline};
 use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValue};
 use object_store::path::Path;
 use url::Url;
@@ -31,13 +34,17 @@ use super::reachable::{
     gc_enabled, optional_bool, optional_i32, optional_timestamp_ms,
 };
 use super::snapshot::{PreparedSnapshotOperation, commit_prepared_operation};
-use super::table::load_current_metadata;
+use super::table::{load_current_metadata, load_current_metadata_file};
+use crate::io::{StoreContext, absolute_location};
+use crate::operations::commit_retry::commit_turn;
 use crate::operations::statistics_file::{
     BASE_SNAPSHOT_ID, THETA_SKETCH_BLOB, UNREFLECTED_ROWS, file_base_snapshot_id,
     file_unreflected_rows, listed_column_groups, statistics_entry,
 };
+use crate::operations::write::uncommitted::{self, UncommittedFiles};
 use crate::spec::snapshots::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use crate::spec::{Snapshot, StatisticsFile, TableMetadata, TableRequirement, TableUpdate};
+use crate::table::metadata_loader::load_metadata_file_bytes;
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
@@ -488,6 +495,98 @@ pub(super) async fn expire_snapshots(
     output(invocation.procedure.schema(), &deleted)
 }
 
+pub(super) async fn verify_expiry_predecessor(
+    ctx: &TaskContext,
+    table_url: &Url,
+    base_location: Option<&str>,
+    response: Option<&serde_json::Value>,
+    updates: &[TableUpdate],
+) -> Result<()> {
+    let metadata = response.map_or(&serde_json::Value::Null, |response| &response["metadata"]);
+    let Some(previous) = metadata["metadata-log"]
+        .as_array()
+        .and_then(|entries| entries.last())
+        .and_then(|entry| entry["metadata-file"].as_str())
+        .filter(|location| !location.is_empty())
+    else {
+        return exec_err!("Expiry committed but its predecessor is unknown; no files deleted");
+    };
+    let previous_url = crate::utils::parse_absolute_url(previous);
+    if previous_url.is_none() && Some(previous) == base_location {
+        return Ok(());
+    }
+    let same_scheme = |a: &str, b: &str| {
+        a.eq_ignore_ascii_case(b)
+            || !is_scoped_scheme(a)
+                && !is_scoped_scheme(b)
+                && canonical_store_scheme(a) == canonical_store_scheme(b)
+    };
+    let in_store = previous_url.is_some_and(|url| {
+        url.query().is_none()
+            && url.fragment().is_none()
+            && url.authority() == table_url.authority()
+            && same_scheme(url.scheme(), table_url.scheme())
+    });
+    if in_store
+        && let Some((scheme, rest)) = previous.split_once(':')
+        && let Some((base_scheme, base_rest)) = base_location.and_then(|base| base.split_once(':'))
+        && rest == base_rest
+        && same_scheme(scheme, base_scheme)
+    {
+        return Ok(());
+    }
+    if in_store
+        && let Ok(store) = ctx.runtime_env().object_store_registry.get_store(table_url)
+        && let Ok(bytes) = load_metadata_file_bytes(&store, previous).await
+        && let Ok(before) = TableMetadata::from_json(&bytes)
+    {
+        let mut lost = vec![];
+        for (name, reference) in before.refs {
+            let removed = updates.iter().any(|update| {
+                matches!(update, TableUpdate::RemoveSnapshotRef { ref_name } if ref_name == &name)
+            });
+            if !removed && metadata["refs"].get(&name).is_none() {
+                lost.push(format!("{name} (snapshot {})", reference.snapshot_id));
+            }
+        }
+        if !lost.is_empty() {
+            lost.sort_unstable();
+            return exec_err!(
+                "Expiry committed over a concurrent catalog change and removed {}; no files deleted",
+                lost.join(", ")
+            );
+        }
+    }
+    exec_err!("Expiry committed on an unverified predecessor; no files deleted")
+}
+
+pub(super) async fn copy_carried_statistics(
+    store: &StoreContext,
+    table_url: &Url,
+    updates: &mut [TableUpdate],
+    uploads: &mut UncommittedFiles,
+) -> Result<()> {
+    let store = store
+        .clone()
+        .restrict_to_store(store_scope(table_url.scheme(), table_url.authority()).into());
+    for update in updates {
+        let TableUpdate::SetStatistics { statistics } = update else {
+            continue;
+        };
+        let source = store.metadata_object_path(&statistics.statistics_path)?;
+        let name = format!(
+            "metadata/{}-{}.stats",
+            statistics.snapshot_id,
+            uuid::Uuid::new_v4()
+        );
+        let location = absolute_location(table_url, &name);
+        let dest = store.resolve_to_absolute_path(&location)?;
+        uploads.copy(&store.base, source, dest).await?;
+        statistics.statistics_path = location;
+    }
+    Ok(())
+}
+
 async fn execute_expire(
     ctx: &TaskContext,
     table_url: &Url,
@@ -505,6 +604,7 @@ async fn execute_expire(
         lakehouse_table,
         true,
         uuid,
+        (PublishDeadline::start(), Default::default()),
         |metadata| async move { call.prepare(ctx, table_url, &metadata).await },
     )
     .await?;
@@ -515,13 +615,23 @@ async fn execute_expire(
     let expired_count = expired.len();
     // From here on the snapshots are gone from the table. Whatever goes wrong only leaves
     // files behind, so it is logged and the call reports what it did delete.
-    let current = load_current_metadata(ctx, table_url, table_properties, lakehouse_table).await;
-    let unreachable = match current {
-        Ok(current) => unreachable_files(ctx, table_url, &committed.base, &current, &expired).await,
+    //
+    // Do the manifest reachability scan and file deletes WITHOUT holding `commit_turn`, taking
+    // `commit_turn` only briefly to recheck the current version before deleting. Lakeserve
+    // writers always write new files at fresh UUID paths, and any concurrent commit that landed
+    // during the reachability scan is caught by the brief recheck.
+    let loaded =
+        load_current_metadata_file(ctx, table_url, table_properties, lakehouse_table).await;
+    let scan = match loaded {
+        Ok((current_path, current)) => {
+            unreachable_files_scan(ctx, table_url, &committed.base, &current, &expired)
+                .await
+                .map(|scan| (current_path, scan))
+        }
         Err(error) => Err(error),
     };
-    let unreachable = match unreachable {
-        Ok(unreachable) => unreachable,
+    let (current_path, mut scan) = match scan {
+        Ok(result) => result,
         Err(error) => {
             log::warn!(
                 "expired {expired_count} snapshots of the Iceberg table at {table_url}, but none \
@@ -530,11 +640,56 @@ async fn execute_expire(
             return Ok((expired_count, vec![]));
         }
     };
+    #[cfg(test)]
+    tests::pause_after_reachability(ctx).await;
+    if !scan.paths.is_empty() {
+        let rechecked = {
+            let _turn = commit_turn(ctx.session_config(), table_url.as_str()).await;
+            load_current_metadata_file(ctx, table_url, table_properties, lakehouse_table).await
+        };
+        let recheck_result = match rechecked {
+            Ok((recheck_path, recheck_meta)) => {
+                if recheck_meta.table_uuid != committed.base.table_uuid
+                    || recheck_meta.location != committed.base.location
+                {
+                    plan_err!("the table was replaced by another")
+                } else if !gc_enabled(&recheck_meta) {
+                    plan_err!("gc.enabled was set to false")
+                } else if let Err(error) = check_unencrypted(&recheck_meta) {
+                    Err(error)
+                } else if recheck_path != current_path {
+                    subtract_added_snapshots(
+                        ctx,
+                        table_url,
+                        &committed.base,
+                        &recheck_meta,
+                        &mut scan,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = recheck_result {
+            log::warn!(
+                "expired {expired_count} snapshots of the Iceberg table at {table_url}, but none \
+                 of their files is deleted after version recheck: {error}",
+            );
+            return Ok((expired_count, vec![]));
+        }
+        scan.paths
+            .retain(|path, _| !uncommitted::is_in_flight(path));
+    }
+    let unreachable: Vec<(Path, FileKind)> = scan.paths.into_iter().collect();
     let store = ctx
         .runtime_env()
         .object_store_registry
         .get_store(table_url)
         .map_err(crate::utils::external_error)?;
+    #[cfg(test)]
+    tests::pause_before_delete(ctx).await;
     // Content files go first and manifest lists last, so that if the deletion stops halfway,
     // the files it leaves can still be found from the manifest lists that earlier metadata
     // versions name, as `DROP TABLE ... PURGE` finds them.
@@ -563,6 +718,78 @@ async fn execute_expire(
     Ok((expired_count, deleted))
 }
 
+struct UnreachableScan {
+    paths: BTreeMap<Path, FileKind>,
+    seen_snapshots: HashSet<i64>,
+    seen_manifests: BTreeSet<String>,
+}
+
+/// Subtracts files referenced by snapshots added after the initial reachability read (plus any
+/// newly added statistics files) without re-reading already inspected manifests.
+async fn subtract_added_snapshots(
+    ctx: &TaskContext,
+    table_url: &Url,
+    base: &TableMetadata,
+    current: &TableMetadata,
+    scan: &mut UnreachableScan,
+) -> Result<()> {
+    let files = Arc::new(TableFiles::new(ctx, table_url, current, Some(base))?);
+    for statistics in statistics_files(current, |_| true) {
+        for path in files.paths(statistics)? {
+            scan.paths.remove(&path);
+        }
+    }
+    let added_snapshots = current
+        .snapshots
+        .iter()
+        .filter(|snapshot| scan.seen_snapshots.insert(snapshot.snapshot_id))
+        .collect::<Vec<_>>();
+    if added_snapshots.is_empty() {
+        return Ok(());
+    }
+    let lists = files
+        .snapshot_manifests(&added_snapshots, Missing::Fails)
+        .await?;
+    let mut new_manifests = BTreeSet::new();
+    for snapshot in &lists {
+        if let Some(list) = &snapshot.list {
+            for path in files.paths(list)? {
+                scan.paths.remove(&path);
+            }
+        }
+        for manifest in &snapshot.manifests {
+            for path in files.paths(manifest)? {
+                scan.paths.remove(&path);
+            }
+            if scan.seen_manifests.insert(manifest.clone()) {
+                new_manifests.insert(manifest.clone());
+            }
+        }
+    }
+    if !new_manifests.is_empty() && !scan.paths.is_empty() {
+        let candidates = Arc::new(scan.paths.keys().cloned().collect::<HashSet<_>>());
+        let named = {
+            let files = Arc::clone(&files);
+            let candidates = Arc::clone(&candidates);
+            move |file: &str| {
+                Ok(files
+                    .paths(file)?
+                    .iter()
+                    .any(|path| candidates.contains(path)))
+            }
+        };
+        for (_, file) in files
+            .live_files(new_manifests, Missing::Fails, Some(Arc::new(named)))
+            .await?
+        {
+            for path in files.paths(&file)? {
+                scan.paths.remove(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The files that the `expired` snapshots of `base` reached and that `current`, the
 /// table's metadata after the expiry was committed, does not: what the expiry may delete.
 ///
@@ -573,6 +800,7 @@ async fn execute_expire(
 ///
 /// A file whose location is in another store than the table's, or which the table's readers
 /// could find at two paths, is never returned.
+#[cfg(test)]
 async fn unreachable_files(
     ctx: &TaskContext,
     table_url: &Url,
@@ -580,6 +808,22 @@ async fn unreachable_files(
     current: &TableMetadata,
     expired: &BTreeSet<i64>,
 ) -> Result<Vec<(Path, FileKind)>> {
+    Ok(
+        unreachable_files_scan(ctx, table_url, base, current, expired)
+            .await?
+            .paths
+            .into_iter()
+            .collect(),
+    )
+}
+
+async fn unreachable_files_scan(
+    ctx: &TaskContext,
+    table_url: &Url,
+    base: &TableMetadata,
+    current: &TableMetadata,
+    expired: &BTreeSet<i64>,
+) -> Result<UnreachableScan> {
     if current.table_uuid != base.table_uuid || current.location != base.location {
         return plan_err!("the table was replaced by another");
     }
@@ -658,7 +902,11 @@ async fn unreachable_files(
             }
         };
         for (_, file) in files
-            .live_files(retained_manifests, Missing::Fails, Some(Arc::new(named)))
+            .live_files(
+                retained_manifests.clone(),
+                Missing::Fails,
+                Some(Arc::new(named)),
+            )
             .await?
         {
             for path in files.paths(&file)? {
@@ -667,12 +915,16 @@ async fn unreachable_files(
         }
     }
     candidates.paths.extend(content.paths);
-    Ok(candidates.paths.into_iter().collect())
+    Ok(UnreachableScan {
+        paths: candidates.paths.into_iter().collect(),
+        seen_snapshots: retained_ids,
+        seen_manifests: retained_manifests,
+    })
 }
 
 /// The locations of the statistics and partition statistics files of the snapshots of
 /// `metadata` that `of` selects.
-fn statistics_files(
+pub(super) fn statistics_files(
     metadata: &TableMetadata,
     of: impl Fn(i64) -> bool,
 ) -> impl Iterator<Item = &str> {

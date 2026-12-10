@@ -8,7 +8,7 @@ use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::provider::{
     AlterTableOptions, CatalogProvider, DropDatabaseOptions, Namespace,
 };
-use lakeserve_common_datafusion::catalog::TableKind;
+use lakeserve_common_datafusion::catalog::{PublishDeadline, TableKind};
 use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -71,13 +71,20 @@ fn table_files(dir: &tempfile::TempDir) -> (String, String, String) {
 }
 
 fn provider(server: &MockServer) -> GlueCatalogProvider {
+    provider_with_credentials(server, Arc::new(StaticCredentials))
+}
+
+fn provider_with_credentials(
+    server: &MockServer,
+    credentials: Arc<dyn GlueCredentials>,
+) -> GlueCatalogProvider {
     let client = GlueClient::new(
         GlueClientOptions {
             region: "us-west-2".to_string(),
             catalog_id: Some("123".to_string()),
             endpoint: Some(server.uri()),
         },
-        Arc::new(StaticCredentials),
+        credentials,
     )
     .unwrap();
     GlueCatalogProvider::new(
@@ -148,6 +155,329 @@ async fn requests(server: &MockServer, operation: &str) -> Vec<serde_json::Value
         })
         .map(body)
         .collect()
+}
+
+#[tokio::test]
+async fn publish_deadline_rejects_registration_without_sending_create_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    let server = MockServer::start().await;
+    let mut options = create_options();
+    options.properties.push(("metadata_location".into(), first));
+    options.is_write_precondition = false;
+    options.publish_deadline = Some(PublishDeadline::from_unix_millis(0));
+    let err = provider(&server)
+        .create_table(&db(), "t", options)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::CommitRejected(_)), "{err}");
+    assert!(requests(&server, "CreateTable").await.is_empty());
+}
+
+#[tokio::test]
+async fn review_replace_prepared_against_absence_cannot_overwrite_a_new_glue_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, staged, winner) = table_files(&dir);
+    let server = MockServer::start().await;
+    let catalog = provider(&server);
+    Mock::given(target("GetTable"))
+        .respond_with(glue_error("EntityNotFoundException"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        catalog.get_table_for_commit(&db(), "t").await,
+        Err(CatalogError::NotFound(..))
+    ));
+    let mut options = create_options();
+    options
+        .properties
+        .push(("metadata_location".into(), staged));
+    options.mode = lakeserve_common::spec::CreateTableMode::CreateOrReplace;
+    options.is_write_precondition = false;
+    options.publish_deadline = Some(PublishDeadline::start());
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&winner, "9")))
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateTable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(target("CreateTable"))
+        .respond_with(glue_error("AlreadyExistsException"))
+        .mount(&server)
+        .await;
+    catalog.refresh_table(&db(), "t").await.unwrap();
+    let result = catalog.create_table(&db(), "t", options).await;
+    assert!(
+        requests(&server, "UpdateTable").await.is_empty(),
+        "{result:?}"
+    );
+    assert!(matches!(result, Err(CatalogError::Conflict(_))));
+    assert_eq!(requests(&server, "CreateTable").await.len(), 1);
+}
+
+#[tokio::test]
+async fn staged_create_if_not_exists_uses_the_attempt_outcome_not_the_current_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (location, first, advanced) = table_files(&dir);
+    for (already_visible, lost_answer) in [(true, false), (false, false), (false, true)] {
+        if lost_answer {
+            let mut head: serde_json::Value =
+                serde_json::from_str(&metadata_json(&location, "Grp")).unwrap();
+            head["metadata-log"] =
+                serde_json::json!([{ "timestamp-ms": 1, "metadata-file": first }]);
+            std::fs::write(
+                dir.path().join("t/metadata/00001-b.metadata.json"),
+                head.to_string(),
+            )
+            .unwrap();
+        }
+        let server = MockServer::start().await;
+        if !already_visible {
+            Mock::given(target("GetTable"))
+                .respond_with(glue_error("EntityNotFoundException"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&advanced, "2")))
+            .mount(&server)
+            .await;
+        Mock::given(target("CreateTable"))
+            .respond_with(if lost_answer {
+                ResponseTemplate::new(503)
+            } else {
+                glue_error("AlreadyExistsException")
+            })
+            .expect(u64::from(!already_visible))
+            .mount(&server)
+            .await;
+        let mut options = create_options();
+        options
+            .properties
+            .push(("metadata_location".into(), first.clone()));
+        options.mode = lakeserve_common::spec::CreateTableMode::CreateIfNotExists;
+        options.is_write_precondition = false;
+        options.publish_deadline = Some(PublishDeadline::start());
+        let mut submitted = false;
+        let status = lakeserve_catalog::publication::track(
+            &mut submitted,
+            provider(&server).create_table(&db(), "t", options),
+        )
+        .await
+        .unwrap();
+        let TableKind::Table { properties, .. } = status.kind else {
+            panic!("expected table");
+        };
+        assert!(properties.contains(&("metadata_location".into(), advanced.clone())));
+        assert_eq!(submitted, lost_answer);
+    }
+}
+
+#[tokio::test]
+async fn staged_create_clears_only_a_definite_glue_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    for (reply, unknown) in [
+        (glue_error("AccessDeniedException"), false),
+        (ResponseTemplate::new(503), true),
+        (
+            ResponseTemplate::new(200).set_body_raw("{", "application/json"),
+            true,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(target("CreateTable"))
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("GetTable"))
+            .respond_with(glue_error("AccessDeniedException"))
+            .expect(u64::from(unknown))
+            .mount(&server)
+            .await;
+        let mut options = create_options();
+        options
+            .properties
+            .push(("metadata_location".into(), first.clone()));
+        options.is_write_precondition = false;
+        options.publish_deadline = Some(PublishDeadline::start());
+        let mut submitted = false;
+        let error = lakeserve_catalog::publication::track(
+            &mut submitted,
+            provider(&server).create_table(&db(), "t", options),
+        )
+        .await
+        .unwrap_err();
+        if unknown {
+            assert!(
+                matches!(error, CatalogError::CommitStateUnknown(_)),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, CatalogError::Forbidden(_)), "{error}");
+        }
+        assert_eq!(submitted, unknown);
+    }
+}
+
+#[tokio::test]
+async fn staged_alter_clears_a_denied_update_but_not_a_denied_outcome_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, previous, new) = table_files(&dir);
+    for unknown in [false, true] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&previous, "1")))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("GetTable"))
+            .respond_with(glue_error("AccessDeniedException"))
+            .expect(u64::from(unknown))
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(if unknown {
+                ResponseTemplate::new(503)
+            } else {
+                glue_error("AccessDeniedException")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = AlterTableOptions::PublishMetadataLocation {
+            properties: vec![
+                ("metadata_location".into(), new.clone()),
+                ("previous_metadata_location".into(), previous.clone()),
+            ],
+            publish_deadline: PublishDeadline::start(),
+        };
+        let mut submitted = false;
+        let error = lakeserve_catalog::publication::track(
+            &mut submitted,
+            provider(&server).alter_table(&db(), "t", options),
+        )
+        .await
+        .unwrap_err();
+        if unknown {
+            assert!(
+                matches!(error, CatalogError::CommitStateUnknown(_)),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, CatalogError::Forbidden(_)), "{error}");
+        }
+        assert_eq!(submitted, unknown);
+    }
+}
+
+#[tokio::test]
+async fn publish_deadline_after_a_swap_attempt_blocks_throttle_retries_but_not_outcome_checks() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    for throttled in [true, false] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+            .expect(if throttled { 1 } else { 2 })
+            .mount(&server)
+            .await;
+        let response = if throttled {
+            glue_error("ThrottlingException")
+        } else {
+            ResponseTemplate::new(503)
+        };
+        Mock::given(target("UpdateTable"))
+            .respond_with(response.set_delay(Duration::from_secs(1)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let catalog = provider(&server);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let options = AlterTableOptions::PublishMetadataLocation {
+            properties: vec![
+                ("metadata_location".into(), second.clone()),
+                ("previous_metadata_location".into(), first.clone()),
+            ],
+            publish_deadline: PublishDeadline::from_unix_millis(now.as_millis() as i64 + 1000),
+        };
+        let err = catalog.alter_table(&db(), "t", options).await.unwrap_err();
+        if throttled {
+            assert!(matches!(err, CatalogError::CommitRejected(_)), "{err}");
+        } else {
+            assert!(matches!(err, CatalogError::CommitStateUnknown(_)), "{err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_glue_swap_cannot_submit_after_signing_resumes() {
+    use lakeserve_catalog::provider::RuntimeAwareCatalogProvider;
+    use tokio::sync::Notify;
+
+    #[derive(Default, Debug)]
+    struct Gate {
+        signing: Notify,
+        release: Notify,
+        finished: Notify,
+    }
+    #[derive(Debug)]
+    struct Credentials(Arc<Gate>);
+    #[async_trait::async_trait]
+    impl GlueCredentials for Credentials {
+        async fn identity(&self) -> GlueResult<Identity> {
+            self.0.signing.notify_one();
+            self.0.release.notified().await;
+            StaticCredentials.identity().await
+        }
+    }
+    impl Drop for Credentials {
+        fn drop(&mut self) {
+            self.0.finished.notify_one();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    let server = MockServer::start().await;
+    let gate = Arc::new(Gate::default());
+    let catalog = RuntimeAwareCatalogProvider::try_new(
+        || {
+            Ok(provider_with_credentials(
+                &server,
+                Arc::new(Credentials(Arc::clone(&gate))),
+            ))
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let options = AlterTableOptions::PublishMetadataLocation {
+        properties: vec![("metadata_location".into(), first)],
+        publish_deadline: PublishDeadline::start(),
+    };
+    let mut submitted = false;
+    let database = db();
+    let mut swap = Box::pin(lakeserve_catalog::publication::track(
+        &mut submitted,
+        catalog.alter_table(&database, "t", options),
+    ));
+    tokio::select! {
+        result = &mut swap => panic!("swap returned before signing: {result:?}"),
+        () = gate.signing.notified() => {}
+    }
+    drop(swap);
+    assert!(!submitted);
+    drop(catalog);
+    gate.release.notify_one();
+    gate.finished.notified().await;
+    assert!(requests(&server, "CreateTable").await.is_empty());
 }
 
 #[tokio::test]
@@ -233,6 +563,106 @@ async fn a_moved_pointer_is_a_conflict_without_an_update() {
         .unwrap_err();
     assert!(matches!(error, CatalogError::Conflict(_)), "{error}");
     assert!(requests(&server, "UpdateTable").await.is_empty());
+}
+
+#[tokio::test]
+async fn review_missing_version_cannot_send_an_unconditional_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    let server = MockServer::start().await;
+    let mut table = glue_table(&first, "7");
+    table["Table"].as_object_mut().unwrap().remove("VersionId");
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(table))
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateTable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let result = provider(&server)
+        .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+        .await;
+    assert!(
+        matches!(result, Err(CatalogError::CommitRejected(_))),
+        "{result:?}"
+    );
+    assert!(requests(&server, "UpdateTable").await.is_empty());
+}
+
+#[tokio::test]
+async fn review_glue_does_not_forward_a_signed_update_to_a_redirect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateTable"))
+        .and(wiremock::matchers::path("/"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/replayed"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::path("/replayed"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let _ = provider(&server)
+        .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+        .await;
+}
+
+#[tokio::test]
+async fn review_an_ambiguous_glue_drop_is_reported_as_unknown() {
+    let server = MockServer::start().await;
+    Mock::given(target("DeleteTable"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = provider(&server)
+        .drop_table(
+            &db(),
+            "t",
+            lakeserve_catalog::provider::DropTableOptions {
+                if_exists: false,
+                purge: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CatalogError::CommitStateUnknown(_)),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn review_ambiguous_source_deletion_keeps_the_renamed_table() {
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table("s3://b/t/1.json", "3")))
+        .mount(&server)
+        .await;
+    Mock::given(target("CreateTable"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(target("DeleteTable"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let result = provider(&server).rename_table(&db(), "t", &db(), "u").await;
+    let deleted = requests(&server, "DeleteTable").await;
+    assert_eq!(deleted.len(), 1, "{deleted:?}");
+    assert_eq!(deleted[0]["Name"], "t");
+    assert!(
+        matches!(result, Err(CatalogError::CommitStateUnknown(_))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -356,6 +786,14 @@ async fn a_lost_answer_is_a_conflict_once_the_table_points_elsewhere() {
         .mount(&server)
         .await;
     let other = format!("{location}/metadata/00002-c.metadata.json");
+    let mut competing: serde_json::Value =
+        serde_json::from_str(&metadata_json(&location, "Grp")).unwrap();
+    competing["metadata-log"] = serde_json::json!([{ "timestamp-ms": 1, "metadata-file": first }]);
+    std::fs::write(
+        dir.path().join("t/metadata/00002-c.metadata.json"),
+        competing.to_string(),
+    )
+    .unwrap();
     Mock::given(target("GetTable"))
         .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&other, "8")))
         .mount(&server)
@@ -369,6 +807,93 @@ async fn a_lost_answer_is_a_conflict_once_the_table_points_elsewhere() {
         .await
         .unwrap_err();
     assert!(matches!(error, CatalogError::Conflict(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_lost_update_of_a_renamed_table_does_not_make_its_files_deletable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    for (replacement, malformed_success) in [(false, false), (true, false), (false, true)] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let lookup = if replacement {
+            ResponseTemplate::new(200)
+                .set_body_json(glue_table("s3://bucket/new-table/metadata/1.json", "1"))
+        } else {
+            glue_error("EntityNotFoundException")
+        };
+        Mock::given(target("GetTable"))
+            .respond_with(lookup)
+            .mount(&server)
+            .await;
+        let first_answer = if malformed_success {
+            ResponseTemplate::new(200).set_body_raw("{", "application/json")
+        } else {
+            ResponseTemplate::new(503)
+        };
+        Mock::given(target("UpdateTable"))
+            .respond_with(first_answer)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(glue_error("EntityNotFoundException"))
+            .mount(&server)
+            .await;
+        let error = provider(&server)
+            .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::CommitStateUnknown(_)),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn glue_does_not_replay_a_lost_write_against_a_reused_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, second) = table_files(&dir);
+    for ambiguous in [
+        ResponseTemplate::new(503),
+        glue_error("OperationTimeoutException"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(target("GetTable"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("GetTable"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(glue_table("s3://bucket/new/metadata/7.json", "7")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(ambiguous)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(target("UpdateTable"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let outcome = provider(&server)
+            .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
+            .await;
+        assert!(
+            matches!(outcome, Err(CatalogError::CommitStateUnknown(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(requests(&server, "UpdateTable").await.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -400,7 +925,7 @@ async fn a_retry_refused_because_of_its_own_lost_attempt_commits() {
         .alter_table(&db(), "t", pointer_update(&second, Some(&first)))
         .await
         .unwrap();
-    assert_eq!(requests(&server, "UpdateTable").await.len(), 2);
+    assert_eq!(requests(&server, "UpdateTable").await.len(), 1);
 }
 
 #[tokio::test]
@@ -546,6 +1071,7 @@ fn create_options() -> lakeserve_catalog::provider::CreateTableOptions {
         properties: vec![],
         is_external: false,
         is_write_precondition: true,
+        publish_deadline: None,
     }
 }
 

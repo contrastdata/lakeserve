@@ -20,7 +20,7 @@ use lakeserve_common_datafusion::catalog::managed::{
     metadata_location_update, metadata_location_value, previous_metadata_location_update,
 };
 use lakeserve_common_datafusion::catalog::{
-    DatabaseStatus, TableColumnStatus, TableKind, TableStatus,
+    DatabaseStatus, PublishDeadline, TableColumnStatus, TableKind, TableStatus,
 };
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::spec::TableMetadata;
@@ -254,7 +254,11 @@ impl GlueCatalogProvider {
         table: &str,
         previous: Option<&str>,
         new: &str,
+        publish_deadline: Option<PublishDeadline>,
     ) -> CatalogResult<()> {
+        if publish_deadline.is_some() {
+            lakeserve_catalog::publication::preparing();
+        }
         let key = (database.to_string(), table.to_string());
         let recent = self.recent.remove(&key);
         self.forget(database, table);
@@ -290,30 +294,49 @@ impl GlueCatalogProvider {
             }
         };
         let result = match &current {
-            None => self.client.create_table(database, &input).await,
+            None => {
+                self.client
+                    .create_table(database, &input, publish_deadline)
+                    .await
+            }
             Some(glue) => {
+                let version = glue
+                    .version_id
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        CatalogError::CommitRejected(format!(
+                            "Glue returned no version for {}",
+                            qualified(database, table)
+                        ))
+                    })?;
                 self.client
                     .update_table(
                         database,
                         &input,
-                        glue.version_id.as_deref(),
+                        version,
                         self.options.skip_archive,
+                        publish_deadline,
                     )
                     .await
             }
         };
-        match result {
-            Ok(()) => {}
-            Err(e) if e.is_concurrent_modification() || e.is_already_exists() => {
+        if let Err(e) = result {
+            if e.state_unknown() {
+                return self
+                    .check_commit(database, table, previous, new, &metadata, e)
+                    .await;
+            }
+            if publish_deadline.is_some() {
+                lakeserve_catalog::publication::preparing_retry();
+            }
+            if e.is_concurrent_modification() || e.is_already_exists() {
                 return Err(CatalogError::Conflict(format!(
                     "{}: {e}",
                     qualified(database, table)
                 )));
             }
-            Err(e) if e.state_unknown() => {
-                return self.check_commit(database, table, previous, new, e).await;
-            }
-            Err(e) => return Err(table_error(database, table, e)),
+            return Err(table_error(database, table, e));
         }
         // The table is now what this commit made it: the next statement reads it from here.
         let committed = Table {
@@ -333,49 +356,54 @@ impl GlueCatalogProvider {
         Ok(())
     }
 
-    /// Whether a commit whose answer was lost took effect: the table points at `new`. It did not
-    /// take effect for good only once the table moved on to another pointer, which the commit's
-    /// version check refuses; while the table still points at `previous` (or, for a create, does
-    /// not exist), a request still on its way can take effect, so the outcome stays unknown and
-    /// the commit's files are kept.
+    /// Resolves a lost answer from the pointer or the same table's retained metadata history.
+    /// An absent name or another table at the old name cannot resolve a renamed table's commit.
     async fn check_commit(
         &self,
         database: &str,
         table: &str,
         previous: Option<&str>,
         new: &str,
+        proposed: &TableMetadata,
         error: GlueError,
     ) -> CatalogResult<()> {
+        let name = qualified(database, table);
         let unknown = |state: &str| {
             Err(CatalogError::CommitStateUnknown(
-                format!(
-                    "commit to {} may still take effect: {error}; the table {state}",
-                    qualified(database, table)
-                )
-                .into(),
+                format!("commit to {name} may still take effect: {error}; {state}").into(),
             ))
         };
         match self.client.get_table(database, table).await {
             Ok(glue) if metadata_location(&glue) == Some(new) => Ok(()),
             Ok(glue) if previous.is_some() && metadata_location(&glue) == previous => {
-                unknown("still points at the previous metadata")
+                unknown("the table still points at the previous metadata")
             }
-            Ok(_) => Err(CatalogError::Conflict(format!(
-                "commit to {} did not take effect: {error}",
-                qualified(database, table)
-            ))),
-            Err(e) if e.is_not_found() && previous.is_none() => unknown("does not exist yet"),
-            Err(e) if e.is_not_found() => Err(CatalogError::Conflict(format!(
-                "commit to {} did not take effect: {error}",
-                qualified(database, table)
-            ))),
-            Err(check) => Err(CatalogError::CommitStateUnknown(
-                format!(
-                    "commit to {} may have succeeded: {error}; checking failed: {check}",
-                    qualified(database, table)
-                )
-                .into(),
-            )),
+            Ok(glue) => {
+                if let Some(location) = metadata_location(&glue)
+                    && let Ok(head) = self.load_metadata(location).await
+                    && proposed.table_uuid.is_some()
+                    && head.table_uuid == proposed.table_uuid
+                {
+                    let retained = |file: &str| {
+                        head.metadata_log
+                            .iter()
+                            .any(|entry| entry.metadata_file == file)
+                    };
+                    if retained(new) {
+                        return Ok(());
+                    }
+                    if previous.is_some_and(retained) {
+                        return Err(CatalogError::Conflict(format!(
+                            "another commit advanced {name} from the previous metadata: {error}"
+                        )));
+                    }
+                }
+                unknown("the table no longer identifies the attempted commit or its base")
+            }
+            Err(e) if e.is_not_found() => {
+                unknown("the table cannot be found under its original name")
+            }
+            Err(check) => unknown(&format!("checking failed: {check}")),
         }
     }
 
@@ -561,6 +589,18 @@ impl CatalogProvider for GlueCatalogProvider {
                 self.name, options.format
             )));
         }
+        let location = metadata_location_value(
+            options
+                .properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        if !options.is_write_precondition
+            && location.is_some()
+            && options.publish_deadline.is_some()
+        {
+            lakeserve_catalog::publication::preparing();
+        }
         let name = database_name(database)?;
         if options.mode.ignore_if_exists()
             && let Ok(existing) = self.status(database, table).await
@@ -571,42 +611,36 @@ impl CatalogProvider for GlueCatalogProvider {
             // The write's commit creates the table together with its first snapshot.
             return Ok(self.planned_table_status(database, table, options));
         }
-        let Some(location) = metadata_location_value(
-            options
-                .properties
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        )
-        .map(ToString::to_string) else {
+        let Some(location) = location else {
             return Err(CatalogError::Internal(
                 "a Glue table is created from the metadata file the engine wrote".to_string(),
             ));
         };
         // The table points at the metadata file the statement wrote: a replace swaps the
         // pointer from the metadata it replaced, a create registers it.
-        let replaced =
-            previous_metadata_location_update(&options.properties).map(ToString::to_string);
-        let previous = if replaced.is_some() {
-            replaced
-        } else if options.mode.is_replace() {
-            match self.iceberg_table(&name, table).await {
-                Ok((_, previous)) => Some(previous),
-                Err(CatalogError::NotFound(..)) if !options.mode.replace_requires_existing() => {
-                    None
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            None
-        };
-        self.swap_metadata_location(&name, table, previous.as_deref(), &location)
+        let previous = previous_metadata_location_update(&options.properties);
+        if previous.is_none() && options.mode.replace_requires_existing() {
+            return Err(CatalogError::NotFound(
+                CatalogObject::Table,
+                qualified(&name, table),
+            ));
+        }
+        match self
+            .swap_metadata_location(&name, table, previous, location, options.publish_deadline)
             .await
-            .map_err(|e| match e {
-                CatalogError::Conflict(_) if previous.is_none() => {
-                    CatalogError::AlreadyExists(CatalogObject::Table, qualified(&name, table))
+        {
+            Err(CatalogError::Conflict(_)) if previous.is_none() && !options.mode.is_replace() => {
+                if options.mode.ignore_if_exists() {
+                    self.forget(&name, table);
+                    return self.status(database, table).await;
                 }
-                e => e,
-            })?;
+                return Err(CatalogError::AlreadyExists(
+                    CatalogObject::Table,
+                    qualified(&name, table),
+                ));
+            }
+            result => result?,
+        }
         self.held_status(database, table).await
     }
 
@@ -728,6 +762,7 @@ impl CatalogProvider for GlueCatalogProvider {
         self.forget(&name, table);
         match self.client.delete_table(&name, table).await {
             Ok(()) => Ok(()),
+            Err(e) if e.state_unknown() => Err(unknown_table_change(&name, table, e)),
             Err(e) if e.is_not_found() && options.if_exists => Ok(()),
             Err(e) => Err(table_error(&name, table, e)),
         }
@@ -749,10 +784,13 @@ impl CatalogProvider for GlueCatalogProvider {
         let (glue, _) = self.iceberg_table(&from, table).await?;
         match self
             .client
-            .create_table(&to, &renamed_input(&glue, destination_table))
+            .create_table(&to, &renamed_input(&glue, destination_table), None)
             .await
         {
             Ok(()) => {}
+            Err(e) if e.state_unknown() => {
+                return Err(unknown_table_change(&to, destination_table, e));
+            }
             Err(e) if e.is_already_exists() => {
                 return Err(CatalogError::AlreadyExists(
                     CatalogObject::Table,
@@ -764,6 +802,9 @@ impl CatalogProvider for GlueCatalogProvider {
             Err(e) => return Err(table_error(&to, destination_table, e)),
         }
         if let Err(e) = self.client.delete_table(&from, table).await {
+            if e.state_unknown() {
+                return Err(unknown_table_change(&from, table, e));
+            }
             // Both names would point at the same files: undo the new one.
             if let Err(undo) = self.client.delete_table(&to, destination_table).await {
                 log::error!(
@@ -796,8 +837,13 @@ impl CatalogProvider for GlueCatalogProvider {
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let name = database_name(database)?;
+        let publish_deadline = options
+            .iter()
+            .filter_map(AlterTableOptions::publish_deadline)
+            .min();
         let pointer = options.iter().find_map(|option| match option {
-            AlterTableOptions::SetTableProperties { properties } => {
+            AlterTableOptions::SetTableProperties { properties }
+            | AlterTableOptions::PublishMetadataLocation { properties, .. } => {
                 metadata_location_update(properties).map(|new| {
                     (
                         new.to_string(),
@@ -813,7 +859,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 qualified(&name, table)
             )));
         };
-        self.swap_metadata_location(&name, table, previous.as_deref(), &new)
+        self.swap_metadata_location(&name, table, previous.as_deref(), &new, publish_deadline)
             .await
     }
 
@@ -901,7 +947,20 @@ fn table_error(database: &str, table: &str, error: GlueError) -> CatalogError {
     catalog_error(error)
 }
 
+fn unknown_table_change(database: &str, table: &str, error: GlueError) -> CatalogError {
+    CatalogError::CommitStateUnknown(
+        format!(
+            "change to {} may have succeeded: {error}",
+            qualified(database, table)
+        )
+        .into(),
+    )
+}
+
 fn catalog_error(error: GlueError) -> CatalogError {
+    if let GlueError::CommitRejected(message) = error {
+        return CatalogError::CommitRejected(message);
+    }
     match error.kind() {
         Some("AccessDeniedException") => CatalogError::Forbidden(error.to_string()),
         Some("ThrottlingException") => CatalogError::RateLimited(error.to_string()),

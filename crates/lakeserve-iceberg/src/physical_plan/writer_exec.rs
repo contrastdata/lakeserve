@@ -67,9 +67,10 @@ use crate::physical_plan::write_requirements::{
     WriteDistribution, WriteKey, WriteRequirements, key_exprs, sort_exprs,
 };
 use crate::physical_plan::write_statistics::WriterSketches;
+use crate::physical_plan::writer_store::WriterStore;
 
 mod input_pool;
-use input_pool::InputPool;
+use input_pool::InputPools;
 
 use crate::physical_plan::writer_options::{
     IcebergWriterExecOptions, adaptive_compression, default_bloom_filter_columns,
@@ -101,6 +102,7 @@ pub struct IcebergWriterExec {
     delete_target_file_size_bytes: u64,
     metrics: MetricsConfig,
     plan_metrics: ExecutionPlanMetricsSet,
+    input_pools: Option<InputPools>,
     retry_writers: OnceLock<Arc<Semaphore>>,
     cache: Arc<PlanProperties>,
 }
@@ -250,6 +252,7 @@ impl IcebergWriterExec {
             partition_columns,
             sink_mode,
             table_exists,
+            input_pools: options.share_memory_with_input.then(InputPools::default),
             options,
             write_context,
             row_level_mode,
@@ -501,11 +504,7 @@ impl ExecutionPlan for IcebergWriterExec {
 
         let stream = self.input.execute(
             partition,
-            input_context(
-                &context,
-                self.options.batch_rows,
-                self.options.share_memory_with_input,
-            )?,
+            input_context(&context, self.options.batch_rows, self.input_pools.as_ref())?,
         )?;
         let statistics =
             StatisticsContext::new().compute(self.input.as_ref(), &StatisticsArgs::new())?;
@@ -647,7 +646,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 max_rows,
             };
 
-            let data_object_store = get_object_store_from_context(&context, &data_location)?;
+            let data_object_store = WriterStore::new(&context, &data_location)?;
             let writer_root = crate::utils::url_to_object_path(&data_location)
                 .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             let memory = WriterMemory::new(
@@ -693,7 +692,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 None
             };
 
-            let data_store_ctx = StoreContext::new(Arc::clone(&data_object_store), &data_location)?;
+            let data_store_ctx = StoreContext::new(data_object_store.clone(), &data_location)?;
             // The files written here, until they are passed on to the commit.
             let mut uncommitted = UncommittedFiles::default();
             let deletion_vectors =
@@ -850,6 +849,7 @@ impl ExecutionPlan for IcebergWriterExec {
 
             let commit_meta = CommitMeta {
                 table_uri: table_url.to_string(),
+                publish_deadline: data_object_store.publish_deadline(),
                 row_count: total_rows,
                 removed_data_file_paths: removed_data_file_paths.into_iter().collect(),
                 replaced_delete_file_paths,
@@ -1003,18 +1003,15 @@ impl DisplayAs for IcebergWriterExec {
 }
 
 /// The context the writer's input runs in: `context`, with batches of `batch_rows` rows if
-/// fewer than its batch size, and in half of its memory pool if `share_memory`, so that the
-/// input leaves the writer the rest.
+/// fewer than its batch size, sharing half its memory pool across parallel rewrite inputs.
 fn input_context(
     context: &Arc<TaskContext>,
     batch_rows: Option<usize>,
-    share_memory: bool,
+    input_pools: Option<&InputPools>,
 ) -> Result<Arc<TaskContext>> {
     let config = context.session_config();
     let batch_rows = batch_rows.filter(|&rows| rows < config.batch_size());
-    let pool = share_memory
-        .then(|| InputPool::half_of(&context.runtime_env().memory_pool))
-        .flatten();
+    let pool = input_pools.and_then(|pools| pools.half_of(context.memory_pool()));
     if batch_rows.is_none() && pool.is_none() {
         return Ok(Arc::clone(context));
     }

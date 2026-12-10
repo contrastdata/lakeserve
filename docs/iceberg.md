@@ -331,15 +331,54 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
+| `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Lists or deletes old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |
 
 These procedures are Not implemented:
 
-- `rewrite_manifests`, `remove_orphan_files`, and `rewrite_position_delete_files` fail with an
+- `rewrite_manifests` and `rewrite_position_delete_files` fail with an
   error pointing to Spark or the catalog's table optimizers.
 - `cherrypick_snapshot`, `publish_changes`, `add_files`, `migrate`, `snapshot`, `register_table`,
   `create_changelog_view`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
+
+### `remove_orphan_files`
+
+```sql
+CALL local.system.remove_orphan_files(table => 'default.events', dry_run => true);
+```
+
+Returns one `orphan_file_location` per file listed or successfully deleted. `older_than` defaults to three days ago;
+files modified at or after the cutoff are excluded. `location` restricts the listing to a
+directory inside the table or its configured `write.data.path`. The procedure checks **all** snapshots, not just the current
+branch. It excludes their manifests, data and delete files, statistics, the current metadata
+file and its metadata-log entries. Hadoop-layout tables also retain numbered metadata versions
+and the version hint. An unpublished UUID metadata file can be reclaimed like an abandoned data
+file. Unreadable manifests fail the call; `gc.enabled=false` disables it.
+
+`equal_schemes` and `equal_authorities` map comma-separated aliases to one name
+(e.g. `map('s3a,s3n', 's3')`, the default scheme mapping). For paths with conflicting URI
+prefixes, `prefix_mismatch_mode` is `ERROR` by default; `IGNORE` skips them and `DELETE`
+includes them as candidates. None of these options authorizes unsafe deletion.
+
+On local, Glue and REST catalogs the default is to **delete** unreferenced files older than
+`older_than` (3 days by default, and at least 3 days for any destructive sweep), matching
+Spark's `remove_orphan_files` and Iceberg's
+[orphan-file retention contract](https://iceberg.apache.org/docs/latest/maintenance/#delete-orphan-files):
+
+- Every writer (including external engines) finishes publishing well within the 3-day cutoff.
+  Lakeserve writers enforce a 1-day publish deadline from their first upload and never delete
+  files owned by in-flight writes in the same process.
+- No writer imports or revives an old unreferenced file path during a sweep.
+
+On local catalogs, the sweep lists files and scans manifests without holding the publication
+lock, acquires the lock only briefly to recheck the current head version (re-reading only
+snapshots added since), and deletes with the lock released.
+
+`dry_run => true` lists candidates without deleting them. `gc.enabled=false` disables the
+procedure. Deletions are restricted to the table directory, not a separate data directory. Do
+not share that directory or files with another table unless garbage collection is disabled
+(`gc.enabled=false`).
 
 ### `rewrite_data_files`
 
@@ -388,9 +427,12 @@ with the table's write properties. It reads Parquet data files only, and the cur
 | `rewrite-all` | `false` | Makes every file a candidate and rewrites every group. |
 | `max-file-group-size-bytes` | `100 GiB` | Largest group of one partition's candidates. |
 | `max-concurrent-file-group-rewrites` | `5` | Number of writers, at most one per group. In a partitioned table the rows of a partition go to one writer, so the groups of a partition share output files. |
-| `delete-file-threshold` | unlimited | A file with this many delete files is a candidate. |
+| `delete-file-threshold` | unlimited | A file with at least this many delete files is a candidate. Must be positive. Use `rewrite-all=true` to include files with no deletes. |
 | `delete-ratio-threshold` | `0.3` | A file is a candidate if position deletes or a deletion vector that name it remove this share of its rows. |
 | `remove-dangling-deletes` | `false` | Also removes the delete files that can apply to no data file after the rewrite: those older than every data file of their partition. It runs even when no data file is rewritten. |
+
+Parallel rewrite scans and sorts share one limit for fallible reservations: half the
+query pool’s current size, when known. A shrinking limit does not revoke existing reservations.
 
 Any other option is an error. That includes Iceberg's `partial-progress.enabled`,
 `partial-progress.max-commits`, `use-starting-sequence-number`, `rewrite-job-order`,
@@ -413,8 +455,9 @@ Lakeserve deletes files only in these cases, and when it drops a table in an
 - A failed or stopped write deletes the files it wrote, unless it may have committed.
 - With `write.metadata.delete-after-commit.enabled`, a commit deletes the metadata files it drops
   from the metadata log.
-- `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` delete superseded statistics files.
-  If the new file's commit fails, it stays as an orphan.
+- `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` replace statistics entries. A sweep
+  can reclaim a superseded file once it is old enough and no snapshot names it. Cancellation
+  before publication removes the new file; an unknown commit outcome keeps it.
 - `DROP TABLE ... PURGE` drops the table from the catalog, then deletes every file its metadata
   versions reach (data, delete, manifest, manifest list, statistics and metadata files). A table
   with `gc.enabled=false` is not dropped.
@@ -446,10 +489,19 @@ What expires follows Iceberg's rules:
 - `snapshot_ids` expires the snapshots it lists as well, whatever their age. Listing the
   snapshot of a branch or tag, or the current snapshot, is an error.
 - The current snapshot never expires.
-- `iceberg_local` retries expiry if the table metadata changed while it was selecting
-  snapshots. Standard Iceberg REST commits cannot assert that no new ref was created:
-  coordinate ref creation with expiry on REST catalogs, or a new branch or tag pointing
-  to a selected snapshot can be removed.
+- `iceberg_local` retries if the base metadata changed. On REST, expiry asserts the table
+  UUID and each ref it read. The [REST commit requirements](../crates/lakeserve-catalog-iceberg/spec/iceberg-rest-catalog.yaml)
+  include `assert-ref-snapshot-id` for one named ref, not an assertion on the entire ref
+  set or metadata location. A catalog can therefore accept a new tag on a selected snapshot
+  and then [remove both](https://github.com/apache/iceberg/blob/212aa894e919ff9fdf89160da4aadcbe6858ac01/core/src/main/java/org/apache/iceberg/TableMetadata.java#L1429-L1469).
+  After committing, Lakeserve checks the last
+  `metadata-log` entry in the **commit response**, not a later table load. For a URI in the
+  table's store it accepts equivalent unscoped schemes such as `s3` and `s3a`, but the rest of the
+  location must match byte for byte. A query or fragment makes the identity unverifiable.
+  If Lakeserve cannot establish that the selected base was the immediate predecessor, it reports that expiry
+  committed but deletes **no files**. If the predecessor is readable, the error names any
+  unexpectedly lost refs and their snapshot IDs. Coordinate ref creation with expiry on
+  REST to prevent losing the ref itself.
 - A branch keeps its table statistics. When the snapshot that holds a branch's newest statistics
   expires, its statistics entry moves to the oldest snapshot the branch keeps, counting the rows
   that the snapshots in between changed as rows the statistics do not reflect. So a table whose
@@ -469,10 +521,15 @@ The procedure commits the new metadata first, and deletes files only after that:
 - It deletes data files, position and equality delete files, deletion vector files, manifests,
   manifest lists and statistics files that no remaining snapshot reaches. A file that an expired
   snapshot shares with a remaining snapshot, branch or tag stays.
-- It decides what to delete from the table's metadata as it is after the commit, so a snapshot
-  that another writer committed in between keeps its files. As in Iceberg's Spark procedure,
-  the reachability scan and the object deletes are not atomic. Do not reimport an expired
-  file path (for example with Spark's `add_files`) while expiry is running.
+- It takes the table's commit turn, reloads metadata, and holds the turn through the last
+  delete. A snapshot committed since expiry keeps its files; writers sharing the server's
+  turn cannot commit between that read and a delete. Other processes do not share the turn.
+  Write new files at fresh paths: Iceberg [discourages but does not forbid adding deleted
+  files back](https://iceberg.apache.org/spec/#deleting-files). Reimporting a path with
+  another engine is not atomic with object deletion. Disable GC before sharing files or
+  reimporting old paths. This includes catalog aliases: set `gc.enabled=false` on **every**
+  table that shares the files, including the source. A catalog entry registered over existing
+  metadata does not copy or independently own its files.
 - It reads the manifest list of every remaining snapshot, and the manifests that only expired
   snapshots named. If those manifests name files, it reads every remaining manifest too.
 - If it cannot read what the remaining snapshots reach, or the server stops between the commit
@@ -499,6 +556,18 @@ In a REST or Glue catalog:
 
 `lakeserve start` creates an `iceberg_local` catalog. A table is its directory
 `<warehouse>/<namespace>/<table>`, as in Iceberg's Hadoop catalog.
+
+Lakeserve writers that use the same local warehouse lock each table across processes while
+checking its UUID and version, publishing metadata and removing old versions. A drop takes
+the same lock; a process exit releases it. Leave the `.lakeserve-*.lock` files in the warehouse
+root in place.
+Spark's `HadoopCatalog` can still read the table directories. Do not write directly to those
+directories or from a catalog that does not take the same locks.
+
+An `iceberg_local` warehouse on object storage is read-only. Creating one metadata object
+conditionally cannot also check that a different object still belongs to the same table, and
+an object used as a lock does not disappear when its writer dies. Use a Glue or Iceberg REST
+catalog to write tables on object storage.
 
 Keep the warehouse under a path without spaces if other engines are to read its tables. Lakeserve
 records a table's location and its files' as `file:` URLs, in which a space is `%20`

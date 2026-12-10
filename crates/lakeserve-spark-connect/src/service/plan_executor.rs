@@ -230,13 +230,26 @@ async fn handle_execute_plan(
             if let Some(stream) = insert::buffered(ctx, &named.plan, execution).await? {
                 return Ok(stream);
             }
+            // Reuse the large-request planning identity for execution so planning CPU time counts
+            // toward the statement's own fair share, unless the session already carries a `Work`.
+            let request_ctx = lakeserve_memory::current()
+                .and_then(|memory| memory.work().cloned())
+                .filter(|_| {
+                    ctx.state_ref()
+                        .read()
+                        .config()
+                        .get_extension::<lakeserve_memory::Work>()
+                        .is_none()
+                })
+                .map(|work| crate::insert::with_work(ctx, &work));
+            let run_ctx = request_ctx.as_ref().unwrap_or(ctx);
             // A run that fails for memory runs again on the plan made then, from what it saw.
-            let (plan, replan, scope, validation) = plan_replannable(ctx, named).await?;
+            let (plan, replan, scope, validation) = plan_replannable(run_ctx, named).await?;
             let span = Span::enter_with_parent("JobRunner::execute", &span);
             // The runner decides what to evaluate first, prune and distribute by the estimates
             // the query was planned with.
             let stream = scope
-                .run(service.runner().execute_replannable(ctx, plan, replan))
+                .run(service.runner().execute_replannable(run_ctx, plan, replan))
                 .in_span(span)
                 .await?;
             // A query's run is timed for the history to keep what plans it faster.

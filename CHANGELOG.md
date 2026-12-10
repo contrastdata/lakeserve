@@ -8,14 +8,35 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- Interrupted Iceberg writes and statistics jobs clean up unpublished uploads. A merged
+  deletion vector stays available to readers after its commit. Maintained tables check for
+  old, unreferenced files daily (with each table's first check spread randomly across the
+  interval so restarts do not sweep every table at once). [`remove_orphan_files`](docs/iceberg.md#remove_orphan_files)
+  reclaims abandoned uploads older than three days by default on local, Glue and REST catalogs
+  (`dry_run => true` lists only; `gc.enabled=false` disables it). A write must submit its
+  commit within one day of its first upload, so that a sweep with the default three-day cutoff
+  never deletes the files of a write that may still publish.
+- `iceberg_local` serializes publication and drops across Lakeserve processes using the same
+  warehouse directory, with a bounded lock-wait timeout that fails with a retryable error
+  instead of hanging. A stale writer cannot restore a deleted metadata version or a dropped
+  table. Object-storage warehouses in this catalog are now read-only; use Glue or Iceberg REST
+  to write tables on object storage.
+- If Glue loses the answer to a write and the table is then renamed, the write reports an
+  unknown outcome and keeps its files instead of treating the missing old name as a failure.
+- File-count refreshes no longer regress on delayed catalog responses, insert pressure for
+  dropped tables ages out without blocking inserts on unknown pressure, compaction relieves
+  pressured partitions before spending budget on unpressured ones, and background jobs keep
+  their turn under execution-slot contention.
 - `INSERT ... VALUES` into an Iceberg table, and inserts of a Spark Connect client's local
   relation, are buffered by the server and committed with the other inserts into the same table
   that arrive within `insert.interval_ms` (500 ms), as one snapshot. Each statement is still
   answered only once its rows are committed, with its own row count, and fails alone if its own
   rows do not fit the table. A burst of small inserts makes few snapshots and files instead of one
   per statement; a lone insert after another into the same table may wait up to the interval.
-  Turn it off per session with `SET lakeserve.async_insert = false`. See
-  [inserting rows](docs/ingest.md).
+  In `lakeserve local`, eligible `INSERT ... VALUES` are answered once fitted and buffered, and
+  commit on interval, `insert.commit_size`, before any other statement, or at process exit so
+  sequential scripts batch inserts without waiting on the interval. Turn it off per session with
+  `SET lakeserve.async_insert = false`. See [inserting rows](docs/ingest.md).
 - Every query, interactive as well as background, waits for the memory its plan needs before it
   starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
   workers alike. Most interactive plans need little and start at once. With
@@ -55,12 +76,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
+  including compressed record and dictionary batches. An oversized stream gets HTTP 413.
+- MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
+  for operators that change which rows are returned.
+- Large SQL requests (64 KiB or more), including `INSERT ... VALUES`, now run parsing and
+  planning under their own per-request CPU-slot identity (carried into execution) so noisy
+  neighbours do not starve other large queries. Small requests still bypass the planning gate.
 - The first query that reads one table after a restart, or after the table changed, chose how to
   read it by a race. A table of up to four data manifests has them read while the query resolves,
   and the scan read its files as they are listed if those reads had not finished when planning
   reached it, or planned them otherwise. It now always plans them, joining the reads in flight, so
   the same query gets the same plan whenever it runs.
-
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on while it still read its build side, as when it ran out of memory or held more keys than the
   filter may, waited until the worker read its partitions to their end: they now learn it at once.
@@ -140,14 +167,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Spark procedure selects and groups them: `binpack` or `sort`, a `where` filter on partition
   values and column bounds, and Iceberg's options. The new files keep the data sequence number
   of the snapshot it read, so deletes committed meanwhile still apply, and are written with the
-  table's write properties and sort order. It commits one `replace` snapshot, and deletes the
-  files it wrote if the commit fails. See [`rewrite_data_files`](docs/iceberg.md#rewrite_data_files).
+  table's write properties and sort order. Parallel rewrite inputs now share one memory
+  allowance, leaving room for Parquet encoding. The procedure commits one `replace` snapshot
+  and deletes the files it wrote if the commit fails. See [`rewrite_data_files`](docs/iceberg.md#rewrite_data_files).
 - The Iceberg procedure `expire_snapshots` (Experimental) removes snapshots by Iceberg's retention
   rules (`older_than`, `retain_last`, `snapshot_ids`, the `history.expire.*` properties and the
   retention of each branch and tag), commits, and then deletes the data, delete, manifest,
   manifest list and statistics files that no remaining snapshot reaches. A branch keeps its
-  newest table statistics when the snapshot that holds them expires. Refuses tables with
-  `gc.enabled=false`. See [snapshot expiry](docs/iceberg.md#snapshot-expiry).
+  newest table statistics when the snapshot that holds them expires. The final reachability read
+  and file deletes share a commit turn with writers on this server. On REST, an expiry
+  that cannot verify its exact predecessor reports the metadata commit and deletes no files.
+  Refuses tables with `gc.enabled=false`. See [snapshot expiry](docs/iceberg.md#snapshot-expiry).
+- A statistics refresh leaves superseded Puffin files for orphan cleanup. When a REST expiry
+  carries statistics to a kept snapshot, it uses a fresh file so a delayed commit cannot
+  reattach a path that has since been garbage-collected.
 
 ### Faster
 

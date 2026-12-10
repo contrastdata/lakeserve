@@ -86,8 +86,16 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: LocalArgs) -> Result<(
             Some(statements) => session.script(&statements).await,
             None => shell::run_standard_input(&mut session).await,
         };
-        server.shutdown().await?;
-        result
+        let shutdown = server.shutdown().await;
+        match (result, shutdown) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(e), Ok(())) => Err(e),
+            (Ok(()), Err(e)) => Err(e),
+            (Err(stmt_err), Err(shutdown_err)) => Err(format!(
+                "{stmt_err}; also failed to commit buffered inserts at exit: {shutdown_err}"
+            )
+            .into()),
+        }
     })
 }
 

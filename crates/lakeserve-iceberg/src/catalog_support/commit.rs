@@ -8,7 +8,7 @@ use lakeserve_common_datafusion::catalog::managed::{
     existing_metadata_location_key,
 };
 use lakeserve_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, TableKind, TableStatus,
+    CommitAuthority, LakehouseExecutionContext, PublishDeadline, TableKind, TableStatus,
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 
@@ -24,6 +24,10 @@ pub(crate) enum CatalogCommitOutcome {
     Committed(CatalogCommittedTable),
     NotSupported,
     Conflict,
+}
+
+pub(crate) fn definitely_rejected(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(cause) if matches!(cause.downcast_ref::<CatalogError>(), Some(CatalogError::CommitRejected(_))))
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -188,6 +192,8 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         requirements: Vec<TableRequirement>,
         updates: Vec<TableUpdate>,
         expected_local_metadata_location: Option<String>,
+        publish_deadline: PublishDeadline,
+        submitted: &mut bool,
     ) -> Result<CatalogCommitOutcome> {
         let manager = self.context.extension::<CatalogManager>()?;
         let requirements = requirements
@@ -200,19 +206,24 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             .map(serde_json::to_value)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(external_error)?;
-        match manager
-            .commit_lakehouse_table(
+        let mut context = lakehouse_table.clone();
+        context.publish_deadline = Some(publish_deadline);
+        publish_deadline.check()?;
+        match lakeserve_catalog::publication::track(
+            submitted,
+            manager.commit_lakehouse_table(
                 self.catalog_table,
                 LakehouseCommitRequest {
-                    context: lakehouse_table.clone(),
+                    context,
                     format: "iceberg".to_string(),
                     expected_local_metadata_location,
                     requirements,
                     updates,
                     payload: None,
                 },
-            )
-            .await
+            ),
+        )
+        .await
         {
             Ok(outcome) => match outcome {
                 LakehouseCommitOutcome::Committed { payload, .. } => Ok(
@@ -240,6 +251,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 log::warn!("Iceberg catalog commit conflict: {err}");
                 Ok(CatalogCommitOutcome::Conflict)
             }
+            Err(CatalogError::Unavailable(err)) => Err(DataFusionError::External(Box::new(
+                lakeserve_common_datafusion::error::UnavailableError::new(err),
+            ))),
             Err(err) => Err(external_error(err)),
         }
     }
@@ -249,19 +263,25 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         existing_properties: &[(String, String)],
         previous_metadata_location: Option<&str>,
         new_metadata_location: &str,
+        publish_deadline: PublishDeadline,
+        submitted: &mut bool,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
-        manager
-            .alter_table(
-                self.catalog_table,
-                metadata_location_update_options(
-                    existing_properties,
-                    previous_metadata_location,
-                    new_metadata_location,
-                ),
-            )
-            .await
-            .map_err(external_error)
+        let options = metadata_location_update_options(
+            existing_properties,
+            previous_metadata_location,
+            new_metadata_location,
+            publish_deadline,
+        );
+        publish_deadline
+            .check()
+            .map_err(|error| external_error(CatalogError::CommitRejected(error.to_string())))?;
+        lakeserve_catalog::publication::track(
+            submitted,
+            manager.alter_table(self.catalog_table, options),
+        )
+        .await
+        .map_err(external_error)
     }
 
     pub(crate) async fn update_metadata_location_with_alter(
@@ -270,18 +290,26 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         previous_metadata_location: &str,
         new_metadata_location: &str,
         changes: Vec<AlterTableOptions>,
+        publish_deadline: PublishDeadline,
+        submitted: &mut bool,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
         let mut options = vec![metadata_location_update_options(
             existing_properties,
             Some(previous_metadata_location),
             new_metadata_location,
+            publish_deadline,
         )];
         options.extend(changes);
-        manager
-            .alter_table_atomically(self.catalog_table, options)
-            .await
-            .map_err(external_error)
+        publish_deadline
+            .check()
+            .map_err(|error| external_error(CatalogError::CommitRejected(error.to_string())))?;
+        lakeserve_catalog::publication::track(
+            submitted,
+            manager.alter_table_atomically(self.catalog_table, options),
+        )
+        .await
+        .map_err(external_error)
     }
 }
 
@@ -289,6 +317,7 @@ fn metadata_location_update_options(
     existing_properties: &[(String, String)],
     previous_metadata_location: Option<&str>,
     new_metadata_location: &str,
+    publish_deadline: PublishDeadline,
 ) -> AlterTableOptions {
     let metadata_location_key = existing_metadata_location_key(existing_properties)
         .map(ToString::to_string)
@@ -300,7 +329,10 @@ fn metadata_location_update_options(
             previous_metadata_location.to_string(),
         ));
     }
-    AlterTableOptions::SetTableProperties { properties }
+    AlterTableOptions::PublishMetadataLocation {
+        properties,
+        publish_deadline,
+    }
 }
 
 pub(crate) fn catalog_table_info_from_status(status: &TableStatus) -> CatalogTableInfo {

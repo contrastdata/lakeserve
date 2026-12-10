@@ -134,6 +134,11 @@ impl QueryMemory {
         &self.slots
     }
 
+    /// The shared work this query belongs to, if any.
+    pub fn work(&self) -> Option<&Arc<Work>> {
+        self.work.as_ref()
+    }
+
     /// Cancels the query to bring the server back below its hard limit; returns whether this
     /// call did.
     pub fn cancel(&self) -> bool {

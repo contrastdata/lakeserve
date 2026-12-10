@@ -14,7 +14,7 @@ use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use lakeserve_common_datafusion::error::UnavailableError;
+use lakeserve_common_datafusion::error::{CommonErrorCause, UnavailableError};
 
 /// How long a query that lost a worker waits for the membership to drop it before it runs again;
 /// a silent worker leaves only at the heartbeat timeout, and the rerun avoids it anyway.
@@ -124,7 +124,10 @@ fn drop_in_background<T: Send + 'static>(value: T) {
 
 /// Whether a query failed for want of memory, here or on a worker.
 pub(super) fn ran_out_of_memory(error: &DataFusionError) -> bool {
-    matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
+    matches!(
+        CommonErrorCause::retryable_root(error),
+        Some(DataFusionError::ResourcesExhausted(_))
+    )
 }
 
 /// `stream`, with `hold` kept until it ends or is dropped.
@@ -328,6 +331,33 @@ mod tests {
 
     fn lost() -> DataFusionError {
         DataFusionError::External(Box::new(UnavailableError::new("worker lost")))
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_commit_overrides_a_retryable_runner_error() {
+        use lakeserve_common_datafusion::error::CommitStateUnknownError;
+
+        for (when, first) in [
+            (Rerun::WorkerLost, lost()),
+            (
+                Rerun::OutOfMemory,
+                DataFusionError::ResourcesExhausted("memory".into()),
+            ),
+        ] {
+            let mixed = DataFusionError::Collection(vec![
+                first,
+                DataFusionError::External(Box::new(CommitStateUnknownError("timeout".into()))),
+            ])
+            .context("commit");
+            let mut result = rerun_once(stream(vec![Err(mixed)]), when, |_| {
+                Box::pin(async { Ok(stream(vec![Ok(batch())])) })
+            });
+            let error = result.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                CommonErrorCause::new(&error),
+                CommonErrorCause::CommitStateUnknown(_)
+            ));
+        }
     }
 
     #[tokio::test]

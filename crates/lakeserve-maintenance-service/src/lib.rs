@@ -28,11 +28,13 @@ use async_trait::async_trait;
 use datafusion::common::Result;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
+use lakeserve_iceberg::OrphanSweepStats;
 use lakeserve_iceberg::catalog_tables::{MaintenanceTarget, list_iceberg_tables};
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_iceberg::utils::snapshot_id::GeneratedSnapshotIds;
-use lakeserve_maintenance::{Action, Backlog, LastRuns, Policy, plan};
+use lakeserve_maintenance::{Action, Backlog, LastRuns, Policy, PressureLevel, plan};
 use log::{debug, info, warn};
+use rand::RngExt;
 use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
@@ -117,6 +119,9 @@ pub struct Counters {
     pub compacted_bytes: AtomicU64,
     pub delete_rewrites: AtomicU64,
     pub expiries: AtomicU64,
+    pub orphan_candidates: AtomicU64,
+    pub orphan_bytes_found: AtomicU64,
+    pub orphan_bytes_deleted: AtomicU64,
     pub statistics: AtomicU64,
     pub conflicts: AtomicU64,
     pub failures: AtomicU64,
@@ -157,6 +162,21 @@ impl Counters {
                 "expiries_total",
                 "Snapshot expiries run.",
                 get(&self.expiries),
+            ),
+            (
+                "orphan_candidates_total",
+                "Candidate files reported by successful orphan sweeps, whether deleted or not.",
+                get(&self.orphan_candidates),
+            ),
+            (
+                "orphan_bytes_found_total",
+                "Bytes of candidate orphan files found by orphan sweeps.",
+                get(&self.orphan_bytes_found),
+            ),
+            (
+                "orphan_bytes_deleted_total",
+                "Bytes of orphan files deleted by orphan sweeps.",
+                get(&self.orphan_bytes_deleted),
             ),
             (
                 "statistics_total",
@@ -343,14 +363,16 @@ async fn run(shared: Arc<Shared>) {
         while tasks.try_join_next().is_some() {}
         if tasks.len() < concurrency {
             let mut tables = shared.lock();
-            if pending.is_empty() {
-                pending.extend(
-                    tables
-                        .iter()
-                        .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
-                        .map(|(name, _)| name.clone()),
-                );
-            }
+            pending.clear();
+            let mut ready: Vec<(u8, Vec<String>)> = tables
+                .iter()
+                .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
+                .map(|(name, state)| (table_priority(state), name.clone()))
+                .collect();
+            // Lowest priority first so `pending.pop()` picks pressured and compacting tables
+            // ahead of orphan sweeps.
+            ready.sort_by(|(pa, na), (pb, nb)| pa.cmp(pb).then_with(|| na.cmp(nb)));
+            pending.extend(ready.into_iter().map(|(_, name)| name));
             while tasks.len() < concurrency {
                 let Some(name) = pending.pop() else { break };
                 if let Some(state) = tables.get_mut(&name) {
@@ -509,6 +531,9 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
                 ..TableState::default()
             };
         }
+        if state.last_runs.orphan_ms.is_none() {
+            state.last_runs.orphan_ms = Some(initial_orphan_ms(now, policy.orphan_interval));
+        }
         (state.last_seen, state.last_runs, Arc::clone(&state.own))
     };
     let changed = counts.snapshot_id != last_seen
@@ -522,13 +547,29 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         let mut tables = shared.lock();
         if let Some(state) = tables.get_mut(name) {
             state.last_seen = counts.snapshot_id;
-            state.backlog = Some(planned.backlog.clone());
             state.next = planned.next().map(Action::kind);
+            state.backlog = Some(planned.backlog);
         }
     }
     let Some(action) = planned.actions.into_iter().next() else {
         return Outcome::Idle { changed };
     };
+    // Do not let an orphan check take a maintenance slot while another table needs compaction.
+    if matches!(action, Action::RemoveOrphanFiles) {
+        let compaction_waiting = shared.lock().iter().any(|(other_name, other)| {
+            other_name.as_slice() != name
+                && !other.busy
+                && (other.next == Some("compact")
+                    || other
+                        .backlog
+                        .as_ref()
+                        .is_some_and(|b| b.pressure >= Some(PressureLevel::Compact)))
+        });
+        if compaction_waiting {
+            shared.wake.notify_one();
+            return Outcome::Idle { changed: true };
+        }
+    }
     let target = match MaintenanceTarget::load(&ctx, name).await {
         Ok(Some(t)) if counts.uuid == Some(t.0.to_string()) => t,
         Ok(_) => return Outcome::Gone,
@@ -538,6 +579,7 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         return Outcome::Idle { changed };
     }
     let ids = Arc::new(GeneratedSnapshotIds::default());
+    let orphan_stats = Arc::new(OrphanSweepStats::default());
     if let Some(state) = shared.lock().get_mut(name) {
         state.running = Some(action.kind());
         state.own = Arc::clone(&ids);
@@ -547,58 +589,90 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         Err(error) => return Outcome::Failed(error.to_string()),
     };
     debug!("table maintenance of {}: {sql}", name.join("."));
-    let result = execute::run(&action_session(&ctx, ids, target), &sql).await;
+    let result = execute::run(
+        &action_session(&ctx, ids, target, Arc::clone(&orphan_stats)),
+        &sql,
+    )
+    .await;
+    finish(shared, name, action, result, &orphan_stats)
+}
+
+fn finish(
+    shared: &Shared,
+    name: &[String],
+    action: Action,
+    result: Result<u64>,
+    orphan_stats: &OrphanSweepStats,
+) -> Outcome {
+    let conflict = result.as_ref().is_err_and(execute::is_conflict);
     let finished = shared.now();
-    match result {
-        Ok(()) => {
-            let counters = &shared.counters;
-            let mut tables = shared.lock();
-            let state = tables.get_mut(name);
-            match &action {
-                Action::Compact { runs } => {
-                    counters.compactions.fetch_add(1, Ordering::Relaxed);
-                    let files: usize = runs.iter().map(|run| run.paths.len()).sum();
-                    let bytes: u64 = runs.iter().map(|run| run.bytes).sum();
-                    counters
-                        .compacted_files
-                        .fetch_add(files as u64, Ordering::Relaxed);
-                    counters.compacted_bytes.fetch_add(bytes, Ordering::Relaxed);
-                }
-                Action::RemoveDeletes { .. } => {
-                    counters.delete_rewrites.fetch_add(1, Ordering::Relaxed);
-                    if let Some(state) = state {
-                        state.last_runs.deletes_ms = Some(finished);
-                    }
-                }
-                Action::ExpireSnapshots { .. } => {
-                    counters.expiries.fetch_add(1, Ordering::Relaxed);
-                    if let Some(state) = state {
-                        state.last_runs.expire_ms = Some(finished);
-                    }
-                }
-                Action::ComputeStats => {
-                    counters.statistics.fetch_add(1, Ordering::Relaxed);
-                    if let Some(state) = state {
-                        state.last_runs.stats_ms = Some(finished);
-                    }
-                }
-            }
-            Outcome::Acted
+    if let Some(state) = shared.lock().get_mut(name) {
+        match action {
+            Action::RemoveOrphanFiles => state.last_runs.orphan_ms = Some(finished),
+            _ if conflict => {}
+            Action::ExpireSnapshots { .. } => state.last_runs.expire_ms = Some(finished),
+            Action::ComputeStats => state.last_runs.stats_ms = Some(finished),
+            Action::RemoveDeletes { .. } => state.last_runs.deletes_ms = Some(finished),
+            Action::Compact { .. } => {}
         }
-        Err(error) if execute::is_conflict(&error) => Outcome::Conflict,
-        Err(error) => {
-            // An expiry or a computation of statistics that fails is not tried again before its
-            // interval, so that it does not keep the table's other actions waiting.
-            if let Some(state) = shared.lock().get_mut(name) {
-                match action {
-                    Action::ExpireSnapshots { .. } => state.last_runs.expire_ms = Some(finished),
-                    Action::ComputeStats => state.last_runs.stats_ms = Some(finished),
-                    Action::RemoveDeletes { .. } => state.last_runs.deletes_ms = Some(finished),
-                    Action::Compact { .. } => {}
-                }
-            }
-            Outcome::Failed(error.to_string())
+    }
+    let rows = match result {
+        Ok(rows) => rows,
+        Err(_) if conflict => return Outcome::Conflict,
+        Err(error) => return Outcome::Failed(error.to_string()),
+    };
+    let counters = &shared.counters;
+    let (counter, count) = match action {
+        Action::Compact { runs } => {
+            let files: usize = runs.iter().map(|run| run.paths.len()).sum();
+            let bytes: u64 = runs.iter().map(|run| run.bytes).sum();
+            counters
+                .compacted_files
+                .fetch_add(files as u64, Ordering::Relaxed);
+            counters.compacted_bytes.fetch_add(bytes, Ordering::Relaxed);
+            (&counters.compactions, 1)
         }
+        Action::RemoveDeletes { .. } => (&counters.delete_rewrites, 1),
+        Action::ExpireSnapshots { .. } => (&counters.expiries, 1),
+        Action::ComputeStats => (&counters.statistics, 1),
+        Action::RemoveOrphanFiles => {
+            counters
+                .orphan_bytes_found
+                .fetch_add(orphan_stats.bytes_found(), Ordering::Relaxed);
+            counters
+                .orphan_bytes_deleted
+                .fetch_add(orphan_stats.bytes_deleted(), Ordering::Relaxed);
+            (&counters.orphan_candidates, rows)
+        }
+    };
+    counter.fetch_add(count, Ordering::Relaxed);
+    Outcome::Acted
+}
+
+/// Spreads a table's first orphan sweep randomly across `[now, now + interval]`, as ClickHouse's
+/// `cleanup_delay_period_random_add` does, so restarts never sweep every maintained table at once.
+fn initial_orphan_ms(now: i64, interval: Duration) -> i64 {
+    let interval_ms = millis(interval);
+    if interval_ms <= 0 {
+        return now;
+    }
+    let jitter_ms = rand::rng().random_range(0..=interval_ms);
+    now.saturating_sub(interval_ms.saturating_sub(jitter_ms))
+}
+
+fn table_priority(state: &TableState) -> u8 {
+    if let Some(backlog) = &state.backlog {
+        match backlog.pressure {
+            Some(PressureLevel::Reject) => return 5,
+            Some(PressureLevel::Slow) => return 4,
+            Some(PressureLevel::Compact) => return 3,
+            _ => {}
+        }
+    }
+    match state.next {
+        Some("compact") => 2,
+        Some("remove_orphan_files") => 0,
+        _ => 1,
     }
 }
 
@@ -610,6 +684,7 @@ fn action_session(
     ctx: &SessionContext,
     ids: Arc<GeneratedSnapshotIds>,
     target: MaintenanceTarget,
+    orphan_stats: Arc<OrphanSweepStats>,
 ) -> SessionContext {
     let mut state = ctx.state();
     let config = state.config_mut();
@@ -620,5 +695,6 @@ fn action_session(
     .install(config);
     config.set_extension(ids);
     config.set_extension(Arc::new(target));
+    config.set_extension(orphan_stats);
     SessionContext::new_with_state(state)
 }

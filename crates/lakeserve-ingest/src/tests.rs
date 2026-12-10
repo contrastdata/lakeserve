@@ -1,6 +1,6 @@
 #![expect(clippy::unwrap_used, clippy::panic)]
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -103,12 +103,12 @@ struct Set(Arc<Mutex<Option<InsertPressure>>>);
 
 #[async_trait]
 impl Pressure for Set {
-    fn current(&self, _table: &TableKey) -> InsertPressure {
-        self.0.lock().unwrap().unwrap_or(InsertPressure::None)
+    fn current(&self, _table: &TableKey) -> Option<InsertPressure> {
+        *self.0.lock().unwrap()
     }
 
     async fn refresh(&self, table: &TableKey) -> InsertPressure {
-        self.current(table)
+        self.current(table).unwrap_or(InsertPressure::None)
     }
 }
 
@@ -187,6 +187,22 @@ async fn an_idle_table_commits_at_once_and_rows_during_a_commit_go_into_the_next
     assert!(seen[1].started >= seen[0].ended + Duration::from_millis(500));
     assert_ne!(first, later[0]);
     assert_eq!(later[0], later[1]);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn consecutive_inserts_from_one_client_respect_the_minimum_interval() {
+    let fake = Fake::new();
+    let options = options();
+    let interval = options.interval;
+    let buffer = buffer(&fake, options);
+    let table = key("t");
+    for _ in 0..2 {
+        buffer.insert(&table, rows(1), 1).await.unwrap();
+    }
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].started, seen[0].ended + interval);
     buffer.close().await;
 }
 
@@ -381,14 +397,84 @@ async fn rows_the_server_has_no_memory_for_are_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unknown_pressure_accepts_the_insert_and_refreshes_in_the_background() {
+    struct Unknown {
+        known: Mutex<Option<InsertPressure>>,
+        refreshes: AtomicUsize,
+        gate: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl Pressure for Unknown {
+        fn current(&self, _: &TableKey) -> Option<InsertPressure> {
+            *self.known.lock().unwrap()
+        }
+        async fn refresh(&self, _: &TableKey) -> InsertPressure {
+            self.refreshes.fetch_add(1, Ordering::Relaxed);
+            self.gate.notified().await;
+            let pressure = InsertPressure::Reject {
+                retry_after: Duration::from_secs(1),
+            };
+            *self.known.lock().unwrap() = Some(pressure);
+            pressure
+        }
+    }
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pressure = Arc::new(Unknown {
+        known: Mutex::new(None),
+        refreshes: AtomicUsize::new(0),
+        gate: Arc::clone(&gate),
+    });
+    struct Ref(Arc<Unknown>);
+    #[async_trait]
+    impl Pressure for Ref {
+        fn current(&self, k: &TableKey) -> Option<InsertPressure> {
+            self.0.current(k)
+        }
+        async fn refresh(&self, k: &TableKey) -> InsertPressure {
+            self.0.refresh(k).await
+        }
+    }
+    let fake = Fake::new();
+    let buffer = Buffer::new(
+        fake.clone(),
+        Box::new(Ref(Arc::clone(&pressure))),
+        Box::new(Unreserved),
+        options(),
+    );
+    // Even while the background pressure refresh is blocked, the insert with unknown pressure
+    // commits without waiting on it.
+    buffer.insert(&key("t"), rows(1), 1).await.unwrap();
+    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(pressure.refreshes.load(Ordering::Relaxed), 1);
+
+    // Once the background refresh finishes and records Reject, the next insert is refused.
+    gate.notify_waiters();
+    settle().await;
+    let checking = tokio::spawn({
+        let buffer = buffer.clone();
+        async move { buffer.insert(&key("t"), rows(1), 1).await }
+    });
+    settle().await;
+    gate.notify_waiters();
+    assert!(matches!(
+        checking.await.unwrap(),
+        Err(InsertError::Busy {
+            reason: Busy::Backlog,
+            ..
+        })
+    ));
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn pressure_refresh_holds_and_releases_the_waiting_rows_reservation() {
     struct Waiting;
     #[async_trait]
     impl Pressure for Waiting {
-        fn current(&self, _: &TableKey) -> InsertPressure {
-            InsertPressure::Reject {
+        fn current(&self, _: &TableKey) -> Option<InsertPressure> {
+            Some(InsertPressure::Reject {
                 retry_after: Duration::from_secs(1),
-            }
+            })
         }
         async fn refresh(&self, _: &TableKey) -> InsertPressure {
             std::future::pending().await
@@ -420,10 +506,10 @@ async fn inserts_resume_after_an_external_compaction_relaxes_pressure() {
     struct Compacted;
     #[async_trait]
     impl Pressure for Compacted {
-        fn current(&self, _: &TableKey) -> InsertPressure {
-            InsertPressure::Reject {
+        fn current(&self, _: &TableKey) -> Option<InsertPressure> {
+            Some(InsertPressure::Reject {
                 retry_after: Duration::from_secs(1),
-            }
+            })
         }
         async fn refresh(&self, _: &TableKey) -> InsertPressure {
             InsertPressure::None
@@ -503,6 +589,49 @@ async fn closing_commits_what_is_buffered_and_refuses_more() {
         Err(InsertError::Closed)
     ));
     assert_eq!(buffer.stats().tables, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_does_not_wait_for_stalled_pressure_reads() {
+    struct Stalled(Arc<tokio::sync::Barrier>);
+    #[async_trait]
+    impl Pressure for Stalled {
+        fn current(&self, table: &TableKey) -> Option<InsertPressure> {
+            if table.name.last()?.as_str() == "checking" {
+                Some(InsertPressure::Reject {
+                    retry_after: Duration::from_secs(1),
+                })
+            } else {
+                None
+            }
+        }
+        async fn refresh(&self, _: &TableKey) -> InsertPressure {
+            self.0.wait().await;
+            std::future::pending().await
+        }
+    }
+    let reading = Arc::new(tokio::sync::Barrier::new(3));
+    let buffer = Buffer::new(
+        Fake::new(),
+        Box::new(Stalled(Arc::clone(&reading))),
+        Box::new(Unreserved),
+        options(),
+    );
+    let insert = |name| {
+        let buffer = buffer.clone();
+        tokio::spawn(async move { buffer.insert(&key(name), rows(1), 1).await })
+    };
+    let accepted = insert("accepted");
+    let checking = insert("checking");
+    reading.wait().await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        buffer.close().await;
+        accepted.await.unwrap().unwrap();
+        assert!(matches!(checking.await.unwrap(), Err(InsertError::Closed)));
+    })
+    .await
+    .unwrap();
+    assert_eq!(buffer.stats().buffered_bytes, 0);
 }
 
 #[tokio::test(start_paused = true)]

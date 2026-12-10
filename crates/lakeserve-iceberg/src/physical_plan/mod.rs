@@ -34,6 +34,7 @@ mod write_statistics;
 pub mod writer_completion;
 mod writer_exec;
 mod writer_options;
+mod writer_store;
 
 pub use commit::commit_exec::IcebergCommitExec;
 pub use delete_apply_exec::IcebergDeleteApplyExec;

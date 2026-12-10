@@ -8,5 +8,6 @@ pub mod error;
 pub mod lakehouse;
 pub mod manager;
 pub mod provider;
+pub mod publication;
 pub mod temp_view;
 pub mod utils;

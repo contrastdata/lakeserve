@@ -208,6 +208,11 @@ Present on coordinators that run [background table maintenance](maintenance.md).
 | `lakeserve_maintenance_compacted_bytes_total` | counter | | Bytes of the data files that compactions replaced. | Experimental |
 | `lakeserve_maintenance_delete_rewrites_total` | counter | | Rewrites of data files for their deletes. | Experimental |
 | `lakeserve_maintenance_expiries_total` | counter | | Snapshot expiries run. | Experimental |
+| `lakeserve_maintenance_orphan_candidates_total` | counter | | Candidate files returned by successful maintenance orphan sweeps, whether deleted or only listed. A file listed again counts again. | Experimental |
+| `lakeserve_maintenance_orphan_bytes_found_total` | counter | | Bytes of candidate orphan files found by maintenance orphan sweeps. | Experimental |
+| `lakeserve_maintenance_orphan_bytes_deleted_total` | counter | | Bytes of orphan files deleted by maintenance orphan sweeps. | Experimental |
+| `lakeserve_orphan_bytes_found_total` | counter | | Bytes of candidate orphan files found by `remove_orphan_files` sweeps on this node (manual and maintenance). | Experimental |
+| `lakeserve_orphan_bytes_deleted_total` | counter | | Bytes of orphan files deleted by `remove_orphan_files` sweeps on this node (manual and maintenance). | Experimental |
 | `lakeserve_maintenance_statistics_total` | counter | | Statistics computations run. | Experimental |
 | `lakeserve_maintenance_conflicts_total` | counter | | Actions whose commit lost to another commit; they are tried again. | Experimental |
 | `lakeserve_maintenance_failures_total` | counter | | Actions that failed otherwise. | Experimental |

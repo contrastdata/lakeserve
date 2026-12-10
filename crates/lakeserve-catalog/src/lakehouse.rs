@@ -14,9 +14,11 @@ use crate::provider::{
 pub enum LakehouseCapability {
     TableAccessSessions,
     IcebergRestCommit,
+    ExactIcebergCommitBase,
     /// The catalog holds each Iceberg table's current metadata file and moves it by
     /// compare-and-swap; the engine writes the metadata files.
     IcebergMetadataPointer,
+    HadoopMetadataHistory,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]

@@ -21,12 +21,14 @@ use parquet::file::properties::WriterProperties;
 use url::Url;
 
 use crate::datasource::type_converter::iceberg_field_to_arrow;
+use crate::io::StoreContext;
 use crate::operations::write::arrow_parquet::ArrowParquetWriter;
 use crate::physical_plan::action_schema::{
     CommitMeta, encode_commit_meta, encode_delete_data_files, iceberg_action_schema,
 };
 use crate::physical_plan::delete_writer_common::{self, IcebergDeleteWriterConfig};
 use crate::physical_plan::write_context::{IcebergBaseWriteContext, IcebergWriteContext};
+use crate::physical_plan::writer_store::WriterStore;
 use crate::spec::types::{PrimitiveType, Type};
 use crate::spec::{DataContentType, DataFile, FormatVersion, MAIN_BRANCH, TableRequirement};
 
@@ -215,7 +217,8 @@ impl ExecutionPlan for IcebergEqualityDeleteWriterExec {
                 ));
             }
             let data_location = write_context.data_location()?;
-            let data_store_ctx = delete_writer_common::store_context(&context, &data_location)?;
+            let store = WriterStore::new(&context, &data_location)?;
+            let data_store_ctx = StoreContext::new(store.clone(), &data_location)?;
 
             // TODO: Prefer identifier/configured equality fields over full-row keys.
             let delete_spec = EqualityDeleteSpec::full_row(current_schema, &input_schema)?;
@@ -269,6 +272,7 @@ impl ExecutionPlan for IcebergEqualityDeleteWriterExec {
             let requirements = commit_requirements(base_table_context);
             let commit_meta = CommitMeta {
                 table_uri: writer_config.table_url().to_string(),
+                publish_deadline: store.publish_deadline(),
                 row_count: total_rows,
                 action_summary: None,
                 removed_data_file_paths: vec![],

@@ -355,6 +355,7 @@ fn replacement() -> CreateTableOptions {
         properties: vec![],
         is_external: true,
         is_write_precondition: false,
+        publish_deadline: None,
     }
 }
 

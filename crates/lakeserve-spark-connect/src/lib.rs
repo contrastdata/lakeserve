@@ -12,6 +12,7 @@ mod grpc;
 pub mod http;
 pub mod insert;
 pub mod local;
+mod local_insert;
 pub mod maintenance;
 mod proto;
 pub mod query_events;

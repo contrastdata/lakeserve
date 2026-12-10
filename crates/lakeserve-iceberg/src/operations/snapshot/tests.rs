@@ -962,6 +962,70 @@ fn snapshot_commit_rejects_position_deletes_after_format_v3_upgrade() {
     });
 }
 
+#[tokio::test]
+async fn a_committed_merge_keeps_its_combined_vector_and_removes_unused_inputs() {
+    use crate::io::deletion_vector::{DeletionVector, write_deletion_vectors};
+    let url = url::Url::parse("memory:///table/").expect("URL");
+    let store =
+        StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url).expect("store");
+    let inputs = write_deletion_vectors(
+        &store,
+        &url,
+        (0..2)
+            .map(|row| DeletionVector {
+                referenced_data_file: format!("{url}a.parquet"),
+                partition_spec_id: 0,
+                partition: vec![],
+                positions: roaring::RoaringTreemap::from_iter([row]),
+            })
+            .collect(),
+        1,
+    )
+    .await
+    .expect("inputs");
+    let spec = PartitionSpec::builder().with_spec_id(0).build();
+    let metadata = ManifestMetadata::new(
+        Arc::new(Schema::builder().build().expect("schema")),
+        0,
+        spec.clone(),
+        FormatVersion::V3,
+        ManifestContentType::Data,
+    );
+    let parent = SnapshotBuilder::new()
+        .with_snapshot_id(1)
+        .with_sequence_number(1)
+        .with_manifest_list(String::new())
+        .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
+        .build()
+        .expect("parent");
+    let transaction = Transaction::new(url.to_string(), parent, 0);
+    let mut statement = CommitStatement::new(2);
+    statement.wrote(&store, &inputs);
+    let prepared = SnapshotProducer::new(&transaction, vec![], Some(store.clone()), Some(metadata))
+        .with_bootstrap(true)
+        .with_added_delete_files(inputs.clone())
+        .with_partition_specs(vec![spec])
+        .prepare(SnapshotUpdateKind::RowDelta, &mut statement)
+        .await
+        .expect("prepared");
+    let combined = statement.added_delete_files.as_ref().expect("vectors")[0]
+        .file_path
+        .clone();
+    prepared.commit_succeeded(&mut statement).await;
+    let (objects, path) = store.resolve(&combined).expect("combined path");
+    objects
+        .head(&path)
+        .await
+        .expect("committed combined vector");
+    for input in inputs {
+        let (objects, path) = store.resolve(&input.file_path).expect("unused input");
+        assert!(matches!(
+            objects.head(&path).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+    }
+}
+
 #[test]
 fn snapshot_producer_removes_manifests_when_manifest_list_write_fails() {
     futures::executor::block_on(async {

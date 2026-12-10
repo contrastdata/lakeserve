@@ -49,6 +49,7 @@ lakeserve-distributed = { path = "../lakeserve-distributed" }
 lakeserve-execution = { path = "../lakeserve-execution" }
 lakeserve-iceberg = { path = "../lakeserve-iceberg" }
 lakeserve-maintenance = { path = "../lakeserve-maintenance" }
+lakeserve-memory = { path = "../lakeserve-memory" }
 lakeserve-mesh = { path = "../lakeserve-mesh" }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 rcgen = { workspace = true }

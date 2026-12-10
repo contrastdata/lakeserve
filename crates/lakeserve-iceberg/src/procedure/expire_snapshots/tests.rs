@@ -6,6 +6,32 @@
 
 use super::*;
 
+#[derive(Debug, Default)]
+struct ReachabilityPause {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+pub(super) async fn pause_after_reachability(ctx: &TaskContext) {
+    if let Some(pause) = ctx.session_config().get_extension::<ReachabilityPause>() {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
+#[derive(Debug, Default)]
+struct DeletionPause {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+pub(super) async fn pause_before_delete(ctx: &TaskContext) {
+    if let Some(pause) = ctx.session_config().get_extension::<DeletionPause>() {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
 /// A call at time 1000 that expires what is older than time 500.
 fn call() -> ExpireSnapshots {
     ExpireSnapshots {
@@ -72,6 +98,106 @@ fn metadata(snapshots: &[(i64, Option<i64>, i64)]) -> TableMetadata {
 /// Snapshot 10 at time 100 and its child 20, the current snapshot, at time 500.
 fn two_snapshots() -> TableMetadata {
     metadata(&[(10, None, 100), (20, Some(10), 500)])
+}
+
+#[tokio::test]
+async fn expiry_racing_a_new_tag_reports_the_lost_ref_and_refuses_deletion() -> Result<()> {
+    use crate::catalog_support::commit::catalog_requirements;
+    use crate::operations::metadata_commit::{apply_table_updates, check_requirements};
+
+    let table = files::Table::new();
+    let base = two_snapshots();
+    let prepared = call().prepare(&table.ctx, &table.url, &base).await?;
+    let requirements = catalog_requirements(&base, &prepared.requirements, &[]);
+    let mut current = base;
+    current.refs.insert("new".into(), tag(10, None));
+    check_requirements(Some(&current), &requirements)?;
+    let previous = "s3a://bucket/t/metadata/tagged.metadata.json";
+    table
+        .put(previous, serde_json::to_vec(&current).expect("metadata"))
+        .await;
+    let (after, _) = apply_table_updates(Some((&current, previous)), &prepared.updates)?;
+    assert!(!after.refs.contains_key("new"));
+    let response = serde_json::json!({"metadata": after});
+    let error = verify_expiry_predecessor(
+        &table.ctx,
+        &table.url,
+        Some("s3://bucket/t/metadata/base.metadata.json"),
+        Some(&response),
+        &prepared.updates,
+    )
+    .await
+    .expect_err("cannot delete");
+    assert!(
+        error
+            .to_string()
+            .contains("new (snapshot 10); no files deleted"),
+        "{error}"
+    );
+    verify_expiry_predecessor(
+        &table.ctx,
+        &table.url,
+        Some(previous),
+        Some(&response),
+        &prepared.updates,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_accepts_a_scheme_alias_only_for_the_selected_metadata_object() -> Result<()> {
+    let table = files::Table::new();
+    let base = "s3://bucket/t/metadata/v2%3At.json";
+    let foreign = "s3://other/t/metadata/v2%3At.json";
+    let versioned = "s3://bucket/t/metadata/v2%3At.json?versionId=other";
+    for (base, previous, same) in [
+        (base, "s3a://bucket/t/metadata/v2%3At.json", true),
+        (
+            "s3+scoped-01://bucket/t/metadata/v2%3At.json",
+            "s3+scoped-02://bucket/t/metadata/v2%3At.json",
+            false,
+        ),
+        ("s3+scoped-01://bucket/t/metadata/v2%3At.json", base, false),
+        (base, foreign, false),
+        (foreign, foreign, false),
+        (base, "gs://bucket/t/metadata/v2%3At.json", false),
+        (base, "s3a://bucket/t/metadata/v2%253At.json", false),
+        (versioned, versioned, false),
+    ] {
+        let response =
+            serde_json::json!({"metadata":{"metadata-log":[{"metadata-file":previous}]}});
+        let result =
+            verify_expiry_predecessor(&table.ctx, &table.url, Some(base), Some(&response), &[])
+                .await;
+        assert_eq!(result.is_ok(), same, "{previous}: {result:?}");
+        if previous == versioned {
+            assert!(
+                !result
+                    .expect_err("unproven object")
+                    .to_string()
+                    .contains("versionId=")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unverifiable_expiry_commit_never_starts_garbage_collection() -> Result<()> {
+    let table = files::Table::new();
+    let base = "s3://bucket/t/metadata/base.metadata.json";
+    let unreadable = serde_json::json!({"metadata":{"metadata-log":[
+        {"metadata-file":base}, {"metadata-file":"s3://bucket/t/metadata/gone.metadata.json"}
+    ]}});
+    let absent = serde_json::json!({"metadata":{"metadata-log":[]}});
+    for response in [Some(&unreadable), Some(&absent), None] {
+        let error = verify_expiry_predecessor(&table.ctx, &table.url, Some(base), response, &[])
+            .await
+            .expect_err("cannot delete");
+        assert!(error.to_string().contains("no files deleted"), "{error}");
+    }
+    Ok(())
 }
 
 fn branch(
@@ -306,6 +432,7 @@ pub(in crate::procedure) mod files {
 
     use super::super::unreachable_files;
     use super::metadata;
+    use crate::operations::write::uncommitted::UncommittedFiles;
     use crate::procedure::reachable::FileKind;
     use crate::spec::manifest::{ManifestMetadata, ManifestWriterBuilder};
     use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
@@ -472,6 +599,86 @@ pub(in crate::procedure) mod files {
     }
 
     #[tokio::test]
+    async fn refreshing_stats_cannot_delete_the_puffin_a_concurrent_expiry_carries()
+    -> datafusion::common::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+
+        use crate::catalog_support::commit::catalog_requirements;
+        use crate::operations::metadata_commit::{apply_table_updates, check_requirements};
+        use crate::procedure::compute_table_stats::commit_table_stats;
+        use crate::procedure::table::{ProcedureTable, load_current_metadata};
+
+        let table = Table::new();
+        let mut base = metadata(&[(1, None, 100), (2, Some(1), 200), (3, Some(2), 900)]);
+        let mut old = statistics_file(2, "merged");
+        old.blob_metadata.push(serde_json::from_value(serde_json::json!({
+            "type": super::THETA_SKETCH_BLOB, "fields": [1], "snapshot-id": 2, "sequence-number": 2,
+            "properties":{"lakeserve.base-snapshot-id":"1"}
+        })).expect("merged sketch"));
+        let path = old.statistics_path.clone();
+        base.statistics.push(old);
+        table.put(&path, vec![1]).await;
+        table
+            .put(
+                &format!("{TABLE}/metadata/v1.metadata.json"),
+                serde_json::to_vec(&base).expect("base"),
+            )
+            .await;
+        let expiry = super::ExpireSnapshots {
+            older_than_ms: Some(0),
+            snapshot_ids: [2].into(),
+            ..super::call()
+        }
+        .prepare(&table.ctx, &table.url, &base)
+        .await?;
+        let plan = serde_json::from_value(serde_json::json!({"snapshot":{
+            "table_uuid": base.table_uuid, "snapshot_id":1, "sequence_number":1, "field_ids":[], "stride":1
+        }})).expect("statistics plan");
+        let row = RecordBatch::try_from_iter([(
+            "statistics_file",
+            Arc::new(StringArray::from(vec![""])) as ArrayRef,
+        )])?;
+        let output = row.schema();
+        commit_table_stats(
+            &table.ctx,
+            &ProcedureTable {
+                table_location: TABLE.into(),
+                table_properties: vec![],
+                lakehouse_table: None,
+            },
+            &plan,
+            vec![row],
+            output,
+        )
+        .await?;
+        let current = load_current_metadata(&table.ctx, &table.url, &[], None).await?;
+        assert!(
+            !current
+                .statistics
+                .iter()
+                .any(|file| file.statistics_path == path)
+        );
+        check_requirements(
+            Some(&current),
+            &catalog_requirements(&base, &expiry.requirements, &[]),
+        )?;
+        let (after, _) =
+            apply_table_updates(Some((&current, "v2.metadata.json")), &expiry.updates)?;
+        let carried = after
+            .statistics
+            .iter()
+            .find(|file| file.snapshot_id == 3)
+            .expect("carried stats");
+        assert_eq!(carried.statistics_path, path);
+        let object = url_to_object_path(&Url::parse(&carried.statistics_path).expect("location"))?;
+        assert!(
+            table.store.head(&object).await.is_ok(),
+            "snapshot 3 references a deleted statistics file"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn expiry_keeps_expired_statistics_files_used_by_retained_deletes() {
         let table = Table::new();
         let stats = statistics_file(1, "shared");
@@ -528,15 +735,17 @@ pub(in crate::procedure) mod files {
     #[tokio::test]
     async fn only_what_no_retained_snapshot_names_may_go() {
         let (table, mut base) = two_snapshots().await;
-        base.statistics = vec![statistics_file(1, "one"), statistics_file(2, "two")];
+        let mut kept = statistics_file(2, "two%3Asketch");
+        base.statistics = vec![statistics_file(1, "one"), kept.clone()];
         // The partition statistics of the expired snapshot are the file of the other's.
         base.partition_statistics = vec![PartitionStatisticsFile {
             snapshot_id: 1,
-            statistics_path: statistics("two"),
+            statistics_path: kept.statistics_path.clone(),
             file_size_in_bytes: 1,
         }];
         let mut current = with_snapshots(&[2]);
-        current.statistics = vec![statistics_file(2, "two")];
+        kept.statistics_path = "metadata/two%3Asketch.stats".into();
+        current.statistics = vec![kept];
         let unreachable = table
             .unreachable(&base, &current, &[1])
             .await
@@ -549,6 +758,81 @@ pub(in crate::procedure) mod files {
                 (bucket(&manifest_list(1)), FileKind::ManifestList),
                 (bucket(&statistics("one")), FileKind::Statistics),
             ])
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_cannot_delete_a_file_reintroduced_after_the_reachability_read() {
+        use futures::FutureExt;
+
+        use crate::operations::commit_retry::{CommitTurns, commit_turn};
+
+        let (table, base) = two_snapshots().await;
+        let path = data("first");
+        table.put(&path, vec![1]).await;
+        let version = |n| format!("{TABLE}/metadata/v{n}.metadata.json");
+        table
+            .put(&version(1), serde_json::to_vec(&base).expect("base"))
+            .await;
+        let again = table
+            .manifest("again", &[(DataContentType::Data, path.clone())])
+            .await;
+        table.snapshot(3, &[&again]).await;
+        let reach_pause = Arc::new(super::ReachabilityPause::default());
+        let delete_pause = Arc::new(super::DeletionPause::default());
+        let config = table
+            .ctx
+            .session_config()
+            .clone()
+            .with_extension(Arc::new(CommitTurns::default()))
+            .with_extension(Arc::clone(&reach_pause))
+            .with_extension(Arc::clone(&delete_pause));
+        let ctx = TaskContext::default()
+            .with_runtime(table.ctx.runtime_env())
+            .with_session_config(config);
+        let call = super::call();
+        let expire = super::execute_expire(&ctx, &table.url, &[], None, &call);
+        let writer = async {
+            // While expiry is between reachability read and brief version recheck, `commit_turn`
+            // is NOT held, so the writer acquires it immediately and publishes snapshot 3.
+            reach_pause.reached.notified().await;
+            let turn = commit_turn(ctx.session_config(), table.url.as_str());
+            tokio::pin!(turn);
+            let _turn = turn
+                .as_mut()
+                .now_or_never()
+                .expect("commit_turn must not be held during reachability scan")
+                .expect("writer's commit turn");
+            table
+                .put(
+                    &version(3),
+                    serde_json::to_vec(&with_snapshots(&[2, 3])).expect("reintroduced"),
+                )
+                .await;
+            drop(_turn);
+            reach_pause.resume.notify_one();
+
+            // During the delete phase, `commit_turn` is also NOT held.
+            delete_pause.reached.notified().await;
+            let turn = commit_turn(ctx.session_config(), table.url.as_str());
+            tokio::pin!(turn);
+            assert!(
+                turn.as_mut().now_or_never().is_some(),
+                "commit_turn must not be held during file deletion"
+            );
+            delete_pause.resume.notify_one();
+            true
+        };
+        let (expired, published) = tokio::join!(expire, writer);
+        assert_eq!(expired.expect("expiry").0, 1);
+        assert!(published);
+        assert!(
+            table
+                .store
+                .head(&"t/data/first.parquet".into())
+                .await
+                .is_ok(),
+            "expiry deleted data from snapshot 3 despite brief version recheck"
         );
     }
 
@@ -763,5 +1047,127 @@ pub(in crate::procedure) mod files {
                 .flat_map(|f| &f.blob_metadata)
                 .any(|b| b.fields == [1])
         );
+    }
+
+    #[tokio::test]
+    async fn a_retried_expiry_discards_only_its_private_statistics_copy()
+    -> datafusion::common::Result<()> {
+        let table = Table::new();
+        let original = statistics_file(1, "old%3Asketch");
+        table.put(&original.statistics_path, vec![42]).await;
+        table.put(&statistics("old%253Asketch"), vec![99]).await;
+        let mut updates = [crate::spec::TableUpdate::SetStatistics {
+            statistics: StatisticsFile {
+                statistics_path: "metadata/old%3Asketch.stats".into(),
+                ..original.clone()
+            },
+        }];
+        let store: Arc<dyn ObjectStore> = table.store.clone();
+        let files = crate::io::StoreContext::new(store.clone(), &table.url)?;
+        let mut uploads = super::UncommittedFiles::default();
+        let checkpoint = uploads.checkpoint();
+        super::copy_carried_statistics(&files, &table.url, &mut updates, &mut uploads).await?;
+        let [crate::spec::TableUpdate::SetStatistics { statistics }] = &updates else {
+            unreachable!()
+        };
+        let copy = files.resolve_to_absolute_path(&statistics.statistics_path)?;
+        assert_eq!(store.get(&copy).await?.bytes().await?[..], [42]);
+        uploads.discard_after(checkpoint).await;
+        assert!(matches!(
+            store.head(&copy).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        store
+            .head(&files.resolve_to_absolute_path(&original.statistics_path)?)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_rest_expiry_cannot_collect_statistics_another_expiry_can_still_attach()
+    -> datafusion::common::Result<()> {
+        use crate::catalog_support::commit::catalog_requirements;
+        use crate::operations::metadata_commit::{apply_table_updates, check_requirements};
+        use crate::procedure::reachable::delete_objects;
+
+        let table = Table::new();
+        let mut base = metadata(&[
+            (1, None, 100),
+            (2, Some(1), 200),
+            (3, Some(2), 300),
+            (4, Some(3), 900),
+        ]);
+        base.schemas = ["int","long"].into_iter().enumerate().map(|(id, ty)| serde_json::from_value(serde_json::json!({"type":"struct","schema-id":id,"fields":[{"id":1,"name":"n","required":true,"type":ty}]})).expect("schema")).collect();
+        base.current_schema_id = 1;
+        base.snapshots[3].schema_id = Some(1);
+        let mut stats = statistics_file(1, "int");
+        stats.blob_metadata.push(
+            serde_json::from_value(serde_json::json!({
+                "type": super::THETA_SKETCH_BLOB, "fields":[1],"snapshot-id":1,"sequence-number":1
+            }))
+            .expect("sketch"),
+        );
+        let path = stats.statistics_path.clone();
+        let (puffin, footer_size) = crate::operations::statistics_file::encode_puffin(&[(
+            stats.blob_metadata[0].clone(),
+            vec![1],
+        )])?;
+        stats.file_size_in_bytes = puffin.len() as i64;
+        stats.file_footer_size_in_bytes = footer_size;
+        base.statistics = vec![stats];
+        table.put(&path, puffin.clone()).await;
+        for id in 1..=4 {
+            table.snapshot(id, &[]).await;
+        }
+        let call = |ids: BTreeSet<_>| super::ExpireSnapshots {
+            older_than_ms: Some(0),
+            snapshot_ids: ids,
+            ..super::call()
+        };
+        let a = call([1, 3].into())
+            .prepare(&table.ctx, &table.url, &base)
+            .await?;
+        let mut b = call([1].into())
+            .prepare(&table.ctx, &table.url, &base)
+            .await?;
+        let store: Arc<dyn ObjectStore> = table.store.clone();
+        let files = crate::io::StoreContext::new(store.clone(), &table.url)?;
+        let mut uploads = UncommittedFiles::default();
+        super::copy_carried_statistics(&files, &table.url, &mut b.updates, &mut uploads).await?;
+        uploads.hand_on();
+        let (first, _) = apply_table_updates(Some((&base, "base")), &a.updates)?;
+        assert!(first.statistics.is_empty());
+        let queued = unreachable_files(&table.ctx, &table.url, &base, &first, &a.output).await?;
+        delete_objects(&store, queued, 2).await;
+        assert!(
+            store
+                .head(&url_to_object_path(
+                    &Url::parse(&path).expect("old location")
+                )?)
+                .await
+                .is_err()
+        );
+        check_requirements(
+            Some(&first),
+            &catalog_requirements(&base, &b.requirements, &[]),
+        )?;
+        let (second, _) = apply_table_updates(Some((&first, "first")), &b.updates)?;
+        let kept = second
+            .statistics
+            .iter()
+            .find(|f| f.snapshot_id == 2)
+            .expect("kept statistics");
+        assert_ne!(kept.statistics_path, path);
+        assert_eq!(
+            &store
+                .get(&url_to_object_path(
+                    &Url::parse(&kept.statistics_path).expect("kept location")
+                )?)
+                .await?
+                .bytes()
+                .await?[..],
+            &puffin[..]
+        );
+        Ok(())
     }
 }

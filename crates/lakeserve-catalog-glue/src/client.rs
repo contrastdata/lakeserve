@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
+use lakeserve_common_datafusion::catalog::PublishDeadline;
 use lakeserve_object_store::AwsCredentials;
 use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
@@ -34,6 +35,8 @@ pub enum GlueError {
     Transport(String),
     #[error("cannot sign Glue request: {0}")]
     Signing(String),
+    #[error("{0}")]
+    CommitRejected(String),
     #[error("unexpected Glue response: {0}")]
     Response(String),
 }
@@ -64,28 +67,26 @@ impl GlueError {
 
     /// Whether a mutating call may have taken effect although it reported an error.
     pub fn state_unknown(&self) -> bool {
-        match self {
-            Self::Transport(_) => true,
-            Self::Service { status, .. } => *status >= 500,
-            Self::Signing(_) | Self::Response(_) => false,
-        }
+        self.ambiguous_transient()
+            || matches!(self, Self::Response(_) | Self::Service { status: 408, .. })
     }
 
     fn retryable(&self) -> bool {
-        match self {
-            Self::Transport(_) => true,
-            Self::Service { kind, status, .. } => {
-                *status >= 500
-                    || matches!(
-                        kind.as_str(),
-                        "ThrottlingException"
-                            | "InternalServiceException"
-                            | "OperationTimeoutException"
-                            | "ResourceNotReadyException"
-                    )
-            }
-            Self::Signing(_) | Self::Response(_) => false,
-        }
+        self.ambiguous_transient()
+            || matches!(
+                self.kind(),
+                Some("ThrottlingException" | "ResourceNotReadyException")
+            )
+    }
+
+    fn ambiguous_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_) | Self::Service { status: 500.., .. }
+        ) || matches!(
+            self.kind(),
+            Some("InternalServiceException" | "OperationTimeoutException")
+        )
     }
 }
 
@@ -207,6 +208,7 @@ pub struct GlueClient {
     options: GlueClientOptions,
     endpoint: String,
     http: reqwest::Client,
+    publication_http: reqwest::Client,
     credentials: std::sync::Arc<dyn GlueCredentials>,
 }
 
@@ -219,17 +221,26 @@ impl GlueClient {
             .endpoint
             .clone()
             .unwrap_or_else(|| format!("https://glue.{}.amazonaws.com", options.region));
-        let http = reqwest::Client::builder()
-            // Only the Iceberg REST catalog asks for gzip.
-            .no_gzip()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| GlueError::Transport(e.to_string()))?;
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .no_gzip()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| GlueError::Transport(e.to_string()))
+        };
+        let http = build(reqwest::Client::builder())?;
+        let publication_http = build(
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none()),
+        )?;
         Ok(Self {
             options,
             endpoint: endpoint.trim_end_matches('/').to_string(),
             http,
+            publication_http,
             credentials,
         })
     }
@@ -248,6 +259,7 @@ impl GlueClient {
             .call(
                 "GetDatabase",
                 serde_json::json!({ "CatalogId": self.catalog_id(), "Name": name }),
+                None,
             )
             .await?;
         Ok(output.database)
@@ -272,6 +284,7 @@ impl GlueClient {
                         "NextToken": token,
                         "MaxResults": 100,
                     }),
+                    None,
                 )
                 .await?;
             databases.extend(output.database_list);
@@ -286,6 +299,7 @@ impl GlueClient {
         self.call_unit(
             "CreateDatabase",
             serde_json::json!({ "CatalogId": self.catalog_id(), "DatabaseInput": input }),
+            None,
         )
         .await
     }
@@ -298,6 +312,7 @@ impl GlueClient {
                 "Name": name,
                 "DatabaseInput": input,
             }),
+            None,
         )
         .await
     }
@@ -306,6 +321,7 @@ impl GlueClient {
         self.call_unit(
             "DeleteDatabase",
             serde_json::json!({ "CatalogId": self.catalog_id(), "Name": name }),
+            None,
         )
         .await
     }
@@ -324,6 +340,7 @@ impl GlueClient {
                     "DatabaseName": database,
                     "Name": name,
                 }),
+                None,
             )
             .await?;
         Ok(output.table)
@@ -349,6 +366,7 @@ impl GlueClient {
                         "NextToken": token,
                         "MaxResults": 100,
                     }),
+                    None,
                 )
                 .await?;
             tables.extend(output.table_list);
@@ -359,7 +377,12 @@ impl GlueClient {
         }
     }
 
-    pub async fn create_table(&self, database: &str, input: &TableInput) -> GlueResult<()> {
+    pub async fn create_table(
+        &self,
+        database: &str,
+        input: &TableInput,
+        publish_deadline: Option<PublishDeadline>,
+    ) -> GlueResult<()> {
         self.call_unit(
             "CreateTable",
             serde_json::json!({
@@ -367,6 +390,7 @@ impl GlueClient {
                 "DatabaseName": database,
                 "TableInput": input,
             }),
+            publish_deadline,
         )
         .await
     }
@@ -377,8 +401,9 @@ impl GlueClient {
         &self,
         database: &str,
         input: &TableInput,
-        version_id: Option<&str>,
+        version_id: &str,
         skip_archive: bool,
+        publish_deadline: Option<PublishDeadline>,
     ) -> GlueResult<()> {
         self.call_unit(
             "UpdateTable",
@@ -389,6 +414,7 @@ impl GlueClient {
                 "VersionId": version_id,
                 "SkipArchive": skip_archive,
             }),
+            publish_deadline,
         )
         .await
     }
@@ -401,71 +427,67 @@ impl GlueClient {
                 "DatabaseName": database,
                 "Name": name,
             }),
+            None,
         )
         .await
     }
 
-    async fn call_unit(&self, operation: &str, input: serde_json::Value) -> GlueResult<()> {
-        let _: serde_json::Value = self.call(operation, input).await?;
+    async fn call_unit(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        publish_deadline: Option<PublishDeadline>,
+    ) -> GlueResult<()> {
+        let _: serde_json::Value = self.call(operation, input, publish_deadline).await?;
         Ok(())
     }
 
-    /// Sends one call, retrying throttling and server errors. A mutating call whose last
-    /// attempt fails with an unknown outcome reports it through [`GlueError::state_unknown`].
-    ///
-    /// A retry of a table commit whose earlier attempt may have taken effect can be refused
-    /// because of that attempt: an `UpdateTable` whose answer was lost fails again with a
-    /// concurrent modification, a `CreateTable` with "already exists". Such a refusal is not a
-    /// definite failure, so the call reports the earlier attempt's unknown outcome instead. Other
-    /// calls keep the refusal, which `CREATE DATABASE IF NOT EXISTS` and the like rely on.
+    /// Retries throttling and transient failures, but never resends a table commit whose
+    /// outcome is unknown: the name might now belong to a different table.
     async fn call<T: DeserializeOwned>(
         &self,
         operation: &str,
         input: serde_json::Value,
+        publish_deadline: Option<PublishDeadline>,
     ) -> GlueResult<T> {
-        let body = serde_json::to_vec(&without_nulls(input))
-            .map_err(|e| GlueError::Response(e.to_string()))?;
+        let body = without_nulls(input).to_string().into_bytes();
         let mut backoff = FIRST_BACKOFF;
         let mut attempt = 1;
-        let mut uncertain: Option<GlueError> = None;
         loop {
-            match self.send(operation, &body).await {
+            match self.send(operation, &body, publish_deadline).await {
                 Ok(bytes) => {
                     return serde_json::from_slice(if bytes.is_empty() { b"{}" } else { &bytes })
                         .map_err(|e| GlueError::Response(format!("{operation}: {e}")));
                 }
+                Err(error) if !operation.starts_with("Get") && error.state_unknown() => {
+                    return Err(error);
+                }
                 Err(error) if attempt < ATTEMPTS && error.retryable() => {
-                    log::debug!("retrying Glue {operation} after {error}");
-                    if error.state_unknown() {
-                        uncertain = Some(error);
+                    if publish_deadline.is_some() {
+                        lakeserve_catalog::publication::preparing_retry();
                     }
+                    log::debug!("retrying Glue {operation} after {error}");
                     tokio::time::sleep(jitter(backoff)).await;
                     backoff *= 2;
                     attempt += 1;
                 }
-                Err(error) => {
-                    return Err(match uncertain {
-                        Some(earlier)
-                            if matches!(operation, "UpdateTable" | "CreateTable")
-                                && (error.is_concurrent_modification()
-                                    || error.is_already_exists()) =>
-                        {
-                            log::warn!(
-                                "Glue {operation} refused a retry ({error}) after an attempt \
-                                 whose outcome is unknown: {earlier}"
-                            );
-                            earlier
-                        }
-                        _ => error,
-                    });
-                }
+                Err(error) => return Err(error),
             }
         }
     }
 
-    async fn send(&self, operation: &str, body: &[u8]) -> GlueResult<bytes::Bytes> {
-        let mut request = self
-            .http
+    async fn send(
+        &self,
+        operation: &str,
+        body: &[u8],
+        publish_deadline: Option<PublishDeadline>,
+    ) -> GlueResult<bytes::Bytes> {
+        let http = if operation.starts_with("Get") {
+            &self.http
+        } else {
+            &self.publication_http
+        };
+        let mut request = http
             .post(format!("{}/", self.endpoint))
             .header(CONTENT_TYPE, CONTENT_TYPE_JSON)
             .header("x-amz-target", format!("AWSGlue.{operation}"))
@@ -474,8 +496,14 @@ impl GlueClient {
             .map_err(|e| GlueError::Transport(e.to_string()))?;
         self.sign(&mut request).await?;
         let started = std::time::Instant::now();
-        let response = self
-            .http
+        if let Some(deadline) = publish_deadline {
+            deadline
+                .check()
+                .map_err(|e| GlueError::CommitRejected(e.to_string()))?;
+            lakeserve_catalog::publication::submitting()
+                .map_err(|e| GlueError::CommitRejected(e.to_string()))?;
+        }
+        let response = http
             .execute(request)
             .await
             .map_err(|e| GlueError::Transport(e.to_string()))?;

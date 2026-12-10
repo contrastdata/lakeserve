@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
-use lakeserve_object_store::cleanup;
-use object_store::ObjectStoreExt;
+use lakeserve_common_datafusion::catalog::PublishDeadline;
 use object_store::path::Path as ObjectPath;
 
 use crate::cache::IcebergMetadataCache;
 use crate::io::StoreContext;
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::manifest::ManifestEntry;
 use crate::spec::{DataFile, ManifestFile, ManifestStatus};
 
@@ -70,6 +70,7 @@ impl PendingManifest {
 /// The state of one statement's commit across its attempts.
 pub struct CommitStatement {
     snapshot_id: i64,
+    publish_deadline: Option<PublishDeadline>,
     attempts: u32,
     store: Option<StoreContext>,
     /// Manifests written by this statement, by manifest location.
@@ -86,8 +87,11 @@ pub struct CommitStatement {
     /// The locations of the data and delete files its writers wrote, which it deletes with the
     /// objects it created unless it commits them.
     written: Vec<String>,
+    /// Process-wide in-flight registrations keeping active write files protected from orphan sweeps
+    /// until this commit finishes or is abandoned.
+    in_flight: Vec<super::write::uncommitted::InFlightGuard>,
     /// Whether a publication is in flight or ended with an unknown outcome.
-    publishing: bool,
+    pub(crate) publishing: bool,
     finished: bool,
     /// The cache that the committed snapshot's files are loaded into, for the scans after it.
     metadata_cache: Option<Arc<IcebergMetadataCache>>,
@@ -106,6 +110,7 @@ impl CommitStatement {
     pub fn new(snapshot_id: i64) -> Self {
         Self {
             snapshot_id,
+            publish_deadline: None,
             attempts: 0,
             store: None,
             pending: HashMap::new(),
@@ -115,6 +120,7 @@ impl CommitStatement {
             added_delete_files: None,
             created: Vec::new(),
             written: Vec::new(),
+            in_flight: Vec::new(),
             publishing: false,
             finished: false,
             metadata_cache: None,
@@ -134,15 +140,44 @@ impl CommitStatement {
         self.snapshot_id
     }
 
+    pub(crate) fn inherit_publish_deadline(&mut self, deadline: Option<PublishDeadline>) {
+        if let Some(deadline) = deadline {
+            self.publish_deadline = Some(self.publish_deadline().min(deadline));
+        }
+    }
+
+    pub(crate) fn publish_deadline(&mut self) -> PublishDeadline {
+        *self
+            .publish_deadline
+            .get_or_insert_with(PublishDeadline::start)
+    }
+
     /// Starts an attempt and returns its number, from 1.
     pub(crate) fn next_attempt(&mut self, store: &StoreContext) -> u32 {
+        self.publish_deadline();
         self.store.get_or_insert_with(|| store.clone());
         self.attempts += 1;
         self.attempts
     }
 
+    fn track_in_flight(&mut self, location: &str) {
+        if let Some(path) = self
+            .store
+            .as_ref()
+            .and_then(|s| s.resolve(location).ok().map(|(_, p)| p))
+            .or_else(|| {
+                crate::utils::parse_absolute_url(location)
+                    .and_then(|url| crate::utils::url_to_object_path(&url).ok())
+            })
+        {
+            self.in_flight
+                .push(super::write::uncommitted::InFlightGuard::new(path));
+        }
+    }
+
     pub(crate) fn add_pending(&mut self, manifest: PendingManifest) -> String {
         let location = manifest.file.manifest_path.clone();
+        self.track_in_flight(&location);
         self.created.push(location.clone());
         self.pending.insert(location.clone(), manifest);
         location
@@ -154,14 +189,44 @@ impl CommitStatement {
 
     /// Records an object the statement created, such as a manifest list or a merged DV.
     pub(crate) fn created(&mut self, location: String) {
+        self.track_in_flight(&location);
         self.created.push(location);
+    }
+
+    pub(crate) fn published(&mut self, location: &str) {
+        self.created.retain(|created| created != location);
     }
 
     /// Records data or delete files the statement's writers wrote in `store`.
     pub(crate) fn wrote(&mut self, store: &StoreContext, files: &[DataFile]) {
         self.store.get_or_insert_with(|| store.clone());
-        self.written
-            .extend(files.iter().map(|file| file.file_path().to_string()));
+        for file in files {
+            self.track_in_flight(file.file_path());
+            self.written.push(file.file_path().to_string());
+        }
+    }
+
+    pub(crate) fn merged_vectors(
+        &mut self,
+        inputs: &[DataFile],
+        files: &[DataFile],
+        new: Vec<String>,
+    ) {
+        if new.is_empty() {
+            return;
+        }
+        let mut unused: HashSet<_> = inputs.iter().map(DataFile::file_path).collect();
+        for file in files {
+            unused.remove(file.file_path());
+        }
+        self.created.extend(
+            self.written
+                .extract_if(.., |path| unused.contains(path.as_str())),
+        );
+        for loc in &new {
+            self.track_in_flight(loc);
+        }
+        self.written.extend(new);
     }
 
     /// Uploads the pending manifests among `manifests` that are not uploaded yet, together with
@@ -192,6 +257,12 @@ impl CommitStatement {
     }
 
     /// Marks that an attempt's outcome may be unknown from now on: nothing is deleted.
+    pub(crate) fn begin_publication(&mut self) -> datafusion_common::Result<()> {
+        self.publish_deadline().check()?;
+        self.publication_started();
+        Ok(())
+    }
+
     pub(crate) fn publication_started(&mut self) {
         self.publishing = true;
     }
@@ -213,6 +284,7 @@ impl CommitStatement {
     pub(crate) async fn committed(&mut self, kept: &HashSet<String>) {
         self.finished = true;
         self.written.clear();
+        self.in_flight.clear();
         let Some(store) = self.store.clone() else {
             return;
         };
@@ -228,11 +300,13 @@ impl CommitStatement {
     pub async fn abandon(&mut self) {
         self.finished = true;
         if self.publishing {
+            self.in_flight.clear();
             return;
         }
         if let Some(store) = self.store.clone() {
             delete_objects(&store, &self.take_unpublished()).await;
         }
+        self.in_flight.clear();
     }
 
     /// The objects the statement created and the files its writers wrote.
@@ -252,6 +326,7 @@ impl CommitStatement {
         self.finished = true;
         self.created.clear();
         self.written.clear();
+        self.in_flight.clear();
     }
 }
 
@@ -264,10 +339,7 @@ impl Drop for CommitStatement {
         let Some(store) = self.store.clone().filter(|_| !paths.is_empty()) else {
             return;
         };
-        // A server that stops waits for the deletes.
-        if !cleanup::process().spawn(async move { delete_objects(&store, &paths).await }) {
-            log::warn!("cannot remove the objects of a failed Iceberg commit: no runtime");
-        }
+        drop(owned_files(&store, &paths));
     }
 }
 
@@ -276,45 +348,40 @@ pub(crate) async fn put(
     path: ObjectPath,
     bytes: Bytes,
 ) -> Result<(), String> {
-    store
-        .prefixed
-        .put(&path, object_store::PutPayload::from(bytes.clone()))
-        .await
-        .map_err(|error| format!("failed to write Iceberg metadata {path}: {error}"))?;
+    UncommittedFiles::put(
+        &store.prefixed,
+        &path,
+        bytes.clone().into(),
+        Default::default(),
+    )
+    .await
+    .map_err(|error| format!("failed to write Iceberg metadata {path}: {error}"))?;
     crate::io::remember_written(store, &path, &bytes);
     Ok(())
 }
 
-async fn delete_object(store: &StoreContext, location: &str) {
-    let result = match store.resolve(location) {
-        Ok((store, path)) => store.delete(&path).await,
-        Err(error) => {
-            log::warn!("cannot resolve uncommitted Iceberg object {location}: {error}");
-            return;
+fn owned_files(store: &StoreContext, locations: &[String]) -> UncommittedFiles {
+    let mut files = UncommittedFiles::default();
+    for location in locations {
+        match store.resolve(location) {
+            Ok((store, path)) => files.push(store, path),
+            Err(error) => {
+                log::warn!("cannot resolve uncommitted Iceberg object {location}: {error}")
+            }
         }
-    };
-    match result {
-        Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-        Err(error) => log::warn!("failed to remove uncommitted Iceberg object {location}: {error}"),
     }
+    files
 }
 
 async fn delete_objects(store: &StoreContext, locations: &[String]) {
-    let deletes = locations
-        .iter()
-        .map(|location| delete_object(store, location))
-        .collect::<Vec<_>>();
-    stream::iter(deletes)
-        .buffer_unordered(OBJECT_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
+    owned_files(store, locations).delete().await;
 }
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
     use object_store::memory::InMemory;
-    use object_store::{ObjectStore, PutPayload};
+    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
     use url::Url;
 
     use super::*;

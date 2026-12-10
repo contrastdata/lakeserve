@@ -21,6 +21,7 @@
 //! The sketches are an aggregate of a scan of the snapshot, which the engine distributes like any
 //! query; the procedure writes their Puffin file and commits it to the table.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, BinaryArray, RecordBatch, StringArray};
@@ -29,13 +30,13 @@ use datafusion::catalog::Session;
 use datafusion::common::{Column, DFSchema, DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion_expr::{EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, lit};
+use lakeserve_common_datafusion::catalog::PublishDeadline;
 use lakeserve_common_datafusion::scan::wanted_column_groups;
 use lakeserve_function::aggregate::iceberg_column_statistics::ColumnSketch;
 use lakeserve_function::aggregate::iceberg_frequent_items::IcebergFrequentItemsFunction;
 use lakeserve_function::aggregate::iceberg_theta_sketch::IcebergThetaSketchFunction;
 use lakeserve_source::datasource::{OptionLayer, SourceInfo};
 use lakeserve_source::lakeprocedure::LakeProcedureCall;
-use object_store::ObjectStoreExt;
 use serde::{Deserialize, Serialize};
 
 use super::arguments::{optional_i64, optional_string_list};
@@ -50,6 +51,7 @@ use crate::operations::statistics_file::{
     read_snapshot_sketches, snapshot_statistics_file, statistics_blobs, statistics_entry,
     statistics_file,
 };
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::catalog::TableUpdate;
 use crate::spec::{BlobMetadata, PrimitiveType, Snapshot, StatisticsFile, TableMetadata, Type};
 use crate::utils::external_error;
@@ -121,8 +123,9 @@ pub(super) async fn plan_compute_table_stats(
     let (table, _) =
         load_iceberg_read_table(session, info.clone(), IcebergReadPurpose::DataScan).await?;
     let metadata = table.metadata();
-    let named = optional_i64(invocation, "snapshot_id")?.is_some();
-    let snapshot = match optional_i64(invocation, "snapshot_id")? {
+    let snapshot_id = optional_i64(invocation, "snapshot_id")?;
+    let named = snapshot_id.is_some();
+    let snapshot = match snapshot_id {
         Some(id) => match metadata.snapshots.iter().find(|s| s.snapshot_id() == id) {
             Some(snapshot) => Some(snapshot),
             None => return plan_err!("Snapshot {id} does not exist"),
@@ -164,6 +167,18 @@ pub(super) async fn plan_compute_table_stats(
         }
     };
     let carried = carried_statistics(metadata, snapshot, &columns, &carried_groups);
+    let rows = snapshot
+        .summary()
+        .additional_properties
+        .get("total-records")
+        .and_then(|rows| rows.parse::<u64>().ok())
+        .unwrap_or(0);
+    let stride = frequent_items_stride(rows, FREQUENT_ITEMS_SAMPLE);
+    let field_ids: Vec<_> = columns.iter().map(|(id, _)| *id).collect();
+    let group_ids: Vec<Vec<_>> = groups
+        .iter()
+        .map(|g| g.iter().map(|(id, _)| *id).collect())
+        .collect();
     let source = Arc::new(IcebergTableSource::new(scan));
     let schema = datafusion_expr::TableSource::schema(source.as_ref());
     let mut read = columns
@@ -177,13 +192,6 @@ pub(super) async fn plan_compute_table_stats(
         .iter()
         .map(|name| schema.index_of(name))
         .collect::<Result<Vec<_>, _>>()?;
-    let rows = snapshot
-        .summary()
-        .additional_properties
-        .get("total-records")
-        .and_then(|rows| rows.parse::<u64>().ok())
-        .unwrap_or(0);
-    let stride = frequent_items_stride(rows, FREQUENT_ITEMS_SAMPLE);
     let sketch = datafusion_expr::AggregateUDF::from(IcebergThetaSketchFunction::new());
     let frequent = datafusion_expr::AggregateUDF::from(IcebergFrequentItemsFunction::new());
     let sketches = columns
@@ -218,14 +226,11 @@ pub(super) async fn plan_compute_table_stats(
                 table_uuid: metadata.table_uuid,
                 snapshot_id: snapshot.snapshot_id(),
                 sequence_number: snapshot.sequence_number(),
-                field_ids: columns.into_iter().map(|(id, _)| id).collect(),
+                field_ids,
                 stride,
                 named,
                 carried,
-                groups: groups
-                    .into_iter()
-                    .map(|group| group.into_iter().map(|(id, _)| id).collect())
-                    .collect(),
+                groups: group_ids,
                 table_uri,
                 adopted,
             }),
@@ -483,43 +488,34 @@ impl CarriedStatistics {
     }
 }
 
-/// The statistics entries that statistics computed for `snapshot_id` supersede, by snapshot,
-/// with their files: those of the current snapshot and of its ancestors after `snapshot_id` whose
+/// The snapshot IDs whose statistics a computation for `snapshot_id` supersedes:
+/// those of the current snapshot and of its ancestors after `snapshot_id` whose
 /// sketches were last computed in full of `snapshot_id` or an earlier snapshot, as an append
 /// merges into older statistics. Statistics computed in full of a later snapshot, as those of an
 /// overwrite or of another computation, stay.
-fn superseded_statistics(metadata: &TableMetadata, snapshot_id: i64) -> Vec<(i64, String)> {
+fn superseded_statistics(metadata: &TableMetadata, snapshot_id: i64) -> Vec<i64> {
+    let mut id = metadata.current_snapshot().map(Snapshot::snapshot_id);
+    if id == Some(snapshot_id) {
+        return vec![];
+    }
     let parents = metadata
         .snapshots
         .iter()
         .map(|snapshot| (snapshot.snapshot_id(), snapshot.parent_snapshot_id()))
-        .collect::<std::collections::HashMap<_, _>>();
-    // The snapshots from the current one back to `snapshot_id`.
-    let mut since = vec![];
-    let mut id = metadata
-        .current_snapshot()
-        .map(|snapshot| snapshot.snapshot_id());
-    for _ in 0..=parents.len() {
-        let Some(current) = id else {
-            // The snapshot is not an ancestor of the current one, whose statistics stay.
+        .collect::<HashMap<_, _>>();
+    let mut after = HashSet::new();
+    while id != Some(snapshot_id) {
+        let Some(current) = id.filter(|id| after.insert(*id)) else {
             return vec![];
         };
-        since.push(current);
-        if current == snapshot_id {
-            break;
-        }
         id = parents.get(&current).copied().flatten();
     }
-    if since.last() != Some(&snapshot_id) {
-        return vec![];
-    }
-    let after = &since[..since.len() - 1];
     metadata
         .statistics
         .iter()
         .filter(|file| after.contains(&file.snapshot_id))
         .filter(|file| !after.contains(&file_base_snapshot_id(file)))
-        .map(|file| (file.snapshot_id, file.statistics_path.clone()))
+        .map(|file| file.snapshot_id)
         .collect()
 }
 
@@ -625,8 +621,10 @@ pub(crate) async fn commit_table_stats(
     let path =
         crate::utils::url_to_object_path(&url::Url::parse(&location).map_err(external_error)?)?;
     let file_size = puffin.len();
-    store
-        .put(&path, puffin.into())
+    let deadline = PublishDeadline::start();
+    let mut uploads = UncommittedFiles::default();
+    uploads
+        .create(&store, path, puffin.into())
         .await
         .map_err(external_error)?;
     let statistics = statistics_file(
@@ -638,13 +636,14 @@ pub(crate) async fn commit_table_stats(
     );
     let snapshot_id = snapshot.snapshot_id;
     let named = snapshot.named;
-    let committed = commit_prepared_operation(
+    commit_prepared_operation(
         ctx,
         &table_url,
         &table.table_properties,
         table.lakehouse_table(),
         false,
         snapshot.table_uuid,
+        (deadline, uploads),
         |metadata| {
             let statistics = statistics.clone();
             async move {
@@ -658,54 +657,24 @@ pub(crate) async fn commit_table_stats(
                 // The statistics of the snapshots committed since this one merged their rows into
                 // the older statistics this one replaces: they give way to these, which the walk
                 // from those snapshots reaches with their changes unreflected.
-                let superseded = if named {
-                    vec![]
-                } else {
-                    superseded_statistics(&metadata, snapshot_id)
-                };
                 let mut updates = vec![TableUpdate::SetStatistics { statistics }];
-                updates.extend(superseded.iter().map(|(snapshot_id, _)| {
-                    TableUpdate::RemoveStatistics {
-                        snapshot_id: *snapshot_id,
+                if !named {
+                    for snapshot_id in superseded_statistics(&metadata, snapshot_id) {
+                        updates.push(TableUpdate::RemoveStatistics { snapshot_id });
                     }
-                }));
+                }
                 Ok(PreparedSnapshotOperation {
                     requirements: vec![],
                     updates,
                     manifests: vec![],
-                    output: superseded,
+                    output: (),
                     changed: true,
                 })
             }
         },
     )
-    .await;
-    // The file stays when the commit fails: the error does not tell a commit that failed from
-    // one whose outcome is unknown and that may have landed, and deleting the file of a commit
-    // that landed would leave the table naming a file that is gone. An uncommitted file is an
-    // orphan, which Iceberg's `remove_orphan_files` deletes.
-    let committed = committed?;
+    .await?;
     forget_adopted_groups(snapshot);
-    // The files of superseded statistics that no remaining entry lists.
-    let removed = committed
-        .output
-        .iter()
-        .map(|(snapshot_id, _)| *snapshot_id)
-        .collect::<Vec<_>>();
-    for (_, superseded) in &committed.output {
-        let listed = committed.base.statistics.iter().any(|file| {
-            &file.statistics_path == superseded && !removed.contains(&file.snapshot_id)
-        });
-        if listed {
-            continue;
-        }
-        if let Ok(url) = url::Url::parse(superseded)
-            && let Ok(path) = crate::utils::url_to_object_path(&url)
-            && let Err(error) = store.delete(&path).await
-        {
-            log::warn!("cannot remove superseded statistics file {superseded}: {error}");
-        }
-    }
     Ok(RecordBatch::try_new(
         schema,
         vec![Arc::new(StringArray::from(vec![location]))],
@@ -779,10 +748,7 @@ mod tests {
         // Of snapshot 2: the append 4 merged into the overwrite's statistics, which stay.
         assert!(superseded_statistics(&metadata, 2).is_empty());
         // Of snapshot 1: the append 2 merged into snapshot 1's statistics.
-        assert_eq!(
-            superseded_statistics(&metadata, 1),
-            vec![(2, "metadata/2.stats".to_string())]
-        );
+        assert_eq!(superseded_statistics(&metadata, 1), vec![2]);
         // Of snapshot 4: nothing after it has statistics.
         assert!(superseded_statistics(&metadata, 4).is_empty());
     }

@@ -62,5 +62,6 @@ pub use operations::write::file_writer::*;
 pub use operations::write::{IcebergWriter, WriteOutcome};
 pub use physical::IcebergPhysicalPlanner;
 pub use physical_plan::{IcebergBaseWriteContext, IcebergWriteContext, IcebergWriterExecOptions};
+pub use procedure::{OrphanSweepStats, process_orphan_sweep_stats};
 pub use schema_evolution::*;
 pub use spec::*;

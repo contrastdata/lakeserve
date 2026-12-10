@@ -18,6 +18,9 @@ use crate::lakehouse::{
     TableAccessSession, plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
 
+/// Holds a provider's publication locks until a destructive orphan sweep finishes.
+pub type TableGcGuard = Box<dyn Send + Sync>;
+
 /// A trait that defines the interface for a catalog.
 /// A catalog contains *databases*, where each database has a multi-level name
 /// that represents a *namespace*.
@@ -101,6 +104,14 @@ pub trait CatalogProvider: Send + Sync {
     /// Otherwise the caller deletes the files the table's metadata reaches once it is dropped.
     fn purges_dropped_tables(&self) -> bool {
         true
+    }
+
+    async fn lock_table_for_gc(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+    ) -> CatalogResult<Option<TableGcGuard>> {
+        Ok(None)
     }
 
     async fn resolve_lakehouse_table(

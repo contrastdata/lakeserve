@@ -55,7 +55,7 @@ use crate::session::SparkSession;
 const USER_ID: &str = "lakeserve-insert";
 
 /// Work below this many bytes runs where it is, as it costs less than handing it over.
-pub(crate) const SMALL_WORK: usize = 64 << 10;
+pub const SMALL_WORK: usize = 64 << 10;
 
 /// How a server of `config` buffers its inserts.
 pub fn buffer_options(config: &InsertConfig) -> BufferOptions {
@@ -101,10 +101,7 @@ impl AsyncInserts {
             sessions: Arc::clone(&sessions),
             admission,
         };
-        let pressure = FilePressure {
-            sessions: Arc::clone(&sessions),
-            known: Mutex::default(),
-        };
+        let pressure = FilePressure::new(Arc::clone(&sessions));
         let memory = Box::new(PoolReserve(
             MemoryConsumer::new("buffered inserts").register(memory_pool),
         ));
@@ -161,6 +158,9 @@ pub(crate) async fn buffered(
     plan: &LogicalPlan,
     execution: Weak<Execution>,
 ) -> Result<Option<SendableRecordBatchStream>> {
+    if let Ok(local) = ctx.extension::<crate::local_insert::LocalInserts>() {
+        return crate::local_insert::buffered_local(ctx, local, plan).await;
+    }
     let enabled = LakeserveOptions::of(ctx.state_ref().read().config().options())?.async_insert;
     if !enabled {
         return Ok(None);
@@ -171,8 +171,13 @@ pub(crate) async fn buffered(
     let output = prepared.output;
     let schema = output.schema();
     let ctx = ctx.clone();
+    let table_query = lakeserve_memory::current().map(|_| prepared.work.query());
     let answer = async move {
-        let (rows, _) = prepared.run(&ctx, execution).await?;
+        let fit = prepared.run(&ctx, execution);
+        let (rows, _) = match table_query {
+            Some(query) => Tracked::gated(fit, query).await?,
+            None => fit.await?,
+        };
         let rows = i64::try_from(rows).unwrap_or(i64::MAX);
         match output {
             CommandOutput::Empty => output.batch(&[]),
@@ -306,14 +311,14 @@ fn insert_error(error: InsertError<DataFusionError>) -> DataFusionError {
 }
 
 /// The session of `ctx`, with its queries run as queries of `work`.
-fn with_work(ctx: &SessionContext, work: &Arc<Work>) -> SessionContext {
+pub(crate) fn with_work(ctx: &SessionContext, work: &Arc<Work>) -> SessionContext {
     let mut state = ctx.state();
     state.config_mut().set_extension(Arc::clone(work));
     SessionContext::new_with_state(state)
 }
 
 /// Plans `plan` and runs it to its end through the session's job runner.
-async fn run_plan(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
+pub(crate) async fn run_plan(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
     let (physical, ..) = plan_replannable(ctx, NamedPlan { plan, fields: None })
         .await
         .map_err(plan_error)?;
@@ -342,9 +347,12 @@ pub(crate) async fn run_as_work<R: Send + 'static>(
         return Ok(f());
     }
     let query = work.query();
-    tokio::spawn(Tracked::gated(async move { f() }, query))
-        .await
-        .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(Tracked::gated(
+        async move { f() },
+        query,
+    )))
+    .await
+    .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))
 }
 
 /// Commits buffered rows with an ordinary insert plan, in a session the server owns, through its
@@ -387,7 +395,7 @@ impl Append for SessionAppend {
 
 /// Commits `batches` to `table` in the session of `ctx` with an ordinary insert plan, provided
 /// that the table still has the UUID of `table`, and answers the snapshot that holds them.
-async fn commit_rows(
+pub(crate) async fn commit_rows(
     ctx: &SessionContext,
     table: &TableKey,
     batches: Vec<RecordBatch>,
@@ -500,35 +508,42 @@ impl Reserve for PoolReserve {
 struct FilePressure {
     sessions: Arc<Mutex<Option<Started>>>,
     /// The pressure of each table as last read.
-    known: Mutex<std::collections::HashMap<Uuid, InsertPressure>>,
+    known: moka::sync::Cache<Uuid, InsertPressure>,
 }
 
 #[async_trait]
 impl Pressure for FilePressure {
-    fn current(&self, table: &TableKey) -> InsertPressure {
-        self.known
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&table.uuid)
-            .copied()
-            .unwrap_or(InsertPressure::None)
+    fn current(&self, table: &TableKey) -> Option<InsertPressure> {
+        self.known.get(&table.uuid)
     }
 
     async fn refresh(&self, table: &TableKey) -> InsertPressure {
-        let pressure = self.read(table).await.unwrap_or_else(|e| {
-            log::debug!("the file counts of {table} could not be read: {e}");
-            InsertPressure::None
-        });
-        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        match pressure {
-            InsertPressure::None => known.remove(&table.uuid),
-            pressure => known.insert(table.uuid, pressure),
-        };
-        pressure
+        match self.read(table).await {
+            Ok(pressure) => {
+                self.known.insert(table.uuid, pressure);
+                pressure
+            }
+            Err(e) => {
+                log::debug!("the file counts of {table} could not be read: {e}");
+                self.known.invalidate(&table.uuid);
+                InsertPressure::None
+            }
+        }
     }
 }
 
 impl FilePressure {
+    fn new(sessions: Arc<Mutex<Option<Started>>>) -> Self {
+        let limits = lakeserve_iceberg::cache::IcebergMetadataCacheOptions::default();
+        Self {
+            sessions,
+            known: moka::sync::Cache::builder()
+                .max_capacity(limits.snapshot_max_entries)
+                .time_to_idle(limits.snapshot_max_idle)
+                .build(),
+        }
+    }
+
     async fn read(&self, table: &TableKey) -> Result<InsertPressure> {
         let Some(Started {
             sessions,
@@ -562,6 +577,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dropped_pressured_tables_do_not_accumulate() {
+        let pressure = FilePressure::new(Arc::default());
+        let limit =
+            lakeserve_iceberg::cache::IcebergMetadataCacheOptions::default().snapshot_max_entries;
+        let keys: Vec<_> = (0..=limit)
+            .map(|_| TableKey {
+                uuid: Uuid::new_v4(),
+                name: vec![],
+                schema_id: 0,
+            })
+            .collect();
+        for key in &keys {
+            pressure.known.insert(
+                key.uuid,
+                InsertPressure::Reject {
+                    retry_after: std::time::Duration::from_secs(1),
+                },
+            );
+        }
+        pressure.known.run_pending_tasks();
+        let retained = keys
+            .iter()
+            .filter(|key| pressure.current(key).is_some())
+            .count();
+        assert!(retained > 0 && retained <= limit as usize, "{retained}");
+    }
+
+    #[test]
     fn schema_changes_cannot_relabel_or_narrow_buffered_values() -> Result<()> {
         let a = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
         let b = Arc::new(Int64Array::from(vec![i64::MAX])) as ArrayRef;
@@ -578,5 +621,19 @@ mod tests {
         let work = Work::new();
         assert!(run_as_work(&work, None, || lakeserve_memory::current().is_some()).await?);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_ingest_drops_its_queued_decode() {
+        use futures::FutureExt;
+
+        let (start, started) = tokio::sync::oneshot::channel();
+        let work = Work::new();
+        assert!(
+            run_as_work(&work, None, move || start.send(()))
+                .now_or_never()
+                .is_none()
+        );
+        assert!(started.await.is_err());
     }
 }

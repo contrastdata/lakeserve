@@ -13,15 +13,26 @@ An insert is buffered when all of these hold:
 - it appends to an Iceberg table of a catalog that exists when the statement runs;
 - its rows come with the statement: `VALUES`, or a Spark Connect client's local relation
   (`spark.createDataFrame(...).writeTo(...).append()`), not a query over tables;
-- it has no write options of its own;
+- it has no write options of its own and its table does not use session-scoped storage credentials;
 - the session has `lakeserve.async_insert = true`, the default (see
   [session settings](sql-settings.md#inserts)).
 
 Spark Connect, PostgreSQL and `POST /v1/query` statements go through the same buffer, so their
-rows into one table share commits. Every other write, and every insert into a path table, commits
-on its own as before. `lakeserve local` does not buffer.
+rows into one table share commits. `lakeserve local` batches sequential inserts locally in its
+own session: each eligible `INSERT ... VALUES` is answered once its rows are fitted and
+buffered, and the buffer commits when `insert.interval_ms` elapses, `insert.commit_size` is
+reached, another statement (such as a `SELECT`, DDL, or insert into another table) is about to
+run, or the process exits.
+Every other write, and every insert into a path table, commits on its own as before.
 
 ## How a buffered insert runs
+
+Requests of 64 KiB or more get their own CPU-slot identity while the server parses and plans
+their SQL, carried into execution so planning time counts toward that statement's own fair
+share. PostgreSQL includes the prepared statement and estimates the size of its substituted
+parameters, gating parsing and planning without wrapping result streaming. Once resolved, a
+buffered insert fits its rows and commits them as work of its table. Small statements do not
+wait for a planning slot.
 
 1. The statement's rows are computed, cast and fitted to the table in the statement's own session,
    as for any insert. A row that fails (a cast, a `NOT NULL` column, a `CHECK` constraint, a
@@ -30,6 +41,9 @@ on its own as before. `lakeserve local` does not buffer.
    in the server's memory.
 3. The first rows into a table commit at once. After that the server commits a table at most once
    every `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB) of rows wait.
+   This spacing also applies to a single client that sends its next insert as soon as the last one
+   is acknowledged. Set `lakeserve.async_insert = false` for a client that wants to commit each
+   statement immediately instead of batching.
    A commit is an ordinary insert of all the rows that wait, run in a session the server owns, which
    takes an admission place as any request does. Its CPU work (sorting, Parquet encoding) is ranked
    as the work of one query per table, so many tables receiving inserts do not crowd out queries.
@@ -101,7 +115,10 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 - A JSON object's keys are the table's column names; a key that names no column, or a value that
   does not fit its column, fails the request. A column an object leaves out is null. An Arrow
   stream's columns are matched to the table by name and cast as `INSERT` casts them.
-- The body, and its decompressed form, may be at most `insert.buffer_size` bytes.
+- The body on the wire and the body after HTTP gzip decoding must each fit within
+  `insert.buffer_size`. For Arrow streams, the same limit applies to the sum of the decoded
+  buffers across all record and dictionary batches, including buffers compressed with LZ4 or Zstd.
+  A dictionary delta is charged for the dictionary it rebuilds, not just the new values it sends.
 - The answer comes once the rows are committed: their count, and the snapshot that holds them
   (`null` for a body with no rows).
 

@@ -639,7 +639,8 @@
     An `iceberg_local` catalog keeps Iceberg tables in `warehouse`, a local path or a URL such as
     `s3://bucket/prefix`, in the layout of Iceberg's Hadoop catalog and without a catalog service:
     `<warehouse>/<namespace>/<table>/metadata/v<N>.metadata.json`, which Spark's `HadoopCatalog`
-    reads too. It holds table state as an `iceberg_rest` catalog does, with the same settings: its
+    reads too. Object-storage warehouses are read-only; use a local directory for writes.
+    It holds table state as an `iceberg_rest` catalog does, with the same settings: its
     own commits are seen at once, and those of other writers once the state is revalidated.
     A `glue` catalog keeps Iceberg tables in the AWS Glue Data Catalog of `region` as Iceberg's
     Glue catalog does: the server writes each table's metadata files and Glue holds the current

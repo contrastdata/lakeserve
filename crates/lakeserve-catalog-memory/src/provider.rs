@@ -113,6 +113,10 @@ impl MemoryCatalogProvider {
                 })
                 .collect();
         }
+        let publish_deadline = options
+            .iter()
+            .filter_map(AlterTableOptions::publish_deadline)
+            .min();
         for options in options {
             match &mut updated.kind {
                 TableKind::Table {
@@ -192,6 +196,10 @@ impl MemoryCatalogProvider {
                     }
                     AlterTableOptions::SetTableProperties {
                         properties: new_props,
+                    }
+                    | AlterTableOptions::PublishMetadataLocation {
+                        properties: new_props,
+                        ..
                     } => {
                         managed_table::validate_metadata_location_precondition(
                             table, properties, &new_props,
@@ -246,6 +254,11 @@ impl MemoryCatalogProvider {
                     "ALTER TABLE is not supported for views".to_string(),
                 )),
             }?;
+        }
+        if let Some(deadline) = publish_deadline {
+            deadline
+                .check()
+                .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
         }
         *status = updated;
         Ok(())
@@ -394,6 +407,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             properties,
             is_external,
             is_write_precondition: _,
+            publish_deadline,
         } = options;
         validate_create_table_options(&format, &partition_by)?;
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
@@ -402,9 +416,7 @@ impl CatalogProvider for MemoryCatalogProvider {
         if let Some(status) = db.tables.get(table) {
             match mode {
                 CreateTableMode::CreateIfNotExists => return Ok(status.clone()),
-                CreateTableMode::CreateOrReplace | CreateTableMode::Replace => {
-                    db.tables.remove(table);
-                }
+                CreateTableMode::CreateOrReplace | CreateTableMode::Replace => {}
                 CreateTableMode::Create => {
                     return Err(CatalogError::AlreadyExists(
                         CatalogObject::Table,
@@ -467,7 +479,13 @@ impl CatalogProvider for MemoryCatalogProvider {
                 is_external,
             },
         };
-        db.tables.insert(table.to_string(), status.clone());
+        let stored = status.clone();
+        if let Some(deadline) = publish_deadline {
+            deadline
+                .check()
+                .map_err(|e| CatalogError::CommitRejected(e.to_string()))?;
+        }
+        db.tables.insert(table.to_string(), stored);
         Ok(status)
     }
 

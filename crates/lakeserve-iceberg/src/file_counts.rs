@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use datafusion::prelude::SessionContext;
 use datafusion_common::Result;
@@ -29,7 +30,7 @@ use crate::operations::statistics_file::{statistics_entry, unreflected_rows};
 use crate::spec::delete_index::PartitionKey;
 use crate::spec::manifest::{DataContentType, ManifestStatus};
 use crate::spec::snapshots::Operation;
-use crate::spec::{ManifestContentType, ManifestFile, TableMetadata};
+use crate::spec::{ManifestContentType, ManifestFile, Snapshot, TableMetadata};
 use crate::table::Table;
 
 #[cfg(test)]
@@ -55,7 +56,7 @@ impl Default for FileCounts {
 #[derive(Default)]
 struct Entry {
     /// Serializes the refreshes of the table, so that one reads what another just read only once.
-    refresh: tokio::sync::Mutex<String>,
+    refresh: tokio::sync::Mutex<Option<(Instant, String)>>,
     latest: Mutex<Option<Arc<TableFileCounts>>>,
 }
 
@@ -80,23 +81,45 @@ impl FileCounts {
         ctx: &SessionContext,
         table: &[String],
     ) -> Result<Option<Arc<TableFileCounts>>> {
-        let Some(loaded) = load_iceberg_table(ctx, table).await? else {
-            return Ok(None);
-        };
-        let uuid = table_uuid(&loaded);
-        let entry = self.tables.get_with(uuid, Arc::default);
-        let mut location = entry.refresh.lock().await;
-        let previous = entry.latest();
-        if *location == loaded.metadata_location()
-            && let Some(counts) = &previous
-            && counts.name == table
-        {
-            return Ok(Some(Arc::clone(counts)));
+        self.refresh_with(table, || load_iceberg_table(ctx, table))
+            .await
+    }
+
+    async fn refresh_with<F: Future<Output = Result<Option<Table>>>>(
+        &self,
+        table: &[String],
+        mut load: impl FnMut() -> F,
+    ) -> Result<Option<Arc<TableFileCounts>>> {
+        let started = Instant::now();
+        let mut loaded = load().await?;
+        while let Some(mut head) = loaded {
+            let uuid = table_uuid(&head);
+            let entry = self.tables.get_with(uuid, Arc::default);
+            let mut confirmed = entry.refresh.lock().await;
+            if confirmed.as_ref().is_some_and(|(at, location)| {
+                *at >= started && location != head.metadata_location()
+            }) {
+                loaded = load().await?;
+                match loaded {
+                    Some(current) if table_uuid(&current) == uuid => head = current,
+                    _ => continue,
+                }
+            }
+            let previous = entry.latest();
+            if let Some((at, location)) = confirmed.as_mut()
+                && location == head.metadata_location()
+                && previous.as_ref().is_some_and(|counts| counts.name == table)
+            {
+                *at = Instant::now();
+                return Ok(previous);
+            }
+            let counts = Arc::new(count(&head, table, uuid, previous.as_deref()).await?);
+            *confirmed = Some((Instant::now(), head.metadata_location().to_owned()));
+            *entry.latest.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Arc::clone(&counts));
+            return Ok(Some(counts));
         }
-        let counts = Arc::new(count(&loaded, table, uuid, previous.as_deref()).await?);
-        loaded.metadata_location().clone_into(&mut location);
-        *entry.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&counts));
-        Ok(Some(counts))
+        Ok(None)
     }
 
     /// The counts of the table with `uuid` as last refreshed, without reading anything.
@@ -145,51 +168,48 @@ async fn count(
 ) -> Result<TableFileCounts> {
     let metadata = table.metadata();
     let policy = Policy::for_table(&metadata.properties);
-    let current = metadata.current_snapshot();
-    let schemas = metadata.schemas.clone();
-    let store = table
-        .store_context()
-        .clone()
-        .with_manifest_schemas(schemas.into());
-    let mut counts = match previous {
-        Some(previous)
-            if previous.min_file_size == policy.min_file_size
-                && previous.snapshot_id == current.map(|snapshot| snapshot.snapshot_id()) =>
-        {
-            let mut counts = previous.clone();
-            describe(&mut counts, metadata, name, uuid, &policy);
-            return Ok(counts);
-        }
-        Some(previous) if previous.min_file_size == policy.min_file_size => {
-            match new_snapshots(metadata, previous.snapshot_id) {
-                Some(added) => {
-                    let mut counts = previous.clone();
-                    for snapshot_id in added {
-                        apply_snapshot(&mut counts, metadata, &store, snapshot_id).await?;
-                    }
-                    counts
+    let mut counts = TableFileCounts {
+        min_file_size: policy.min_file_size,
+        ..Default::default()
+    };
+    let (snapshots, incremental) = if let Some(previous) =
+        previous.filter(|p| p.min_file_size == policy.min_file_size)
+        && let Some(added) = new_snapshots(metadata, previous.snapshot_id)
+    {
+        counts.partitions = previous.partitions.clone();
+        counts.manifests = previous.manifests;
+        counts.manifest_bytes = previous.manifest_bytes;
+        (added, true)
+    } else {
+        (metadata.current_snapshot().into_iter().collect(), false)
+    };
+    if let Some(&head) = snapshots.last() {
+        let store = table
+            .store_context()
+            .clone()
+            .with_manifest_schemas(metadata.schemas.clone().into());
+        for snapshot in snapshots {
+            let list = load_manifest_list_with_version(
+                &store,
+                snapshot.manifest_list(),
+                metadata.format_version,
+            )
+            .await?;
+            if snapshot.snapshot_id() == head.snapshot_id() {
+                counts.manifests = list.entries().len() as u64;
+                counts.manifest_bytes = list
+                    .entries()
+                    .iter()
+                    .map(|manifest| u64::try_from(manifest.manifest_length).unwrap_or(0))
+                    .sum();
+            }
+            let changes_of = incremental.then(|| snapshot.snapshot_id());
+            for manifest in list.entries() {
+                if changes_of.is_none_or(|id| manifest.added_snapshot_id == id) {
+                    read_manifest(&mut counts, metadata, &store, manifest, changes_of).await?;
                 }
-                None => load_all(metadata, &store, &policy).await?,
             }
         }
-        _ => load_all(metadata, &store, &policy).await?,
-    };
-    if let Some(snapshot) = current {
-        let list = load_manifest_list_with_version(
-            &store,
-            snapshot.manifest_list(),
-            metadata.format_version,
-        )
-        .await?;
-        counts.manifests = list.entries().len() as u64;
-        counts.manifest_bytes = list
-            .entries()
-            .iter()
-            .map(|manifest| u64::try_from(manifest.manifest_length).unwrap_or(0))
-            .sum();
-    } else {
-        counts.manifests = 0;
-        counts.manifest_bytes = 0;
     }
     describe(&mut counts, metadata, name, uuid, &policy);
     Ok(counts)
@@ -244,8 +264,8 @@ fn describe(
                 unreflected_rows: unreflected_rows(metadata, id).unwrap_or(0),
                 appends_only_since: since.is_some_and(|since| {
                     ancestors(metadata, id)
-                        .take_while(|snapshot| *snapshot != since)
-                        .all(|snapshot| operation(metadata, snapshot) == Some(Operation::Append))
+                        .take_while(|snapshot| snapshot.snapshot_id() != since)
+                        .all(|snapshot| snapshot.summary().operation == Operation::Append)
                 }),
             }
         }
@@ -253,8 +273,8 @@ fn describe(
     };
 }
 
-/// The IDs of `snapshot_id` and its ancestors, newest first.
-fn ancestors(metadata: &TableMetadata, snapshot_id: i64) -> impl Iterator<Item = i64> + '_ {
+/// The snapshot `snapshot_id` and its ancestors, newest first.
+fn ancestors(metadata: &TableMetadata, snapshot_id: i64) -> impl Iterator<Item = &Snapshot> {
     let mut next = Some(snapshot_id);
     let mut seen = HashSet::new();
     std::iter::from_fn(move || {
@@ -262,34 +282,30 @@ fn ancestors(metadata: &TableMetadata, snapshot_id: i64) -> impl Iterator<Item =
         if !seen.insert(id) {
             return None;
         }
-        next = metadata
+        let snapshot = metadata
             .snapshots
             .iter()
-            .find(|snapshot| snapshot.snapshot_id() == id)?
-            .parent_snapshot_id();
-        Some(id)
+            .find(|snapshot| snapshot.snapshot_id() == id)?;
+        next = snapshot.parent_snapshot_id();
+        Some(snapshot)
     })
-}
-
-fn operation(metadata: &TableMetadata, snapshot_id: i64) -> Option<Operation> {
-    metadata
-        .snapshots
-        .iter()
-        .find(|snapshot| snapshot.snapshot_id() == snapshot_id)
-        .map(|snapshot| snapshot.summary().operation.clone())
 }
 
 /// The snapshots after `seen` up to the current one, oldest first, or `None` if `seen` is not
 /// in the current snapshot's history.
-fn new_snapshots(metadata: &TableMetadata, seen: Option<i64>) -> Option<Vec<i64>> {
+fn new_snapshots(metadata: &TableMetadata, seen: Option<i64>) -> Option<Vec<&Snapshot>> {
+    let seen = seen?;
     let current = metadata.current_snapshot()?.snapshot_id();
     let mut added = vec![];
-    for id in ancestors(metadata, current) {
-        if Some(id) == seen {
+    if current == seen {
+        return Some(added);
+    }
+    for snapshot in ancestors(metadata, current) {
+        if snapshot.snapshot_id() == seen {
             added.reverse();
             return Some(added);
         }
-        added.push(id);
+        added.push(snapshot);
     }
     None
 }
@@ -300,55 +316,6 @@ struct EntryFile<'a> {
     file: &'a crate::spec::DataFile,
     data_sequence: i64,
     added_by: i64,
-}
-
-/// Counts every live file of the current snapshot.
-async fn load_all(
-    metadata: &TableMetadata,
-    store: &StoreContext,
-    policy: &Policy,
-) -> Result<TableFileCounts> {
-    let mut counts = TableFileCounts {
-        min_file_size: policy.min_file_size,
-        ..TableFileCounts::default()
-    };
-    let Some(snapshot) = metadata.current_snapshot() else {
-        return Ok(counts);
-    };
-    let list =
-        load_manifest_list_with_version(store, snapshot.manifest_list(), metadata.format_version)
-            .await?;
-    for manifest in list.entries() {
-        read_manifest(&mut counts, metadata, store, manifest, None).await?;
-    }
-    Ok(counts)
-}
-
-/// Applies the files that the snapshot `snapshot_id` added and deleted.
-async fn apply_snapshot(
-    counts: &mut TableFileCounts,
-    metadata: &TableMetadata,
-    store: &StoreContext,
-    snapshot_id: i64,
-) -> Result<()> {
-    let Some(snapshot) = metadata
-        .snapshots
-        .iter()
-        .find(|snapshot| snapshot.snapshot_id() == snapshot_id)
-    else {
-        return Ok(());
-    };
-    let list =
-        load_manifest_list_with_version(store, snapshot.manifest_list(), metadata.format_version)
-            .await?;
-    for manifest in list
-        .entries()
-        .iter()
-        .filter(|manifest| manifest.added_snapshot_id == snapshot_id)
-    {
-        read_manifest(counts, metadata, store, manifest, Some(snapshot_id)).await?;
-    }
-    Ok(())
 }
 
 /// Counts the entries of `manifest`: its live ones for a full count (`changes_of` is `None`),

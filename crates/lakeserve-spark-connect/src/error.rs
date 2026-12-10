@@ -553,6 +553,29 @@ mod tests {
     }
 
     #[test]
+    fn an_ambiguous_commit_overrides_a_retryable_admission_error() {
+        use lakeserve_common_datafusion::error::CommitStateUnknownError;
+
+        let unavailable =
+            UnavailableError::with_retry_after("busy", std::time::Duration::from_secs(2));
+        let mixed = DataFusionError::Collection(vec![
+            DataFusionError::External(Box::new(unavailable)),
+            DataFusionError::External(Box::new(CommitStateUnknownError("timeout".into()))),
+        ])
+        .context("commit");
+        let status = Status::from(SparkError::from(mixed));
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(
+            status
+                .get_details_error_info()
+                .as_ref()
+                .map(|info| info.reason.as_str()),
+            Some(COMMIT_STATE_UNKNOWN_CLASS)
+        );
+        assert!(status.get_details_retry_info().is_none());
+    }
+
+    #[test]
     fn admission_status_carries_reason_and_delay() {
         let delay = std::time::Duration::from_secs(2);
         let error = UnavailableError {
