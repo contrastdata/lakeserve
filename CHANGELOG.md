@@ -156,7 +156,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   that the files are clustered by, of the files its filter would leave. On TPC-H and TPC-DS SF100,
   top-N queries over joins with wide columns took 0.3 to 0.5 times as long warm on a cluster of
   four workers and in one process (`lineitem` joined with `orders`, top 100: 1.6 s instead of
-  3.7 s on the cluster, 0.44 s instead of 1.31 s in one process); the plans of the TPC-H and
+  3.6 s on the cluster, 0.44 s instead of 1.35 s in one process); the plans of the TPC-H and
   TPC-DS suites, and of ClickBench but for the late materialization it already did, are
   unchanged. `lakeserve.optimizer.late_materialization_max_rows` (now 1000, was 100) caps the
   rows, and `lakeserve.optimizer.late_materialization_min_bytes` (16 MiB) the bytes a scan must
