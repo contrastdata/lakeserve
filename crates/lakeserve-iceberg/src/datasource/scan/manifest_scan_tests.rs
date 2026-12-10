@@ -1217,14 +1217,15 @@ async fn an_aggregate_over_listed_files_takes_what_their_metadata_answers() -> R
     Ok(())
 }
 
-/// A read of files as they are listed knows their count and bytes from the manifest list and
-/// the snapshot's summary, and reads each file once in however many streams.
+/// A listed read given more streams reads each file once in them, whether its added streams
+/// join, when it fetches what it reads, or end without a file, when a cache holds it all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listed_reads_read_each_file_once_in_more_streams() -> Result<()> {
     use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
     use datafusion::physical_plan::ExecutionPlan;
+    use lakeserve_common_datafusion::scan::CachedBytes;
 
-    use super::read_files::IcebergReadFilesExec;
+    use super::read_files::{IcebergReadFilesExec, ReadOverlap};
 
     let mut f = fixture(3, 4, 1).await?;
     if let Some(snapshot) = f.scan.snapshot.as_mut() {
@@ -1251,33 +1252,68 @@ async fn listed_reads_read_each_file_once_in_more_streams() -> Result<()> {
         ids.sort_unstable();
         Ok(ids)
     };
+    let read_of = |plan: &Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+        let mut reads = vec![];
+        plan.apply(|node| {
+            if node.is::<IcebergReadFilesExec>() {
+                reads.push(Arc::clone(node));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(reads.len(), 1);
+        reads
+            .pop()
+            .ok_or_else(|| datafusion::common::internal_datafusion_err!("no listed read"))
+    };
     let plan = f
         .scan
         .clone()
         .with_streamed_files(true)
         .create_physical_plan(&ctx.state(), Some(&vec![0]), &filters, None, None)
         .await?;
-    let mut sizes = vec![];
-    plan.apply(|node| {
-        if let Some(read) = node.downcast_ref::<IcebergReadFilesExec>() {
-            sizes.push(read.listed_size());
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    assert_eq!(sizes, [Some((12, 1200))]);
-    let more = Arc::clone(&plan)
-        .transform_down(|node| {
-            Ok(match node.downcast_ref::<IcebergReadFilesExec>() {
-                Some(read) => {
-                    let streams = 3 * read.file_scan_config().file_groups.len();
-                    Transformed::yes(Arc::new(read.with_streams(streams)) as Arc<dyn ExecutionPlan>)
-                }
-                None => Transformed::no(node),
-            })
-        })?
-        .data;
+    let read = read_of(&plan)?;
+    let read = read
+        .downcast_ref::<IcebergReadFilesExec>()
+        .ok_or_else(|| datafusion::common::internal_datafusion_err!("not a listed read"))?;
+    assert_eq!(read.listed_size(), Some((12, 1200)));
+    let streams = read.file_scan_config().file_groups.len();
+    let overlapping = |cached: Option<Arc<CachedBytes>>| -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::clone(&plan)
+            .transform_down(|node| {
+                Ok(match node.downcast_ref::<IcebergReadFilesExec>() {
+                    Some(read) => Transformed::yes(Arc::new(read.with_overlap(ReadOverlap {
+                        streams,
+                        cached: cached.clone(),
+                        budget: u64::MAX,
+                        least_fetched: 0,
+                    }))
+                        as Arc<dyn ExecutionPlan>),
+                    None => Transformed::no(node),
+                })
+            })?
+            .data)
+    };
+    let joined = |plan: &Arc<dyn ExecutionPlan>| -> Result<Option<usize>> {
+        Ok(read_of(plan)?
+            .metrics()
+            .and_then(|metrics| metrics.sum_by_name("streams_joined"))
+            .map(|joined| joined.as_usize()))
+    };
     let expected: Vec<i32> = [1, 2, 3].into_iter().flat_map(|id| [id; 4]).collect();
-    assert_eq!(ids(plan).await?, expected);
-    assert_eq!(ids(more).await?, expected);
+    assert_eq!(ids(Arc::clone(&plan)).await?, expected);
+    // Without a cache, the read fetches all it reads: every added stream joins.
+    let fetching = overlapping(None)?;
+    assert_eq!(
+        read_of(&fetching)?.output_partitioning().partition_count(),
+        2 * streams
+    );
+    assert_eq!(ids(Arc::clone(&fetching)).await?, expected);
+    assert_eq!(joined(&fetching)?, Some(streams));
+    // A cache that holds every byte: the added streams end without a file.
+    let all: Arc<CachedBytes> =
+        Arc::new(|_, _, ranges| ranges.iter().map(|range| range.end - range.start).sum());
+    let held = overlapping(Some(all))?;
+    assert_eq!(ids(Arc::clone(&held)).await?, expected);
+    assert_eq!(joined(&held)?, Some(0));
     Ok(())
 }

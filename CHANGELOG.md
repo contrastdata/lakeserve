@@ -142,10 +142,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 ### Faster
 
 - A scan that reads its files as they are listed, as the only scan of a read-only query does
-  while its table's manifests are not cached yet, reads them from S3 in twice as many streams
-  where a scan planned from its files would read them in more partitions, so that its fetches
-  overlap its decoding as a planned scan's do. Such a scan used to read in one stream per core
-  and keep the network link part idle on the first query of a table after a restart.
+  while its table's manifests are not cached yet, is given as many streams again where a scan
+  planned from its files would be read in more partitions. The added streams join while it runs,
+  in the share of what its first files read that it fetches from the object store, so that its
+  fetches overlap its decoding as a planned scan's do, and a scan of files on local disk keeps
+  one stream per core. Such a scan used to read in one stream per core, and leave the network
+  link part idle on the first query of a table after a restart.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
   their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
   `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
