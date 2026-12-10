@@ -269,7 +269,7 @@ async fn run(
                 .map(|provider| provider.cached_bytes.clone());
             let custom_reader = matches!(cached_bytes, Some(None));
             let cached = cached_bytes.as_ref().and_then(|bytes| {
-                let bytes = bytes.as_deref()?;
+                let bytes = bytes.as_ref()?;
                 Some(Cached {
                     runtime: env.runtime,
                     bytes,
