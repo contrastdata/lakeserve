@@ -208,6 +208,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   store. The `lakeserve_block_cache_peer_*` metrics count both sides. On four workers, first passes
   over TPC-DS and TPC-H at SF10 made 30-42% fewer requests to the store and took 1-6% less time,
   and warm passes at SF100 made almost none (3 instead of 583 over TPC-DS).
+- Reads from a peer's cache wait less. A worker's mesh and I/O threads, and four new threads that
+  serve other workers' reads, ask Linux 6.12 and later for a 100 µs time slice
+  (`runtime.latency_slice_us`; `0` keeps the kernel's), so that each of the handoffs of a read
+  preempts a busy query thread at once rather than waiting up to its slice; renicing them could
+  not. Reads spread over the connections kept to each worker, and the mesh writes payloads
+  without copying them first. On four workers over TPC-DS at SF100, a read of a block the peer
+  holds took 3.4 ms instead of 6.0 ms on first passes and 4.1 ms instead of 7.4 ms on warm ones;
+  query times did not change. On one host, the mesh carried 18 GB/s with 16 reads in flight, up
+  from 7 GB/s.
 
 ## 0.2.1 (2026-12-08)
 
