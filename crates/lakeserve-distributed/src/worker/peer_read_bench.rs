@@ -9,7 +9,9 @@
 //!
 //! `PEER_BENCH_*` variables change its shape: `BYTES` per read, `READS`, `CONCURRENCY` (reads in
 //! flight), `BURN` (burner threads per side), `MESH_THREADS`, `IO_THREADS`, and `OWNER_CPUS` and
-//! `READER_CPUS` (as `first-last`).
+//! `READER_CPUS` (as `first-last`). How the threads are scheduled: `SLICE_US`, a time slice the
+//! mesh and I/O threads ask for (EEVDF, Linux 6.12 on); `BURN_NICE`, the burners' nice value; and
+//! `BURN_IDLE=1`, the burners under `SCHED_IDLE`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,12 +58,79 @@ fn pin(cpus: &[usize]) {
     }
 }
 
+/// The size of `struct sched_attr` as Linux 4.13 on read it.
+#[repr(C)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+/// Asks for `slice_us` microseconds of time slice for the calling thread, under `SCHED_OTHER`.
+#[expect(
+    unsafe_code,
+    reason = "sched_setattr reads the attributes of the calling thread"
+)]
+fn ask_slice(slice_us: usize) {
+    let attr = SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        policy: libc::SCHED_OTHER as u32,
+        flags: 0,
+        nice: 0,
+        priority: 0,
+        runtime: slice_us as u64 * 1000,
+        deadline: 0,
+        period: 0,
+        util_min: 0,
+        util_max: 0,
+    };
+    // SAFETY: `attr` is a valid sched_attr of the size it declares, for the calling thread (0).
+    let result = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &attr, 0) };
+    assert_eq!(
+        result,
+        0,
+        "sched_setattr: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Lowers the calling thread's priority: nice `nice`, or `SCHED_IDLE` if `idle`.
+#[expect(
+    unsafe_code,
+    reason = "setpriority and sched_setscheduler change the calling thread"
+)]
+fn lower(nice: usize, idle: bool) {
+    // SAFETY: both act on the calling thread only, with a valid sched_param.
+    unsafe {
+        if idle {
+            let param = libc::sched_param { sched_priority: 0 };
+            libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+        } else if nice > 0 {
+            let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::setpriority(libc::PRIO_PROCESS, tid, nice as i32);
+        }
+    }
+}
+
 fn runtime(name: &str, threads: usize, cpus: &[usize]) -> Runtime {
     let cpus = cpus.to_vec();
+    let slice_us = env("SLICE_US", 0);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads.max(1))
         .thread_name(name)
-        .on_thread_start(move || pin(&cpus))
+        .on_thread_start(move || {
+            pin(&cpus);
+            if slice_us > 0 {
+                ask_slice(slice_us);
+            }
+        })
         .enable_all()
         .build()
         .unwrap()
@@ -76,8 +145,10 @@ fn burn(
     (0..threads)
         .map(|_| {
             let (cpus, stop) = (cpus.to_vec(), Arc::clone(stop));
+            let (nice, idle) = (env("BURN_NICE", 0), env("BURN_IDLE", 0) == 1);
             std::thread::spawn(move || {
                 pin(&cpus);
+                lower(nice, idle);
                 let mut x = 1u64;
                 while !stop.load(Ordering::Relaxed) {
                     for _ in 0..10_000 {
