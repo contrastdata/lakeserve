@@ -57,8 +57,8 @@ ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, #2@2 as #2, #3@
                                 DataSourceExec: projection=[web_site_sk, web_site_id], file_type=parquet
                                 HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_promo_sk@0, #40@3)], key_summaries=off
                                   DataSourceExec: projection=[p_promo_sk], file_type=parquet, predicate=p_channel_tv@11 = N, pruning_predicate=p_channel_tv_null_count@2 != row_count@3 AND p_channel_tv_min@0 <= N AND N <= p_channel_tv_max@1, required_guarantees=[p_channel_tv in (N)]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#41@2, i_item_sk@0)], projection=[#36@0, #38@1, #39@3, #40@4, #35@5, #37@6], key_summaries=off
-                                    CoalescePartitionsExec
+                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#41@2, i_item_sk@0)], projection=[#36@0, #38@1, #39@3, #40@4, #35@5, #37@6], key_summaries=off
+                                    RepartitionExec: partitioning=Hash([#41@2], 64), input_partitions=64
                                       HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, #42@2)], projection=[#36@1, #38@2, #41@4, #39@5, #40@6, #35@7, #37@8]
                                         DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_date@2 >= 1998-08-04 AND d_date@2 <= 1998-09-03, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 1998-08-04 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 1998-09-03, required_guarantees=[]
                                         HashJoinExec: mode=Partitioned, join_type=Right, on=[(#43@0, #41@1), (#44@1, #45@4)], projection=[#36@2, #38@3, #42@4, #41@5, #39@6, #40@7, #35@9, #37@10]
@@ -66,5 +66,5 @@ ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, #2@2 as #2, #3@
                                             DataSourceExec: projection=[wr_item_sk@2 as #43, wr_order_number@13 as #44, wr_return_amt@15 as #36, wr_net_loss@23 as #38], file_type=parquet
                                           RepartitionExec: partitioning=Hash([#41@1, #45@4], 64), input_partitions=64
                                             DataSourceExec: projection=[ws_sold_date_sk@0 as #42, ws_item_sk@3 as #41, ws_web_site_sk@13 as #39, ws_promo_sk@16 as #40, ws_order_number@17 as #45, ws_ext_sales_price@23 as #35, ws_net_profit@33 as #37], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                    RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=3
+                                    RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
                                       DataSourceExec: projection=[i_item_sk], file_type=parquet, predicate=i_current_price@5 > 50.00 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=i_current_price_null_count@1 != row_count@2 AND i_current_price_max@0 > 50.00, required_guarantees=[]

@@ -22,7 +22,6 @@ use log::trace;
 use crate::join_reorder::JoinReorderOptions;
 use crate::join_reorder::graph::{JoinEdge, QueryGraph, RelationNode, StableColumn};
 use crate::join_reorder::join_set::JoinSet;
-use crate::statistics::{equi_join_selectivity, key_domain};
 
 type PhysicalExprRef = Arc<dyn PhysicalExpr>;
 type EquiPair = (StableColumn, StableColumn);
@@ -115,7 +114,6 @@ impl GraphBuilder {
 
         if let Ok(original_column_map) = result {
             self.add_implied_edges()?;
-            self.add_session_selectivities()?;
             // Reordering needs at least 2 relations.
             if self.graph.relation_count() >= 2 {
                 Ok(Some((self.graph.clone(), original_column_map)))
@@ -193,56 +191,6 @@ impl GraphBuilder {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Estimates each inner edge as the session's statistics estimate a join of the same keys of
-    /// its relations (see [`equi_join_selectivity`]), and the domain of each of its keys, so that
-    /// the reorder plans with the estimates that every later rule reads. The reorder still counts
-    /// one join of each pair of relations that a class of equal keys holds (see
-    /// `CardinalityEstimator::set_cardinality`).
-    fn add_session_selectivities(&mut self) -> Result<()> {
-        let Some(registry) = &self.statistics_registry else {
-            return Ok(());
-        };
-        let plan = |column: &StableColumn| {
-            self.graph
-                .get_relation(column.relation_id)
-                .map(|relation| (&relation.plan, column.column_index))
-        };
-        let mut selectivities = Vec::with_capacity(self.graph.edges.len());
-        let mut domains = HashMap::new();
-        for edge in &self.graph.edges {
-            if edge.join_type != JoinType::Inner
-                || edge.null_equality != NullEquality::NullEqualsNothing
-            {
-                selectivities.push(None);
-                continue;
-            }
-            let keys = edge
-                .equi_pairs
-                .iter()
-                .map(|(left, right)| Some((plan(left)?, plan(right)?)))
-                .collect::<Option<Vec<_>>>();
-            selectivities.push(match keys {
-                Some(keys) => equi_join_selectivity(registry, &keys)?,
-                None => None,
-            });
-            for column in edge.equi_pairs.iter().flat_map(|(l, r)| [l, r]) {
-                if domains.contains_key(column) {
-                    continue;
-                }
-                if let Some(key) = plan(column)
-                    && let Some(domain) = key_domain(registry, key)?
-                {
-                    domains.insert(column.clone(), domain as f64);
-                }
-            }
-        }
-        for (edge, selectivity) in self.graph.edges.iter_mut().zip(selectivities) {
-            edge.session_selectivity = selectivity;
-        }
-        self.graph.key_domains = domains;
         Ok(())
     }
 
@@ -792,13 +740,18 @@ impl GraphBuilder {
             self.leaf_statistics(&plan, &cur)?
         };
 
+        let session_statistics = match &self.statistics_registry {
+            Some(_) => Some(self.estimates.statistics(&plan)?),
+            None => None,
+        };
         let relation_node = RelationNode::new(
             plan.clone(),
             relation_id,
             initial_cardinality,
             base_cardinality,
             stats,
-        );
+        )
+        .with_session_statistics(session_statistics);
         self.graph.add_relation(relation_node);
 
         // Create stable IDs for all output columns of this new relation and build ColumnMap

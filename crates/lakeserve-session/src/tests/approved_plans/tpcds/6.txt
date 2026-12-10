@@ -17,16 +17,16 @@ ScalarSubqueryExec: subqueries=1
                     ProjectionExec: expr=[ca_state@0 as #2, i_current_price@1 as #5, i_category@2 as #4]
                       HashJoinExec: mode=Partitioned, join_type=Inner, on=[(ss_item_sk@0, i_item_sk@0)], projection=[ca_state@1, i_current_price@3, i_category@4], key_summaries=off
                         RepartitionExec: partitioning=Hash([ss_item_sk@0], 64), input_partitions=64
-                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c_current_addr_sk@1, ca_address_sk@0)], projection=[ss_item_sk@0, ca_state@3], key_summaries=off
-                            CoalescePartitionsExec
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ss_customer_sk@1, c_customer_sk@0)], projection=[ss_item_sk@0, c_current_addr_sk@3], key_summaries=off
-                                CoalescePartitionsExec
+                          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(c_current_addr_sk@1, ca_address_sk@0)], projection=[ss_item_sk@0, ca_state@3], key_summaries=off
+                            RepartitionExec: partitioning=Hash([c_current_addr_sk@1], 64), input_partitions=64
+                              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(ss_customer_sk@1, c_customer_sk@0)], projection=[ss_item_sk@0, c_current_addr_sk@3], key_summaries=off
+                                RepartitionExec: partitioning=Hash([ss_customer_sk@1], 64), input_partitions=64
                                   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_customer_sk@3]
                                     DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_month_seq@3 = scalar_subquery(<pending>), pruning_predicate=d_month_seq_null_count@2 != row_count@3 AND d_month_seq_min@0 <= scalar_subquery(<pending>) AND scalar_subquery(<pending>) <= d_month_seq_max@1, required_guarantees=[]
                                     DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_customer_sk], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=10
+                                RepartitionExec: partitioning=Hash([c_customer_sk@0], 64), input_partitions=10
                                   DataSourceExec: projection=[c_customer_sk, c_current_addr_sk], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=4
+                            RepartitionExec: partitioning=Hash([ca_address_sk@0], 64), input_partitions=4
                               DataSourceExec: projection=[ca_address_sk, ca_state], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                         RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
                           DataSourceExec: projection=[i_item_sk, i_current_price, i_category], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

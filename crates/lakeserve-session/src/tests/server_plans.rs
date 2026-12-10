@@ -446,20 +446,16 @@ fn the_rules_after_the_join_reorder_keep_its_shapes_and_estimates() -> Result<()
 /// where the reorder credits filters to the probe side only.
 const RESHAPING_RULES: [&str; 1] = ["PreAggregatedProbeSide"];
 
-/// How many times one estimate of a join may be the other before the reorder and the session are
-/// taken to disagree about the join.
-const DIVERGENCE: f64 = 10.0;
-
-/// The joins of both suites that the reorder and the session estimate more than [`DIVERGENCE`]
-/// apart. The reorder's estimator and the session's statistics are two estimators of joins; a
-/// change that widens the gap between them makes the reorder decide by numbers that no later rule
-/// sees, and one that narrows it lowers this count.
-const DIVERGENT_JOINS: usize = 0;
+/// How many times one estimate of a join may be the other: the reorder estimates each join it
+/// plans with the session's estimate of joins, from the statistics of the plans it joins (see
+/// `CardinalityEstimator::join`), and only rounding may set the two apart. A change to what the
+/// estimate reads that the reorder does not carry for its joins splits them.
+const DIVERGENCE: f64 = 1.001;
 
 /// The joins whose build side or mode a rule after the join reorder changes, of every statement of
 /// both suites, other than [`RESHAPING_RULES`]: the reorder costs each join in the shape it gives
-/// it (see `lakeserve_physical_optimizer::disagreements`). And the joins whose estimates diverge
-/// (see [`DIVERGENT_JOINS`]).
+/// it (see `lakeserve_physical_optimizer::disagreements`). And the joins whose estimates the
+/// reorder and the session disagree on (see [`DIVERGENCE`]).
 async fn check_join_shapes() -> Result<()> {
     let mut found = vec![];
     let mut divergent = vec![];
@@ -495,11 +491,7 @@ async fn check_join_shapes() -> Result<()> {
         }
     }
     assert!(found.is_empty(), "{found:#?}");
-    assert_eq!(
-        divergent.len(),
-        DIVERGENT_JOINS,
-        "the joins whose estimates diverge changed; if fewer, lower DIVERGENT_JOINS: {divergent:#?}"
-    );
+    assert!(divergent.is_empty(), "{divergent:#?}");
     Ok(())
 }
 

@@ -64,6 +64,10 @@ pub(crate) fn key(
         relation.initial_cardinality.to_bits().hash(&mut hasher);
         relation.base_cardinality.to_bits().hash(&mut hasher);
         hash_statistics(&relation.statistics, &mut hasher);
+        relation.session_statistics.is_some().hash(&mut hasher);
+        if let Some(statistics) = &relation.session_statistics {
+            hash_statistics(statistics, &mut hasher);
+        }
         // A relation the history describes is known by its key (what it reads and keeps);
         // another by its plan.
         let description = describe(relation.plan.as_ref());
