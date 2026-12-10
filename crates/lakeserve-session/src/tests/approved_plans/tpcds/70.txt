@@ -1,0 +1,34 @@
+ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, CAST(#2@2 AS LargeUtf8) as #2, #3@3 as #3, #4@4 as #4]
+  SortPreservingMergeExec: [#3@3 DESC NULLS LAST, CASE WHEN #3@3 = 0 THEN #1@1 END ASC, #4@4 ASC], fetch=100
+    SortExec: TopK(fetch=100), expr=[#3@3 DESC NULLS LAST, CASE WHEN #3@3 = 0 THEN #1@1 END ASC, #4@4 ASC], preserve_partitioning=[true]
+      ProjectionExec: expr=[sum(store_sales.#5)@4 as #0, #6@1 as #1, #7@2 as #2, checked_add(CAST(__grouping_id@3 & 2 >> 1 AS Int8), CAST(__grouping_id@3 & 1 AS Int8)) as #3, CAST(rank() PARTITION BY [checked_add(__grouping_id & UInt8(2) >> UInt8(1),__grouping_id & UInt8(1)), CASE WHEN __grouping_id & UInt8(1) = Int32(0) THEN store.#6 END] ORDER BY [sum(store_sales.#5) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 AS Int32) as #4]
+        BoundedWindowAggExec: wdw=[rank() PARTITION BY [checked_add(__grouping_id & UInt8(2) >> UInt8(1),__grouping_id & UInt8(1)), CASE WHEN __grouping_id & UInt8(1) = Int32(0) THEN store.#6 END] ORDER BY [sum(store_sales.#5) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [checked_add(__grouping_id & UInt8(2) >> UInt8(1),__grouping_id & UInt8(1)), CASE WHEN __grouping_id & UInt8(1) = Int32(0) THEN store.#6 END] ORDER BY [sum(store_sales.#5) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+          SortExec: expr=[checked_add(CAST(__grouping_id@3 & 2 >> 1 AS Int8), __common_expr_2@0) ASC NULLS LAST, CASE WHEN __common_expr_2@0 = 0 THEN #6@1 END ASC NULLS LAST, sum(store_sales.#5)@4 DESC NULLS LAST], preserve_partitioning=[true]
+            RepartitionExec: partitioning=Hash([checked_add(CAST(__grouping_id@3 & 2 >> 1 AS Int8), __common_expr_2@0), CASE WHEN __common_expr_2@0 = 0 THEN #6@1 END], 64), input_partitions=64
+              ProjectionExec: expr=[CAST(__grouping_id@0 & 1 AS Int8) as __common_expr_2, #6@1 as #6, #7@2 as #7, __grouping_id@0 as __grouping_id, sum(store_sales.#5)@3 as sum(store_sales.#5)]
+                FilterExec: __group_input_rows@4 > 0, projection=[__grouping_id@2, #6@0, #7@1, sum(store_sales.#5)@3]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6, #7@1 as #7, __grouping_id@2 as __grouping_id], aggr=[sum(store_sales.#5), count(1) as __group_input_rows]
+                    RepartitionExec: partitioning=Hash([#6@0, #7@1, __grouping_id@2], 64), input_partitions=64
+                      AggregateExec: mode=Partial, gby=[(NULL as #6, NULL as #7), (#6@2 as #6, NULL as #7), (#6@2 as #6, #7@1 as #7)], aggr=[sum(store_sales.#5), count(1) as __group_input_rows]
+                        ProjectionExec: expr=[ss_net_profit@2 as #5, s_county@0 as #7, s_state@1 as #6]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@0)], projection=[s_county@1, s_state@2, ss_net_profit@4], key_summaries=off
+                            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#8@0, s_state@2)], key_summaries=off
+                              CoalescePartitionsExec
+                                ProjectionExec: expr=[#9@0 as #8]
+                                  FilterExec: CAST(rank() PARTITION BY [store.#9] ORDER BY [sum(store_sales.#10) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) <= 5, projection=[#9@0]
+                                    ProjectionExec: expr=[#9@0 as #9, rank() PARTITION BY [store.#9] ORDER BY [sum(store_sales.#10) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rank() PARTITION BY [store.#9] ORDER BY [sum(store_sales.#10) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                                      BoundedWindowAggExec: wdw=[rank() PARTITION BY [store.#9] ORDER BY [sum(store_sales.#10) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [store.#9] ORDER BY [sum(store_sales.#10) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                                        SortExec: expr=[#9@0 ASC NULLS LAST, sum(store_sales.#10)@1 DESC NULLS LAST], preserve_partitioning=[true]
+                                          AggregateExec: mode=FinalPartitioned, gby=[#9@0 as #9], aggr=[sum(store_sales.#10)]
+                                            RepartitionExec: partitioning=Hash([#9@0], 64), input_partitions=64
+                                              AggregateExec: mode=Partial, gby=[#9@1 as #9], aggr=[sum(store_sales.#10)]
+                                                ProjectionExec: expr=[ss_net_profit@1 as #10, s_state@0 as #9]
+                                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@0)], projection=[s_state@1, ss_net_profit@3], key_summaries=off
+                                                    DataSourceExec: projection=[s_store_sk, s_state], file_type=parquet
+                                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_store_sk@2, ss_net_profit@3]
+                                                      DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
+                                                      DataSourceExec: projection=[ss_sold_date_sk, ss_store_sk, ss_net_profit], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                              DataSourceExec: projection=[s_store_sk, s_county, s_state], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_store_sk@2, ss_net_profit@3]
+                              DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
+                              DataSourceExec: projection=[ss_sold_date_sk, ss_store_sk, ss_net_profit], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

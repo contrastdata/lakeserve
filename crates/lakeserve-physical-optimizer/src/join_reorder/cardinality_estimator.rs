@@ -398,7 +398,9 @@ impl CardinalityEstimator {
     }
 
     /// Estimate TDom (Total Domain) for an equivalence set: the most distinct values of any of
-    /// its columns, each at most its relation's rows before its filters, as PostgreSQL's
+    /// its columns, as the session's statistics count them for a join where they do (see
+    /// [`QueryGraph::key_domains`]), so that the set divides by the domain its edges do; else
+    /// each column's distinct values at most its relation's rows before its filters, as PostgreSQL's
     /// `eqjoinsel` clamps each side's distinct values to its rows before taking the larger. A
     /// relation of few rows holds few of the key's values; it does not make the domain that small,
     /// which would match each of its rows to a share of all the other side's rows.
@@ -413,6 +415,9 @@ impl CardinalityEstimator {
             .columns
             .iter()
             .filter_map(|column| {
+                if let Some(&domain) = self.graph.key_domains.get(column) {
+                    return Some(domain);
+                }
                 let distinct = *self.initial_distinct_counts.get(column)?;
                 Some(base_card(column).map_or(distinct, |rows| distinct.min(rows)))
             })
@@ -668,10 +673,16 @@ impl CardinalityEstimator {
     fn compute_edge_selectivity(&self, index: usize) -> f64 {
         let edge = &self.graph.edges[index];
         let mut selectivity = 1.0;
-        // Equi-join selectivity: where a sampled filter tells where a side's keys lie, by them,
-        // and else TDom-based.
-        if let Some(sampled) = edge.sampled_selectivity {
-            selectivity *= sampled;
+        // Equi-join selectivity: as the session's statistics estimate a join of the same keys,
+        // keeping at least a row, as PostgreSQL clamps a join's rows; and else TDom-based.
+        if let Some(session) = edge.session_selectivity {
+            let rows = edge
+                .join_set
+                .iter()
+                .filter_map(|id| self.graph.get_relation(id))
+                .map(|relation| relation.initial_cardinality.max(1.0))
+                .product::<f64>();
+            selectivity *= session.max(1.0 / rows);
         } else if !edge.equi_pairs.is_empty() {
             let tdom = self.get_tdom_for_edge(index);
             if tdom > 1.0 {

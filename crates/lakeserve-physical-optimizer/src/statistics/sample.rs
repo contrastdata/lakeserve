@@ -223,7 +223,7 @@ mod tests {
     use datafusion::physical_plan::test::exec::StatisticsExec;
     use lakeserve_common_datafusion::scan::FilterSampler;
 
-    use crate::statistics::{sampled_join_selectivity, statistics_registry};
+    use crate::statistics::{equi_join_selectivity, statistics_registry};
 
     /// Days of 365 a year, keyed from 0, over two hundred years.
     const DAYS: i64 = 73_000;
@@ -394,8 +394,9 @@ mod tests {
         let early = sampled_days(year_is(10), |day| day / 365 == 10)?;
         assert_eq!(rows(&sales_of(early)?)?, 0);
         // The join order's estimate of the same join.
+        let sales = sales();
         let selectivity =
-            sampled_join_selectivity(&statistics_registry(), &sales(), 0, &year, 0)?.unwrap();
+            equi_join_selectivity(&statistics_registry(), &[((&sales, 0), (&year, 0))])?.unwrap();
         assert!((selectivity * 1825.0 - 1.0).abs() < 1e-9, "{selectivity}");
         Ok(())
     }

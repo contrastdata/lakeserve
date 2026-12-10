@@ -1,0 +1,20 @@
+ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as #1, #2@2 as #2]
+  SortPreservingMergeExec: [#0@0 ASC], fetch=100
+    ProjectionExec: expr=[#3@0 as #0, #4@1 as #1, #5@2 as #2]
+      SortExec: TopK(fetch=100), expr=[#3@0 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3, #4@1 as #4, #5@2 as #5], aggr=[]
+          RepartitionExec: partitioning=Hash([#3@0, #4@1, #5@2], 64), input_partitions=64
+            AggregateExec: mode=Partial, gby=[#3@0 as #3, #4@1 as #4, #5@2 as #5], aggr=[]
+              HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#6@0, #7@0)], projection=[#3@1, #4@2, #5@3], key_summaries=off
+                CoalescePartitionsExec
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#6@0, #8@0)], projection=[#6@0, #3@1, #4@2, #5@3], key_summaries=off
+                    CoalescePartitionsExec
+                      DataSourceExec: projection=[i_item_sk@0 as #6, i_item_id@1 as #3, i_item_desc@4 as #4, i_current_price@5 as #5], file_type=parquet, predicate=i_current_price@5 >= 30.00 AND i_current_price@5 <= 60.00 AND i_manufact_id@13 IN (SET) ([437, 129, 727, 663]) AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=i_current_price_null_count@1 != row_count@2 AND i_current_price_max@0 >= 30.00 AND i_current_price_null_count@1 != row_count@2 AND i_current_price_min@3 <= 60.00 AND (i_manufact_id_null_count@6 != row_count@2 AND i_manufact_id_min@4 <= 437 AND 437 <= i_manufact_id_max@5 OR i_manufact_id_null_count@6 != row_count@2 AND i_manufact_id_min@4 <= 129 AND 129 <= i_manufact_id_max@5 OR i_manufact_id_null_count@6 != row_count@2 AND i_manufact_id_min@4 <= 727 AND 727 <= i_manufact_id_max@5 OR i_manufact_id_null_count@6 != row_count@2 AND i_manufact_id_min@4 <= 663 AND 663 <= i_manufact_id_max@5), required_guarantees=[i_manufact_id in (129, 437, 663, 727)]
+                    ProjectionExec: expr=[inv_item_sk@0 as #8]
+                      HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#9@0, inv_date_sk@0)], projection=[inv_item_sk@1]
+                        DataSourceExec: projection=[d_date_sk@0 as #9], file_type=parquet, predicate=d_date@2 >= 2002-05-30 AND d_date@2 <= 2002-07-29, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 2002-05-30 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 2002-07-29, required_guarantees=[]
+                        DataSourceExec: projection=[inv_date_sk, inv_item_sk, inv_quantity_on_hand], file_type=parquet, predicate=inv_quantity_on_hand@3 >= 100 AND inv_quantity_on_hand@3 <= 500 AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=inv_quantity_on_hand_null_count@1 != row_count@2 AND inv_quantity_on_hand_max@0 >= 100 AND inv_quantity_on_hand_null_count@1 != row_count@2 AND inv_quantity_on_hand_min@3 <= 500, required_guarantees=[]
+                AggregateExec: mode=FinalPartitioned, gby=[#7@0 as #7], aggr=[]
+                  RepartitionExec: partitioning=Hash([#7@0], 64), input_partitions=64
+                    AggregateExec: mode=Partial, gby=[#7@0 as #7], aggr=[]
+                      DataSourceExec: projection=[ss_item_sk@2 as #7], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

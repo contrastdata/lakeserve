@@ -1,7 +1,5 @@
 use std::fmt::{Debug, Formatter};
-use std::sync::Arc;
-#[cfg(test)]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use datafusion::common::JoinType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -102,9 +100,36 @@ impl Default for JoinReorderOptions {
 
 pub struct JoinReorder {
     options: JoinReorderOptions,
+    /// Where the estimates of the joins it plans go, if anywhere (see [`Self::with_estimates`]).
+    estimates: Option<Arc<Mutex<Vec<JoinEstimate>>>>,
     /// Per-region outcome trace recorded by `try_optimize_region` for tests.
     #[cfg(test)]
     recorded_outcomes: Mutex<Vec<RegionOutcome>>,
+}
+
+/// The rows that the reorder estimates of a join it planned, beside the session's estimate of the
+/// join as planned. The reorder decides the join's shape by its own estimate; every later rule
+/// reads the session's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinEstimate {
+    /// The relations of the region that the join joins.
+    pub relations: u32,
+    pub reorder_rows: f64,
+    pub session_rows: Option<usize>,
+}
+
+impl JoinEstimate {
+    /// How many times the larger of the two estimates is the smaller, if the session estimates
+    /// the join; each counts at least one row.
+    pub fn divergence(&self) -> Option<f64> {
+        let session = self.session_rows? as f64;
+        let (low, high) = if session < self.reorder_rows {
+            (session, self.reorder_rows)
+        } else {
+            (self.reorder_rows, session)
+        };
+        Some(high.max(1.0) / low.max(1.0))
+    }
 }
 
 /// Outcome of running the enumerator on a single reorderable region.
@@ -132,9 +157,17 @@ impl JoinReorder {
     pub fn new(options: JoinReorderOptions) -> Self {
         Self {
             options,
+            estimates: None,
             #[cfg(test)]
             recorded_outcomes: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The rule, adding the estimate of each join it plans to `estimates`, so that a test can
+    /// compare the estimates the reorder plans with to those every later rule reads.
+    pub fn with_estimates(mut self, estimates: Arc<Mutex<Vec<JoinEstimate>>>) -> Self {
+        self.estimates = Some(estimates);
+        self
     }
 
     /// Drain and return the per-region outcomes recorded since the last call. Intended for
@@ -396,18 +429,24 @@ impl JoinReorder {
         );
         // The modes chosen above rest on the enumerator's estimates; the session's estimates of
         // the same joins are what every other rule sees. A wide gap points at the model.
-        if log::log_enabled!(log::Level::Debug) {
+        if log::log_enabled!(log::Level::Debug) || self.estimates.is_some() {
+            let mut estimates = vec![];
             for (set, join) in reconstructor.joins() {
                 let Some(planned) = enumerator.dp_table.get(&set) else {
                     continue;
                 };
-                debug!(
-                    "JoinReorder: join of {} relations ({:?}) estimated at {:.0} rows; the session estimates {:?}",
-                    set.cardinality(),
-                    planned.mode,
-                    planned.cardinality,
-                    statistics.estimates().rows(join)
-                );
+                let estimate = JoinEstimate {
+                    relations: set.cardinality(),
+                    reorder_rows: planned.cardinality,
+                    session_rows: statistics.estimates().rows(join),
+                };
+                debug!("JoinReorder: {:?} join: {estimate:?}", planned.mode);
+                estimates.push(estimate);
+            }
+            if let Some(sink) = &self.estimates
+                && let Ok(mut sink) = sink.lock()
+            {
+                sink.extend(estimates);
             }
         }
 

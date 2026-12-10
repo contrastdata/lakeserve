@@ -48,6 +48,7 @@ mod tests {
     mod local_drop;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod plan_approval;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;

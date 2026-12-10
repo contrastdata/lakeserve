@@ -1,0 +1,17 @@
+ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as #1, CAST(#2@2 AS LargeUtf8) as #2, CAST(#3@3 AS LargeUtf8) as #3, #4@4 as #4]
+  SortPreservingMergeExec: [#4@4 ASC, #0@0 ASC, #1@1 ASC, #2@2 ASC, #3@3 ASC], fetch=100
+    SortExec: TopK(fetch=100), expr=[#4@4 ASC, #0@0 ASC, #1@1 ASC, #2@2 ASC, #3@3 ASC], preserve_partitioning=[true]
+      ProjectionExec: expr=[#5@0 as #0, #6@1 as #1, #7@2 as #2, #8@3 as #3, avg(inventory.#9)@4 as #4]
+        FilterExec: __group_input_rows@5 > 0, projection=[#5@0, #6@1, #7@2, #8@3, avg(inventory.#9)@4]
+          ProjectionExec: expr=[#5@0 as #5, #6@1 as #6, #7@2 as #7, #8@3 as #8, avg(inventory.#9)@5 as avg(inventory.#9), __group_input_rows@6 as __group_input_rows]
+            AggregateExec: mode=FinalPartitioned, gby=[#5@0 as #5, #6@1 as #6, #7@2 as #7, #8@3 as #8, __grouping_id@4 as __grouping_id], aggr=[avg(inventory.#9), count(1) as __group_input_rows]
+              RepartitionExec: partitioning=Hash([#5@0, #6@1, #7@2, #8@3, __grouping_id@4], 64), input_partitions=64
+                AggregateExec: mode=Partial, gby=[(NULL as #5, NULL as #6, NULL as #7, NULL as #8), (#5@4 as #5, NULL as #6, NULL as #7, NULL as #8), (#5@4 as #5, #6@1 as #6, NULL as #7, NULL as #8), (#5@4 as #5, #6@1 as #6, #7@2 as #7, NULL as #8), (#5@4 as #5, #6@1 as #6, #7@2 as #7, #8@3 as #8)], aggr=[avg(inventory.#9), count(1) as __group_input_rows]
+                  ProjectionExec: expr=[inv_quantity_on_hand@4 as #9, i_brand@0 as #6, i_class@1 as #7, i_category@2 as #8, i_product_name@3 as #5]
+                    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, inv_item_sk@0)], projection=[i_brand@1, i_class@2, i_category@3, i_product_name@4, inv_quantity_on_hand@6], key_summaries=off
+                      RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
+                        DataSourceExec: projection=[i_item_sk, i_brand, i_class, i_category, i_product_name], file_type=parquet
+                      RepartitionExec: partitioning=Hash([inv_item_sk@0], 64), input_partitions=64
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, inv_date_sk@0)], projection=[inv_item_sk@2, inv_quantity_on_hand@3]
+                          DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
+                          DataSourceExec: projection=[inv_date_sk, inv_item_sk, inv_quantity_on_hand], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

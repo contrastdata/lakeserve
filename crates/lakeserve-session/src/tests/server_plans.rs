@@ -24,7 +24,8 @@ use lakeserve_common_datafusion::statistics::SessionRegistry;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_physical_optimizer::{
-    disagreements, get_physical_optimizers, join_shapes, statistics_registry_with_history,
+    JoinEstimate, JoinReorder, JoinReorderOptions, disagreements, get_physical_optimizers,
+    join_shapes, statistics_registry_with_history,
 };
 use lakeserve_plan::config::PlanConfig;
 use lakeserve_plan::{plan_replannable, resolve_logical_plan};
@@ -32,6 +33,7 @@ use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 use tempfile::TempDir;
 
+use super::plan_approval::ApprovedPlans;
 use super::tables::{Result, Tables, on_server_stack};
 use super::{catalog_manager, memory_catalog, plan_service, sf100};
 use crate::formats::create_data_source_registry;
@@ -102,6 +104,14 @@ impl Suite {
         Ok(statements)
     }
 
+    /// The directory of the suite's approved plans.
+    pub(super) fn directory(self) -> &'static str {
+        match self {
+            Self::TpcDs => "tpcds",
+            Self::TpcH => "tpch",
+        }
+    }
+
     fn fixture(self) -> &'static str {
         match self {
             Self::TpcDs => sf100::TPCDS,
@@ -145,6 +155,8 @@ pub(super) struct ServerPlans {
     tables: Tables,
     /// The server's physical optimizer rules, in their order.
     rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+    /// The estimates of the joins that the join reorder planned in the last planning.
+    estimates: Arc<Mutex<Vec<JoinEstimate>>>,
 }
 
 impl ServerPlans {
@@ -158,12 +170,30 @@ impl ServerPlans {
             .insert("lakeserve.reuse.enabled".to_string(), "false".to_string());
         let mut before_filter_pushdown = server_physical_optimizer_rules();
         before_filter_pushdown.extend(local_physical_optimizer_rules());
-        let rules = get_physical_optimizers(physical_optimizer_options(
+        let options = physical_optimizer_options(
             &config,
             before_filter_pushdown,
             &server_partitioning_rules(),
             None,
-        ));
+        );
+        // The server's join reorder, which also tells the estimates of the joins it plans.
+        let estimates = Arc::new(Mutex::new(vec![]));
+        let reorder = JoinReorderOptions {
+            history: None,
+            ..options.join_reorder.clone()
+        };
+        let rules = get_physical_optimizers(options)
+            .into_iter()
+            .map(|rule| {
+                if rule.name() == "JoinReorder" {
+                    Arc::new(
+                        JoinReorder::new(reorder.clone()).with_estimates(Arc::clone(&estimates)),
+                    )
+                } else {
+                    rule
+                }
+            })
+            .collect::<Vec<_>>();
         let catalog = memory_catalog()?;
         let pins = Arc::default();
         let tables = Tables {
@@ -177,7 +207,17 @@ impl ServerPlans {
             pins,
         };
         sf100::create_tables(&tables, suite.fixture()).await?;
-        Ok(Self { tables, rules })
+        Ok(Self {
+            tables,
+            rules,
+            estimates,
+        })
+    }
+
+    /// The estimates of the joins that the join reorder planned in the last planning.
+    pub(super) fn estimates(&self) -> Result<Vec<JoinEstimate>> {
+        let estimates = self.estimates.lock().map_err(|_| "a rule panicked")?;
+        Ok(estimates.clone())
     }
 
     /// The names of the server's physical optimizer rules, in their order.
@@ -202,6 +242,7 @@ impl ServerPlans {
                     rule: Arc::clone(rule),
                     first: index == 0,
                     plans: Arc::clone(&plans),
+                    estimates: Arc::clone(&self.estimates),
                 }) as Arc<dyn PhysicalOptimizerRule + Send + Sync>
             })
             .collect();
@@ -267,12 +308,13 @@ fn server_session(
 }
 
 /// A physical optimizer rule that keeps each plan it returns in `plans`, with its name. The first
-/// rule of a planning starts `plans` again.
+/// rule of a planning starts `plans` again, and the `estimates` of the join reorder.
 #[derive(Debug)]
 struct Recorded {
     rule: Arc<dyn PhysicalOptimizerRule + Send + Sync>,
     first: bool,
     plans: Arc<Mutex<Vec<RulePlan>>>,
+    estimates: Arc<Mutex<Vec<JoinEstimate>>>,
 }
 
 impl Recorded {
@@ -281,6 +323,11 @@ impl Recorded {
         plan: DataFusionResult<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let plan = plan?;
+        if self.first
+            && let Ok(mut estimates) = self.estimates.lock()
+        {
+            estimates.clear();
+        }
         if let Ok(mut plans) = self.plans.lock() {
             if self.first {
                 plans.clear();
@@ -323,17 +370,22 @@ fn the_benchmark_queries_plan_on_the_server_stack_over_sf100_statistics() -> Res
 }
 
 async fn check_benchmark_plans() -> Result<()> {
+    let mut changed = vec![];
     for suite in [Suite::TpcDs, Suite::TpcH] {
         let started = std::time::Instant::now();
         let plans = ServerPlans::new(suite).await?;
         let rules = plans.rule_names();
         let statements = suite.statements()?;
         let mut unplanned = vec![];
+        let mut approved = ApprovedPlans::of(suite)?;
         for (name, sql) in &statements {
             match plans.plans_by_rule(sql).await {
                 Ok(by_rule) => {
                     let names = by_rule.iter().map(|(rule, _)| rule.as_str());
                     assert!(names.eq(rules.iter().copied()), "{name}");
+                    if let Some((_, plan)) = by_rule.last() {
+                        approved.check(name, plan)?;
+                    }
                 }
                 Err(e) => unplanned.push(format!("{name}: {e}")),
             }
@@ -345,7 +397,11 @@ async fn check_benchmark_plans() -> Result<()> {
             started.elapsed(),
         );
         assert!(unplanned.is_empty(), "{unplanned:?}");
+        if let Some(message) = approved.finish(&statements)? {
+            changed.push(message);
+        }
     }
+    assert!(changed.is_empty(), "{}", changed.join("\n"));
     Ok(())
 }
 
@@ -380,7 +436,7 @@ async fn check_scan_rows() -> Result<()> {
 }
 
 #[test]
-fn later_rules_keep_the_join_shapes_the_reorder_decides() -> Result<()> {
+fn the_rules_after_the_join_reorder_keep_its_shapes_and_estimates() -> Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
     on_server_stack(check_join_shapes)
 }
@@ -390,16 +446,36 @@ fn later_rules_keep_the_join_shapes_the_reorder_decides() -> Result<()> {
 /// where the reorder credits filters to the probe side only.
 const RESHAPING_RULES: [&str; 1] = ["PreAggregatedProbeSide"];
 
+/// How many times one estimate of a join may be the other before the reorder and the session are
+/// taken to disagree about the join.
+const DIVERGENCE: f64 = 10.0;
+
+/// The joins of both suites that the reorder and the session estimate more than [`DIVERGENCE`]
+/// apart. The reorder's estimator and the session's statistics are two estimators of joins; a
+/// change that widens the gap between them makes the reorder decide by numbers that no later rule
+/// sees, and one that narrows it lowers this count.
+const DIVERGENT_JOINS: usize = 0;
+
 /// The joins whose build side or mode a rule after the join reorder changes, of every statement of
 /// both suites, other than [`RESHAPING_RULES`]: the reorder costs each join in the shape it gives
-/// it (see `lakeserve_physical_optimizer::disagreements`).
+/// it (see `lakeserve_physical_optimizer::disagreements`). And the joins whose estimates diverge
+/// (see [`DIVERGENT_JOINS`]).
 async fn check_join_shapes() -> Result<()> {
     let mut found = vec![];
+    let mut divergent = vec![];
     for suite in [Suite::TpcDs, Suite::TpcH] {
         let plans = ServerPlans::new(suite).await?;
         for (name, sql) in suite.statements()? {
             log::debug!("{suite:?} {name}");
             let by_rule = plans.plans_by_rule(&sql).await?;
+            for estimate in plans.estimates()? {
+                if estimate
+                    .divergence()
+                    .is_some_and(|divergence| divergence > DIVERGENCE)
+                {
+                    divergent.push(format!("{suite:?} {name}: {estimate:?}"));
+                }
+            }
             let Some(reorder) = by_rule.iter().position(|(rule, _)| rule == "JoinReorder") else {
                 return Err(format!("{name}: no join reorder").into());
             };
@@ -419,6 +495,11 @@ async fn check_join_shapes() -> Result<()> {
         }
     }
     assert!(found.is_empty(), "{found:#?}");
+    assert_eq!(
+        divergent.len(),
+        DIVERGENT_JOINS,
+        "the joins whose estimates diverge changed; if fewer, lower DIVERGENT_JOINS: {divergent:#?}"
+    );
     Ok(())
 }
 

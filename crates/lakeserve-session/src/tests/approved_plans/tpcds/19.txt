@@ -1,0 +1,22 @@
+ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, #2@2 as #2, CAST(#3@3 AS LargeUtf8) as #3, #4@4 as #4]
+  SortPreservingMergeExec: [#4@4 DESC NULLS LAST, #5@5 ASC, #6@6 ASC, #2@2 ASC, #3@3 ASC], fetch=100
+    ProjectionExec: expr=[#6@1 as #0, #5@0 as #1, #7@2 as #2, #8@3 as #3, sum(store_sales.#9)@4 as #4, #5@0 as #5, #6@1 as #6]
+      SortExec: TopK(fetch=100), expr=[sum(store_sales.#9)@4 DESC NULLS LAST, #5@0 ASC, #6@1 ASC, #7@2 ASC, #8@3 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#5@0 as #5, #6@1 as #6, #7@2 as #7, #8@3 as #8], aggr=[sum(store_sales.#9)]
+          RepartitionExec: partitioning=Hash([#5@0, #6@1, #7@2, #8@3], 64), input_partitions=4
+            AggregateExec: mode=Partial, gby=[#5@2 as #5, #6@1 as #6, #7@3 as #7, #8@4 as #8], aggr=[sum(store_sales.#9)]
+              ProjectionExec: expr=[ss_ext_sales_price@4 as #9, i_brand_id@0 as #6, i_brand@1 as #5, i_manufact_id@2 as #7, i_manufact@3 as #8]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@4)], filter=CAST(substr(R5.C1@1, 1, 5) AS Utf8) != CAST(substr(R0.C1@0, 1, 5) AS Utf8), projection=[i_brand_id@2, i_brand@3, i_manufact_id@4, i_manufact@5, ss_ext_sales_price@7], key_summaries=off
+                  DataSourceExec: projection=[s_store_sk, s_zip], file_type=parquet
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c_current_addr_sk@6, ca_address_sk@0)], projection=[i_brand_id@0, i_brand@1, i_manufact_id@2, i_manufact@3, ss_store_sk@4, ss_ext_sales_price@5, ca_zip@8], key_summaries=off
+                    CoalescePartitionsExec
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ss_customer_sk@4, c_customer_sk@0)], projection=[i_brand_id@0, i_brand@1, i_manufact_id@2, i_manufact@3, ss_store_sk@5, ss_ext_sales_price@6, c_current_addr_sk@8], key_summaries=off
+                        CoalescePartitionsExec
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@0)], projection=[i_brand_id@1, i_brand@2, i_manufact_id@3, i_manufact@4, ss_customer_sk@6, ss_store_sk@7, ss_ext_sales_price@8], key_summaries=off
+                            CoalescePartitionsExec
+                              DataSourceExec: projection=[i_item_sk, i_brand_id, i_brand, i_manufact_id, i_manufact], file_type=parquet, predicate=i_manager_id@20 = 7, pruning_predicate=i_manager_id_null_count@2 != row_count@3 AND i_manager_id_min@0 <= 7 AND 7 <= i_manager_id_max@1, required_guarantees=[i_manager_id in (7)]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[ss_item_sk@2, ss_customer_sk@3, ss_store_sk@4, ss_ext_sales_price@5]
+                              DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_year@6 = 1999 AND d_moy@8 = 11, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 1999 AND 1999 <= d_year_max@1 AND d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 11 AND 11 <= d_moy_max@5, required_guarantees=[d_moy in (11), d_year in (1999)]
+                              DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_customer_sk, ss_store_sk, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                        DataSourceExec: projection=[c_customer_sk, c_current_addr_sk], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    DataSourceExec: projection=[ca_address_sk, ca_zip], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

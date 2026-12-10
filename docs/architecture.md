@@ -71,8 +71,9 @@ The big subsystems are [`lakeserve-iceberg`](../crates/lakeserve-iceberg/README.
 [`lakeserve-function`](../crates/lakeserve-function/README.md),
 [`lakeserve-distributed`](../crates/lakeserve-distributed/README.md) and
 [`lakeserve-plan`](../crates/lakeserve-plan/README.md). Each has a README with its layout and
-how to add to it. Next in size are `lakeserve-physical-optimizer`, `lakeserve-common-datafusion` and
-`lakeserve-execution`.
+how to add to it. Next in size are
+[`lakeserve-physical-optimizer`](../crates/lakeserve-physical-optimizer/README.md), which has a
+README with the rules for adding to it, `lakeserve-common-datafusion` and `lakeserve-execution`.
 
 ### Entry points
 

@@ -1,0 +1,14 @@
+ProjectionExec: expr=[#0@0 as #0, #1@1 as #1, CAST(#2@2 AS LargeUtf8) as #2, #3@3 as #3]
+  SortPreservingMergeExec: [#0@0 ASC, #3@3 DESC NULLS LAST, #1@1 ASC], fetch=100
+    ProjectionExec: expr=[#4@0 as #0, #5@2 as #1, #6@1 as #2, sum(store_sales.#7)@3 as #3]
+      SortExec: TopK(fetch=100), expr=[#4@0 ASC, sum(store_sales.#7)@3 DESC NULLS LAST, #5@2 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#4@0 as #4, #6@1 as #6, #5@2 as #5], aggr=[sum(store_sales.#7)]
+          RepartitionExec: partitioning=Hash([#4@0, #6@1, #5@2], 64), input_partitions=64
+            AggregateExec: mode=Partial, gby=[#4@0 as #4, #6@3 as #6, #5@2 as #5], aggr=[sum(store_sales.#7)]
+              ProjectionExec: expr=[d_year@0 as #4, ss_ext_sales_price@3 as #7, i_brand_id@1 as #5, i_brand@2 as #6]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@2)], projection=[d_year@1, i_brand_id@2, i_brand@3, ss_ext_sales_price@5]
+                  DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_moy@8 = 12, pruning_predicate=d_moy_null_count@2 != row_count@3 AND d_moy_min@0 <= 12 AND 12 <= d_moy_max@1, required_guarantees=[d_moy in (12)]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@1)], projection=[i_brand_id@1, i_brand@2, ss_sold_date_sk@3, ss_ext_sales_price@5], key_summaries=off
+                    CoalescePartitionsExec
+                      DataSourceExec: projection=[i_item_sk, i_brand_id, i_brand], file_type=parquet, predicate=i_manufact_id@13 = 436, pruning_predicate=i_manufact_id_null_count@2 != row_count@3 AND i_manufact_id_min@0 <= 436 AND 436 <= i_manufact_id_max@1, required_guarantees=[i_manufact_id in (436)]
+                    DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

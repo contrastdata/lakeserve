@@ -1,0 +1,22 @@
+ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, #1@1 as #1, #2@2 as #2, #3@3 as #3, #4@4 as #4, #5@5 as #5]
+  SortPreservingMergeExec: [#4@4 DESC NULLS LAST, #3@3 ASC], fetch=100
+    ProjectionExec: expr=[#6@0 as #0, #7@1 as #1, #8@2 as #2, #9@3 as #3, #10@4 as #4, sum(lineitem.#11)@5 as #5]
+      SortExec: TopK(fetch=100), expr=[#10@4 DESC NULLS LAST, #9@3 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=SinglePartitioned, gby=[#6@1 as #6, #7@0 as #7, #8@2 as #8, #9@4 as #9, #10@3 as #10], aggr=[sum(lineitem.#11)]
+          ProjectionExec: expr=[c_custkey@3 as #7, c_name@4 as #6, o_orderkey@0 as #8, o_totalprice@1 as #10, o_orderdate@2 as #9, l_quantity@5 as #11]
+            HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_orderkey@0, l_orderkey@0)], projection=[o_orderkey@0, o_totalprice@1, o_orderdate@2, c_custkey@3, c_name@4, l_quantity@6], key_summaries=off
+              RepartitionExec: partitioning=Hash([o_orderkey@0], 64), input_partitions=32
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(o_custkey@1, c_custkey@0)], projection=[o_orderkey@0, o_totalprice@2, o_orderdate@3, c_custkey@4, c_name@5], key_summary_min_gaps=[58971]
+                  CoalescePartitionsExec
+                    HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#12@0, o_orderkey@0)], key_summaries=off
+                      CoalescePartitionsExec
+                        ProjectionExec: expr=[#13@0 as #12]
+                          FilterExec: sum(lineitem.#14)@1 > 300.00, projection=[#13@0]
+                            AggregateExec: mode=FinalPartitioned, gby=[#13@0 as #13], aggr=[sum(lineitem.#14)]
+                              RepartitionExec: partitioning=Hash([#13@0], 64), input_partitions=64
+                                AggregateExec: mode=Partial, gby=[#13@0 as #13], aggr=[sum(lineitem.#14)]
+                                  DataSourceExec: projection=[l_orderkey@0 as #13, l_quantity@4 as #14], file_type=parquet
+                      DataSourceExec: projection=[o_orderkey, o_custkey, o_totalprice, o_orderdate], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  DataSourceExec: projection=[c_custkey, c_name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              RepartitionExec: partitioning=Hash([l_orderkey@0], 64), input_partitions=64
+                DataSourceExec: projection=[l_orderkey, l_quantity], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

@@ -1,0 +1,30 @@
+SortPreservingMergeExec: [#0@0 ASC]
+  SortExec: expr=[#0@0 ASC], preserve_partitioning=[true]
+    ProjectionExec: expr=[#1@0 as #0, spark_decimal_divide(sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END)@1, CASE WHEN sum(all_nations.#3)@2 = 0.0000 THEN CAST(raise_error(Division by zero) AS Decimal128(38, 4)) ELSE sum(all_nations.#3)@2 END) as #4]
+      AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1], aggr=[sum(CASE WHEN all_nations.#2 = BRAZIL THEN all_nations.#3 ELSE 0.0000 END) as sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END), sum(all_nations.#3)]
+        RepartitionExec: partitioning=Hash([#1@0], 64), input_partitions=64
+          AggregateExec: mode=Partial, gby=[#1@0 as #1], aggr=[sum(CASE WHEN all_nations.#2 = BRAZIL THEN all_nations.#3 ELSE 0.0000 END) as sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END), sum(all_nations.#3)]
+            ProjectionExec: expr=[date_part(year, o_orderdate@4) as #1, l_extendedprice@2 * (1 - l_discount@3) as #3, n_name@5 as #2]
+              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(l_suppkey@2, s_suppkey@1)], projection=[r_regionkey@0, n_regionkey@1, l_extendedprice@3, l_discount@4, o_orderdate@5, n_name@6], key_summaries=off
+                RepartitionExec: partitioning=Hash([l_suppkey@2], 64), input_partitions=64
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@1, c_nationkey@4)], projection=[r_regionkey@0, n_regionkey@2, l_suppkey@3, l_extendedprice@4, l_discount@5, o_orderdate@6], key_summaries=off
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(r_regionkey@0, n_regionkey@1)], key_summaries=off
+                      DataSourceExec: projection=[r_regionkey], file_type=parquet, predicate=r_name@1 = AMERICA, pruning_predicate=r_name_null_count@2 != row_count@3 AND r_name_min@0 <= AMERICA AND AMERICA <= r_name_max@1, required_guarantees=[r_name in (AMERICA)]
+                      DataSourceExec: projection=[n_nationkey, n_regionkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_custkey@3, c_custkey@0)], projection=[l_suppkey@0, l_extendedprice@1, l_discount@2, o_orderdate@4, c_nationkey@6], key_summary_min_gaps=[58971]
+                      RepartitionExec: partitioning=Hash([o_custkey@3], 64), input_partitions=64
+                        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(l_orderkey@0, o_orderkey@0)], projection=[l_suppkey@1, l_extendedprice@2, l_discount@3, o_custkey@5, o_orderdate@6], key_summaries=off
+                          RepartitionExec: partitioning=Hash([l_orderkey@0], 64), input_partitions=64
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_partkey@0, l_partkey@1)], projection=[l_orderkey@1, l_suppkey@3, l_extendedprice@4, l_discount@5], key_summaries=off
+                              CoalescePartitionsExec
+                                DataSourceExec: projection=[p_partkey], file_type=parquet, predicate=p_type@4 = ECONOMY ANODIZED STEEL, pruning_predicate=p_type_null_count@2 != row_count@3 AND p_type_min@0 <= ECONOMY ANODIZED STEEL AND ECONOMY ANODIZED STEEL <= p_type_max@1, required_guarantees=[p_type in (ECONOMY ANODIZED STEEL)]
+                              RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=64
+                                DataSourceExec: projection=[l_orderkey, l_partkey, l_suppkey, l_extendedprice, l_discount], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                          RepartitionExec: partitioning=Hash([o_orderkey@0], 64), input_partitions=64
+                            DataSourceExec: projection=[o_orderkey, o_custkey, o_orderdate], file_type=parquet, predicate=o_orderdate@4 >= 1995-01-01 AND o_orderdate@4 <= 1996-12-31 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=o_orderdate_null_count@1 != row_count@2 AND o_orderdate_max@0 >= 1995-01-01 AND o_orderdate_null_count@1 != row_count@2 AND o_orderdate_min@3 <= 1996-12-31, required_guarantees=[]
+                      RepartitionExec: partitioning=Hash([c_custkey@0], 64), input_partitions=32
+                        DataSourceExec: projection=[c_custkey, c_nationkey], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                RepartitionExec: partitioning=Hash([s_suppkey@1], 64), input_partitions=13
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@0, s_nationkey@1)], projection=[n_name@1, s_suppkey@2], key_summaries=off
+                    DataSourceExec: projection=[n_nationkey, n_name], file_type=parquet
+                    DataSourceExec: projection=[s_suppkey, s_nationkey], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

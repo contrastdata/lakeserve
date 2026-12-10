@@ -368,8 +368,23 @@ fn distinct_count(rows: usize, statistics: &ColumnStatistics) -> usize {
 }
 
 fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKey)]) -> usize {
-    if left_rows == 0 || right_rows == 0 || keys.iter().any(|(l, r)| l.is_disjoint(r)) {
+    if left_rows == 0 || right_rows == 0 {
         return 0;
+    }
+    let Some(domain) = inner_join_domain(keys) else {
+        return 0;
+    };
+    // Keys that can match keep at least a row, as PostgreSQL clamps an estimate of rows to one: an
+    // estimate rounded down to none would make every join above it free to plan.
+    let rows = left_rows as u128 * right_rows as u128 / domain as u128;
+    usize::try_from(rows).unwrap_or(usize::MAX).max(1)
+}
+
+/// The domain that an inner join on `keys` divides the product of its sides' rows by, at least
+/// one; `None` where the keys' values cannot meet.
+fn inner_join_domain(keys: &[(JoinKey, JoinKey)]) -> Option<usize> {
+    if keys.iter().any(|(l, r)| l.is_disjoint(r)) {
+        return None;
     }
     // Keys are taken as correlated when their values on both sides come from a shared relation
     // or they share a column, as `a = x AND a = y` when `x = y` already holds, and keys of
@@ -394,13 +409,7 @@ fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKe
         domain.saturating_mul(group_domain.unwrap_or_else(|| correlated_domain(group)))
     });
     // Keys whose sampled values cannot meet match no row.
-    if domain == usize::MAX {
-        return 0;
-    }
-    // Keys that can match keep at least a row, as PostgreSQL clamps an estimate of rows to one: an
-    // estimate rounded down to none would make every join above it free to plan.
-    let rows = left_rows as u128 * right_rows as u128 / domain.max(1) as u128;
-    usize::try_from(rows).unwrap_or(usize::MAX).max(1)
+    (domain != usize::MAX).then_some(domain.max(1))
 }
 
 /// Whether the values of two keys come from a shared relation on both sides, or the keys share a
@@ -445,32 +454,59 @@ fn sampled_domain(a: &JoinKey, b: &JoinKey) -> Option<usize> {
     })
 }
 
-/// What an inner join of `left` and `right` on their output columns `left_key` and `right_key`
-/// keeps of the product of their rows, as [`sampled_domain`] estimates it with the statistics of
-/// `registry`, if planning ran the filter of either.
-pub(crate) fn sampled_join_selectivity(
+/// An output column of a plan: a key of one side of a join that the join reorder plans.
+pub(crate) type PlanColumn<'a> = (&'a Arc<dyn ExecutionPlan>, usize);
+
+/// What an inner join on `keys`, pairs of output columns of the plans on its two sides, keeps of
+/// the product of its sides' rows, as [`EquiJoinStatisticsProvider`] estimates a join of the
+/// same keys with the statistics of `registry`: the inverse of the domain it divides by, and none
+/// where the keys' values cannot meet. The join reorder estimates its joins by this, so that it
+/// plans with the estimates that every later rule reads.
+pub(crate) fn equi_join_selectivity(
     registry: &StatisticsRegistry,
-    left: &Arc<dyn ExecutionPlan>,
-    left_key: usize,
-    right: &Arc<dyn ExecutionPlan>,
-    right_key: usize,
+    keys: &[(PlanColumn<'_>, PlanColumn<'_>)],
 ) -> Result<Option<f64>> {
-    let key = |plan: &Arc<dyn ExecutionPlan>, index: usize| -> Result<Option<JoinKey>> {
-        let statistics = StatisticsContext::new_with_registry(registry.clone())
-            .compute(plan.as_ref(), &StatisticsArgs::new())?;
-        let (Some(&rows), Some(field)) = (
-            statistics.num_rows.get_value(),
-            plan.schema().fields().get(index).cloned(),
-        ) else {
+    let mut joined = Vec::with_capacity(keys.len());
+    for (left, right) in keys {
+        let (Some(left), Some(right)) = (plan_key(registry, *left)?, plan_key(registry, *right)?)
+        else {
             return Ok(None);
         };
-        let column: PhysicalExprRef = Arc::new(Column::new(field.name(), index));
-        JoinKey::try_new(plan, &statistics, rows, &column).map(Some)
-    };
-    let (Some(left), Some(right)) = (key(left, left_key)?, key(right, right_key)?) else {
+        joined.push((left, right));
+    }
+    if joined.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        inner_join_domain(&joined).map_or(0.0, |domain| 1.0 / domain as f64),
+    ))
+}
+
+/// The distinct values that the output column `key` of a plan can hold as a join key, as
+/// [`EquiJoinStatisticsProvider`] counts them with the statistics of `registry`: those of the
+/// table column it reads, or else its own.
+pub(crate) fn key_domain(
+    registry: &StatisticsRegistry,
+    key: PlanColumn<'_>,
+) -> Result<Option<usize>> {
+    Ok(plan_key(registry, key)?.map(|key| key.domain()))
+}
+
+/// The join key of the output column `index` of `plan`, with the statistics of `registry`.
+fn plan_key(
+    registry: &StatisticsRegistry,
+    (plan, index): PlanColumn<'_>,
+) -> Result<Option<JoinKey>> {
+    let statistics = StatisticsContext::new_with_registry(registry.clone())
+        .compute(plan.as_ref(), &StatisticsArgs::new())?;
+    let (Some(&rows), Some(field)) = (
+        statistics.num_rows.get_value(),
+        plan.schema().fields().get(index).cloned(),
+    ) else {
         return Ok(None);
     };
-    Ok(sampled_domain(&left, &right).map(|domain| 1.0 / domain as f64))
+    let column: PhysicalExprRef = Arc::new(Column::new(field.name(), index));
+    JoinKey::try_new(plan, &statistics, rows, &column).map(Some)
 }
 
 /// The domain of correlated keys. As DataFusion does, take the most selective key, and as many
