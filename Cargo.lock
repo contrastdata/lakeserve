@@ -5164,6 +5164,7 @@ dependencies = [
  "datafusion-physical-expr",
  "datafusion-spark",
  "datasketches",
+ "env_logger",
  "futures",
  "indexmap",
  "lakeserve-catalog",
