@@ -16,7 +16,7 @@ Include:
 
 ## Supported versions
 
-Lakeserve is preview software. Fixes go into the next release. Earlier releases are not patched.
+Fixes go into the next release. Earlier releases are not patched.
 
 ## Security model
 

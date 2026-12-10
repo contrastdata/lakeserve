@@ -10,8 +10,6 @@
   Realtime analytics on Apache Iceberg, compatible with Apache Spark Connect. Written in Rust.
 </p>
 
-<p align="center"><strong>Status: preview.</strong> See <a href="#status">status</a>.</p>
-
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2C2721" alt="License: Apache-2.0"></a>
 </p>
@@ -158,11 +156,10 @@ to set it up.
 
 ## Status
 
-**Lakeserve is preview software.** Configuration and on-disk state may change between
-releases. Structured Streaming and client-sent code (Python, pandas and JVM UDFs, Python data
-sources) are not supported yet and are rejected with an error. Changes are tested nightly
-against Spark with the suites in [bench/verify](bench/verify); see
-[continuous integration](ci/README.md).
+Configuration and on-disk state may change between releases. Structured Streaming and
+client-sent code (Python, pandas and JVM UDFs, Python data sources) are not supported yet
+and are rejected with an error. Changes are tested nightly against Spark with the suites in
+[bench/verify](bench/verify); see [continuous integration](ci/README.md).
 
 ## Contributing
 
