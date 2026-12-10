@@ -12,7 +12,7 @@ use datafusion::execution::cache::condition_cache::ConditionCache;
 use datafusion::execution::memory_pool::MemoryLimit;
 use lakeserve_catalog_glue::GlueCatalogFactory;
 use lakeserve_common::config::AppConfig;
-use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager};
+use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager, ask_latency_slice};
 use lakeserve_common_datafusion::history::{CardinalityHistory, HistoryOptions};
 use lakeserve_common_datafusion::scan::{CreateParquetReaderFactory, ParquetReaderFactoryProvider};
 use lakeserve_common_datafusion::session::topology::ProcessResources;
@@ -63,10 +63,12 @@ impl Runtimes {
     /// The runtimes, with `mesh_threads` threads for the mesh's connections: they never wait for
     /// threads that query operators hold.
     pub(crate) fn try_new(config: &AppConfig, mesh_threads: usize) -> Result<Self, Box<dyn Error>> {
+        let slice = config.runtime.latency_slice_us;
         let mesh = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(mesh_threads.max(1))
             .thread_name("mesh")
             .enable_all()
+            .on_thread_start(move || ask_latency_slice(slice))
             .build()?;
         let operators = tokio::runtime::Builder::new_multi_thread()
             .thread_stack_size(config.runtime.stack_size)
