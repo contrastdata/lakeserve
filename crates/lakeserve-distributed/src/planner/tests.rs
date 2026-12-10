@@ -373,6 +373,22 @@ async fn workers_fetch_the_rows_of_the_top_n_of_their_splits() {
     let placed = planner.cut(merge(10)).unwrap().data;
     assert_eq!(stage_of(placed.children()[0]), "RowFetchExec");
 
+    // So does each worker over the fetches of the rows of two scans, one over the other.
+    let stacked: Arc<dyn ExecutionPlan> = Arc::new(
+        RowFetchExec::try_new(
+            Arc::clone(&fetch),
+            scan_with_row_id("b"),
+            1,
+            24,
+            vec![(1, 0)],
+            fetched_schema(),
+        )
+        .unwrap(),
+    );
+    let merged = SortPreservingMergeExec::new(ordering.clone(), stacked).with_fetch(Some(10));
+    let placed = planner.cut(Arc::new(merged)).unwrap().data;
+    assert_eq!(stage_of(placed.children()[0]), "RowFetchExec");
+
     // A gather of more rows, or of every row, would return rows of each worker's top-N
     // that are not in the top-N of all: the coordinator merges them and fetches the rows.
     let gathers = [
