@@ -393,8 +393,14 @@ fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKe
         };
         domain.saturating_mul(group_domain.unwrap_or_else(|| correlated_domain(group)))
     });
+    // Keys whose sampled values cannot meet match no row.
+    if domain == usize::MAX {
+        return 0;
+    }
+    // Keys that can match keep at least a row, as PostgreSQL clamps an estimate of rows to one: an
+    // estimate rounded down to none would make every join above it free to plan.
     let rows = left_rows as u128 * right_rows as u128 / domain.max(1) as u128;
-    usize::try_from(rows).unwrap_or(usize::MAX)
+    usize::try_from(rows).unwrap_or(usize::MAX).max(1)
 }
 
 /// Whether the values of two keys come from a shared relation on both sides, or the keys share a
@@ -786,6 +792,18 @@ mod tests {
         // but the line items' keys are drawn from all 1000 orders.
         assert_eq!(estimated_rows(&plan)?, Some(26));
         assert_eq!(own_estimated_rows(&plan)?, Some(80));
+        Ok(())
+    }
+
+    #[test]
+    fn joins_that_can_match_keep_at_least_a_row() -> Result<()> {
+        // A hundred of 100,000 orders, and a hundred of their 100,000 line items, each filtered
+        // by a column of its own: the domain of the key spreads them so that a tenth of a row
+        // matches, which keeps a row rather than none.
+        let orders = equals_one(table("o", 100_000, &[100_000, 1000]), 1)?;
+        let lineitem = equals_one(table("l", 100_000, &[100_000, 1000]), 1)?;
+        let plan = join(lineitem, orders, &[(0, 0)], JoinType::Inner)?;
+        assert_eq!(estimated_rows(&plan)?, Some(1));
         Ok(())
     }
 
