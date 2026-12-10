@@ -1083,8 +1083,12 @@ mod tests {
     }
 
     /// Every output of `plan`, each read by a task of its own that spends `work` per batch.
+    /// Batches of 128 rows, no more than a probe batch of the tests: a join that coalesced its
+    /// rows into larger ones would read many probe batches at once between its consumer's work,
+    /// and its partition's own output would drain whatever rows wait before another took any.
     async fn read(plan: &Arc<dyn ExecutionPlan>, work: Duration) -> Vec<Result<RecordBatch>> {
-        let context = Arc::new(TaskContext::default());
+        let config = datafusion::prelude::SessionConfig::new().with_batch_size(128);
+        let context = Arc::new(TaskContext::default().with_session_config(config));
         let partitions = plan.output_partitioning().partition_count();
         let streams: Vec<_> = (0..partitions)
             .map(|p| plan.execute(p, Arc::clone(&context)).unwrap())
@@ -1159,15 +1163,41 @@ mod tests {
             let right = MemorySourceConfig::try_new_exec(&probe, schema("p"), None).unwrap();
             let expected =
                 sorted_rows(read(&join(left.clone(), right, join_type), Duration::ZERO).await);
-            let (right, producer) = exchange(probe.clone(), 32);
-            let stealing: Arc<dyn ExecutionPlan> =
-                Arc::new(StealJoinExec::new(join(left, right, join_type)));
-            let actual = sorted_rows(read(&stealing, Duration::from_micros(200)).await);
-            producer.await.unwrap();
-            assert_eq!(actual.len(), expected.len(), "{join_type}");
-            assert!(actual == expected, "{join_type}");
-            assert!(stolen(&stealing) > 0, "{join_type}: no batch was stolen");
+            let mut stolen_batches = 0;
+            for _ in 0..ATTEMPTS {
+                let (right, producer) = exchange(probe.clone(), 32);
+                let stealing: Arc<dyn ExecutionPlan> =
+                    Arc::new(StealJoinExec::new(join(left.clone(), right, join_type)));
+                let actual = sorted_rows(read(&stealing, Duration::from_micros(200)).await);
+                producer.await.unwrap();
+                assert_eq!(actual.len(), expected.len(), "{join_type}");
+                assert!(actual == expected, "{join_type}");
+                stolen_batches = stolen(&stealing);
+                if stolen_batches > 0 || !parallel() {
+                    break;
+                }
+            }
+            assert!(
+                stolen_batches > 0 || !parallel(),
+                "{join_type}: no batch was stolen"
+            );
         }
+    }
+
+    /// Reads in which another output may steal before a test finds that none did: whether one
+    /// does depends on whether it runs while rows of the hot partition wait, which a loaded
+    /// machine misses now and then.
+    const ATTEMPTS: usize = 5;
+
+    /// Whether the test may run on more than one core: on one, the hot partition's own output
+    /// may take every row before another output runs.
+    fn parallel() -> bool {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the cores the test process may run on, not those a query plans for"
+        )]
+        let cores = std::thread::available_parallelism();
+        cores.is_ok_and(|cores| cores.get() > 1)
     }
 
     /// The batches of an input partition, made on each execution.
@@ -1423,15 +1453,20 @@ mod tests {
         );
         assert_eq!(expected.len(), 20_000);
         drop(right);
-        let (channels, producer) = exchange(probe, 32);
-        let partitioned = join(left, channels, JoinType::Inner);
-        let stealing: Arc<dyn ExecutionPlan> =
-            Arc::new(StealJoinExec::new(Arc::clone(&partitioned)));
-        let actual = sorted_rows(read(&stealing, Duration::from_micros(200)).await);
-        producer.await.unwrap();
-        assert!(actual == expected);
-        assert!(stolen(&stealing) > 0, "no batch was stolen");
-        assert!(executions(&partitioned) > PARTITIONS);
+        for attempt in 1..=ATTEMPTS {
+            let (channels, producer) = exchange(probe.clone(), 32);
+            let partitioned = join(left.clone(), channels, JoinType::Inner);
+            let stealing: Arc<dyn ExecutionPlan> =
+                Arc::new(StealJoinExec::new(Arc::clone(&partitioned)));
+            let actual = sorted_rows(read(&stealing, Duration::from_micros(200)).await);
+            producer.await.unwrap();
+            assert!(actual == expected);
+            if stolen(&stealing) > 0 {
+                assert!(executions(&partitioned) > PARTITIONS);
+                break;
+            }
+            assert!(attempt < ATTEMPTS || !parallel(), "no batch was stolen");
+        }
     }
 
     /// The streams of a stealing join's partitions' joins: one per output of each partition
