@@ -168,9 +168,9 @@ fn parallel_remote_reads_keep_each_range_and_respect_memory_and_limits() {
     ])
     .build();
     let mut remaining = 32 << 20;
-    let groups = remote_read_groups(&config, 2, &mut remaining).unwrap();
+    let groups = remote_read_groups(&config, 2, &mut remaining, read_cost).unwrap();
     assert_eq!(remaining, 8 << 20);
-    assert!(remote_read_groups(&config, 2, &mut remaining).is_none());
+    assert!(remote_read_groups(&config, 2, &mut remaining, read_cost).is_none());
     assert_eq!(remaining, 8 << 20);
     assert_eq!(groups.len(), 4);
     assert_eq!(
@@ -181,12 +181,25 @@ fn parallel_remote_reads_keep_each_range_and_respect_memory_and_limits() {
             .collect::<Vec<_>>(),
         [0, 1, 2, 3]
     );
-    assert!(remote_read_groups(&config, 1, &mut (64 << 20)).is_none());
-    assert!(remote_read_groups(&config, 2, &mut (8 << 20)).is_none());
+    // A budget that holds one added partition splits one group and leaves the other whole.
+    let mut remaining = 20 << 20;
+    let groups = remote_read_groups(&config, 2, &mut remaining, read_cost).unwrap();
+    assert_eq!(remaining, 8 << 20);
+    assert_eq!(
+        groups.iter().map(FileGroup::len).collect::<Vec<_>>(),
+        [1, 1, 2]
+    );
+    // What an added partition holds is what it reads of a file, as the footer tells.
+    let mut remaining = 8 << 20;
+    let groups = remote_read_groups(&config, 2, &mut remaining, |_| 4 << 20).unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(groups.len(), 4);
+    assert!(remote_read_groups(&config, 1, &mut (64 << 20), read_cost).is_none());
+    assert!(remote_read_groups(&config, 2, &mut (8 << 20), read_cost).is_none());
     let limited = FileScanConfigBuilder::from(config.clone())
         .with_limit(Some(1))
         .build();
-    assert!(remote_read_groups(&limited, 2, &mut (64 << 20)).is_none());
+    assert!(remote_read_groups(&limited, 2, &mut (64 << 20), read_cost).is_none());
     // Whole files, as a scan balanced by its files as it runs leaves them, cost their bytes.
     let whole = |name: &str| PartitionedFile::new(name.to_string(), 12 << 20);
     let whole = FileScanConfigBuilder::from(config)
@@ -196,7 +209,7 @@ fn parallel_remote_reads_keep_each_range_and_respect_memory_and_limits() {
         ])
         .build();
     let mut remaining = 32 << 20;
-    let groups = remote_read_groups(&whole, 2, &mut remaining).unwrap();
+    let groups = remote_read_groups(&whole, 2, &mut remaining, read_cost).unwrap();
     assert_eq!(remaining, 8 << 20);
     assert_eq!(groups.len(), 4);
 }

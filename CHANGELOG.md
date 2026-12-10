@@ -147,7 +147,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   in the share of what its first files read that it fetches from the object store, so that its
   fetches overlap its decoding as a planned scan's do, and a scan of files on local disk keeps
   one stream per core. Such a scan used to read in one stream per core, and leave the network
-  link part idle on the first query of a table after a restart.
+  link part idle on the first query of a table after a restart. A planned scan whose added
+  partitions do not all fit in the query's memory splits as many of its groups as do, each
+  counted by what it reads of its largest file rather than the whole file, where it used to split
+  none.
 - A top-N (`ORDER BY ... LIMIT`, up to 1000 rows by default) reads the columns it only returns
   for the rows it keeps, through filters, projections, hash joins of any type and exchanges, and
   for a page past an `OFFSET` only for the page's rows. Each Parquet scan under it reads the

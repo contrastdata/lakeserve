@@ -209,6 +209,7 @@ pub(super) fn overlap_remote_reads(
     plan: Arc<dyn ExecutionPlan>,
     cores: usize,
     available: usize,
+    runtime: &RuntimeEnv,
     cached: Option<Cached<'_>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     // Only automatic, read-only local queries call this. A scan may change its
@@ -249,7 +250,14 @@ pub(super) fn overlap_remote_reads(
         {
             return Ok(Transformed::no(node));
         }
-        let Some(groups) = remote_read_groups(config, cores, &mut remaining) else {
+        let footers = file_metadata_cache_for(&runtime.cache_manager, &config.object_store_url);
+        let columns = read_columns(config);
+        let held = |file: &PartitionedFile| match file.extensions.get::<ScanCost>() {
+            Some(cost) => cost.0,
+            None => read_and_fetched(footers.as_ref(), file, columns.as_deref(), |_| 0)
+                .map_or_else(|| file.effective_size(), |(read, _)| read),
+        };
+        let Some(groups) = remote_read_groups(config, cores, &mut remaining, held) else {
             return Ok(Transformed::no(node));
         };
         let config = FileScanConfigBuilder::from(config.clone())
@@ -312,10 +320,15 @@ impl Cached<'_> {
     }
 }
 
+/// `config`'s file groups with each of at least two files and [`MIN_PART_BYTES`] twice over split
+/// in two, the second half read by a partition of its own, while `remaining` holds what the added
+/// partition reads at once: the largest file of its group, of the bytes `held` tells for it. The
+/// groups beyond that stay whole; `None` if none is split.
 fn remote_read_groups(
     config: &FileScanConfig,
     cores: usize,
     remaining: &mut usize,
+    held: impl Fn(&PartitionedFile) -> u64,
 ) -> Option<Vec<FileGroup>> {
     if !config.object_store_url.as_str().starts_with("s3://")
         || !reads_in_any_order(config)
@@ -328,14 +341,14 @@ fn remote_read_groups(
     let mut added_working_set = 0usize;
     for group in &config.file_groups {
         let files = group.files();
-        let mut cost = 0u64;
-        let mut largest = 0u64;
-        for file in files {
-            let read = read_cost(file);
-            cost = cost.saturating_add(read);
-            largest = largest.max(read);
-        }
-        if files.len() < 2 || u128::from(cost) < 2 * MIN_PART_BYTES {
+        let cost = files.iter().map(read_cost).fold(0u64, u64::saturating_add);
+        // Leave room for decompression and the operators consuming this scan.
+        let largest = files.iter().map(&held).max().unwrap_or(0);
+        let largest = usize::try_from(largest).unwrap_or(usize::MAX);
+        if files.len() < 2
+            || u128::from(cost) < 2 * MIN_PART_BYTES
+            || added_working_set.saturating_add(largest) > *remaining
+        {
             groups.push(group.clone());
             continue;
         }
@@ -353,10 +366,9 @@ fn remote_read_groups(
         let (a, b) = files.split_at(split);
         groups.push(FileGroup::new(a.to_vec()));
         groups.push(FileGroup::new(b.to_vec()));
-        added_working_set = added_working_set.saturating_add(usize::try_from(largest).ok()?);
+        added_working_set = added_working_set.saturating_add(largest);
     }
-    // Leave room for decompression and the operators consuming this scan.
-    if groups.len() <= config.file_groups.len() || added_working_set > *remaining {
+    if groups.len() <= config.file_groups.len() {
         return None;
     }
     *remaining -= added_working_set;

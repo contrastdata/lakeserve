@@ -291,6 +291,7 @@ async fn run(
                         plan,
                         env.site.cores_for_query(),
                         limit.saturating_sub(pool.reserved()),
+                        env.runtime,
                         cached,
                     )
                 }
