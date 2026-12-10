@@ -1447,11 +1447,10 @@ mod tests {
                 files
             })
         };
-        // Files of a time each: the last two hold the hundred latest rows, which the one
-        // before them may hold too, at its bound.
+        // Files of a day each: the latest rows are in the last, or the last two.
         let clustered = || {
             (0..10)
-                .map(|day| file(&format!("d{day}"), (day * 10, day * 10 + 10), 0))
+                .map(|day| file(&format!("d{day}"), (day * 10, day * 10 + 9), 0))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -1479,5 +1478,15 @@ mod tests {
         // NULLs come first descending, but the bounds do not tell of them.
         let nulls = vec![file("a", (0, 10), 1), file("b", (10, 20), 0)];
         assert_eq!(candidates(nulls, true, 100), None);
+        // A file that ends where the next starts may hold rows that tie with its first.
+        let touching = vec![
+            file("a", (0, 10), 0),
+            file("b", (10, 20), 0),
+            file("c", (0, 5), 0),
+        ];
+        assert_eq!(
+            candidates(touching, true, 100),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
     }
 }
