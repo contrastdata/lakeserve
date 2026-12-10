@@ -2,7 +2,7 @@
 #![expect(clippy::unwrap_used)]
 
 use std::alloc::System;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use datafusion::physical_plan::fingerprint::Fingerprint;
@@ -13,6 +13,14 @@ use lakeserve_memory::{QueryMemory, SERVER, TrackingAllocator, in_scope};
 static GLOBAL: TrackingAllocator<System> = TrackingAllocator::new(System, &SERVER);
 
 const MIB: usize = 1 << 20;
+
+/// Held by each test: the tests run on threads of one process, and one that reads what the process
+/// holds would otherwise count what another allocates meanwhile.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn key(n: u64) -> Fingerprint {
     let mut bytes = [0; 16];
@@ -34,6 +42,7 @@ fn holding(keeping: &Arc<QueryMemory>) -> Arc<ArtifactCache> {
 
 #[test]
 fn a_query_that_evicts_an_artifact_is_not_credited_with_its_memory() {
+    let _serial = serial();
     let keeping = QueryMemory::new();
     let cache = holding(&keeping);
     let evicting = QueryMemory::new();
@@ -58,6 +67,7 @@ fn a_query_that_evicts_an_artifact_is_not_credited_with_its_memory() {
 
 #[test]
 fn a_query_whose_thread_shrinks_the_cache_is_not_credited_with_what_it_evicts() {
+    let _serial = serial();
     let keeping = QueryMemory::new();
     let cache = holding(&keeping);
     let shrinking = QueryMemory::new();
@@ -73,6 +83,7 @@ fn a_query_whose_thread_shrinks_the_cache_is_not_credited_with_what_it_evicts() 
 
 #[test]
 fn an_artifact_the_cache_declines_is_freed_in_the_scope_that_made_it() {
+    let _serial = serial();
     let declining = QueryMemory::new();
     let cache = ArtifactCache::new(32 * MIB).unwrap();
     in_scope(&declining, || {
