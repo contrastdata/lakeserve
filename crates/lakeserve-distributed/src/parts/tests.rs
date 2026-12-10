@@ -19,6 +19,7 @@ use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_plan::collect_partitioned;
 use datafusion::physical_plan::joins::PartitionMode;
 use lakeserve_common_datafusion::fingerprint::plan_fingerprints;
+use lakeserve_common_datafusion::scan::chunk_ranges;
 use lakeserve_common_datafusion::schema_evolution::{
     FIELD_ALIASES_METADATA_KEY, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
@@ -70,9 +71,10 @@ async fn scans_that_fetch_little_of_their_store_keep_their_partitions() {
         .unwrap()
         .build();
     let runtime = ctx.runtime_env();
-    let all: &CachedBytes = &|_, _, ranges| ranges.iter().map(|r| r.end - r.start).sum();
-    let none: &CachedBytes = &|_, _, _| 0;
-    let fetches_less = |bytes, least| {
+    let all: Arc<CachedBytes> =
+        Arc::new(|_, _, ranges| ranges.iter().map(|r| r.end - r.start).sum());
+    let none: Arc<CachedBytes> = Arc::new(|_, _, _| 0);
+    let fetches_less = |bytes: &Arc<CachedBytes>, least| {
         Cached {
             runtime: &runtime,
             bytes,
@@ -80,12 +82,12 @@ async fn scans_that_fetch_little_of_their_store_keep_their_partitions() {
         .fetches_less(&config, least)
     };
     // Until planning caches the file's footer, the cache holds none of it.
-    assert!(!fetches_less(all, 1));
+    assert!(!fetches_less(&all, 1));
     footers(&runtime, &config, &[&file]).await.unwrap();
-    assert!(fetches_less(all, 1));
-    assert!(!fetches_less(none, 1));
+    assert!(fetches_less(&all, 1));
+    assert!(!fetches_less(&none, 1));
     // A scan that fetches little of its store keeps its partitions.
-    assert!(fetches_less(none, MIN_REMOTE_BYTES));
+    assert!(fetches_less(&none, MIN_REMOTE_BYTES));
     // What a scan reads: the chunks of its columns, of the row groups its range starts.
     let a = |group: usize| {
         let (start, length) = footer.row_group(group).column(0).byte_range();
@@ -115,7 +117,7 @@ fn scans_of_many_files_tell_what_they_fetch_by_a_sample_of_them() {
         Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
     );
     let runtime = ctx.runtime_env();
-    let none: &CachedBytes = &|_, _, _| 0;
+    let none: Arc<CachedBytes> = Arc::new(|_, _, _| 0);
     // Files whose footers planning did not cache fetch their bytes whole.
     let fetches_less = |count: usize, size: u64| {
         let files = (0..count)
@@ -132,7 +134,7 @@ fn scans_of_many_files_tell_what_they_fetch_by_a_sample_of_them() {
         .build();
         Cached {
             runtime: &runtime,
-            bytes: none,
+            bytes: &none,
         }
         .fetches_less(&config, MIN_REMOTE_BYTES)
     };
@@ -166,9 +168,9 @@ fn parallel_remote_reads_keep_each_range_and_respect_memory_and_limits() {
     ])
     .build();
     let mut remaining = 32 << 20;
-    let groups = remote_read_groups(&config, 2, &mut remaining).unwrap();
+    let groups = remote_read_groups(&config, 2, &mut remaining, read_cost).unwrap();
     assert_eq!(remaining, 8 << 20);
-    assert!(remote_read_groups(&config, 2, &mut remaining).is_none());
+    assert!(remote_read_groups(&config, 2, &mut remaining, read_cost).is_none());
     assert_eq!(remaining, 8 << 20);
     assert_eq!(groups.len(), 4);
     assert_eq!(
@@ -179,12 +181,25 @@ fn parallel_remote_reads_keep_each_range_and_respect_memory_and_limits() {
             .collect::<Vec<_>>(),
         [0, 1, 2, 3]
     );
-    assert!(remote_read_groups(&config, 1, &mut (64 << 20)).is_none());
-    assert!(remote_read_groups(&config, 2, &mut (8 << 20)).is_none());
+    // A budget that holds one added partition splits one group and leaves the other whole.
+    let mut remaining = 20 << 20;
+    let groups = remote_read_groups(&config, 2, &mut remaining, read_cost).unwrap();
+    assert_eq!(remaining, 8 << 20);
+    assert_eq!(
+        groups.iter().map(FileGroup::len).collect::<Vec<_>>(),
+        [1, 1, 2]
+    );
+    // What an added partition holds is what it reads of a file, as the footer tells.
+    let mut remaining = 8 << 20;
+    let groups = remote_read_groups(&config, 2, &mut remaining, |_| 4 << 20).unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(groups.len(), 4);
+    assert!(remote_read_groups(&config, 1, &mut (64 << 20), read_cost).is_none());
+    assert!(remote_read_groups(&config, 2, &mut (8 << 20), read_cost).is_none());
     let limited = FileScanConfigBuilder::from(config.clone())
         .with_limit(Some(1))
         .build();
-    assert!(remote_read_groups(&limited, 2, &mut (64 << 20)).is_none());
+    assert!(remote_read_groups(&limited, 2, &mut (64 << 20), read_cost).is_none());
     // Whole files, as a scan balanced by its files as it runs leaves them, cost their bytes.
     let whole = |name: &str| PartitionedFile::new(name.to_string(), 12 << 20);
     let whole = FileScanConfigBuilder::from(config)
@@ -194,13 +209,13 @@ fn parallel_remote_reads_keep_each_range_and_respect_memory_and_limits() {
         ])
         .build();
     let mut remaining = 32 << 20;
-    let groups = remote_read_groups(&whole, 2, &mut remaining).unwrap();
+    let groups = remote_read_groups(&whole, 2, &mut remaining, read_cost).unwrap();
     assert_eq!(remaining, 8 << 20);
     assert_eq!(groups.len(), 4);
 }
 
 #[test]
-fn listed_reads_overlap_remote_reads_in_twice_the_streams() {
+fn listed_reads_may_add_as_many_streams_again() {
     let streams = |url: &str, count: usize| {
         FileScanConfigBuilder::new(
             ObjectStoreUrl::parse(url).unwrap(),
@@ -210,22 +225,30 @@ fn listed_reads_overlap_remote_reads_in_twice_the_streams() {
         .build()
     };
     let read = streams("s3://test", 4);
-    // Eight files of 64 MiB: four more streams hold one each.
+    // Eight files of 64 MiB: the four added streams may hold one each.
     let listed = Some((8, 512 << 20));
     let mut remaining = 512 << 20;
     assert_eq!(
         remote_read_streams(&read, listed, 4, &mut remaining),
-        Some(8)
+        Some((4, 256 << 20))
     );
     assert_eq!(remaining, 256 << 20);
-    // Too little memory left for them.
+    // Less room than that: what is left, which the files' columns read may fit.
+    let mut remaining = 100 << 20;
     assert_eq!(
-        remote_read_streams(&read, listed, 4, &mut (255 << 20)),
-        None
+        remote_read_streams(&read, listed, 4, &mut remaining),
+        Some((4, 100 << 20))
     );
-    // Fewer files than two per stream, or too few bytes per stream.
+    assert_eq!(remaining, 0);
+    assert_eq!(remote_read_streams(&read, listed, 4, &mut 0), None);
+    // Five large files: one more than the streams, for an added stream to take.
     assert_eq!(
-        remote_read_streams(&read, Some((7, 512 << 20)), 4, &mut (1 << 30)),
+        remote_read_streams(&read, Some((5, 5 << 30)), 4, &mut (8 << 30)),
+        Some((4, 4 << 30))
+    );
+    // No more files than streams, or too few bytes per stream.
+    assert_eq!(
+        remote_read_streams(&read, Some((4, 512 << 20)), 4, &mut (1 << 30)),
         None
     );
     assert_eq!(
