@@ -9,10 +9,12 @@
 //!
 //! `PEER_BENCH_*` variables change its shape: `BYTES` per read, `READS`, `CONCURRENCY` (reads in
 //! flight), `CONNECTIONS` (to the owner, 8 by default as in a worker), `BURN` (burner threads per
-//! side), `MESH_THREADS`, `IO_THREADS`, and `OWNER_CPUS` and `READER_CPUS` (as `first-last`). How the threads are scheduled: `SLICE_US`, a time slice the
-//! mesh and I/O threads ask for (EEVDF, Linux 6.12 on); `NICE`, the mesh and I/O threads' nice
-//! value (below 0 takes `CAP_SYS_NICE`); `BURN_NICE`, the burners' nice value; and `BURN_IDLE=1`
-//! or `BURN_BATCH=1`, the burners under `SCHED_IDLE` or `SCHED_BATCH`.
+//! side), `MESH_THREADS`, `IO_THREADS`, `SERVING_THREADS` (the owner's, which serve reads; 4 as
+//! in a worker, 0 to serve on its I/O threads), and `OWNER_CPUS` and `READER_CPUS` (as
+//! `first-last`). How the threads are scheduled: `SLICE_US`, a time slice the mesh, I/O and
+//! serving threads ask for (EEVDF, Linux 6.12 on); `NICE`, their nice value (below 0 takes
+//! `CAP_SYS_NICE`); `BURN_NICE`, the burners' nice value; and `BURN_IDLE=1` or `BURN_BATCH=1`, the
+//! burners under `SCHED_IDLE` or `SCHED_BATCH`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -226,6 +228,8 @@ fn peer_read_bench() {
 
     let owner_mesh = runtime("owner-mesh", mesh_threads, &owner_cpus);
     let owner_io = runtime("owner-io", io_threads, &owner_cpus);
+    let serving_threads = env("SERVING_THREADS", 4);
+    let owner_serving = runtime("owner-serve", serving_threads, &owner_cpus);
     let reader_mesh = runtime("reader-mesh", mesh_threads, &reader_cpus);
     let reader_io = runtime("reader-io", io_threads, &reader_cpus);
 
@@ -245,6 +249,9 @@ fn peer_read_bench() {
         };
         let cache =
             Arc::new(BlockCache::try_new(&config, None, owner_io.handle().clone()).unwrap());
+        if serving_threads > 0 {
+            cache.serve_peers_on(owner_serving.handle().clone());
+        }
         let url = url::Url::parse("memory://bucket").unwrap();
         let store = cache.serve(Arc::clone(&objects) as Arc<dyn ObjectStore>, &url);
         let listener = bind_listener("127.0.0.1:0".parse().unwrap(), owner_mesh.handle())
