@@ -9,5 +9,6 @@ pub mod lakehouse;
 pub mod manager;
 pub mod provider;
 pub mod publication;
+pub mod table_state;
 pub mod temp_view;
 pub mod utils;

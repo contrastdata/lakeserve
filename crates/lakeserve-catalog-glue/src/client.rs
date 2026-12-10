@@ -71,7 +71,7 @@ impl GlueError {
             || matches!(self, Self::Response(_) | Self::Service { status: 408, .. })
     }
 
-    fn retryable(&self) -> bool {
+    pub(crate) fn retryable(&self) -> bool {
         self.ambiguous_transient()
             || matches!(
                 self.kind(),

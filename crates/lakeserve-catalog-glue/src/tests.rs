@@ -8,6 +8,7 @@ use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::provider::{
     AlterTableOptions, CatalogProvider, DropDatabaseOptions, Namespace,
 };
+use lakeserve_catalog::table_state::TableStateOptions;
 use lakeserve_common_datafusion::catalog::{PublishDeadline, TableKind};
 use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -71,12 +72,31 @@ fn table_files(dir: &tempfile::TempDir) -> (String, String, String) {
 }
 
 fn provider(server: &MockServer) -> GlueCatalogProvider {
-    provider_with_credentials(server, Arc::new(StaticCredentials))
+    provider_with(server, Arc::new(StaticCredentials), REVALIDATE)
 }
+
+/// Held table states are revalidated past this, as by default.
+const REVALIDATE: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn provider_with_credentials(
     server: &MockServer,
     credentials: Arc<dyn GlueCredentials>,
+) -> GlueCatalogProvider {
+    provider_with(server, credentials, REVALIDATE)
+}
+
+/// A provider whose held table states are revalidated past `revalidate`.
+fn provider_revalidating(
+    server: &MockServer,
+    revalidate: std::time::Duration,
+) -> GlueCatalogProvider {
+    provider_with(server, Arc::new(StaticCredentials), revalidate)
+}
+
+fn provider_with(
+    server: &MockServer,
+    credentials: Arc<dyn GlueCredentials>,
+    revalidate: std::time::Duration,
 ) -> GlueCatalogProvider {
     let client = GlueClient::new(
         GlueClientOptions {
@@ -93,7 +113,10 @@ fn provider_with_credentials(
         GlueCatalogOptions {
             warehouse: Some("s3://bucket/warehouse".to_string()),
             skip_archive: true,
-            table_revalidate: std::time::Duration::from_secs(10),
+            table_state: TableStateOptions {
+                revalidate_after: revalidate,
+                ..TableStateOptions::default()
+            },
             object_stores: Arc::new(
                 datafusion::execution::object_store::DefaultObjectStoreRegistry::new(),
             ),
@@ -1196,4 +1219,135 @@ async fn a_cascade_drop_forgets_the_tables_it_drops() {
     // The dropped table is not served from held state: Glue is asked again.
     provider.get_table(&db(), "t").await.unwrap();
     assert_eq!(requests(&server, "GetTable").await.len(), 2);
+}
+
+/// The name of the first column of `table` as `provider` reads it.
+async fn first_column(provider: &GlueCatalogProvider, table: &str) -> String {
+    let status = provider.get_table(&db(), table).await.unwrap();
+    let TableKind::Table { columns, .. } = status.kind else {
+        panic!("not a table");
+    };
+    columns[0].name.clone()
+}
+
+/// A table whose first metadata file has the column `Grp` and whose second has `Other`, and the
+/// URLs of both.
+fn renamed_files(dir: &tempfile::TempDir) -> (String, String) {
+    let (location, first, _) = table_files(dir);
+    let second = dir.path().join("t/metadata/00001-b.metadata.json");
+    std::fs::write(&second, metadata_json(&location, "Other")).unwrap();
+    (first, format!("file://{}", second.display()))
+}
+
+#[tokio::test]
+async fn held_state_past_revalidation_is_read_while_glue_is_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = renamed_files(&dir);
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // Another server committed meanwhile.
+    Mock::given(target("GetTable"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(glue_table(&second, "8"))
+                .set_delay(std::time::Duration::from_millis(200)),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider_revalidating(&server, std::time::Duration::ZERO);
+    assert_eq!(first_column(&provider, "t").await, "Grp");
+    // Held state is read at once, though Glue answers only later.
+    let started = std::time::Instant::now();
+    assert_eq!(first_column(&provider, "t").await, "Grp");
+    assert!(started.elapsed() < std::time::Duration::from_millis(150));
+    // Once Glue answered, the new state is read.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while first_column(&provider, "t").await != "Other" {
+        assert!(std::time::Instant::now() < deadline, "never revalidated");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_revalidation_from_before_a_refresh_keeps_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = renamed_files(&dir);
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // The revalidation's answer is slow and, by the time it comes, older than what follows.
+    Mock::given(target("GetTable"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(glue_table(&second, "8"))
+                .set_delay(std::time::Duration::from_millis(300)),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "9")))
+        .mount(&server)
+        .await;
+    let provider = provider_revalidating(&server, std::time::Duration::from_millis(50));
+    assert_eq!(first_column(&provider, "t").await, "Grp");
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    // Past the interval: the held state is read and a revalidation starts.
+    assert_eq!(first_column(&provider, "t").await, "Grp");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while requests(&server, "GetTable").await.len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "no revalidation");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    provider.refresh_table(&db(), "t").await.unwrap();
+    assert_eq!(first_column(&provider, "t").await, "Grp");
+    // The revalidation's answer came meanwhile and was not kept.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(first_column(&provider, "t").await, "Grp");
+    assert!(requests(&server, "GetTable").await.len() >= 3);
+}
+
+#[tokio::test]
+async fn an_unchanged_glue_version_keeps_the_held_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, _) = renamed_files(&dir);
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+        .mount(&server)
+        .await;
+    let provider = provider_revalidating(&server, std::time::Duration::ZERO);
+    let held = provider.held_table("db", "t", false).await.unwrap();
+    // A commit asks Glue, which answers the same version: the state held is current.
+    let current = provider.held_table("db", "t", true).await.unwrap();
+    assert!(Arc::ptr_eq(&held, &current));
+    assert_eq!(requests(&server, "GetTable").await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_table_created_again_with_the_same_glue_version_is_read_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = renamed_files(&dir);
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "0")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // Dropped and created again elsewhere: Glue numbers the new table's versions anew.
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&second, "0")))
+        .mount(&server)
+        .await;
+    let provider = provider_revalidating(&server, std::time::Duration::from_secs(10));
+    assert_eq!(first_column(&provider, "t").await, "Grp");
+    provider.held_table("db", "t", true).await.unwrap();
+    assert_eq!(first_column(&provider, "t").await, "Other");
 }

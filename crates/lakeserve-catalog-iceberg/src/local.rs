@@ -71,7 +71,8 @@ use crate::r#gen;
 use crate::metadata_files::TableMetadataFiles;
 use crate::provider::{IcebergRestCatalogProvider, planned_table_status, table_definition};
 use crate::table_state::{
-    FetchError, Fetched, TableKey, TableStateOptions, TableStates, TableStatuses,
+    FetchError, Fetched, TableKey, TableStateOptions, TableStates, TableStatuses, hold_commit,
+    table_states,
 };
 
 const VERSION_HINT: &str = "version-hint.text";
@@ -125,8 +126,7 @@ impl IcebergLocalCatalogProvider {
         Ok(Self {
             name,
             warehouse: warehouse_url(&warehouse)?,
-            table_states: TableStates::new(table_state)
-                .with_refresh_files(Some(Arc::clone(&files))),
+            table_states: table_states(table_state, Some(Arc::clone(&files))),
             files,
             table_statuses: TableStatuses::new(table_state.max_tables),
             table_defaults: vec![],
@@ -430,7 +430,7 @@ impl IcebergLocalCatalogProvider {
                 Arc::new(metadata),
                 file.json_bytes(),
             );
-            catalog.table_states.committed(&key, &location, &result.metadata, tag);
+            hold_commit(&catalog.table_states, &key, &location, &result.metadata, tag);
             Ok(result)
         })
         .await

@@ -81,10 +81,11 @@ While the catalog is unreachable, queries are served from held state until the 6
 refused with a retryable error. Background failures are logged.
 
 The server's own commits and DDL replace or drop the state at once, so a session reads its own
-writes. `REFRESH TABLE` drops it too. [Table state limits](configuration.md#table-state-limits)
-says how `glue` catalogs differ. A session can read older state on purpose with
-`lakeserve.max_staleness_secs` (see
-[reading older table state](performance-tuning.md#reading-older-table-state)).
+writes. `REFRESH TABLE` drops it too. `iceberg_rest`, `iceberg_local` and `glue` catalogs hold state
+the same way; a `glue` catalog revalidates with Glue's table version and the metadata file it points
+at, so an unchanged table costs one `GetTable` and no read of its metadata file. A session can read
+older state on purpose with `lakeserve.max_staleness_secs` (see [reading older table
+state](performance-tuning.md#reading-older-table-state)).
 
 ## Glue REST schema safety
 

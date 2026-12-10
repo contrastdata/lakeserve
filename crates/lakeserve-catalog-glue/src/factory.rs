@@ -1,12 +1,13 @@
 //! The `glue` catalog type of the server's configuration.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use lakeserve_catalog::error::{CatalogError, CatalogResult};
 use lakeserve_catalog::provider::{CatalogProvider, RuntimeAwareCatalogProvider};
 use lakeserve_common::config::CatalogType;
-use lakeserve_session::catalog::{CatalogFactoryContext, CatalogProviderFactory};
+use lakeserve_session::catalog::{
+    CatalogFactoryContext, CatalogProviderFactory, table_state_options,
+};
 
 use crate::client::{DefaultGlueCredentials, GlueClient, GlueClientOptions};
 use crate::provider::{GlueCatalogOptions, GlueCatalogProvider};
@@ -37,7 +38,7 @@ impl CatalogProviderFactory for GlueCatalogFactory {
         let options = GlueCatalogOptions {
             warehouse: warehouse.clone(),
             skip_archive: *skip_archive,
-            table_revalidate: Duration::from_secs(cache.table_revalidate_secs),
+            table_state: table_state_options(cache),
             object_stores: Arc::clone(&context.object_stores),
             metadata_cache: Arc::clone(&context.iceberg_cache),
         };
