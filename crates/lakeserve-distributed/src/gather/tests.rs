@@ -79,6 +79,7 @@ async fn connected_task_stream() -> (TaskStream, StreamSender, Mux) {
             worker: "test".into(),
             running: None,
             attempt: 1,
+            instances: vec![],
             receiver: Some(receiver),
             decoder: BatchDecoder::new(schema),
             emitted: false,

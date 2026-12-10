@@ -20,7 +20,7 @@ use crate::error::{MeshError, MeshResult};
 use crate::frame::{Frame, FrameKind};
 use crate::proto::{EndedGrant, Heartbeat, Register, Registered, WorkerRouting};
 use crate::runtime::on_runtime;
-use crate::stream::{ControlFrame, Mux};
+use crate::stream::{ControlFrame, Mux, StreamSender};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// Rides out a node whose threads query operators hold for seconds; a dead worker is noticed at
@@ -102,12 +102,18 @@ impl Registry {
 /// the frame, and the id of the worker that sent it.
 pub type ReportSink = Arc<dyn Fn(&str, Frame) + Send + Sync>;
 
+/// What the coordinator does with the requests workers send it on a stream they open, such as a
+/// request for more files of a scan: the frame, the stream to answer on, and the id of the
+/// worker that sent it. The sink must not block; it answers from a task of its own.
+pub type RequestSink = Arc<dyn Fn(&str, Frame, StreamSender) + Send + Sync>;
+
 /// The coordinator's side of the mesh.
 #[derive(Clone)]
 pub struct Coordinator {
     registry: Arc<Mutex<Registry>>,
     membership: watch::Sender<Membership>,
     reports: Arc<Mutex<Option<ReportSink>>>,
+    requests: Arc<Mutex<Option<RequestSink>>>,
 }
 
 impl Coordinator {
@@ -132,6 +138,7 @@ impl Coordinator {
             })),
             membership: watch::channel(Membership::default()).0,
             reports: Arc::default(),
+            requests: Arc::default(),
         };
         let this = coordinator.clone();
         let serve = move |connection: MeshResult<Connection>, peer: SocketAddr| {
@@ -153,6 +160,15 @@ impl Coordinator {
     pub fn on_reports(&self, sink: ReportSink) {
         if let Ok(mut reports) = self.reports.lock() {
             *reports = Some(sink);
+        }
+    }
+
+    /// Hands the requests workers send on streams they open, frames of kind
+    /// [`FrameKind::WorkRequest`], to `sink`; without one, their streams are dropped, which the
+    /// workers read as the coordinator lost.
+    pub fn on_requests(&self, sink: RequestSink) {
+        if let Ok(mut requests) = self.requests.lock() {
+            *requests = Some(sink);
         }
     }
 
@@ -278,6 +294,15 @@ impl Coordinator {
                     let sink = self.reports.lock().ok().and_then(|sink| sink.clone());
                     if let Some(sink) = sink {
                         sink(&id, frame.frame);
+                    }
+                }
+                Ok(Some(ControlFrame {
+                    frame,
+                    stream: Some(stream),
+                })) if frame.kind == FrameKind::WorkRequest => {
+                    let sink = self.requests.lock().ok().and_then(|sink| sink.clone());
+                    if let Some(sink) = sink {
+                        sink(&id, frame, stream);
                     }
                 }
                 Ok(Some(frame)) => {

@@ -232,6 +232,18 @@ default) evaluates a join's build side first to prune the probe side.
 |---|---|---|---|---|
 | `lakeserve_join_pruning_queries_total` | counter | | Queries that evaluated a join's build side first. | Experimental |
 | `lakeserve_join_pruning_joins_selected_total` | counter | | Joins whose build sides were evaluated first. | Experimental |
+| `lakeserve_steered_scans_total` | counter | | Scans planned so that their pieces move between the workers that run them (`lakeserve.distributed.dynamic_scans`). | Experimental |
+| `lakeserve_steered_requests_total` | counter | | Requests for more pieces that this process's workers sent. | Experimental |
+| `lakeserve_steered_reports_total` | counter | | Progress this process's workers told their coordinators unasked: once a queue's rate is measured, after it is given pieces, and when it would end later than it last told. | Experimental |
+| `lakeserve_steered_granted_pieces_total` | counter | | Pieces the coordinator granted to workers that asked. | Experimental |
+| `lakeserve_steered_home_pieces_total` | counter | | Of those, pieces it held back for the worker that asked. | Experimental |
+| `lakeserve_steered_remote_pieces_total` | counter | | Of those, pieces it held back for another worker. | Experimental |
+| `lakeserve_steered_stolen_pieces_total` | counter | | Of those, pieces another worker gave up from its queue. | Experimental |
+| `lakeserve_steered_moved_bytes_total` | counter | | Bytes of granted pieces read by a worker other than their own. | Experimental |
+| `lakeserve_steered_releases_total` | counter | | Asks to a worker to give up unstarted pieces. | Experimental |
+| `lakeserve_steered_releases_empty_total` | counter | | Of those, asks answered with none. | Experimental |
+| `lakeserve_steered_releases_skipped_total` | counter | | Asks the coordinator did not send, as by what the workers last reported no move could save more than it costs. | Experimental |
+| `lakeserve_steered_released_pieces_total` | counter | | Pieces this process's workers gave up. | Experimental |
 | `lakeserve_repeated_parts_evaluated_total` | counter | | Parts that a query computes more than once, evaluated once first on a cluster (`lakeserve.distributed.repeated_parts`). | Experimental |
 | `lakeserve_repeated_parts_copies_replaced_total` | counter | | Copies of those parts that read the evaluated rows in place of running. | Experimental |
 | `lakeserve_repeated_parts_bytes_total` | counter | | Bytes of the rows of repeated parts evaluated first. | Experimental |

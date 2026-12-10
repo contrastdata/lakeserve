@@ -3200,19 +3200,20 @@ impl Connection {
         planning_bytes: usize,
         work: Option<PlanningWork>,
     ) -> Result<Option<Running>, PgError> {
-        let server = Arc::clone(&self.shared.server);
         let stream = guard
-            .run(server.plan_work(planning_bytes, work.as_ref(), async {
+            .run(async {
                 self.server()
-                    .execute_sql_responses(
+                    .execute_sql_responses_with_work(
                         self.session_id.clone(),
                         self.user.clone(),
                         spark_sql.to_string(),
                         guard.deadline,
+                        planning_bytes,
+                        work.as_ref(),
                     )
                     .await
                     .map_err(|status| from_status(&status))
-            }))
+            })
             .await?;
         let mut rows = Rows::spark(stream);
         if !shape.returns_rows() {

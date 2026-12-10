@@ -158,6 +158,37 @@ config_namespace! {
         /// up the same ranges whatever the query. Stages that write, that fit one worker, or that
         /// split into few ranges are placed by cores alone.
         pub fanout_load_aware: bool, default = true
+        /// Whether the workers own the partitions of an exchange in proportion to their cores (or
+        /// their memory, where that is the smaller share), and with `fanout_load_aware` to their
+        /// shares of them, rather than equally: a worker of more cores runs more of the stage
+        /// that reads the exchange, and a worker that sheds split stages runs less of it. Every
+        /// worker owns at least one partition; stages that write own them equally.
+        pub weighted_shuffle_ownership: bool, default = true
+        /// Whether the ranges of a stage's split scans that no worker started move between the
+        /// workers while the stage runs: each worker starts with the ranges placement gives it,
+        /// less a tail of its smallest that the coordinator holds; a worker that runs low takes
+        /// more from the tail, and once the tail is empty, unstarted ranges of the worker that
+        /// would finish last, when it would finish them sooner. Stages that write, that read in
+        /// order or by buckets, under a row limit, or whose scans are too small to gain keep
+        /// their placement.
+        pub dynamic_scans: bool, default = true
+        /// The share of each worker's ranges of a steered scan, by bytes, that the coordinator
+        /// holds back as their tail, its smallest ranges; a worker always starts with at least
+        /// two ranges per stream.
+        pub dynamic_scans_tail: f64, default = 0.25
+        /// The fewest bytes of a split scan per worker for its ranges to move: smaller scans end
+        /// in less time than moving ranges takes.
+        pub dynamic_scans_min_bytes: u64, default = 64 << 20
+        /// The fixed cost, in microseconds, of a range read by a worker other than the one that
+        /// caches it, which moving it must repay: the object store's first bytes for its footer
+        /// and column chunks, a few round trips.
+        pub dynamic_scans_cold_us: u64, default = 100_000
+        /// How much slower, in percent, a range reads on a worker other than the one that caches
+        /// it, which moving it must repay: queries read about one and a half times slower from
+        /// the object store than from the cache as a whole, their scans slower still.
+        pub dynamic_scans_cold_percent: u64, default = 200
+        /// What a stream is taken to read per second, in bytes, until it measures what it does.
+        pub dynamic_scans_prior_rate: u64, default = 128 << 20
         /// How far over its share of a stage's split bytes a worker may be given the ranges that
         /// it caches before ranges go to the next worker of their ranking, at least 1. Higher
         /// keeps more ranges with the worker that caches them; lower balances the workers more

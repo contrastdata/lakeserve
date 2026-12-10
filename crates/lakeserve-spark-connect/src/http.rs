@@ -590,10 +590,13 @@ async fn run_sql_with_work(
 ) -> Result<Table, Status> {
     let planning_bytes = request_bytes.max(sql.len());
     let mut responses = server
-        .plan_work(
+        .execute_sql_with_work(
+            session.to_string(),
+            USER_ID.to_string(),
+            sql,
+            deadline,
             planning_bytes,
             work.as_ref(),
-            server.execute_sql(session.to_string(), USER_ID.to_string(), sql, deadline),
         )
         .await?;
     let mut table = Table::default();

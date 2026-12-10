@@ -344,7 +344,7 @@ impl PhysicalExpr for BloomProbe {
                     &mut partition_ids,
                 )?;
                 key_hashes(&self.keys, batch, &mut hashes)?;
-                contains_by_owner(owners, &partition_ids, &hashes)
+                contains_by_owner(owners, self.filter.owner_of(), &partition_ids, &hashes)
             }
         };
         self.kept.record(batch.num_rows(), keep.count_set_bits());

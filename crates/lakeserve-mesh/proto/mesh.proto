@@ -153,6 +153,8 @@ message StartTask {
   // The ranges of data files that the task's scans read and another worker owns, with their
   // owners: the worker reads the blocks of each range it does not hold from its owner's cache.
   repeated OwnedRange owned_ranges = 18;
+  // The scans of the task's own stage whose files move between workers as they run.
+  repeated SteeredScan steered = 19;
 }
 
 // Bytes `start..end` of a data file, which the worker `owner` of the task's `peers` caches.
@@ -385,6 +387,10 @@ message RuntimeFilterBuild {
   // join's `key_summary_min_gaps`: the values the narrowest page of the probe side's scans
   // spans. None (or 0) for none.
   repeated uint64 summary_min_gaps = 11;
+  // How many times an equal share of the exchanges' partitions this worker owns, which bounds
+  // its part's keys as it does `max_keys`: workers own partitions by their cores and load. 0 for
+  // an equal share.
+  double share = 12;
 }
 
 // A runtime filter the producers of `exchange` apply once the parts of all its `owners` have
@@ -412,6 +418,9 @@ message RuntimeFilterUse {
   // rows they have yet to read: one that carries summaries of its keys, or that no writer
   // applies. A filter the producer waits for none of is always applied as it arrives.
   bool apply_late = 9;
+  // The owner of each partition of `exchange`, by partition, whose part holds the keys of the
+  // partition's rows; none for partition `p` owned by owner `p % owners`.
+  repeated uint32 partition_owners = 10;
 }
 
 // One owner's part of a runtime filter: a Bloom filter of the build keys it read.
@@ -451,6 +460,8 @@ message ShuffleStage {
   repeated bytes routing_builds = 6;
   // As StartTask.observe, for this stage.
   bool observe = 7;
+  // As StartTask.steered, for this stage.
+  repeated SteeredScan steered = 8;
 }
 
 message ShuffleInput {
@@ -545,4 +556,134 @@ message ShuffleRead {
   uint32 exchange = 3;
   uint32 partition = 4;
   uint32 partition_count = 5;
+}
+
+// A scan of a task's stage whose unstarted files move between the workers that run the stage
+// while they run it: the worker asks the coordinator for more when its queue runs low, and gives
+// files to another worker when the coordinator relays that worker's request.
+message SteeredScan {
+  // The scan's id in its query, which the requests about it name; the files of the scan in the
+  // task's plan are marked with it (lakeserve.plan.SteeredScanTag).
+  uint32 scan = 1;
+  // The task's index among the scan's tasks.
+  uint32 task = 2;
+  // Which run of the task this is: 0, then 1 for a run on another worker after its worker was
+  // lost, which reads what the first run was left with.
+  uint32 instance = 3;
+  // For a rerun: the ranges of the plan's files that the first run gave to other workers, which
+  // the rerun does not read, and the files given to the first run, which it reads.
+  repeated ReleasedRange removed = 4;
+  WorkGrant added = 5;
+}
+
+// What a worker's queue of a steered scan holds and how fast it goes, for the coordinator and
+// the workers it relays to. Times are in microseconds.
+message ScanProgress {
+  // The streams that read the queue, and those waiting for a file.
+  uint32 streams = 1;
+  uint32 waiting = 2;
+  // The files queued and their bytes.
+  uint32 queued = 3;
+  uint64 queued_bytes = 4;
+  // The bytes the streams took, and the bytes of the files they read now.
+  uint64 taken_bytes = 5;
+  uint64 inflight_bytes = 6;
+  // The bytes per second one stream reads, as measured; 0 if not yet known.
+  uint64 rate = 7;
+  // When each stream is free of the file it reads, from now.
+  repeated uint64 free_in = 8;
+  // When the queue would be done, from now, at the measured rate.
+  uint64 finish_in = 9;
+  // The cost of a file read here away from the worker whose cache holds it: a fixed cost, and a
+  // slowdown in thousandths, as measured, or 0 if not yet known.
+  uint64 cold_cost = 10;
+  uint32 cold_slowdown = 11;
+  // Whether `rate` is measured: the streams finished a piece and ran long enough to tell.
+  bool measured = 12;
+  // When each stream is free of the piece it reads now, from now (`free_in` adds the queue).
+  repeated uint64 inflight_free_in = 13;
+  // The bytes of each queued piece, in the order the streams take them; empty when more than a
+  // few hundred are queued. With these the coordinator decides as the worker would whether it
+  // gives any up, and asks it only if so.
+  repeated uint64 queued_pieces = 14;
+  // Counts the queue's reports from 1: of two that cross on the way, the coordinator keeps the
+  // later. 0 if not counted.
+  uint64 sequence = 15;
+}
+
+// Asks the coordinator for more files of a steered scan, on a stream it answers with one
+// WorkGrant.
+message WorkRequest {
+  string query_id = 1;
+  uint32 scan = 2;
+  uint32 task = 3;
+  uint32 instance = 4;
+  ScanProgress progress = 5;
+  // The task's scan ended without reading what its queue held, as when its rows are no longer
+  // needed: it takes no more, and what it holds counts as read. No answer is read.
+  bool ended = 6;
+  // The task's streams took all it held, after it was told that no more come: it holds none
+  // that could move. No answer is read.
+  bool drained = 7;
+  // Only tells the coordinator the task's progress: its rate was just measured, it was given
+  // pieces, or its queue would end later than it last told. The coordinator decides from the
+  // latest progress whether to ask the task to give up pieces. No answer is read.
+  bool report = 8;
+}
+
+// Files for a steered scan, or the end of them.
+message WorkGrant {
+  // The files, a datafusion.FileGroup.
+  bytes files = 1;
+  // The position deletes of those files, an IcebergPositionDeletes, positional over them.
+  bytes position_deletes = 2;
+  // The table versions of the files, for what the scan observes.
+  repeated FileTable file_tables = 3;
+  // No more files will come: the scan ends once it has read what it holds.
+  bool done = 4;
+  // With neither files nor `done`: none can be given now, and the worker asks again after this
+  // many microseconds, or sooner if it runs out.
+  uint64 retry_after = 5;
+}
+
+// Asks a worker to give up files of a steered scan that no stream took, for another worker
+// whose state it carries, on a stream the worker answers with one WorkReleased.
+message WorkRelease {
+  string query_id = 1;
+  uint32 scan = 2;
+  uint32 task = 3;
+  uint32 instance = 4;
+  // The worker that would read them.
+  ScanProgress thief = 5;
+  // The time a file given takes to reach that worker, in microseconds.
+  uint64 latency = 6;
+  // How busy that worker's CPU was, as it last reported, in permille, from its CPU demand where
+  // known (at most 1000); unset if unknown. Work a move adds there is taken from other queries in
+  // proportion.
+  optional uint32 thief_busy_permille = 7;
+  // The median of the measured rates of the scan's tasks, as the coordinator last heard them;
+  // unset if it heard none. A thief's rate measured on its own pieces says little of how fast it
+  // would read the victim's, which may be larger or prune less: it counts for no more than its
+  // peers' or the victim's own.
+  optional uint64 peer_rate = 8;
+  // The CPU demand of the thief's worker and of the asked one, as they last reported (see
+  // WorkerRouting.cpu_demand_permille); unset if unknown. A stream gets the share of a CPU its
+  // demand leaves, so the asked worker's streams, slowed by demand beyond the thief's, would read
+  // its pieces on the thief that much faster.
+  optional uint32 thief_demand_permille = 9;
+  optional uint32 victim_demand_permille = 10;
+}
+
+// The files a worker gave up, as ranges of the pieces its task was given.
+message WorkReleased {
+  repeated ReleasedRange ranges = 1;
+  ScanProgress progress = 2;
+  // The task's queue is not on the worker: it ended, or has yet to start.
+  bool gone = 3;
+}
+
+message ReleasedRange {
+  string location = 1;
+  uint64 start = 2;
+  uint64 end = 3;
 }

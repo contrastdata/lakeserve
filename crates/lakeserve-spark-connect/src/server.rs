@@ -116,6 +116,7 @@ impl SparkConnectServer {
         work: Option<&Arc<Work>>,
         plan: F,
     ) -> F::Output {
+        let plan = Box::pin(plan);
         if bytes < crate::insert::SMALL_WORK || lakeserve_memory::current().is_some() {
             plan.await
         } else {
@@ -150,6 +151,22 @@ impl SparkConnectServer {
         sql: String,
         deadline: Option<Instant>,
     ) -> SparkResult<ExecutePlanResponseStream> {
+        let bytes = sql.len();
+        self.execute_sql_with_work(session_id, user_id, sql, deadline, bytes, None)
+            .await
+    }
+
+    /// Runs the SQL statement `sql` in a session, carrying `work` and `planning_bytes` into
+    /// planning without double-wrapping the planning gate.
+    pub(crate) async fn execute_sql_with_work(
+        &self,
+        session_id: String,
+        user_id: String,
+        sql: String,
+        deadline: Option<Instant>,
+        planning_bytes: usize,
+        work: Option<&Arc<Work>>,
+    ) -> SparkResult<ExecutePlanResponseStream> {
         let (ctx, metadata, execution) = self
             .start_execution(
                 self.session_manager
@@ -161,8 +178,13 @@ impl SparkConnectServer {
                 None,
             )
             .await?;
+        let planning_bytes = planning_bytes.max(sql.len());
         let stream = self
-            .plan_request(sql.len(), service::handle_execute_sql(&ctx, sql, metadata))
+            .plan_work(
+                planning_bytes,
+                work,
+                Box::pin(service::handle_execute_sql(&ctx, sql, metadata)),
+            )
             .await?;
         Ok(stream.with_execution(Some(execution)))
     }
@@ -178,7 +200,25 @@ impl SparkConnectServer {
         sql: String,
         deadline: Option<Instant>,
     ) -> Result<BoxStream<'static, Result<ExecutePlanResponse, Status>>, Status> {
-        let stream = self.execute_sql(session_id, user_id, sql, deadline).await?;
+        let bytes = sql.len();
+        self.execute_sql_responses_with_work(session_id, user_id, sql, deadline, bytes, None)
+            .await
+    }
+
+    /// Like [`Self::execute_sql_responses`], carrying a caller's per-request planning identity and
+    /// request byte count into planning.
+    pub async fn execute_sql_responses_with_work(
+        &self,
+        session_id: String,
+        user_id: String,
+        sql: String,
+        deadline: Option<Instant>,
+        planning_bytes: usize,
+        work: Option<&Arc<Work>>,
+    ) -> Result<BoxStream<'static, Result<ExecutePlanResponse, Status>>, Status> {
+        let stream = self
+            .execute_sql_with_work(session_id, user_id, sql, deadline, planning_bytes, work)
+            .await?;
         Ok(Box::pin(stream))
     }
 
@@ -196,7 +236,7 @@ impl SparkConnectServer {
             .await
             .map_err(SparkError::from)?;
         Ok(self
-            .plan_request(sql.len(), service::analyze_sql_schema(&ctx, sql))
+            .plan_request(sql.len(), Box::pin(service::analyze_sql_schema(&ctx, sql)))
             .await?)
     }
 

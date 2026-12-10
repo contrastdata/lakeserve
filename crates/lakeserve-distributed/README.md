@@ -21,6 +21,9 @@ Visit in this order.
 - `planner/portability.rs`: one `Entry` per physical operator, read by the qualify checks.
 - `planner/split.rs`, `planner/placement.rs`: file byte ranges placed by rendezvous hashing.
 - `planner/stages.rs`: `leaf_gather` and `intermediate_gather` build each worker's `StageTask`.
+- `steer/`: steered scans, whose pieces move between a stage's workers as it runs. `mod.rs`
+  explains the scheme; `model.rs` is the cost model, `broker.rs` the coordinator's ledger and
+  requests, `worker.rs` a worker's queue, and `planner/steering.rs` which scans are steered.
 - `gather.rs`: `GatherExec`, the coordinator's end of a stage, one partition per task.
 - `prepare.rs`: the ordered `Step`s every piece of a plan goes through, per `Role`.
 - `worker/`: the worker role. `mod.rs` serves frames, `task.rs` runs a task, `stage.rs` decodes.
@@ -69,6 +72,8 @@ Visit in this order.
    leaf stage (scans whose files are split between workers) or an intermediate stage (reading
    co-partitioned exchanges, whose inputs are planned as stages in turn).
 6. `leaf_gather` makes one task per worker, `Placement::Fixed` with fallback workers.
+   `steer_leaf` steers the scans that may be: it holds back a tail of each task's pieces in a
+   `ScanBroker`, which grants them, or pieces other workers give up, as workers ask for more.
    `intermediate_gather` makes one task per worker, which owns a share of the exchange
    partitions and carries the `ShuffleStage` producers it runs, plus runtime filter builds and
    uses. Each stage is encoded by `encode_stage` with `StageCodec`. A stage that does not encode
@@ -91,7 +96,9 @@ Visit in this order.
    `TaskContext` (`Worker::query`) and runs in `task::run_task`.
 3. `run_plan` starts a `ShuffleWriter` for each producer stage (`start_writer`), then
    `prepare_stage` decodes the task's own stage and applies the `prepare.rs` steps for its role.
-   `send_output` streams the result to the coordinator.
+   After them, `steer::install` gives each steered scan a queue its streams share, which asks
+   the coordinator for more as it runs low and gives unstarted pieces up when asked
+   (`WorkRequest` and `WorkRelease` frames). `send_output` streams the result to the coordinator.
 4. A `ShuffleReaderExec` opens one mesh stream per producer and partition. Writers outlive their
    task until the query ends.
 

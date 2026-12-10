@@ -83,6 +83,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Large SQL requests (64 KiB or more), including `INSERT ... VALUES`, now run parsing and
   planning under their own per-request CPU-slot identity (carried into execution) so noisy
   neighbours do not starve other large queries. Small requests still bypass the planning gate.
+- The first query that reads one table after a restart, or after the table changed, chose how to
+  read it by a race. A table of up to four data manifests has them read while the query resolves,
+  and the scan read its files as they are listed if those reads had not finished when planning
+  reached it, or planned them otherwise. It now always plans them, joining the reads in flight, so
+  the same query gets the same plan whenever it runs.
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on while it still read its build side, as when it ran out of memory or held more keys than the
   filter may, waited until the worker read its partitions to their end: they now learn it at once.
@@ -204,6 +209,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   unchanged. `lakeserve.optimizer.late_materialization_max_rows` (now 1000, was 100) caps the
   rows, and `lakeserve.optimizer.late_materialization_min_bytes` (16 MiB) the bytes a scan must
   save.
+- On a cluster, a worker that turns slow while a query runs no longer sets the end of its stages
+  alone. The file ranges of a stage's scans that no worker started move to workers that ran out
+  of their own (`lakeserve.distributed.dynamic_scans`, experimental, on by default), when the
+  slow worker's measured rate says the other would read them, cold, sooner than it would, net of
+  the work that adds to a busy cluster. And the partitions of an exchange are owned in proportion
+  to the workers' cores, memory and load when the stage starts
+  (`lakeserve.distributed.weighted_shuffle_ownership`). On clusters of four 16- and 8-vCPU
+  workers with a CPU hog switched on and off on one of them, long queries in concurrent mixes ran
+  13-26% faster on average; steady mixes and the TPC-H and ClickBench suites stayed within 2.4%,
+  and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A moved range is
+  read from the object store by a worker that does not cache it: under mixed concurrent load the
+  cluster read up to 8% more bytes from the store. Turn `dynamic_scans` off where store reads
+  cost more than tail latency.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
   their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
   `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only

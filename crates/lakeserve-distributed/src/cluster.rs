@@ -24,6 +24,7 @@ use crate::options::{OptionChanges, changed_options, default_entries};
 use crate::placements::Placements;
 use crate::reports::Reports;
 use crate::shedding::{Shares, Shedding};
+use crate::steer::Brokers;
 use crate::task_times::{Recent, TaskTimer, TaskTimes};
 
 /// The coordinator's handle on the cluster; cheap to clone.
@@ -61,6 +62,12 @@ struct State {
     reported_other_builds: AtomicU64,
     /// The grants of this coordinator's queries that went to workers, by grant.
     sent_grants: Mutex<BTreeMap<u64, SentGrant>>,
+    /// The steered scans of this coordinator's queries, whose workers ask it for pieces.
+    brokers: Arc<Brokers>,
+    /// The weights by which the workers own exchanges' partitions, for tests, in place of their
+    /// cores and shares.
+    #[cfg(test)]
+    owner_weights: Mutex<Option<Vec<f64>>>,
 }
 
 /// Where a grant of a query went.
@@ -117,6 +124,8 @@ impl Cluster {
                 _ => {}
             }));
         }
+        let brokers = Arc::new(Brokers::default());
+        coordinator.on_requests(brokers.sink());
         Self(Arc::new(State {
             membership: coordinator.membership(),
             coordinator,
@@ -134,7 +143,34 @@ impl Cluster {
             key_outcomes: KeyOutcomes::default(),
             reported_other_builds: AtomicU64::new(0),
             sent_grants: Mutex::default(),
+            brokers,
+            #[cfg(test)]
+            owner_weights: Mutex::default(),
         }))
+    }
+
+    /// Has the workers own exchanges' partitions by `weights`, in their order, for tests.
+    #[cfg(test)]
+    pub(crate) fn weigh_owners(&self, weights: Vec<f64>) {
+        *self
+            .0
+            .owner_weights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(weights);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_weights(&self) -> Option<Vec<f64>> {
+        self.0
+            .owner_weights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The steered scans of this coordinator's queries.
+    pub(crate) fn brokers(&self) -> &Arc<Brokers> {
+        &self.0.brokers
     }
 
     /// Where the cluster ran its queries.
@@ -244,6 +280,24 @@ impl Cluster {
             choices.clear();
         }
         choices.insert(key, memory);
+    }
+
+    /// `worker`'s CPU demand as it last reported: how busy its CPU was plus the tasks that
+    /// waited for one, per core, in thousandths (1000 is a CPU just saturated); `None` if it has
+    /// not reported lately, or its kernel does not count waits.
+    pub(crate) fn cpu_demand_permille(&self, worker: &str) -> Option<u32> {
+        let reports = self.0.coordinator.routing();
+        reports.get(worker)?.routing.cpu_demand_permille
+    }
+
+    /// The share of `worker`'s CPU that is taken, from 0 to 1, as it last reported: its CPU
+    /// demand up to a saturated CPU, or how busy it was where its kernel does not count waits;
+    /// `None` if it has not reported lately.
+    pub(crate) fn cpu_load(&self, worker: &str) -> Option<f64> {
+        let reports = self.0.coordinator.routing();
+        let routing = &reports.get(worker)?.routing;
+        let permille = routing.cpu_demand_permille.or(routing.cpu_busy_permille)?;
+        Some((f64::from(permille) / 1000.0).clamp(0.0, 1.0))
     }
 
     /// The share each worker takes of work placed on the workers now, from how busy their CPUs

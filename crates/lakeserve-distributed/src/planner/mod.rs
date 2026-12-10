@@ -18,6 +18,7 @@ mod runtime_filters;
 mod split;
 mod spread;
 mod stages;
+mod steering;
 mod write;
 #[cfg(test)]
 mod write_tests;
@@ -88,6 +89,7 @@ use self::write::writer_partitions;
 use crate::cluster::Cluster;
 use crate::fingerprint::build_fingerprint;
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
+use crate::ownership::{Ownership, capacities, weight};
 use crate::partitioned_union::PartitionedUnionExec;
 use crate::placements::Unplaced;
 use crate::query::Query;
@@ -514,6 +516,7 @@ pub(crate) fn distribute_summarizing(
         });
     let mut planner = StagePlanner::new(query, &workers, options);
     planner.summaries = summaries;
+    planner.config = Some(config);
     planner.estimates = Estimates::of_session(session);
     planner.reuse = fingerprints.as_deref();
     planner.build_session =
@@ -1019,6 +1022,9 @@ struct StagePlanner<'a> {
     shares: Option<Vec<f64>>,
     /// What placing split stages did since it was last taken: one cut's worth.
     fanout_stats: RefCell<FanoutStats>,
+    /// The session's options, by which a scan's streams share its files or not; scans are
+    /// steered only with them (see [`crate::steer`]).
+    config: Option<&'a ConfigOptions>,
 }
 
 /// A plan with its unions' branches exchanged, and that plan as cut.
@@ -1066,7 +1072,30 @@ impl<'a> StagePlanner<'a> {
             estimates: Estimates::unregistered(),
             shares,
             fanout_stats: RefCell::default(),
+            config: None,
         }
+    }
+
+    /// The owners of the partitions of an exchange of `partitions` that a stage reads: by the
+    /// workers' cores, memory and shares ([`crate::ownership`]), or equally for a stage that
+    /// `writes`, whose writers' files would otherwise differ in size.
+    pub(super) fn ownership(&self, partitions: usize, writes: bool) -> Ownership {
+        if writes || !self.options.weighted_shuffle_ownership {
+            return Ownership::round_robin(partitions, self.workers.len());
+        }
+        #[cfg(test)]
+        if let Some(weights) = self.query.cluster.owner_weights() {
+            return Ownership::weighted(partitions, &weights);
+        }
+        let weights: Vec<f64> = capacities(self.workers)
+            .into_iter()
+            .enumerate()
+            .map(|(index, capacity)| {
+                let share = self.shares.as_ref().and_then(|shares| shares.get(index));
+                weight(capacity, share.copied())
+            })
+            .collect();
+        Ownership::weighted(partitions, &weights)
     }
 
     /// What `cut` returns, with what placing the split stages of that cut did.

@@ -46,10 +46,76 @@ what they have no room for stays with its owner. Stages too small to shed a few 
 stages that write, are placed by cores. Single-worker queries go by counts of running work,
 which already hold Lakeserve's own work on a worker; with `lakeserve.distributed.single_load_aware`
 they count a shedding worker as its share of its cores only when its own process would not lead the
-median by a step, that is when something the counts do not see, as another program, keeps it busy. Placement never changes
-once a stage starts: load that arrives later is not seen. `lakeserve_fanout_placed_bytes_total` and
-`lakeserve_fanout_stages_total` show how often load moved ranges, and the coordinator logs each
-change of a worker's share.
+median by a step, that is when something the counts do not see, as another program, keeps it busy.
+`lakeserve_fanout_placed_bytes_total` and `lakeserve_fanout_stages_total` show how often load moved
+ranges, and the coordinator logs each change of a worker's share.
+
+## Moving work as a stage runs
+
+Placement sees the load when a stage starts. A worker that turns slow later, or that drew ranges
+that read slower than their bytes say, would still set the stage's end while the others idle. With
+`lakeserve.distributed.dynamic_scans`, the unstarted pieces of a stage's scans move between its
+workers as it runs (`lakeserve-distributed/src/steer/`):
+
+- Each worker gets its placed pieces in its plan, as before, but for a tail of its smallest ones
+  (`dynamic_scans_tail` of its bytes), which the coordinator holds. Its scan's streams share one
+  queue; once that holds no more than one piece per stream, or a stream waits, the worker asks
+  the coordinator for more, while its streams still read.
+- The coordinator gives the worker its own tail first. Otherwise it gives a piece of another
+  worker's tail if the asker would finish it, reading it cold, before that worker would, by more
+  than the work reading it cold adds (weighed as below). Only once the asker has nothing queued
+  does it ask the worker expected to end last to give up unstarted pieces. That worker decides,
+  with its queue and what its streams read: pieces move only if the asker, reached a round trip
+  later and reading them from the store, ends sooner with them than the giver would, net of the
+  work the move adds. A moved piece is read cold where the giver would read it warm: the
+  coordinator tells the asker the owners of the pieces it places, for it to read them from their
+  caches (`peer_cache_reads`), but not of those it moves, whose owner is mostly the busy giver,
+  so the asker reads them from the object store. What that adds on the asker is taken from its
+  other queries in the share its CPU is busy (its CPU demand as it last reported, up to a
+  saturated CPU). The giver's rate counts only once its streams finished a piece and ran 50 ms:
+  a scan that has not read yet, as one whose streams wait for another input, shows no slowness
+  and gives up nothing. The asker is taken to read the giver's
+  pieces no faster than the median of the scan's measured rates, or than the giver would without
+  the CPU demand it has beyond the asker's (a stream gets the share of a CPU that its demand
+  leaves), whichever is higher, as its own rate was measured on its own pieces, which may be
+  smaller or prune more. So a worker slowed by load, or by ranges slower than their bytes, gives
+  pieces up whatever the load, as the asker reads them in less time than it would; streams that
+  end a little apart, as in any balanced scan, keep theirs while the cluster is busy. A piece a
+  stream took stays.
+- The coordinator makes the same decision before it asks, on what the worker last reported of its
+  queue (the bytes of each piece queued and when each stream is free of its current one), as the
+  queue would stand now had it read on, allowing 10% for it to have read slower, and for half the
+  gain the worker requires: it asks only a worker that could give pieces up, and otherwise the
+  next. A worker tells its progress unasked once its rate is measured, after it is given pieces,
+  and whenever its queue would end more than 10% later than it last told, so the coordinator holds
+  to a report until it hears otherwise (for 500 ms at most).
+- A worker's request waits at the coordinator while pieces may still move to it. The coordinator
+  answers that none come once its tail is empty and every other worker of the scan holds none that
+  could move.
+
+Each piece is held by one worker or the coordinator at a time; the coordinator keeps the ledger, so
+a task rerun on another worker reads what its first run held. Scans are steered only when they read
+their files in any order, outside writes and bucket groups, in stages of several workers with at
+least `dynamic_scans_min_bytes` per worker and more pieces than streams. EXPLAIN shows `steered=` on
+the gathers of steered stages, and `lakeserve_steered_*` counts what moved. A steered scan has no
+fingerprint by its files: no worker keeps or reuses its rows. Moving pieces trades object store
+reads for time: a moved piece is read where no cache holds it, and both workers may then cache it.
+On the bench clusters under mixed concurrent load, the cluster read 10-35% more bytes from the
+store with steering on; scans that move nothing read the same.
+
+A stage above an exchange cannot move its partitions this way. An exchange streams: a partition
+ends only when every producer ends, and a producer stops feeding all partitions while one's queue
+is full, so no worker can take a partition after finishing another; every owner reads its
+partitions from the start. Moving them would need the exchange written to disk first. Instead,
+with `lakeserve.distributed.weighted_shuffle_ownership`, placement weighs each worker's partitions
+by its share of the cores, or of the memory where that is smaller, and by its shedding share
+(`fanout_load_aware`), when the stage starts
+(`lakeserve-distributed/src/ownership.rs`). Owners interleave over the partitions, so that equal
+weights own them round robin as before, and every worker owns at least one, so that each builds its
+part of a partitioned join's runtime filter. A filter's use carries the owner of each partition, by
+which producers check a row against its owner's part, and an owner of more partitions may hold
+proportionally more keys in its part. Stages that write own their partitions equally, so that their
+files are of even size. The scans under an exchange are steered like any other.
 
 ## Operator portability
 
