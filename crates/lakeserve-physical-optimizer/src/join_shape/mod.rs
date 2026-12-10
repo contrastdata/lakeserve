@@ -18,6 +18,9 @@ use datafusion::physical_plan::ExecutionPlan;
 mod agreement;
 mod clustering;
 mod grouping;
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod join_selection_tests;
 
 pub use agreement::{Disagreement, JoinShape, disagreements, join_shapes};
 pub(crate) use clustering::{GroupingSet, clusters_groups};

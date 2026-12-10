@@ -1,0 +1,20 @@
+ScalarSubqueryExec: subqueries=1
+  SortPreservingMergeExec: [#0@0 ASC]
+    ProjectionExec: expr=[#1@0 as #0, count(Int64(1))@1 as #2, sum(custsale.#3)@2 as #4]
+      SortExec: expr=[#1@0 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1], aggr=[count(Int64(1)), sum(custsale.#3)]
+          RepartitionExec: partitioning=Hash([#1@0], 64), input_partitions=64
+            AggregateExec: mode=Partial, gby=[#1@0 as #1], aggr=[count(Int64(1)), sum(custsale.#3)]
+              ProjectionExec: expr=[CAST(substr(#5@0, 1, 2) AS Utf8) as #1, #6@1 as #3]
+                HashJoinExec: mode=Partitioned, join_type=LeftAnti, on=[(#7@0, __distinct_key_0@0)], projection=[#5@1, #6@2], key_summaries=off
+                  RepartitionExec: partitioning=Hash([#7@0], 64), input_partitions=32
+                    DataSourceExec: projection=[c_custkey@0 as #7, c_phone@4 as #5, c_acctbal@5 as #6], file_type=parquet, predicate=substr(c_phone@4, 1, 2) IN (SET) ([13, 31, 23, 29, 30, 18, 17]) AND CAST(c_acctbal@5 AS Decimal128(19, 6)) > scalar_subquery(<pending>), pruning_predicate=c_acctbal_null_count@1 != row_count@2 AND CAST(c_acctbal_max@0 AS Decimal128(19, 6);N) > scalar_subquery(<pending>), required_guarantees=[]
+                  AggregateExec: mode=FinalPartitioned, gby=[__distinct_key_0@0 as __distinct_key_0], aggr=[]
+                    RepartitionExec: partitioning=Hash([__distinct_key_0@0], 64), input_partitions=64
+                      AggregateExec: mode=Partial, gby=[#8@0 as __distinct_key_0], aggr=[]
+                        DataSourceExec: projection=[o_custkey@1 as #8], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+  ProjectionExec: expr=[avg(customer.#9)@0 as #10]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(customer.#9)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(customer.#9)]
+          DataSourceExec: projection=[c_acctbal@5 as #9], file_type=parquet, predicate=c_acctbal@5 > 0.00 AND substr(c_phone@4, 1, 2) IN (SET) ([13, 31, 23, 29, 30, 18, 17]), pruning_predicate=c_acctbal_null_count@1 != row_count@2 AND c_acctbal_max@0 > 0.00, required_guarantees=[]

@@ -1,0 +1,21 @@
+ProjectionExec: expr=[count(DISTINCT ws1.#0)@0 as #1, sum(ws1.#2)@1 as #3, sum(ws1.#4)@2 as #5]
+  GlobalLimitExec: skip=0, fetch=100
+    AggregateExec: mode=Final, gby=[], aggr=[count(DISTINCT ws1.#0), sum(ws1.#2), sum(ws1.#4)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(DISTINCT ws1.#0), sum(ws1.#2), sum(ws1.#4)]
+          HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(#0@0, #6@0)], key_summaries=off
+            CoalescePartitionsExec
+              HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#0@1, #7@1)], filter=#8@0 != #9@1, projection=[#0@1, #2@2, #4@3], key_summaries=off
+                CoalescePartitionsExec
+                  ProjectionExec: expr=[ws_warehouse_sk@0 as #8, ws_order_number@1 as #0, ws_ext_ship_cost@2 as #2, ws_net_profit@3 as #4]
+                    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(ws_ship_addr_sk@0, ca_address_sk@0)], projection=[ws_warehouse_sk@1, ws_order_number@2, ws_ext_ship_cost@3, ws_net_profit@4], key_summaries=off
+                      RepartitionExec: partitioning=Hash([ws_ship_addr_sk@0], 64), input_partitions=64
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(web_site_sk@0, ws_web_site_sk@1)], projection=[ws_ship_addr_sk@1, ws_warehouse_sk@3, ws_order_number@4, ws_ext_ship_cost@5, ws_net_profit@6], key_summaries=off
+                          DataSourceExec: projection=[web_site_sk], file_type=parquet, predicate=web_company_name@14 = pri, pruning_predicate=web_company_name_null_count@2 != row_count@3 AND web_company_name_min@0 <= pri AND pri <= web_company_name_max@1, required_guarantees=[web_company_name in (pri)]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_ship_date_sk@0)], projection=[ws_ship_addr_sk@2, ws_web_site_sk@3, ws_warehouse_sk@4, ws_order_number@5, ws_ext_ship_cost@6, ws_net_profit@7], key_summary_min_gaps=[2]
+                            DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_date@2 >= 1999-05-01 AND d_date@2 <= 1999-06-30, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 1999-05-01 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 1999-06-30, required_guarantees=[]
+                            DataSourceExec: projection=[ws_ship_date_sk, ws_ship_addr_sk, ws_web_site_sk, ws_warehouse_sk, ws_order_number, ws_ext_ship_cost, ws_net_profit], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                      RepartitionExec: partitioning=Hash([ca_address_sk@0], 64), input_partitions=4
+                        DataSourceExec: projection=[ca_address_sk], file_type=parquet, predicate=ca_state@8 = TX AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= TX AND TX <= ca_state_max@1, required_guarantees=[ca_state in (TX)]
+                DataSourceExec: projection=[ws_warehouse_sk@15 as #9, ws_order_number@17 as #7], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+            DataSourceExec: projection=[wr_order_number@13 as #6], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

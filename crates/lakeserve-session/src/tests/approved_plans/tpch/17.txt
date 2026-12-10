@@ -1,0 +1,13 @@
+ProjectionExec: expr=[spark_decimal_divide(sum(lineitem.#0)@0, 7.0) as #1]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(lineitem.#0)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(lineitem.#0)]
+        FilterExec: CAST(#2@0 AS Decimal128(21, 7)) < 0.2 * __lakeserve_window_1@2, projection=[#0@1]
+          ProjectionExec: expr=[#2@1 as #2, #0@2 as #0, __lakeserve_window_1@3 as __lakeserve_window_1]
+            WindowAggExec: wdw=[__lakeserve_window_1: Ok(Field { name: "__lakeserve_window_1", data_type: Decimal128(19, 6), nullable: true }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+              SortExec: expr=[#3@0 ASC NULLS LAST], preserve_partitioning=[true]
+                RepartitionExec: partitioning=Hash([#3@0], 64), input_partitions=64
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@0, #3@0)], projection=[#3@1, #2@2, #0@3], key_summaries=off
+                    CoalescePartitionsExec
+                      DataSourceExec: projection=[p_partkey@0 as #4], file_type=parquet, predicate=p_brand@3 = Brand#5 AND p_container@6 = MED BOX, pruning_predicate=p_brand_null_count@2 != row_count@3 AND p_brand_min@0 <= Brand#5 AND Brand#5 <= p_brand_max@1 AND p_container_null_count@6 != row_count@3 AND p_container_min@4 <= MED BOX AND MED BOX <= p_container_max@5, required_guarantees=[p_brand in (Brand#5), p_container in (MED BOX)]
+                    DataSourceExec: projection=[l_partkey@1 as #3, l_quantity@4 as #2, l_extendedprice@5 as #0], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

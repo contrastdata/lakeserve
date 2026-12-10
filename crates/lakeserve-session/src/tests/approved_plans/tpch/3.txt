@@ -1,0 +1,14 @@
+SortPreservingMergeExec: [#0@1 DESC NULLS LAST, #1@2 ASC], fetch=10
+  ProjectionExec: expr=[#2@0 as #3, sum(lineitem.#4 * Int32(1) - lineitem.#5)@3 as #0, #6@1 as #1, #7@2 as #8]
+    SortExec: TopK(fetch=10), expr=[sum(lineitem.#4 * Int32(1) - lineitem.#5)@3 DESC NULLS LAST, #6@1 ASC], preserve_partitioning=[true]
+      AggregateExec: mode=SinglePartitioned, gby=[#2@2 as #2, #6@0 as #6, #7@1 as #7], aggr=[sum(lineitem.#4 * 1 - lineitem.#5) as sum(lineitem.#4 * Int32(1) - lineitem.#5)]
+        ProjectionExec: expr=[o_orderdate@0 as #6, o_shippriority@1 as #7, l_orderkey@2 as #2, l_extendedprice@3 as #4, l_discount@4 as #5]
+          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_orderkey@0, l_orderkey@0)], projection=[o_orderdate@1, o_shippriority@2, l_orderkey@3, l_extendedprice@4, l_discount@5], key_summaries=off
+            RepartitionExec: partitioning=Hash([o_orderkey@0], 64), input_partitions=64
+              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(c_custkey@0, o_custkey@1)], projection=[o_orderkey@1, o_orderdate@3, o_shippriority@4], key_summaries=off
+                RepartitionExec: partitioning=Hash([c_custkey@0], 64), input_partitions=32
+                  DataSourceExec: projection=[c_custkey], file_type=parquet, predicate=c_mktsegment@6 = BUILDING, pruning_predicate=c_mktsegment_null_count@2 != row_count@3 AND c_mktsegment_min@0 <= BUILDING AND BUILDING <= c_mktsegment_max@1, required_guarantees=[c_mktsegment in (BUILDING)]
+                RepartitionExec: partitioning=Hash([o_custkey@1], 64), input_partitions=64
+                  DataSourceExec: projection=[o_orderkey, o_custkey, o_orderdate, o_shippriority], file_type=parquet, predicate=o_orderdate@4 < 1995-03-15 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=o_orderdate_null_count@1 != row_count@2 AND o_orderdate_min@0 < 1995-03-15, required_guarantees=[]
+            RepartitionExec: partitioning=Hash([l_orderkey@0], 64), input_partitions=64
+              DataSourceExec: projection=[l_orderkey, l_extendedprice, l_discount], file_type=parquet, predicate=l_shipdate@10 > 1995-03-15 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=l_shipdate_null_count@1 != row_count@2 AND l_shipdate_max@0 > 1995-03-15, required_guarantees=[]

@@ -1,0 +1,21 @@
+ProjectionExec: expr=[sum(web_sales.#0)@0 as #1]
+  GlobalLimitExec: skip=0, fetch=100
+    AggregateExec: mode=Final, gby=[], aggr=[sum(web_sales.#0)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[sum(web_sales.#0)]
+          HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#2@1, #3@1)], filter=CAST(#0@0 AS Decimal128(14, 7)) > #4@1, projection=[#0@0], key_summaries=off
+            CoalescePartitionsExec
+              ProjectionExec: expr=[ws_ext_discount_amt@1 as #0, i_item_sk@0 as #2]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@1)], projection=[i_item_sk@1, ws_ext_discount_amt@3]
+                  DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_date@2 >= 1998-03-18 AND d_date@2 <= 1998-06-16, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 1998-03-18 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 1998-06-16, required_guarantees=[]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@1)], projection=[i_item_sk@0, ws_sold_date_sk@1, ws_ext_discount_amt@3], key_summaries=off
+                    CoalescePartitionsExec
+                      DataSourceExec: projection=[i_item_sk], file_type=parquet, predicate=i_manufact_id@13 = 269, pruning_predicate=i_manufact_id_null_count@2 != row_count@3 AND i_manufact_id_min@0 <= 269 AND 269 <= i_manufact_id_max@1, required_guarantees=[i_manufact_id in (269)]
+                    DataSourceExec: projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+            ProjectionExec: expr=[1.3 * avg(web_sales.#5)@1 as #4, #3@0 as #3]
+              AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3], aggr=[avg(#5) as avg(web_sales.#5)]
+                RepartitionExec: partitioning=Hash([#3@0], 64), input_partitions=64
+                  AggregateExec: mode=Partial, gby=[#3@0 as #3], aggr=[avg(#5) as avg(web_sales.#5)]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#6@0, #7@0)], projection=[#3@2, #5@3]
+                      DataSourceExec: projection=[d_date_sk@0 as #6], file_type=parquet, predicate=d_date@2 >= 1998-03-18 AND d_date@2 <= 1998-06-16, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 1998-03-18 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 1998-06-16, required_guarantees=[]
+                      DataSourceExec: projection=[ws_sold_date_sk@0 as #7, ws_item_sk@3 as #3, ws_ext_discount_amt@22 as #5], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

@@ -1,0 +1,53 @@
+ScalarSubqueryExec: subqueries=2
+  ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, CAST(#2@2 AS LargeUtf8) as #2]
+    SortPreservingMergeExec: [#0@0 ASC], fetch=100
+      ProjectionExec: expr=[#3@0 as #0, i_product_name@1 as #1, i_product_name@2 as #2]
+        SortExec: TopK(fetch=100), expr=[#3@0 ASC], preserve_partitioning=[true]
+          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@1, i_item_sk@0)], projection=[#3@0, i_product_name@2, i_product_name@4], key_summaries=off
+            CoalescePartitionsExec
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#5@0, i_item_sk@0)], projection=[#3@1, #4@2, i_product_name@4], key_summaries=off
+                CoalescePartitionsExec
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#3@1, #6@1)], projection=[#5@0, #3@1, #4@2]
+                    CoalescePartitionsExec
+                      ProjectionExec: expr=[#7@0 as #5, CAST(rank() ORDER BY [V1.#8 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #3]
+                        FilterExec: CAST(rank() ORDER BY [V1.#8 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) < 11
+                          RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=1, maintains_sort_order=true
+                            ProjectionExec: expr=[#7@0 as #7, rank() ORDER BY [V1.#8 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rank() ORDER BY [V1.#8 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                              BoundedWindowAggExec: wdw=[rank() ORDER BY [V1.#8 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() ORDER BY [V1.#8 ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                                SortPreservingMergeExec: [#8@1 ASC]
+                                  ProjectionExec: expr=[#9@0 as #7, avg(ss1.#10)@1 as #8]
+                                    SortExec: expr=[avg(ss1.#10)@1 ASC], preserve_partitioning=[true]
+                                      WindowGroupLimitExec: final, limit=10, ranked=rows, partition_by=[], order_by=[avg(ss1.#10)@1 ASC], probe=4096
+                                        FilterExec: CAST(avg(ss1.#10)@1 AS Decimal128(13, 7)) > 0.9 * scalar_subquery(<pending>)
+                                          AggregateExec: mode=FinalPartitioned, gby=[#9@0 as #9], aggr=[avg(ss1.#10)]
+                                            RepartitionExec: partitioning=Hash([#9@0], 64), input_partitions=64
+                                              AggregateExec: mode=Partial, gby=[#9@0 as #9], aggr=[avg(ss1.#10)]
+                                                DataSourceExec: projection=[ss_item_sk@2 as #9, ss_net_profit@22 as #10], file_type=parquet, predicate=ss_store_sk@7 = 50, pruning_predicate=ss_store_sk_null_count@2 != row_count@3 AND ss_store_sk_min@0 <= 50 AND 50 <= ss_store_sk_max@1, required_guarantees=[ss_store_sk in (50)]
+                    ProjectionExec: expr=[#11@0 as #4, CAST(rank() ORDER BY [V2.#12 DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #6]
+                      FilterExec: CAST(rank() ORDER BY [V2.#12 DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) < 11
+                        RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=1, maintains_sort_order=true
+                          ProjectionExec: expr=[#11@0 as #11, rank() ORDER BY [V2.#12 DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rank() ORDER BY [V2.#12 DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                            BoundedWindowAggExec: wdw=[rank() ORDER BY [V2.#12 DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() ORDER BY [V2.#12 DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                              SortPreservingMergeExec: [#12@1 DESC NULLS LAST]
+                                ProjectionExec: expr=[#13@0 as #11, avg(ss1.#14)@1 as #12]
+                                  SortExec: expr=[avg(ss1.#14)@1 DESC NULLS LAST], preserve_partitioning=[true]
+                                    WindowGroupLimitExec: final, limit=10, ranked=rows, partition_by=[], order_by=[avg(ss1.#14)@1 DESC NULLS LAST], probe=4096
+                                      FilterExec: CAST(avg(ss1.#14)@1 AS Decimal128(13, 7)) > 0.9 * scalar_subquery(<pending>)
+                                        AggregateExec: mode=FinalPartitioned, gby=[#13@0 as #13], aggr=[avg(ss1.#14)]
+                                          RepartitionExec: partitioning=Hash([#13@0], 64), input_partitions=64
+                                            AggregateExec: mode=Partial, gby=[#13@0 as #13], aggr=[avg(ss1.#14)]
+                                              DataSourceExec: projection=[ss_item_sk@2 as #13, ss_net_profit@22 as #14], file_type=parquet, predicate=ss_store_sk@7 = 50, pruning_predicate=ss_store_sk_null_count@2 != row_count@3 AND ss_store_sk_min@0 <= 50 AND 50 <= ss_store_sk_max@1, required_guarantees=[ss_store_sk in (50)]
+                RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=3
+                  DataSourceExec: projection=[i_item_sk, i_product_name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+            RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=3
+              DataSourceExec: projection=[i_item_sk, i_product_name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+  ProjectionExec: expr=[avg(store_sales.#15)@1 as #16]
+    AggregateExec: mode=FinalPartitioned, gby=[#17@0 as #17], aggr=[avg(store_sales.#15)]
+      RepartitionExec: partitioning=Hash([#17@0], 64), input_partitions=64
+        AggregateExec: mode=Partial, gby=[#17@0 as #17], aggr=[avg(store_sales.#15)]
+          DataSourceExec: projection=[ss_store_sk@7 as #17, ss_net_profit@22 as #15], file_type=parquet, predicate=ss_store_sk@7 = 50 AND ss_hdemo_sk@5 IS NULL, pruning_predicate=ss_store_sk_null_count@2 != row_count@3 AND ss_store_sk_min@0 <= 50 AND 50 <= ss_store_sk_max@1 AND ss_hdemo_sk_null_count@4 > 0, required_guarantees=[ss_store_sk in (50)]
+  ProjectionExec: expr=[avg(store_sales.#18)@1 as #19]
+    AggregateExec: mode=FinalPartitioned, gby=[#20@0 as #20], aggr=[avg(store_sales.#18)]
+      RepartitionExec: partitioning=Hash([#20@0], 64), input_partitions=64
+        AggregateExec: mode=Partial, gby=[#20@0 as #20], aggr=[avg(store_sales.#18)]
+          DataSourceExec: projection=[ss_store_sk@7 as #20, ss_net_profit@22 as #18], file_type=parquet, predicate=ss_store_sk@7 = 50 AND ss_hdemo_sk@5 IS NULL, pruning_predicate=ss_store_sk_null_count@2 != row_count@3 AND ss_store_sk_min@0 <= 50 AND 50 <= ss_store_sk_max@1 AND ss_hdemo_sk_null_count@4 > 0, required_guarantees=[ss_store_sk in (50)]

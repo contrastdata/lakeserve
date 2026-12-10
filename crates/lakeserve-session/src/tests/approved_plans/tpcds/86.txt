@@ -1,0 +1,20 @@
+ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, CAST(#2@2 AS LargeUtf8) as #2, #3@3 as #3, #4@4 as #4]
+  SortPreservingMergeExec: [#3@3 DESC NULLS LAST, CASE WHEN #3@3 = 0 THEN #1@1 END ASC, #4@4 ASC], fetch=100
+    SortExec: TopK(fetch=100), expr=[#3@3 DESC NULLS LAST, CASE WHEN #3@3 = 0 THEN #1@1 END ASC, #4@4 ASC], preserve_partitioning=[true]
+      ProjectionExec: expr=[sum(web_sales.#5)@4 as #0, #6@1 as #1, #7@2 as #2, checked_add(CAST(__grouping_id@3 & 2 >> 1 AS Int8), CAST(__grouping_id@3 & 1 AS Int8)) as #3, CAST(rank() PARTITION BY [checked_add(__grouping_id & UInt8(2) >> UInt8(1),__grouping_id & UInt8(1)), CASE WHEN __grouping_id & UInt8(1) = Int32(0) THEN item.#6 END] ORDER BY [sum(web_sales.#5) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 AS Int32) as #4]
+        BoundedWindowAggExec: wdw=[rank() PARTITION BY [checked_add(__grouping_id & UInt8(2) >> UInt8(1),__grouping_id & UInt8(1)), CASE WHEN __grouping_id & UInt8(1) = Int32(0) THEN item.#6 END] ORDER BY [sum(web_sales.#5) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [checked_add(__grouping_id & UInt8(2) >> UInt8(1),__grouping_id & UInt8(1)), CASE WHEN __grouping_id & UInt8(1) = Int32(0) THEN item.#6 END] ORDER BY [sum(web_sales.#5) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+          SortExec: expr=[checked_add(CAST(__grouping_id@3 & 2 >> 1 AS Int8), __common_expr_1@0) ASC NULLS LAST, CASE WHEN __common_expr_1@0 = 0 THEN #6@1 END ASC NULLS LAST, sum(web_sales.#5)@4 DESC NULLS LAST], preserve_partitioning=[true]
+            RepartitionExec: partitioning=Hash([checked_add(CAST(__grouping_id@3 & 2 >> 1 AS Int8), __common_expr_1@0), CASE WHEN __common_expr_1@0 = 0 THEN #6@1 END], 64), input_partitions=64
+              ProjectionExec: expr=[CAST(__grouping_id@0 & 1 AS Int8) as __common_expr_1, #6@1 as #6, #7@2 as #7, __grouping_id@0 as __grouping_id, sum(web_sales.#5)@3 as sum(web_sales.#5)]
+                FilterExec: __group_input_rows@4 > 0, projection=[__grouping_id@2, #6@0, #7@1, sum(web_sales.#5)@3]
+                  AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6, #7@1 as #7, __grouping_id@2 as __grouping_id], aggr=[sum(web_sales.#5), count(1) as __group_input_rows]
+                    RepartitionExec: partitioning=Hash([#6@0, #7@1, __grouping_id@2], 64), input_partitions=64
+                      AggregateExec: mode=Partial, gby=[(NULL as #6, NULL as #7), (#6@2 as #6, NULL as #7), (#6@2 as #6, #7@1 as #7)], aggr=[sum(web_sales.#5), count(1) as __group_input_rows]
+                        ProjectionExec: expr=[ws_net_paid@2 as #5, i_class@0 as #7, i_category@1 as #6]
+                          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@0)], projection=[i_class@1, i_category@2, ws_net_paid@4], key_summaries=off
+                            RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
+                              DataSourceExec: projection=[i_item_sk, i_class, i_category], file_type=parquet
+                            RepartitionExec: partitioning=Hash([ws_item_sk@0], 64), input_partitions=64
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@0)], projection=[ws_item_sk@2, ws_net_paid@3]
+                                DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
+                                DataSourceExec: projection=[ws_sold_date_sk, ws_item_sk, ws_net_paid], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

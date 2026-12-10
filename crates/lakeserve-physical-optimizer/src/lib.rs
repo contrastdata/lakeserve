@@ -34,8 +34,8 @@ use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
 };
-use crate::join_reorder::{EarlySemiJoinReduction, JoinReorder};
-pub use crate::join_reorder::{JoinReorderOptions, reduce_join_groups};
+use crate::join_reorder::EarlySemiJoinReduction;
+pub use crate::join_reorder::{JoinEstimate, JoinReorder, JoinReorderOptions, reduce_join_groups};
 pub use crate::join_shape::{Disagreement, JoinShape, disagreements, join_shapes};
 use crate::narrow_partitioning::NarrowAggregatePartitioning;
 use crate::offset::OffsetSafeRequirements;

@@ -1,0 +1,33 @@
+ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, CAST(#2@2 AS LargeUtf8) as #2, #3@3 as #3, CAST(#4@4 AS LargeUtf8) as #4, CAST(#5@5 AS LargeUtf8) as #5, CAST(#6@6 AS LargeUtf8) as #6, CAST(#7@7 AS LargeUtf8) as #7]
+  SortPreservingMergeExec: [#0@0 DESC NULLS LAST, #2@2 ASC, #1@1 ASC, #3@3 ASC], fetch=100
+    SortExec: TopK(fetch=100), expr=[#0@0 DESC NULLS LAST, #2@2 ASC, #1@1 ASC, #3@3 ASC], preserve_partitioning=[true]
+      ProjectionExec: expr=[#8@0 as #0, #9@1 as #1, #10@2 as #2, #11@3 as #3, #12@4 as #4, #13@5 as #5, #14@6 as #6, #15@7 as #7]
+        HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#11@0, #16@1)], filter=#17@0 = #18@1, projection=[#8@5, #9@2, #10@8, #11@0, #12@1, #13@3, #14@4, #15@6], key_summary_min_gaps=[49550]
+          CoalescePartitionsExec
+            ProjectionExec: expr=[p_partkey@1 as #11, p_mfgr@2 as #12, s_name@4 as #9, s_address@5 as #13, s_phone@6 as #14, s_acctbal@7 as #8, s_comment@8 as #15, ps_supplycost@3 as #17, n_name@0 as #10]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@0, s_nationkey@5)], projection=[n_name@1, p_partkey@2, p_mfgr@3, ps_supplycost@4, s_name@5, s_address@6, s_phone@8, s_acctbal@9, s_comment@10], key_summaries=off
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(r_regionkey@0, n_regionkey@2)], projection=[n_nationkey@1, n_name@2], key_summaries=off
+                  DataSourceExec: projection=[r_regionkey], file_type=parquet, predicate=r_name@1 = EUROPE, pruning_predicate=r_name_null_count@2 != row_count@3 AND r_name_min@0 <= EUROPE AND EUROPE <= r_name_max@1, required_guarantees=[r_name in (EUROPE)]
+                  DataSourceExec: projection=[n_nationkey, n_name, n_regionkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(ps_suppkey@2, s_suppkey@0)], projection=[p_partkey@0, p_mfgr@1, ps_supplycost@3, s_name@5, s_address@6, s_nationkey@7, s_phone@8, s_acctbal@9, s_comment@10], key_summaries=off
+                  RepartitionExec: partitioning=Hash([ps_suppkey@2], 64), input_partitions=64
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_partkey@0, ps_partkey@0)], projection=[p_partkey@0, p_mfgr@1, ps_suppkey@3, ps_supplycost@4], key_summary_min_gaps=[49550]
+                      CoalescePartitionsExec
+                        DataSourceExec: projection=[p_partkey, p_mfgr], file_type=parquet, predicate=p_size@5 = 15 AND p_type@4 LIKE %BRASS, pruning_predicate=p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 15 AND 15 <= p_size_max@1, required_guarantees=[p_size in (15)]
+                      DataSourceExec: projection=[ps_partkey, ps_suppkey, ps_supplycost], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  RepartitionExec: partitioning=Hash([s_suppkey@0], 64), input_partitions=13
+                    DataSourceExec: projection=[s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+          ProjectionExec: expr=[min(partsupp.#19)@1 as #18, #16@0 as #16]
+            AggregateExec: mode=FinalPartitioned, gby=[#16@0 as #16], aggr=[min(#19) as min(partsupp.#19)]
+              RepartitionExec: partitioning=Hash([#16@0], 64), input_partitions=64
+                AggregateExec: mode=Partial, gby=[#16@0 as #16], aggr=[min(#19) as min(partsupp.#19)]
+                  ProjectionExec: expr=[ps_partkey@0 as #16, ps_supplycost@1 as #19]
+                    HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(s_suppkey@0, ps_suppkey@1)], projection=[ps_partkey@0, ps_supplycost@2], key_summaries=off
+                      CoalescePartitionsExec
+                        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(n_nationkey@0, s_nationkey@1)], projection=[s_suppkey@0], key_summaries=off
+                          HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#20@0, n_regionkey@1)], projection=[n_nationkey@0], key_summaries=off
+                            DataSourceExec: projection=[r_regionkey@0 as #20], file_type=parquet, predicate=r_name@1 = EUROPE, pruning_predicate=r_name_null_count@2 != row_count@3 AND r_name_min@0 <= EUROPE AND EUROPE <= r_name_max@1, required_guarantees=[r_name in (EUROPE)]
+                            DataSourceExec: projection=[n_nationkey, n_regionkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                          DataSourceExec: projection=[s_suppkey, s_nationkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                      RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=64
+                        DataSourceExec: projection=[ps_partkey, ps_suppkey, ps_supplycost], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
