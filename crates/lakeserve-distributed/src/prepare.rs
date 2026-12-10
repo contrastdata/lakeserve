@@ -37,6 +37,7 @@ use crate::runtime_filter::attach_filter_builds;
 use crate::shared_build::bind_shared_builds;
 use crate::shuffle::{TaskInputs, bind_inputs, reads_exchange};
 use crate::spilling::{ordered_join_budget, spilling_joins};
+use crate::steal_joins::steal_worker_joins;
 use crate::worker::SharedBinding;
 
 /// Whether a step applies to a role.
@@ -60,6 +61,7 @@ pub(crate) enum Step {
     OverlapRemoteReads,
     BindInputs,
     AttachFilterBuilds,
+    StealJoins,
     ReuseStage,
     SpillingJoins,
     RestoreOrderings,
@@ -75,9 +77,11 @@ impl Step {
     /// - remote reads overlap the parts that splitting made;
     /// - runtime filters attach to the joins as planned, after inputs are bound and before the
     ///   joins may spill;
+    /// - joins steal after their runtime filters attach, which decide when they read their probe
+    ///   sides;
     /// - a stage is reused before its joins spill; orderings are restored last, right after the
     ///   joins that may spill, as a join that spills does not keep its order.
-    pub(crate) const ORDER: [Step; 11] = [
+    pub(crate) const ORDER: [Step; 12] = [
         Step::BindSharedBuilds,
         Step::AttachFileTables,
         Step::LargeScansApart,
@@ -86,6 +90,7 @@ impl Step {
         Step::OverlapRemoteReads,
         Step::BindInputs,
         Step::AttachFilterBuilds,
+        Step::StealJoins,
         Step::ReuseStage,
         Step::SpillingJoins,
         Step::RestoreOrderings,
@@ -101,6 +106,7 @@ impl Step {
             Step::OverlapRemoteReads => "overlap_remote_reads",
             Step::BindInputs => "bind_inputs",
             Step::AttachFilterBuilds => "attach_filter_builds",
+            Step::StealJoins => "steal_joins",
             Step::ReuseStage => "reuse_stage",
             Step::SpillingJoins => "spilling_joins",
             Step::RestoreOrderings => "restore_orderings",
@@ -149,6 +155,10 @@ impl Step {
             }
             (Step::ReuseStage, Local | CoordinatorRemainder) => {
                 No("whole-plan subplan reuse runs after preparation on the coordinator")
+            }
+            (Step::StealJoins, WorkerWhole | WorkerStage) => Yes,
+            (Step::StealJoins, Local | CoordinatorRemainder) => {
+                No("its partitions are not hashed by an exchange")
             }
             (
                 Step::SpillingJoins | Step::RestoreOrderings,
@@ -303,6 +313,16 @@ async fn run(
             let stage = stage()?;
             attach_filter_builds(plan, stage.stage, stage.task, stage.ctx)
         }
+        Step::StealJoins => {
+            if LakeserveOptions::of(env.config.options())?
+                .distributed
+                .steal_partitioned_joins
+            {
+                steal_worker_joins(plan)
+            } else {
+                Ok(plan)
+            }
+        }
         Step::ReuseStage => {
             // What this worker keeps of the stage, and of parts of it, for the stages of later
             // queries that compute the same of the same files and exchanges, and takes of earlier
@@ -348,6 +368,7 @@ mod tests {
             "scans_in_parts",
             "bind_inputs",
             "attach_filter_builds",
+            "steal_joins",
             "reuse_stage",
             "spilling_joins",
             "restore_orderings",

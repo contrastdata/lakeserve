@@ -525,10 +525,13 @@ mod reduction_tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::RecordBatch;
+    use datafusion::common::Result;
+    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::datasource::physical_plan::{
         FileScanConfig, FileScanConfigBuilder, ParquetSource,
     };
     use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{
         BinaryExpr, Column, DynamicFilterPhysicalExpr, lit,
@@ -536,7 +539,9 @@ mod reduction_tests {
     use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
     use datafusion::physical_plan::limit::GlobalLimitExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
-    use datafusion::physical_plan::{ExecutionPlan, collect};
+    use datafusion::physical_plan::{
+        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, collect,
+    };
     use lakeserve_common_datafusion::history::{Observation, observe};
 
     use super::tests::{Tables, star};
@@ -602,6 +607,70 @@ mod reduction_tests {
             .with_source(Arc::new(source))
             .build();
         (DataSourceExec::from_data_source(config), filter)
+    }
+
+    /// A node of `name` that outputs its input's rows as they are, as the distributed runtime's
+    /// operators that history knows by name only.
+    #[derive(Debug)]
+    struct Named(&'static str, Arc<dyn ExecutionPlan>);
+
+    impl DisplayAs for Named {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl ExecutionPlan for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.1.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.1]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self(self.0, children.swap_remove(0))))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.1.execute(partition, context)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_join_whose_outputs_steal_is_observed_as_the_join_it_runs() {
+        let tables = Tables::new();
+        for (name, expected) in [
+            // Read whole, as the join it runs: the observations of the join alone.
+            ("StealJoinExec", vec![5, 10, 100]),
+            // An operator that history does not know may stop reading early.
+            ("UnknownExec", vec![]),
+        ] {
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(Named(name, star(&tables, 1, 2_000).await));
+            collect(Arc::clone(&plan), Arc::clone(&tables.context))
+                .await
+                .unwrap();
+            assert_eq!(exact(&observe(&plan)), expected, "{name}");
+        }
     }
 
     #[tokio::test]

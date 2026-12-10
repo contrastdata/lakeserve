@@ -37,6 +37,7 @@ mod shedding;
 mod shuffle;
 mod spilling;
 mod stage_input;
+mod steal_joins;
 mod steer;
 mod task_times;
 #[cfg(test)]
