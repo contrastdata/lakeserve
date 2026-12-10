@@ -421,7 +421,8 @@ async fn serve(mut registration: Registration, worker: &Arc<Worker>, coordinator
     }
 }
 
-#[cfg(test)]
+// The benchmark pins and schedules threads with Linux's calls.
+#[cfg(all(test, target_os = "linux"))]
 #[expect(clippy::unwrap_used)]
 mod peer_read_bench;
 
