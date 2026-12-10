@@ -72,10 +72,6 @@ impl IcebergScanPlan {
     }
 }
 
-/// The most data manifests of a snapshot that resolving a table reads ahead of planning its
-/// scan, which reads at most all of them.
-const EARLY_MANIFESTS: usize = 4;
-
 impl IcebergScan {
     /// Starts reading the manifest list of the snapshot this scan reads, and its manifests if it
     /// has few, into the server's cache, while the rest of the query resolves and is optimized.
@@ -109,7 +105,6 @@ impl IcebergScan {
             store_ctx,
             snapshot.manifest_list().to_owned(),
             self.format_version,
-            EARLY_MANIFESTS,
         );
     }
 

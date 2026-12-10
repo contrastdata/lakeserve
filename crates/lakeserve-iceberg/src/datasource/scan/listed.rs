@@ -92,15 +92,18 @@ impl IcebergScan {
 
     /// Whether the manifests that the scan with `filters` and `limit` reads are decoded, which
     /// planning its files then reads none of: those whose partition summaries `filters` may
-    /// match, or, for an unfiltered limit, the first that hold its rows.
-    async fn manifests_at_hand(
+    /// match, or, for an unfiltered limit, the first that hold its rows. The few that resolving
+    /// the table reads early (see [`SnapshotFiles::read_early`]) count as decoded whether or not
+    /// those reads have ended, as planning joins them: the plan then does not depend on how far
+    /// they got while the rest of the query resolved.
+    pub(super) async fn manifests_at_hand(
         &self,
         files: &SnapshotFiles,
         cache: &IcebergMetadataCache,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> bool {
-        if files.listing(&cache.manifests).await.is_some() {
+        if files.read_early() || files.listing(&cache.manifests).await.is_some() {
             return true;
         }
         let predicate =

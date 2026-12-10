@@ -23,6 +23,7 @@ use parquet::arrow::ArrowWriter;
 use url::Url;
 
 use super::files_relation::{MANIFEST_FETCH_CONCURRENCY, MAX_SELECTION_CONCURRENCY};
+use super::snapshot_files::EARLY_MANIFESTS;
 use super::tests::statistics_fixture;
 use super::{Datum, IcebergScan};
 use crate::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
@@ -508,6 +509,30 @@ async fn resolving_a_table_with_many_manifests_reads_only_its_list() -> Result<(
     assert_eq!(store.manifest_gets.load(Ordering::SeqCst), 0);
     let (ids, _, _) = query(&f, &ctx, false, &[col("id").gt(lit(0))], None).await?;
     assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+    Ok(())
+}
+
+/// Planning counts a snapshot's few manifests, which resolving its table reads early, at hand
+/// before any of them is read, so that whether a scan reads its files as they are listed does not
+/// depend on how far those reads got; more manifests only once they are decoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn few_manifests_are_at_hand_however_far_their_early_reads_got() -> Result<()> {
+    for manifests in [EARLY_MANIFESTS, EARLY_MANIFESTS + 1] {
+        let f = fixture(manifests, 1, 1).await?;
+        let ctx = f.session(Duration::ZERO);
+        let cache = f.scan.metadata_cache(&ctx.state())?;
+        let store_ctx = StoreContext::new(f.store.clone(), &f.table)?;
+        let files = f.scan.load_snapshot_files(&cache, &store_ctx).await?;
+        let few = manifests <= EARLY_MANIFESTS;
+        assert_eq!(files.read_early(), few);
+        assert_eq!(
+            f.scan.manifests_at_hand(&files, &cache, &[], None).await,
+            few,
+            "{manifests} manifests, none read"
+        );
+        query(&f, &ctx, false, &[], None).await?;
+        assert!(f.scan.manifests_at_hand(&files, &cache, &[], None).await);
+    }
     Ok(())
 }
 
