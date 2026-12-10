@@ -107,6 +107,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- The server warns when other files on the block cache's disks leave it less than half its size,
+  and logs when it has its space again. The cache keeps a fifth of each disk free, so on a disk
+  that other files fill it shrinks to 1 GiB, and queries found little of what they read cached
+  without any sign of why.
 - `POST /v1/ingest?table=<name>` (Experimental) appends newline-delimited JSON or an Arrow IPC
   stream, optionally gzip-compressed, to an Iceberg table through the insert buffer, and answers
   the rows and the snapshot that holds them. Inserts into tables with

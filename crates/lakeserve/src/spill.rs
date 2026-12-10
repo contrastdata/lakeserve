@@ -17,8 +17,10 @@ use std::time::{Duration, SystemTime};
 
 use datafusion::execution::DiskManager;
 use lakeserve_common::config::TemporaryFilesMaxSize;
-use lakeserve_storage::{AUTO_DISK_PATH, BlockCache, BlockCacheDiskConfig, cache_limit};
-use log::{debug, warn};
+use lakeserve_storage::{
+    AUTO_DISK_PATH, BlockCache, BlockCacheDiskConfig, DISK_SHARE, cache_limit,
+};
+use log::{debug, info, warn};
 use rustix::fs::{FlockOperation, flock};
 
 use crate::config::Config;
@@ -119,14 +121,18 @@ const CACHE_LIMIT_EVERY: Duration = Duration::from_secs(1);
 /// Keeps the disk space that `cache` may take fitted to its disks (see
 /// [`BlockCache::fit_to_disks`]): lower as spill files and other files fill a disk, and higher
 /// again once they leave. Each disk keeps a fifth of its space free, so spill files that grow
-/// between two checks find room.
+/// between two checks find room. A warning tells when other files leave the cache less than half
+/// of its space, and a note when it has it again: a disk that other files fill keeps the cache
+/// at [`MIN_DISK_SIZE`](lakeserve_storage::MIN_DISK_SIZE), and queries then find little of what
+/// they read cached, which nothing else shows.
 pub(crate) fn keep_cache_limited(cache: Arc<BlockCache>) {
-    if cache.disk_capacity().is_none() {
+    let Some(capacity) = cache.disk_capacity() else {
         return;
-    }
+    };
     let spawned = std::thread::Builder::new()
         .name("cache-space".to_string())
         .spawn(move || {
+            let mut crowded = false;
             loop {
                 if let Some(limit) = cache.fit_to_disks() {
                     debug!(
@@ -134,6 +140,25 @@ pub(crate) fn keep_cache_limited(cache: Arc<BlockCache>) {
                         limit >> 20,
                         cache.disk_bytes() >> 20
                     );
+                    let now = crowded_out(limit, capacity);
+                    if now && !crowded {
+                        warn!(
+                            "the block cache takes at most {} MiB of its {} MiB: it keeps {}% of \
+                             each disk free, and other files fill its disks {:?}, so queries find \
+                             little of what they read cached",
+                            limit >> 20,
+                            capacity >> 20,
+                            100 - 10 * DISK_SHARE,
+                            cache.disk_dirs(),
+                        );
+                    } else if crowded && !now {
+                        info!(
+                            "the block cache takes up to {} MiB of its {} MiB again",
+                            limit >> 20,
+                            capacity >> 20
+                        );
+                    }
+                    crowded = now;
                 }
                 std::thread::sleep(CACHE_LIMIT_EVERY);
             }
@@ -141,6 +166,12 @@ pub(crate) fn keep_cache_limited(cache: Arc<BlockCache>) {
     if let Err(e) = spawned {
         warn!("the block cache keeps its size whatever its disks hold: {e}");
     }
+}
+
+/// Whether other files on its disks leave a block cache that may take `capacity` bytes a `limit`
+/// of less than half of them: more than spill files passing through take.
+fn crowded_out(limit: u64, capacity: u64) -> bool {
+    limit < capacity / 2
 }
 
 /// Puts spill files on a local disk: the configured directories, else `spill` beside the block
@@ -663,6 +694,15 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn a_cache_is_crowded_out_below_half_its_space() {
+        let capacity = 100 << 30;
+        assert!(!crowded_out(capacity, capacity));
+        assert!(!crowded_out(capacity / 2, capacity));
+        assert!(crowded_out(capacity / 2 - 1, capacity));
+        assert!(crowded_out(MIN_DISK_SIZE, capacity));
     }
 
     #[test]
