@@ -23,7 +23,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc};
-use tokio_util::codec::{Framed, FramedRead};
+use tokio_util::codec::{Framed, FramedParts};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{MeshError, MeshResult};
@@ -104,7 +104,7 @@ type Transport = Framed<TcpStream, FrameCodec>;
 
 /// A connection's incoming frames, read by the task that takes them.
 pub(crate) struct Incoming {
-    stream: FramedRead<OwnedReadHalf, FrameCodec>,
+    stream: Framed<OwnedReadHalf, FrameCodec>,
     shutdown: CancellationToken,
     peer: SocketAddr,
 }
@@ -306,11 +306,13 @@ impl Connection {
             .map_err(|_| MeshError::Timeout(format!("handshake with {peer}")))??;
         transport.codec_mut().max_payload = MAX_FRAME_PAYLOAD;
 
-        // The handshake sent all it wrote; what it read past its last frame begins the next.
+        // The handshake sent all it wrote; what it read past its last frame begins the next, and
+        // may hold whole frames: the reader must decode them before it waits for the socket.
         let parts = transport.into_parts();
         let (read, write) = parts.io.into_split();
-        let mut stream = FramedRead::new(read, parts.codec);
-        *stream.read_buffer_mut() = parts.read_buf;
+        let mut read = FramedParts::new::<Frame>(read, parts.codec);
+        read.read_buf = parts.read_buf;
+        let stream = Framed::from_parts(read);
         let (control, control_rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
         let (data, data_rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
         let shutdown = CancellationToken::new();
@@ -538,6 +540,55 @@ mod tests {
             data += 1;
         }
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_frame_read_with_the_handshake_is_delivered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let secret = Secret::new(b"secret");
+        let accepting = secret.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            Connection::accept(stream, &accepting, &Handle::current()).await
+        });
+        // A client that sends its first frame in the same write as its last of the handshake, so
+        // that the server reads both at once.
+        let mut client = Framed::new(
+            TcpStream::connect(address).await.unwrap(),
+            FrameCodec::handshake(),
+        );
+        let client_nonce = nonce().unwrap();
+        let hello = Hello {
+            nonce: client_nonce.clone(),
+            proof: vec![],
+        };
+        client
+            .send(Frame::control(FrameKind::Hello, &hello))
+            .await
+            .unwrap();
+        let hello: Hello = next_frame(&mut client, FrameKind::Hello)
+            .await
+            .unwrap()
+            .decode_message()
+            .unwrap();
+        let proof = secret.proof(b"client", &hello.nonce, &client_nonce);
+        client
+            .feed(Frame::control(FrameKind::HelloAck, &HelloAck { proof }))
+            .await
+            .unwrap();
+        client
+            .feed(Frame::new(FrameKind::Data, 3, vec![9u8]))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let mut server = server.await.unwrap().unwrap();
+        // Without the frame decoded at once, the server waits for bytes that never come.
+        let frame = tokio::time::timeout(Duration::from_secs(5), server.incoming.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((frame.kind, frame.stream), (FrameKind::Data, 3));
     }
 
     #[tokio::test]
