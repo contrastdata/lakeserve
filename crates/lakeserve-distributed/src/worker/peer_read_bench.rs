@@ -10,8 +10,9 @@
 //! `PEER_BENCH_*` variables change its shape: `BYTES` per read, `READS`, `CONCURRENCY` (reads in
 //! flight), `BURN` (burner threads per side), `MESH_THREADS`, `IO_THREADS`, and `OWNER_CPUS` and
 //! `READER_CPUS` (as `first-last`). How the threads are scheduled: `SLICE_US`, a time slice the
-//! mesh and I/O threads ask for (EEVDF, Linux 6.12 on); `BURN_NICE`, the burners' nice value; and
-//! `BURN_IDLE=1`, the burners under `SCHED_IDLE`.
+//! mesh and I/O threads ask for (EEVDF, Linux 6.12 on); `NICE`, the mesh and I/O threads' nice
+//! value (below 0 takes `CAP_SYS_NICE`); `BURN_NICE`, the burners' nice value; and `BURN_IDLE=1`
+//! or `BURN_BATCH=1`, the burners under `SCHED_IDLE` or `SCHED_BATCH`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,26 +103,59 @@ fn ask_slice(slice_us: usize) {
 }
 
 /// Lowers the calling thread's priority: nice `nice`, or `SCHED_IDLE` if `idle`.
-#[expect(
-    unsafe_code,
-    reason = "setpriority and sched_setscheduler change the calling thread"
-)]
-fn lower(nice: usize, idle: bool) {
-    // SAFETY: both act on the calling thread only, with a valid sched_param.
-    unsafe {
-        if idle {
-            let param = libc::sched_param { sched_priority: 0 };
-            libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
-        } else if nice > 0 {
+/// A signed `PEER_BENCH_{name}`, or 0.
+fn signed(name: &str) -> i32 {
+    std::env::var(format!("PEER_BENCH_{name}"))
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Sets the calling thread's nice value, if not 0.
+#[expect(unsafe_code, reason = "setpriority changes the calling thread")]
+fn nice(nice: i32) {
+    if nice != 0 {
+        // SAFETY: the thread id makes setpriority act on the calling thread alone.
+        let result = unsafe {
             let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
-            libc::setpriority(libc::PRIO_PROCESS, tid, nice as i32);
-        }
+            libc::setpriority(libc::PRIO_PROCESS, tid, nice)
+        };
+        assert_eq!(
+            result,
+            0,
+            "setpriority: {}",
+            std::io::Error::last_os_error()
+        );
     }
+}
+
+/// Puts the calling thread under `policy`.
+#[expect(unsafe_code, reason = "sched_setscheduler changes the calling thread")]
+fn policy(policy: libc::c_int) {
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: acts on the calling thread only, with a valid sched_param.
+    let result = unsafe { libc::sched_setscheduler(0, policy, &param) };
+    assert_eq!(
+        result,
+        0,
+        "sched_setscheduler: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Lowers a burner thread's priority as `PEER_BENCH_BURN_*` say.
+fn lower() {
+    if env("BURN_IDLE", 0) == 1 {
+        policy(libc::SCHED_IDLE);
+    } else if env("BURN_BATCH", 0) == 1 {
+        policy(libc::SCHED_BATCH);
+    }
+    nice(signed("BURN_NICE"));
 }
 
 fn runtime(name: &str, threads: usize, cpus: &[usize]) -> Runtime {
     let cpus = cpus.to_vec();
-    let slice_us = env("SLICE_US", 0);
+    let (slice_us, raised) = (env("SLICE_US", 0), signed("NICE"));
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads.max(1))
         .thread_name(name)
@@ -130,6 +164,7 @@ fn runtime(name: &str, threads: usize, cpus: &[usize]) -> Runtime {
             if slice_us > 0 {
                 ask_slice(slice_us);
             }
+            nice(raised);
         })
         .enable_all()
         .build()
@@ -145,10 +180,9 @@ fn burn(
     (0..threads)
         .map(|_| {
             let (cpus, stop) = (cpus.to_vec(), Arc::clone(stop));
-            let (nice, idle) = (env("BURN_NICE", 0), env("BURN_IDLE", 0) == 1);
             std::thread::spawn(move || {
                 pin(&cpus);
-                lower(nice, idle);
+                lower();
                 let mut x = 1u64;
                 while !stop.load(Ordering::Relaxed) {
                     for _ in 0..10_000 {
