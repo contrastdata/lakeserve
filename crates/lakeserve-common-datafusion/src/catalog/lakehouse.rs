@@ -204,7 +204,7 @@ pub type IcebergSchemaVersion = (uuid::Uuid, i32);
 pub struct PublishDeadline(i64);
 
 impl PublishDeadline {
-    pub const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+    pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
     pub fn start() -> Self {
         Self(Utc::now().timestamp_millis() + Self::MAX_AGE.as_millis() as i64)

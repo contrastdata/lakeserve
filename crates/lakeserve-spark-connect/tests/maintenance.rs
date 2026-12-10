@@ -329,7 +329,7 @@ async fn a_destructive_sweep_enforces_the_minimum_age_and_defaults_to_three_days
     let now = SystemTime::now();
     std::fs::File::create(&orphan)
         .unwrap()
-        .set_modified(now - Duration::from_secs(48 * 3600))
+        .set_modified(now - Duration::from_secs(60 * 3600))
         .unwrap();
     let cutoff = |hours: u64| {
         let epoch_seconds = (now - Duration::from_secs(hours * 3600))
@@ -342,7 +342,7 @@ async fn a_destructive_sweep_enforces_the_minimum_age_and_defaults_to_three_days
     };
     let call = "CALL local.system.remove_orphan_files(table => 'default.t'";
     assert!(server.rows(&format!("{call})")).await.is_empty());
-    for unsafe_cutoff in ["2100-01-01 00:00:00".to_string(), cutoff(24)] {
+    for unsafe_cutoff in ["2100-01-01 00:00:00".to_string(), cutoff(24), cutoff(47)] {
         let error = run_sql(
             &server.server,
             "unsafe-cutoff",
@@ -358,7 +358,7 @@ async fn a_destructive_sweep_enforces_the_minimum_age_and_defaults_to_three_days
     let removed = server
         .rows(&format!(
             "{call}, older_than => TIMESTAMP '{}')",
-            cutoff(26)
+            cutoff(49)
         ))
         .await;
     assert_eq!(

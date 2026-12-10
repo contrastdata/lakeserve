@@ -47,7 +47,7 @@ retrying.
 Before publication, cancelling a write also cancels its claim on uploaded files. This includes
 buffered inserts, compactions, row-level writes and statistics. Writing a uniquely named
 metadata file for a catalog is not publication: the catalog still has to accept its pointer.
-Lakeserve refuses to submit a write after its one-hour upload-to-publication deadline. A
+Lakeserve refuses to submit a write after its one-day upload-to-publication deadline. A
 retry uses the same deadline. The local catalog checks again with its publication lock held;
 a request already submitted to an external catalog can outlive its client timeout.
 

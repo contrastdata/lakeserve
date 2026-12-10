@@ -630,6 +630,33 @@ async fn review_create_if_absent_returns_the_table_that_won_publication() {
 }
 
 #[tokio::test]
+async fn a_write_that_started_uploading_hours_ago_still_publishes_within_a_day() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = TempDir::new().unwrap();
+    let writer = catalog(&dir);
+    create_namespace(&writer, &["db"]).await;
+    let db = namespace(&["db"]);
+    writer
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let first_upload = now - Duration::from_secs(2 * 60 * 60);
+    assert!(first_upload + Duration::from_secs(60 * 60) < now);
+    let deadline = first_upload + PublishDeadline::MAX_AGE;
+    let mut request = commit_request(vec![], set_property("k", "long"));
+    request.context.publish_deadline = Some(PublishDeadline::from_unix_millis(
+        deadline.as_millis() as i64,
+    ));
+    writer
+        .commit_lakehouse_table(&db, "t", request)
+        .await
+        .unwrap();
+    assert!(dir.path().join("db/t/metadata/v2.metadata.json").exists());
+}
+
+#[tokio::test]
 async fn gc_guard_stale_publication_paused_before_the_lock_is_refused() {
     use std::time::{SystemTime, UNIX_EPOCH};
 

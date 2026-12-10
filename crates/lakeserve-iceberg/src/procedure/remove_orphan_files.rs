@@ -34,6 +34,15 @@ use crate::utils::{
 };
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// How old a file must be to be swept when the call gives no `older_than`.
+const DEFAULT_OLDER_THAN_MS: i64 = 3 * DAY_MS;
+
+/// The youngest cutoff a deleting sweep accepts: the writers' publish deadline, the catalog's as
+/// well when no lock of the sweep's own orders publication, and a day for clocks that differ.
+fn minimum_older_than_ms(locked: bool) -> i64 {
+    let age = PublishDeadline::MAX_AGE.as_millis() as i64;
+    DAY_MS + if locked { age } else { 2 * age }
+}
 const REMOTE_DELETE: &str = "lakeserve.maintenance.orphan-delete-without-lock";
 
 fn aliases(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -74,7 +83,7 @@ pub(super) async fn sweep(
     call: &LakeProcedureInvocation,
 ) -> Result<RecordBatch> {
     let now = chrono::Utc::now().timestamp_millis();
-    let older = optional_timestamp_ms(call, "older_than")?.unwrap_or(now - 3 * DAY_MS);
+    let older = optional_timestamp_ms(call, "older_than")?.unwrap_or(now - DEFAULT_OLDER_THAN_MS);
     let dry = optional_bool(call, "dry_run")?;
     let mode = optional_string(call, "prefix_mismatch_mode")?
         .unwrap_or_else(|| "ERROR".into())
@@ -170,8 +179,7 @@ pub(super) async fn sweep(
             "Orphan deletion requires a local publication lock or a catalog with a bounded publish time and {REMOTE_DELETE}=true"
         );
     }
-    let age = PublishDeadline::MAX_AGE.as_millis() as i64;
-    let minimum = DAY_MS + if lock.is_some() { age } else { 2 * age };
+    let minimum = minimum_older_than_ms(lock.is_some());
     if delete && older > now - minimum {
         return plan_err!(
             "Destructive orphan sweeps require older_than at least {} hours in the past",
@@ -400,6 +408,16 @@ mod tests {
     use super::*;
     use crate::procedure::descriptor::IcebergProcedureType;
     use crate::procedure::expire_snapshots::tests::files::{Table, with_snapshots};
+
+    #[test]
+    fn the_default_cutoff_is_past_every_minimum_and_every_minimum_past_the_deadline() {
+        let deadline = PublishDeadline::MAX_AGE.as_millis() as i64;
+        for locked in [true, false] {
+            let minimum = minimum_older_than_ms(locked);
+            assert!(minimum > deadline, "{minimum} > {deadline}");
+            assert!(minimum <= DEFAULT_OLDER_THAN_MS, "{minimum}");
+        }
+    }
 
     #[tokio::test]
     async fn an_escaped_current_metadata_key_is_not_an_orphan() -> Result<()> {

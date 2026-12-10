@@ -12,7 +12,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   deletion vector stays available to readers after its commit. Maintained tables check for
   old, unreferenced files daily. [`remove_orphan_files`](docs/iceberg.md#remove_orphan_files)
   reclaims abandoned uploads in local warehouses. Glue and REST tables report candidates
-  without deleting them unless the table explicitly opts in to bounded publication.
+  without deleting them unless the table explicitly opts in to bounded publication. A write
+  must submit its commit within one day of its first upload, so that a sweep with the default
+  three-day cutoff never deletes the files of a write that may still publish.
 - `iceberg_local` serializes publication and drops across Lakeserve processes using the same
   warehouse directory. A stale writer cannot restore a deleted metadata version or a dropped
   table. Object-storage warehouses in this catalog are now read-only; use Glue or Iceberg REST

@@ -363,23 +363,23 @@ includes them as candidates. None of these options authorizes unsafe deletion.
 
 In a local warehouse the default is to **delete**. The sweep holds the same warehouse and
 table locks as publication, reads the catalog head under the lock, and holds the locks until
-the deletes finish. Local writers have one hour from the start of their uploads to publish,
+the deletes finish. Local writers have one day from the start of their uploads to publish,
 including retries and time asleep. A writer suspended inside publication holds the lock;
 a writer waiting outside it must pass the deadline check after acquiring it. A destructive
-local sweep rejects cutoffs less than 25 hours old. Readers and writers must use the
+local sweep rejects cutoffs less than 2 days old. Readers and writers must use the
 [local catalog's locking protocol](#iceberg_local-catalogs).
 
 On Glue or REST the default is to **list, not delete**. Setting the table property
 `lakeserve.maintenance.orphan-delete-without-lock=true` enables destructive sweeps on its
 object store. Only enable this if **all** of the following hold:
 
-- The catalog applies or definitively rejects a submitted commit within one hour. An HTTP
+- The catalog applies or definitively rejects a submitted commit within one day. An HTTP
   timeout alone does **not** provide this guarantee: a timed-out request may still publish.
 - Every writer, including external engines, finishes publishing before its files can age
   into the sweep; none imports or revives an old unreferenced file during the sweep.
   This is the [Iceberg orphan-file retention contract](https://iceberg.apache.org/docs/latest/maintenance/#delete-orphan-files).
 - Storage and writer clocks differ by less than a day. Destructive remote sweeps enforce
-  a minimum interval of 26 hours: the writer's hour, the catalog's hour, and a day for skew.
+  a minimum interval of 3 days: the writer's day, the catalog's day, and a day for skew.
 
 Without that guarantee, leave the property unset. `dry_run => true` always lists; an explicit
 `dry_run => false` fails if deletion is not enabled. Deletions are restricted to the table
