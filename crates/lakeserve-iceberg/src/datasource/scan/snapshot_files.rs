@@ -313,17 +313,21 @@ pub(crate) fn load_snapshot_files_in_background(
     });
 }
 
+/// The most data manifests of a snapshot that resolving a table reads ahead of planning its
+/// scan, which reads at most all of them.
+pub(crate) const EARLY_MANIFESTS: usize = 4;
+
 /// Loads the files of the snapshot whose manifest list is at `manifest_list_path` into `cache` in
-/// the background, and its data manifests too if it has at most `small` of them. A query starts
-/// this as it resolves a table: planning the table's scan reads them only once the rest of the
-/// query has resolved, and then finds them read or joins the reads in flight.
+/// the background, and its data manifests too if it reads them early (see
+/// [`SnapshotFiles::read_early`]). A query starts this as it resolves a table: planning the
+/// table's scan reads them only once the rest of the query has resolved, and then finds them read
+/// or joins the reads in flight.
 pub(crate) fn load_scan_snapshot_in_background(
     cache: Arc<IcebergMetadataCache>,
     table_url: Url,
     store_ctx: StoreContext,
     manifest_list_path: String,
     format_version: FormatVersion,
-    small: usize,
 ) {
     tokio::spawn(async move {
         match SnapshotFiles::load(
@@ -335,9 +339,7 @@ pub(crate) fn load_scan_snapshot_in_background(
         )
         .await
         {
-            Ok(files) if files.data_manifests().len() <= small => {
-                files.prefetch(&cache.manifests, &store_ctx)
-            }
+            Ok(files) if files.read_early() => files.prefetch(&cache.manifests, &store_ctx),
             Ok(_) => {}
             Err(e) => log::debug!("failed to load the files of an Iceberg snapshot early: {e}"),
         }
@@ -564,6 +566,12 @@ impl SnapshotFiles {
                 CachedManifest::new(entry, key)
             })
             .collect()
+    }
+
+    /// Whether resolving a table reads these data manifests ahead of planning its scan: at most
+    /// [`EARLY_MANIFESTS`] of them.
+    pub fn read_early(&self) -> bool {
+        self.data_manifests().len() <= EARLY_MANIFESTS
     }
 
     pub fn has_delete_manifests(&self) -> bool {

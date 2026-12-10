@@ -55,6 +55,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- The first query that reads one table after a restart, or after the table changed, chose how to
+  read it by a race. A table of up to four data manifests has them read while the query resolves,
+  and the scan read its files as they are listed if those reads had not finished when planning
+  reached it, or planned them otherwise. It now always plans them, joining the reads in flight, so
+  the same query gets the same plan whenever it runs.
+
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on while it still read its build side, as when it ran out of memory or held more keys than the
   filter may, waited until the worker read its partitions to their end: they now learn it at once.
