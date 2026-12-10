@@ -415,7 +415,7 @@ config_namespace! {
         /// The most rows of a top-N for which its scan reads only the columns the top-N orders
         /// by or the scan filters on, and the other columns of the rows the top-N keeps after it;
         /// 0 reads every column in the scan.
-        pub late_materialization_max_rows: usize, default = 100
+        pub late_materialization_max_rows: usize, default = 1000
         /// The fewest compressed bytes of the columns a scan under a top-N passes on without
         /// reading for which it leaves them for the rows the top-N keeps: below, reading them
         /// in the scan costs less than the round trip that reads them late. 0 leaves them out
