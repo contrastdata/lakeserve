@@ -9,12 +9,13 @@
 //!
 //! `PEER_BENCH_*` variables change its shape: `BYTES` per read, `READS`, `CONCURRENCY` (reads in
 //! flight), `CONNECTIONS` (to the owner, 8 by default as in a worker), `BURN` (burner threads per
-//! side), `MESH_THREADS`, `IO_THREADS`, `SERVING_THREADS` (the owner's, which serve reads; 4 as
-//! in a worker, 0 to serve on its I/O threads), and `OWNER_CPUS` and `READER_CPUS` (as
-//! `first-last`). How the threads are scheduled: `SLICE_US`, a time slice the mesh, I/O and
-//! serving threads ask for (EEVDF, Linux 6.12 on); `NICE`, their nice value (below 0 takes
-//! `CAP_SYS_NICE`); `BURN_NICE`, the burners' nice value; and `BURN_IDLE=1` or `BURN_BATCH=1`, the
-//! burners under `SCHED_IDLE` or `SCHED_BATCH`.
+//! side), `MESH_THREADS`, `IO_THREADS`, `SERVING_THREADS` (the owner's, which serve reads; 4 as in
+//! a worker, 0 to serve on its I/O threads), `OWNER_CPUS` and `READER_CPUS` (as `first-last`), and
+//! `FDS`, the descriptors the process's table is grown to hold first (4096 by default, as a server
+//! reserves; 0 to grow it as connections open). How the threads are scheduled: `SLICE_US`, a time
+//! slice the mesh, I/O and serving threads ask for (EEVDF, Linux 6.12 on); `NICE`, their nice value
+//! (below 0 takes `CAP_SYS_NICE`); `BURN_NICE`, the burners' nice value; and `BURN_IDLE=1` or
+//! `BURN_BATCH=1`, the burners under `SCHED_IDLE` or `SCHED_BATCH`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -225,6 +226,18 @@ fn peer_read_bench() {
     let owner_cpus = cpus("OWNER_CPUS", (0, 6));
     let reader_cpus = cpus("READER_CPUS", (7, 13));
     let file_bytes: u64 = 256 << 20;
+    // Grows the table of file descriptors before any connection opens, as servers do as they
+    // start: growing it later waits for a grace period of RCU, which a first read would pay.
+    let fds = env("FDS", 4096);
+    if fds > 0 {
+        let start = Instant::now();
+        // SAFETY: duplicates standard error to an unused descriptor and closes it again.
+        unsafe {
+            libc::dup2(2, fds as i32 - 1);
+            libc::close(fds as i32 - 1);
+        }
+        println!("descriptor table grown to {fds} in {:.2?}", start.elapsed());
+    }
 
     let owner_mesh = runtime("owner-mesh", mesh_threads, &owner_cpus);
     let owner_io = runtime("owner-io", io_threads, &owner_cpus);

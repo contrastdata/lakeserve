@@ -238,13 +238,12 @@ impl Node {
         }
         let open_file_limit = os::open_file_limit();
         // The block cache keeps up to this many files open, and sessions, connections and spill
-        // files take more descriptors beside them.
-        if disk.path.is_some() {
-            os::reserve_file_descriptors(
-                disk.files_kept_open(open_file_limit)
-                    .saturating_add(RESERVED_DESCRIPTORS),
-            );
-        }
+        // files take more descriptors beside them, with the cache or without it.
+        let cache_files = match disk.path {
+            Some(_) => disk.files_kept_open(open_file_limit),
+            None => 0,
+        };
+        os::reserve_file_descriptors(cache_files.saturating_add(RESERVED_DESCRIPTORS));
         info!(
             "memory: {} MiB for queries ({} MiB per query) and {} MiB of room for decoded \
              metadata, which holds up to {} MiB of Iceberg manifests, {} MiB of Iceberg position \
