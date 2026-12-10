@@ -26,6 +26,10 @@ use crate::statistics::sample::sampled_values;
 /// sides have, not how many of them match.
 const MIN_ANTI_JOIN_SELECTIVITY: f64 = 0.5;
 
+/// How far apart, as a fraction, two counts of the same distinct values can be: three times the
+/// relative standard error of a theta sketch of 4096 entries, the size Iceberg and Trino write.
+const DISTINCT_COUNT_ERROR: f64 = 0.05;
+
 /// Where the values of an output column of a plan come from, beyond what its statistics say: the
 /// domain of the table column it reads, the leaves whose values it holds, the table whose
 /// statistics count groups of its columns, and the values of a filter that planning ran.
@@ -114,8 +118,8 @@ pub(crate) struct SideKey<'a> {
 /// semi join keeps the fraction of the domain the other side's key values cover, as in
 /// PostgreSQL's `eqjoinsel_semi`. Keys without a domain count their distinct values, as
 /// DataFusion's own estimate does, and then an anti join keeps at least
-/// [`MIN_ANTI_JOIN_SELECTIVITY`] of its rows. A key of a filter that planning ran on its table's
-/// rows joins as [`sampled_domain`] estimates it.
+/// [`MIN_ANTI_JOIN_SELECTIVITY`] of its rows. A key whose values lie in part of its table's
+/// range joins as [`range_domain`] estimates it.
 pub(crate) fn join_statistics(
     join_type: JoinType,
     null_equality: NullEquality,
@@ -321,6 +325,12 @@ impl KeyPositions {
         })
     }
 
+    /// Whether this side's values lie in part of its table's range: planning sampled them, or its
+    /// statistics bound them more narrowly than the table's.
+    fn is_narrowed(&self) -> bool {
+        self.sampled.is_some() || self.low > self.table_low || self.high < self.table_high
+    }
+
     /// The fraction of this side's rows whose key lies from `low` to `high`: of the sampled ones,
     /// or else of a range of values spread evenly over its bounds.
     fn kept(&self, low: f64, high: f64) -> f64 {
@@ -470,7 +480,7 @@ fn inner_join_domain(keys: &[(JoinKey, JoinKey)]) -> Option<usize> {
     }
     let domain = groups.iter().fold(1usize, |domain, group| {
         let group_domain = match group.as_slice() {
-            [(l, r)] => sampled_domain(l, r),
+            [(l, r)] => range_domain(l, r),
             _ => None,
         };
         domain.saturating_mul(group_domain.unwrap_or_else(|| correlated_domain(group)))
@@ -489,15 +499,18 @@ fn are_correlated((l1, r1): &(JoinKey, JoinKey), (l2, r2): &(JoinKey, JoinKey)) 
 }
 
 /// The domain that an inner join on keys `a` and `b` divides the product of their rows by, when
-/// planning ran the filter of either side: as Spark joins equi-height histograms of two keys, the
-/// rows of each side within the range both sides' values reach join as the domain of that range
-/// holds, the larger of the two sides' table domains spread evenly over their bounds. A sampled
-/// side's rows lie as its sample does, and the other side's spread evenly over its bounds. Where
-/// a filter keeps the keys of one year of a table of two hundred, the year's rows of a key that
-/// holds five of them join with them, rather than a fraction of them as wide as the table's.
-fn sampled_domain(a: &JoinKey, b: &JoinKey) -> Option<usize> {
+/// the values of either side lie in part of its table's range, as planning ran its filter or the
+/// bounds of its statistics are narrower than its table's: as Spark joins equi-height histograms
+/// of two keys and, without them, narrows both keys to the range they share, the rows of each
+/// side within that range join as the domain of the range holds, the larger of the two sides'
+/// table domains spread evenly over their bounds. A sampled side's rows lie as its sample does,
+/// and an unsampled side's spread evenly over its bounds. Where a filter keeps the keys of one
+/// year of a table of two hundred, the year's rows of a key that holds five of them join with
+/// them, rather than a fraction of them as wide as the table's; where semi joins keep the weeks
+/// of one year on both sides, the weeks join as the year holds them.
+fn range_domain(a: &JoinKey, b: &JoinKey) -> Option<usize> {
     let (pa, pb) = (a.positions.as_ref()?, b.positions.as_ref()?);
-    if pa.sampled.is_none() && pb.sampled.is_none() {
+    if !pa.is_narrowed() && !pb.is_narrowed() {
         return None;
     }
     let (ta, tb) = (a.domain.as_ref()?, b.domain.as_ref()?);
@@ -580,8 +593,8 @@ fn composite_domain(
     let (mut left_holds, mut right_holds) = (true, true);
     for (l, r) in distinct {
         if let (Some(l), Some(r)) = (l, r) {
-            left_holds &= l >= r;
-            right_holds &= r >= l;
+            left_holds &= holds_as_many(l, r);
+            right_holds &= holds_as_many(r, l);
         }
     }
     match (left_holds, right_holds) {
@@ -590,6 +603,14 @@ fn composite_domain(
         (false, true) => right,
         (false, false) => left.max(right),
     }
+}
+
+/// Whether a table that counts `a` distinct values of a key holds as many as one that counts `b`,
+/// within the error of the counts: a table's statistics count distinct values with sketches, and
+/// Iceberg's theta sketches of the default size count within [`DISTINCT_COUNT_ERROR`] of the
+/// true count, so two tables of the same values of a key can count them a few percent apart.
+fn holds_as_many(a: usize, b: usize) -> bool {
+    a as f64 >= b as f64 * (1.0 - DISTINCT_COUNT_ERROR)
 }
 
 /// The combinations of the values of one side's keys, of at most `rows`, if they are columns of

@@ -111,6 +111,18 @@ fn keys_of_a_side_holding_more_values_match_its_combinations() -> Result<()> {
 }
 
 #[test]
+fn keys_of_tables_counting_nearly_as_many_values_match_the_fewer_combinations() -> Result<()> {
+    // 800 part suppliers of 200 parts and 100 suppliers; 6000 line items of the same parts and
+    // suppliers, whose sketch counts the parts a few percent high.
+    let partsupp = table("ps", 800, &[200, 100]);
+    let lineitem = table("l", 6000, &[204, 100]);
+    let plan = join(partsupp, lineitem, &[(0, 0), (1, 1)], JoinType::Inner)?;
+    // Each line item matches its part supplier.
+    assert_eq!(estimated_rows(&plan)?, Some(6000));
+    Ok(())
+}
+
+#[test]
 fn keys_from_different_relations_are_independent() -> Result<()> {
     // 100 suppliers in 25 nations; 2000 line items of the suppliers, each with a customer
     // of 500 in the same 25 nations.
@@ -272,6 +284,23 @@ fn joined_keys_lie_in_the_range_both_sides_hold() -> Result<()> {
         statistics(&anti)?.column_statistics[0].max_value,
         Precision::Inexact(ScalarValue::Int64(Some(1000)))
     );
+    Ok(())
+}
+
+#[test]
+fn keys_narrowed_on_both_sides_join_in_the_range_they_hold() -> Result<()> {
+    // Two tables of 5000 rows of keys from 1 to 1000, each semi joined with keys from 1 to 100:
+    // a tenth of each table's rows remain, of the hundred keys both sides now hold.
+    let narrowed = |name| {
+        join(
+            table(name, 5000, &[1000]),
+            table("b", 300, &[100]),
+            &[(0, 0)],
+            JoinType::LeftSemi,
+        )
+    };
+    let plan = join(narrowed("a")?, narrowed("c")?, &[(0, 0)], JoinType::Inner)?;
+    assert_eq!(estimated_rows(&plan)?, Some(500 * 500 / 100));
     Ok(())
 }
 
