@@ -8,8 +8,8 @@
 //! ```
 //!
 //! `PEER_BENCH_*` variables change its shape: `BYTES` per read, `READS`, `CONCURRENCY` (reads in
-//! flight), `BURN` (burner threads per side), `MESH_THREADS`, `IO_THREADS`, and `OWNER_CPUS` and
-//! `READER_CPUS` (as `first-last`). How the threads are scheduled: `SLICE_US`, a time slice the
+//! flight), `CONNECTIONS` (to the owner, 8 by default as in a worker), `BURN` (burner threads per
+//! side), `MESH_THREADS`, `IO_THREADS`, and `OWNER_CPUS` and `READER_CPUS` (as `first-last`). How the threads are scheduled: `SLICE_US`, a time slice the
 //! mesh and I/O threads ask for (EEVDF, Linux 6.12 on); `NICE`, the mesh and I/O threads' nice
 //! value (below 0 takes `CAP_SYS_NICE`); `BURN_NICE`, the burners' nice value; and `BURN_IDLE=1`
 //! or `BURN_BATCH=1`, the burners under `SCHED_IDLE` or `SCHED_BATCH`.
@@ -276,10 +276,10 @@ fn peer_read_bench() {
     let e_tag = meta.e_tag.clone().unwrap();
 
     // The reader, which knows the owner of the file's one range.
-    let peers = Arc::new(Peers::new(
-        Secret::new(&[7; 32]),
-        reader_mesh.handle().clone(),
-    ));
+    let peers = Arc::new(
+        Peers::new(Secret::new(&[7; 32]), reader_mesh.handle().clone())
+            .with_connections_per_peer(env("CONNECTIONS", 8)),
+    );
     let blocks = Arc::new(PeerBlocks::new("a".into(), peers));
     blocks.learn(
         &[
