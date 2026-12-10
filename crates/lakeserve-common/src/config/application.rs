@@ -28,8 +28,10 @@ pub struct AppConfig {
     pub catalog: CatalogConfig,
     pub optimizer: OptimizerConfig,
     pub spark: SparkConfig,
+    pub insert: InsertConfig,
     pub iceberg: IcebergConfig,
     pub telemetry: TelemetryConfig,
+    pub maintenance: MaintenanceConfig,
     /// Settings of every session, by their dotted keys.
     #[serde(deserialize_with = "deserialize_settings")]
     pub session: BTreeMap<String, String>,
@@ -114,6 +116,7 @@ impl AppConfig {
                 "spark.max_sessions must be positive, such as 1024",
             ));
         }
+        self.maintenance.validate(&self.catalog)?;
         self.telemetry.validate()
     }
 }
@@ -604,6 +607,7 @@ pub struct OptimizerConfig {
     pub enable_window_topn: bool,
     pub enable_single_distinct_to_group_by: SingleDistinctToGroupByMode,
     pub expand_views_at_output: bool,
+    pub hash_join_key_summary_pushdown: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -657,6 +661,16 @@ pub enum CatalogType {
         /// name them. AWS Glue's Iceberg REST endpoint needs a location for every new table.
         #[serde(skip_serializing_if = "Option::is_none")]
         warehouse_location: Option<String>,
+        /// Whether requests ask for gzip-compressed answers. Turn it off for a catalog on the same
+        /// host or a fast local network, where compressing costs more than the transfer saves.
+        #[serde(default = "default_true")]
+        gzip: bool,
+        /// Whether reads of tables' data use the storage credentials the catalog vends, rather
+        /// than the server's own, as Trino's `vended-credentials-enabled` and Spark's
+        /// `header.X-Iceberg-Access-Delegation` choose. Off unless set: such reads skip the
+        /// server's shared caches and run on a cluster's coordinator only.
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -667,6 +681,10 @@ pub enum CatalogType {
         name: String,
         /// The warehouse: a URL such as `s3://bucket/prefix`, or a local path.
         warehouse: String,
+        /// Properties of new tables that their statements do not set, as Iceberg's
+        /// `table-default.*` catalog properties.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        table_defaults: BTreeMap<String, String>,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -755,6 +773,7 @@ impl CatalogType {
                 name,
                 warehouse,
                 cache,
+                ..
             } => {
                 if warehouse.trim().is_empty() {
                     return Err(CommonError::invalid(format!(
@@ -782,6 +801,15 @@ impl CatalogType {
     }
 }
 
+/// How a server buffers the inserts it commits together (async insert).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InsertConfig {
+    pub interval_ms: u64,
+    pub commit_size: u64,
+    pub buffer_size: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SparkConfig {
@@ -800,7 +828,7 @@ pub struct IcebergConfig {
     pub manifest_prefetch_on_refresh: bool,
     pub statistics_on_write: bool,
     pub statistics_max_column_groups: usize,
-    pub metadata_cache: IcebergEntryCacheConfig,
+    pub metadata_cache: IcebergMetadataCacheConfig,
     pub snapshot_cache: IcebergEntryCacheConfig,
     pub manifest_cache: IcebergSizedCacheConfig,
     pub position_delete_cache: IcebergSizedCacheConfig,
@@ -829,6 +857,19 @@ impl IcebergStorageCredentialsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct IcebergMetadataCacheConfig {
+    pub max_entries: u64,
+    pub max_idle_secs: u64,
+    /// The most bytes of decoded table metadata files: unset for a share of the server's memory.
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub size_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IcebergEntryCacheConfig {
     pub max_entries: u64,
     pub max_idle_secs: u64,
@@ -843,6 +884,53 @@ pub struct IcebergSizedCacheConfig {
         deserialize_with = "deserialize_non_zero"
     )]
     pub size_limit: Option<u64>,
+}
+
+/// The background maintenance of Iceberg tables that set `lakeserve.maintenance.enabled`:
+/// whether the coordinator runs it and in which catalogs. How each table is maintained is
+/// declared in its own properties.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    pub enabled: bool,
+    pub catalogs: Vec<String>,
+    pub concurrency: usize,
+    pub shutdown_grace_secs: u64,
+}
+
+impl MaintenanceConfig {
+    /// The catalogs of `catalog` whose maintained tables are maintained: those listed, or every
+    /// `iceberg_local` catalog if none is.
+    pub fn catalogs(&self, catalog: &CatalogConfig) -> Vec<String> {
+        if !self.catalogs.is_empty() {
+            return self.catalogs.clone();
+        }
+        catalog
+            .list
+            .iter()
+            .filter(|entry| matches!(entry, CatalogType::IcebergLocal { .. }))
+            .map(|entry| entry.name().to_string())
+            .collect()
+    }
+
+    fn validate(&self, catalog: &CatalogConfig) -> CommonResult<()> {
+        if let Some(unknown) = self.catalogs.iter().find(|name| {
+            !catalog
+                .list
+                .iter()
+                .any(|entry| entry.name() == name.as_str())
+        }) {
+            return Err(CommonError::invalid(format!(
+                "maintenance.catalogs names {unknown}, which is not a catalog of catalog.list"
+            )));
+        }
+        if self.concurrency == 0 {
+            return Err(CommonError::invalid(
+                "maintenance.concurrency must be positive, such as 2",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1102,6 +1190,40 @@ mod tests {
         assert!(load_with_file("region", &catalog(r#"sigv4_region = """#)).is_err());
         let stale = catalog("table_revalidate_secs = 900");
         assert!(load_with_file("stale", &stale).is_err());
+    }
+
+    #[test]
+    fn maintenance_is_off_and_covers_the_local_catalogs_unless_it_names_others() {
+        let config = AppConfig::load(None).unwrap();
+        assert!(!config.maintenance.enabled);
+        assert_eq!(config.maintenance.concurrency, 2);
+        assert!(config.maintenance.catalogs(&config.catalog).is_empty());
+        let catalogs = r#"catalog.list = [
+            { type = "iceberg_local", name = "local", warehouse = "/tmp/warehouse", table_defaults = { "lakeserve.maintenance.enabled" = "true" } },
+            { type = "memory", name = "scratch", initial_database = ["default"] },
+        ]"#;
+        let config = load_with_file("maintenance", catalogs).unwrap();
+        assert_eq!(config.maintenance.catalogs(&config.catalog), ["local"]);
+        let CatalogType::IcebergLocal { table_defaults, .. } = &config.catalog.list[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            table_defaults
+                .get("lakeserve.maintenance.enabled")
+                .map(String::as_str),
+            Some("true")
+        );
+        let listed = format!("{catalogs}\nmaintenance.catalogs = [\"scratch\"]");
+        let config = load_with_file("maintenance_listed", &listed).unwrap();
+        assert_eq!(config.maintenance.catalogs(&config.catalog), ["scratch"]);
+        let unknown = format!("{catalogs}\nmaintenance.catalogs = [\"lake\"]");
+        let error = load_with_file("maintenance_unknown", &unknown).unwrap_err();
+        assert!(
+            error.to_string().contains("maintenance.catalogs"),
+            "{error}"
+        );
+        let zero = format!("{catalogs}\nmaintenance.concurrency = 0");
+        assert!(load_with_file("maintenance_zero", &zero).is_err());
     }
 
     #[test]

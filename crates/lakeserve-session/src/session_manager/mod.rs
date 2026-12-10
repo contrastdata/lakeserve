@@ -30,7 +30,8 @@ use crate::session_manager::session::{Evicted, Sessions};
 pub struct SessionManager {
     handle: ActorHandle<SessionManagerActor>,
     sessions: Sessions,
-    max_sessions: usize,
+    max_sessions: Option<usize>,
+    server_owned: bool,
     session_factory: Arc<dyn SessionFactory<ServerSessionInfo>>,
     job_runner_factory: Arc<dyn SessionJobRunnerFactory>,
 }
@@ -59,10 +60,38 @@ impl SessionManager {
         Ok(Self {
             handle,
             sessions,
-            max_sessions,
+            max_sessions: Some(max_sessions),
+            server_owned: false,
             session_factory: Arc::from(session_factory),
             job_runner_factory: Arc::from(job_runner_factory),
         })
+    }
+
+    /// A handle whose sessions count against the same limit but cannot be addressed by clients.
+    pub fn server_owned(&self) -> Self {
+        Self {
+            server_owned: true,
+            ..self.clone()
+        }
+    }
+
+    /// A private handle for background jobs that do not occupy a client session.
+    pub fn for_background_jobs(&self) -> Self {
+        Self {
+            max_sessions: None,
+            ..self.server_owned()
+        }
+    }
+
+    fn session_key(&self, id: String) -> SessionResult<String> {
+        const PREFIX: &str = "lakeserve-internal-";
+        if self.server_owned {
+            Ok(format!("{PREFIX}{id}"))
+        } else if id.starts_with(PREFIX) {
+            Err(SessionError::invalid("reserved server session ID"))
+        } else {
+            Ok(id)
+        }
     }
 
     /// The context of the session, created if there is none. Requests that race to create the
@@ -103,6 +132,7 @@ impl SessionManager {
         user_id: String,
         lease: bool,
     ) -> SessionResult<(SessionContext, Option<SessionLease>)> {
+        let session_id = self.session_key(session_id)?;
         let leased = |context: SessionContext| {
             let lease = lease
                 .then(|| context.extension::<ActivityTracker>().ok())
@@ -115,7 +145,9 @@ impl SessionManager {
             if let Some(context) = sessions.use_context(&session_id) {
                 return context.map(leased);
             }
-            sessions.check_room(self.max_sessions)?;
+            if let Some(limit) = self.max_sessions {
+                sessions.check_room(limit)?;
+            }
         }
         // TODO: The session ID is used in various storage paths, so it is assumed to be unique
         //   across all session managers, and it should contain only valid characters for a
@@ -139,8 +171,15 @@ impl SessionManager {
             if let Some(context) = sessions.use_context(&session_id) {
                 return context.map(leased);
             }
-            let evicted = sessions.make_room(self.max_sessions)?;
-            sessions.insert(session_id.clone(), context.clone());
+            let evicted = match self.max_sessions {
+                Some(limit) => sessions.make_room(limit)?,
+                None => None,
+            };
+            sessions.insert(
+                session_id.clone(),
+                context.clone(),
+                self.max_sessions.is_none(),
+            );
             let active_at = context
                 .extension::<ActivityTracker>()
                 .and_then(|tracker| tracker.track_activity())
@@ -184,6 +223,7 @@ impl SessionManager {
     /// Closes the session, whose ID the server then remembers, so that a later request that names
     /// it is refused. Succeeds without effect for a session that is not running.
     pub async fn delete_session(&self, session_id: String) -> SessionResult<()> {
+        let session_id = self.session_key(session_id)?;
         let (tx, rx) = oneshot::channel();
         let message = SessionManagerMessage::DeleteSession {
             session_id,
@@ -372,6 +412,22 @@ mod tests {
         manager
             .get_or_create_session_context(session_id.to_string(), "user".to_string())
             .await
+    }
+
+    #[tokio::test]
+    async fn server_owned_sessions_have_separate_handles() {
+        let mut system = ActorSystem::new();
+        let public = manager(&mut system);
+        let internal = session(&public.server_owned()).await.unwrap();
+        let client = session(&public).await.unwrap();
+        assert!(!Arc::ptr_eq(&internal.state_ref(), &client.state_ref()));
+        assert!(named(&public, "lakeserve-internal-session").await.is_err());
+        assert!(
+            public
+                .delete_session("lakeserve-internal-session".into())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]

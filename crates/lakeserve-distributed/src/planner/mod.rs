@@ -11,10 +11,12 @@ pub(crate) mod join_distribution;
 mod join_pruning_worker_tests;
 mod partition_collected_joins;
 mod placement;
+pub(crate) use spread::Memory;
 pub(crate) mod portability;
 mod qualify;
 mod runtime_filters;
 mod split;
+mod spread;
 mod stages;
 mod write;
 #[cfg(test)]
@@ -26,32 +28,36 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{JoinType, Result};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource};
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSource};
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, KeySetExpr};
+use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, KeySetExpr};
 use datafusion::physical_expr::utils::split_conjunction;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::fingerprint::PlanFingerprints;
+use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use datafusion::prelude::SessionConfig;
 use lakeserve_common::storage_credentials::is_scoped_scheme;
 use lakeserve_common_datafusion::fingerprint::query_fingerprints;
-use lakeserve_common_datafusion::scan::{StatisticsForBounds, parquet_scan};
+use lakeserve_common_datafusion::scan::{parquet_scan, without_statistics_bounds};
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::{Classification, PlacementClass, Role};
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::group_limit::GroupLimitExec;
 use lakeserve_execution::options::{DistributedOptions, JoinBuildReuse, LakeserveOptions};
@@ -62,6 +68,7 @@ use lakeserve_mesh::proto::FileTable;
 use self::exchange_unions::ExchangeUnionBranches;
 use self::join_distribution::exchange_bytes;
 use self::partition_collected_joins::PartitionCollectedJoins;
+pub(crate) use self::placement::FanoutStats;
 use self::placement::planned_files;
 pub(crate) use self::qualify::{
     Effects, JoinPruned, Reason, WhyNot, effects, mark_evaluated_build, replicated_build_bytes,
@@ -244,29 +251,113 @@ fn moves_or_finishes(node: &Arc<dyn ExecutionPlan>) -> bool {
 /// the stages it gathers under an operator other than those that only move or finish rows
 /// ([`moves_or_finishes`]). A stage's rows are its statistics' bytes, else the bytes its tasks read
 /// of files; `u64::MAX` for a stage with neither.
-fn coordinator_input_bytes(placed: &Arc<dyn ExecutionPlan>) -> u64 {
-    fn add(node: &Arc<dyn ExecutionPlan>, computed: bool, bytes: &mut u64) {
+fn coordinator_input_bytes(placed: &Arc<dyn ExecutionPlan>, estimates: &Estimates<'_>) -> u64 {
+    gathered_bytes(placed, false, estimates)
+}
+
+/// [`coordinator_input_bytes`], or with each stage counted at most the bytes of the inputs it
+/// returns rows of, if `bounded` ([`bytes_at_most`]).
+fn gathered_bytes(
+    placed: &Arc<dyn ExecutionPlan>,
+    bounded: bool,
+    estimates: &Estimates<'_>,
+) -> u64 {
+    fn add(
+        node: &Arc<dyn ExecutionPlan>,
+        computed: bool,
+        bounded: bool,
+        estimates: &Estimates<'_>,
+        bytes: &mut u64,
+    ) {
         if let Some(gather) = node.downcast_ref::<GatherExec>() {
             if computed {
                 let read: u64 = gather.tasks().iter().map(|task| task.bytes).sum();
-                let estimate = StatisticsContext::new()
-                    .compute(gather.stage().as_ref(), &StatisticsArgs::new())
-                    .ok()
-                    .and_then(|statistics| statistics.total_byte_size.get_value().copied())
-                    .map(|bytes| bytes as u64)
-                    .or((read > 0).then_some(read));
+                let estimate = match bounded {
+                    true => bytes_at_most(gather.stage(), estimates),
+                    false => estimated_bytes(gather.stage(), estimates),
+                }
+                .or((read > 0).then_some(read));
                 *bytes = bytes.saturating_add(estimate.unwrap_or(u64::MAX));
             }
             return;
         }
         let computed = computed || !moves_or_finishes(node);
         for child in node.children() {
-            add(child, computed, bytes);
+            add(child, computed, bounded, estimates, bytes);
         }
     }
     let mut bytes = 0;
-    add(placed, false, &mut bytes);
+    add(placed, false, bounded, estimates, &mut bytes);
     bytes
+}
+
+/// The bytes of `plan`'s rows by the query's estimates.
+fn estimated_bytes(plan: &Arc<dyn ExecutionPlan>, estimates: &Estimates<'_>) -> Option<u64> {
+    estimates.bytes(plan).map(|bytes| bytes as u64)
+}
+
+/// The bytes `plan` returns by its statistics, but at most those of the input it returns rows
+/// of, for operators that return at most their input's rows and columns: a semi or anti join
+/// returns rows of one input, as a filter, an aggregation by keys or a projection of columns do
+/// of theirs. Statistics of joins without the distinct counts of their keys may be far above.
+fn bytes_at_most(plan: &Arc<dyn ExecutionPlan>, estimates: &Estimates<'_>) -> Option<u64> {
+    // A scan without statistics of its bytes by the sizes of its files, as its tasks read them.
+    let own = estimated_bytes(plan, estimates).or_else(|| file_bytes(plan));
+    let through = rows_of(plan).and_then(|input| bytes_at_most(input, estimates));
+    match (own, through) {
+        (Some(own), Some(through)) => Some(own.min(through)),
+        (own, through) => own.or(through),
+    }
+}
+
+/// The bytes of the files `plan` scans, if it is a scan of files.
+fn file_bytes(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+    let config = plan
+        .downcast_ref::<DataSourceExec>()?
+        .data_source()
+        .downcast_ref::<FileScanConfig>()?;
+    let bytes = config
+        .file_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .map(|file| file.object_meta.size)
+        .sum::<u64>();
+    (bytes > 0).then_some(bytes)
+}
+
+/// The input whose rows, and of them at most its columns, `plan` returns, if any.
+fn rows_of(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
+    let input = if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        match join.join_type() {
+            JoinType::LeftSemi | JoinType::LeftAnti => join.left(),
+            JoinType::RightSemi | JoinType::RightAnti => join.right(),
+            _ => return None,
+        }
+    } else if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let columns_only = projection
+            .expr()
+            .iter()
+            .all(|expr| expr.expr.is::<Column>());
+        if !columns_only {
+            return None;
+        }
+        projection.input()
+    } else if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        // Groups of their keys, without values computed for each.
+        if !aggregate.aggr_expr().is_empty() {
+            return None;
+        }
+        aggregate.input()
+    } else if plan.is::<FilterExec>()
+        || plan.is::<RepartitionExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<CooperativeExec>()
+    {
+        plan.children()[0]
+    } else {
+        return None;
+    };
+    Some(input)
 }
 
 /// The dynamic filters that the scans of `planned` read and that the scans of `placed`, the plan
@@ -277,9 +368,17 @@ fn stripped_dynamic_filters(
     planned: &Arc<dyn ExecutionPlan>,
     placed: &Arc<dyn ExecutionPlan>,
 ) -> Result<usize> {
+    Ok(stripped_filter_ids(planned, placed)?.len())
+}
+
+/// The ids of the dynamic filters that [`stripped_dynamic_filters`] counts.
+fn stripped_filter_ids(
+    planned: &Arc<dyn ExecutionPlan>,
+    placed: &Arc<dyn ExecutionPlan>,
+) -> Result<HashSet<u64>> {
     let read = scan_dynamic_filters(planned)?;
     if read.is_empty() {
-        return Ok(0);
+        return Ok(read);
     }
     let mut kept = HashSet::new();
     let mut stages = vec![];
@@ -309,7 +408,38 @@ fn stripped_dynamic_filters(
                 .filter(|id| produced.contains(id)),
         );
     }
-    Ok(read.difference(&kept).count())
+    Ok(read.difference(&kept).copied().collect())
+}
+
+/// The bytes of the scans of `planned` that read a dynamic filter that `placed`, the plan as cut,
+/// strips (see [`stripped_dynamic_filters`]), as a worker decodes them: what the filter would have
+/// kept them from reading, at most all of it, which they now read. A placement that keeps a join here, away from the
+/// scans its filter reaches, costs that as well as the gathered rows the join computes over.
+fn unfiltered_scan_bytes(
+    planned: &Arc<dyn ExecutionPlan>,
+    placed: &Arc<dyn ExecutionPlan>,
+    estimates: &Estimates<'_>,
+) -> Result<u64> {
+    let stripped = stripped_filter_ids(planned, placed)?;
+    if stripped.is_empty() {
+        return Ok(0);
+    }
+    let mut bytes = 0u64;
+    planned.apply(|node| {
+        if node_scan_dynamic_filters(node)
+            .iter()
+            .any(|id| stripped.contains(id))
+        {
+            let scanned = node
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+                .map(qualify::scan_bytes_of)
+                .or_else(|| estimated_bytes(node, estimates));
+            bytes = bytes.saturating_add(scanned.unwrap_or(u64::MAX));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(bytes)
 }
 
 /// The ids of the dynamic filters that the scans of `plan` read.
@@ -341,6 +471,19 @@ pub(crate) fn distribute(
     plan: Arc<dyn ExecutionPlan>,
     session: &SessionConfig,
 ) -> Result<Distributed> {
+    let summaries = session.options().optimizer.hash_join_key_summary_pushdown;
+    distribute_summarizing(cluster, plan, session, summaries)
+}
+
+/// As [`distribute`], with runtime filters that carry summaries of their keys only if
+/// `summaries`: the session's `datafusion.optimizer.hash_join_key_summary_pushdown` as the
+/// query was planned, which the workers' own joins may do without.
+pub(crate) fn distribute_summarizing(
+    cluster: &Cluster,
+    plan: Arc<dyn ExecutionPlan>,
+    session: &SessionConfig,
+    summaries: bool,
+) -> Result<Distributed> {
     let config = session.options().as_ref();
     let workers = compatible_workers(cluster);
     if workers.is_empty() {
@@ -370,6 +513,8 @@ pub(crate) fn distribute(
                 .unwrap_or_else(|| Arc::new(query_fingerprints(config)))
         });
     let mut planner = StagePlanner::new(query, &workers, options);
+    planner.summaries = summaries;
+    planner.estimates = Estimates::of_session(session);
     planner.reuse = fingerprints.as_deref();
     planner.build_session =
         (reuse.enabled && reuse.join_builds != JoinBuildReuse::Off && !reuse.verify)
@@ -391,6 +536,7 @@ pub(crate) fn distribute(
         plan
     };
     // Partitioned joins are an improvement the plan can do without, should they not be placed.
+    // Each cut tried places its split stages; only the one that runs counts them.
     let mut placed = None;
     if planner.shuffle_partitions.is_some() {
         let rewritten = PartitionCollectedJoins::new(
@@ -399,28 +545,42 @@ pub(crate) fn distribute(
         )
         .optimize(Arc::clone(&root), config)?;
         if !Arc::ptr_eq(&rewritten, &root)
-            && let Some(cut) = planner.cut_checked(Arc::clone(&rewritten), config)?
+            && let (Some(cut), stats) =
+                planner.counting(|p| p.cut_checked(Arc::clone(&rewritten), config))?
         {
-            placed = Some((rewritten, cut));
+            placed = Some((rewritten, cut, stats));
         }
     }
     let placed = match placed {
         Some(placed) => Some(placed),
-        None => planner
-            .cut_checked(Arc::clone(&root), config)?
-            .map(|cut| (Arc::clone(&root), cut)),
+        None => match planner.counting(|p| p.cut_checked(Arc::clone(&root), config))? {
+            (Some(cut), stats) => Some((Arc::clone(&root), cut, stats)),
+            (None, _) => None,
+        },
     };
     if planner.shuffle_partitions.is_some() {
         let (planned, cut) = match &placed {
-            Some((planned, cut)) => (planned, Some(cut)),
+            Some((planned, cut, _)) => (planned, Some(cut)),
             None => (&root, None),
         };
-        if let Some((rewritten, cut)) = planner.exchanged_unions(planned, cut, config)? {
+        if let (Some((rewritten, cut)), stats) =
+            planner.counting(|p| p.exchanged_unions(planned, cut, config))?
+        {
+            cluster.placements().fanout(stats);
             return Distributed::placed(&rewritten, cut, fan_out);
+        }
+        if let (Some(branches), stats) =
+            planner.counting(|p| p.union_branch_stages(planned, cut, config))?
+        {
+            cluster.placements().fanout(stats);
+            return Distributed::placed(planned, branches, fan_out);
         }
     }
     match placed {
-        Some((planned, cut)) => Distributed::placed(&planned, cut, fan_out),
+        Some((planned, cut, stats)) => {
+            cluster.placements().fanout(stats);
+            Distributed::placed(&planned, cut, fan_out)
+        }
         None => Ok(Distributed::Unplaced(
             Unplaced::NotStaged,
             planner.refusal.into_inner(),
@@ -504,35 +664,10 @@ pub(crate) fn without_key_summary_scans(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|node| {
-        let Some((config, source)) = parquet_scan(&node) else {
-            return Ok(Transformed::no(node));
-        };
-        if !source.statistics_bounds() {
-            return Ok(Transformed::no(node));
-        }
-        let groups = config
-            .file_groups
-            .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .map(|unit| {
-                        let mut unit = unit.clone();
-                        if unit.extensions.get::<StatisticsForBounds>().is_some() {
-                            unit.statistics = None;
-                        }
-                        unit
-                    })
-                    .collect()
-            })
-            .collect();
-        let config = FileScanConfigBuilder::from(config.clone())
-            .with_source(Arc::new(source.clone().with_statistics_bounds(false)))
-            .with_file_groups(groups)
-            .build();
-        Ok(Transformed::yes(
-            DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
-        ))
+        Ok(match without_statistics_bounds(&node) {
+            Some(scan) => Transformed::yes(scan),
+            None => Transformed::no(node),
+        })
     })
     .map(|transformed| transformed.data)
 }
@@ -595,8 +730,9 @@ pub(crate) fn classify(
     })
 }
 
-/// The workers that would run `plan`, before join pruning: one if it would run on a single worker,
-/// else every compatible worker.
+/// The workers that would run `plan`: one if it would run on a single worker, weighed by the bytes
+/// placement weighs ([`SingleWorkerScans::placement_bytes`]), else every compatible worker. Before
+/// join pruning, a plan whose scans pruning may still cut is not taken as few-ranged.
 fn expected_workers(
     cluster: &Cluster,
     plan: &Arc<dyn ExecutionPlan>,
@@ -609,19 +745,158 @@ fn expected_workers(
     let Some(scans) = SingleWorkerScans::of(plan, options.replicated_rows_inline_max_size)? else {
         return Ok(workers.len());
     };
-    // After pruning, placement weighs what the scans were before it and no longer takes the
-    // few ranges left for few.
+    // After pruning, placement no longer takes the few ranges left for few.
     let ranges = match options.join_pruning_placement {
         true => usize::MAX,
         false => scans.splits.len(),
     };
     let single = runs_on_single_worker(
-        scans.bytes,
+        scans.placement_bytes(options),
         ranges,
         &workers,
         options.single_worker_threshold,
     );
-    Ok(if single { 1 } else { workers.len() })
+    let whole = single_worker_ranking(
+        cluster,
+        plan,
+        &scans,
+        single,
+        &workers,
+        options,
+        Weighing::Predict,
+    );
+    Ok(if whole.is_some() { 1 } else { workers.len() })
+}
+
+/// The workers ranked for running `plan`, which reads `scans`, whole on one of them, if it runs
+/// on one worker; `None` if it is spread over the workers.
+///
+/// It may run on one worker if it is `small` enough ([`runs_on_single_worker`]); then it does
+/// where that is estimated to cost less than spreading it ([`whole_or_spread`]), weighed by the
+/// bytes placement weighs ([`SingleWorkerScans::placement_bytes`]).
+fn single_worker_ranking(
+    cluster: &Cluster,
+    plan: &Arc<dyn ExecutionPlan>,
+    scans: &SingleWorkerScans<'_>,
+    small: bool,
+    workers: &[WorkerInfo],
+    options: &DistributedOptions,
+    weighing: Weighing,
+) -> Option<WholeRun> {
+    if !small {
+        return None;
+    }
+    // Peer reads where they happen: of files of stores the caches serve, on workers that serve.
+    let stores = scans.files.iter().map(|&(store, _)| store);
+    let peer_reads = split::reads_peers(options.peer_cache_reads, workers, stores);
+    let (ranking, idle) = whole_or_spread(
+        cluster,
+        scans.splits.iter(),
+        scans.placement_bytes(options),
+        spread_stages(plan),
+        workers,
+        options,
+        weighing,
+        peer_reads,
+    );
+    ranking.map(|ranking| {
+        let expected = ranking
+            .first()
+            .and_then(|&(worker, _)| idle.get(worker).copied());
+        WholeRun { ranking, expected }
+    })
+}
+
+/// A query that runs whole on one worker.
+struct WholeRun {
+    /// The workers it may run on, the best first, with the bytes each holds of what it reads.
+    ranking: Vec<(usize, u64)>,
+    /// The seconds it is estimated to take on the first of them when idle, if estimated.
+    expected: Option<f64>,
+}
+
+/// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
+/// for each hash repartition, which becomes an exchange between stages.
+fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    let mut stages = 1;
+    let _ = plan.apply(|node| {
+        if node
+            .downcast_ref::<datafusion::physical_plan::repartition::RepartitionExec>()
+            .is_some_and(|repartition| {
+                matches!(
+                    repartition.partitioning(),
+                    datafusion::physical_expr::Partitioning::Hash(..)
+                )
+            })
+        {
+            stages += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    stages
+}
+
+/// Whether weighing a piece of work places it, and so records the choice that the next weighing
+/// of it continues from ([`spread::Memory`]), or only predicts where it will be placed, as
+/// classifying a plan before planning it does, any number of times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Weighing {
+    Predict,
+    Place,
+}
+
+/// The workers ranked for running work small enough for one worker, which reads `splits` and
+/// decodes `decoded` bytes, whole on the first; `None` if it is to be spread over the owners of
+/// its ranges instead, in `stages` stages, as [`spread::choose`] weighs it by where its ranges
+/// were read and how busy the workers are. Without `spread_by_cost`, or with one worker, it
+/// runs whole on the worker owning the most of it.
+fn whole_or_spread<'a>(
+    cluster: &Cluster,
+    splits: impl Iterator<Item = &'a split::Split> + Clone,
+    decoded: u64,
+    stages: usize,
+    workers: &[WorkerInfo],
+    options: &DistributedOptions,
+    weighing: Weighing,
+    peer_reads: bool,
+) -> (Option<Vec<(usize, u64)>>, Vec<f64>) {
+    if workers.len() < 2 || !options.spread_by_cost {
+        return (Some(split::by_owned_bytes(workers, splits)), vec![]);
+    }
+    let splits: Vec<&split::Split> = splits.collect();
+    let recent = cluster.recent(workers);
+    let work = work_key(&splits);
+    let previous = cluster.previous_choice(work);
+    let (choice, idle, memory) = spread::choose(
+        &splits,
+        decoded,
+        stages,
+        workers,
+        options.fanout_load_bound,
+        &recent,
+        cluster.locality(),
+        previous,
+        peer_reads,
+    );
+    if weighing == Weighing::Place {
+        cluster.remember_choice(work, memory);
+    }
+    match choice {
+        spread::Choice::Whole(ranking) => (Some(ranking), idle),
+        spread::Choice::Spread => (None, idle),
+    }
+}
+
+/// What identifies a piece of work across queries: the ranges and columns it reads.
+fn work_key(splits: &[&split::Split]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = twox_hash::XxHash3_64::default();
+    for split in splits {
+        split.file.object_meta.location.as_ref().hash(&mut hasher);
+        split.range.hash(&mut hasher);
+        split.columns.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The scans of `plan` that every worker of a stage reads whole, as the build sides of collected
@@ -725,6 +1000,25 @@ struct StagePlanner<'a> {
     build_session: Option<&'a SessionConfig>,
     /// Why the last part of the plan tried as a stage did not qualify.
     refusal: RefCell<Option<WhyNot>>,
+    /// Whether each branch of a union kept here is tried as a stage of its own
+    /// ([`StagePlanner::union_branch_stages`]).
+    stage_union_branches: bool,
+    /// The runtime filters forwarded so far ([`StagePlanner::forward_targets`]): the exchange
+    /// node whose producers wait, and the nodes under the build side of the join they wait for.
+    forwarded_waits: RefCell<Vec<(usize, Arc<HashSet<usize>>)>>,
+    /// Whether runtime filters may carry summaries of their keys: the session's
+    /// `datafusion.optimizer.hash_join_key_summary_pushdown` as the query was planned.
+    summaries: bool,
+    /// The query's estimates, by which the planner sizes stages, exchanges and filters as the
+    /// optimizer rules sized the plan (see [`Estimates`]).
+    estimates: Estimates<'static>,
+    /// The workers' shares of split stages ([`Shares`]), taken once for the query so that its
+    /// stages agree; `None` if they are placed by cores alone.
+    ///
+    /// [`Shares`]: crate::shedding::Shares
+    shares: Option<Vec<f64>>,
+    /// What placing split stages did since it was last taken: one cut's worth.
+    fanout_stats: RefCell<FanoutStats>,
 }
 
 /// A plan with its unions' branches exchanged, and that plan as cut.
@@ -741,11 +1035,22 @@ impl<'a> StagePlanner<'a> {
         }
     }
 
+    /// Whether the workers that run a stage report what it observed for the coordinator's
+    /// history: if it keeps one, and the stage scans tables (`file_tables`) or `reads_exchanges`,
+    /// whose rows the stage's operators are keyed by as the plans that feed them (see
+    /// [`crate::reports::history_read`]).
+    fn observes(&self, file_tables: &[FileTable], reads_exchanges: bool) -> bool {
+        self.query.cluster.reports().is_some() && (!file_tables.is_empty() || reads_exchanges)
+    }
+
     fn new(query: Arc<Query>, workers: &'a [WorkerInfo], options: &'a DistributedOptions) -> Self {
         // Exchanges hash rows over one partition per worker core.
         let shuffle_partitions = (workers.len() > 1
             && workers.iter().all(|w| !w.address.is_empty()))
         .then(|| workers.iter().map(|w| w.cores as usize).sum());
+        let shares = (options.fanout_load_aware && workers.len() > 1)
+            .then(|| query.cluster.shares().of(workers))
+            .flatten();
         Self {
             query,
             workers,
@@ -755,7 +1060,23 @@ impl<'a> StagePlanner<'a> {
             reuse: None,
             build_session: None,
             refusal: RefCell::new(None),
+            stage_union_branches: false,
+            forwarded_waits: RefCell::new(vec![]),
+            summaries: true,
+            estimates: Estimates::unregistered(),
+            shares,
+            fanout_stats: RefCell::default(),
         }
+    }
+
+    /// What `cut` returns, with what placing the split stages of that cut did.
+    fn counting<T>(
+        &mut self,
+        cut: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, FanoutStats)> {
+        self.fanout_stats.take();
+        let cut = cut(self)?;
+        Ok((cut, self.fanout_stats.take()))
     }
 
     /// The plan with its stages cut out, or `None` if nothing qualifies or the cut plan no
@@ -772,7 +1093,7 @@ impl<'a> StagePlanner<'a> {
         // Scans left here lose the dynamic filters no node produces, as a partitioned join's.
         let placed = strip_orphaned_dynamic_filters(placed.data)?;
         // The cut runs after the physical optimizer: check the plan again.
-        match SanityCheckPlan::new().optimize(Arc::clone(&placed), config) {
+        match check_plan_tree_sanity(&placed, &config.optimizer) {
             Ok(_) => Ok(Some(placed)),
             Err(e) => {
                 log::warn!("not distributing a plan that fails the sanity check once cut: {e}");
@@ -804,9 +1125,23 @@ impl<'a> StagePlanner<'a> {
                 return Ok(Transformed::yes(replace_children(plan, vec![stage])?));
             }
         }
+        // A union that stays here concatenates its branches' partitions, which need not come
+        // from one process: each branch that no gathering node starts runs as a stage of its own
+        // and is gathered, rather than only the inputs of its operators. Otherwise the joins and
+        // aggregations at the top of a branch, between the union and the exchanges they read,
+        // would run here over the gathered rows of those exchanges.
+        let union_branches = self.stage_union_branches && plan.is::<UnionExec>();
         let mut changed = false;
         let mut children = vec![];
         for child in plan.children() {
+            if union_branches
+                && GatherMode::of(child).is_none()
+                && let Some(stage) = self.gather_stage(child, GatherMode::Union { fetch: None })?
+            {
+                changed = true;
+                children.push(stage);
+                continue;
+            }
             let child = self.cut(Arc::clone(child))?;
             changed |= child.transformed;
             children.push(child.data);
@@ -855,7 +1190,10 @@ impl<'a> StagePlanner<'a> {
     /// that is worth an exchange.
     ///
     /// The gate is the coordinator's input: the estimated bytes of gathered rows that it computes
-    /// over in `cut` ([`coordinator_input_bytes`]). The rewrite is taken only when that is more
+    /// over in `cut` ([`coordinator_input_bytes`]), with the bytes of the scans that lose their
+    /// dynamic filters as the joins producing them stay here ([`unfiltered_scan_bytes`]): a join
+    /// over few gathered rows costs the coordinator little, but what its filter would have
+    /// pruned is read whole. The rewrite is taken only when that is more
     /// than one exchange's price ([`exchange_bytes`], 128 MiB unless `costed_join_exchange_bytes`
     /// sets it), and the rewritten plan, as cut, leaves the coordinator less and runs every
     /// [`PartitionedUnionExec`] in a stage. The price is the join-distribution cost model's: what
@@ -873,12 +1211,13 @@ impl<'a> StagePlanner<'a> {
     ) -> Result<Option<Exchanged>> {
         let here = match cut {
             Some(cut) if coordinator_residue(cut)?.is_empty() => return Ok(None),
-            Some(cut) => coordinator_input_bytes(cut),
+            Some(cut) => coordinator_input_bytes(cut, &self.estimates)
+                .saturating_add(unfiltered_scan_bytes(planned, cut, &self.estimates)?),
             None => u64::MAX,
         };
         log::debug!(
-            "query {}: the coordinator computes over {here} bytes of gathered rows; an exchange \
-             costs {}",
+            "query {}: the coordinator computes over {here} bytes of gathered rows and of scans \
+             whose dynamic filters the placement strips; an exchange costs {}",
             self.query.id,
             exchange_bytes(self.options)
         );
@@ -897,7 +1236,9 @@ impl<'a> StagePlanner<'a> {
             return Ok(None);
         };
         let residue = coordinator_residue(&exchanged)?;
-        let there = coordinator_input_bytes(&exchanged);
+        let there = coordinator_input_bytes(&exchanged, &self.estimates).saturating_add(
+            unfiltered_scan_bytes(&rewritten, &exchanged, &self.estimates)?,
+        );
         if residue.iter().any(|name| name == "PartitionedUnionExec")
             || (cut.is_some() && there >= here)
         {
@@ -911,8 +1252,60 @@ impl<'a> StagePlanner<'a> {
         Ok(Some((rewritten, exchanged)))
     }
 
+    /// `planned` as cut with each branch of a union kept here run as a stage of its own, when
+    /// that moves work off the coordinator worth more than a stage boundary: as
+    /// [`StagePlanner::exchanged_unions`] does for a union under a hash repartition, gated by the
+    /// estimated bytes of gathered rows the coordinator computes over in `cut` and of the scans
+    /// that lose their dynamic filters, and taken only if those are then fewer, each stage
+    /// counted at most the bytes of the input it returns rows of ([`bytes_at_most`]). A union under an aggregation without keys, as of
+    /// `SELECT sum(x) FROM (... UNION ALL ...)`, has no repartition to exchange its branches by:
+    /// the joins and aggregations at the top of its branches ran here over the gathered rows of
+    /// the exchanges they read.
+    fn union_branch_stages(
+        &mut self,
+        planned: &Arc<dyn ExecutionPlan>,
+        cut: Option<&Arc<dyn ExecutionPlan>>,
+        config: &ConfigOptions,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let here = match cut {
+            Some(cut)
+                if !coordinator_residue(cut)?
+                    .iter()
+                    .any(|name| name == "UnionExec") =>
+            {
+                return Ok(None);
+            }
+            // Both placements count each gathered stage at most the bytes of the input it
+            // returns rows of: a semi join of exchanges often has no statistics.
+            Some(cut) => gathered_bytes(cut, true, &self.estimates)
+                .saturating_add(unfiltered_scan_bytes(planned, cut, &self.estimates)?),
+            None => u64::MAX,
+        };
+        if here <= exchange_bytes(self.options) {
+            return Ok(None);
+        }
+        self.stage_union_branches = true;
+        let branches = self.cut_checked(Arc::clone(planned), config);
+        self.stage_union_branches = false;
+        let Some(branches) = branches? else {
+            return Ok(None);
+        };
+        let there = gathered_bytes(&branches, true, &self.estimates)
+            .saturating_add(unfiltered_scan_bytes(planned, &branches, &self.estimates)?);
+        if there >= here {
+            return Ok(None);
+        }
+        log::debug!(
+            "query {}: union branches staged; the coordinator computes over {there} bytes of \
+             gathered rows, not {here}",
+            self.query.id
+        );
+        Ok(Some(branches))
+    }
+
     /// Records why a part of the plan does not run as a stage.
     fn refuse(&self, why: WhyNot) {
+        log::debug!("not a stage: {why}");
         *self.refusal.borrow_mut() = Some(why);
     }
 
@@ -999,10 +1392,7 @@ impl<'a> StagePlanner<'a> {
             };
             let id = self.next_exchange;
             self.next_exchange += 1;
-            let rows = StatisticsContext::new()
-                .compute(exchange.input.as_ref(), &StatisticsArgs::new())
-                .ok()
-                .and_then(|statistics| statistics.num_rows.get_value().copied());
+            let rows = self.estimates.rows(exchange.input);
             inputs.push(PlannedExchange {
                 id,
                 rows,
@@ -1038,19 +1428,16 @@ impl<'a> StagePlanner<'a> {
             return Ok(None);
         }
         let ranges = scans.splits.len();
-        // A query whose scans join pruning cut is weighed by what its joins see, the scans as
-        // their own filters would have cut them, and the build rows it carries; and the few
-        // ranges left after pruning do not make it few-ranged.
-        let (bytes, few_ranges) = match scans.pruned && self.options.join_pruning_placement {
-            true => (scans.bytes_before + scans.build_bytes, usize::MAX),
-            false => (scans.bytes, ranges),
-        };
-        let single = runs_on_single_worker(
-            bytes,
-            few_ranges,
+        let whole = single_worker_ranking(
+            &self.query.cluster,
+            plan,
+            &scans,
+            scans.on_single_worker(self.workers, self.options),
             self.workers,
-            self.options.single_worker_threshold,
+            self.options,
+            Weighing::Place,
         );
+        let single = whole.is_some();
         if scans.pruned {
             let counter = match single {
                 true => &JOIN_PRUNING.single_worker,
@@ -1071,32 +1458,48 @@ impl<'a> StagePlanner<'a> {
                 scans.build_bytes
             );
         }
-        if !single {
+        let Some(whole) = whole else {
             log::debug!(
                 "query {}: scans read about {} bytes in {ranges} ranges; fanning out",
                 self.query.id,
                 scans.bytes
             );
             return Ok(None);
-        }
-        let ranking = split::by_owned_bytes(self.workers, scans.splits.iter())
+        };
+        let WholeRun {
+            ranking: whole,
+            expected,
+        } = whole;
+        let ranking = whole
             .into_iter()
             .map(|(w, bytes)| (self.workers[w].id.clone(), bytes))
             .collect();
         let root = GatherMode::Union { fetch: None }.on_worker(Arc::clone(plan));
         let file_tables = self.file_tables(&root);
+        let owned_ranges = self.owned_ranges(&root, None);
         let Some(encoded) = encode_stage(Arc::clone(&root), self.build_session)? else {
             return Ok(None);
         };
-        let placement = Placement::Balanced { ranking };
+        let placement = Placement::Balanced {
+            ranking,
+            load_aware: self.options.single_load_aware,
+        };
         let task = StageTask {
             splits: ranges,
             bytes: scans.bytes,
             planned_files: planned_files(scans.files),
+            observe: self.observes(&file_tables, false),
             file_tables,
             shared_builds: encoded.builds,
             routing_builds: encoded.routing_builds,
+            reads: split::reads(&scans.splits),
+            expected,
+            owned_ranges: owned_ranges.into(),
             ..StageTask::new(Role::WorkerWhole, placement, encoded.plan)
+        };
+        let peers = match task.owned_ranges.is_empty() {
+            true => vec![],
+            false => self.peers(),
         };
         let gather = GatherExec::try_new(
             Arc::clone(&self.query),
@@ -1104,6 +1507,7 @@ impl<'a> StagePlanner<'a> {
             GatherMode::Union { fetch: None },
             vec![task],
         )?
+        .with_peers(peers)
         .with_fingerprint(self.fingerprint_of(plan)?);
         Ok(Some(Arc::new(gather)))
     }
@@ -1151,6 +1555,32 @@ struct SingleWorkerScans<'a> {
 }
 
 impl<'a> SingleWorkerScans<'a> {
+    /// The bytes placement weighs these scans by: what their joins see, the scans as their own
+    /// filters would have cut them and the build rows they carry, if join pruning cut them; else
+    /// what they read.
+    fn placement_bytes(&self, options: &DistributedOptions) -> u64 {
+        match self.pruned && options.join_pruning_placement {
+            true => self.bytes_before + self.build_bytes,
+            false => self.bytes,
+        }
+    }
+
+    /// Whether the query of these scans runs on a single worker of `workers`: weighed by
+    /// [`Self::placement_bytes`], and the few ranges left after join pruning do not make it
+    /// few-ranged.
+    fn on_single_worker(&self, workers: &[WorkerInfo], options: &DistributedOptions) -> bool {
+        let ranges = match self.pruned && options.join_pruning_placement {
+            true => usize::MAX,
+            false => self.splits.len(),
+        };
+        runs_on_single_worker(
+            self.placement_bytes(options),
+            ranges,
+            workers,
+            options.single_worker_threshold,
+        )
+    }
+
     /// The scans of `plan`, or `None` if one of its leaves needs the coordinator. Rows held in
     /// memory ride in the plan up to `rows_inline_max` bytes, counted as a build's rows.
     fn of(plan: &'a Arc<dyn ExecutionPlan>, rows_inline_max: usize) -> Result<Option<Self>> {
@@ -1202,7 +1632,10 @@ impl<'a> SingleWorkerScans<'a> {
                 }
                 let url = config.object_store_url.as_str();
                 scans.files.extend(files.iter().map(|file| (url, *file)));
-                scans.splits.extend(split_files(files));
+                let columns = qualify::read_column_names(config);
+                scans
+                    .splits
+                    .extend(split::reading(split_files(files), &columns));
             }
             Ok(TreeNodeRecursion::Continue)
         })?;

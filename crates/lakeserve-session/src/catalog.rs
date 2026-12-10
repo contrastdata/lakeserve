@@ -185,6 +185,8 @@ fn catalog_provider(
             sigv4_region,
             sigv4_service,
             warehouse_location,
+            gzip,
+            vended_credentials,
             cache,
         } => {
             let options = IcebergRestCatalogOptions {
@@ -206,6 +208,8 @@ fn catalog_provider(
                 table_state: table_state_options(cache),
                 metadata_files: shared.metadata_files.clone(),
                 warehouse_location: warehouse_location.clone(),
+                gzip: *gzip,
+                vended_credentials: *vended_credentials,
             };
             let provider = shared_catalog_provider(
                 name,
@@ -220,6 +224,7 @@ fn catalog_provider(
         CatalogType::IcebergLocal {
             name,
             warehouse,
+            table_defaults,
             cache,
         } => {
             let files = shared.metadata_files.clone().ok_or_else(|| {
@@ -234,7 +239,17 @@ fn catalog_provider(
             };
             let provider = shared_catalog_provider(
                 name,
-                || IcebergLocalCatalogProvider::try_new(name.to_string(), options),
+                || {
+                    Ok(
+                        IcebergLocalCatalogProvider::try_new(name.to_string(), options)?
+                            .with_table_defaults(
+                                table_defaults
+                                    .iter()
+                                    .map(|(key, value)| (key.clone(), value.clone()))
+                                    .collect(),
+                            ),
+                    )
+                },
                 cache,
                 runtime,
                 cache_manager,
@@ -418,6 +433,8 @@ mod tests {
             sigv4_region: None,
             sigv4_service: None,
             warehouse_location: None,
+            gzip: true,
+            vended_credentials: true,
             cache,
         }
     }

@@ -1,6 +1,7 @@
 //! [`GatherExec`]: the coordinator's end of a stage, one output partition per task, streamed
 //! from its worker over the mesh.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,10 +31,11 @@ use datafusion::physical_plan::{
     ReplaceChildrenOptions, SpillManager,
 };
 use futures::StreamExt;
+use lakeserve_common_datafusion::session::policy::Grant;
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_mesh::proto::{
-    FileTable, Peer, PlannedFile, RuntimeFilterBuild, RuntimeFilterUse, SharedBuild, ShuffleInput,
-    ShuffleStage, StartTask,
+    FileTable, OwnedRange, Peer, PlannedFile, RuntimeFilterBuild, RuntimeFilterUse, SharedBuild,
+    ShuffleInput, ShuffleStage, StartTask,
 };
 use lakeserve_mesh::{Frame, FrameKind, MeshError, MeshResult, StreamReceiver, WorkerInfo};
 use prost::Message;
@@ -42,10 +44,12 @@ use crate::cluster::Cluster;
 use crate::error::{without_kind_prefix, worker_lost};
 use crate::ipc::BatchDecoder;
 use crate::load::Running;
+use crate::locality::RangeRead;
 use crate::query::{Query, encode_policy, encode_role};
 use crate::runner::{JOIN_PRUNING, JoinPruningCounters};
 use crate::shared_build::SharedRows;
 use crate::stage_input::exchanged;
+use crate::task_times::TaskTimer;
 use crate::write_output::WriteOutput;
 
 /// How the coordinator combines the streams of a stage's tasks.
@@ -114,25 +118,44 @@ pub(crate) enum Placement {
         worker: String,
         fallbacks: Vec<String>,
     },
-    /// On the first worker of `ranking` with room for it when it starts.
-    Balanced { ranking: Vec<(String, u64)> },
+    /// On the first worker of `ranking` with room for it when it starts; with `load_aware`, a
+    /// worker whose host stays much busier than the others' has room for fewer.
+    Balanced {
+        ranking: Vec<(String, u64)>,
+        load_aware: bool,
+    },
 }
 
 impl Placement {
-    /// The worker the task starts on, counted as running there.
-    fn first(&self, cluster: &Cluster, builds: &[Vec<u8>]) -> Option<(String, Running)> {
+    /// The worker the task starts on, counted as running there; a query admitted with `grant` on
+    /// its worker goes where the grant fits if it may choose (see [`Cluster::start_single`]).
+    fn first(
+        &self,
+        cluster: &Cluster,
+        builds: &[Vec<u8>],
+        grant: Option<Grant>,
+    ) -> Option<(String, Running)> {
         let live = cluster.workers();
         match self {
             Placement::Fixed { worker, .. } => {
                 let running = cluster.load().start(worker, live_cores(&live, worker));
                 Some((worker.clone(), running))
             }
-            Placement::Balanced { ranking } => cluster.start_single(ranking, builds, &live),
+            Placement::Balanced {
+                ranking,
+                load_aware,
+            } => cluster.start_single(ranking, builds, &live, grant, *load_aware),
         }
     }
 
     /// The worker the task runs on again after losing `lost`.
-    fn next(&self, cluster: &Cluster, lost: &str, builds: &[Vec<u8>]) -> Option<(String, Running)> {
+    fn next(
+        &self,
+        cluster: &Cluster,
+        lost: &str,
+        builds: &[Vec<u8>],
+        grant: Option<Grant>,
+    ) -> Option<(String, Running)> {
         let live: Vec<WorkerInfo> = cluster
             .workers()
             .iter()
@@ -147,7 +170,10 @@ impl Placement {
                 let running = cluster.load().start(id, live_cores(&live, id));
                 Some((id.clone(), running))
             }
-            Placement::Balanced { ranking } => cluster.start_single(ranking, builds, &live),
+            Placement::Balanced {
+                ranking,
+                load_aware,
+            } => cluster.start_single(ranking, builds, &live, grant, *load_aware),
         }
     }
 }
@@ -182,11 +208,21 @@ pub(crate) struct StageTask {
     /// The table versions of the files the task's own stage scans, for what it observes of
     /// them; none if the coordinator keeps no history.
     pub(crate) file_tables: Vec<FileTable>,
+    /// Whether the task's own stage reports what it observes, for the coordinator's history.
+    pub(crate) observe: bool,
     /// Coordinator identities of the hash builds in the encoded stage.
     pub(crate) routing_builds: Vec<Vec<u8>>,
     /// The evaluated builds the task's stages read by reference, whose rows its request carries
     /// to its worker if no earlier request of the query did.
     pub(crate) shared_builds: Vec<Arc<SharedRows>>,
+    /// What the task's own stage reads of file ranges: the worker that runs the task is recorded
+    /// as their reader.
+    pub(crate) reads: Arc<[RangeRead]>,
+    /// The seconds the task is estimated to take on an idle worker, if placement weighed it.
+    pub(crate) expected: Option<f64>,
+    /// The ranges of data files the task's stages read, with the workers that own them: the
+    /// worker that runs the task reads those it does not own from their owners' caches.
+    pub(crate) owned_ranges: Arc<[OwnedRange]>,
 }
 
 impl StageTask {
@@ -207,8 +243,42 @@ impl StageTask {
             filter_uses: vec![],
             planned_files: vec![],
             file_tables: vec![],
+            observe: false,
             routing_builds: vec![],
             shared_builds: vec![],
+            reads: Arc::new([]),
+            expected: None,
+            owned_ranges: Arc::new([]),
+        }
+    }
+
+    /// Records the worker that runs the task as the reader of the ranges it reads, and the owner
+    /// of each range it reads from the owner's cache as a reader too: the owner caches what it
+    /// serves, and the worker what it reads from it again.
+    fn record_reads(&self, cluster: &Cluster, worker: &str) {
+        if self.reads.is_empty() {
+            return;
+        }
+        let locality = cluster.locality();
+        locality.record(worker, self.reads.iter());
+        let owners: HashMap<(&str, u64), &str> = (self.owned_ranges.iter())
+            .filter(|owned| owned.owner != worker)
+            .map(|owned| {
+                let key = (owned.location.as_str(), owned.placement);
+                (key, owned.owner.as_str())
+            })
+            .collect();
+        if owners.is_empty() {
+            return;
+        }
+        let mut by_owner: BTreeMap<&str, Vec<&RangeRead>> = BTreeMap::new();
+        for read in self.reads.iter() {
+            if let Some(owner) = owners.get(&(read.location.as_str(), read.range)) {
+                by_owner.entry(owner).or_default().push(read);
+            }
+        }
+        for (owner, reads) in by_owner {
+            locality.record(owner, reads);
         }
     }
 }
@@ -465,8 +535,14 @@ impl ExecutionPlan for GatherExec {
         };
         let (worker, running) = task
             .placement
-            .first(&self.query.cluster, &task.routing_builds)
+            .first(
+                &self.query.cluster,
+                &task.routing_builds,
+                self.query.policy.worker_grant,
+            )
             .ok_or_else(|| worker_lost(format!("no worker is left for {}", self.query.id)))?;
+        task.record_reads(&self.query.cluster, &worker);
+        let timer = self.query.cluster.start_task(&worker);
         let stream = TaskStream {
             query: Arc::clone(&self.query),
             tasks: Arc::clone(&self.tasks),
@@ -474,6 +550,7 @@ impl ExecutionPlan for GatherExec {
             peers: Arc::clone(&self.peers),
             worker,
             running: Some(running),
+            timer: Some(timer),
             attempt: 0,
             receiver: None,
             decoder: BatchDecoder::new(self.schema()),
@@ -515,6 +592,8 @@ struct TaskStream {
     worker: String,
     /// The task counted as running on `worker`.
     running: Option<Running>,
+    /// The task timed on `worker`.
+    timer: Option<TaskTimer>,
     attempt: u32,
     receiver: Option<StreamReceiver>,
     decoder: BatchDecoder,
@@ -537,6 +616,12 @@ impl TaskStream {
         let batch = self.receive().await;
         if !matches!(batch, Some(Ok(_))) {
             self.finished = true;
+        }
+        if batch.is_none()
+            && let Some(timer) = self.timer.take()
+        {
+            let expected = self.tasks.get(self.index).and_then(|task| task.expected);
+            self.query.cluster.finish_task(timer, expected);
         }
         match &batch {
             Some(Ok(batch)) => {
@@ -637,6 +722,10 @@ impl TaskStream {
                 });
             }
         }
+        // A worker that reports its memory will report what the query held there.
+        if let Some(grant) = self.query.policy.worker_grant {
+            self.query.cluster.grant_sent(&self.worker, grant.id);
+        }
         let request = StartTask {
             query_id: self.query.id.to_string(),
             plan: task.plan.to_vec(),
@@ -654,6 +743,11 @@ impl TaskStream {
             routing_builds: task.routing_builds.clone(),
             policy: Some(encode_policy(self.query.policy)),
             role: encode_role(task.role) as i32,
+            observe: task.observe,
+            owned_ranges: (task.owned_ranges.iter())
+                .filter(|range| range.owner != self.worker)
+                .cloned()
+                .collect(),
         };
         mux.send(Frame::new(
             FrameKind::StartTask,
@@ -677,6 +771,7 @@ impl TaskStream {
             &self.query.cluster,
             &self.worker,
             &self.task().routing_builds,
+            self.query.policy.worker_grant,
         ) else {
             return Err(self.failure(error, retryable));
         };
@@ -685,10 +780,12 @@ impl TaskStream {
             self.query.id,
             self.worker
         );
+        self.task().record_reads(&self.query.cluster, &next);
         if let Some(output) = &mut self.write_output {
             output.reset();
         }
         self.running = Some(running);
+        self.timer = Some(self.query.cluster.start_task(&next));
         self.worker = next;
         self.attempt += 1;
         Ok(())

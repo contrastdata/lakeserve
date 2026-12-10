@@ -10,6 +10,7 @@ use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::{Stream, StreamExt};
+use lakeserve_common_datafusion::history::HistoryScope;
 use lakeserve_common_datafusion::session::job::{
     Analyzed, JobAnalysis, JobRunner, Replan, WrittenFile,
 };
@@ -60,7 +61,10 @@ impl RuntimeJobRunner {
         &self,
         run: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
-        let mut task = AbortOnDrop(self.runtime.spawn(run));
+        // The work sees as much of the history as the query was planned with (see
+        // `HistoryScope`), on whichever runtime it runs.
+        let scope = HistoryScope::current();
+        let mut task = AbortOnDrop(self.runtime.spawn(scope.run(run)));
         (&mut task.0)
             .await
             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?

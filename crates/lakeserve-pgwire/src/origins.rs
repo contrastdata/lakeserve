@@ -2,7 +2,6 @@
 //! `RowDescription` tells for each column that is a plain reference to a column of a table,
 //! as PostgreSQL does, and 0 for the others.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
@@ -205,7 +204,7 @@ pub(crate) fn with_origins(schema: &SchemaRef, origins: &[Option<(u32, i16)>]) -
         .zip(origins)
         .map(|(field, origin)| match origin {
             Some((table, column)) => {
-                let mut metadata: HashMap<String, String> = field.metadata().clone();
+                let mut metadata = field.metadata().clone();
                 metadata.insert(TABLE_KEY.to_string(), table.to_string());
                 metadata.insert(COLUMN_KEY.to_string(), column.to_string());
                 Arc::new(field.as_ref().clone().with_metadata(metadata))

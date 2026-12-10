@@ -22,21 +22,24 @@ use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_mesh::proto::{
-    Peer, RuntimeFilterBuild, RuntimeFilterUse, ShuffleInput, ShuffleStage,
+    HistoryRead, OwnedRange, Peer, RuntimeFilterBuild, RuntimeFilterUse, ShuffleInput, ShuffleStage,
 };
 
 use super::placement::planned_files;
 use super::qualify::PartitionedScan;
 use super::runtime_filters::{
-    PlannedFilter, ScanFilters, keyed_scans, runtime_filters, size_filters,
+    PlannedFilter, ScanFilters, keyed_scans, rows_read, runtime_filters, scan_tables, size_filters,
 };
+use super::split::owned_ranges;
 use super::write::{resize_leaf_writer, size_writer_assignments, writer_partitions};
 use super::{Reason, StagePlanner, WhyNot};
 use crate::codec::StageCodec;
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
+use crate::locality::RangeRead;
 use crate::proto::{
     RemoteExecutionCodec, encode_remote_physical_expr, encode_remote_physical_plan,
 };
+use crate::reports::{UNKNOWN_REDUCTION, history_read};
 use crate::shared_build::{SharedRows, with_shared_references};
 use crate::stage_input::{StageInputExec, exchanged};
 
@@ -75,7 +78,25 @@ struct Producers {
     builds_by_worker: Vec<Vec<Arc<SharedRows>>>,
     /// The workers that produce each exchange.
     by_exchange: BTreeMap<u32, Vec<usize>>,
+    /// What the stages each worker runs read of file ranges.
+    reads_by_worker: Vec<Vec<RangeRead>>,
+    /// The ranges those stages read that other workers own, with their owners.
+    owned_by_worker: Vec<Vec<OwnedRange>>,
     partition_counts: BTreeMap<u32, usize>,
+}
+
+impl Producers {
+    /// Nothing produced yet, for `workers` workers.
+    fn for_workers(workers: usize) -> Self {
+        Self {
+            by_worker: vec![vec![]; workers],
+            builds_by_worker: vec![vec![]; workers],
+            by_exchange: BTreeMap::new(),
+            reads_by_worker: vec![vec![]; workers],
+            owned_by_worker: vec![vec![]; workers],
+            partition_counts: BTreeMap::new(),
+        }
+    }
 }
 
 impl StagePlanner<'_> {
@@ -92,8 +113,9 @@ impl StagePlanner<'_> {
             .map(|scan| (scan.node, scan.config.object_store_url.as_str()))
             .collect();
         let mut tasks = vec![];
-        let assignments = self.place_leaf(partitioned);
-        let assignments = match writer_partitions(plan)? {
+        let writers = writer_partitions(plan)?;
+        let assignments = self.place_leaf(partitioned, writers.is_some());
+        let assignments = match writers {
             Some(writers) => size_writer_assignments(assignments, writers)
                 .into_iter()
                 .map(|(assignment, count)| (assignment, Some(count)))
@@ -105,12 +127,16 @@ impl StagePlanner<'_> {
         };
         for (assignment, writers) in assignments {
             let planned_files = planned_files(assignment.files(&urls));
+            let reads = assignment.reads();
+            let expected = assignment.expected;
             let (splits, bytes) = (assignment.split_count(), assignment.bytes());
             let placement = Placement::Fixed {
                 worker: self.workers[assignment.worker].id.clone(),
                 fallbacks: self.worker_ids(&assignment.fallbacks),
             };
+            let worker = assignment.worker;
             let stage = self.with_splits(plan, partitioned, assignment)?;
+            let owned_ranges = self.owned_ranges(&stage, Some(worker));
             let stage = match writers {
                 Some(writers) => resize_leaf_writer(stage, writers)?,
                 None => stage,
@@ -125,9 +151,13 @@ impl StagePlanner<'_> {
                 splits,
                 bytes,
                 planned_files,
+                observe: self.observes(&file_tables, false),
                 file_tables,
                 shared_builds: encoded.builds,
                 routing_builds: encoded.routing_builds,
+                reads,
+                expected,
+                owned_ranges: owned_ranges.into(),
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
             });
         }
@@ -142,9 +172,32 @@ impl StagePlanner<'_> {
                 })
                 .collect::<Vec<_>>()
         );
+        // Where to reach the owners of the ranges the tasks read from their caches.
+        let peers = match tasks.iter().any(|task| !task.owned_ranges.is_empty()) {
+            true => self.peers(),
+            false => vec![],
+        };
         let gather = GatherExec::try_new(Arc::clone(&self.query), Arc::clone(plan), gather, tasks)?
+            .with_peers(peers)
             .with_fingerprint(self.fingerprint_of(plan)?.map(of_node));
         Ok(Some(Arc::new(gather)))
+    }
+
+    /// The ranges that the scans of `plan` read, with the workers that own them, those of the
+    /// worker `except` left out, for the worker that runs it to read the rest from their owners'
+    /// caches; none unless the session reads peers' caches.
+    pub(super) fn owned_ranges(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        except: Option<usize>,
+    ) -> Vec<OwnedRange> {
+        match self.options.peer_cache_reads
+            && self.workers.len() > 1
+            && super::split::serve_peers(self.workers)
+        {
+            true => owned_ranges(plan, self.workers, except),
+            false => vec![],
+        }
     }
 
     /// The [`stage_fingerprint`] of `plan` with those of the nodes under it, for a session that
@@ -169,13 +222,8 @@ impl StagePlanner<'_> {
         gather: GatherMode,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let owners = self.workers.len();
-        let mut producers = Producers {
-            by_worker: vec![vec![]; owners],
-            builds_by_worker: vec![vec![]; owners],
-            by_exchange: BTreeMap::new(),
-            partition_counts: BTreeMap::new(),
-        };
-        let mut filters = runtime_filters(plan, inputs, 0, self.scan_filters())?;
+        let mut producers = Producers::for_workers(owners);
+        let mut filters = runtime_filters(plan, inputs, 0, self.scan_filters(), &self.estimates)?;
         if !self.collect_producers(inputs, partitions, &mut producers, &mut filters)? {
             return Ok(None);
         }
@@ -186,6 +234,8 @@ impl StagePlanner<'_> {
             by_worker,
             builds_by_worker,
             by_exchange,
+            reads_by_worker,
+            owned_by_worker,
             partition_counts,
         } = producers;
         let max_bytes = self.options.runtime_filter_max_size;
@@ -206,16 +256,33 @@ impl StagePlanner<'_> {
         if let (Some(of_query), Some(of_stage)) = (self.reuse, &of_stage) {
             exchange_fingerprints(plan, of_stage, inputs, of_query, &mut fingerprints)?;
         }
+        let mut histories = BTreeMap::new();
+        if self.query.cluster.reports().is_some() {
+            history_reads(inputs, &filters, &mut histories);
+        }
         let read = Read {
             producers: &producer_ids,
             partition_counts: &partition_counts,
             fingerprints: &fingerprints,
             filters: if self.reuse.is_some() { &filters } else { &[] },
+            histories: &histories,
         };
         let mut tasks = vec![];
-        for (index, (stages, mut builds)) in by_worker.into_iter().zip(builds_by_worker).enumerate()
+        for (index, (((stages, mut builds), reads), mut owned)) in by_worker
+            .into_iter()
+            .zip(builds_by_worker)
+            .zip(reads_by_worker)
+            .zip(owned_by_worker)
+            .enumerate()
         {
             let stage = gather.on_worker(self.bind_stage_inputs(plan, inputs, index, partitions)?);
+            owned.extend(self.owned_ranges(&stage, Some(index)));
+            // The table versions of the stage's own scans, as a build side's, for what it
+            // observes; not their identities, which reuse would read (see `file_tables`).
+            let file_tables = match self.query.cluster.reports() {
+                Some(_) => crate::reports::file_tables(&stage, false),
+                None => vec![],
+            };
             let Some(encoded) = encode_stage(stage, self.build_session)? else {
                 self.refuse(WhyNot::of(Reason::Unencodable));
                 return Ok(None);
@@ -243,9 +310,13 @@ impl StagePlanner<'_> {
                 producers: stages,
                 shared_builds: builds,
                 inputs: read.inputs(index, owners),
+                observe: self.observes(&file_tables, true),
+                file_tables,
                 filter_builds,
                 filter_uses,
                 routing_builds: encoded.routing_builds,
+                reads: reads.into(),
+                owned_ranges: owned.into(),
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
             });
         }
@@ -262,11 +333,14 @@ impl StagePlanner<'_> {
             max_rows: self.options.runtime_filter_scan_max_rows,
             partitioned_wait_ms: self.options.runtime_filter_scan_partitioned_wait_ms,
             partitioned_max_rows: self.options.runtime_filter_scan_partitioned_max_rows,
+            summary_wait_ms: self.options.runtime_filter_scan_summary_wait_ms,
+            summaries: self.summaries,
+            owners: self.workers.len(),
             inject: self.options.runtime_filter_scan_inject,
         }
     }
 
-    fn peers(&self) -> Vec<Peer> {
+    pub(super) fn peers(&self) -> Vec<Peer> {
         self.workers
             .iter()
             .map(|w| Peer {
@@ -315,6 +389,27 @@ impl StagePlanner<'_> {
                     filter.not_in_scans();
                     continue;
                 }
+                // No scan of the producers reads the join's dynamic filter, but the scans of a
+                // stage under them do: the producers aggregate what those scans read by the
+                // join's keys, say. Those scans wait for the filter instead.
+                if let Some(id) = filter.join_filter()
+                    && enabled
+                    && !scans.read.contains(&id)
+                {
+                    let targets = self.forward_targets(&exchange.input, id, filter)?;
+                    if !targets.is_empty() {
+                        log::debug!(
+                            "query {}: the runtime filter {} of exchange {} goes to the scans of \
+                             exchanges (with the rows they read) {targets:?}",
+                            self.query.id,
+                            filter.id(),
+                            exchange.id
+                        );
+                        let wait = self.options.runtime_filter_scan_forwarded_wait_ms;
+                        filter.forward_to(targets, wait, partitions);
+                        continue;
+                    }
+                }
                 match filter.scan_filter {
                     Some(id)
                         if scans.read.contains(&id)
@@ -350,7 +445,24 @@ impl StagePlanner<'_> {
                     _ => filter.not_in_scans(),
                 }
             }
-            for (worker, plan) in self.producer_plans(&exchange.input)? {
+            // The filters of joins above, forwarded to these producers' scans.
+            for filter in filters
+                .iter()
+                .filter(|filter| enabled && filter.forwarded.contains(&exchange.id))
+            {
+                if let Some(id) = filter.scan_filter {
+                    filled.insert(id);
+                    waits = true;
+                }
+            }
+            for ProducerPlan {
+                worker,
+                plan,
+                reads,
+            } in self.producer_plans(&exchange.input)?
+            {
+                producers.reads_by_worker[worker].extend(reads.iter().cloned());
+                producers.owned_by_worker[worker].extend(self.owned_ranges(&plan, Some(worker)));
                 let plan = inject_scan_filters(plan, &injected)?;
                 let file_tables = self.file_tables(&plan);
                 let Some(encoded) = encode_stage_keeping(plan, self.build_session, &filled)? else {
@@ -369,6 +481,10 @@ impl StagePlanner<'_> {
                     routing_builds: encoded.routing_builds,
                     hash_exprs: hash_exprs.clone(),
                     partition_count: partitions as u32,
+                    observe: self.observes(
+                        &file_tables,
+                        matches!(exchange.input, StagePlan::Intermediate { .. }),
+                    ),
                     file_tables,
                 });
                 producers
@@ -389,7 +505,13 @@ impl StagePlanner<'_> {
                     false => self.scan_filters(),
                     true => self.scan_filters().not_waited_for(),
                 };
-                filters.extend(runtime_filters(plan, inputs, exchange.id, scans)?);
+                filters.extend(runtime_filters(
+                    plan,
+                    inputs,
+                    exchange.id,
+                    scans,
+                    &self.estimates,
+                )?);
                 if !self.collect_producers(inputs, *input_partitions, producers, filters)? {
                     return Ok(false);
                 }
@@ -398,23 +520,128 @@ impl StagePlanner<'_> {
         Ok(true)
     }
 
-    /// The plan each worker runs of a stage that feeds an exchange.
-    fn producer_plans(
+    /// The exchanges that `stage`, the producers of a join's probe exchange, reads and whose
+    /// producers should apply `filter` in their scans: those whose scans read the join's dynamic
+    /// filter `id`, if they read at least `runtime_filter_scan_forwarded_min_ratio` times the
+    /// rows the join is estimated to build, so that its build costs little next to what it saves,
+    /// and the join's build waits for none of them ([`StagePlanner::waits_for`]). Only the
+    /// exchanges the probe stage reads: the rows of each exchange between would depend on the
+    /// filter too, which the readers that reuse them would have to tell apart. Each target found
+    /// is recorded as waiting for the join's build side.
+    fn forward_targets(
         &self,
         stage: &StagePlan<'_>,
-    ) -> Result<Vec<(usize, Arc<dyn ExecutionPlan>)>> {
+        id: u64,
+        filter: &PlannedFilter,
+    ) -> Result<Vec<(u32, usize)>> {
+        let StagePlan::Intermediate { inputs, .. } = stage else {
+            return Ok(vec![]);
+        };
+        let ratio = self.options.runtime_filter_scan_forwarded_min_ratio;
+        if self.options.runtime_filter_scan_forwarded_wait_ms == 0 || ratio == 0 {
+            return Ok(vec![]);
+        }
+        let Some(&build_rows) = filter.build_rows().get_value() else {
+            log::debug!(
+                "query {}: the runtime filter {} has no estimate of its build rows to forward it by",
+                self.query.id,
+                filter.id()
+            );
+            return Ok(vec![]);
+        };
+        let mut targets = vec![];
+        for input in inputs {
+            if self.waits_for(&filter.under_build, input.node) {
+                continue;
+            }
+            let (StagePlan::Leaf { plan, .. } | StagePlan::Intermediate { plan, .. }) =
+                &input.input;
+            if stage_scans(&input.input)?.read.contains(&id) {
+                // A build that aggregates by the keys a table these scans read holds every key
+                // they see: waiting for its filter would hold them back for nothing, as when a
+                // query compares two aggregations of one table by the same keys.
+                if let Some(aggregated) = &filter.build_aggregates
+                    && scanned_tables(plan, id).any(|table| aggregated.contains(&table))
+                {
+                    log::debug!(
+                        "query {}: the runtime filter {} aggregates a table the scans of exchange \
+                         {} read",
+                        self.query.id,
+                        filter.id(),
+                        input.id
+                    );
+                    continue;
+                }
+                let read = rows_read(plan).unwrap_or(0);
+                log::debug!(
+                    "query {}: the scans of exchange {} read {read} rows and the runtime filter {} \
+                     of {build_rows} build rows",
+                    self.query.id,
+                    input.id,
+                    filter.id()
+                );
+                if read >= build_rows.max(1).saturating_mul(ratio) {
+                    targets.push((input.id, read));
+                    self.forwarded_waits
+                        .borrow_mut()
+                        .push((input.node, Arc::clone(&filter.under_build)));
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Whether a build side of the nodes `build` waits, before it completes, for the producers of
+    /// the exchange `node`: when `node` is under it, or under the build side of a join whose
+    /// forwarded filter the producers of an exchange under it wait for, and so on. Producers of
+    /// `node` that waited for such a build would wait for themselves: two joins of aggregations
+    /// on the same keys, say, each forwarding its filter into the other's input.
+    fn waits_for(&self, build: &HashSet<usize>, node: usize) -> bool {
+        let waits = self.forwarded_waits.borrow();
+        let mut reached: Vec<&HashSet<usize>> = vec![build];
+        let mut seen = vec![false; waits.len()];
+        while let Some(nodes) = reached.pop() {
+            if nodes.contains(&node) {
+                return true;
+            }
+            for (index, (waiting, on)) in waits.iter().enumerate() {
+                if !seen[index] && nodes.contains(waiting) {
+                    seen[index] = true;
+                    reached.push(on);
+                }
+            }
+        }
+        false
+    }
+
+    /// The plan each worker runs of a stage that feeds an exchange, and the file ranges it reads.
+    fn producer_plans(&self, stage: &StagePlan<'_>) -> Result<Vec<ProducerPlan>> {
         match stage {
             StagePlan::Leaf { plan, partitioned } => self
-                .place_leaf(partitioned)
+                .place_leaf(partitioned, writer_partitions(plan)?.is_some())
                 .into_iter()
-                .map(|a| Ok((a.worker, self.with_splits(plan, partitioned, a)?)))
+                .map(|a| {
+                    let reads = a.reads();
+                    Ok(ProducerPlan {
+                        worker: a.worker,
+                        plan: self.with_splits(plan, partitioned, a)?,
+                        reads,
+                    })
+                })
                 .collect(),
             StagePlan::Intermediate {
                 plan,
                 inputs,
                 partitions,
             } => (0..self.workers.len())
-                .map(|w| Ok((w, self.bind_stage_inputs(plan, inputs, w, *partitions)?)))
+                .map(|w| {
+                    let plan = self.bind_stage_inputs(plan, inputs, w, *partitions)?;
+                    Ok(ProducerPlan {
+                        worker: w,
+                        plan,
+                        reads: Arc::from([]),
+                    })
+                })
                 .collect(),
         }
     }
@@ -523,6 +750,44 @@ fn exchange_fingerprints(
     Ok(())
 }
 
+/// What the readers of each exchange under `inputs` key its rows as, for the history: the plan
+/// that feeds it, as planning described it, and the runtime filters that reduced its rows, by the
+/// id of the join's dynamic filter that accounts for what they drop, or [`UNKNOWN_REDUCTION`] if
+/// the join has none. A filter forwarded to an exchange further down reduces its rows too, which
+/// no join of the stage that reads them accounts for.
+fn history_reads(
+    inputs: &[PlannedExchange<'_>],
+    filters: &[PlannedFilter],
+    reads: &mut BTreeMap<u32, HistoryRead>,
+) {
+    for exchange in inputs {
+        let (StagePlan::Leaf { plan, .. } | StagePlan::Intermediate { plan, .. }) = &exchange.input;
+        let reductions = filters
+            .iter()
+            .filter(|filter| filter.probe == exchange.id || filter.forwarded.contains(&exchange.id))
+            .map(|filter| filter.join_filter().unwrap_or(UNKNOWN_REDUCTION))
+            .collect();
+        reads.insert(exchange.id, history_read(plan.as_ref(), reductions));
+        if let StagePlan::Intermediate { inputs, .. } = &exchange.input {
+            history_reads(inputs, filters, reads);
+        }
+    }
+}
+
+/// The tables of the scans of `plan` that read the dynamic filter `id`.
+fn scanned_tables(plan: &Arc<dyn ExecutionPlan>, id: u64) -> impl Iterator<Item = String> {
+    let mut tables = vec![];
+    let _ = plan.apply(|node| {
+        if let Some((config, _)) = parquet_scan(node)
+            && super::node_scan_dynamic_filters(node).contains(&id)
+        {
+            tables.extend(scan_tables(config));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    tables.into_iter()
+}
+
 /// The runtime filters worker `index` of `owners` builds, and those its producers apply;
 /// `producers` and `producer_ids` are the workers that produce each exchange, `partition_counts`
 /// the partitions of each.
@@ -538,13 +803,26 @@ fn task_filters(
         .iter()
         .map(|filter| filter.build_message(index, owners, producer_ids))
         .collect();
+    let produces = |exchange: &u32| producers.get(exchange).is_some_and(|w| w.contains(&index));
+    // A partitioned join's filter needs every worker's part: only an exchange of at least a
+    // partition per worker has them all.
+    let builds_here = |filter: &PlannedFilter| {
+        let partitions = partition_counts.get(&filter.probe).copied().unwrap_or(0);
+        match filter.local {
+            true => index < partitions,
+            false => partitions >= owners,
+        }
+    };
+    let forwarded = filters.iter().flat_map(|filter| {
+        filter
+            .forwarded
+            .iter()
+            .filter(|exchange| produces(exchange) && builds_here(filter))
+            .map(|&exchange| filter.forwarded_use_message(owners, exchange))
+    });
     let uses = filters
         .iter()
-        .filter(|filter| {
-            producers
-                .get(&filter.probe)
-                .is_some_and(|w| w.contains(&index))
-        })
+        .filter(|filter| produces(&filter.probe))
         .map(|filter| {
             let mut used = filter.use_message(owners);
             // The join's stage reads the probe exchange's partitions: a worker that owns none
@@ -561,6 +839,7 @@ fn task_filters(
             }
             used
         })
+        .chain(forwarded)
         .collect();
     (builds, uses)
 }
@@ -576,6 +855,8 @@ struct Read<'a> {
     /// The runtime filters of a session that reuses what the parts of its plans compute, whose
     /// ids tell the rows read through them from the rows of the exchange.
     filters: &'a [PlannedFilter],
+    /// What the history keys the rows of each exchange as, if the coordinator keeps one.
+    histories: &'a BTreeMap<u32, HistoryRead>,
 }
 
 impl Read<'_> {
@@ -584,10 +865,11 @@ impl Read<'_> {
     fn inputs(&self, worker: usize, workers: usize) -> Vec<ShuffleInput> {
         let input = |(&exchange, producers): (&u32, &Vec<String>)| {
             let fingerprint = self.fingerprints.get(&exchange);
+            // Rows its producers' scans filtered by a forwarded filter are told apart as well.
             let filters = self
                 .filters
                 .iter()
-                .filter(|filter| filter.probe == exchange);
+                .filter(|filter| filter.probe == exchange || filter.forwarded.contains(&exchange));
             ShuffleInput {
                 exchange,
                 partitions: owned_partitions(worker, self.partition_counts[&exchange], workers),
@@ -596,10 +878,19 @@ impl Read<'_> {
                 fingerprint: fingerprint.map_or(vec![], |(rows, _)| rows.as_bytes().to_vec()),
                 partial: fingerprint.is_some_and(|(_, partial)| *partial),
                 filters: filters.map(PlannedFilter::id).collect(),
+                history: self.histories.get(&exchange).cloned(),
             }
         };
         self.producers.iter().map(input).collect()
     }
+}
+
+/// The plan a worker runs of a stage that feeds an exchange.
+struct ProducerPlan {
+    worker: usize,
+    plan: Arc<dyn ExecutionPlan>,
+    /// The file ranges it reads.
+    reads: Arc<[RangeRead]>,
 }
 
 /// A runtime filter that the coordinator places in the scans of the stage that produces its
@@ -1292,6 +1583,7 @@ mod tests {
     }
 
     /// A hash join of `build` and `probe` on their first columns, in `mode`, that fills `filter`.
+    #[expect(deprecated)]
     fn join_filling(
         build: &Arc<dyn ExecutionPlan>,
         probe: &Arc<dyn ExecutionPlan>,
@@ -1458,17 +1750,19 @@ mod tests {
                 },
             },
         ];
-        let mut filters = runtime_filters(&join, &inputs, 0, planner.scan_filters()).unwrap();
+        let mut filters = runtime_filters(
+            &join,
+            &inputs,
+            0,
+            planner.scan_filters(),
+            &planner.estimates,
+        )
+        .unwrap();
         assert_eq!(filters.len(), 1);
         assert_eq!(filters[0].probe, 2);
         if let Some(partitions) = partitions {
             let workers = planner.workers.len();
-            let mut producers = Producers {
-                by_worker: vec![vec![]; workers],
-                builds_by_worker: vec![vec![]; workers],
-                by_exchange: BTreeMap::new(),
-                partition_counts: BTreeMap::new(),
-            };
+            let mut producers = Producers::for_workers(workers);
             // Whether the stages could be encoded decides nothing of the filters.
             let _ = planner
                 .collect_producers(&inputs, partitions, &mut producers, &mut filters)
@@ -1478,6 +1772,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(deprecated)]
     async fn producers_wait_for_a_partitioned_joins_filter_only_where_every_worker_builds_a_part() {
         let workers = [worker("a", 4), worker("b", 4)];
         let options = DistributedOptions::default();
@@ -1597,12 +1892,273 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        // The join keeps its summaries, as one the physical optimizer has not turned them off
+        // for, but without an estimate of the probe side they are not waited for longer than
+        // any partitioned join's filter.
         let wait = options.runtime_filter_scan_partitioned_wait_ms;
-        assert!(wait > 0);
         assert_eq!(uses(4), [(2, Some(id), wait), (2, Some(id), wait)]);
         assert_eq!(uses(2), [(2, Some(id), wait), (2, Some(id), wait)]);
         // With fewer partitions than workers, the writers alone apply the filter.
         assert_eq!(uses(1), [(2, None, 0), (2, None, 0)]);
+    }
+
+    /// A Parquet scan of `a` of a file of `rows` rows that reads `predicate`.
+    fn counted_scan_with(predicate: Arc<dyn PhysicalExpr>, rows: usize) -> Arc<dyn ExecutionPlan> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::Statistics;
+        use datafusion::common::stats::Precision;
+        use datafusion::datasource::physical_plan::ParquetSource;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(predicate);
+        let mut statistics = Statistics::new_unknown(&schema);
+        statistics.num_rows = Precision::Exact(rows);
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_file_group(crate::test::files(&["t.parquet"]).into_iter().collect())
+                .with_statistics(statistics)
+                .build();
+        DataSourceExec::from_data_source(config)
+    }
+
+    /// `input` aggregated by its column `a` in `mode`.
+    fn grouped_by_a(mode: AggregateMode, input: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let groups = PhysicalGroupBy::new_single(vec![(a()[0].clone(), "a".to_string())]);
+        let schema = input.schema();
+        Arc::new(
+            AggregateExec::try_new(mode, groups, vec![], vec![], Arc::clone(input), schema)
+                .unwrap(),
+        )
+    }
+
+    /// The filters of a partitioned join over the aggregation by `a` of a leaf stage scanning
+    /// `rows` rows that read the join's `filter`, partial in the leaf stage (exchange 3) and final
+    /// in the probe stage (exchange 2), with the uses each of two workers' tasks get of them.
+    fn filters_through_an_aggregation(
+        planner: &StagePlanner<'_>,
+        filter: &Arc<DynamicFilterPhysicalExpr>,
+        rows: usize,
+    ) -> (Vec<PlannedFilter>, Vec<Vec<RuntimeFilterUse>>) {
+        filters_through_an_aggregation_building(planner, filter, rows, ten_rows())
+    }
+
+    /// [`filters_through_an_aggregation`] with the join building on `build_stage`.
+    fn filters_through_an_aggregation_building(
+        planner: &StagePlanner<'_>,
+        filter: &Arc<DynamicFilterPhysicalExpr>,
+        rows: usize,
+        build_stage: Arc<dyn ExecutionPlan>,
+    ) -> (Vec<PlannedFilter>, Vec<Vec<RuntimeFilterUse>>) {
+        let scan = counted_scan_with(Arc::clone(filter) as Arc<dyn PhysicalExpr>, rows);
+        let partial = grouped_by_a(AggregateMode::Partial, &scan);
+        let shuffled = hashed_by_first(&partial);
+        let total = grouped_by_a(AggregateMode::FinalPartitioned, &shuffled);
+        let (build, probe) = (hashed_by_first(&build_stage), hashed_by_first(&total));
+        let join: Arc<dyn ExecutionPlan> = Arc::new(join_filling(
+            &build,
+            &probe,
+            PartitionMode::Partitioned,
+            filter,
+        ));
+        let (keys, build_keys) = (a(), [Arc::new(Column::new("k", 0)) as PhysicalExprRef]);
+        let inputs = [
+            PlannedExchange {
+                id: 2,
+                rows: None,
+                node: node_id(&probe),
+                hash_exprs: &keys,
+                schema: total.schema(),
+                input: StagePlan::Intermediate {
+                    plan: &total,
+                    inputs: vec![PlannedExchange {
+                        id: 3,
+                        rows: None,
+                        node: node_id(&shuffled),
+                        hash_exprs: &keys,
+                        schema: partial.schema(),
+                        input: StagePlan::Leaf {
+                            plan: &partial,
+                            partitioned: vec![],
+                        },
+                    }],
+                    partitions: 4,
+                },
+            },
+            PlannedExchange {
+                id: 1,
+                rows: None,
+                node: node_id(&build),
+                hash_exprs: &build_keys,
+                schema: build_stage.schema(),
+                input: StagePlan::Leaf {
+                    plan: &build_stage,
+                    partitioned: vec![],
+                },
+            },
+        ];
+        let mut filters = runtime_filters(
+            &join,
+            &inputs,
+            0,
+            planner.scan_filters(),
+            &planner.estimates,
+        )
+        .unwrap();
+        let workers = planner.workers.len();
+        let mut producers = Producers::for_workers(workers);
+        let _ = planner
+            .collect_producers(&inputs, 4, &mut producers, &mut filters)
+            .unwrap();
+        let every = vec![0, 1];
+        let by_exchange = BTreeMap::from([(2, every.clone()), (3, every)]);
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let producer_ids = BTreeMap::from([(2, ids.clone()), (3, ids)]);
+        let counts = BTreeMap::from([(2, 4), (3, 4)]);
+        let uses = (0..workers)
+            .map(|index| {
+                task_filters(
+                    &filters,
+                    index,
+                    workers,
+                    &by_exchange,
+                    &producer_ids,
+                    &counts,
+                )
+                .1
+            })
+            .collect();
+        (filters, uses)
+    }
+
+    #[tokio::test]
+    async fn a_joins_filter_reaches_the_scans_an_aggregation_by_its_keys_reads() {
+        let workers = [worker("a", 4), worker("b", 4)];
+        let options = DistributedOptions::default();
+        let planner = planner(&workers, &options).await;
+        let filter = filter_of_a();
+        let id = filter.expression_id().unwrap();
+        // The probe exchange's producers aggregate what the scans under them read: those scans
+        // wait for the filter, and find a row's owner by the probe exchange's partitions.
+        let (filters, uses) = filters_through_an_aggregation(&planner, &filter, 1_000_000);
+        assert_eq!(filters[0].forwarded, [3]);
+        let wait = options.runtime_filter_scan_forwarded_wait_ms;
+        assert!(wait > 0);
+        for uses in &uses {
+            let probe = uses
+                .iter()
+                .find(|used| used.scan_exchange.is_none())
+                .unwrap();
+            assert_eq!((probe.exchange, probe.scan_filter), (2, None));
+            let forwarded = uses
+                .iter()
+                .find(|used| used.scan_exchange.is_some())
+                .unwrap();
+            assert_eq!(
+                (
+                    forwarded.exchange,
+                    forwarded.scan_exchange,
+                    forwarded.scan_filter,
+                    forwarded.scan_wait_ms,
+                    forwarded.partitions
+                ),
+                (2, Some(3), Some(id), wait, 4)
+            );
+        }
+        // Its parts go to the producers of both exchanges.
+        let build = filters[0].build_message(
+            0,
+            2,
+            &BTreeMap::from([(2, vec!["a".to_string()]), (3, vec!["b".to_string()])]),
+        );
+        assert_eq!(build.producers, ["a", "b"]);
+        // A session that reuses what exchanges carry tells the rows of both exchanges, as the
+        // filter cut them, from those of runs without it.
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let read = Read {
+            producers: &BTreeMap::from([(2, ids.clone()), (3, ids)]),
+            partition_counts: &BTreeMap::from([(2, 4), (3, 4)]),
+            fingerprints: &BTreeMap::new(),
+            filters: &filters,
+            histories: &BTreeMap::new(),
+        };
+        for input in read.inputs(0, 2) {
+            assert_eq!(
+                input.filters,
+                [filters[0].id()],
+                "exchange {}",
+                input.exchange
+            );
+        }
+        // Nor for another aggregation of their table by the same keys, which holds every key
+        // they read.
+        let same_table = grouped_by_a(
+            AggregateMode::Single,
+            &counted_scan_with(lit(true), 1_000_000),
+        );
+        let (filters, _) = filters_through_an_aggregation_building(
+            &planner,
+            &filter,
+            1_000_000,
+            Arc::clone(&same_table),
+        );
+        assert!(filters[0].forwarded.is_empty());
+        // Nor for a join of two such aggregations on those keys, which holds the keys of both.
+        let other = grouped_by_a(
+            AggregateMode::Single,
+            &counted_scan_with(lit(true), 1_000_000),
+        );
+        let on = vec![(a()[0].clone(), a()[0].clone())];
+        let joined: Arc<dyn ExecutionPlan> = Arc::new(
+            HashJoinExecBuilder::new(same_table, other, on, JoinType::Inner)
+                .with_partition_mode(PartitionMode::CollectLeft)
+                .with_projection(Some(vec![0]))
+                .build()
+                .unwrap(),
+        );
+        let (filters, _) =
+            filters_through_an_aggregation_building(&planner, &filter, 1_000_000, joined);
+        assert!(filters[0].forwarded.is_empty());
+        // Scans that read few rows more than the build has do not wait for it.
+        let (filters, uses) = filters_through_an_aggregation(&planner, &filter, 100);
+        assert!(filters[0].forwarded.is_empty());
+        assert!(
+            uses.iter()
+                .flatten()
+                .all(|used| used.scan_exchange.is_none())
+        );
+        // Nor do they when forwarding is off.
+        let options = DistributedOptions {
+            runtime_filter_scan_forwarded_wait_ms: 0,
+            ..DistributedOptions::default()
+        };
+        let planner = self::planner(&workers, &options).await;
+        let (filters, _) = filters_through_an_aggregation(&planner, &filter, 1_000_000);
+        assert!(filters[0].forwarded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_producers_wait_for_a_build_that_waits_for_them() {
+        let workers = [worker("a", 4), worker("b", 4)];
+        let options = DistributedOptions::default();
+        let planner = planner(&workers, &options).await;
+        let build = HashSet::from([10, 11]);
+        // Under its own build side, an exchange's producers would wait for themselves.
+        assert!(planner.waits_for(&build, 11));
+        assert!(!planner.waits_for(&build, 20));
+        // Once the producers of exchange 11, under that build side, wait for another join's
+        // build, which reads exchange 20, the producers of 20 may not wait for the first.
+        planner
+            .forwarded_waits
+            .borrow_mut()
+            .push((11, Arc::new(HashSet::from([20, 21]))));
+        assert!(planner.waits_for(&build, 20));
+        // Nor, through a third join, those of an exchange under that one's build side.
+        planner
+            .forwarded_waits
+            .borrow_mut()
+            .push((21, Arc::new(HashSet::from([30]))));
+        assert!(planner.waits_for(&build, 30));
+        assert!(!planner.waits_for(&build, 40));
     }
 
     #[test]

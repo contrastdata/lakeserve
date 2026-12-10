@@ -175,8 +175,8 @@ lakeserve local --rest-catalog lake=https://catalog.example.com \
 
 - `--catalog-option NAME.KEY=VALUE` sets any key of an `iceberg_rest` entry in
   [`catalog.list`](configuration.md#catalog-entries): `warehouse`, `prefix`,
-  `bearer_access_token_file`, `sigv4_region`, `sigv4_service`, `warehouse_location`, the cache
-  settings and `request_timeout_secs`. An unknown key is an error.
+  `bearer_access_token_file`, `sigv4_region`, `sigv4_service`, `warehouse_location`, `gzip`, `vended_credentials`, the
+  cache settings and `request_timeout_secs`. An unknown key is an error.
 - Prefer `bearer_access_token_file` to `bearer_access_token`: a token on the command line is
   visible to other users of the machine in the process list.
 - `--default-catalog NAME` makes table names without a catalog resolve in `NAME`, so

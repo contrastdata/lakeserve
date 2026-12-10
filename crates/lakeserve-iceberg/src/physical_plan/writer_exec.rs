@@ -19,6 +19,7 @@ use datafusion::arrow::datatypes::Schema;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::context::TaskContext;
 use datafusion::execution::memory_pool::MemoryConsumer;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::{CaseExpr, Column, IsNullExpr};
 use datafusion::physical_expr::{
     Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr,
@@ -27,11 +28,13 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, SpillMetrics, Time,
 };
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties, SendableRecordBatchStream, SpillManager,
 };
+use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use futures::StreamExt;
 use futures::stream::once;
@@ -64,6 +67,10 @@ use crate::physical_plan::write_requirements::{
     WriteDistribution, WriteKey, WriteRequirements, key_exprs, sort_exprs,
 };
 use crate::physical_plan::write_statistics::WriterSketches;
+
+mod input_pool;
+use input_pool::InputPool;
+
 use crate::physical_plan::writer_options::{
     IcebergWriterExecOptions, adaptive_compression, default_bloom_filter_columns,
 };
@@ -202,6 +209,7 @@ impl IcebergWriterExec {
         let ordering = sort_exprs(&requirements.ordering, &input_schema, &write_context)?;
         let (distribution, range_ordering) = match &requirements.distribution {
             WriteDistribution::Unspecified => (Distribution::UnspecifiedDistribution, None),
+            WriteDistribution::Single => (Distribution::SinglePartition, None),
             WriteDistribution::Clustered(keys) if keys.is_empty() => {
                 (Distribution::UnspecifiedDistribution, None)
             }
@@ -322,6 +330,11 @@ impl IcebergWriterExec {
     /// The distribution the writer requires of its input.
     pub fn distribution(&self) -> &Distribution {
         &self.distribution
+    }
+
+    /// The order the writer requires of its input.
+    pub(crate) fn ordering(&self) -> Option<&LexOrdering> {
+        self.ordering.as_ref()
     }
 
     /// The ordering whose ranges the writers receive, for an ordered distribution.
@@ -486,7 +499,24 @@ impl ExecutionPlan for IcebergWriterExec {
             );
         }
 
-        let stream = self.input.execute(partition, Arc::clone(&context))?;
+        let stream = self.input.execute(
+            partition,
+            input_context(
+                &context,
+                self.options.batch_rows,
+                self.options.share_memory_with_input,
+            )?,
+        )?;
+        let statistics =
+            StatisticsContext::new().compute(self.input.as_ref(), &StatisticsArgs::new())?;
+        let max_rows = match statistics.num_rows {
+            Precision::Exact(rows) => Some(
+                self.options
+                    .max_rows
+                    .map_or(rows as u64, |max| max.min(rows as u64)),
+            ),
+            _ => self.options.max_rows,
+        };
 
         let table_url = self.table_url.clone();
         let sink_mode = self.sink_mode.clone();
@@ -515,6 +545,7 @@ impl ExecutionPlan for IcebergWriterExec {
             &self.write_context,
             &self.options.requirements,
             self.input.output_ordering().is_some(),
+            target_file_size_bytes,
             context.session_config().target_partitions(),
             input_partitions,
         );
@@ -571,7 +602,7 @@ impl ExecutionPlan for IcebergWriterExec {
             }
 
             let data_location = write_context.data_location()?;
-            let preserve_lineage = row_level_mode.is_some()
+            let preserve_lineage = (row_level_mode.is_some() || options.rewrite_lineage)
                 && write_context
                     .base_table
                     .as_ref()
@@ -613,6 +644,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 encoders,
                 adaptive_compression,
                 default_bloom_filter_columns: Arc::clone(&default_bloom_filter_columns),
+                max_rows,
             };
 
             let data_object_store = get_object_store_from_context(&context, &data_location)?;
@@ -866,16 +898,25 @@ impl ExecutionPlan for IcebergWriterExec {
     }
 }
 
+/// The target size up to which a writer encodes a file's row groups itself: a file then ends by
+/// what it wrote, which the row groups that tasks encode do not say until they are written, and
+/// a small file would end at the uncompressed estimate of its first row groups.
+const MAX_INLINE_FILE_BYTES: u64 = 16 << 20;
+
 /// The row groups each data file of a writer encodes at the same time: the cores beyond the
-/// writers, shared among them, when a file has no row order to keep and a writer has one file
-/// open at a time.
+/// writers, shared among them, when a file has no row order to keep, a writer has one file
+/// open at a time, and files are larger than [`MAX_INLINE_FILE_BYTES`].
 fn row_group_encoders(
     write_context: &IcebergWriteContext,
     requirements: &WriteRequirements,
     ordered_input: bool,
+    target_file_size_bytes: u64,
     cores: usize,
     writers: usize,
 ) -> usize {
+    if target_file_size_bytes <= MAX_INLINE_FILE_BYTES {
+        return 1;
+    }
     let partitioned = write_context
         .unbound_writer_partition_spec()
         .fields
@@ -959,6 +1000,44 @@ impl DisplayAs for IcebergWriterExec {
             }
         }
     }
+}
+
+/// The context the writer's input runs in: `context`, with batches of `batch_rows` rows if
+/// fewer than its batch size, and in half of its memory pool if `share_memory`, so that the
+/// input leaves the writer the rest.
+fn input_context(
+    context: &Arc<TaskContext>,
+    batch_rows: Option<usize>,
+    share_memory: bool,
+) -> Result<Arc<TaskContext>> {
+    let config = context.session_config();
+    let batch_rows = batch_rows.filter(|&rows| rows < config.batch_size());
+    let pool = share_memory
+        .then(|| InputPool::half_of(&context.runtime_env().memory_pool))
+        .flatten();
+    if batch_rows.is_none() && pool.is_none() {
+        return Ok(Arc::clone(context));
+    }
+    let config = match batch_rows {
+        Some(rows) => config.clone().with_batch_size(rows),
+        None => config.clone(),
+    };
+    let runtime = match pool {
+        Some(pool) => RuntimeEnvBuilder::from_runtime_env(&context.runtime_env())
+            .with_memory_pool(pool)
+            .build_arc()?,
+        None => context.runtime_env(),
+    };
+    Ok(Arc::new(TaskContext::new(
+        context.task_id(),
+        context.session_id(),
+        config,
+        context.scalar_functions().clone(),
+        context.higher_order_functions().clone(),
+        context.aggregate_functions().clone(),
+        context.window_functions().clone(),
+        runtime,
+    )))
 }
 
 #[cfg(test)]

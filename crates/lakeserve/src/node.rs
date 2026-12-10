@@ -19,13 +19,13 @@ use lakeserve_common_datafusion::session::topology::ProcessResources;
 use lakeserve_execution::memory_pool::{
     MemoryArbiter, MemoryJoinSetTracer, ServerMemoryPool, SpillSharePool,
 };
-use lakeserve_execution::optimizer::predicate_transfer::PredicateTransfer;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_memory::SERVER;
 use lakeserve_mesh::Secret;
 use lakeserve_object_store::{ObjectStoreLayers, cleanup};
+use lakeserve_session::optimizer::local_physical_optimizer_rules;
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
 use lakeserve_storage::{
@@ -161,13 +161,12 @@ impl Node {
     }
 
     /// Adds the plan rewrites whose operators run in one process, for a coordinator that runs
-    /// every query itself: predicate transfer, last among the rules before the filter pushdown
-    /// that hands scans their dynamic filters. A coordinator with workers never has them, so
-    /// that no plan it places on workers holds their operators.
+    /// every query itself (see [`local_physical_optimizer_rules`]). A coordinator with workers
+    /// never has them, so that no plan it places on workers holds their operators.
     pub(crate) fn with_local_rules(mut self) -> Self {
         self.resources
             .physical_optimizer_rules
-            .push(Arc::new(PredicateTransfer));
+            .extend(local_physical_optimizer_rules());
         self
     }
 
@@ -219,7 +218,7 @@ impl Node {
         info!(
             "memory: {} MiB for queries ({} MiB per query) and {} MiB of room for decoded \
              metadata, which holds up to {} MiB of Iceberg manifests, {} MiB of Iceberg position \
-             deletes and {} MiB of Parquet footers; up to {} MiB of decompressed Parquet pages; \
+             deletes, {} MiB of Iceberg table metadata and {} MiB of Parquet footers; up to {} MiB of decompressed Parquet pages; \
              {} MiB of reusable artifacts; {} MiB for what reads hold at once; block cache {:?} (path, open files); \
              {}",
             budget.execution >> 20,
@@ -227,6 +226,7 @@ impl Node {
             budget.metadata_room >> 20,
             budget.iceberg_manifests >> 20,
             budget.iceberg_position_deletes >> 20,
+            budget.iceberg_table_metadata >> 20,
             budget.parquet_footers >> 20,
             budget.parquet_pages >> 20,
             budget.reuse >> 20,

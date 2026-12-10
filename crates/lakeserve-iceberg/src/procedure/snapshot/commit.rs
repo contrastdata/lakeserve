@@ -15,11 +15,14 @@ use crate::lake_source::{
     catalog_managed_iceberg_from_properties, metadata_location_from_properties,
     resolve_iceberg_metadata_location,
 };
+use crate::operations::commit_retry::commit_turn;
 use crate::operations::metadata_commit::{
     MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
     apply_snapshot_updates, delete_removed_metadata_files,
 };
+use crate::operations::purge::is_not_found;
 use crate::spec::TableMetadata;
+use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
     load_metadata_file_bytes, metadata_file_version_from_path,
     metadata_location_to_object_path_string,
@@ -49,6 +52,8 @@ pub(crate) async fn commit_snapshot_operation(
         table_url,
         table_properties,
         lakehouse_table,
+        false,
+        None,
         |metadata| std::future::ready(operation.prepare(&metadata, output_schema.clone())),
     )
     .await?;
@@ -62,6 +67,8 @@ pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     table_url: &url::Url,
     table_properties: &[(String, String)],
     lakehouse_table: Option<&lakeserve_common_datafusion::catalog::LakehouseExecutionContext>,
+    require_exact_local_base: bool,
+    expected_uuid: Option<uuid::Uuid>,
     mut prepare: F,
 ) -> Result<CommittedOperation<T>>
 where
@@ -78,6 +85,7 @@ where
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
 
     for attempt in 1..=MAX_PROCEDURE_COMMIT_RETRIES {
+        let _turn = commit_turn(ctx.session_config(), table_url.as_str()).await;
         let catalog_info = match catalog_table.as_ref() {
             Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
             None => CatalogTableInfo::default(),
@@ -98,8 +106,21 @@ where
             Some(location) => metadata_location_to_object_path_string(location)?,
             None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,
         };
-        let bytes = load_metadata_file_bytes(&object_store, &metadata_file).await?;
+        let bytes = match load_metadata_file_bytes(&object_store, &metadata_file).await {
+            Ok(bytes) => bytes,
+            // Later commits replaced the version found and their clean-up deleted its file.
+            Err(error) if is_not_found(&error) && attempt < MAX_PROCEDURE_COMMIT_RETRIES => {
+                continue;
+            }
+            Err(error) if is_not_found(&error) => {
+                return Err(metadata_file_gone(
+                    metadata_location.as_deref().unwrap_or(&metadata_file),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         let base = TableMetadata::from_json(&bytes).map_err(external_error)?;
+        crate::catalog_tables::check_base(ctx, &base, expected_uuid)?;
         let prepared = prepare(base.clone()).await?;
         if !prepared.changed {
             return Ok(CommittedOperation {
@@ -136,7 +157,14 @@ where
                 )
             })?;
             match IcebergCatalogCommitCoordinator::new(ctx, table)
-                .commit(context, requirements, updates)
+                .commit(
+                    context,
+                    requirements,
+                    updates,
+                    metadata_location
+                        .clone()
+                        .filter(|_| require_exact_local_base),
+                )
                 .await?
             {
                 CatalogCommitOutcome::Committed(_) => {

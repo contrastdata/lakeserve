@@ -27,6 +27,8 @@ explain how to set a key.
 | `lakeserve.distributed.adaptive_join_min_probe_bytes` | `1 GiB` (1073741824) | Cluster | Least estimated probe-side bytes for which `adaptive_join_distribution` runs a build first. | Internal |
 | `lakeserve.distributed.build_once_min_bytes` | `256 MiB` (268435456) | Cluster | Least saving, in decoded bytes times the workers beyond the first, for `build_once` (a quarter of the decoded bytes for a build that only scans and filters). | Internal |
 | `lakeserve.distributed.build_once_weigh_sending` | `true` | Cluster | Whether a build chosen only by `build_once` is dropped once sending its rows would cost more bytes than it saves. | Internal |
+| `lakeserve.distributed.repeated_parts` | `true` | Cluster | Whether a part that a query computes more than once (a common table expression read in several places) is evaluated once before the rest of the query and its rows sent to each worker in place of every copy, where the copies it saves read at least `build_once_min_bytes` and a tenth of the query's scans, it reads no runtime filter filled outside it, and its rows stay within `repeated_parts_max_bytes`. | Internal |
+| `lakeserve.distributed.repeated_parts_max_bytes` | `256 MiB` (268435456) | Cluster | Most bytes of rows of a part that `repeated_parts` evaluates first; past it, the part is let go and its copies run as planned. | Internal |
 
 ### Joins: runtime filters
 
@@ -34,9 +36,12 @@ explain how to set a key.
 |---|---|---|---|---|
 | `lakeserve.distributed.runtime_filter_scan_wait_ms` | `500` | Cluster | How long a producer waits for the filter of a small collected join (no exchange under its build, at most `runtime_filter_scan_max_rows` rows) before reading, so its scans can prune. `0` leaves scans unfiltered. | Internal |
 | `lakeserve.distributed.runtime_filter_scan_max_rows` | `1048576` | Cluster | Most rows, by file statistics, such a build may read for producers to wait. The build must also keep at most half the rows it reads, by estimate. | Internal |
-| `lakeserve.distributed.runtime_filter_scan_partitioned_wait_ms` | `100` | Cluster | How long a producer waits for the filter of a partitioned join with a small build (at most `runtime_filter_scan_partitioned_max_rows` estimated rows). A later filter is applied by the writer alone. `0` leaves such scans unfiltered. | Internal |
+| `lakeserve.distributed.runtime_filter_scan_partitioned_wait_ms` | `100` | Cluster | How long a producer waits for the filter of a partitioned join with a small build (at most `runtime_filter_scan_partitioned_max_rows` estimated rows). A later filter whose summaries likely rule out most of the probe side (see below) is applied as it arrives, to the files and row groups the scans have yet to read; any other is left to the writer. `0` leaves such scans unfiltered. | Internal |
 | `lakeserve.distributed.runtime_filter_scan_partitioned_max_rows` | `8388608` | Cluster | Most estimated build rows of a partitioned join whose filter producers wait for. | Internal |
+| `lakeserve.distributed.runtime_filter_scan_summary_wait_ms` | `1000` | Cluster | How long a producer waits at least for a filter it waits for at all (the two waits above) whose summaries of its keys likely rule out most of the probe side: its join keeps them only where the scans have files whose bounds on the key tell them apart, and its build is estimated at no more than one key for every four pages of the probe side (about 20,000 rows each), since more keys likely hit most pages. The scans then skip whole files, row groups and pages. A build that gives up on its filter ends the wait at once; such a filter, later, is applied as it arrives. A build estimated past the rows its workers summarize (about a million each) waits as one without summaries. | Internal |
 | `lakeserve.distributed.runtime_filter_scan_inject` | `true` | Cluster | Whether a runtime filter is placed in the scans its keys come from when no dynamic filter reached them (semi and anti joins, joins above an aggregate or another join). | Internal |
+| `lakeserve.distributed.runtime_filter_scan_forwarded_wait_ms` | `10000` | Cluster | How long the producers of a stage that a join's probe stage reads wait for the join's filter when its keys reach their scans through it (an aggregate grouped by them, as `x IN (SELECT k ... GROUP BY k HAVING ...)`). Not forwarded when the build side aggregates a table those scans read by the same keys (or joins such aggregations on them), or would itself wait for them. A later filter is applied by the probe exchange's writer alone. `0` forwards none. | Internal |
+| `lakeserve.distributed.runtime_filter_scan_forwarded_min_ratio` | `64` | Cluster | How many times the build side's estimated rows those producers must read, by file statistics, for the filter to be forwarded to their scans. | Internal |
 
 ### Joins: pruning
 
@@ -55,7 +60,7 @@ explain how to set a key.
 | `lakeserve.distributed.join_pruning_chains` | `true` | Both | Whether a join reading another selected join's filter runs after it, using key summaries. In one process with `predicate_transfer` on, that rule passes such filters instead. | Internal |
 | `lakeserve.distributed.join_pruning_placement` | `true` | Cluster | Whether a pruned query is placed by its pre-pruning work, with pruned scan ranges split at row groups to fill the workers' cores. Also makes every query's worker estimate ignore the few-ranges rule of `single_worker_threshold`. | Internal |
 | `lakeserve.distributed.join_pruning_replicate_by_bytes_before` | `true` | Cluster | Whether a pruned scan is weighed against `replicated_scan_max_size` by its bytes before pruning. | Internal |
-| `lakeserve.distributed.key_summary_follows_pruning` | `true` | Cluster | With `datafusion.optimizer.hash_join_key_summary_pushdown` on, whether key summaries are kept only in queries join pruning acted on. | Internal |
+| `lakeserve.distributed.key_summary_follows_pruning` | `true` | Cluster | With `datafusion.optimizer.hash_join_key_summary_pushdown` on, whether joins' own key summaries are kept only in queries join pruning acted on. Runtime filters summarize keys for the scans of other stages either way. | Internal |
 
 ### Reuse of results
 
@@ -83,6 +88,7 @@ Keys of predicate transfer.
 | `lakeserve.optimizer.predicate_transfer_max_held_bytes` | `1 GiB` (1073741824) | One process | Most bytes of rows one input holds while building its filter; past it, it passes no filter. | Internal |
 | `lakeserve.optimizer.predicate_transfer_max_bloom_bytes` | `64 MiB` (67108864) | One process | Largest Bloom filter one input passes on; past it, the filter holds only key bounds. | Internal |
 | `lakeserve.optimizer.predicate_transfer_max_eager_share` | `0.3` | One process | Largest size, as a share of the input it joins with, at which an input may run ahead to pass a filter. | Internal |
+| `lakeserve.optimizer.listed_join_scan_min_files` | `0` | One process | Fewest data files at which a scan in a read-only query of several tables reads its files as they are listed, as a single-table query does, instead of from a list chosen at planning. Such a scan starts sooner, but planning-time join pruning and reuse by files do not see it. `0` turns this off. | Internal |
 
 ### Diagnostics and failure handling
 

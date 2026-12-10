@@ -721,6 +721,7 @@ async fn a_prepared_join_advertises_its_resident_table_using_the_coordinators_ke
     let mut file = PartitionedFile::new(file_path(0), size);
     file.object_meta.e_tag = Some("test-file-0".into());
     let file = file.with_extension(ParquetScanMetadata {
+        dictionaries: None,
         row_groups: vec![ParquetRowGroup {
             offset: 4,
             compressed_size: size,
@@ -775,7 +776,7 @@ async fn a_prepared_join_advertises_its_resident_table_using_the_coordinators_ke
         let ranking = [(cold.to_owned(), cold_bytes), (warm.to_owned(), 0)];
         servers
             .cluster
-            .start_single(&ranking, builds, &live)
+            .start_single(&ranking, builds, &live, None, false)
             .unwrap()
             .0
     };
@@ -1167,4 +1168,85 @@ async fn a_query_that_a_server_without_workers_analyzes_records_what_it_took_and
     );
     assert_eq!(kept.stats().hits, kept_first.hits + 1);
     assert_eq!(servers.reuse(), [(0, 0), (0, 0)]);
+}
+
+/// The options of a session that evaluates first a part that a query computes more than once,
+/// however few bytes it reads, if `on`; with `max_bytes` of its rows at most.
+fn repeated_parts_options(on: bool, max_bytes: &'static str) -> [(&'static str, &'static str); 4] {
+    [
+        ("lakeserve.reuse.enabled", "false"),
+        ("lakeserve.distributed.build_once_min_bytes", "0"),
+        (
+            "lakeserve.distributed.repeated_parts",
+            if on { "true" } else { "false" },
+        ),
+        ("lakeserve.distributed.repeated_parts_max_bytes", max_bytes),
+    ]
+}
+
+/// The [`sums`] joined to the sums joined to the rows of `scan`, by their keys.
+fn repeated_sums(scan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    joined(&sums(scan), &joined(&sums(scan), scan, 0), 0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_that_a_query_computes_twice_is_evaluated_once_for_both_copies() {
+    use std::sync::atomic::Ordering;
+    let servers = Servers::new(b"repeated-parts", [64 << 20; 2]).await;
+    let kept = nothing();
+    // The sums joined to themselves joined to the rows: two copies of one part, on stages of
+    // their own, and a scan that the query reads besides them.
+    let plan = repeated_sums(&servers.scan);
+    let off = servers.session(&repeated_parts_options(false, "268435456"), &kept);
+    let expected = servers.executed(&off, &plan).await;
+    assert_eq!(expected.len(), 128);
+    let (evaluated, replaced) = (
+        REPEATED_PARTS.evaluated.load(Ordering::Relaxed),
+        REPEATED_PARTS.copies_replaced.load(Ordering::Relaxed),
+    );
+    let on = servers.session(&repeated_parts_options(true, "268435456"), &kept);
+    assert_eq!(servers.executed(&on, &plan).await, expected);
+    assert!(REPEATED_PARTS.evaluated.load(Ordering::Relaxed) > evaluated);
+    assert!(REPEATED_PARTS.copies_replaced.load(Ordering::Relaxed) >= replaced + 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_joins_that_build_on_a_part_collect_its_rows_and_run_on_the_workers() {
+    let servers = Servers::new(b"repeated-parts-collected", [64 << 20; 2]).await;
+    let kept = nothing();
+    // Partitioned joins that build on the copies of the sums, hashed by their keys: other files
+    // than the tests above, so that what those evaluated or let go of this one does not skip.
+    let plan = repeated_sums(&servers.scan_of(8..16));
+    let off = servers.session(&repeated_parts_options(false, "268435456"), &kept);
+    let expected = servers.executed(&off, &plan).await;
+    let on = servers.session(&repeated_parts_options(true, "268435456"), &kept);
+    let (rows, analysis) = servers.analyzed(&on, &plan, true).await;
+    assert_eq!(rows, expected);
+    // The joins collect the rows of the part, which no stage could hash for them, and run in
+    // the workers' stages rather than on the coordinator over gathered rows.
+    let ran = analysis.plan().unwrap();
+    assert_eq!(
+        crate::planner::coordinator_residue(&ran).unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_whose_rows_pass_the_cap_is_let_go_and_its_copies_run_as_planned() {
+    use std::sync::atomic::Ordering;
+    let servers = Servers::new(b"repeated-parts-cap", [64 << 20; 2]).await;
+    let kept = nothing();
+    // Sums over other files than the test above, so that what one let go of the other does
+    // not skip.
+    let plan = repeated_sums(&servers.scan_of(0..8));
+    let off = servers.session(&repeated_parts_options(false, "1"), &kept);
+    let expected = servers.executed(&off, &plan).await;
+    let let_go = REPEATED_PARTS.let_go.load(Ordering::Relaxed);
+    let on = servers.session(&repeated_parts_options(true, "1"), &kept);
+    assert_eq!(servers.executed(&on, &plan).await, expected);
+    assert!(REPEATED_PARTS.let_go.load(Ordering::Relaxed) > let_go);
+    // The process remembers the part it let go of, and runs its copies as planned at once.
+    let let_go = REPEATED_PARTS.let_go.load(Ordering::Relaxed);
+    assert_eq!(servers.executed(&on, &plan).await, expected);
+    assert_eq!(REPEATED_PARTS.let_go.load(Ordering::Relaxed), let_go);
 }

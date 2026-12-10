@@ -51,7 +51,7 @@ use crate::operations::statistics_file::{
     statistics_file,
 };
 use crate::spec::catalog::TableUpdate;
-use crate::spec::{BlobMetadata, Snapshot, StatisticsFile, TableMetadata};
+use crate::spec::{BlobMetadata, PrimitiveType, Snapshot, StatisticsFile, TableMetadata, Type};
 use crate::utils::external_error;
 
 /// What the procedure's input computes and the procedure commits.
@@ -63,6 +63,8 @@ pub struct ComputeTableStatsPlan {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 struct SketchedSnapshot {
+    #[serde(default)]
+    table_uuid: Option<uuid::Uuid>,
     snapshot_id: i64,
     sequence_number: i64,
     /// The field IDs of the columns, in the order of the input's sketches: a theta sketch and a
@@ -213,6 +215,7 @@ pub(super) async fn plan_compute_table_stats(
         input,
         ComputeTableStatsPlan {
             snapshot: Some(SketchedSnapshot {
+                table_uuid: metadata.table_uuid,
                 snapshot_id: snapshot.snapshot_id(),
                 sequence_number: snapshot.sequence_number(),
                 field_ids: columns.into_iter().map(|(id, _)| id).collect(),
@@ -371,7 +374,7 @@ fn columns(
     match requested {
         None => Ok(fields
             .iter()
-            .filter(|field| field.field_type.is_primitive())
+            .filter(|field| sketched(&field.field_type))
             .map(|field| (field.id, field.name.clone()))
             .collect()),
         Some(names) => names
@@ -382,7 +385,7 @@ fn columns(
                         .iter()
                         .find(|field| field.name.eq_ignore_ascii_case(&name))
                 }) {
-                    Some(field) if field.field_type.is_primitive() => {
+                    Some(field) if sketched(&field.field_type) => {
                         Ok((field.id, field.name.clone()))
                     }
                     Some(_) => plan_err!("Can't compute statistics of non-primitive column {name}"),
@@ -391,6 +394,11 @@ fn columns(
             })
             .collect(),
     }
+}
+
+/// Whether a column of `field_type` is sketched: a primitive, which Iceberg's variant is not.
+fn sketched(field_type: &Type) -> bool {
+    field_type.is_primitive() && !matches!(field_type, Type::Primitive(PrimitiveType::Variant))
 }
 
 /// The columns that a computation of only `computed` keeps from the statistics `snapshot` uses,
@@ -635,6 +643,8 @@ pub(crate) async fn commit_table_stats(
         &table_url,
         &table.table_properties,
         table.lakehouse_table(),
+        false,
+        snapshot.table_uuid,
         |metadata| {
             let statistics = statistics.clone();
             async move {
@@ -706,6 +716,7 @@ pub(crate) async fn commit_table_stats(
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::spec::NestedField;
 
     /// Snapshots 1 <- 2 <- 3 <- 4 <- 5: statistics computed of 1, merged by the append 2, computed
     /// of the overwrite 3, merged by the append 4; 5 has none.
@@ -777,6 +788,34 @@ mod tests {
     }
 
     #[test]
+    fn variant_columns_are_not_sketched() {
+        let mut metadata = metadata();
+        metadata.schemas = vec![
+            crate::spec::Schema::builder()
+                .with_schema_id(0)
+                .with_fields([
+                    Arc::new(NestedField::optional(
+                        1,
+                        "id",
+                        Type::Primitive(PrimitiveType::Long),
+                    )),
+                    Arc::new(NestedField::optional(
+                        2,
+                        "payload",
+                        Type::Primitive(PrimitiveType::Variant),
+                    )),
+                ])
+                .build()
+                .unwrap(),
+        ];
+        assert_eq!(
+            columns(&metadata, Some(0), None).unwrap(),
+            vec![(1, "id".to_string())]
+        );
+        assert!(columns(&metadata, Some(0), Some(vec!["payload".to_string()])).is_err());
+    }
+
+    #[test]
     fn columns_are_found_by_their_name_in_any_case() {
         let metadata = metadata();
         let columns = columns(&metadata, Some(0), Some(vec!["status".to_string()])).unwrap();
@@ -808,6 +847,7 @@ mod tests {
         );
         // The commit forgets it.
         forget_adopted_groups(&SketchedSnapshot {
+            table_uuid: metadata.table_uuid,
             snapshot_id: snapshot.snapshot_id(),
             sequence_number: snapshot.sequence_number(),
             field_ids: vec![1, 2],

@@ -828,6 +828,18 @@
     Workers take the coordinator's value.
   experimental: false
 
+- key: optimizer.hash_join_key_summary_pushdown
+  type: boolean
+  default: "true"
+  description: |
+    Whether hash joins pass summaries of their build keys (the intervals the keys fall in) with
+    their dynamic filters, so that scans skip the files, row groups and pages that hold none of
+    them, and Iceberg scans rule files out by their bounds as they open them. A join keeps its
+    summaries only where a scan its filter reaches has files whose bounds on the key tell them
+    apart, as when a table is sorted, clustered or partitioned by it, and only as fine as that
+    scan's pages; elsewhere it computes none. Workers take the coordinator's value.
+  experimental: false
+
 - key: spark.session_timeout_secs
   type: number
   default: "900"
@@ -875,6 +887,34 @@
     uploads before it exits. Allow for both in the time a service manager gives the process to
     stop before it kills it.
   experimental: true
+
+- key: insert.interval_ms
+  type: number
+  default: "500"
+  description: |
+    The least time, in milliseconds, from the end of one commit of buffered inserts to a table
+    to the start of the next. Inserts that arrive meanwhile are committed together, so a steady
+    stream of small inserts makes one snapshot per interval. An insert into a table with no
+    commit in this time commits at once.
+  experimental: false
+
+- key: insert.commit_size
+  type: number
+  default: "67108864"
+  description: |
+    The bytes of buffered rows, in memory, at which a table's next commit starts without
+    waiting for `insert.interval_ms`.
+  experimental: false
+
+- key: insert.buffer_size
+  type: number
+  default: "268435456"
+  description: |
+    The most bytes of rows, in memory, that inserts waiting for their commit hold over all
+    tables, reserved from the query memory. A full buffer refuses inserts with a retry hint;
+    a single statement larger than the buffer commits on its own. A `POST /v1/ingest` body
+    over the limit, before or after gzip decompression, is refused with HTTP 413.
+  experimental: false
 
 - key: iceberg.manifest_prefetch
   type: boolean
@@ -957,6 +997,17 @@
   description: How long a decoded table metadata file is kept after its last use, in seconds.
   experimental: false
 
+- key: iceberg.metadata_cache.size_limit
+  type: number
+  default: "0"
+  description: |
+    The most bytes of decoded Iceberg table metadata files the server keeps, as measured when
+    each was decoded; the least recently used goes first. `0` means a sixty-fourth of the
+    server's memory. A table that commits often writes a new metadata file each time, each of
+    them holding the table's snapshots, so the limit keeps the newest versions of the tables in
+    use rather than thousands of old ones. Not set aside from queries.
+  experimental: false
+
 - key: iceberg.snapshot_cache.max_entries
   type: number
   default: "256"
@@ -988,6 +1039,39 @@
     The limit is not set aside: queries leave decoded metadata a sixty-fourth of the server's
     memory to grow into, and the OS page cache gives way to what it holds.
   experimental: false
+
+- key: maintenance.enabled
+  type: boolean
+  default: "false"
+  description: |
+    Whether the coordinator maintains the Iceberg tables that set the table property
+    `lakeserve.maintenance.enabled` to `true`: it compacts their small data files, rewrites
+    files with many deletes, expires old snapshots and keeps their statistics current.
+    `lakeserve start` turns it on. Workers never maintain tables.
+  experimental: true
+
+- key: maintenance.catalogs
+  type: array
+  default: "[]"
+  description: |
+    The catalogs whose maintained tables are maintained. Empty means every `iceberg_local`
+    catalog.
+  experimental: true
+
+- key: maintenance.concurrency
+  type: number
+  default: "2"
+  description: |
+    The maintenance actions that run at once over all tables. A table runs one at a time.
+  experimental: true
+
+- key: maintenance.shutdown_grace_secs
+  type: number
+  default: "5"
+  description: |
+    How long a stopping server waits for running maintenance actions, in seconds, counted
+    from the signal. An action still running then is cancelled.
+  experimental: true
 
 - key: catalog.system.store
   type: string

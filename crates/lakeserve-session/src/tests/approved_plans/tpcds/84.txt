@@ -1,0 +1,20 @@
+ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as #1]
+  SortPreservingMergeExec: [#2@2 ASC], fetch=100
+    SortExec: TopK(fetch=100), expr=[#0@0 ASC], preserve_partitioning=[true]
+      ProjectionExec: expr=[c_customer_id@0 as #0, spark_concat(CASE WHEN c_last_name@2 IS NOT NULL THEN c_last_name@2 ELSE  END, , , CASE WHEN c_first_name@1 IS NOT NULL THEN c_first_name@1 ELSE  END) as #1, c_customer_id@0 as #2]
+        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cd_demo_sk@4, sr_cdemo_sk@0)], projection=[c_customer_id@0, c_first_name@2, c_last_name@3, cd_demo_sk@4, sr_cdemo_sk@5], key_summaries=off
+          CoalescePartitionsExec
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c_current_cdemo_sk@1, cd_demo_sk@0)], key_summaries=off
+              CoalescePartitionsExec
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c_current_hdemo_sk@2, hd_demo_sk@0)], projection=[c_customer_id@0, c_current_cdemo_sk@1, c_first_name@3, c_last_name@4], key_summaries=off
+                  CoalescePartitionsExec
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ca_address_sk@0, c_current_addr_sk@3)], projection=[c_customer_id@1, c_current_cdemo_sk@2, c_current_hdemo_sk@3, c_first_name@5, c_last_name@6], key_summaries=off
+                      CoalescePartitionsExec
+                        DataSourceExec: projection=[ca_address_sk], file_type=parquet, predicate=ca_city@6 = Hopewell, pruning_predicate=ca_city_null_count@2 != row_count@3 AND ca_city_min@0 <= Hopewell AND Hopewell <= ca_city_max@1, required_guarantees=[ca_city in (Hopewell)]
+                      DataSourceExec: projection=[c_customer_id, c_current_cdemo_sk, c_current_hdemo_sk, c_current_addr_sk, c_first_name, c_last_name], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=1
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ib_income_band_sk@0, hd_income_band_sk@1)], projection=[hd_demo_sk@1], key_summaries=off
+                      DataSourceExec: projection=[ib_income_band_sk], file_type=parquet, predicate=ib_lower_bound@1 >= 32287 AND ib_upper_bound@2 <= 82287, pruning_predicate=ib_lower_bound_null_count@1 != row_count@2 AND ib_lower_bound_max@0 >= 32287 AND ib_upper_bound_null_count@4 != row_count@2 AND ib_upper_bound_min@3 <= 82287, required_guarantees=[]
+                      DataSourceExec: projection=[hd_demo_sk, hd_income_band_sk], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              DataSourceExec: projection=[cd_demo_sk], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+          DataSourceExec: projection=[sr_cdemo_sk], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

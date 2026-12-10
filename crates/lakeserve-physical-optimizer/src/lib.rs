@@ -7,6 +7,7 @@ use std::sync::Arc;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFinalAggregate;
+use datafusion::physical_optimizer::eliminate_constant_join::EliminateConstantJoin;
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::hash_join_buffering::HashJoinBuffering;
@@ -16,7 +17,6 @@ use datafusion::physical_optimizer::limit_pushdown_past_window::LimitPushPastWin
 use datafusion::physical_optimizer::limited_distinct_aggregation::LimitedDistinctAggregation;
 use datafusion::physical_optimizer::output_requirements::OutputRequirements;
 use datafusion::physical_optimizer::pushdown_sort::PushdownSort;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_optimizer::topk_aggregation::TopKAggregation;
 use datafusion::physical_optimizer::topk_repartition::TopKRepartition;
 use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
@@ -26,6 +26,7 @@ use lakeserve_common_datafusion::history::CardinalityHistory;
 use crate::aggregate_result_join_keys::AggregateResultJoinKeys;
 use crate::barrier::EnforceBarrierPartitioning;
 use crate::collect_left::RewriteCollectLeftHashJoin;
+use crate::collect_small_builds::CollectSmallBuilds;
 use crate::empty_inputs::PropagateEmptyInputs;
 use crate::explicit_repartition::RewriteExplicitRepartition;
 use crate::filter_pushdown::PostFilterPushdown;
@@ -33,8 +34,9 @@ use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
 };
-use crate::join_reorder::JoinReorder;
-pub use crate::join_reorder::{JoinReorderOptions, reduce_join_groups};
+use crate::join_reorder::EarlySemiJoinReduction;
+pub use crate::join_reorder::{JoinEstimate, JoinReorder, JoinReorderOptions, reduce_join_groups};
+pub use crate::join_shape::{Disagreement, JoinShape, disagreements, join_shapes};
 use crate::narrow_partitioning::NarrowAggregatePartitioning;
 use crate::offset::OffsetSafeRequirements;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
@@ -44,12 +46,15 @@ pub use crate::statistics::{statistics_registry, statistics_registry_with_histor
 mod aggregate_result_join_keys;
 mod barrier;
 mod collect_left;
+mod collect_small_builds;
 mod correlation_cast;
 mod empty_inputs;
 mod explicit_repartition;
 mod filter_pushdown;
 mod input_file_name;
 mod join_reorder;
+mod join_shape;
+mod key_summaries;
 mod mixed_numeric;
 mod narrow_partitioning;
 mod offset;
@@ -90,19 +95,32 @@ pub fn get_physical_optimizers(
         // FIXME: DataFusion's CAST statistics can retain invalid exact bounds/null
         // counts. Fix their propagation for non-order-preserving and fallible casts.
         Arc::new(AggregateStatistics::new()),
+        // After AggregateStatistics, which can fold a scalar subquery into a row of literals, so
+        // that a join against such a row becomes a filter that keeps the other input's order.
+        Arc::new(EliminateConstantJoin::new()),
     ];
-    if options.enable_join_reorder {
-        rules.push(Arc::new(JoinReorder::new(JoinReorderOptions {
-            // The join reorder plans with the history only if it is asked to.
-            history: options
-                .history
-                .clone()
-                .filter(|history| history.options().join_reorder),
-            ..options.join_reorder
-        })));
+    let join_reorder = options.enable_join_reorder.then(|| JoinReorderOptions {
+        // The join reorder plans with the history only if it is asked to.
+        history: options
+            .history
+            .clone()
+            .filter(|history| history.options().join_reorder),
+        ..options.join_reorder
+    });
+    if let Some(join_reorder) = &join_reorder {
+        rules.push(Arc::new(EarlySemiJoinReduction::new(join_reorder.clone())));
     }
     rules.push(Arc::new(JoinSelection::new()));
+    rules.push(Arc::new(CollectSmallBuilds));
     rules.push(Arc::new(SelectSemiJoinBuildSide));
+    // After the rules that give joins their modes: the join reorder decides the order, build
+    // sides and modes of the joins it plans, by the costs it plans them with, so that join
+    // selection does not decide them again by other estimates (see `join_shape`). Later rules
+    // change them only for what the reorder does not model, such as bucketed inputs or the
+    // dynamic filters that reduce a pre-aggregated build.
+    if let Some(join_reorder) = join_reorder {
+        rules.push(Arc::new(JoinReorder::new(join_reorder)));
+    }
     rules.push(Arc::new(AggregateResultJoinKeys));
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
     rules.push(Arc::new(correlation_cast::OptimizeCorrelationCasts));
@@ -136,7 +154,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
-    rules.push(Arc::new(SanityCheckPlan::new()));
+    // The physical planner checks the final plan's requirements after the rules.
 
     rules
 }

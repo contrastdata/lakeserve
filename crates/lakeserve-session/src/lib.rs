@@ -38,6 +38,8 @@ mod tests {
     mod column_groups;
     mod date_arithmetic;
     mod empty_inputs;
+    mod expire_snapshots;
+    mod file_counts;
     mod files_relation;
     mod fingerprint;
     mod functions;
@@ -45,11 +47,18 @@ mod tests {
     mod insert_partition;
     mod local_drop;
     mod merge_on_read;
+    mod metadata_cleanup;
+    mod plan_approval;
     mod reuse;
+    mod rewrite_data_files;
+    mod rewrite_memory;
+    mod server_plans;
+    mod sf100;
     mod statistics_on_write;
     mod storage_credentials;
     mod tables;
     mod time_travel;
+    mod variant_writes;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())
@@ -72,7 +81,22 @@ mod tests {
         let mut state = SessionStateBuilder::new()
             .with_query_planner(crate::planner::new_query_planner())
             .build();
-        let catalog_manager = CatalogManager::try_new(CatalogManagerOptions {
+        state
+            .config_mut()
+            .set_extension(Arc::new(catalog_manager(catalog, pins)?));
+        state.config_mut().set_extension(Arc::new(plan_service()));
+        state
+            .config_mut()
+            .set_extension(Arc::new(DataSourceRegistry::new()));
+        Ok(SessionContext::new_with_state(state))
+    }
+
+    /// The catalogs of a server whose sessions share `catalog` and the table states `pins`.
+    fn catalog_manager(
+        catalog: Arc<dyn CatalogProvider>,
+        pins: Arc<TablePins>,
+    ) -> Result<CatalogManager, Box<dyn std::error::Error>> {
+        Ok(CatalogManager::try_new(CatalogManagerOptions {
             catalogs: HashMap::from([
                 ("spark_catalog".to_string(), catalog),
                 (
@@ -85,17 +109,15 @@ mod tests {
             global_temporary_database: vec!["global_temp".to_string()],
             global_temporary_views: Default::default(),
         })?
-        .with_table_pins(pins);
-        let plan_service = PlanService::new(
+        .with_table_pins(pins))
+    }
+
+    /// How a Spark server shows plans and catalog objects.
+    fn plan_service() -> PlanService {
+        PlanService::new(
             Box::new(DefaultCatalogDisplay::<SparkCatalogObjectDisplay>::default()),
             Box::new(SparkPlanFormatter),
-        );
-        state.config_mut().set_extension(Arc::new(catalog_manager));
-        state.config_mut().set_extension(Arc::new(plan_service));
-        state
-            .config_mut()
-            .set_extension(Arc::new(DataSourceRegistry::new()));
-        Ok(SessionContext::new_with_state(state))
+        )
     }
 
     #[test]
@@ -816,6 +838,159 @@ mod tests {
             let batches = session.execute_logical_plan(plan).await?.collect().await?;
             let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
             assert_eq!(rows, 1, "{filter}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_parquet_scan_skips_row_groups_that_count_no_nan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Float64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use datafusion::physical_plan::metrics::MetricValue;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+
+        // Two row groups whose bounds of `x` are both below 5. The writer counts the NaN that
+        // the bounds leave out: none in the first, which `x > 5` therefore skips, and one in
+        // the second, whose NaN row the filter takes.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path)?, Arc::clone(&schema), None)?;
+        for values in [vec![1.0, 2.0], vec![1.0, f64::NAN, 2.0]] {
+            writer.write(&RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Float64Array::from(values))],
+            )?)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path)?)?
+            .metadata()
+            .clone();
+        let nan_counts: Vec<_> = metadata
+            .row_groups()
+            .iter()
+            .map(|row_group| {
+                row_group
+                    .column(0)
+                    .statistics()
+                    .and_then(|statistics| statistics.nan_count_opt())
+            })
+            .collect();
+        assert_eq!(nan_counts, [Some(0), Some(1)]);
+
+        fn row_groups(plan: &Arc<dyn ExecutionPlan>) -> (usize, usize) {
+            let (mut pruned, mut matched) = (0, 0);
+            for metric in plan.metrics().iter().flat_map(|metrics| metrics.iter()) {
+                if let MetricValue::PruningMetrics {
+                    name,
+                    pruning_metrics,
+                } = metric.value()
+                    && name == "row_groups_pruned_statistics"
+                {
+                    pruned += pruning_metrics.pruned();
+                    matched += pruning_metrics.matched();
+                }
+            }
+            for child in plan.children() {
+                let (child_pruned, child_matched) = row_groups(child);
+                pruned += child_pruned;
+                matched += child_matched;
+            }
+            (pruned, matched)
+        }
+
+        let session = create_session()?;
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(crate::formats::create_data_source_registry()?);
+        let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
+        for filter in ["x > 5", "x >= 5"] {
+            let plan = from_ast_statement(parse_one_statement(&format!(
+                "SELECT x FROM parquet.`{}` WHERE {filter}",
+                path.display()
+            ))?)?;
+            let plan = resolver.resolve_named_plan(plan).await?.plan;
+            let plan = session
+                .execute_logical_plan(plan)
+                .await?
+                .create_physical_plan()
+                .await?;
+            let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 1, "{filter}");
+            assert_eq!(row_groups(&plan), (1, 1), "{filter}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_in_list_matches_either_signed_zero() -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::array::{Float32Array, Float64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        // 0.0 and -0.0 are equal in Spark. An IN list of more than one value used to hash them
+        // apart, so `x IN (-0.0, 9.5)` dropped the rows holding 0.0 (and the reverse), while
+        // `x = -0.0` kept them. Snowflake's FLOAT columns, read from Iceberg, are `float`.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.parquet");
+        let values = [1.5, 0.0, -0.0, 2.5];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Float64, false),
+            Field::new("y", DataType::Float32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Float64Array::from(values.to_vec())),
+                Arc::new(Float32Array::from(
+                    values.iter().map(|v| *v as f32).collect::<Vec<_>>(),
+                )),
+            ],
+        )?;
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+
+        let session = create_session()?;
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(crate::formats::create_data_source_registry()?);
+        let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
+        // Past a few values the list is matched through a hash set.
+        let long_list: String = (10..50).map(|v| format!(", {v}.5D")).collect();
+        for (filter, expected) in [
+            ("x IN (CAST('-0.0' AS DOUBLE), 9.5D)".to_string(), 2),
+            ("x IN (0.0D, 9.5D)".to_string(), 2),
+            ("x NOT IN (CAST('-0.0' AS DOUBLE), 9.5D)".to_string(), 2),
+            (format!("x IN (CAST('-0.0' AS DOUBLE){long_list})"), 2),
+            (format!("x NOT IN (0.0D{long_list})"), 2),
+            ("-x IN (0.0D, 9.5D)".to_string(), 2),
+            ("y IN (CAST('-0.0' AS DOUBLE), 9.5D)".to_string(), 2),
+            (
+                "y IN (CAST('-0.0' AS FLOAT), CAST(9.5 AS FLOAT))".to_string(),
+                2,
+            ),
+            (format!("y IN (0.0D{long_list})"), 2),
+        ] {
+            let plan = from_ast_statement(parse_one_statement(&format!(
+                "SELECT x FROM parquet.`{}` WHERE {filter}",
+                path.display()
+            ))?)?;
+            let plan = resolver.resolve_named_plan(plan).await?.plan;
+            let batches = session.execute_logical_plan(plan).await?.collect().await?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, expected, "{filter}");
         }
         Ok(())
     }

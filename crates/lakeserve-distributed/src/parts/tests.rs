@@ -200,6 +200,53 @@ fn parallel_remote_reads_keep_each_range_and_respect_memory_and_limits() {
 }
 
 #[test]
+fn listed_reads_overlap_remote_reads_in_twice_the_streams() {
+    let streams = |url: &str, count: usize| {
+        FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse(url).unwrap(),
+            Arc::new(ParquetSource::new(Arc::new(Schema::empty()))),
+        )
+        .with_file_groups(vec![FileGroup::new(vec![]); count])
+        .build()
+    };
+    let read = streams("s3://test", 4);
+    // Eight files of 64 MiB: four more streams hold one each.
+    let listed = Some((8, 512 << 20));
+    let mut remaining = 512 << 20;
+    assert_eq!(
+        remote_read_streams(&read, listed, 4, &mut remaining),
+        Some(8)
+    );
+    assert_eq!(remaining, 256 << 20);
+    // Too little memory left for them.
+    assert_eq!(
+        remote_read_streams(&read, listed, 4, &mut (255 << 20)),
+        None
+    );
+    // Fewer files than two per stream, or too few bytes per stream.
+    assert_eq!(
+        remote_read_streams(&read, Some((7, 512 << 20)), 4, &mut (1 << 30)),
+        None
+    );
+    assert_eq!(
+        remote_read_streams(&read, Some((8, 63 << 20)), 4, &mut (1 << 30)),
+        None
+    );
+    // Unknown counts, more streams than cores, a local store, or a limit.
+    assert_eq!(remote_read_streams(&read, None, 4, &mut (1 << 30)), None);
+    assert_eq!(remote_read_streams(&read, listed, 2, &mut (1 << 30)), None);
+    let local = streams("file:///", 4);
+    assert_eq!(remote_read_streams(&local, listed, 4, &mut (1 << 30)), None);
+    let limited = FileScanConfigBuilder::from(read)
+        .with_limit(Some(1))
+        .build();
+    assert_eq!(
+        remote_read_streams(&limited, listed, 4, &mut (1 << 30)),
+        None
+    );
+}
+
+#[test]
 fn few_ranges_are_read_in_parts() {
     let groups = vec![
         FileGroup::new(vec![file("a"), file("b")]),
@@ -224,6 +271,7 @@ fn narrow_balanced_ranges_keep_their_scan_parallelism() {
         FileGroup::new(vec![
             file("a")
                 .with_extension(ParquetScanMetadata {
+                    dictionaries: None,
                     row_groups: vec![],
                     columns: vec![].into(),
                 })
@@ -901,7 +949,7 @@ async fn files_prune_as_planned_where_the_predicate_adapts_to_them() {
     };
     let field = |name: &str, data_type: DataType, id: &str| {
         Field::new(name, data_type, false)
-            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into())
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
     };
     let by_id: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(
         SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(StructFieldMatching::FieldId),
@@ -941,16 +989,13 @@ async fn files_prune_as_planned_where_the_predicate_adapts_to_them() {
     // Renamed and placed first, found by a name-mapping alias, as Lakeserve's adapter finds the
     // field of a file without field IDs, as this one.
     let aliased = |name: &str, id: &str, alias: &str| {
-        field(name, DataType::Int32, id).with_metadata(
-            [
-                (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()),
-                (
-                    FIELD_ALIASES_METADATA_KEY.to_string(),
-                    format!("[\"{alias}\"]"),
-                ),
-            ]
-            .into(),
-        )
+        field(name, DataType::Int32, id).with_metadata([
+            (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()),
+            (
+                FIELD_ALIASES_METADATA_KEY.to_string(),
+                format!("[\"{alias}\"]"),
+            ),
+        ])
     };
     let renamed = Schema::new(vec![aliased("renamed", "2", "b"), aliased("a", "1", "a")]);
     assert_eq!(
@@ -1256,7 +1301,7 @@ async fn parts_of_a_file_written_as_snowflake_writes_read_only_its_kept_pages() 
     // digits its values take, after a column that the table places later, under other names,
     // matched by field ID.
     let with_id = |field: Field, id: &str| {
-        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into())
+        field.with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())])
     };
     let comment: ArrayRef = Arc::new(StringArray::from_iter_values(
         (0..1_000_000).map(|i| format!("c{i}")),

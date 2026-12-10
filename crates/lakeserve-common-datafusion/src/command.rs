@@ -13,6 +13,8 @@ pub enum CommandOutput {
     Count,
     AffectedRows,
     MergeRows,
+    /// The rows a buffered append committed, and the snapshot it committed them in.
+    Appended,
 }
 
 impl CommandOutput {
@@ -20,6 +22,7 @@ impl CommandOutput {
         let names: &[&str] = match self {
             Self::Empty => &[],
             Self::Count => &["count"],
+            Self::Appended => &["count", "snapshot_id"],
             Self::AffectedRows => &["num_affected_rows"],
             Self::MergeRows => &[
                 "num_affected_rows",
@@ -74,6 +77,7 @@ mod tests {
             (CommandOutput::Count, 1, 1),
             (CommandOutput::AffectedRows, 1, 1),
             (CommandOutput::MergeRows, 4, 1),
+            (CommandOutput::Appended, 2, 1),
         ] {
             let batch = output.empty_batch()?;
             assert_eq!(batch.num_columns(), columns);

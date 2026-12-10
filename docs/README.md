@@ -13,6 +13,7 @@ SQL over HTTP. To try it, follow the quickstart in the [README](../README.md), o
 | [Catalogs and storage](catalogs.md) | Glue, Iceberg REST and local catalogs, credentials, table freshness. |
 | [Block cache and spill files](block-cache.md) | Where table data is cached and queries spill, and how much disk they take. |
 | [Capacity and overload](capacity.md) | Memory, admission, queueing and CPU sharing. |
+| [Background table maintenance](maintenance.md) | Compaction, snapshot expiry and statistics that a coordinator runs on its own, and how tables tune them. |
 | [Consistency and durability](consistency.md) | What a statement can rely on, and what to do when a write fails. |
 | [Performance tuning](performance-tuning.md) | Parallelism, join distribution and reuse of computed results. |
 | [Command line](cli.md) | The `lakeserve` command and its flags. |
@@ -26,6 +27,7 @@ SQL over HTTP. To try it, follow the quickstart in the [README](../README.md), o
 | [Querying files](querying-files.md) | `lakeserve local`: SQL over files, standard input, URLs and Iceberg tables without a server, in a shell or a script. |
 | [Spark Connect](spark-connect.md) | Which parts of the Spark Connect protocol work. |
 | [HTTP API](http-api.md) | `POST /v1/query` and the web UI. |
+| [Inserting rows](ingest.md) | How small inserts are buffered and committed together, and `POST /v1/ingest`. |
 | [PostgreSQL endpoint](postgres.md) | `psql`, PostgreSQL drivers, ORMs and BI tools over PostgreSQL's wire protocol. |
 | [SQL statements](sql-reference.md) | Supported Spark SQL statements and data types. |
 | [SQL functions](sql-functions.md) | Built-in functions. |
@@ -56,8 +58,8 @@ rely on it across releases.
 | Work in progress | Being built. Requests that use it are rejected with an error saying so. |
 | Not implemented | Accepted for compatibility with Spark or Iceberg and ignored, or recognised and rejected. Where an item is ignored, its page says so, since an ignored option can change a result. |
 
-Lakeserve is preview software. Until 1.0, configuration and on-disk state may change between
-releases, even for Stable items. The release notes describe each change.
+Until 1.0, configuration and on-disk state may change between releases, even for Stable
+items. The release notes describe each change.
 
 ## Versions
 

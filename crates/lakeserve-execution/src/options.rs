@@ -95,6 +95,13 @@ extensions_options! {
         /// them. A session reads what it wrote itself at once, and statements that write read
         /// their tables as they are.
         pub max_staleness_secs: Option<u64>, default = None
+
+        /// Whether the session's appends of rows that come with the statement, as VALUES or a
+        /// client's local relation, into Iceberg tables of a catalog are buffered: committed
+        /// together with the other such appends to the table that arrive meanwhile, through any
+        /// session of the server. A statement is answered once its rows are committed, either
+        /// way. Without it, each commits on its own.
+        pub async_insert: bool, default = true
     }
 }
 
@@ -105,8 +112,16 @@ impl ConfigExtension for LakeserveOptions {
 config_namespace! {
     /// Options of how queries are cut into stages, placed on workers and run there.
     pub struct DistributedOptions {
-        /// Queries whose scans decode at most this many bytes run whole on one worker.
+        /// Queries whose scans decode at most this many bytes may run whole on one worker.
         pub single_worker_threshold: u64, default = 128 << 20
+        /// Whether a query or stage small enough for one worker is spread over the owners of its
+        /// ranges when that is estimated to cost less, by where its ranges were last read and how
+        /// busy the workers are. Without it, it runs whole on the worker owning the most of it.
+        pub spread_by_cost: bool, default = true
+        /// Whether workers read the blocks of file ranges that other workers own from those
+        /// workers' block caches rather than from object storage, so that each range is fetched
+        /// and cached once in the cluster, on its owner.
+        pub peer_cache_reads: bool, default = true
         /// The most bytes a stage may decode in scans that every worker of it reads whole.
         pub replicated_scan_max_size: u64, default = 2 << 30
         /// Whether a coordinator with workers chooses each inner hash join's distribution by
@@ -136,6 +151,24 @@ config_namespace! {
         pub costed_join_exchange_bytes: u64, default = 0
         /// The partitions a worker scans its share of a stage's files in, per core.
         pub scan_partitions_per_core: usize, default = 4
+        /// Whether a stage whose scans are split between the workers gives a smaller share of
+        /// their bytes to a worker whose CPU has stayed much busier than the workers' median, as
+        /// the workers report it, counting beyond a busy CPU the tasks that wait for it: three
+        /// quarters, half or a quarter of its cores' share, giving
+        /// up the same ranges whatever the query. Stages that write, that fit one worker, or that
+        /// split into few ranges are placed by cores alone.
+        pub fanout_load_aware: bool, default = true
+        /// How far over its share of a stage's split bytes a worker may be given the ranges that
+        /// it caches before ranges go to the next worker of their ranking, at least 1. Higher
+        /// keeps more ranges with the worker that caches them; lower balances the workers more
+        /// evenly.
+        pub fanout_load_bound: f64, default = 1.25
+        /// Whether a query that runs whole on one worker gives a worker that sheds split stages
+        /// (`fanout_load_aware`) for work outside Lakeserve's counts, as another program's,
+        /// fewer of such queries before they go to the next worker of its ranking: as many fewer
+        /// as the share of fan-out stages it takes. A worker busy with Lakeserve's own work keeps
+        /// its room: its running queries count already.
+        pub single_load_aware: bool, default = true
         /// The bytes that the streams of a Parquet scan reading through the block cache keep in
         /// flight between them, in the files, or file ranges, that each plans ahead of the one
         /// it reads: as many as hold its share, at least the block cache's
@@ -154,8 +187,8 @@ config_namespace! {
         /// whose build side reads no exchange and at most `runtime_filter_scan_max_rows` rows:
         /// with it, its scans prune row groups by the build's keys and skip the rows that cannot
         /// match while they decode, as a scan under the join in one process does; without it by
-        /// then, they read every row and the writer drops what the filter rules out. 0 leaves
-        /// scans unfiltered.
+        /// then, they apply it as it arrives, to the rows and files they have yet to read. 0
+        /// leaves scans unfiltered.
         pub runtime_filter_scan_wait_ms: u64, default = 500
         /// The most rows, by the statistics of its leaves' files, that the build side of a
         /// collected join reads for producers to wait for its runtime filter
@@ -166,8 +199,22 @@ config_namespace! {
         /// How long producers wait, before their scans read, for the runtime filter of a
         /// partitioned join whose build side is small (`runtime_filter_scan_partitioned_max_rows`),
         /// to apply it in their scans as `runtime_filter_scan_wait_ms` does a collected join's; a
-        /// filter late by then is applied by the writer alone. 0 leaves such scans unfiltered.
+        /// filter late by then is applied as it arrives if its summaries likely rule out most of
+        /// the probe side (`runtime_filter_scan_summary_wait_ms`), else left to the writer. 0
+        /// leaves such scans unfiltered.
         pub runtime_filter_scan_partitioned_wait_ms: u64, default = 100
+        /// How long producers wait at least for a runtime filter that the waits above apply to
+        /// and whose summaries of its keys likely rule out most of the probe side: its join keeps
+        /// them only where a scan it filters has files whose bounds on the key tell them apart,
+        /// and its build is estimated at no more than a key for every four pages of the probe
+        /// side (some twenty thousand rows each), which more keys likely all hit. The scans then
+        /// skip whole files, row groups and pages before they read them, which pays for a longer
+        /// wait than a test of the rows they decode. Impala, Doris and Trino's Iceberg connector
+        /// wait about a second for their runtime filters. A build that gives up on its filter
+        /// (too many keys) ends the wait at once, and such a filter late by then is applied as it
+        /// arrives. A build estimated past the rows its workers summarize waits as one without
+        /// summaries.
+        pub runtime_filter_scan_summary_wait_ms: u64, default = 1000
         /// The most build rows, as estimated, of a partitioned join whose filter producers wait
         /// for (`runtime_filter_scan_partitioned_wait_ms`): a larger build side is built too late
         /// for the wait to pay.
@@ -177,6 +224,24 @@ config_namespace! {
         /// places it there itself: a semi or anti join, or one above an aggregate or another
         /// join, hands its scans none.
         pub runtime_filter_scan_inject: bool, default = true
+        /// How long the producers of a stage further under a join's probe side wait, before
+        /// their scans read, for the join's runtime filter, when its keys pass to those scans
+        /// through the stages between, as through an aggregate grouped by them: `x IN (SELECT k
+        /// FROM t GROUP BY k HAVING ...)` aggregates only the groups of the keys of `x`. Such a
+        /// filter is forwarded to the stages the probe stage reads when they read at least
+        /// `runtime_filter_scan_forwarded_min_ratio` times the build side's estimated rows, so
+        /// that its build costs little next to what it saves; not when the build side is an
+        /// aggregation by the keys of a table they read, or a join of such aggregations on those
+        /// keys, whose keys are all theirs; and not where the build would wait, through other
+        /// forwarded filters, for them. The build's own inputs may take a while, hence a wait
+        /// longer than `runtime_filter_scan_partitioned_wait_ms`; a build that gives up on its
+        /// filter tells them at once. A filter late by then is applied by the probe exchange's
+        /// writer alone. 0 forwards none.
+        pub runtime_filter_scan_forwarded_wait_ms: u64, default = 10_000
+        /// How many times the build side's estimated rows the producers of a stage further under
+        /// a join's probe side must read, by the statistics of their scans' files, for the join's
+        /// runtime filter to be forwarded to their scans (`runtime_filter_scan_forwarded_wait_ms`).
+        pub runtime_filter_scan_forwarded_min_ratio: usize, default = 64
         /// The parts in which a scan below a top-N reads each of its file ranges, which carry the
         /// bounds of the ordered columns over their pages, so that the scan takes first those that
         /// may hold the first rows and rules out the others by the top-N's filter as it opens
@@ -236,6 +301,15 @@ config_namespace! {
         /// the rows a build keeps or `join_pruning_max_shared_bytes`, and its join builds as
         /// planned.
         pub build_once: bool, default = true
+        /// On a cluster, whether a part of a plan that it computes more than once, as a common
+        /// table expression that a query reads in several places, is evaluated once before the
+        /// rest of its query, and its rows read in place of every copy: where its scans read at
+        /// least `build_once_min_bytes` and its rows stay within `repeated_parts_max_bytes`.
+        /// One process computes such parts once as it runs them.
+        pub repeated_parts: bool, default = true
+        /// The most bytes of rows of a part that `repeated_parts` evaluates first: a part whose
+        /// rows pass it as they come is let go, and its copies run as planned.
+        pub repeated_parts_max_bytes: u64, default = 256 << 20
         /// On a cluster with `join_pruning_share_builds`, whether builds keep their rows up to the
         /// session's collected-join thresholds rather than `join_pruning_max_build_rows` and
         /// `join_pruning_max_build_bytes` alone.
@@ -290,7 +364,8 @@ config_namespace! {
         /// On a coordinator with workers, whether the summaries of join keys
         /// (`datafusion.optimizer.hash_join_key_summary_pushdown`) and the bounds their scans
         /// prune by are kept only in the queries that join pruning acted on: elsewhere the joins
-        /// whose summaries would prune a scan run in a stage apart from it.
+        /// whose summaries would prune a scan run in a stage apart from it, and their runtime
+        /// filters carry summaries of their own to its scans.
         pub key_summary_follows_pruning: bool, default = true
         /// Whether join pruning also takes partitioned inner and right-semi hash joins, which
         /// then collect their evaluated build in place of partitioning it.
@@ -337,10 +412,17 @@ config_namespace! {
         /// that side once, as a semi join, and the filtering side of a semi or anti join loses
         /// its duplicate keys in each partition before it is shuffled or broadcast.
         pub duplicate_insensitive_joins: bool, default = true
-        /// The most rows of a top-N for which its scan reads only the columns the top-N orders
-        /// by or the scan filters on, and the other columns of the rows the top-N keeps after it;
-        /// 0 reads every column in the scan.
-        pub late_materialization_max_rows: usize, default = 100
+        /// The most rows of a top-N, or of a page of one past an offset, for which the Parquet
+        /// scans under it, through filters, projections, hash joins and exchanges, read only the
+        /// columns that the plan reads, and the other columns of the rows it returns after it,
+        /// where their sizes show it saves most of their bytes; 0 reads every column in the
+        /// scans.
+        pub late_materialization_max_rows: usize, default = 1000
+        /// The fewest compressed bytes of the columns a scan under a top-N passes on without
+        /// reading for which it leaves them for the rows the top-N keeps: below, reading them
+        /// in the scan costs less than the round trip that reads them late. 0 leaves them out
+        /// of any scan, however few of its bytes the top-N would save.
+        pub late_materialization_min_bytes: u64, default = 16 * 1024 * 1024
         /// The most groups of a grouped aggregation under a limit without an ordering for which
         /// it aggregates only the first groups any of its partitions sees, each over all of its
         /// rows; 0 aggregates every group.
@@ -382,6 +464,12 @@ config_namespace! {
         /// planning wanted) instead of taking the columns as independent. Scans read the option
         /// when they are planned. Planning notes the groups it wanted either way.
         pub column_group_statistics: bool, default = true
+        /// The most rows of a table for which planning runs the filter of a scan of it on its
+        /// rows, through the scan's cache, and estimates the filter, and the joins of the rows it
+        /// keeps, from those rows: a filter on one column then estimates where the kept rows lie
+        /// in the others, as the dates of one year do among the table's keys. Tables with deletes
+        /// are not run. 0 runs none. Running a quarter million rows takes a few milliseconds.
+        pub filter_sample_max_rows: usize, default = 1 << 18
         /// How the session's queries plan with the rows that earlier queries observed: `auto`, as
         /// the server's history decides, which with `validate_plans` plans a query's runs in turn
         /// with all of it, without the joins it observed and without it; or always
@@ -393,6 +481,13 @@ config_namespace! {
         /// table that it estimates a join or an aggregation on without a count of exactly them:
         /// `wanted column group: table=<location> columns=<a,b> use=<join|aggregate>`.
         pub log_wanted_column_groups: bool, default = false
+        /// The fewest data files of a scan's snapshot for which a read-only query of several
+        /// tables reads the scan's files as its plan lists them, as it reads the only scan of a
+        /// query, rather than from a list chosen at planning: the scan starts reading sooner, but
+        /// planning does not see its files, so joins do not prune them before the query runs and
+        /// what the query computes is not kept for later queries by them. 0 chooses the files of
+        /// every scan of such a query at planning.
+        pub listed_join_scan_min_files: u64, default = 0
     }
 }
 
@@ -485,9 +580,16 @@ impl LakeserveOptions {
 /// DataFusion's options and Lakeserve's at their defaults: what every session starts from.
 pub fn default_session_options() -> ConfigOptions {
     let mut options = ConfigOptions::default();
+    options.optimizer.hash_join_single_partition_threshold = COLLECT_THRESHOLD_BYTES;
     options.extensions.insert(LakeserveOptions::default());
     options
 }
+
+/// The estimated build bytes below which a hash join collects its build, off a cluster (a
+/// coordinator with workers sets its own). DataFusion 56 raised its default from 1 MiB to 4 MiB
+/// (apache/datafusion#24558); in between, a build estimated small but large, such as TPC-DS q14b's
+/// INTERSECT of 8.6 M rows, is built on one thread instead of in every partition.
+pub const COLLECT_THRESHOLD_BYTES: usize = 1 << 20;
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
@@ -497,6 +599,15 @@ mod tests {
     use lakeserve_common_datafusion::options::{MAX_STALENESS_OPTION, max_staleness};
 
     use super::*;
+
+    #[test]
+    fn joins_collect_builds_below_one_mib() {
+        let options = default_session_options();
+        assert_eq!(
+            options.optimizer.hash_join_single_partition_threshold,
+            1 << 20
+        );
+    }
 
     #[test]
     fn options_are_set_by_their_dotted_keys() {

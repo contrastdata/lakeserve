@@ -45,25 +45,25 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr::{AcrossPartitions, LexOrdering, PhysicalExprRef};
-use datafusion::physical_expr_common::physical_expr::is_volatile;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_datasource::ScanCost;
 use futures::StreamExt;
 use lakeserve_common_datafusion::fingerprint::fingerprint_in;
+use lakeserve_common_datafusion::input_file::is_volatile;
 use lakeserve_common_datafusion::scan::{
-    FileBounds, FileBucket, FileBuckets, ParquetScanMetadata, parquet_scan,
+    FileBucket, FileBuckets, ParquetScanMetadata, bounds_tell_units_apart, parquet_scan,
+    unit_bounds,
 };
 use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 use lakeserve_common_datafusion::session::topology::PlacementClass;
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::options::{DistributedOptions, JoinBuildReuse, LakeserveOptions};
 use lakeserve_execution::pruning_keys::{KeySet, PruningBuild};
@@ -190,8 +190,9 @@ struct Candidate {
     join: usize,
     /// Whether the join is partitioned, and collects its build once it is evaluated.
     partitioned: bool,
-    /// The id of the join's dynamic filter.
-    filter: u64,
+    /// The id of the join's dynamic filter. DataFusion 56 gives a join one only where a scan
+    /// below it reads it, so a join selected to be built once or to adapt may have none.
+    filter: Option<u64>,
     /// The dynamic filters of other selected joins that the build's scans read: their builds are
     /// evaluated first, and their keys stand in for those filters in this one's.
     needs: HashSet<u64>,
@@ -256,19 +257,6 @@ fn unit_cost(unit: &PartitionedFile) -> u64 {
     unit.extensions
         .get::<ScanCost>()
         .map_or_else(|| unit_bytes(unit), |cost| cost.0)
-}
-
-/// Bounds of every value of `column` in `unit`: Iceberg's file bounds, or exact statistics.
-fn unit_bounds(unit: &PartitionedFile, column: usize) -> Option<(&ScalarValue, &ScalarValue)> {
-    if let Some(FileBounds(statistics)) = unit.extensions.get::<FileBounds>() {
-        let column = statistics.column_statistics.get(column)?;
-        return Some((column.min_value.get_value()?, column.max_value.get_value()?));
-    }
-    let column = unit.statistics.as_deref()?.column_statistics.get(column)?;
-    match (&column.min_value, &column.max_value) {
-        (Precision::Exact(min), Precision::Exact(max)) => Some((min, max)),
-        _ => None,
-    }
 }
 
 /// The bucket of `unit`'s rows by the column `name`.
@@ -367,41 +355,6 @@ fn worth_pruning(
         log::debug!("join pruning: every unit of a scan spans its keys' whole range");
     }
     prunable
-}
-
-/// Whether the bounds of `column` of `units` can tell some units from others: some unit's range
-/// is narrower than nine tenths of the range of all of them (or, for values without a distance,
-/// narrower at all). Units that each span the whole range hold any key a build within the range
-/// may have: a key set rules none out, and evaluating the build first would be work for nothing.
-fn bounds_tell_units_apart(units: &[&PartitionedFile], column: usize) -> bool {
-    let bounds: Vec<(&ScalarValue, &ScalarValue)> = units
-        .iter()
-        .filter_map(|unit| unit_bounds(unit, column))
-        .filter(|(lo, hi)| !lo.is_null() && !hi.is_null())
-        .collect();
-    let mut lowest: Option<&ScalarValue> = None;
-    let mut highest: Option<&ScalarValue> = None;
-    for (lo, hi) in &bounds {
-        if lowest.is_none_or(|l| (*lo).partial_cmp(l).is_some_and(|o| o.is_lt())) {
-            lowest = Some(lo);
-        }
-        if highest.is_none_or(|h| (*hi).partial_cmp(h).is_some_and(|o| o.is_gt())) {
-            highest = Some(hi);
-        }
-    }
-    let (Some(lowest), Some(highest)) = (lowest, highest) else {
-        return false;
-    };
-    let whole = highest.distance(lowest);
-    bounds
-        .iter()
-        .any(|(lo, hi)| match (whole, hi.distance(lo)) {
-            (Some(whole), Some(width)) => (width as u128) * 10 < (whole as u128) * 9,
-            _ => {
-                lo.partial_cmp(&lowest).is_some_and(|o| o.is_gt())
-                    || hi.partial_cmp(&highest).is_some_and(|o| o.is_lt())
-            }
-        })
 }
 
 /// The bytes the Parquet scans of `plan` read.
@@ -522,7 +475,10 @@ fn with_substitutes(
 /// `plan` with state of its own, as a rerun resets it, but whose hash joins keep their dynamic
 /// filters, so that the copy's scans are pruned as the plan's would be. A copy that runs to the
 /// end publishes the same filters as the plan's own joins would, from the same rows.
-fn fresh_copy(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+// DataFusion deprecates `with_dynamic_filter_expr` without a replacement: it sets a join's filter
+// only when it decodes a plan. The rebuilt joins keep theirs with it.
+#[expect(deprecated)]
+pub(super) fn fresh_copy(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     Arc::clone(plan)
         .transform_up(|node| {
             let filter = node.downcast_ref::<HashJoinExec>().and_then(|join| {
@@ -760,7 +716,8 @@ fn candidate(
     selection: Selection,
     uses: &HashMap<usize, usize>,
     replicated: &HashSet<usize>,
-    statistics: &StatisticsContext,
+    join_filters: &HashSet<u64>,
+    statistics: &Estimates<'_>,
 ) -> Result<Option<Candidate>> {
     // DataFusion decided where the join's filter may drop probe rows when it pushed it; the
     // pass also keeps to joins that drop unmatched probe rows and match no NULLs. A partitioned
@@ -772,10 +729,7 @@ fn candidate(
                 && is_hash_exchange(join.left())
                 && is_hash_exchange(join.right()) =>
         {
-            let probe = statistics
-                .compute(unpartitioned(join.right()).as_ref(), &StatisticsArgs::new())
-                .ok()
-                .and_then(|statistics| statistics.total_byte_size.get_value().copied());
+            let probe = statistics.bytes(unpartitioned(join.right()));
             probe.and_then(|bytes| adaptive.caps(bytes as u64))
         }
         _ => None,
@@ -798,15 +752,12 @@ fn candidate(
         return Ok(None);
     }
     let (max_rows, chains) = (selection.max_rows, selection.chains);
-    // A hash join produces at most its own dynamic filter.
-    let Some(id) = join
+    // A hash join produces at most its own dynamic filter, and none that nothing below it reads.
+    let id = join
         .dynamic_expressions_produced()
         .iter()
         .find(|filter| filter.is::<DynamicFilterPhysicalExpr>())
-        .and_then(|filter| filter.expression_id())
-    else {
-        return Ok(None);
-    };
+        .and_then(|filter| filter.expression_id());
     // A partitioned join's build is evaluated without the exchange that partitions it.
     let build = if partitioned {
         unpartitioned(join.left())
@@ -818,15 +769,15 @@ fn candidate(
     }
     // A join that reaches no scan worth pruning is still selected if another build reads its
     // filter (see `select`): its keys stand in for it there.
-    let scans = match selection.prune {
-        true => reached_scans(
+    let scans = match (selection.prune, id) {
+        (true, Some(id)) => reached_scans(
             join.right(),
             id,
             join.on().len(),
             uses,
             selection.skip_unprunable,
         )?,
-        false => vec![],
+        _ => vec![],
     };
     if effects(build)? != Effects::None || uses_scalar_subquery(build)? {
         return Ok(None);
@@ -846,15 +797,22 @@ fn candidate(
         return Ok(None);
     }
     // A build that reads other joins' filters is evaluated after their builds, with their keys
-    // standing in for them; that waits for selection to find those joins.
-    let Some(needs) = outside_filters(build)? else {
+    // standing in for them; that waits for selection to find those joins. Without chains, a
+    // build selected to be built once is evaluated without the filters of joins above its own,
+    // which DataFusion 56 pushes through the joins of their probe side into those joins' builds:
+    // unfilled while it runs first, they would drop rows those joins drop anyway. Other filters,
+    // such as a TopK's, which may drop most of what the build computes, still keep it out.
+    let Some(mut needs) = outside_filters(build)? else {
         return Ok(None);
     };
-    if !chains && !needs.is_empty() {
-        return Ok(None);
+    if !chains {
+        if !(build_once && needs.is_subset(join_filters)) && !needs.is_empty() {
+            return Ok(None);
+        }
+        needs.clear();
     }
     let rows = statistics
-        .compute(build.as_ref(), &StatisticsArgs::new())
+        .statistics(build)
         .map_or(Precision::Absent, |statistics| statistics.num_rows);
     // A build selected to be built once is not held to the row estimate: the planner collected
     // its join on its own estimate, and the evaluation lets the build go once it passes the caps.
@@ -896,19 +854,42 @@ fn candidate(
 
 /// The pruning joins of `plan`: not inside another's build side, smallest build first, at most
 /// [`MAX_JOINS`].
-fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Candidate>> {
+fn select(
+    plan: &Arc<dyn ExecutionPlan>,
+    selection: Selection,
+    estimates: &Estimates<'_>,
+) -> Result<Vec<Candidate>> {
     let uses = node_uses(plan)?;
     let replicated = match selection.build_once {
         Some(build_once) => replicated_scans(plan, build_once.rows_inline_max),
         None => HashSet::new(),
     };
+    // The dynamic filters that the plan's hash joins produce.
+    let mut join_filters = HashSet::new();
+    plan.apply(|node| {
+        if node.is::<HashJoinExec>() {
+            join_filters.extend(
+                node.dynamic_expressions_produced()
+                    .iter()
+                    .filter_map(|expr| expr.expression_id()),
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
     let mut candidates = vec![];
-    // One context for every join's estimates: each subtree's statistics are computed once.
-    let statistics = StatisticsContext::new();
+    // The query's estimates, as the planner sized its joins: each subtree's are computed once.
+    let statistics = estimates;
     plan.apply(|node| {
         if let Some(join) = node.downcast_ref::<HashJoinExec>()
-            && let Some(candidate) =
-                candidate(node, join, selection, &uses, &replicated, &statistics)?
+            && let Some(candidate) = candidate(
+                node,
+                join,
+                selection,
+                &uses,
+                &replicated,
+                &join_filters,
+                statistics,
+            )?
         {
             candidates.push(candidate);
         }
@@ -925,7 +906,7 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
             candidate.prunes
                 || candidate.build_once
                 || candidate.adaptive.is_some()
-                || needed.contains(&candidate.filter)
+                || candidate.filter.is_some_and(|id| needed.contains(&id))
         });
         if candidates.len() == before {
             break;
@@ -947,7 +928,7 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
     // A build is evaluated only after the builds of the joins whose filters it reads: those
     // must be selected too, and in no cycle.
     loop {
-        let produced: HashSet<u64> = candidates.iter().map(|c| c.filter).collect();
+        let produced: HashSet<u64> = candidates.iter().filter_map(|c| c.filter).collect();
         let before = candidates.len();
         candidates.retain(|candidate| candidate.needs.is_subset(&produced));
         if candidates.len() == before {
@@ -958,15 +939,16 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
     loop {
         let ready: Vec<u64> = candidates
             .iter()
-            .filter(|c| !ordered.contains(&c.filter) && c.needs.is_subset(&ordered))
-            .map(|c| c.filter)
+            .filter(|c| c.needs.is_subset(&ordered))
+            .filter_map(|c| c.filter)
+            .filter(|id| !ordered.contains(id))
             .collect();
         if ready.is_empty() {
             break;
         }
         ordered.extend(ready);
     }
-    candidates.retain(|candidate| ordered.contains(&candidate.filter));
+    candidates.retain(|candidate| candidate.needs.is_subset(&ordered));
     // Joins kept for builds that are no longer selected are not either.
     loop {
         let needed: HashSet<u64> = candidates
@@ -978,7 +960,7 @@ fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Can
             candidate.prunes
                 || candidate.build_once
                 || candidate.adaptive.is_some()
-                || needed.contains(&candidate.filter)
+                || candidate.filter.is_some_and(|id| needed.contains(&id))
         });
         if candidates.len() == before {
             break;
@@ -1787,7 +1769,8 @@ impl DistributedJobRunner {
         {
             return Ok(unchanged(plan));
         }
-        let candidates = select(&plan, selection)?;
+        let estimates = Estimates::of_state(&ctx.state());
+        let candidates = select(&plan, selection, &estimates)?;
         if candidates.is_empty() {
             return Ok(unchanged(plan));
         }
@@ -1809,15 +1792,17 @@ impl DistributedJobRunner {
         let summaries_used: Vec<bool> = candidates
             .iter()
             .map(|c| {
-                Ok((!c.scans.is_empty() || needed.contains(&c.filter))
-                    && !c.partitioned
-                    && can_reuse_summary(&c.build)?)
+                Ok(
+                    (!c.scans.is_empty() || c.filter.is_some_and(|id| needed.contains(&id)))
+                        && !c.partitioned
+                        && can_reuse_summary(&c.build)?,
+                )
             })
             .collect::<Result<_>>()?;
         // Whether a later build reads a build's keys in place of its join's filter.
         let chained: Vec<bool> = candidates
             .iter()
-            .map(|c| needed.contains(&c.filter))
+            .map(|c| c.filter.is_some_and(|id| needed.contains(&id)))
             .collect();
         // The scans the selected joins reach, for testing the keys of a build as it is read.
         let reached: HashSet<usize> = candidates
@@ -1892,7 +1877,7 @@ impl DistributedJobRunner {
                 .into_iter()
                 .partition(|&index| !candidates[index].needs.is_disjoint(&failed));
             for index in blocked {
-                failed.insert(candidates[index].filter);
+                failed.extend(candidates[index].filter);
                 reports[index] = Some(BuildReport {
                     wave,
                     outcome: BuildOutcome::Skipped,
@@ -2012,7 +1997,7 @@ impl DistributedJobRunner {
                     report.not_kept += 1;
                 }
                 let Some(build) = build else {
-                    failed.insert(candidate.filter);
+                    failed.extend(candidate.filter);
                     reports[index] = Some(BuildReport {
                         wave,
                         outcome: BuildOutcome::Abandoned,
@@ -2026,13 +2011,15 @@ impl DistributedJobRunner {
                     continue;
                 };
                 let key_sets = build.sets.clone();
-                substitutes.insert(
-                    candidate.filter,
-                    key_sets
-                        .iter()
-                        .map(|set| set.as_ref().map(|set| Arc::clone(set.summary())))
-                        .collect(),
-                );
+                if let Some(id) = candidate.filter {
+                    substitutes.insert(
+                        id,
+                        key_sets
+                            .iter()
+                            .map(|set| set.as_ref().map(|set| Arc::clone(set.summary())))
+                            .collect(),
+                    );
+                }
                 reports[index] = Some(BuildReport {
                     wave,
                     outcome: match build.summary_only {
@@ -2210,7 +2197,7 @@ impl DistributedJobRunner {
         };
         let state = ctx.state();
         let sane = |plan: &Arc<dyn ExecutionPlan>| {
-            SanityCheckPlan::new().optimize(Arc::clone(plan), state.config_options())
+            check_plan_tree_sanity(plan, &state.config_options().optimizer)
         };
         let adapts_here = joins.values().any(|(_, _, adaptive)| *adaptive);
         let (mut rewritten, mut scan_report) = rewrite(false)?;
@@ -2467,6 +2454,9 @@ impl Keep {
 /// `join`, partitioned, collecting `build`, the rows its build side was evaluated to, and reading
 /// its probe side where it is rather than exchanged; with `rehash`, its output exchanged as the
 /// partitioned join's was, for an operator above that needs it partitioned so.
+// DataFusion deprecates `with_dynamic_filter_expr` without a replacement: it sets a join's filter
+// only when it decodes a plan. The rebuilt joins keep theirs with it.
+#[expect(deprecated)]
 fn with_adapted_build(
     join: &HashJoinExec,
     build: Arc<dyn ExecutionPlan>,
@@ -2496,6 +2486,9 @@ fn with_adapted_build(
 /// `join` reading `build` as its build side, with state of its own (a rebuilt join otherwise
 /// shares its build table with the join it was rebuilt from) and its dynamic filter, which its
 /// probe side's scans keep.
+// DataFusion deprecates `with_dynamic_filter_expr` without a replacement: it sets a join's filter
+// only when it decodes a plan. The rebuilt joins keep theirs with it.
+#[expect(deprecated)]
 fn with_build(
     join: &HashJoinExec,
     build: Arc<dyn ExecutionPlan>,
@@ -2627,7 +2620,7 @@ fn sorted(batches: &[RecordBatch], schema: &SchemaRef, ordering: &LexOrdering) -
 /// `batch` in buffers of its own rows. Taking rows copies the views of string and binary view
 /// columns but keeps the data buffers they point into, which may hold the strings of every row
 /// they were cut from: those columns are gathered into buffers of their own too.
-fn compact(batch: &RecordBatch) -> Result<RecordBatch> {
+pub(super) fn compact(batch: &RecordBatch) -> Result<RecordBatch> {
     let rows = u32::try_from(batch.num_rows()).map_err(|_| {
         datafusion::common::DataFusionError::Execution("a build batch is too large".to_string())
     })?;

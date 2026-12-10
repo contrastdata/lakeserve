@@ -201,7 +201,7 @@ async fn failed_task_fails_writer_readers() {
         reason.into(),
     ))))
     .unwrap();
-    written.await.unwrap().unwrap();
+    assert!(!written.await.unwrap().unwrap());
     let read = receive(receiver, schema()).collect::<Vec<_>>().await;
     assert_eq!(read.len(), 1, "{read:?}");
     let error = read.into_iter().next().unwrap().unwrap_err();
@@ -225,7 +225,7 @@ async fn a_writer_outlives_its_task_when_the_task_succeeds() {
         .into_iter()
         .sum();
     assert_eq!(rows, 3);
-    written.await.unwrap().unwrap();
+    assert!(written.await.unwrap().unwrap());
 }
 
 #[tokio::test(start_paused = true)]
@@ -240,11 +240,12 @@ async fn a_writer_stops_when_its_query_ends_without_waiting_for_its_readers() {
     let written = tokio::spawn(writer.run(ctx, stop_writer));
     yielded.notified().await;
     query.cancel();
-    tokio::time::timeout(Duration::from_secs(5), written)
+    let inputs_ended = tokio::time::timeout(Duration::from_secs(5), written)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert!(!inputs_ended);
 }
 
 #[tokio::test]
@@ -274,11 +275,12 @@ async fn a_writer_stops_once_its_only_reader_has_cancelled() {
     let written = tokio::spawn(writer.run(ctx, stop_writer));
     yielded.notified().await;
     drop(receiver);
-    tokio::time::timeout(Duration::from_secs(5), written)
+    let inputs_ended = tokio::time::timeout(Duration::from_secs(5), written)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert!(!inputs_ended);
     // A reader that came now for the rows, which were not computed, would be told at once.
     let (late, sender) = stream().await;
     exchanges.attach(key, 1, 0, sender);
@@ -302,11 +304,12 @@ async fn a_writer_stops_for_a_reader_that_comes_only_to_cancel() {
     let (receiver, stream) = stream().await;
     drop(receiver);
     attach.send(stream).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), written)
+    let inputs_ended = tokio::time::timeout(Duration::from_secs(5), written)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert!(!inputs_ended);
 }
 
 #[tokio::test]
@@ -467,7 +470,7 @@ async fn a_reader_of_a_writer_whose_input_fails_gets_the_error_and_no_end_of_its
 /// `drops_first_connection`.
 async fn producer(
     drops_first_connection: bool,
-) -> (String, JoinHandle<datafusion::common::Result<()>>) {
+) -> (String, JoinHandle<datafusion::common::Result<bool>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let exchanges = Arc::new(ExchangeRegistry::default());
@@ -543,6 +546,7 @@ fn reader_of(producers: &[(&str, &str)]) -> Arc<dyn ExecutionPlan> {
         fingerprint: vec![1; 16],
         partial: false,
         filters: vec![],
+        history: None,
     };
     reading_in(task, input)
 }

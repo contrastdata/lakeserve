@@ -123,7 +123,7 @@ fn drop_in_background<T: Send + 'static>(value: T) {
 }
 
 /// Whether a query failed for want of memory, here or on a worker.
-fn ran_out_of_memory(error: &DataFusionError) -> bool {
+pub(super) fn ran_out_of_memory(error: &DataFusionError) -> bool {
     matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 
@@ -209,6 +209,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(deprecated)]
     fn a_rerun_lets_go_of_the_dynamic_filters_of_the_first_run() {
         let side = |name: &str| {
             let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int32, false)]));
@@ -237,8 +238,14 @@ mod tests {
         .unwrap();
         let plan = reset_for_rerun(Arc::new(join)).unwrap();
         assert_eq!(filter.current().unwrap().to_string(), "true");
-        // The reset join starts without a filter: nothing would update the scan's.
-        assert!(plan.dynamic_expressions_produced().is_empty());
+        // The reset join keeps its filter, reset as DataFusion resets a join's state: the
+        // rerun's build fills it again.
+        let produced = plan.dynamic_expressions_produced();
+        assert_eq!(produced.len(), 1);
+        let produced = produced[0]
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap();
+        assert_eq!(produced.current().unwrap().to_string(), "true");
     }
 
     fn batch() -> RecordBatch {

@@ -213,7 +213,7 @@ impl RemoteExecutionCodec {
 
     pub(super) fn parquet_struct_field_matching(file_scan: &FileScanConfig) -> StructFieldMatching {
         fn field_or_descendant_contains_metadata(field: &Field, keys: &[&str]) -> bool {
-            if keys.iter().any(|key| field.metadata().contains_key(*key)) {
+            if keys.iter().any(|key| field.metadata().contains_key(key)) {
                 return true;
             }
             match field.data_type() {
@@ -318,6 +318,7 @@ impl RemoteExecutionCodec {
             r#gen::CommandOutput::Count => Ok(CommandOutput::Count),
             r#gen::CommandOutput::AffectedRows => Ok(CommandOutput::AffectedRows),
             r#gen::CommandOutput::MergeRows => Ok(CommandOutput::MergeRows),
+            r#gen::CommandOutput::Appended => Ok(CommandOutput::Appended),
             r#gen::CommandOutput::Unspecified => plan_err!("command output is unspecified"),
         }
     }
@@ -328,6 +329,7 @@ impl RemoteExecutionCodec {
             CommandOutput::Count => r#gen::CommandOutput::Count,
             CommandOutput::AffectedRows => r#gen::CommandOutput::AffectedRows,
             CommandOutput::MergeRows => r#gen::CommandOutput::MergeRows,
+            CommandOutput::Appended => r#gen::CommandOutput::Appended,
         }) as i32
     }
 
@@ -345,6 +347,9 @@ impl RemoteExecutionCodec {
                 Ok(SnapshotUpdateKind::RowLevelRewrite)
             }
             r#gen::IcebergSnapshotUpdateKind::Truncate => Ok(SnapshotUpdateKind::Truncate),
+            r#gen::IcebergSnapshotUpdateKind::RewriteDataFiles => {
+                Ok(SnapshotUpdateKind::RewriteDataFiles)
+            }
             r#gen::IcebergSnapshotUpdateKind::Unspecified => {
                 plan_err!("Iceberg snapshot update kind is unspecified")
             }
@@ -354,6 +359,9 @@ impl RemoteExecutionCodec {
     pub(super) fn try_encode_iceberg_snapshot_update_kind(kind: SnapshotUpdateKind) -> i32 {
         (match kind {
             SnapshotUpdateKind::Truncate => r#gen::IcebergSnapshotUpdateKind::Truncate,
+            SnapshotUpdateKind::RewriteDataFiles => {
+                r#gen::IcebergSnapshotUpdateKind::RewriteDataFiles
+            }
             SnapshotUpdateKind::FastAppend => r#gen::IcebergSnapshotUpdateKind::FastAppend,
             SnapshotUpdateKind::FullOverwrite => r#gen::IcebergSnapshotUpdateKind::FullOverwrite,
             SnapshotUpdateKind::RowDelta => r#gen::IcebergSnapshotUpdateKind::RowDelta,
@@ -580,6 +588,7 @@ impl RemoteExecutionCodec {
             }
             r#gen::PartitionedTopKWindowFnKind::RowNumber => Ok(WindowFnKind::RowNumber),
             r#gen::PartitionedTopKWindowFnKind::Rank => Ok(WindowFnKind::Rank),
+            r#gen::PartitionedTopKWindowFnKind::DenseRank => Ok(WindowFnKind::DenseRank),
         }
     }
 
@@ -587,6 +596,7 @@ impl RemoteExecutionCodec {
         (match kind {
             WindowFnKind::RowNumber => r#gen::PartitionedTopKWindowFnKind::RowNumber,
             WindowFnKind::Rank => r#gen::PartitionedTopKWindowFnKind::Rank,
+            WindowFnKind::DenseRank => r#gen::PartitionedTopKWindowFnKind::DenseRank,
         }) as i32
     }
 

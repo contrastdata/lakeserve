@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::codec::StageCodec;
 use crate::prepare::{PrepareEnv, StageBinding, prepare};
 use crate::proto::decode_remote_physical_plan;
+use crate::proto::subquery_values::{self, SubqueryValues};
 use crate::shared_build::SharedBuildStore;
 use crate::shuffle::TaskInputs;
 
@@ -35,7 +36,7 @@ pub(crate) struct SharedBinding<'a> {
 
 /// The encoded `plan` of the task's stage (`stage` 0) or of the stage producing exchange `stage`,
 /// ready to run on `cores` cores in `role`: decoded, then prepared as every piece of a plan is
-/// (see [`crate::prepare`]).
+/// (see [`crate::prepare`]); with the values of scalar subqueries that it reads.
 pub(super) async fn prepare_stage(
     ctx: &TaskContext,
     plan: &[u8],
@@ -45,8 +46,10 @@ pub(super) async fn prepare_stage(
     cores: usize,
     file_tables: &[FileTable],
     shared: &SharedBinding<'_>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let plan = decode_remote_physical_plan(ctx, &StageCodec, plan)?;
+) -> Result<(Arc<dyn ExecutionPlan>, SubqueryValues)> {
+    let (plan, subqueries) =
+        subquery_values::collecting(|| decode_remote_physical_plan(ctx, &StageCodec, plan));
+    let plan = plan?;
     let runtime = ctx.runtime_env();
     let env = PrepareEnv {
         site: Site {
@@ -65,7 +68,7 @@ pub(super) async fn prepare_stage(
             ctx,
         }),
     };
-    prepare(plan, &env).await
+    Ok((prepare(plan, &env).await?, subqueries))
 }
 
 /// Puts what planning read of the files a task scans where its scans look first: the

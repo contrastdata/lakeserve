@@ -20,6 +20,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
@@ -27,7 +28,7 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use datafusion_common::stats::Precision;
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{DataFusionError, Result, Statistics};
 use futures::future::BoxFuture;
 use futures::stream::TryStreamExt;
 use lakeserve_common_datafusion::input_file::{
@@ -424,6 +425,25 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
         vec![self.positional_deletes.is_empty()]
     }
 
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    /// Deletes only remove rows, so the file's statistics bound what is left of it.
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let input = input_stats[0].as_ref().clone().to_inexact();
+        if self.input_file_projection.is_none() {
+            return Ok(Arc::new(input));
+        }
+        let mut statistics = Statistics::new_unknown(&self.output_schema);
+        statistics.num_rows = input.num_rows;
+        Ok(Arc::new(statistics))
+    }
+
     #[expect(deprecated)]
     fn replace_children(
         self: Arc<Self>,
@@ -654,8 +674,13 @@ async fn for_each_position_delete(
     mut delete: impl FnMut(&str, u64),
 ) -> Result<()> {
     let (store, path) = store_ctx.resolve(file_path)?;
-    let delete_batches = read_parquet_all(store.clone(), &path, file_size).await?;
-    for batch in delete_batches {
+    let reader = ObjectStoreParquetReader::new(Arc::clone(store), path, file_size);
+    let mut batches = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(external_error)?
+        .build()
+        .map_err(external_error)?;
+    while let Some(batch) = batches.try_next().await.map_err(external_error)? {
         let file_paths = batch
             .column_by_name(POS_DELETE_FILE_PATH_COL)
             .ok_or_else(|| {
@@ -998,24 +1023,6 @@ async fn read_equality_delete_keys(
         );
     }
     Ok(key_batches)
-}
-
-/// Read all RecordBatches from a Parquet file on the given store.
-async fn read_parquet_all(
-    store: Arc<dyn object_store::ObjectStore>,
-    path: &ObjectPath,
-    size: u64,
-) -> Result<Vec<RecordBatch>> {
-    let reader = ObjectStoreParquetReader::new(store, path.clone(), size);
-    let builder = ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .map_err(external_error)?;
-    let stream = builder.build().map_err(external_error)?;
-    let batches: Vec<RecordBatch> = stream
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(external_error)?;
-    Ok(batches)
 }
 
 /// Compute a boolean mask where `true` keeps the row, `false` drops it.

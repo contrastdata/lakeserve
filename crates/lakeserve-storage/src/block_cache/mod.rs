@@ -46,9 +46,9 @@
 //! A block's file is in one of 4096 subdirectories, by its key, and named by its key, generation
 //! and size, so that a restarted process indexes the files it finds by their names alone, reading
 //! the subdirectories on several threads, in no particular order of use. A file ends with a CRC-32
-//! of each 64 KiB chunk of its block: the first read of a chunk of a block that the process found,
-//! from the disk rather than the page cache, reads the whole chunk and checks it, and a file that
-//! does not match, or has no checksums, loses its block, which is fetched again. Each directory
+//! of each 64 KiB chunk of its block: the first read of a chunk of a block that the process found
+//! reads the whole chunk and checks it, from the page cache or the disk, and a file that does not
+//! match, or has no checksums, loses its block, which is fetched again. Each directory
 //! records the layout of its files, [`LAYOUT_VERSION`] and the sizes of blocks, slices and
 //! checksummed chunks; a process that finds another, or none, deletes the blocks there first.
 //!
@@ -72,6 +72,7 @@ mod files;
 mod io_rate;
 mod meta;
 mod open;
+mod peers;
 mod pread;
 mod prefetch;
 mod read_room;
@@ -85,7 +86,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::{fmt, io};
 
 use bytes::Bytes;
@@ -97,11 +98,15 @@ use lakeserve_memory::{QueryMemory, ScanGate};
 use meta::{Object, encode_meta};
 use moka::ops::compute::Op;
 use object_store::{ObjectMeta, ObjectStore};
+pub use peers::{
+    PeerAnswer, PeerDeclined, PeerRead, PeerReadError, PeerReadStats, PeerReads, PeerReply,
+    PeerStatus,
+};
 pub(crate) use prefetch::PrefetchScope;
 use read_room::{HeldRead, ReadRoom};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
-pub use store::{BlockCacheObjectStore, CacheFill};
+pub use store::{BlockCacheObjectStore, CacheFill, PeerPermit};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
@@ -483,6 +488,19 @@ pub struct BlockCache {
     io: io_rate::IoRate,
     /// The most bytes that prefetches may hold: half the queue of writes, which they share.
     prefetch_room: u64,
+    /// Where blocks that other servers own are read, if this server is one of a cluster's.
+    peers: OnceLock<Arc<dyn PeerReads>>,
+    /// The bytes of reads from peers in flight, bounded as `fetches` bound those from the store,
+    /// apart from them: a read from a peer waits for the peer, which may wait for its own fetches
+    /// from the store, so the two never wait for each other's permits.
+    peer_fetches: Semaphore,
+    /// The bytes of peers' reads being served, bounded as this server's own reads from peers are:
+    /// a read beyond them is refused at once, for the peer to read from the store rather than
+    /// queue behind the others.
+    peer_serving: Arc<Semaphore>,
+    peer: peers::PeerCounters,
+    /// The blocks read from peers once lately, which the cache keeps when they are read again.
+    peer_seen: Mutex<peers::Doorkeeper>,
 }
 
 /// The bytes that scans keep in flight before the cache measured its store, and at least after:
@@ -595,6 +613,11 @@ impl BlockCache {
             completions: completion::Completions::default(),
             io: io_rate::IoRate::default(),
             prefetch_room: write_queue_size / 2,
+            peers: OnceLock::new(),
+            peer_fetches: Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK),
+            peer_serving: Arc::new(Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK)),
+            peer: peers::PeerCounters::default(),
+            peer_seen: Mutex::default(),
         })
     }
 
@@ -608,6 +631,36 @@ impl BlockCache {
 
     pub fn scan_gate(&self) -> Option<&Arc<ScanGate>> {
         self.scan_gate.as_ref()
+    }
+
+    /// Reads the blocks of ranges that other servers of the cluster own through `peers`, before
+    /// the store: see [`PeerReads`]. Set once; later calls change nothing.
+    pub fn read_peers_through(&self, peers: Arc<dyn PeerReads>) {
+        let _ = self.peers.set(peers);
+    }
+
+    /// What reads from peers, and the serving of theirs, did since the cache started.
+    pub fn peer_read_stats(&self) -> PeerReadStats {
+        self.peer.stats()
+    }
+
+    /// The runtime of the cache's own work, its fetches and writes, which query operators do not
+    /// hold: where its serving of peers' reads runs too.
+    pub fn runtime(&self) -> &Handle {
+        &self.runtime
+    }
+
+    /// Counts a peer's read that this cache declined, as [`PeerStatus::Busy`].
+    pub fn count_refused(&self) {
+        peers::PeerCounters::add(&self.peer.refused, 1);
+    }
+
+    /// The store at `url` (its scheme and authority) whose reads this cache serves, if one is.
+    pub fn served_scope(&self, scope: &str) -> Option<Arc<BlockCacheObjectStore>> {
+        lock(&self.stores)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|served| served.scope() == scope)
     }
 
     /// The store over `inner` whose reads this cache serves, for objects of the store at `url`.

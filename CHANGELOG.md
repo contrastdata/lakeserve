@@ -6,8 +6,239 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ## Unreleased
 
+### Behaviour that changed
+
+- `INSERT ... VALUES` into an Iceberg table, and inserts of a Spark Connect client's local
+  relation, are buffered by the server and committed with the other inserts into the same table
+  that arrive within `insert.interval_ms` (500 ms), as one snapshot. Each statement is still
+  answered only once its rows are committed, with its own row count, and fails alone if its own
+  rows do not fit the table. A burst of small inserts makes few snapshots and files instead of one
+  per statement; a lone insert after another into the same table may wait up to the interval.
+  Turn it off per session with `SET lakeserve.async_insert = false`. See
+  [inserting rows](docs/ingest.md).
+- Every query, interactive as well as background, waits for the memory its plan needs before it
+  starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
+  workers alike. Most interactive plans need little and start at once. With
+  `admission.memory = "off"`, queries start without waiting for memory, background ones too.
+  - Needs are kept for a plan's structure rather than its text. A table that commits new files
+    keeps its plans' needs, and a query with other filter values uses those of the same plan
+    with any values.
+  - A plan's need still rises at once to a run's peak and falls by an eighth per smaller run. A
+    run that spilled, was refused memory or was cancelled to free memory raises a need to what it
+    held and no longer lowers one: it held less than the plan needs. Only runs whose output
+    ended, or that failed for want of memory, count: a query its client cancelled is not kept.
+    A waiting query takes its plan's need anew as each run is kept. A plan never seen that keeps state needs what planning estimates its
+    aggregates' groups or kept input, joins' build sides, sorts and windows take, at most four
+    times what its scans decode and at most the budget; one that streams its rows needs little.
+  - A query counts as holding what it needs until it held that, rather than for its first two
+    seconds, and what it holds after.
+    What is free for a new query leaves room for the memory the allocator keeps beside what it
+    counts, in the most recent proportion, which falls by half every ten seconds.
+  - The first waiting query starts while only small queries admitted on memory run, or none; a
+    background query does not wait for interactive ones. It also starts once it waited a
+    minute, whatever the memory, but at most one query starts that way every 5 seconds
+    (`lakeserve_memory_admission_overdue_starts_total`), so a query whose client stopped reading
+    holds the others back a minute only. A query that needs at most an eighth of a heavy query's
+    floor is small: it starts as soon as it fits, however long others waited. One that needs no
+    more than a light query holds, as a plan that streams its rows, starts at once.
+  - Queries waiting for memory hold no `background_max_running` place, and keep their place in
+    the memory queue while they wait for one. A query that runs again alone after running out of
+    memory waits only for those that run, granted what its plan needs with the failed run kept.
+  - Above the hard limit, the governor cancels the query that holds the most beyond what it was
+    granted, or beyond the floor if all hold within their grants, rather than the one that holds
+    the most.
+  - On a coordinator with workers, queries wait for the memory of the workers they run on too,
+    which the workers report in their heartbeats, and needs are learned from what queries held on
+    the workers. Workers charge each query the memory it was admitted with there.
+  - See [capacity](docs/capacity.md#waiting-for-memory) and the `lakeserve_memory_admission_*`
+    metrics.
+
 ### Fixed
 
+- On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
+  on while it still read its build side, as when it ran out of memory or held more keys than the
+  filter may, waited until the worker read its partitions to their end: they now learn it at once.
+- On a cluster, a scan whose runtime filter came later than its wait read the rest of its files
+  without it: a filter whose summaries of its keys likely rule out most of the files and row
+  groups the scan has yet to read is now applied to them as it arrives, as Impala, Doris and
+  Trino apply late filters. Any other is still left to the stage's writer, which tests each row
+  by it either way.
+- `MERGE` into an Iceberg table builds its hash join on the smaller side. The scan of the target
+  reported no row count, so a source too large to broadcast always put the whole target, with
+  the file path and metadata of every row, on the build side.
+- Row-level writes to an Iceberg table with many data files that have deletes no longer spread
+  every file over its own set of partitions: a `MERGE` into a table with 230 such files ran 3,735
+  streams and failed with `the server ran out of memory` under a 20 GiB limit.
+- A row-level write reads each Parquet position-delete file a batch at a time, instead of holding
+  all of its rows, whose data-file paths the server's memory limit did not count, while it
+  collects the positions of one data file.
+- A write into many partitions of an Iceberg table closes its least recently written files when
+  the memory pool refuses what its open files hold, instead of failing with `Failed to allocate
+  additional ... for IcebergWriter`. Each open file holds the Bloom filters of its integer and
+  string columns, so a few hundred open files could fill a server's pool. A small write sizes
+  those filters by its rows, and small files of values that compress well reach their target
+  size instead of ending at the uncompressed estimate of their first row group.
+- A statement on an Iceberg table whose old metadata files are deleted after each commit
+  (`write.metadata.delete-after-commit.enabled`) retries from the table's current metadata, or
+  fails as a commit conflict, when later commits deleted the metadata file it started from. It
+  failed with `No such file`. A server makes its commit attempts to one table one at a time.
+- A commit to an `iceberg_local` table that was dropped while the commit ran fails with
+  not-found instead of bringing the table back with files the drop deleted.
+- Decoded Iceberg table metadata files take at most `iceberg.metadata_cache.size_limit` bytes,
+  a sixty-fourth of the server's memory unless set, rather than up to 4,096 files of any size: a
+  table that commits every second kept thousands of versions of its snapshot list.
+- `CREATE TABLE` with a `VARIANT` column in an Iceberg REST or local catalog stores Iceberg's
+  `variant` type, as `ALTER TABLE ... ADD COLUMN` does. It stored a
+  `struct<value: binary, metadata: binary>`, which other engines read as a struct.
+- `compute_table_stats` skips `VARIANT` columns, as Iceberg's action skips every non-primitive
+  column, instead of failing with `iceberg_theta_sketch does not support input type`.
+- `UPDATE` and `MERGE` can write a `VARIANT` value computed from the row, and any struct whose
+  table type has required fields. They failed with `Unsupported CAST from Struct(...)`.
+- `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` work on an Iceberg table whose
+  data files each hold one value in every column, such as a table partitioned by the columns
+  that vary, or one of single-row inserts. They failed with `Physical input schema should be
+  the same as the one converted from logical input schema`.
+- A filter that holds a list of a column's values and another condition on that column, as
+  `year IN (1999, 2000) AND year = 1999` does where an outer query's filter meets a subquery's or
+  CTE's, is reduced to the values both admit (`year = 1999`). Estimates took the two as independent
+  conditions, so a dimension filtered this way was estimated at a small fraction of the rows it
+  keeps, and so were the joins above it. Join order and the choice of each join's build side
+  followed those estimates on a statement's first run, before history corrected them.
+
+### Added
+
+- `POST /v1/ingest?table=<name>` (Experimental) appends newline-delimited JSON or an Arrow IPC
+  stream, optionally gzip-compressed, to an Iceberg table through the insert buffer, and answers
+  the rows and the snapshot that holds them. Inserts into tables with
+  `lakeserve.maintenance.enabled = true` slow down and then are refused with `Retry-After` while
+  a partition's small files outrun maintenance. New settings `insert.interval_ms`,
+  `insert.commit_size` and `insert.buffer_size`, and `lakeserve_insert_*` metrics. See
+  [inserting rows](docs/ingest.md).
+- Background table maintenance (Experimental). A coordinator with `maintenance.enabled` maintains
+  the Iceberg tables that set `lakeserve.maintenance.enabled`: it merges their small data files,
+  partition by partition, with a merge selector after ClickHouse's that bounds how often a byte
+  is rewritten; rewrites files with many deletes; expires snapshots past their age or a cap on
+  their count; and computes statistics that are missing or stale, so maintained tables need no
+  `ANALYZE`. Each action is the SQL procedure that does the same, run at background priority;
+  compacted files are written as inserted ones are. `lakeserve start` turns it on, and the new
+  tables of its catalog `local` are maintained, through the new `table_defaults` of
+  `iceberg_local` catalogs. Table properties `lakeserve.maintenance.*` override the policy.
+  `GET /v1/maintenance` and `lakeserve_maintenance_*` metrics report it. See
+  [background table maintenance](docs/maintenance.md).
+- `rewrite_data_files` takes `files`, a list of data file paths to rewrite exactly.
+- The Iceberg procedure `rewrite_data_files` (Experimental) compacts data files as Iceberg's
+  Spark procedure selects and groups them: `binpack` or `sort`, a `where` filter on partition
+  values and column bounds, and Iceberg's options. The new files keep the data sequence number
+  of the snapshot it read, so deletes committed meanwhile still apply, and are written with the
+  table's write properties and sort order. It commits one `replace` snapshot, and deletes the
+  files it wrote if the commit fails. See [`rewrite_data_files`](docs/iceberg.md#rewrite_data_files).
+- The Iceberg procedure `expire_snapshots` (Experimental) removes snapshots by Iceberg's retention
+  rules (`older_than`, `retain_last`, `snapshot_ids`, the `history.expire.*` properties and the
+  retention of each branch and tag), commits, and then deletes the data, delete, manifest,
+  manifest list and statistics files that no remaining snapshot reaches. A branch keeps its
+  newest table statistics when the snapshot that holds them expires. Refuses tables with
+  `gc.enabled=false`. See [snapshot expiry](docs/iceberg.md#snapshot-expiry).
+
+### Faster
+
+- A scan that reads its files as they are listed, as the only scan of a read-only query does
+  while its table's manifests are not cached yet, reads them from S3 in twice as many streams
+  where a scan planned from its files would read them in more partitions, so that its fetches
+  overlap its decoding as a planned scan's do. Such a scan used to read in one stream per core
+  and keep the network link part idle on the first query of a table after a restart.
+- A top-N (`ORDER BY ... LIMIT`, up to 1000 rows by default) reads the columns it only returns
+  for the rows it keeps, through filters, projections, hash joins of any type and exchanges, and
+  for a page past an `OFFSET` only for the page's rows. Each Parquet scan under it reads the
+  columns the plan reads, with a row id in place of the others, and the rows' other columns are
+  read after the top-N by file and row index, on the workers that read the files where the
+  top-N runs on them. A scan is narrowed only where the sizes of its row groups, pages and
+  dictionaries show that it saves most of their bytes, and, for a top-N in the order of a column
+  that the files are clustered by, of the files its filter would leave. On TPC-H and TPC-DS SF100,
+  top-N queries over joins with wide columns took 0.3 to 0.5 times as long warm on a cluster of
+  four workers and in one process (`lineitem` joined with `orders`, top 100: 1.6 s instead of
+  3.6 s on the cluster, 0.44 s instead of 1.35 s in one process); the plans of the TPC-H and
+  TPC-DS suites, and of ClickBench but for the late materialization it already did, are
+  unchanged. `lakeserve.optimizer.late_materialization_max_rows` (now 1000, was 100) caps the
+  rows, and `lakeserve.optimizer.late_materialization_min_bytes` (16 MiB) the bytes a scan must
+  save.
+- Hash joins prune their probe side's files, row groups and pages at run time by summaries of
+  their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
+  `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
+  where a scan its filter reaches can prune by them, and only as fine as that scan's pages, so
+  layouts whose files each span the key's whole range pay nothing, and their scans stop testing
+  their Iceberg bounds. On a cluster, runtime filters carry them to the scans of other stages, a
+  partitioned join's too, and scans wait up to
+  `lakeserve.distributed.runtime_filter_scan_summary_wait_ms` (1 s, as Impala, Doris and Trino
+  wait) for a filter that carries them when the build side is estimated small enough for them to
+  rule out most of the probe side's pages. On TPC-H SF100 `lineitem` clustered by order key, joined
+  with the orders of 100 customers, a warm query on a cluster took 61 ms instead of 326 ms; joined
+  with the orders of 10 customers, on a cluster without a disk cache, 0.31 s instead of 1.55 s and
+  3 CPU seconds instead of 71, and in one process without a disk cache and with 6 GB of memory,
+  0.54 s instead of 1.80 s. The only scan of a read-only query also leaves out the files its
+  filters rule out by their Iceberg bounds before reading their footers.
+- On a cluster, a partitioned join that builds on a part of a query computed once beforehand
+  (`distributed.repeated_parts`), such as a subquery that two branches of a `UNION ALL` read,
+  collects the part's rows when they fit a collected join's build, and runs on the workers. Those
+  rows held in memory could not be hashed for it by any stage, so the join and the stages above it
+  ran on the coordinator over gathered rows, without the runtime filters that the join's other
+  side sends to its scans. TPC-DS q23a and q23b at SF=10 on a coordinator and two workers, once
+  the history has planned them: 1.4-2.3 s to 0.57 s and 1.6 s to 0.69 s.
+- On a cluster, a query small enough for one worker no longer reads from object storage the file
+  ranges that other workers cache: when the workers that read its ranges are idle enough, it
+  runs on them, each reading its own. The choice weighs where the ranges were read, the waits that
+  recent tasks met on each worker, which a spread query meets at its slowest worker, and the core
+  time its tasks take from the queries already running (`lakeserve.distributed.spread_by_cost`).
+  Run whole, it goes to the worker where it is expected to finish first, rather than always to the
+  one that holds the most of its data: a busy holder hands small queries to a less busy worker,
+  and a query whose data several workers hold runs on the least busy of them.
+- A collected hash join whose build keys are dense integers, such as a customer id, indexes its
+  build side with an array rather than a hash table. From a million build rows, that array is now
+  filled on several threads, as a hash table of that size already was, instead of on one core while
+  the others wait. Smaller builds are filled on one thread as before.
+- `regexp_extract_all` with a constant pattern and group 0 runs on the plain `regex` engine and
+  appends its matches straight into the result when the pattern needs no fancy-regex feature
+  (lookaround, backreferences, possessive quantifiers, `\G`) and cannot match an empty string.
+  Other patterns are unchanged.
+- On a cluster whose workers all keep a disk cache over S3, a worker reads the blocks of a file
+  range that another worker owns from that worker's cache, over the mesh, rather than from object
+  storage (`lakeserve.distributed.peer_cache_reads`, on by default). The owner fetches a block it
+  lacks once, so the cluster fetches each range once and keeps one copy of it; a worker caches a
+  block it reads from a peer only the second time it reads it. An owner that cannot serve a read
+  at once declines it, and a read that takes longer than the store would is also sent to the
+  store. The `lakeserve_block_cache_peer_*` metrics count both sides. On four workers, first passes
+  over TPC-DS and TPC-H at SF10 made 30-42% fewer requests to the store and took 1-6% less time,
+  and warm passes at SF100 made almost none (3 instead of 583 over TPC-DS).
+
+## 0.2.1 (2026-12-08)
+
+### Before you upgrade
+
+- **PostgreSQL port.** `lakeserve start` and `lakeserve install` now also listen for PostgreSQL
+  clients on `127.0.0.1:15432`, and a server does not start if that port is taken ("cannot listen
+  for PostgreSQL clients"). Give each server on a host its own `--pg-address`, or move whatever
+  else holds the port. `lakeserve coordinator` serves PostgreSQL only when given `--pg-address`.
+- **Passwords for PostgreSQL clients.** A password file written by an earlier version has no
+  SCRAM-SHA-256 verifier beside it, so PostgreSQL clients cannot log in with it; Spark Connect and
+  HTTP are unaffected. To let them, delete the file and write the password again with
+  `lakeserve password`.
+
+### Behaviour that changed
+
+- Planning a query reads the frequent-items sketches of the Iceberg tables it resolves from their
+  statistics files, once per statistics file while the metadata cache keeps them.
+- The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no
+  effect: whether a scan reads its files as they are listed is chosen for each query (see
+  `iceberg.stream_files`). It is still accepted.
+- Parquet files that Lakeserve writes order `float` and `double` statistics by the IEEE 754 total
+  order and record their NaN counts, as arrow-rs 60.1.0 does. A page or row group that holds only
+  NaN has NaN bounds instead of none. Readers that predate this order ignore the statistics of
+  these columns: they lose row-group pruning on them, not rows.
+
+### Fixed
+
+- On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
+  on, as when it held more keys than the filter may, waited out their whole wait: they now learn
+  it at once.
 - A write to an Iceberg table whose `main` is a tag fails, as in Iceberg, instead of moving the
   tag to the new snapshot.
 - `mode(col)` and `mode(col, false)` return the same value as Spark among equally frequent values
@@ -24,11 +255,29 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A `>`, `>=` or `<>` filter on a floating-point column no longer loses NaN rows of a file, row
   group or page whose other values fail it, such as `x > 5` over a row group of 1.0 and NaN.
   Parquet's bounds leave out NaN, which orders above every value, so the scan skipped the rows by
-  their bounds. These filters now skip nothing by the bounds of a floating-point column; `<`, `<=`
-  and `=` still do.
+  their bounds. These filters now skip by the bounds of a floating-point column only where the
+  file counts its NaN and counts none, in a row group or a page. Lakeserve writes the counts
+  (Parquet's `nan_count`); files without them are read whole for these filters. `<`, `<=` and
+  `=` skip as before.
+- Iceberg REST catalogs that hand out a percent-encoded `prefix`, as S3 Tables and Nessie do, work
+  without a `prefix` setting. Lakeserve encoded the prefix again, so every request failed with
+  400.
+- `CREATE TABLE` in an Iceberg REST catalog works on S3 Tables and Nessie, which rejected or
+  failed a create request without `stage-create`.
+- `DROP TABLE` works on S3 Tables (`sigv4_service = "s3tables"`), which drops a table only with
+  its files: Lakeserve now asks it to purge them, with or without `PURGE`.
+- An `IN` list of floating-point values matches 0.0 and -0.0 as equal, as `=` does and as in Spark.
+  A list of more than one value could tell them apart: `x IN (-0.0, 9.5)` dropped rows holding
+  0.0, and `x NOT IN (0.0, ...)` kept rows holding -0.0. Snowflake's FLOAT columns, which hold 0.0,
+  are `float` in Iceberg. DataFusion 56 brought the fix.
 
 ### Added
 
+- Iceberg REST catalogs can read tables with the storage credentials the catalog vends:
+  `vended_credentials = true` on the catalog, off by default as in Trino and Spark. Tables in
+  storage only the catalog grants access to, such as Snowflake-managed storage read through
+  Horizon, could not be read before. Credentials are replaced before they expire. Writes, metadata
+  tables and procedures still use the server's own credentials.
 - A PostgreSQL endpoint (wire protocol v3, experimental): `psql`, PostgreSQL drivers, ORMs and
   BI tools connect with a `postgres://` URL. `lakeserve start` serves it on `127.0.0.1:15432`
   (`--pg-address`); `lakeserve coordinator` serves it when given `--pg-address`. It runs simple
@@ -47,6 +296,39 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A hash join whose build side holds more distinct keys than an IN list does
+  (`optimizer.hash_join_inlist_pushdown_max_distinct_values`, 150) again skips the files, row
+  groups and pages of its probe side whose range of the join key holds none of those keys. The
+  Bloom filter it passes to the scan carries its own check of the build side, which the scan took
+  for a second join key, so it skipped nothing and read every row group. A table sorted by date,
+  joined to the dates of one month in each year, now reads the row groups of those dates: 443 of
+  3,000 at TPC-DS SF=1000, 2.0 GB instead of 13.6 GB. With
+  `optimizer.hash_join_key_summary_pushdown`, a join's key summaries also skip the row groups whose
+  join key is all NULL.
+- An aggregate over joins whose argument divides by a constant of at least 1, as TPC-DS q04's
+  `sum((ss_ext_list_price - ss_ext_wholesale_cost - ss_ext_discount_amt + ss_ext_sales_price) / 2)`
+  does, is computed in part below the joins, as one of sums, differences and products of decimals
+  already was: such a quotient cannot overflow, so computing it on rows the joins drop cannot
+  fail. At SF1000 on one 64-core node, q04 took 8-9.6 s instead of 9.4-18.7 s.
+- On one node, a `GROUP BY` over millions of keys whose partial aggregation's table outgrows a
+  core's cache, while a fifth or more of a partition's first million rows still start groups,
+  passes the rest of its rows on to the final aggregation, whose table holds only its partition's
+  share of the groups. On a 16-core c6a.4xlarge, ClickBench's `COUNT(DISTINCT UserID)` (Q5) ran 18%
+  faster, Q9 14%, Q16 13% and Q36 12%, and its hot score improved 1.7%; TPC-H and TPC-DS at SF100
+  did not change. Stages that run on workers keep aggregating before their shuffles, which would
+  carry the unreduced rows. Turn it off with
+  `datafusion.execution.skip_partial_aggregation_uncached_ratio_threshold = 1.0`.
+- On a cluster, a part that a query computes more than once, such as a common table expression
+  that it reads in several places, runs once before the rest of the query, and its rows are sent
+  to each worker in place of every copy, as one process already computed such parts once. It
+  applies where the copies it saves read at least `build_once_min_bytes` and a tenth of what the
+  query reads, it reads no runtime filter that a node outside it fills, and its rows stay within
+  `lakeserve.distributed.repeated_parts_max_bytes` (256 MiB); a part that passes that as it runs
+  is let go, and not tried again on the same data. On two workers at TPC-DS SF100, q14a ran 33%
+  faster, q47 31%, q57 20% and q14b 19%. Turn it off with
+  `lakeserve.distributed.repeated_parts`.
+- Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
+  SF=10 runs 8-10% faster, TPC-H 4-6% and ClickBench 1-2%, on one node and on a cluster.
 - On a node that runs its queries itself, queries that run in the background (their scans read
   more than `admission.background_scan_bytes`) start once the memory budget has room for what
   their plan held when it last ran, instead of all at once, spilling together. ClickBench's 43
@@ -94,6 +376,29 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   estimated to make many times the rows it probes with or its build side holds more than 131,072
   rows. Such a join, and every join above it on the same rows, ran on as many threads as the scan
   had row groups.
+- An aggregate grouped by the key a dimension is joined on, as in `SELECT c_customer_sk,
+  sum(ss_quantity * ss_sales_price) FROM store_sales JOIN customer ON ss_customer_sk =
+  c_customer_sk GROUP BY c_customer_sk`, sums the facts by their key before the dimension joins
+  them, when statistics show several facts per key: the join and the aggregate above see each key
+  once instead of every fact. It no longer needs each partition to shrink, nor the aggregate above
+  to group by strings, since the aggregate above then sees no row twice.
+- Several `IN (SELECT ...)` and `EXISTS` filters of one table apply in the order of how many rows
+  they keep, the fewest first, rather than in the order of the query's conditions (`NOT IN` and
+  `NOT EXISTS` keep their place). A filter by an aggregate's keys, as
+  `x IN (SELECT k FROM t GROUP BY k HAVING ...)`, then builds on the rows the others kept, and its
+  keys reach the aggregate's scans: TPC-DS q23 at scale factor 1000 aggregates 117 million
+  `store_sales` rows by item and day instead of 1.66 billion, twice.
+- On a cluster, a join's runtime filter reaches the scans of the stages its probe stage reads when
+  its keys pass to them, as through an aggregation by them: those scans wait for it
+  (`lakeserve.distributed.runtime_filter_scan_forwarded_wait_ms`, 10 s) when they read at least
+  64 times the rows the join builds, unless the build side aggregates a table they read by the
+  same keys, or joins such aggregations (a filter holding every key they see). Before, only the
+  writer of the aggregated rows applied it, after the scans had read and aggregated every row. On
+  the four-worker cluster, TPC-DS q23a and q23b at scale factor 1000 take 6 s instead of 20.
+- On a cluster, each branch of a union that no stage holds, as under `SELECT sum(x) FROM (...
+  UNION ALL ...)`, runs on the workers as a stage of its own when that leaves the coordinator
+  less to compute over, instead of the coordinator joining or aggregating what the branches
+  read.
 - An aggregate over an inner join whose inputs both have many rows per join key, as in
   `SELECT x.g, sum(x.v), sum(y.w) FROM x JOIN y ON x.k = y.k GROUP BY x.g` on a `k` of few values,
   aggregates each input by its join key first and multiplies each side's sums and counts by the
@@ -140,14 +445,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   facts below an aggregation or a semi join, as it did for smaller dimensions, when reading the
   dimension again costs less than the rows it removes. TPC-DS q64 at SF=100 ran 7x faster on its
   first run, where it waited on which of two scans finished first.
-
-### Behaviour that changed
-
-- Planning a query reads the frequent-items sketches of the Iceberg tables it resolves from their
-  statistics files, once per statistics file while the metadata cache keeps them.
-- The read option and table property `metadata_as_data_read` (`metadataAsDataRead`) has no
-  effect: whether a scan reads its files as they are listed is chosen for each query (see
-  `iceberg.stream_files`). It is still accepted.
+- An outer join whose padded rows a join above it rejects runs as an inner join, as it already
+  did under a `WHERE` filter that rejects them: in `a LEFT JOIN b ON ... JOIN c ON b.x = c.x`, or
+  `a LEFT JOIN b ON ..., c WHERE b.x = c.x`, no row with `b.x` NULL can match `c`. The join
+  then builds and probes only the rows that can match, and joins can be reordered across it.
+  TPC-DS q93 at SF=1000, a LEFT JOIN of sales to returns under a join to the return reasons,
+  ran in 1.5-2.0 s instead of 6.1-6.5 s warm on 64 cores.
+- Requests to an Iceberg REST catalog ask for gzip. Polaris, Lakekeeper, Nessie, Databricks Unity
+  Catalog and Iceberg's REST catalog then send table metadata 12-14x smaller: a table with 1.4 MB
+  of metadata loaded from Polaris over a 70 Mbit/s link in 80 ms instead of 207 ms. On a fast
+  local network, the catalog's compression can add a few milliseconds: set the catalog's `gzip`
+  to `false` for a catalog on the same host or network.
 
 ## 0.2.0 (2026-12-03)
 

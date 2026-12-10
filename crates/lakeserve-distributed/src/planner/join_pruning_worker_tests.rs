@@ -420,6 +420,11 @@ async fn a_shared_build_reaches_each_worker_once_and_the_joins_build_from_it() {
                         "1000000000",
                     )
                     .unwrap();
+                // The fanned-out run left the probe's ranges with their owners, which would
+                // spread this one over them: it is to run whole on one worker.
+                options
+                    .set("lakeserve.distributed.spread_by_cost", "false")
+                    .unwrap();
                 SessionContext::new_with_config(SessionConfig::from(options))
             };
         }
@@ -716,5 +721,150 @@ async fn a_pruned_build_is_not_read_whole_by_one_worker() {
             .unwrap()
             .unwrap();
     assert_eq!(joined(&batches), (0..8).collect::<Vec<i64>>());
+    workers.abort_all();
+}
+
+/// The worker that runs a task is recorded as the reader of the ranges the task reads: every
+/// worker of a fanned-out stage of its own, and the one worker of a query run whole all of them.
+#[tokio::test]
+async fn the_worker_that_runs_a_task_is_recorded_as_the_reader_of_its_ranges() {
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+
+    use crate::locality::worker_bit;
+
+    let store = Arc::new(InMemory::new());
+    let probe = probe_scan(&store).await;
+    let secret = Secret::new(b"read-locality");
+    let (coordinator, address) =
+        Coordinator::bind("127.0.0.1:0", secret.clone(), Handle::current())
+            .await
+            .unwrap();
+    let mut membership = coordinator.membership();
+    let mut workers = JoinSet::new();
+    for id in ["reader-a", "reader-b"] {
+        let options = WorkerOptions {
+            id: id.into(),
+            coordinators: vec![address.to_string()],
+            secret: secret.clone(),
+            mesh_address: "127.0.0.1:0".parse().unwrap(),
+            compression: MeshCompression::None,
+            connections_per_peer: 1,
+            mesh: Handle::current(),
+            background: Handle::current(),
+        };
+        workers.spawn(run_worker(
+            session(Some(Arc::clone(&store))).state(),
+            options,
+        ));
+    }
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        membership.wait_for(|membership| membership.workers.len() == 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let cluster = Cluster::new(coordinator);
+    let ranges: Vec<String> = (0..16)
+        .map(|file| format!("input/{file}.parquet"))
+        .collect();
+    // The probe scan reads its one column, `a`.
+    let columns: Arc<[Arc<str>]> = Arc::new([Arc::from("a")]);
+    let holders = || {
+        cluster
+            .locality()
+            .holders(ranges.iter().map(|path| (path.as_str(), 0, &columns[..])))
+    };
+    assert!(holders().iter().all(|&held| held == 0));
+    let run = |context: SessionContext| {
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(&probe)));
+        let placed = distribute(&cluster, plan, context.state().config())
+            .map(Distributed::into_plan)
+            .unwrap()
+            .unwrap();
+        async move { collect(placed, context.task_ctx()).await.unwrap() }
+    };
+    // Fanned out, each worker reads its share, also where its scan feeds an exchange.
+    let grouped = || -> Arc<dyn ExecutionPlan> {
+        use datafusion::physical_expr::Partitioning;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::aggregates::{
+            AggregateExec, AggregateMode, PhysicalGroupBy,
+        };
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        let key = || -> Arc<dyn datafusion::physical_expr::PhysicalExpr> {
+            Arc::new(Column::new("a", 0))
+        };
+        let group = || PhysicalGroupBy::new_single(vec![(key(), "a".to_string())]);
+        let partial: Arc<dyn ExecutionPlan> = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group(),
+                vec![],
+                vec![],
+                Arc::clone(&probe),
+                probe.schema(),
+            )
+            .unwrap(),
+        );
+        let hashed = Arc::new(
+            RepartitionExec::try_new(Arc::clone(&partial), Partitioning::Hash(vec![key()], 4))
+                .unwrap(),
+        );
+        Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                group(),
+                vec![],
+                vec![],
+                hashed,
+                partial.schema(),
+            )
+            .unwrap(),
+        )
+    };
+    let context = session(Some(Arc::clone(&store)));
+    let placed = distribute(
+        &cluster,
+        Arc::new(CoalescePartitionsExec::new(grouped())),
+        context.state().config(),
+    )
+    .map(Distributed::into_plan)
+    .unwrap()
+    .unwrap();
+    collect(placed, context.task_ctx()).await.unwrap();
+    let bits = [worker_bit("reader-a"), worker_bit("reader-b")];
+    let either = bits[0] | bits[1];
+    let produced = holders();
+    assert!(
+        produced
+            .iter()
+            .all(|&held| held != 0 && held & !either == 0),
+        "{produced:?}"
+    );
+    run(session(Some(Arc::clone(&store)))).await;
+    let fanned = holders();
+    assert!(fanned.iter().all(|&held| held != 0 && held & !either == 0));
+    assert!(
+        bits.iter()
+            .all(|&bit| fanned.iter().any(|&held| held & bit != 0)),
+        "{fanned:?}"
+    );
+    // Whole on one worker, that worker reads them all.
+    let mut options = default_session_options();
+    options
+        .set("lakeserve.distributed.spread_by_cost", "false")
+        .unwrap();
+    let whole = SessionContext::new_with_config(SessionConfig::from(options));
+    whole.runtime_env().register_object_store(
+        ObjectStoreUrl::parse("memory://source").unwrap().as_ref(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+    run(whole).await;
+    let single = holders();
+    let common = single.iter().fold(either, |all, &held| all & held);
+    assert!(bits.iter().any(|&bit| common & bit != 0), "{single:?}");
     workers.abort_all();
 }

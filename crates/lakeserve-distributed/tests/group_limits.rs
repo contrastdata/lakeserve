@@ -421,8 +421,13 @@ async fn group_limits_return_whole_groups_on_a_cluster() {
     let shown = check(runner, &ctx, &by_k, (0, 10), 1, 10).await;
     assert!(!shown.contains("GroupLimitExec"), "{shown}");
 
-    // A plan that runs whole on one worker admits the groups its partitions see there.
-    let ctx = session(dir.path(), &[]).await;
+    // A plan that runs whole on one worker admits the groups its partitions see there. The
+    // fanned-out runs above left its ranges with their owners, which would spread it over them.
+    let ctx = session(
+        dir.path(),
+        &[("lakeserve.distributed.spread_by_cost", "false")],
+    )
+    .await;
     let by_k = grouped(&ctx, vec![col("k")], vec![one(), sum(col("v"))]).await;
     let plan = by_k
         .clone()

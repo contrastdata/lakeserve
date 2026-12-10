@@ -19,6 +19,7 @@ use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::Session;
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -43,7 +44,7 @@ use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
-use datafusion_datasource::file_scan_config::output_partitioning_from_partition_fields;
+use datafusion_datasource::file_scan_config::output_range_partitioning_from_split_points;
 use lakeserve_common_datafusion::scan::{
     ColumnGroupStatistics, FileBounds, FileBucket, FileBuckets, ScanTable, parquet_reader_factory,
     sampled_columns, uncached_parquet_reader_factory,
@@ -82,6 +83,7 @@ pub(crate) mod answered;
 mod column_groups;
 mod delete_manifests;
 pub(crate) mod files_relation;
+mod filter_sample;
 mod frequencies;
 pub(crate) mod list_files;
 mod listed;
@@ -89,6 +91,7 @@ mod listing;
 mod planned_files;
 mod planning;
 pub(crate) mod read_files;
+mod rewrite;
 pub(crate) mod snapshot_files;
 mod statistics;
 mod value_index;
@@ -99,7 +102,7 @@ use frequencies::{FrequencyStatistics, FrequentColumns};
 use lakeserve_common_datafusion::statistics::decoded_size_estimate;
 pub use planned_files::PlannedFiles;
 use planned_files::{FileDeletes, FilesReuse, ScannedFiles};
-use planning::IcebergFileScanTask;
+pub use planning::IcebergFileScanTask;
 pub(crate) use planning::{IcebergScanPlan, TopNFiles};
 use statistics::{StatisticsColumns, snapshot_column_ndv};
 
@@ -515,6 +518,10 @@ impl IcebergScan {
 
     pub fn table_uri(&self) -> &str {
         &self.table_uri
+    }
+
+    pub(crate) fn iceberg_schema_version(&self) -> Option<(uuid::Uuid, i32)> {
+        Some((self.table_id.parse().ok()?, self.schema.schema_id()))
     }
 
     /// This scan of a table read with storage credentials of its own, through `scoped`.
@@ -1292,19 +1299,19 @@ impl IcebergScan {
             let Some(values) = projection
                 .iter()
                 .map(|index| {
+                    // The scan's rows have the types of its output schema, such as string
+                    // views, which the bounds do not.
+                    let data_type = self.output_schema.field(*index).data_type();
                     let column = &statistics.column_statistics[*index];
                     if column.null_count == Precision::Exact(file.record_count as usize) {
-                        return ScalarValue::try_new_null(
-                            self.arrow_schema.field(*index).data_type(),
-                        )
-                        .ok();
+                        return ScalarValue::try_new_null(data_type).ok();
                     }
                     if column.null_count == Precision::Exact(0)
                         && let (Precision::Exact(lower), Precision::Exact(upper)) =
                             (&column.min_value, &column.max_value)
                         && lower == upper
                     {
-                        return Some(lower.clone());
+                        return lower.cast_to(data_type).ok();
                     }
                     None
                 })
@@ -1399,10 +1406,14 @@ impl IcebergScan {
             .iter()
             .zip(values)
             .map(|(index, value)| {
-                (
-                    datafusion::physical_expr::expressions::lit(value),
-                    self.arrow_schema.field(*index).name().clone(),
-                )
+                let field = self.output_schema.field(*index);
+                let literal: Arc<dyn PhysicalExpr> = Arc::new(
+                    datafusion::physical_expr::expressions::Literal::new_with_metadata(
+                        value,
+                        Some(FieldMetadata::from(field)),
+                    ),
+                );
+                (literal, field.name().clone())
             })
             .collect::<Vec<_>>();
         Ok(Arc::new(ProjectionExec::try_new(expressions, source)?))
@@ -1430,11 +1441,13 @@ impl IcebergScan {
                 .iter()
                 .zip(&arrays)
                 .map(|(index, array)| {
+                    let field = self.output_schema.field(*index);
                     Field::new(
-                        self.arrow_schema.field(*index).name(),
+                        field.name(),
                         array.data_type().clone(),
                         array.null_count() > 0,
                     )
+                    .with_metadata(field.metadata().clone())
                 })
                 .collect::<Vec<_>>(),
         ));
@@ -1736,6 +1749,7 @@ impl IcebergScan {
             statistics,
             layout: std::sync::OnceLock::new(),
             by_path: std::sync::OnceLock::new(),
+            filter_sample: std::sync::OnceLock::new(),
         };
         planned.keep_layout(partitions, Self::create_file_groups(files, partitions));
         Some(Arc::new(planned))
@@ -1878,6 +1892,7 @@ impl IcebergScan {
             statistics,
             layout: std::sync::OnceLock::new(),
             by_path: std::sync::OnceLock::new(),
+            filter_sample: std::sync::OnceLock::new(),
         })))
     }
 
@@ -1949,6 +1964,30 @@ impl IcebergScan {
         // listed after the files were planned.
         let mut statistics = planned.statistics.clone();
         self.apply_distinct_counts(&mut statistics);
+        // Planning runs the filter of a small table for its estimates, as the scan is planned.
+        let sample_url = object_store_url.clone();
+        let sample_readers = Arc::clone(&reader_factory);
+        let sample = async {
+            if let Some(sample) = planned.filter_sample.get() {
+                return sample.clone();
+            }
+            match self
+                .filter_sample(
+                    session,
+                    planned,
+                    sample_url,
+                    sample_readers,
+                    self.expanded_projection(projection, pushdown_filters),
+                )
+                .await
+            {
+                Ok(sample) => planned.filter_sample.get_or_init(|| sample).clone(),
+                Err(error) => {
+                    log::debug!("planning sampled no filter of {}: {error}", self.table_uri);
+                    None
+                }
+            }
+        };
         let parquet_source = self.build_parquet_source(session, planned.nan_free, reader_factory);
         let file_scan_config = FileScanConfigBuilder::new(object_store_url, parquet_source)
             .with_file_groups(file_groups)
@@ -2032,10 +2071,13 @@ impl IcebergScan {
             }
             Ok::<_, datafusion::common::DataFusionError>(plan)
         };
-        let (frequencies, plan) = futures::join!(frequencies, plan);
+        let (frequencies, plan, sample) = futures::join!(frequencies, plan, sample);
         let mut plan = plan?;
         if let Some(frequencies) = frequencies {
             plan = with_file_extension(plan, &frequencies)?;
+        }
+        if let Some(sample) = sample {
+            plan = with_file_extension(plan, &sample)?;
         }
         if let Some(predicate) = conjunction(pushdown_filters.to_vec()) {
             let schema = plan.schema().to_dfschema()?;
@@ -2272,10 +2314,11 @@ impl IcebergScan {
 
         if !clean_files.is_empty() {
             let partitioned_files = self.create_merge_partitioned_files(&store_ctx, clean_files)?;
-            let file_groups = partitioned_files
-                .into_iter()
-                .map(|file| FileGroup::from(vec![file]))
-                .collect::<Vec<_>>();
+            // A group for each file (its path is the first partition value), in the order of the
+            // partition values, so that the groups are ranges of them.
+            let file_count = partitioned_files.len();
+            let (file_groups, split_points) = FileGroup::new(partitioned_files)
+                .group_by_partition_values_with_split_points(file_count);
             let mut delete_scan = self.clone();
             if self.has_row_lineage() {
                 delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
@@ -2287,11 +2330,11 @@ impl IcebergScan {
                 file_column_name.as_str(),
                 Arc::clone(&reader_factory),
             );
-            let output_partitioning = output_partitioning_from_partition_fields(
+            let output_partitioning = output_range_partitioning_from_split_points(
                 parquet_source.table_schema().table_schema(),
                 parquet_source.table_schema().table_partition_cols(),
-                file_groups.len(),
-            )
+                split_points,
+            )?
             .unwrap_or_else(|| Partitioning::UnknownPartitioning(file_groups.len()));
             let file_scan_config =
                 FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)

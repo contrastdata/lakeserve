@@ -13,10 +13,12 @@ mod ipc;
 mod key_outcomes;
 mod large_scans;
 mod load;
+mod locality;
 mod options;
 mod orderings;
 mod partitioned_union;
 mod parts;
+mod peer_blocks;
 mod peers;
 mod placements;
 mod planner;
@@ -30,9 +32,11 @@ mod resize;
 mod runner;
 mod runtime_filter;
 mod shared_build;
+mod shedding;
 mod shuffle;
 mod spilling;
 mod stage_input;
+mod task_times;
 #[cfg(test)]
 pub(crate) mod test;
 mod topology;
@@ -46,5 +50,7 @@ pub use placements::{PlacementCounts, Placements, Unplaced};
 pub use planner::join_distribution::CostedJoinDistribution;
 pub use runner::{
     BackgroundOptions, DistributedJobRunnerFactory, JOIN_PRUNING, JoinPruningCounters,
+    MEMORY_ADMISSION, MemoryAdmissionCounters, REPEATED_PARTS, RepeatedPartsCounters, WAIT_BUCKETS,
+    WaitHistogram,
 };
 pub use worker::{WorkerOptions, run_worker, run_worker_until};

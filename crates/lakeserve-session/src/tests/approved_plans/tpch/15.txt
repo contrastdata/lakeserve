@@ -1,0 +1,20 @@
+ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, CAST(#2@2 AS LargeUtf8) as #2, CAST(#3@3 AS LargeUtf8) as #3, #4@4 as #4]
+  SortPreservingMergeExec: [#0@0 ASC]
+    ProjectionExec: expr=[#5@0 as #0, #6@1 as #1, #7@2 as #2, #8@3 as #3, #9@4 as #4]
+      HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#10@0, #5@0)], projection=[#5@2, #6@3, #7@4, #8@5, #9@1], key_summaries=off
+        RepartitionExec: partitioning=Hash([#10@0], 64), input_partitions=64
+          ProjectionExec: expr=[#11@0 as #10, sum(lineitem.#12 * Int32(1) - lineitem.#13)@1 as #9]
+            FilterExec: __lakeserve_extreme_rank_1@2 <= 1, projection=[#11@0, sum(lineitem.#12 * Int32(1) - lineitem.#13)@1]
+              RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=1, maintains_sort_order=true
+                BoundedWindowAggExec: wdw=[__lakeserve_extreme_rank_1: Field { "__lakeserve_extreme_rank_1": UInt64 }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                  SortPreservingMergeExec: [sum(lineitem.#12 * Int32(1) - lineitem.#13)@1 DESC NULLS LAST]
+                    SortExec: expr=[sum(lineitem.#12 * Int32(1) - lineitem.#13)@1 DESC NULLS LAST], preserve_partitioning=[true]
+                      WindowGroupLimitExec: final, limit=1, ranked=rows, partition_by=[], order_by=[sum(lineitem.#12 * Int32(1) - lineitem.#13)@1 DESC NULLS LAST], probe=4096
+                        FilterExec: sum(lineitem.#12 * Int32(1) - lineitem.#13)@1 IS NOT NULL
+                          AggregateExec: mode=FinalPartitioned, gby=[#11@0 as #11], aggr=[sum(lineitem.#12 * 1 - lineitem.#13) as sum(lineitem.#12 * Int32(1) - lineitem.#13)]
+                            RepartitionExec: partitioning=Hash([#11@0], 64), input_partitions=38
+                              AggregateExec: mode=Partial, gby=[#11@0 as #11], aggr=[sum(lineitem.#12 * 1 - lineitem.#13) as sum(lineitem.#12 * Int32(1) - lineitem.#13)]
+                                DataSourceExec: projection=[l_suppkey@2 as #11, l_extendedprice@5 as #12, l_discount@6 as #13], file_type=parquet, predicate=l_shipdate@10 >= 1996-01-01 AND l_shipdate@10 < 1996-04-01, pruning_predicate=l_shipdate_null_count@1 != row_count@2 AND l_shipdate_max@0 >= 1996-01-01 AND l_shipdate_null_count@1 != row_count@2 AND l_shipdate_min@3 < 1996-04-01, required_guarantees=[]
+        SortExec: expr=[#5@0 ASC], preserve_partitioning=[true]
+          RepartitionExec: partitioning=Hash([#5@0], 64), input_partitions=13
+            DataSourceExec: projection=[s_suppkey@0 as #5, s_name@1 as #6, s_address@2 as #7, s_phone@4 as #8], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

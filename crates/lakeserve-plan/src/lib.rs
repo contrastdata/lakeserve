@@ -14,7 +14,7 @@ use datafusion_common::display::{PlanType, StringifiedPlan, ToStringifiedPlan};
 use datafusion_expr::LogicalPlan;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::history::{
-    CardinalityHistory, PlanMode, Validation, without_history, without_observed_joins,
+    CardinalityHistory, HistoryScope, PlanMode, Validation, without_history, without_observed_joins,
 };
 use lakeserve_common_datafusion::rename::physical_plan::rename_physical_plan;
 use lakeserve_common_datafusion::session::job::Replan;
@@ -24,7 +24,7 @@ use lakeserve_execution::options::LakeserveOptions;
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
-use crate::resolver::plan::NamedPlan;
+pub use crate::resolver::plan::NamedPlan;
 
 pub mod catalog;
 pub mod config;
@@ -59,13 +59,42 @@ pub async fn resolve_and_execute_plan(
 /// runner that runs the job again, as once it ran out of memory, plans it with what the session
 /// learned from the failed run.
 ///
-/// With it comes how to time the run, if the session's history validates its plans.
+/// With it come how much of the history the query was planned with, which the run is to see too
+/// (see [`HistoryScope`]), and how to time the run, if the session's history validates its plans.
 pub async fn resolve_and_execute_plan_replannable(
     ctx: &SessionContext,
     config: Arc<PlanConfig>,
     plan: spec::Plan,
-) -> PlanResult<(Arc<dyn ExecutionPlan>, Replan, Option<Validation>)> {
-    let (physical, (state, logical, fields)) = resolve_plan(ctx, config, plan, None).await?;
+) -> PlanResult<Replannable> {
+    let named = resolve_logical_plan(ctx, config, plan).await?;
+    plan_replannable(ctx, named).await
+}
+
+/// A physical plan, what plans it again, how much of the history it was planned with and how to
+/// time its run: see [`resolve_and_execute_plan_replannable`].
+pub type Replannable = (
+    Arc<dyn ExecutionPlan>,
+    Replan,
+    HistoryScope,
+    Option<Validation>,
+);
+
+/// The logical plan that `plan` resolves to, before it is optimized, with the names of its output
+/// fields: what [`plan_replannable`] plans, unless the caller runs it otherwise.
+pub async fn resolve_logical_plan(
+    ctx: &SessionContext,
+    config: Arc<PlanConfig>,
+    plan: spec::Plan,
+) -> PlanResult<NamedPlan> {
+    PlanResolver::new(ctx, config)
+        .resolve_named_plan(plan)
+        .await
+}
+
+/// The physical plan of the resolved plan `named`, as [`resolve_and_execute_plan_replannable`]
+/// plans it.
+pub async fn plan_replannable(ctx: &SessionContext, named: NamedPlan) -> PlanResult<Replannable> {
+    let (physical, (state, logical, fields)) = plan_named(ctx, named, None).await?;
     let (mode, validation) = planning(&state, &logical);
     let validation = validation.map(|(history, query)| Validation {
         history,
@@ -77,7 +106,7 @@ pub async fn resolve_and_execute_plan_replannable(
         let (state, logical, fields) = (state.clone(), logical.clone(), fields.clone());
         Box::pin(async move { physical_plan(&state, &logical, fields.as_deref(), mode).await })
     });
-    Ok((physical, replan, validation))
+    Ok((physical, replan, HistoryScope::of(mode), validation))
 }
 
 /// How the final logical plan `plan` plans with the history: as the session pins it
@@ -140,6 +169,18 @@ async fn sized_plan(
     mode: PlanMode,
     before_replan: impl FnOnce() -> Result<()>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    // What sizes the plan sees as much of the history as its planning.
+    HistoryScope::of(mode)
+        .run(sized_plan_in_scope(state, plan, mode, before_replan))
+        .await
+}
+
+async fn sized_plan_in_scope(
+    state: &SessionState,
+    plan: &LogicalPlan,
+    mode: PlanMode,
+    before_replan: impl FnOnce() -> Result<()>,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let physical = create_plan(state, plan, mode).await?;
     if let Some(split) = distinct_counts::serial_counts(state, plan, &physical)? {
         let logical = state.optimize(&split.plan)?;
@@ -191,10 +232,22 @@ async fn resolve_plan(
     ctx: &SessionContext,
     config: Arc<PlanConfig>,
     plan: spec::Plan,
+    info: Option<&mut Vec<StringifiedPlan>>,
+) -> PlanResult<(Arc<dyn ExecutionPlan>, PlannedFrom)> {
+    let named = PlanResolver::new(ctx, config)
+        .resolve_named_plan(plan)
+        .await?;
+    plan_named(ctx, named, info).await
+}
+
+/// The physical plan of the resolved plan `named`, and what it was planned from; the plans along
+/// the way are described in `info` if given.
+async fn plan_named(
+    ctx: &SessionContext,
+    named: NamedPlan,
     mut info: Option<&mut Vec<StringifiedPlan>>,
 ) -> PlanResult<(Arc<dyn ExecutionPlan>, PlannedFrom)> {
-    let resolver = PlanResolver::new(ctx, config);
-    let NamedPlan { plan, fields } = resolver.resolve_named_plan(plan).await?;
+    let NamedPlan { plan, fields } = named;
     if let Some(info) = info.as_deref_mut() {
         info.push(plan.to_stringified(PlanType::InitialLogicalPlan));
     }

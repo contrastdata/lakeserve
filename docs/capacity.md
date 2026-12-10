@@ -15,8 +15,8 @@ Hash joins (broadcast and coordinator joins included), final aggregations and so
 local disk when memory is short (see [spill files](block-cache.md#spill-files)).
 
 The memory governor counts every byte each query allocates and holds back scan reads past the
-budget. Above the hard limit it cancels the query that holds the most, which then runs again
-alone.
+budget. Above the hard limit it cancels the query that holds the most beyond what it was granted
+(see [waiting for memory](#waiting-for-memory)), which then runs again alone.
 
 ### Huge pages
 
@@ -79,28 +79,94 @@ reasons:
 
 ### Background queries
 
-Queries whose scans read more than `admission.background_scan_bytes` run in the background.
-`admission.background_max_running` limits how many run at once (default 0, no limit beyond
-`max_running` and memory). Up to
-`admission.background_max_queued` background queries may wait for a place. An out-of-memory retry
-still takes the background gate exclusively.
+Queries whose scans read more than `admission.background_scan_bytes` run in the background, at a
+lower OS priority. `admission.background_max_running` limits how many run at once (default 0, no
+limit beyond `max_running` and memory). Up to `admission.background_max_queued` background queries
+may wait for a place. A query that runs again alone after running out of memory takes the
+background gate exclusively: it waits for the background queries that run, not for those that wait
+for memory, which hold no place.
 
-On a node that runs its queries itself, a background query starts only once the memory budget
-has room for it beside the background queries that run, rather than spill with them:
+### Waiting for memory
 
-- A query counts as needing what its plan held at most when it last ran, as SQL Server's memory
-  grant feedback sizes a plan's grant. A plan that has not run counts as needing a heavy query's
-  floor (`memory.query_fraction` of the pool). A need rises to a run's peak at once and falls by
-  at most a quarter per run.
-- The room must hold the query's need, the needs of the background queries that started in the
-  last two seconds, whose memory may not show yet, and the needs of the queries that waited
-  longer. Queries start in the order they arrived, except that a query whose plan needs at most
-  an eighth of the floor starts as soon as the room holds it.
-- The first background query always starts, and none waits more than a minute for memory: past
-  that it starts and spills what does not fit.
+With `admission.memory = "on"` (the default), every query starts only once the memory has room
+for what its plan needs, beside what the queries that run were granted, rather than spill with
+them:
+
+- A plan's need rises at once to what a run held, and falls by at most an eighth of itself per run
+  that held less with all the memory it asked for, as SQL Server's memory grant feedback sizes a
+  plan's grant. A run that spilled, was refused memory or was cancelled to free memory held less
+  than it would have, by an unknown amount: it raises a need to what it held, the least the plan
+  needs, and lowers none. Letting such runs lower needs lets the next runs start together beyond
+  the memory, and be cut short lower still. Under load they peak about where those with room do,
+  as they are refused near the end of their growth, so counting them as more than they held makes
+  needs outgrow every run and heavy queries run one at a time.
+- A run counts once its output ended, or once it failed for want of memory. One that stopped
+  before, as when its client went away, it failed otherwise or it ran again after losing a
+  worker, held what it happened to, and is not kept. A query that waits takes its plan's need
+  anew as each run is kept, so the queries that came before a plan's first run ended do not
+  start with the estimate that run disproved.
+- Runs are kept by the plan's structure: its operators, expressions and tables, not its files, so
+  a table that commits new files keeps its plans' needs. A plan with other literals, such as a
+  dashboard's filter values, needs what the runs of the same plan with any literals held, until
+  runs of its own are kept. Those runs keep counting for the plan with other literals until they
+  leave its window, cut short or not.
+- A plan that never ran needs little if it streams its rows: no grouped aggregate, aggregate that
+  keeps its input or its distinct values (such as `array_agg`, `median` or `COUNT(DISTINCT ...)`),
+  join, sort without a limit, or window over unbounded partitions. Otherwise it needs what
+  planning estimates its aggregates' groups or kept input, joins' build sides, sorts and windows
+  take, at most four times what its scans decode and at most the budget; or a heavy query's floor
+  (`memory.query_fraction` of the pool) if neither is known. Its state grows with what it keeps,
+  not with a share of the pool.
+- A query that starts is granted its need. Until it held its grant at some point, the server
+  counts it as holding its grant, so that a query that starts does not take the memory that those
+  that run are still growing into: a hash table can reach its peak many seconds after its query
+  starts. Once it held its grant, the server counts what it holds. Queries hold their peaks for a
+  small part of their runs and rarely together: charging each its grant until it ends kept
+  ClickBench's ten connections waiting for memory that went unused, and charging it only for its
+  first two seconds, as before, let queries start into memory that others then took, and spill.
+  The grant still counts until the query ends when the governor chooses a query to cancel.
+- Needs and grants are bytes as the allocator counts them. What the process holds beyond that,
+  such as freed memory the allocator keeps, counts as used in what the budget leaves, and it
+  grows as more queries allocate at once: what is free for a new query leaves room for the slack
+  it brings, in the proportion the allocator keeps beside each byte it counts, at most as much
+  again. That proportion counts at once when it rises and falls by half every ten seconds: it
+  drops for a moment as a large query frees what it held, and queries that started in that
+  moment found the slack back as they grew together, and spilled.
+- A query starts when what the budget leaves holds its need and the needs of the queries that
+  wait ahead of it. Interactive queries wait ahead of background ones, each in the order they
+  came, but a background query that waited more than 10 seconds waits ahead of all. A background
+  query that waited for memory and then for a place to run waits for memory again in the place it
+  came to. A query whose plan needs at most an eighth of the floor starts as soon as its need fits
+  beside what the running queries use, however long the others waited. One that needs no more
+  than a light query holds, as a plan that streams its rows, starts at once.
+- The first waiting query starts while only such small queries run, or none, so a query that
+  needs more than the memory runs alone. A background query waits for no interactive query:
+  those read little and end soon, and a stream of them would hold it back for as long as it
+  lasts.
+- The first waiting query starts once it waited 60 seconds, whatever the memory, but at most one
+  query starts so every 5 seconds. A query that holds its grant without running, as one whose
+  client stopped reading, delays the others a minute, not for ever.
+- A query that runs again alone after running out of memory starts at once, granted what its plan
+  needs once the run that failed is kept, or the need it started with if that is more.
 
 Background queries each use every core, so waiting for another to end costs little. Starting
 beyond the memory makes each of them spill, which on a slow disk costs many times its run.
+`admission.memory = "off"` starts every query without waiting for memory, background queries
+too: the background gate no longer waits for free memory, so nothing does.
+
+On a coordinator with workers, a query waits for the memory of each process it runs in: the
+coordinator's, for what it runs of the query, and each worker's, as the worker reports it about
+every second, and within a tenth of a second when a grant starts or ends. A worker reports its
+memory to a coordinator once that coordinator sent it a grant. A query fanned out over the workers
+needs what its runs held on the worker that held the most, on every worker; one that runs on one
+worker needs it on the worker with the most free memory, and its placement prefers workers with
+room for it. A
+plan never seen that holds state needs on each worker its estimate, as on one node, divided among
+the workers, at most a worker's budget. A worker that does not report its memory, or stopped
+reporting, is not waited for. Each coordinator admits its own queries: coordinators that share
+workers see each other's queries only in what the workers report free.
+`lakeserve_memory_admission_*` metrics show how long queries wait and where their needs come from
+(see [monitoring](monitoring.md#queries-and-admission)).
 
 ## Sharing cores between running queries
 

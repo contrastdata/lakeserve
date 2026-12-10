@@ -3,12 +3,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::FileGroup;
-use lakeserve_common_datafusion::scan::ParquetScanMetadata;
+use datafusion::physical_plan::ExecutionPlan;
+use lakeserve_common_datafusion::scan::{ParquetScanMetadata, is_scoped_store_url, parquet_scan};
 use lakeserve_mesh::WorkerInfo;
+use lakeserve_mesh::proto::OwnedRange;
 use twox_hash::XxHash3_64;
+
+use super::qualify::scan_files;
+use crate::locality::RangeRead;
 
 /// The placement unit, a multiple of the block cache's blocks; coordinators sharing workers must
 /// agree on it.
@@ -21,6 +28,8 @@ pub(super) struct Split {
     /// The index of the range within its file, which placement hashes.
     pub(super) range: u64,
     pub(super) bytes: u64,
+    /// The columns its scan reads, by name; none if not known.
+    pub(super) columns: Arc<[Arc<str>]>,
 }
 
 /// The rendezvous score of a worker for a range: the worker with the highest score owns it.
@@ -42,6 +51,107 @@ fn score_with(key: &mut Vec<u8>, worker: &str, path: &str, range: u64) -> u64 {
     XxHash3_64::oneshot(key)
 }
 
+/// What `splits` read of their file ranges.
+pub(crate) fn reads<'a>(splits: impl IntoIterator<Item = &'a Split>) -> Arc<[RangeRead]> {
+    splits
+        .into_iter()
+        .map(|split| RangeRead {
+            location: split.file.object_meta.location.to_string(),
+            range: split.range,
+            columns: Arc::clone(&split.columns),
+        })
+        .collect()
+}
+
+/// `splits` of a scan that reads `columns`.
+pub(super) fn reading(mut splits: Vec<Split>, columns: &Arc<[Arc<str>]>) -> Vec<Split> {
+    for split in &mut splits {
+        split.columns = Arc::clone(columns);
+    }
+    splits
+}
+
+/// The worker of `workers` that owns a range: the first of [`ranked_workers`].
+pub(crate) fn owner_of(workers: &[WorkerInfo], path: &str, range: u64) -> Option<usize> {
+    let mut key = Vec::with_capacity(path.len() + 32);
+    (workers.iter().enumerate())
+        .map(|(i, w)| (score_with(&mut key, &w.id, path, range), i))
+        .max()
+        .map(|(_, i)| i)
+}
+
+/// Whether workers read the files of the store at `url` from one another's caches: those of S3,
+/// which caches serve, when every worker keeps blocks on disk to serve them from.
+pub(crate) fn peer_readable(url: &str) -> bool {
+    url.starts_with("s3://")
+}
+
+/// Whether every worker of `workers` keeps a disk block cache that serves its peers.
+pub(crate) fn serve_peers(workers: &[WorkerInfo]) -> bool {
+    (workers.iter()).all(|worker| worker.disk_cache_bytes.is_some_and(|bytes| bytes > 0))
+}
+
+/// Whether work that reads files of the stores at `stores` reads them from peers' caches, when
+/// the session reads peers' caches (`on`) and runs on `workers`.
+pub(crate) fn reads_peers<'a>(
+    on: bool,
+    workers: &[WorkerInfo],
+    mut stores: impl Iterator<Item = &'a str>,
+) -> bool {
+    on && workers.len() > 1 && serve_peers(workers) && stores.all(peer_readable)
+}
+
+/// The placement ranges of the data files that the Parquet scans of `plan` read, each with the
+/// worker of `workers` that owns it, where fanned-out stages read and cache it; those of the
+/// worker `except` left out. Files of stores that a read registered with credentials of its own
+/// have none: no cache shares them.
+pub(crate) fn owned_ranges(
+    plan: &Arc<dyn ExecutionPlan>,
+    workers: &[WorkerInfo],
+    except: Option<usize>,
+) -> Vec<OwnedRange> {
+    let mut seen = HashSet::new();
+    let mut owned = vec![];
+    let _ = plan.apply(|node| {
+        let Some((config, _)) = parquet_scan(node) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let store = config.object_store_url.as_str();
+        if is_scoped_store_url(&config.object_store_url) || !peer_readable(store) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        for split in split_files(scan_files(config)) {
+            let location = split.file.object_meta.location.as_ref();
+            let Some(bytes) = &split.file.range else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (u64::try_from(bytes.start), u64::try_from(bytes.end))
+            else {
+                continue;
+            };
+            let Some(owner) = owner_of(workers, location, split.range) else {
+                continue;
+            };
+            if Some(owner) == except
+                || start >= end
+                || !seen.insert((store, location.to_string(), start))
+            {
+                continue;
+            }
+            owned.push(OwnedRange {
+                store: store.to_string(),
+                location: location.to_string(),
+                start,
+                end,
+                owner: workers[owner].id.clone(),
+                placement: split.range,
+            });
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    owned
+}
+
 /// The workers in order of preference for a range: its owner first, then its replacements.
 pub(crate) fn ranked_workers(workers: &[WorkerInfo], path: &str, range: u64) -> Vec<usize> {
     let mut ranked: Vec<(u64, usize)> = workers
@@ -51,6 +161,38 @@ pub(crate) fn ranked_workers(workers: &[WorkerInfo], path: &str, range: u64) -> 
         .collect();
     ranked.sort_unstable_by(|a, b| b.cmp(a));
     ranked.into_iter().map(|(_, i)| i).collect()
+}
+
+/// The workers in order of preference for a range, each worker's rendezvous score scaled by its
+/// weight in `weights`: weighted rendezvous hashing, where a worker of weight `w` owns a range
+/// that its score `-ln(u) / w` is the least of, `u` its hash as a fraction. A worker whose weight
+/// falls owns a subset of the ranges it owned before, whatever the query, and each range it no
+/// longer owns goes to the worker that came next for that range, as if it were unweighted. With
+/// every weight equal, the order is [`ranked_workers`]'.
+pub(crate) fn weighted_ranked_workers(
+    workers: &[WorkerInfo],
+    path: &str,
+    range: u64,
+    weights: &[f64],
+) -> Vec<usize> {
+    let mut ranked: Vec<(f64, u64, usize)> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let hash = score(&w.id, path, range);
+            // The hash as a fraction in (0, 1].
+            let fraction = (hash as f64 + 1.0) / (u64::MAX as f64 + 1.0);
+            let weight = weights
+                .get(i)
+                .copied()
+                .unwrap_or(1.0)
+                .max(f64::MIN_POSITIVE);
+            (-fraction.ln() / weight, hash, i)
+        })
+        .collect();
+    // The least scaled score first; equal ones, as among equal weights, by the larger hash.
+    ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+    ranked.into_iter().map(|(_, _, i)| i).collect()
 }
 
 /// Rank a whole task by the bytes whose preferred range owner is each worker. The largest
@@ -124,7 +266,7 @@ pub(super) fn by_owned_bytes<'a>(
 
 /// The most rendezvous scores that ranking a single-worker task computes, which bounds what
 /// placement adds to a query small enough for one worker.
-const OWNER_SCORE_BUDGET: usize = 16 << 10;
+pub(super) const OWNER_SCORE_BUDGET: usize = 16 << 10;
 
 /// Splits each file of a scan once into placement ranges, whatever ranges the scan reads it in,
 /// keeping the ranges that some unit of the scan reads part of. A scan as planned reads every
@@ -173,6 +315,7 @@ pub(super) fn split_files<'a>(files: impl IntoIterator<Item = &'a PartitionedFil
                 file: split,
                 range,
                 bytes: bytes.end - bytes.start,
+                columns: Arc::new([]),
             });
         }
     }
@@ -297,6 +440,7 @@ fn divide(split: Split, pieces: u64) -> Vec<Split> {
                 file,
                 range: piece_range(split.range, piece),
                 bytes,
+                columns: Arc::clone(&split.columns),
             }
         })
         .collect()
@@ -325,6 +469,26 @@ mod tests {
 
     use super::*;
     use crate::test::worker;
+
+    #[test]
+    fn work_reads_peers_caches_only_of_stores_they_serve_on_workers_that_cache() {
+        let cached = |id| WorkerInfo {
+            disk_cache_bytes: Some(1 << 30),
+            ..worker(id, 8)
+        };
+        let workers = [cached("a"), cached("b")];
+        let s3 = || ["s3://bucket", "s3://other"].into_iter();
+        assert!(reads_peers(true, &workers, s3()));
+        assert!(!reads_peers(false, &workers, s3()));
+        // Stores that no cache serves, and workers without a disk cache to serve from.
+        assert!(!reads_peers(
+            true,
+            &workers,
+            ["s3://bucket", "gs://bucket"].into_iter()
+        ));
+        assert!(!reads_peers(true, &[cached("a"), worker("b", 8)], s3()));
+        assert!(!reads_peers(true, &workers[..1], s3()));
+    }
 
     #[test]
     fn files_split_into_aligned_ranges_once() {
@@ -380,6 +544,7 @@ mod tests {
         let size = 4 + mib(200) + 1000;
         let file =
             PartitionedFile::new("f".to_string(), size).with_extension(ParquetScanMetadata {
+                dictionaries: None,
                 row_groups,
                 columns: vec![].into(),
             });
@@ -478,6 +643,7 @@ mod tests {
         let unit = |group: i64| {
             let mut unit =
                 PartitionedFile::new("f".to_string(), size).with_extension(ParquetScanMetadata {
+                    dictionaries: None,
                     row_groups: row_groups
                         .iter()
                         .map(|g| ParquetRowGroup {
@@ -543,6 +709,7 @@ mod tests {
             .collect();
         let file =
             PartitionedFile::new("f".to_string(), size).with_extension(ParquetScanMetadata {
+                dictionaries: None,
                 row_groups,
                 columns: vec![].into(),
             });
@@ -573,6 +740,7 @@ mod tests {
         let size = 4 + 8 * 1024 + 100;
         let file =
             PartitionedFile::new("f".to_string(), size).with_extension(ParquetScanMetadata {
+                dictionaries: None,
                 row_groups,
                 columns: vec![].into(),
             });
@@ -617,6 +785,7 @@ mod tests {
                 file: PartitionedFile::new(format!("f{i}"), bytes),
                 range: 0,
                 bytes,
+                columns: Arc::new([]),
             })
             .collect();
         let groups = group_splits(splits, 2);

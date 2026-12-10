@@ -31,9 +31,11 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
+use lakeserve_common_datafusion::statistics::Estimates;
+
+use crate::join_shape::{CollectThresholds, InputSize};
 
 // Bound plan growth: each reduction duplicates a small, filtered scan. This is a
 // single pass over the original tree, never a fixed point over the added joins.
@@ -46,18 +48,22 @@ struct Context<'a> {
     mode: PartitionMode,
     partitioned_groups: Option<usize>,
     options: &'a super::JoinReorderOptions,
+    /// The session's estimates, which every decision of the reduction sizes plans by.
+    estimates: &'a Estimates<'a>,
 }
 
 pub(super) fn propagate(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
     options: &super::JoinReorderOptions,
+    estimates: &Estimates<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut context = Context {
         remaining: MAX_REDUCTIONS,
         mode: PartitionMode::Auto,
         partitioned_groups: None,
         options,
+        estimates,
     };
     visit(plan, config, &mut context)
 }
@@ -98,7 +104,7 @@ fn visit(
         // reduction saves, so a dimension of any size qualifies when its filter
         // keeps few enough rows and the target is large enough to repay its scan.
         let max_rows = config.optimizer.hash_join_single_partition_threshold_rows;
-        let Some(rows) = row_count(source)? else {
+        let Some(rows) = row_count(context.estimates, source)? else {
             continue;
         };
         if rows > max_rows {
@@ -132,15 +138,14 @@ fn visit(
                 alias: format!("__early_join_key_{i}"),
             })
             .collect();
-        let keys = Arc::new(ProjectionExec::try_new(expr, Arc::clone(source))?);
-        let key_stats = StatisticsContext::new().compute(keys.as_ref(), &StatisticsArgs::new())?;
-        // Match JoinSelection's byte-first collection threshold: the benefit
+        let keys: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(expr, Arc::clone(source))?);
+        let key_stats = context.estimates.statistics(&keys)?;
+        // The keys must be a build that join selection collects: the benefit
         // estimate does not account for hash-repartitioning the target scan.
-        let can_collect = match key_stats.total_byte_size.get_value() {
-            Some(&bytes) => bytes < config.optimizer.hash_join_single_partition_threshold,
-            None => rows < max_rows,
-        };
-        if !can_collect {
+        let mut key_size = InputSize::of(keys.as_ref(), &key_stats);
+        key_size.rows = key_size.rows.or(Some(rows));
+        if !key_size.below(&CollectThresholds::of(&config.optimizer)) {
             continue;
         }
         let restriction = Restriction {
@@ -223,6 +228,7 @@ pub fn reduce_join_groups(
     rows: usize,
     scan_rows: usize,
     partitioned_groups: Option<usize>,
+    estimates: &Estimates<'_>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if join.on().is_empty() || *join.join_type() != JoinType::Inner || join.null_aware {
         return Ok(None);
@@ -256,6 +262,7 @@ pub fn reduce_join_groups(
         mode: *join.partition_mode(),
         partitioned_groups,
         options: &super::JoinReorderOptions::default(),
+        estimates,
     };
     let reduced = push(
         Arc::clone(join.right()),
@@ -438,7 +445,14 @@ fn insert(
     context: &mut Context<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if downstream_work <= 0.0
-        || !benefit::worthwhile(&plan, keys, restriction, downstream_work, context.options)?
+        || !benefit::worthwhile(
+            &plan,
+            keys,
+            restriction,
+            downstream_work,
+            context.options,
+            context.estimates,
+        )?
     {
         return Ok(plan);
     }
@@ -446,7 +460,7 @@ fn insert(
     // exchange and the subsequent join-key exchange. Reject an early exchange
     // if its input alone exceeds two exchanges of the estimated groups.
     if let Some(groups) = context.partitioned_groups
-        && row_count(&plan)?.is_none_or(|rows| rows >= groups.saturating_mul(2))
+        && row_count(context.estimates, &plan)?.is_none_or(|rows| rows >= groups.saturating_mul(2))
     {
         return Ok(plan);
     }
@@ -738,9 +752,8 @@ fn volatile(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
     expr.exists(|expr| Ok(expr.is_volatile_node()))
 }
 
-fn row_count(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>> {
-    let stats = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new())?;
-    Ok(stats.num_rows.get_value().copied())
+fn row_count(estimates: &Estimates<'_>, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>> {
+    Ok(estimates.statistics(plan)?.num_rows.get_value().copied())
 }
 
 #[cfg(test)]
@@ -832,7 +845,8 @@ mod tests {
                 &keyed_join(Arc::clone(&fact), PartitionMode::CollectLeft)?,
                 10,
                 100,
-                None
+                None,
+                &Estimates::unregistered(),
             )?
             .is_none()
         );
@@ -845,8 +859,23 @@ mod tests {
             fact.schema(),
         )?);
         let partitioned = keyed_join(Arc::clone(&group), PartitionMode::Partitioned)?;
-        assert!(reduce_join_groups(&partitioned, 10, 100, Some(1_000))?.is_none());
-        let local_groups = some(reduce_join_groups(&partitioned, 10, 100, Some(180_000))?)?;
+        assert!(
+            reduce_join_groups(
+                &partitioned,
+                10,
+                100,
+                Some(1_000),
+                &Estimates::unregistered()
+            )?
+            .is_none()
+        );
+        let local_groups = some(reduce_join_groups(
+            &partitioned,
+            10,
+            100,
+            Some(180_000),
+            &Estimates::unregistered(),
+        )?)?;
         let local = some(local_groups.downcast_ref::<AggregateExec>())?.input();
         let local = some(local.downcast_ref::<HashJoinExec>())?;
         assert_eq!(local.partition_mode(), &PartitionMode::Partitioned);
@@ -885,6 +914,7 @@ mod tests {
             10,
             100,
             Some(180_000),
+            &Estimates::unregistered(),
         )?)?;
         let semi = some(
             some(reduced_narrow.downcast_ref::<AggregateExec>())?
@@ -898,6 +928,7 @@ mod tests {
             10,
             100,
             None,
+            &Estimates::unregistered(),
         )?)?;
         let group = some(reduced.downcast_ref::<AggregateExec>())?;
         let semi = some(group.input().downcast_ref::<HashJoinExec>())?;
@@ -913,7 +944,8 @@ mod tests {
                 &keyed_join(reduced, PartitionMode::CollectLeft)?,
                 10,
                 100,
-                None
+                None,
+                &Estimates::unregistered(),
             )?
             .is_none()
         );
@@ -998,6 +1030,7 @@ mod tests {
             join,
             &ConfigOptions::default(),
             &super::super::JoinReorderOptions::default(),
+            &Estimates::unregistered(),
         )?;
         plan.exists(|node| {
             Ok(node

@@ -14,12 +14,13 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::window::StandardWindowExpr;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, split_conjunction};
-use datafusion::physical_expr_common::physical_expr::is_volatile;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::{
+    ConfigOnlyContext, PhysicalOptimizerContext, PhysicalOptimizerRule,
+};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateOutputMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -27,13 +28,14 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::windows::{
     BoundedWindowAggExec, WindowAggExec, WindowExpr, WindowUDFExpr,
 };
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
+use lakeserve_common_datafusion::input_file::is_volatile;
+use lakeserve_common_datafusion::statistics::Estimates;
 
 use crate::options::LakeserveOptions;
 use crate::window_group_limit::{
@@ -51,12 +53,25 @@ impl PhysicalOptimizerRule for WindowGroupLimit {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if !LakeserveOptions::of(config)?.optimizer.window_group_limit {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !LakeserveOptions::of(context.config_options())?
+            .optimizer
+            .window_group_limit
+        {
             return Ok(plan);
         }
+        // The rows a cut expects come from the estimates of the optimizer run.
+        let estimates = Estimates::of_optimizer(context);
         // A cut that cannot be planned leaves its window as it was.
         plan.transform_down(|node| {
-            Ok(match limited(&node).ok().flatten() {
+            Ok(match limited(&node, &estimates).ok().flatten() {
                 Some(limited) => Transformed::yes(limited),
                 None => Transformed::no(node),
             })
@@ -123,7 +138,10 @@ fn evaluable(
 
 /// `plan` with the cuts below the window it filters, if it is a filter that bounds the ranking
 /// of the window below it.
-fn limited(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+fn limited(
+    plan: &Arc<dyn ExecutionPlan>,
+    estimates: &Estimates<'_>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(filter) = plan.downcast_ref::<FilterExec>() else {
         return Ok(None);
     };
@@ -147,7 +165,7 @@ fn limited(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan
     let Some(bound) = bound_of(filter, &projections, exprs, input) else {
         return Ok(None);
     };
-    let Some(input) = cut_below(input, &bound)? else {
+    let Some(input) = cut_below(input, &bound, estimates)? else {
         return Ok(None);
     };
     // Rebuild from the window up: the cuts keep each partition's order and partitioning, so the
@@ -242,19 +260,18 @@ fn ranking(expr: &Arc<dyn WindowExpr>) -> Option<Ranked> {
 }
 
 /// The column a predicate bounds and the most rows it keeps by a ranking at least 1, if it is
-/// `c <= K`, `c < K`, `K >= c`, `K > c`, `c = 1` or `1 = c` with an integer literal.
+/// `c <= K`, `c < K`, `K >= c`, `K > c`, `c = 1` or `1 = c` with an integer literal, `c` a
+/// column or its cast to an integer type ([`bounded_column`]).
 fn limit_of(predicate: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
     let binary = predicate.downcast_ref::<BinaryExpr>()?;
     let (left, right) = (binary.left(), binary.right());
-    let (column, literal, op) = if let (Some(column), Some(literal)) = (
-        left.downcast_ref::<Column>(),
-        right.downcast_ref::<Literal>(),
-    ) {
+    let (column, literal, op) = if let (Some(column), Some(literal)) =
+        (bounded_column(left), right.downcast_ref::<Literal>())
+    {
         (column, literal, *binary.op())
-    } else if let (Some(literal), Some(column)) = (
-        left.downcast_ref::<Literal>(),
-        right.downcast_ref::<Column>(),
-    ) {
+    } else if let (Some(literal), Some(column)) =
+        (left.downcast_ref::<Literal>(), bounded_column(right))
+    {
         (column, literal, binary.op().swap()?)
     } else {
         return None;
@@ -268,6 +285,21 @@ fn limit_of(predicate: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
         _ => return None,
     };
     Some((column.index(), limit))
+}
+
+/// The column of `expr`, if it is a column or a cast of one to an integer type, as Spark plans
+/// cast a ranking to INT: DataFusion's ranking is an unsigned 64-bit integer, and since
+/// DataFusion 56 the optimizer no longer unwraps such a narrowing cast in a comparison. An
+/// integer cast never wraps: a ranking beyond the type is NULL or an error, never a value a
+/// bound keeps, so `CAST(r AS INT) <= K` keeps the rows of `r <= K`.
+fn bounded_column(expr: &Arc<dyn PhysicalExpr>) -> Option<&Column> {
+    if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        return match cast.cast_type().is_integer() {
+            true => cast.expr().downcast_ref::<Column>(),
+            false => None,
+        };
+    }
+    expr.downcast_ref::<Column>()
 }
 
 /// The value of an integer literal, if it is positive.
@@ -299,11 +331,12 @@ fn column_below(index: usize, projections: &[&ProjectionExec]) -> Option<usize> 
 fn cut_below(
     plan: &Arc<dyn ExecutionPlan>,
     bound: &Bound,
+    estimates: &Estimates<'_>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>()
         && merge.fetch().is_none()
     {
-        return cut_below(merge.input(), bound)?
+        return cut_below(merge.input(), bound, estimates)?
             .map(|input| replace_children(Arc::clone(plan), vec![input]))
             .transpose();
     }
@@ -313,7 +346,7 @@ fn cut_below(
         let Some(below) = bound.below(projection) else {
             return Ok(None);
         };
-        return cut_below(projection.input(), &below)?
+        return cut_below(projection.input(), &below, estimates)?
             .map(|input| replace_children(Arc::clone(plan), vec![input]))
             .transpose();
     }
@@ -329,12 +362,17 @@ fn cut_below(
     }
     let input = match exchange_input(input) {
         Some(exchanged) if !exchanged.is::<WindowGroupLimitExec>() => {
-            let partial = cut(Arc::clone(exchanged), bound, Placement::BelowExchange)?;
+            let partial = cut(
+                Arc::clone(exchanged),
+                bound,
+                Placement::BelowExchange,
+                estimates,
+            )?;
             replace_children(Arc::clone(input), vec![partial])?
         }
         _ => Arc::clone(input),
     };
-    let input = cut(input, bound, Placement::BelowSort)?;
+    let input = cut(input, bound, Placement::BelowSort, estimates)?;
     replace_children(Arc::clone(plan), vec![input]).map(Some)
 }
 
@@ -385,12 +423,11 @@ fn cut(
     input: Arc<dyn ExecutionPlan>,
     bound: &Bound,
     placement: Placement,
+    estimates: &Estimates<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    // The rows each stream is expected to see, if the input's statistics tell.
-    let rows = StatisticsContext::new()
-        .compute(input.as_ref(), &StatisticsArgs::new())
-        .ok()
-        .and_then(|statistics| statistics.num_rows.get_value().copied())
+    // The rows each stream is expected to see, if the input's estimates tell.
+    let rows = estimates
+        .rows(&input)
         .map(|rows| rows / input.output_partitioning().partition_count().max(1));
     Ok(Arc::new(WindowGroupLimitExec::try_new(
         input,
@@ -431,7 +468,7 @@ mod tests {
     };
     use datafusion::logical_expr::expr::WindowFunction;
     use datafusion::logical_expr::{
-        Expr, ExprFunctionExt, SortExpr, WindowFunctionDefinition, col, lit,
+        Expr, ExprFunctionExt, SortExpr, WindowFunctionDefinition, cast, col, lit,
     };
     use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
     use datafusion::physical_plan::{collect, displayable};
@@ -770,6 +807,19 @@ mod tests {
             )
             .await;
         assert!(plan.contains("limit=10"), "{plan}");
+        // A bound on the ranking cast to INT, as a Spark plan has it.
+        let function = over(rank(), &["k1", "k2"], order());
+        let plan = sessions
+            .check(
+                |t| {
+                    let bound = cast(r(), DataType::Int32).lt_eq(lit(3i32));
+                    ranked(t, function.clone(), bound, &[])
+                },
+                true,
+            )
+            .await;
+        assert!(plan.contains("CAST(r@"), "{plan}");
+        assert!(plan.contains("limit=3, ranked=rows"), "{plan}");
     }
 
     #[test]
@@ -957,15 +1007,15 @@ mod tests {
             .check(|t| ranked(t, rn.clone(), r().lt_eq(lit(2u64)), &[]), false)
             .await;
         assert!(plan.contains("PartitionedTopKExec"), "{plan}");
-        // It leaves DENSE_RANK, which this rule cuts.
+        // Since DataFusion 56 it takes DENSE_RANK too.
         let dense = over(dense_rank(), &["k1"], o);
         let plan = sessions
             .check(
                 |t| ranked(t, dense.clone(), r().lt_eq(lit(2u64)), &[]),
-                true,
+                false,
             )
             .await;
-        assert!(!plan.contains("PartitionedTopKExec"), "{plan}");
+        assert!(plan.contains("PartitionedTopKExec"), "{plan}");
     }
 
     #[tokio::test]

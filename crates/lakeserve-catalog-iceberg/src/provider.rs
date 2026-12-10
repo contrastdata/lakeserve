@@ -14,8 +14,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use datafusion::arrow::datatypes::{DataType, Field};
 use lakeserve_catalog::credentials::CatalogCredentials;
 use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::lakehouse::{
@@ -35,7 +37,7 @@ use lakeserve_common_datafusion::catalog::managed::METADATA_LOCATION_KEY;
 use lakeserve_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
     DatabaseStatus, IcebergRestTableSessionRef, ScanAuthority, TableAccessSessionRef,
-    TableColumnStatus, TableKind, TableStatus,
+    TableColumnStatus, TableKind, TableStatus, VendedStorageCredentials,
 };
 use lakeserve_iceberg::operations::commit_retry::CommitRetryPolicy;
 use lakeserve_iceberg::utils::partition_transform::{
@@ -43,13 +45,14 @@ use lakeserve_iceberg::utils::partition_transform::{
     partition_field_name,
 };
 use lakeserve_iceberg::{
-    FormatVersion, Literal, NestedField, arrow_type_to_iceberg, iceberg_type_to_arrow,
+    FormatVersion, Literal, NestedField, Type, arrow_field_to_iceberg, iceberg_type_to_arrow,
 };
 use percent_encoding::percent_decode_str;
 use tokio::sync::OnceCell;
 
 mod lifecycle;
 mod schema_guard;
+mod vended;
 
 use self::lifecycle::create_table_request;
 pub(crate) use self::lifecycle::{planned_table_status, table_definition};
@@ -122,11 +125,18 @@ impl CatalogConfig<'_> {
             .map(|value| value.trim_end_matches('/').to_string())
     }
 
-    fn prefix(&self) -> Option<&str> {
+    /// The path prefix, decoded since the client encodes it and a server may hand it out
+    /// encoded already, as S3 Tables and Nessie do.
+    fn prefix(&self) -> Option<String> {
         self.properties
             .get(REST_CATALOG_PROP_PREFIX)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
+            .map(|value| {
+                percent_decode_str(value)
+                    .decode_utf8()
+                    .map_or_else(|_| value.to_string(), Cow::into_owned)
+            })
     }
 
     fn namespace_separator(&self) -> CatalogResult<String> {
@@ -172,6 +182,10 @@ pub struct IcebergRestCatalogOptions {
     /// Where tables of a namespace without a location are created (see
     /// [`IcebergRestCatalogProvider::default_table_location`]).
     pub warehouse_location: Option<String>,
+    /// Whether requests ask for gzip-compressed answers.
+    pub gzip: bool,
+    /// Whether reads of tables' data use the storage credentials the catalog vends.
+    pub vended_credentials: bool,
 }
 
 /// A catalog base URL with what each request needs to authenticate.
@@ -181,6 +195,10 @@ struct Endpoint {
     credentials: Arc<dyn CatalogCredentials>,
     http_client: reqwest::Client,
     signer: Option<Arc<dyn RequestSigner>>,
+    /// Set once the catalog answered a matching weak ETag in full, as one that compares
+    /// `If-None-Match` exactly does behind a proxy that compresses (and so weakens the ETags of)
+    /// its answers: `If-None-Match` then drops the `W/`.
+    strong_etags: Arc<AtomicBool>,
 }
 
 impl Endpoint {
@@ -233,6 +251,10 @@ pub struct IcebergRestCatalogProvider {
     signer: Option<Arc<dyn RequestSigner>>,
     table_states: TableStates,
     table_statuses: TableStatuses,
+    strong_etags: Arc<AtomicBool>,
+    /// Set once the catalog was seen to vend storage credentials that `vended_credentials` leaves
+    /// unused, which is logged once.
+    unused_vended_credentials_logged: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -251,8 +273,13 @@ impl IcebergRestCatalogProvider {
         let http_client = rest_http_client(
             REST_CONNECT_TIMEOUT,
             REST_REQUEST_TIMEOUT.max(options.table_state.request_timeout),
+            options.gzip,
         )?;
-        let write_http_client = rest_http_client(REST_CONNECT_TIMEOUT, REST_WRITE_REQUEST_TIMEOUT)?;
+        let write_http_client = rest_http_client(
+            REST_CONNECT_TIMEOUT,
+            REST_WRITE_REQUEST_TIMEOUT,
+            options.gzip,
+        )?;
         let table_states = TableStates::new(options.table_state)
             .with_refresh_files(options.metadata_files.clone());
         let table_statuses = TableStatuses::new(options.table_state.max_tables);
@@ -265,7 +292,19 @@ impl IcebergRestCatalogProvider {
             signer,
             table_states,
             table_statuses,
+            strong_etags: Arc::default(),
+            unused_vended_credentials_logged: AtomicBool::new(false),
         })
+    }
+
+    /// Whether the catalog keeps its tables' files to itself, as S3 Tables does, so that dropping
+    /// a table always deletes them.
+    fn manages_table_files(&self) -> bool {
+        self.options
+            .sigv4
+            .as_ref()
+            .and_then(|sigv4| sigv4.service.as_deref())
+            == Some("s3tables")
     }
 
     /// The endpoint of `config`, which builds a client with the current credential per request.
@@ -280,6 +319,7 @@ impl IcebergRestCatalogProvider {
             credentials: Arc::clone(&self.options.credentials),
             http_client: self.http_client.clone(),
             signer: self.signer.clone(),
+            strong_etags: Arc::clone(&self.strong_etags),
         })
     }
 
@@ -494,7 +534,7 @@ impl IcebergRestCatalogProvider {
             return Ok(result);
         }
         let endpoint = Arc::new(self.endpoint(catalog_config)?);
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let request = key.clone();
         let display = format!(
             "{}.{}",
@@ -615,6 +655,7 @@ impl IcebergRestCatalogProvider {
         table: &str,
         catalog_config: &CatalogConfig<'_>,
         result: &crate::r#gen::LoadTableResult,
+        use_vended_credentials: bool,
     ) -> CatalogResult<IcebergRestTableSessionRef> {
         let config = result.config.as_ref();
         let credentials = result.storage_credentials.as_deref();
@@ -628,6 +669,11 @@ impl IcebergRestCatalogProvider {
             remote_signing_enabled,
             result,
         );
+        let display = format!(
+            "{}.{}",
+            quote_namespace_if_needed(database),
+            quote_name_if_needed(table)
+        );
         Ok(IcebergRestTableSessionRef {
             fingerprint,
             scan_planning_mode,
@@ -635,6 +681,11 @@ impl IcebergRestCatalogProvider {
                 .map(|credentials| credentials.len())
                 .unwrap_or(0),
             remote_signing_enabled,
+            vended_credentials: VendedStorageCredentials::new(
+                use_vended_credentials
+                    .then(|| vended::vended_credentials(result, &display))
+                    .flatten(),
+            ),
         })
     }
 
@@ -1028,13 +1079,15 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         TableCreationDefaults {
             format: Some("iceberg".to_string()),
             assigns_location: true,
+            properties: vec![],
         }
     }
 
     /// Lakeserve deletes a purged table's files itself, as Spark does with an Iceberg catalog,
     /// since a REST catalog need not delete them (AWS Glue rejects `purgeRequested`).
+    /// S3 Tables manages its tables' files and only drops a table with them.
     fn purges_dropped_tables(&self) -> bool {
-        false
+        self.manages_table_files()
     }
 
     async fn plan_lakehouse_create(
@@ -1110,7 +1163,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             namespace: Box::new(database.clone().into()),
             properties: if props.is_empty() { None } else { Some(props) },
         };
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
 
         let result = self
             .with_write_auth_retry(|client| {
@@ -1154,7 +1207,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
     async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
         let catalog_config = self.resolved_catalog_config().await?;
         let namespace = catalog_config.namespace_string(database)?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
 
         let result = self
             .with_auth_retry(|client| {
@@ -1205,7 +1258,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let parent = prefix
             .map(|namespace| catalog_config.namespace_string(namespace))
             .transpose()?;
-        let request_prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let request_prefix = catalog_config.prefix();
 
         let namespaces = self
             .list_all_pages("namespaces", |client, page_token| {
@@ -1240,7 +1293,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let catalog_config = self.resolved_catalog_config().await?;
 
         let DropDatabaseOptions { if_exists, cascade } = options;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let ns_string = catalog_config.namespace_string(database)?;
         let drop_namespace = || async {
             match self
@@ -1398,7 +1451,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 metadata_location: metadata_location.to_string(),
                 overwrite: Some(false),
             };
-            let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+            let prefix = catalog_config.prefix();
             let namespace = catalog_config.namespace_string(database)?;
             let result = self
                 .with_write_auth_retry(|client| {
@@ -1461,7 +1514,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
         let catalog_config = self.resolved_catalog_config().await?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
 
         let tables = self
@@ -1515,7 +1568,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             if_exists,
             purge: _,
         } = options;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let purge = self.manages_table_files();
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let table_name = table.to_string();
         match self
@@ -1525,7 +1579,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 let table_name = table_name.clone();
                 async move {
                     client
-                        .drop_table(prefix, namespace, table_name, Some(false))
+                        .drop_table(prefix, namespace, table_name, Some(purge))
                         .await
                 }
             })
@@ -1549,7 +1603,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         destination_table: &str,
     ) -> CatalogResult<()> {
         let config = self.resolved_catalog_config().await?;
-        let prefix = config.prefix().map(ToOwned::to_owned);
+        let prefix = config.prefix();
         let body = crate::r#gen::RenameTableRequest {
             source: Box::new(crate::r#gen::TableIdentifier {
                 name: table.into(),
@@ -1653,6 +1707,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             .map(serde_json::to_value)
                             .collect::<Result<_, _>>()
                             .map_err(|error| CatalogError::External(error.to_string()))?,
+                        expected_local_metadata_location: None,
                         payload: None,
                     },
                 )
@@ -1695,6 +1750,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             requirements,
             updates,
             payload,
+            ..
         } = request;
         if !format.eq_ignore_ascii_case("iceberg") {
             return Err(CatalogError::NotSupported(format!(
@@ -1733,7 +1789,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         };
         self.validate_glue_commit(database, table, &mut request)
             .await?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let table_name = table.to_string();
         let response = self
             .with_write_auth_retry(|client| {
@@ -1858,7 +1914,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             purpose: _,
         } = request;
         let catalog_config = self.resolved_catalog_config().await?;
-        let result = self
+        let mut result = self
             .load_table_result(
                 database,
                 table,
@@ -1866,10 +1922,47 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 TableLoad::Read,
             )
             .await?;
-        // TODO: Convert preserved REST table-session credentials into operation-scoped
-        // FileIO/object-store access instead of only fingerprinting the session.
-        let rest_session =
-            Self::rest_table_session_ref(&self.name, database, table, catalog_config, &result)?;
+        // Held state may be revalidated by 304s long after the catalog sent its credentials:
+        // credentials about to expire are replaced by loading the table again, in full.
+        let key = TableKey {
+            namespace: catalog_config.namespace_string(database)?,
+            table: table.to_string(),
+            data_access: Some(REST_ACCESS_DELEGATION_VENDED_CREDENTIALS.to_string()),
+        };
+        if self.options.vended_credentials
+            && vended::needs_fresh_credentials(&result, self.table_states.loaded_at(&key, &result))
+        {
+            self.table_states.invalidate(&key);
+            result = self
+                .load_table_result(
+                    database,
+                    table,
+                    Some(REST_ACCESS_DELEGATION_VENDED_CREDENTIALS),
+                    TableLoad::Read,
+                )
+                .await?;
+        }
+        // The session carries the vended credentials, which reads of the table's data use (see
+        // `lakeserve_iceberg`'s `build_iceberg_scan`).
+        let rest_session = Self::rest_table_session_ref(
+            &self.name,
+            database,
+            table,
+            catalog_config,
+            &result,
+            self.options.vended_credentials,
+        )?;
+        if !self.options.vended_credentials
+            && rest_session.storage_credential_count > 0
+            && !self
+                .unused_vended_credentials_logged
+                .swap(true, Ordering::Relaxed)
+        {
+            log::warn!(
+                "Iceberg REST catalog {} vends storage credentials, which Lakeserve leaves unused and reads its tables with the server's own; set the catalog's vended_credentials = true to read with them",
+                self.name
+            );
+        }
         if rest_session.scan_planning_mode.as_deref() == Some("server") {
             context.scan = ScanAuthority::IcebergRestServerSide;
         } else {
@@ -1941,11 +2034,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 nullable,
                 comment,
             } = col;
-            let field_type = arrow_type_to_iceberg(data_type).map_err(|e| {
-                CatalogError::External(format!(
-                    "Failed to convert Arrow type to Iceberg type for column '{name}': {e}"
-                ))
-            })?;
+            let field_type = column_type(name, data_type, *nullable)?;
             // Use a placeholder field id of 0; after all fields are collected,
             // `SchemaEvolver::assign_schema_field_ids` assigns unique IDs
             // including for nested struct/list/map children.
@@ -2019,7 +2108,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             properties: props,
         };
 
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let result = self
             .with_write_auth_retry(|client| {
@@ -2050,7 +2139,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         if !catalog_config.supports_view_endpoint(V1_LOAD_VIEW) {
             return Err(not_found());
         }
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let view_name = view.to_string();
         let result = self
@@ -2084,7 +2173,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         if !catalog_config.supports_view_endpoint(V1_LIST_VIEWS) {
             return Ok(Vec::new());
         }
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
 
         let views = self
@@ -2149,7 +2238,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 ))
             };
         }
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let view_name = view.to_string();
         match self
@@ -2203,8 +2292,12 @@ impl ListingPage for crate::r#gen::ListTablesResponse {
 fn rest_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
+    gzip: bool,
 ) -> CatalogResult<reqwest::Client> {
     reqwest::Client::builder()
+        // `loadTable` answers carry the whole table metadata, which grows with every snapshot
+        // and compresses well.
+        .gzip(gzip)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
@@ -2287,9 +2380,21 @@ fn requested_iceberg_format_version(
 /// Ensures all fields (top-level and nested) receive sequential, unique field
 /// IDs starting at 1 via `SchemaEvolver::assign_schema_field_ids`. This is
 /// required because Iceberg uses field IDs for schema indexing and column
-/// identity, and nested children produced by `arrow_type_to_iceberg` would
+/// identity, and nested children produced by `arrow_field_to_iceberg` would
 /// otherwise default to id 0 since the source `CreateTableColumnOptions` carry
 /// no Iceberg field-id metadata.
+/// The Iceberg type of a column of `data_type`, converted as the Arrow field it is: the storage
+/// struct of a variant is Iceberg's `variant`, not a struct.
+fn column_type(name: &str, data_type: &DataType, nullable: bool) -> CatalogResult<Type> {
+    let field =
+        arrow_field_to_iceberg(&Field::new(name, data_type.clone(), nullable)).map_err(|e| {
+            CatalogError::External(format!(
+                "Failed to convert Arrow type to Iceberg type for column '{name}': {e}"
+            ))
+        })?;
+    Ok(*field.field_type)
+}
+
 fn columns_to_nested_fields(
     columns: &[CreateTableColumnOptions],
     format_version: FormatVersion,
@@ -2306,11 +2411,7 @@ fn columns_to_nested_fields(
             identity: _,
         } = col;
 
-        let field_type = arrow_type_to_iceberg(data_type).map_err(|e| {
-            CatalogError::External(format!(
-                "Failed to convert Arrow type to Iceberg type for column '{name}': {e}"
-            ))
-        })?;
+        let field_type = column_type(name, data_type, *nullable)?;
 
         // `default` is not supported until Iceberg V3.
         let default_literal = if let Some(default) = default {
@@ -2575,11 +2676,15 @@ async fn fetch_table(
     display: String,
     metadata_files: Option<Arc<TableMetadataFiles>>,
 ) -> Result<Fetched, FetchError> {
+    let sent = etag.map(|etag| match etag.strip_prefix("W/") {
+        Some(strong) if endpoint.strong_etags.load(Ordering::Relaxed) => strong.to_string(),
+        _ => etag,
+    });
     let response = endpoint
         .with_auth_retry(|client| {
             let prefix = prefix.clone();
             let key = key.clone();
-            let etag = etag.clone();
+            let etag = sent.clone();
             async move {
                 // Branch and tag snapshots are enough here; time travel and the metadata
                 // tables read the metadata file, which lists every snapshot.
@@ -2604,6 +2709,15 @@ async fn fetch_table(
                 .get(reqwest::header::ETAG)
                 .and_then(|value| value.to_str().ok())
                 .map(ToOwned::to_owned);
+            if let Some(sent) = sent
+                && sent.starts_with("W/")
+                && etag.as_deref() == Some(sent.as_str())
+                && !endpoint.strong_etags.swap(true, Ordering::Relaxed)
+            {
+                log::info!(
+                    "{display}: the catalog ignores matching weak ETags; sending them strong"
+                );
+            }
             let mut result = response.inner;
             if let Some(files) = metadata_files {
                 files.apply_to_result(&mut result).await;

@@ -18,7 +18,9 @@ use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use futures::Stream;
-use lakeserve_common_datafusion::history::{CardinalityHistory, observe};
+use lakeserve_common_datafusion::history::{CardinalityHistory, observe, observe_in};
+
+use crate::reports::GatheredKeys;
 
 /// `stream`, the output of `plan`, keeping what `plan`'s scans and joins output once it ends,
 /// fails or is dropped, if the session keeps a history.
@@ -58,7 +60,12 @@ impl ObservedStream {
         // What the history keeps is the server's, not the query's that ends.
         let history = &self.history;
         lakeserve_memory::detached(|| {
-            let mut observations = observe(&plan);
+            // The operators over the stages that workers ran are keyed by what the stages are.
+            let gathered = GatheredKeys::of(&plan);
+            let mut observations = match gathered.is_empty() {
+                true => observe(&plan),
+                false => observe_in(&plan, &gathered),
+            };
             if !ended {
                 for observation in &mut observations {
                     observation.exact = false;

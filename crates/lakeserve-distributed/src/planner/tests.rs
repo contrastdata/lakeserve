@@ -20,13 +20,14 @@ use datafusion::physical_plan::joins::{CrossJoinExec, PartitionMode};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
+use lakeserve_common_datafusion::scan::StatisticsForBounds;
 use lakeserve_execution::row_fetch::RowFetchExec;
 use lakeserve_mesh::{Coordinator, Secret};
 use tokio::runtime::Handle;
 
 use super::*;
 use crate::options::OptionChanges;
-use crate::test::{files, hash_join, parquet_scan_of, scan_with_row_identity, worker};
+use crate::test::{fetched_schema, files, hash_join, parquet_scan_of, scan_with_row_id, worker};
 
 /// A build every worker of a stage runs whole must return the same rows on each (U1): one
 /// that keeps the first rows it reads, or computes a volatile expression, would not, and its
@@ -295,6 +296,47 @@ async fn scans_left_on_the_coordinator_lose_dynamic_filters_nothing_produces() {
 }
 
 #[tokio::test]
+async fn a_placement_that_strips_a_scan_s_dynamic_filter_counts_the_scan() {
+    let (workers, options) = (
+        [worker("a", 4), worker("b", 4)],
+        DistributedOptions::default(),
+    );
+    let mut planner = planner(&workers, &options).await;
+    let estimates = Estimates::unregistered();
+    let orphan = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::new(Column::new("a", 0))],
+        lit(true),
+    ));
+    // Nothing in the stage of the scan produces its filter: the scan reads its files whole.
+    let filtered = parquet_scan_of(files(&["t.parquet", "u.parquet"]), Some(orphan));
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::clone(&filtered)));
+    let placed = planner
+        .cut_checked(Arc::clone(&plan), &ConfigOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stripped_dynamic_filters(&plan, &placed).unwrap(), 1);
+    let (config, _) = parquet_scan(&filtered).unwrap();
+    let scanned = qualify::scan_bytes_of(config);
+    assert!(scanned > 0);
+    assert_eq!(
+        unfiltered_scan_bytes(&plan, &placed, &estimates).unwrap(),
+        scanned
+    );
+    // A scan without a dynamic filter loses none.
+    let unfiltered: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(
+        parquet_scan_of(files(&["t.parquet"]), None),
+    ));
+    let placed = planner
+        .cut_checked(Arc::clone(&unfiltered), &ConfigOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unfiltered_scan_bytes(&unfiltered, &placed, &estimates).unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn workers_fetch_the_rows_of_the_top_n_of_their_splits() {
     let (workers, options) = (
         [worker("a", 4), worker("b", 4)],
@@ -303,12 +345,20 @@ async fn workers_fetch_the_rows_of_the_top_n_of_their_splits() {
     let mut planner = planner(&workers, &options).await;
     let ordering =
         LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))]).unwrap();
-    let top = SortExec::new(ordering.clone(), scan_with_row_identity("a"))
+    let top = SortExec::new(ordering.clone(), scan_with_row_id("a"))
         .with_fetch(Some(10))
         .with_preserve_partitioning(true);
     let top = SortPreservingMergeExec::new(ordering.clone(), Arc::new(top)).with_fetch(Some(10));
     let fetch: Arc<dyn ExecutionPlan> = Arc::new(
-        RowFetchExec::try_new(Arc::new(top), scan_with_row_identity("b"), vec![0]).unwrap(),
+        RowFetchExec::try_new(
+            Arc::new(top),
+            scan_with_row_id("b"),
+            1,
+            24,
+            vec![(1, 0)],
+            fetched_schema(),
+        )
+        .unwrap(),
     );
     let stage_of = |plan: &Arc<dyn ExecutionPlan>| {
         let gather = plan.downcast_ref::<GatherExec>().unwrap();
@@ -321,6 +371,22 @@ async fn workers_fetch_the_rows_of_the_top_n_of_their_splits() {
         Arc::new(merge.with_fetch(Some(rows)))
     };
     let placed = planner.cut(merge(10)).unwrap().data;
+    assert_eq!(stage_of(placed.children()[0]), "RowFetchExec");
+
+    // So does each worker over the fetches of the rows of two scans, one over the other.
+    let stacked: Arc<dyn ExecutionPlan> = Arc::new(
+        RowFetchExec::try_new(
+            Arc::clone(&fetch),
+            scan_with_row_id("b"),
+            1,
+            24,
+            vec![(1, 0)],
+            fetched_schema(),
+        )
+        .unwrap(),
+    );
+    let merged = SortPreservingMergeExec::new(ordering.clone(), stacked).with_fetch(Some(10));
+    let placed = planner.cut(Arc::new(merged)).unwrap().data;
     assert_eq!(stage_of(placed.children()[0]), "RowFetchExec");
 
     // A gather of more rows, or of every row, would return rows of each worker's top-N
@@ -500,16 +566,14 @@ async fn workers_read_whole_bucket_groups_of_every_scan_of_a_join() {
     let Some(StagePlan::Leaf { plan, partitioned }) = planner.stage_plan(&join).unwrap() else {
         panic!("a join of bucket groups is a leaf stage");
     };
-    let assignments = planner.place_leaf(&partitioned);
+    let assignments = planner.place_leaf(&partitioned, false);
     assert!(assignments.len() > 1, "the groups spread over the workers");
     let mut placed = vec![0; 8];
     for assignment in assignments {
         let groups = assignment.groups.clone().unwrap();
         let task = planner.with_splits(plan, &partitioned, assignment).unwrap();
         // The worker's plan still reads groups that line up, as distribution needs.
-        SanityCheckPlan::new()
-            .optimize(Arc::clone(&task), &ConfigOptions::default())
-            .unwrap();
+        check_plan_tree_sanity(&task, &ConfigOptions::default().optimizer).unwrap();
         let [left_groups, right_groups] = scan_groups(&task).try_into().unwrap();
         for (scan, original) in [(left_groups, &left), (right_groups, &right)] {
             assert_eq!(scan.len(), 8);
@@ -936,7 +1000,108 @@ async fn an_inner_join_splits_its_larger_side_between_the_workers() {
     };
     let split: Vec<usize> = partitioned.iter().map(|scan| scan.node).collect();
     assert_eq!(split, [fact_id]);
-    assert!(planner.place_leaf(partitioned).len() > 1);
+    assert!(planner.place_leaf(partitioned, false).len() > 1);
+}
+
+/// A scan of an `a` column over `count` files of `bytes` each, one group.
+fn files_of(table: &str, count: usize, bytes: u64) -> Arc<dyn ExecutionPlan> {
+    let files = (0..count)
+        .map(|file| PartitionedFile::new(format!("{table}/{file}.parquet"), bytes))
+        .collect();
+    parquet_scan_of(files, None)
+}
+
+/// Records the owner of each range of `scan` as a reader of it, as a fanned-out stage of another
+/// query leaves it.
+fn read_by_owners(planner: &StagePlanner<'_>, scan: &Arc<dyn ExecutionPlan>) {
+    let config = parquet_scan(scan).unwrap().0;
+    let columns = qualify::read_column_names(config);
+    for split in split::reading(split::split_files(qualify::scan_files(config)), &columns) {
+        let location = split.file.object_meta.location.as_ref();
+        let owner = split::ranked_workers(planner.workers, location, split.range)[0];
+        planner
+            .query
+            .cluster
+            .locality()
+            .record(&planner.workers[owner].id, &split::reads([&split])[..]);
+    }
+}
+
+/// A query small enough for one worker runs whole on one unless spreading it over the owners of
+/// its ranges is estimated to cost less: on idle workers, when the owners hold its ranges.
+#[tokio::test]
+async fn a_small_query_spreads_over_the_owners_that_hold_its_ranges() {
+    let workers = [
+        worker("a", 4),
+        worker("b", 4),
+        worker("c", 4),
+        worker("d", 4),
+    ];
+    let options = DistributedOptions::default();
+    // 96 MiB over 12 files: within `single_worker_threshold`, its ranges over every worker.
+    let scan = files_of("t", 12, 8 << 20);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::clone(&scan)));
+    let mut placer = planner(&workers, &options).await;
+    // No worker is known to hold its ranges: it runs whole.
+    assert!(placer.single_worker_plan(&plan).unwrap().is_some());
+    // Once each range's owner read it, it is read there.
+    read_by_owners(&placer, &scan);
+    assert!(placer.single_worker_plan(&plan).unwrap().is_none());
+    // A stage small enough for one worker within a query is placed alike.
+    let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
+        panic!("a scan is a leaf stage");
+    };
+    assert!(placer.place_leaf(&partitioned, false).len() > 1);
+    // Without `spread_by_cost` it runs whole on the worker owning the most of it.
+    let whole = DistributedOptions {
+        spread_by_cost: false,
+        ..Default::default()
+    };
+    let placer = planner(&workers, &whole).await;
+    read_by_owners(&placer, &scan);
+    assert!(placer.single_worker_plan(&plan).unwrap().is_some());
+    assert_eq!(placer.place_leaf(&partitioned, false).len(), 1);
+}
+
+/// Classifying a plan, which happens several times before it is planned, only predicts where its
+/// small work runs: the choice that the next weighing continues from is recorded once, when the
+/// work is placed.
+#[tokio::test]
+async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does() {
+    let workers = [
+        worker("a", 4),
+        worker("b", 4),
+        worker("c", 4),
+        worker("d", 4),
+    ];
+    let options = DistributedOptions::default();
+    let scan = files_of("t", 12, 8 << 20);
+    let placer = planner(&workers, &options).await;
+    read_by_owners(&placer, &scan);
+    let config = parquet_scan(&scan).unwrap().0;
+    let columns = qualify::read_column_names(config);
+    let splits = split::reading(split::split_files(qualify::scan_files(config)), &columns);
+    let cluster = &placer.query.cluster;
+    let key = work_key(&splits.iter().collect::<Vec<_>>());
+    let weigh = |weighing| {
+        whole_or_spread(
+            cluster,
+            splits.iter(),
+            96 << 20,
+            1,
+            &workers,
+            &options,
+            weighing,
+            false,
+        )
+        .0
+    };
+    for _ in 0..3 {
+        assert!(weigh(Weighing::Predict).is_none(), "spread over the owners");
+    }
+    assert!(cluster.previous_choice(key).is_none());
+    assert!(weigh(Weighing::Place).is_none());
+    assert!(cluster.previous_choice(key).is_some());
 }
 
 /// A join that keeps its build side's rows has no other placement in a stage than splitting its

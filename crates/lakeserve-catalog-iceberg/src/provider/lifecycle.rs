@@ -141,7 +141,7 @@ impl IcebergRestCatalogProvider {
     ) -> CatalogResult<r#gen::LoadTableResult> {
         self.validate_glue_schema(&request.schema)?;
         let catalog_config = self.resolved_catalog_config().await?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         self.with_write_auth_retry(|client| {
             let prefix = prefix.clone();
@@ -217,7 +217,7 @@ impl IcebergRestCatalogProvider {
         updates: Vec<r#gen::TableUpdate>,
     ) -> CatalogResult<Result<r#gen::CommitTableResponse, CommitError>> {
         let catalog_config = self.resolved_catalog_config().await?;
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let prefix = catalog_config.prefix();
         let namespace = catalog_config.namespace_string(database)?;
         let mut request = r#gen::CommitTableRequest {
             identifier: Some(Box::new(r#gen::TableIdentifier {
@@ -310,7 +310,7 @@ pub(super) fn create_table_request(
         schema: Box::new(r#gen::Schema::try_from(schema)?),
         partition_spec,
         write_order,
-        stage_create: None,
+        stage_create: Some(false),
         properties: if props.is_empty() { None } else { Some(props) },
     })
 }

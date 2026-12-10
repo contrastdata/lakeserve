@@ -8,8 +8,12 @@
 //!
 //! Reservations are what operators ask for; what a query holds is counted at the allocator, in
 //! its [`QueryMemory`], which its task context carries. Past the server's hard limit the governor
-//! cancels the query that holds the most, [`ServerMemoryPool::cancel_largest`]; its pool refuses
-//! all growth from then on and its stream fails.
+//! cancels the query that holds the most beyond its grant, [`ServerMemoryPool::cancel_largest`];
+//! its pool refuses all growth from then on and its stream fails.
+//!
+//! A query admitted on memory holds a [`Grant`] in its pool: the server's pool charges it what it
+//! was granted until it held that, or what it holds, and reports how much it held at most
+//! once it ends (see [`grants`]).
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -23,14 +27,16 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SessionStateBuilder, TaskContext};
-use lakeserve_common_datafusion::session::policy::QueryPolicy;
-use lakeserve_memory::{MemoryExceeded, QueryMemory};
+use lakeserve_common_datafusion::session::policy::{Grant, QueryPolicy};
+use lakeserve_memory::{MemoryExceeded, QueryMemory, Work};
 use log::{info, warn};
 
+pub mod grants;
 mod optional;
 mod spill_share;
 mod stream;
 
+pub use grants::Ended;
 pub use optional::optional_query_pool;
 pub use spill_share::SpillSharePool;
 pub use stream::{
@@ -126,6 +132,8 @@ pub struct ServerMemoryPool {
     last_cancelled: Mutex<Option<Instant>>,
     /// When a refusal was last logged.
     reported: Mutex<Option<Instant>>,
+    /// The grants that queries' pools hold, and those that ended.
+    grants: Mutex<grants::Book>,
 }
 
 impl std::fmt::Debug for ServerMemoryPool {
@@ -159,13 +167,18 @@ impl ServerMemoryPool {
             reclaim_waits: AtomicU64::new(0),
             last_cancelled: Mutex::new(None),
             reported: Mutex::new(None),
+            grants: Mutex::default(),
         }
     }
 
-    /// Cancels the heavy query that holds the most beyond the floor every query may hold, what
-    /// it allocated or what it reserved; returns what the cancelled query held. While a query
-    /// the server cancelled still runs, freeing what it held, no other is cancelled for
-    /// [`CANCEL_GRACE`].
+    /// Cancels the heavy query that holds the most beyond what it may hold, what it allocated or
+    /// what it reserved; returns what the cancelled query held. A query may hold the floor every
+    /// query may hold, or its grant if more: a query that holds what it was admitted with kept
+    /// its promise, and the one furthest beyond its own is the one whose need was misjudged. A
+    /// grant is in bytes as the allocator counts them, as what a query holds is. If every heavy
+    /// query holds within its grant, the one furthest beyond the floor is cancelled: past the
+    /// hard limit, one must be. While a query the server cancelled still runs, freeing what it
+    /// held, no other is cancelled for [`CANCEL_GRACE`].
     ///
     /// Light queries are never chosen: they hold little and end soon.
     pub fn cancel_largest(&self) -> Option<usize> {
@@ -184,13 +197,26 @@ impl ServerMemoryPool {
         if unwinding && last.is_some_and(|at| at.elapsed() < CANCEL_GRACE) {
             return None;
         }
-        let largest = queries
+        let heavy: Vec<&Arc<QueryMemoryPool>> = queries
             .iter()
             .filter(|query| query.heavy.load(Ordering::Relaxed) && !query.memory.is_cancelled())
-            .map(|query| (query.held().saturating_sub(self.query_floor), query))
-            .filter(|(beyond, _)| *beyond > 0)
-            .max_by_key(|(beyond, _)| *beyond)
-            .map(|(_, query)| query)?;
+            .collect();
+        // The heavy query furthest beyond the floor, or beyond its grant if more and `granted`.
+        let furthest_beyond = |granted: bool| {
+            heavy
+                .iter()
+                .map(|query| {
+                    let grant = query.grant.filter(|_| granted);
+                    let may_hold = self
+                        .query_floor
+                        .max(grant.map_or(0, |grant| grant.bytes as usize));
+                    (query.held().saturating_sub(may_hold), *query)
+                })
+                .filter(|(beyond, _)| *beyond > 0)
+                .max_by_key(|(beyond, _)| *beyond)
+                .map(|(_, query)| query)
+        };
+        let largest = furthest_beyond(true).or_else(|| furthest_beyond(false))?;
         let held = largest.held();
         if !largest.memory.cancel_with_held(held) {
             return None;
@@ -198,7 +224,7 @@ impl ServerMemoryPool {
         *last = Some(Instant::now());
         self.cancelled.fetch_add(1, Ordering::Relaxed);
         warn!(
-            "{why}: cancelled the query that holds the most, {} \
+            "{why}: cancelled the query that holds the most beyond its grant, {} \
              (allocated {}, reserved {}), of {} running",
             human_readable_size(held),
             human_readable_size(largest.memory.held()),
@@ -379,7 +405,7 @@ impl ServerMemoryPool {
         clippy::disallowed_methods,
         reason = "a pool reads the limit of the pool it wraps"
     )]
-    fn light_bytes(&self) -> usize {
+    pub fn light_bytes(&self) -> usize {
         match self.inner.memory_limit() {
             MemoryLimit::Finite(total) => (total / 256).min(LIGHT_BYTES),
             _ => LIGHT_BYTES,
@@ -451,18 +477,35 @@ pub struct QueryMemoryPool {
     light: AtomicUsize,
     /// The operators of the query that can give memory back, by consumer id.
     reclaimers: Mutex<Vec<(usize, Arc<dyn MemoryReclaimer>)>>,
+    /// What the query was admitted with, which the server charges it until it held it and the
+    /// governor weighs it against when it cancels a query.
+    grant: Option<Grant>,
+    /// Whether the query held less than it would have: it was refused memory, as an operator
+    /// spilled or failed for, or gave some back for other queries.
+    short: AtomicBool,
 }
 
 impl QueryMemoryPool {
     /// The pool of a query of `server`, which counts what it holds in `memory`.
     pub fn new(server: Arc<ServerMemoryPool>, memory: Arc<QueryMemory>) -> Arc<Self> {
-        Self::for_attempt(server, memory, false)
+        Self::for_attempt(server, memory, false, None)
+    }
+
+    /// The pool of a query of `server` admitted with `grant`, which `server` charges it until the
+    /// pool is dropped.
+    pub fn granted(
+        server: Arc<ServerMemoryPool>,
+        memory: Arc<QueryMemory>,
+        grant: Grant,
+    ) -> Arc<Self> {
+        Self::for_attempt(server, memory, false, Some(grant))
     }
 
     fn for_attempt(
         server: Arc<ServerMemoryPool>,
         memory: Arc<QueryMemory>,
         retry: bool,
+        grant: Option<Grant>,
     ) -> Arc<Self> {
         server.running.fetch_add(1, Ordering::Relaxed);
         let pool = Arc::new(Self {
@@ -473,7 +516,12 @@ impl QueryMemoryPool {
             heavy: AtomicBool::new(false),
             light: AtomicUsize::new(0),
             reclaimers: Mutex::new(Vec::new()),
+            grant,
+            short: AtomicBool::new(false),
         });
+        if let Some(grant) = grant {
+            server.grant_started(grant.id);
+        }
         let mut queries = server.queries.lock().unwrap_or_else(|e| e.into_inner());
         queries.retain(|query| query.strong_count() > 0);
         queries.push(Arc::downgrade(&pool));
@@ -544,6 +592,7 @@ impl QueryMemoryPool {
             // Its operators spill when next polled: on more than the few CPU slots a query that
             // did much keeps, as others wait for what the spills free.
             self.memory.slots().spill_requested();
+            self.short.store(true, Ordering::Relaxed);
         }
         started
     }
@@ -682,6 +731,7 @@ impl QueryMemoryPool {
 
 impl Drop for QueryMemoryPool {
     fn drop(&mut self) {
+        self.end_grant();
         self.forget_light();
         if self.heavy.load(Ordering::Relaxed) {
             self.server.heavy.fetch_sub(1, Ordering::Relaxed);
@@ -773,8 +823,9 @@ impl MemoryPool for QueryMemoryPool {
 }
 
 impl QueryMemoryPool {
-    /// Grows `reservation` by `additional`, ahead of their allocation if `ahead`. A refused
-    /// request has an answer other than an error where one exists:
+    /// Grows `reservation` by `additional`, ahead of their allocation if `ahead`, and notes a
+    /// refusal as the query being short of memory. A refused request has an answer other than an
+    /// error where one exists:
     /// - an operator that can spill is refused once its query is over its share, and spills;
     ///   within its share, it waits a moment for what reclaims take back from others, if they
     ///   can give all it asks for;
@@ -782,6 +833,19 @@ impl QueryMemoryPool {
     ///   operators that can give it; once none is, the query that holds the most gives way: this
     ///   one fails, if it is that query, or that one is cancelled while this one waits on.
     fn grow_with(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+        ahead: bool,
+    ) -> Result<()> {
+        let grown = self.try_grow_with(reservation, additional, ahead);
+        if grown.is_err() {
+            self.short.store(true, Ordering::Relaxed);
+        }
+        grown
+    }
+
+    fn try_grow_with(
         &self,
         reservation: &MemoryReservation,
         additional: usize,
@@ -1006,13 +1070,22 @@ pub fn cancelled(e: MemoryExceeded) -> DataFusionError {
 
 /// The task context of one query of the session `state` builds, which counts what the query holds
 /// in a [`QueryMemory`] of its own: with a memory pool of its own within the server's too, if the
-/// session runs in a server's pool.
+/// session runs in a server's pool, which holds the grant of the session's [`QueryPolicy`]. A
+/// session whose configuration holds a [`Work`] runs its queries as queries of that work.
 pub fn query_task_context(mut state: SessionStateBuilder) -> Result<Arc<TaskContext>> {
-    let memory = QueryMemory::new();
-    let retry = state
+    let memory = match state
         .config()
         .as_ref()
-        .is_some_and(|config| QueryPolicy::of(config).memory_retry);
+        .and_then(|c| c.get_extension::<Work>())
+    {
+        Some(work) => work.query(),
+        None => QueryMemory::new(),
+    };
+    let policy = state
+        .config()
+        .as_ref()
+        .map(QueryPolicy::of)
+        .unwrap_or_default();
     if let Some(runtime) = state.runtime_env()
         && let Some(server) = ServerMemoryPool::of(&runtime.memory_pool)
     {
@@ -1020,7 +1093,8 @@ pub fn query_task_context(mut state: SessionStateBuilder) -> Result<Arc<TaskCont
             .with_memory_pool(QueryMemoryPool::for_attempt(
                 server,
                 Arc::clone(&memory),
-                retry,
+                policy.memory_retry,
+                policy.memory_grant,
             ))
             .build_arc()?;
     }
@@ -1098,7 +1172,7 @@ mod tests {
     fn an_oom_retry_spills_at_its_guaranteed_allowance() {
         let server = server(1000, None);
         let pool: Arc<dyn MemoryPool> =
-            QueryMemoryPool::for_attempt(server, QueryMemory::new(), true);
+            QueryMemoryPool::for_attempt(server, QueryMemory::new(), true, None);
         let spillable = MemoryConsumer::new("aggregate")
             .with_can_spill(true)
             .register(&pool);
@@ -1312,6 +1386,36 @@ mod tests {
         drop((a, pools.remove(0)));
         assert_eq!(server.cancel_largest(), Some(310));
         assert_eq!(server.query_memory().len(), 2);
+    }
+
+    #[test]
+    fn within_their_grants_the_query_furthest_beyond_the_floor_is_cancelled() {
+        let server = server(1000, None);
+        let granted = |id, bytes| -> Arc<dyn MemoryPool> {
+            QueryMemoryPool::granted(Arc::clone(&server), QueryMemory::new(), Grant { id, bytes })
+        };
+        let (first, second) = (granted(1, 600), granted(2, 500));
+        let a = MemoryConsumer::new("a").register(&first);
+        let b = MemoryConsumer::new("b").register(&second);
+        // Each holds within its grant: `a` is 200 beyond the floor of 300, `b` 100.
+        a.try_grow(500).unwrap();
+        b.try_grow(400).unwrap();
+        assert_eq!(server.cancel_largest(), Some(500));
+    }
+
+    #[test]
+    fn the_server_cancels_the_query_furthest_beyond_its_grant_not_the_largest() {
+        let server = server(1000, None);
+        let grant = Grant { id: 1, bytes: 600 };
+        let granted: Arc<dyn MemoryPool> =
+            QueryMemoryPool::granted(Arc::clone(&server), QueryMemory::new(), grant);
+        let other = query(&server);
+        let a = MemoryConsumer::new("a").register(&granted);
+        let b = MemoryConsumer::new("b").register(&other);
+        // `a` holds more, within what it was granted; `b` holds 100 beyond the floor.
+        a.try_grow(500).unwrap();
+        b.try_grow(400).unwrap();
+        assert_eq!(server.cancel_largest(), Some(400));
     }
 
     /// An operator that gives back all it holds when asked.

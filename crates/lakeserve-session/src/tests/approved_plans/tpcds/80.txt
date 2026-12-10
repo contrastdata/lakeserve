@@ -1,0 +1,70 @@
+ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, #2@2 as #2, #3@3 as #3, #4@4 as #4]
+  SortPreservingMergeExec: [#0@0 ASC, #1@1 ASC], fetch=100
+    SortExec: TopK(fetch=100), expr=[#0@0 ASC, #1@1 ASC], preserve_partitioning=[true]
+      ProjectionExec: expr=[#5@0 as #0, #6@1 as #1, sum(x.#7)@2 as #2, sum(x.#8)@3 as #3, sum(x.#9)@4 as #4]
+        FilterExec: __group_input_rows@5 > 0, projection=[#5@0, #6@1, sum(x.#7)@2, sum(x.#8)@3, sum(x.#9)@4]
+          ProjectionExec: expr=[#5@0 as #5, #6@1 as #6, sum(x.#7)@3 as sum(x.#7), sum(x.#8)@4 as sum(x.#8), sum(x.#9)@5 as sum(x.#9), __group_input_rows@6 as __group_input_rows]
+            AggregateExec: mode=FinalPartitioned, gby=[#5@0 as #5, #6@1 as #6, __grouping_id@2 as __grouping_id], aggr=[sum(x.#7), sum(x.#8), sum(x.#9), count(1) as __group_input_rows]
+              RepartitionExec: partitioning=Hash([#5@0, #6@1, __grouping_id@2], 64), input_partitions=192
+                AggregateExec: mode=Partial, gby=[(NULL as #5, NULL as #6), (#5@0 as #5, NULL as #6), (#5@0 as #5, #6@1 as #6)], aggr=[sum(x.#7), sum(x.#8), sum(x.#9), count(1) as __group_input_rows]
+                  UnionExec
+                    ProjectionExec: expr=[store channel as #5, spark_concat(store, #10@0) as #6, sum(store_sales.#11)@1 as #7, sum(coalesce(store_returns.#12,Int32(0)))@2 as #8, sum(store_sales.#13 - coalesce(store_returns.#14,Int32(0)))@3 as #9]
+                      AggregateExec: mode=FinalPartitioned, gby=[#10@0 as #10], aggr=[sum(store_sales.#11), sum(CASE WHEN __common_expr_1 IS NOT NULL THEN __common_expr_1 ELSE 0.00 END) as sum(coalesce(store_returns.#12,Int32(0))), sum(store_sales.#13 - CASE WHEN __common_expr_2 IS NOT NULL THEN __common_expr_2 ELSE 0.00 END) as sum(store_sales.#13 - coalesce(store_returns.#14,Int32(0)))]
+                        RepartitionExec: partitioning=Hash([#10@0], 64), input_partitions=64
+                          AggregateExec: mode=Partial, gby=[#10@4 as #10], aggr=[sum(store_sales.#11), sum(CASE WHEN __common_expr_1 IS NOT NULL THEN __common_expr_1 ELSE 0.00 END) as sum(coalesce(store_returns.#12,Int32(0))), sum(store_sales.#13 - CASE WHEN __common_expr_2 IS NOT NULL THEN __common_expr_2 ELSE 0.00 END) as sum(store_sales.#13 - coalesce(store_returns.#14,Int32(0)))]
+                            ProjectionExec: expr=[CAST(#12@2 AS Decimal128(12, 2)) as __common_expr_1, CAST(#14@3 AS Decimal128(12, 2)) as __common_expr_2, #11@5 as #11, #13@6 as #13, s_store_id@0 as #10]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, #15@3)], projection=[s_store_id@1, p_promo_sk@2, #12@3, #14@4, #16@6, #11@7, #13@8], key_summaries=off
+                                DataSourceExec: projection=[s_store_sk, s_store_id], file_type=parquet
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_promo_sk@0, #16@3)], key_summaries=off
+                                  DataSourceExec: projection=[p_promo_sk], file_type=parquet, predicate=p_channel_tv@11 = N, pruning_predicate=p_channel_tv_null_count@2 != row_count@3 AND p_channel_tv_min@0 <= N AND N <= p_channel_tv_max@1, required_guarantees=[p_channel_tv in (N)]
+                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, #17@2)], projection=[#12@1, #14@2, #15@4, #16@5, #11@6, #13@7], key_summaries=off
+                                    RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
+                                      DataSourceExec: projection=[i_item_sk], file_type=parquet, predicate=i_current_price@5 > 50.00, pruning_predicate=i_current_price_null_count@1 != row_count@2 AND i_current_price_max@0 > 50.00, required_guarantees=[]
+                                    RepartitionExec: partitioning=Hash([#17@2], 64), input_partitions=64
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, #18@2)], projection=[#12@1, #14@2, #17@4, #15@5, #16@6, #11@7, #13@8]
+                                        DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_date@2 >= 1998-08-04 AND d_date@2 <= 1998-09-03, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 1998-08-04 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 1998-09-03, required_guarantees=[]
+                                        HashJoinExec: mode=Partitioned, join_type=Right, on=[(#19@0, #17@1), (#20@1, #21@4)], projection=[#12@2, #14@3, #18@4, #17@5, #15@6, #16@7, #11@9, #13@10]
+                                          RepartitionExec: partitioning=Hash([#19@0, #20@1], 64), input_partitions=31
+                                            DataSourceExec: projection=[sr_item_sk@2 as #19, sr_ticket_number@9 as #20, sr_return_amt@11 as #12, sr_net_loss@19 as #14], file_type=parquet
+                                          RepartitionExec: partitioning=Hash([#17@1, #21@4], 64), input_partitions=64
+                                            DataSourceExec: projection=[ss_sold_date_sk@0 as #18, ss_item_sk@2 as #17, ss_store_sk@7 as #15, ss_promo_sk@8 as #16, ss_ticket_number@9 as #21, ss_ext_sales_price@15 as #11, ss_net_profit@22 as #13], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    ProjectionExec: expr=[catalog channel as #5, spark_concat(catalog_page, #22@0) as #6, sum(catalog_sales.#23)@1 as #7, sum(coalesce(catalog_returns.#24,Int32(0)))@2 as #8, sum(catalog_sales.#25 - coalesce(catalog_returns.#26,Int32(0)))@3 as #9]
+                      AggregateExec: mode=FinalPartitioned, gby=[#22@0 as #22], aggr=[sum(catalog_sales.#23), sum(CASE WHEN __common_expr_3 IS NOT NULL THEN __common_expr_3 ELSE 0.00 END) as sum(coalesce(catalog_returns.#24,Int32(0))), sum(catalog_sales.#25 - CASE WHEN __common_expr_4 IS NOT NULL THEN __common_expr_4 ELSE 0.00 END) as sum(catalog_sales.#25 - coalesce(catalog_returns.#26,Int32(0)))]
+                        RepartitionExec: partitioning=Hash([#22@0], 64), input_partitions=64
+                          AggregateExec: mode=Partial, gby=[#22@4 as #22], aggr=[sum(catalog_sales.#23), sum(CASE WHEN __common_expr_3 IS NOT NULL THEN __common_expr_3 ELSE 0.00 END) as sum(coalesce(catalog_returns.#24,Int32(0))), sum(catalog_sales.#25 - CASE WHEN __common_expr_4 IS NOT NULL THEN __common_expr_4 ELSE 0.00 END) as sum(catalog_sales.#25 - coalesce(catalog_returns.#26,Int32(0)))]
+                            ProjectionExec: expr=[CAST(#24@0 AS Decimal128(12, 2)) as __common_expr_3, CAST(#26@1 AS Decimal128(12, 2)) as __common_expr_4, #23@2 as #23, #25@3 as #25, cp_catalog_page_id@4 as #22]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_promo_sk@0, #27@3)], projection=[#24@2, #26@3, #23@5, #25@6, cp_catalog_page_id@1], key_summaries=off
+                                DataSourceExec: projection=[p_promo_sk], file_type=parquet, predicate=p_channel_tv@11 = N, pruning_predicate=p_channel_tv_null_count@2 != row_count@3 AND p_channel_tv_min@0 <= N AND N <= p_channel_tv_max@1, required_guarantees=[p_channel_tv in (N)]
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cp_catalog_page_sk@0, #28@2)], projection=[cp_catalog_page_id@1, #24@2, #26@3, #27@5, #23@6, #25@7], key_summary_min_gaps=[4]
+                                  DataSourceExec: projection=[cp_catalog_page_sk, cp_catalog_page_id], file_type=parquet
+                                  HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, #29@3)], projection=[#24@1, #26@2, #28@3, #27@5, #23@6, #25@7], key_summaries=off
+                                    RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
+                                      DataSourceExec: projection=[i_item_sk], file_type=parquet, predicate=i_current_price@5 > 50.00, pruning_predicate=i_current_price_null_count@1 != row_count@2 AND i_current_price_max@0 > 50.00, required_guarantees=[]
+                                    RepartitionExec: partitioning=Hash([#29@3], 64), input_partitions=64
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, #30@2)], projection=[#24@1, #26@2, #28@4, #29@5, #27@6, #23@7, #25@8]
+                                        DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_date@2 >= 1998-08-04 AND d_date@2 <= 1998-09-03, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 1998-08-04 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 1998-09-03, required_guarantees=[]
+                                        HashJoinExec: mode=Partitioned, join_type=Right, on=[(#31@0, #29@2), (#32@1, #33@4)], projection=[#24@2, #26@3, #30@4, #28@5, #29@6, #27@7, #23@9, #25@10]
+                                          RepartitionExec: partitioning=Hash([#31@0, #32@1], 64), input_partitions=16
+                                            DataSourceExec: projection=[cr_item_sk@2 as #31, cr_order_number@16 as #32, cr_return_amount@18 as #24, cr_net_loss@26 as #26], file_type=parquet
+                                          RepartitionExec: partitioning=Hash([#29@2, #33@4], 64), input_partitions=64
+                                            DataSourceExec: projection=[cs_sold_date_sk@0 as #30, cs_catalog_page_sk@12 as #28, cs_item_sk@15 as #29, cs_promo_sk@16 as #27, cs_order_number@17 as #33, cs_ext_sales_price@23 as #23, cs_net_profit@33 as #25], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    ProjectionExec: expr=[web channel as #5, spark_concat(web_site, #34@0) as #6, sum(web_sales.#35)@1 as #7, sum(coalesce(web_returns.#36,Int32(0)))@2 as #8, sum(web_sales.#37 - coalesce(web_returns.#38,Int32(0)))@3 as #9]
+                      AggregateExec: mode=FinalPartitioned, gby=[#34@0 as #34], aggr=[sum(web_sales.#35), sum(CASE WHEN __common_expr_5 IS NOT NULL THEN __common_expr_5 ELSE 0.00 END) as sum(coalesce(web_returns.#36,Int32(0))), sum(web_sales.#37 - CASE WHEN __common_expr_6 IS NOT NULL THEN __common_expr_6 ELSE 0.00 END) as sum(web_sales.#37 - coalesce(web_returns.#38,Int32(0)))]
+                        RepartitionExec: partitioning=Hash([#34@0], 64), input_partitions=64
+                          AggregateExec: mode=Partial, gby=[#34@4 as #34], aggr=[sum(web_sales.#35), sum(CASE WHEN __common_expr_5 IS NOT NULL THEN __common_expr_5 ELSE 0.00 END) as sum(coalesce(web_returns.#36,Int32(0))), sum(web_sales.#37 - CASE WHEN __common_expr_6 IS NOT NULL THEN __common_expr_6 ELSE 0.00 END) as sum(web_sales.#37 - coalesce(web_returns.#38,Int32(0)))]
+                            ProjectionExec: expr=[CAST(#36@2 AS Decimal128(12, 2)) as __common_expr_5, CAST(#38@3 AS Decimal128(12, 2)) as __common_expr_6, #35@5 as #35, #37@6 as #37, web_site_id@0 as #34]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(web_site_sk@0, #39@3)], projection=[web_site_id@1, p_promo_sk@2, #36@3, #38@4, #40@6, #35@7, #37@8], key_summaries=off
+                                DataSourceExec: projection=[web_site_sk, web_site_id], file_type=parquet
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_promo_sk@0, #40@3)], key_summaries=off
+                                  DataSourceExec: projection=[p_promo_sk], file_type=parquet, predicate=p_channel_tv@11 = N, pruning_predicate=p_channel_tv_null_count@2 != row_count@3 AND p_channel_tv_min@0 <= N AND N <= p_channel_tv_max@1, required_guarantees=[p_channel_tv in (N)]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#41@2, i_item_sk@0)], projection=[#36@0, #38@1, #39@3, #40@4, #35@5, #37@6], key_summaries=off
+                                    CoalescePartitionsExec
+                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, #42@2)], projection=[#36@1, #38@2, #41@4, #39@5, #40@6, #35@7, #37@8]
+                                        DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_date@2 >= 1998-08-04 AND d_date@2 <= 1998-09-03, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 1998-08-04 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 1998-09-03, required_guarantees=[]
+                                        HashJoinExec: mode=Partitioned, join_type=Right, on=[(#43@0, #41@1), (#44@1, #45@4)], projection=[#36@2, #38@3, #42@4, #41@5, #39@6, #40@7, #35@9, #37@10]
+                                          RepartitionExec: partitioning=Hash([#43@0, #44@1], 64), input_partitions=16
+                                            DataSourceExec: projection=[wr_item_sk@2 as #43, wr_order_number@13 as #44, wr_return_amt@15 as #36, wr_net_loss@23 as #38], file_type=parquet
+                                          RepartitionExec: partitioning=Hash([#41@1, #45@4], 64), input_partitions=64
+                                            DataSourceExec: projection=[ws_sold_date_sk@0 as #42, ws_item_sk@3 as #41, ws_web_site_sk@13 as #39, ws_promo_sk@16 as #40, ws_order_number@17 as #45, ws_ext_sales_price@23 as #35, ws_net_profit@33 as #37], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                    RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=3
+                                      DataSourceExec: projection=[i_item_sk], file_type=parquet, predicate=i_current_price@5 > 50.00 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=i_current_price_null_count@1 != row_count@2 AND i_current_price_max@0 > 50.00, required_guarantees=[]

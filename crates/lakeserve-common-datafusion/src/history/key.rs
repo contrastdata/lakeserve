@@ -19,6 +19,7 @@ use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, DynamicFilterPhysicalExpr};
+use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::split_conjunction;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
@@ -28,6 +29,7 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 
+use crate::history::observe::KeyContext;
 use crate::scan::{ScanTable, scan_table};
 
 /// The key of a scan or of a set of scans joined.
@@ -79,6 +81,16 @@ impl Conditions {
         condition: &Arc<dyn PhysicalExpr>,
         column: impl Fn(&Column) -> Option<ColumnRef>,
     ) -> Option<()> {
+        self.add_in(condition, column, None)
+    }
+
+    /// [`Self::add`], with what the plan's keys see beyond it (see [`KeyContext`]).
+    pub(crate) fn add_in(
+        &mut self,
+        condition: &Arc<dyn PhysicalExpr>,
+        column: impl Fn(&Column) -> Option<ColumnRef>,
+        context: Option<&dyn KeyContext>,
+    ) -> Option<()> {
         for conjunct in split_conjunction(condition) {
             if let Some(binary) = conjunct.downcast_ref::<BinaryExpr>()
                 && binary.op() == &Operator::Eq
@@ -90,7 +102,7 @@ impl Conditions {
                 self.equalities.push((column(left)?, column(right)?));
                 continue;
             }
-            self.residuals.push(render(conjunct, &column)?);
+            self.residuals.push(render_in(conjunct, &column, context)?);
         }
         Some(())
     }
@@ -106,6 +118,15 @@ impl Conditions {
 pub fn render(
     expr: &Arc<dyn PhysicalExpr>,
     column: &impl Fn(&Column) -> Option<ColumnRef>,
+) -> Option<String> {
+    render_in(expr, column, None)
+}
+
+/// [`render`], with what the plan's keys see beyond it (see [`KeyContext`]).
+pub(crate) fn render_in(
+    expr: &Arc<dyn PhysicalExpr>,
+    column: &impl Fn(&Column) -> Option<ColumnRef>,
+    context: Option<&dyn KeyContext>,
 ) -> Option<String> {
     let mut valid = true;
     let rewritten = Arc::clone(expr)
@@ -124,7 +145,33 @@ pub fn render(
         })
         .ok()?
         .data;
-    valid.then(|| without_column_indexes(&rewritten.to_string()))
+    valid.then(|| text(&rewritten, context))
+}
+
+/// `expr` as the text of a key: without the column indexes, which projections change, and with
+/// each scalar subquery written by its place in the query rather than its value. Planning sees a
+/// subquery before it has run and the history after, so a key that held the value would never
+/// be found: the place is the same in both, and the rest of the key, the relation the condition
+/// filters, tells one query's subquery from another's. A worker reads the value as a literal,
+/// which `context` tells from others (see [`KeyContext::subquery`]).
+fn text(expr: &Arc<dyn PhysicalExpr>, context: Option<&dyn KeyContext>) -> String {
+    let stable = Arc::clone(expr)
+        .transform_up(|expr| {
+            let index = match expr.downcast_ref::<ScalarSubqueryExpr>() {
+                Some(subquery) => Some(subquery.index().as_usize()),
+                None => context.and_then(|context| context.subquery(&expr)),
+            };
+            Ok(match index {
+                Some(index) => Transformed::yes(Arc::new(Column::new(
+                    &format!("scalar_subquery#{index}"),
+                    0,
+                )) as Arc<dyn PhysicalExpr>),
+                None => Transformed::no(expr),
+            })
+        })
+        .map(|transformed| transformed.data)
+        .unwrap_or_else(|_| Arc::clone(expr));
+    without_column_indexes(&stable.to_string())
 }
 
 /// The key of the scans `scans` joined on `conditions`; a single scan with none is the scan
@@ -193,6 +240,14 @@ fn equivalence_classes(equalities: &[(ColumnRef, ColumnRef)]) -> Vec<Vec<ColumnR
 /// changing them. Its key holds the table and the scan's filters, those above it and those it
 /// applies itself alike, but no dynamic filter: those other operators hand it while they run.
 pub fn describe_scan(plan: &dyn ExecutionPlan) -> Option<ScanDescription> {
+    describe_scan_in(plan, None)
+}
+
+/// [`describe_scan`], with what the plan's keys see beyond it (see [`KeyContext`]).
+pub(crate) fn describe_scan_in(
+    plan: &dyn ExecutionPlan,
+    context: Option<&dyn KeyContext>,
+) -> Option<ScanDescription> {
     let mut conjuncts = vec![];
     // For each output column of `plan`, its index in the output of `node`.
     let mut columns = (0..plan.schema().fields().len())
@@ -206,7 +261,7 @@ pub fn describe_scan(plan: &dyn ExecutionPlan) -> Option<ScanDescription> {
                 return None;
             }
             if let Some(predicate) = config.file_source().filter() {
-                add_conjuncts(&predicate, &mut conjuncts);
+                add_conjuncts(&predicate, &mut conjuncts, context);
             }
             let Some(table) = scan_table(config).cloned() else {
                 log::trace!(
@@ -225,10 +280,25 @@ pub fn describe_scan(plan: &dyn ExecutionPlan) -> Option<ScanDescription> {
                 );
                 return None;
             };
+            // A projection pushed into the scan names its output columns as it pleases: a column
+            // is the table's column its expression reads, whatever its alias.
+            let table_schema = config.file_source().table_schema().table_schema();
+            let projection = config.file_source().projection();
             let schema = node.schema();
             let columns = columns
                 .into_iter()
-                .map(|index| index.map(|index| Arc::from(schema.field(index).name().as_str())))
+                .map(|index| {
+                    let index = index?;
+                    let name = match projection {
+                        Some(projection) => {
+                            let expr = &projection.iter().nth(index)?.expr;
+                            let column = expr.downcast_ref::<Column>()?;
+                            table_schema.fields().get(column.index())?.name().as_str()
+                        }
+                        None => schema.field(index).name().as_str(),
+                    };
+                    Some(Arc::from(name))
+                })
                 .collect();
             conjuncts.sort_unstable();
             conjuncts.dedup();
@@ -255,7 +325,7 @@ pub fn describe_scan(plan: &dyn ExecutionPlan) -> Option<ScanDescription> {
             continue;
         }
         if let Some(filter) = node.downcast_ref::<FilterExec>() {
-            add_conjuncts(filter.predicate(), &mut conjuncts);
+            add_conjuncts(filter.predicate(), &mut conjuncts, context);
             if let Some(projection) = filter.projection() {
                 columns = columns
                     .into_iter()
@@ -295,8 +365,13 @@ pub(crate) fn row_preserving_input(plan: &dyn ExecutionPlan) -> Option<&dyn Exec
     if let Some(exec) = plan.downcast_ref::<SortExec>() {
         return exec.fetch().is_none().then(|| exec.input().as_ref());
     }
-    // Operators known by name only: their types are deprecated or private.
-    if matches!(plan.name(), "BufferExec" | "CoalesceBatchesExec") && plan.fetch().is_none() {
+    // Operators known by name only: their types are deprecated or private, or of a crate that
+    // depends on this one, as the distributed runtime filter's build of a join's build side.
+    if matches!(
+        plan.name(),
+        "BufferExec" | "CoalesceBatchesExec" | "RuntimeFilterBuildExec"
+    ) && plan.fetch().is_none()
+    {
         let children = plan.children();
         return (children.len() == 1).then(|| children[0].as_ref());
     }
@@ -305,12 +380,16 @@ pub(crate) fn row_preserving_input(plan: &dyn ExecutionPlan) -> Option<&dyn Exec
 
 /// Adds the conjuncts of `predicate` that hold no dynamic filter to `conjuncts`, as text without
 /// the column indexes, which projections of the scan change.
-fn add_conjuncts(predicate: &Arc<dyn PhysicalExpr>, conjuncts: &mut Vec<String>) {
+fn add_conjuncts(
+    predicate: &Arc<dyn PhysicalExpr>,
+    conjuncts: &mut Vec<String>,
+    context: Option<&dyn KeyContext>,
+) {
     for conjunct in split_conjunction(predicate) {
         if is_dynamic(conjunct) {
             continue;
         }
-        let text = without_column_indexes(&conjunct.to_string());
+        let text = text(conjunct, context);
         if text != "true" {
             conjuncts.push(text);
         }
@@ -448,5 +527,31 @@ mod tests {
             "l_shipdate > 1995-03-15 AND a = b"
         );
         assert_eq!(without_column_indexes("x = 'a@b'"), "x = 'a@b'");
+    }
+
+    #[test]
+    fn a_scalar_subquery_is_keyed_the_same_before_and_after_it_runs() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::physical_planning_context::{
+            ScalarSubqueryResults, SubqueryIndex,
+        };
+
+        let results = ScalarSubqueryResults::new(2);
+        let index = SubqueryIndex::new(1);
+        let condition: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("x", 4)),
+            Operator::Gt,
+            Arc::new(ScalarSubqueryExpr::new(
+                DataType::Int64,
+                true,
+                index,
+                results.clone(),
+            )),
+        ));
+        let planned = text(&condition, None);
+        assert_eq!(planned, "x > scalar_subquery#1");
+        results.set(index, ScalarValue::Int64(Some(7))).unwrap();
+        assert_eq!(text(&condition, None), planned);
     }
 }

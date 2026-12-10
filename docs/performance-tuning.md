@@ -52,6 +52,52 @@ within the caps. `EXPLAIN ANALYZE` reports adapted joins under "Join pruning".
 
 Keys: [joins: distribution](sql-settings.md#joins-distribution).
 
+## Small queries on a cluster
+
+A query whose scans decode at most `lakeserve.distributed.single_worker_threshold` (128 MiB) can
+run whole on one worker, which saves starting tasks on every worker and gathering their partial
+results. The stages of larger queries read each file range on the worker that owns it, which then
+caches it, so the one worker of a small query would read the ranges other workers cache from
+object storage.
+
+The coordinator records which workers read each column of each file range, and times the tasks it
+runs on each worker. For a query, and for each stage, small enough for one worker, it estimates both
+ways: whole on one worker, which reads the ranges it holds and fetches the rest; or spread over the
+owners of its ranges, each reading its own. Under load a task waits before it runs, and work spread
+over several workers waits for the slowest of them, so each way is costed by the expected time of
+its slowest task, from the waits that recent tasks on each worker met, scaled by the tasks it runs
+now against those it ran on average. A task counts as having waited only as far as other tasks ran
+beside it: one that ran alone and took longer than estimated, such as a whole query's joins, waited
+for nothing. To that it adds the core time it takes from the tasks running there. On an idle cluster
+a small query whose ranges other workers hold is spread; on a busy one it stays whole, unless
+reading the ranges elsewhere costs more than the waits spreading adds. Whole, it runs on the worker
+where it is expected to finish first: one that holds its ranges, unless that worker waits longer
+than another takes to fetch them, and the least busy of several that hold them. Data that no worker
+has read is read whole by the worker that owns most of it, which then holds it. A query keeps the
+way it runs until the other, once its data is warm, would have saved as much as its first, colder
+run costs.
+`lakeserve.distributed.spread_by_cost = false` keeps every such query whole.
+
+Workers also read one another's caches (`lakeserve.distributed.peer_cache_reads`, on by default).
+With each task the coordinator sends the owners of the ranges it reads; a worker that misses a
+block of a range another worker owns asks the owner for it over the mesh, and the owner reads it
+through its own cache, fetching it from object storage once if it does not hold it. The owner
+first answers whether it holds the bytes or must fetch them. The reader keeps a block only when it
+reads the same block from a peer a second time lately, so a range read once is cached once in the
+cluster, and one that a worker reads again is also cached where it is read. Both the reader and the
+owner are recorded as readers of the range. Footers and page indexes stay in each worker's cache.
+An owner that would make a read wait, because it neither holds the bytes nor can start fetching
+them at once, or because it serves as many peers' reads as it may, declines it, and the worker
+fetches the bytes from object storage itself without waiting. Otherwise a read is due as soon as
+a typical object storage request (at the median latency measured lately) would bring the bytes,
+or, when the owner must fetch them first, as soon as all but the slowest twentieth of such
+requests would. Past that, the worker asks object storage as well and takes whichever answers first.
+An owner that fails, or loses such a race, is left alone for a while. With peer reads, the cost
+of running small work on a worker that does not hold its ranges is that of reading them from their
+owners, so a busy owner hands work to an idle worker more readily, and the owner pays for serving
+it as core time taken from its own tasks. Peer reads are costed only for files of S3 stores, when
+every worker keeps a disk cache.
+
 ## Bucketed tables and window limits
 
 - **Bucket-aware joins** (`lakeserve.optimizer.bucket_aware_joins`) read each bucket of a table
@@ -141,9 +187,9 @@ multiples of `n`.
   multiple of the page size.
 - `lakeserve.reuse.subplans` must be on. A window larger than
   `lakeserve.reuse.subplans_max_size` is computed again for each page.
-- A page whose offset plus rows is at most `lakeserve.optimizer.late_materialization_max_rows`,
-  such as a first page of 100 rows, uses late materialization and keeps no window. The next page
-  sorts and keeps it.
+- A first page of at most `lakeserve.optimizer.late_materialization_max_rows` rows whose scans
+  are worth reading late, such as a first page of 100 rows over wide rows, uses late
+  materialization and keeps no window. The next page sorts and keeps it.
 - Pages from one window never repeat or skip a row. Pages from two windows, or from a window
   recomputed after eviction, may repeat or skip rows that sort alike.
 - A write to a table changes its windows. The next page sorts again.

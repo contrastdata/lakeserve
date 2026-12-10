@@ -13,14 +13,18 @@ use datafusion::physical_plan::joins::{
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+use lakeserve_common_datafusion::scan::position;
 
 /// The values a column can hold: the distinct values in, and the rows of, the table it was
 /// read from. Filters and joins keep a column's domain, as DuckDB's join order optimizer keeps
 /// the base table's distinct count for each set of joined columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ColumnDomain {
     pub distinct: usize,
     pub rows: usize,
+    /// The least and greatest value of the column in the table, as positions (see [`position`]),
+    /// if its statistics bound it and its values have positions.
+    pub bounds: Option<(f64, f64)>,
 }
 
 /// The domain of output column `index` of `plan`, from the statistics of the leaf it was read
@@ -33,14 +37,28 @@ pub(super) fn column_domain(
         return Ok(None);
     };
     let statistics = table_statistics(leaf)?;
-    let distinct = statistics
-        .column_statistics
-        .get(index)
-        .and_then(|column| column.distinct_count.get_value());
-    Ok(match (distinct, statistics.num_rows.get_value()) {
-        (Some(&distinct), Some(&rows)) if distinct > 0 => Some(ColumnDomain { distinct, rows }),
-        _ => None,
-    })
+    let Some(column) = statistics.column_statistics.get(index) else {
+        return Ok(None);
+    };
+    let bounds = (|| {
+        Some((
+            position(column.min_value.get_value()?)?,
+            position(column.max_value.get_value()?)?,
+        ))
+    })();
+    Ok(
+        match (
+            column.distinct_count.get_value(),
+            statistics.num_rows.get_value(),
+        ) {
+            (Some(&distinct), Some(&rows)) if distinct > 0 => Some(ColumnDomain {
+                distinct,
+                rows,
+                bounds,
+            }),
+            _ => None,
+        },
+    )
 }
 
 /// The statistics of the rows `leaf` reads before it filters them: a scan's filter keeps rows,
@@ -150,7 +168,7 @@ fn equated_columns(
 /// The leaf and its column that output column `index` of `plan` was read from, found as
 /// PostgreSQL's `examine_variable` finds the base relation of a variable: through the operators
 /// that pass the column on without changing its values.
-pub(super) fn base_column(
+pub fn base_column(
     plan: &Arc<dyn ExecutionPlan>,
     index: usize,
 ) -> Option<(&Arc<dyn ExecutionPlan>, usize)> {
@@ -161,7 +179,7 @@ pub(super) fn base_column(
 }
 
 /// The input column that output column `index` of `plan` passes on without changing its values.
-pub(super) fn source_column(
+pub(crate) fn source_column(
     plan: &dyn ExecutionPlan,
     index: usize,
 ) -> Option<(&Arc<dyn ExecutionPlan>, usize)> {
@@ -258,7 +276,7 @@ mod tests {
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
     use datafusion::physical_plan::test::exec::StatisticsExec;
 
-    use super::{ColumnDomain, column_domain};
+    use super::column_domain;
     use crate::statistics::tests::table;
 
     #[test]
@@ -303,19 +321,13 @@ mod tests {
             join,
         )?);
         assert_eq!(
-            column_domain(&projection, 0)?,
-            Some(ColumnDomain {
-                distinct: 50,
-                rows: 4000
-            })
+            column_domain(&projection, 0)?.map(|domain| (domain.distinct, domain.rows)),
+            Some((50, 4000))
         );
         assert_eq!(column_domain(&projection, 1)?, None);
         assert_eq!(
-            column_domain(&projection, 2)?,
-            Some(ColumnDomain {
-                distinct: 1000,
-                rows: 1000
-            })
+            column_domain(&projection, 2)?.map(|domain| (domain.distinct, domain.rows)),
+            Some((1000, 1000))
         );
         Ok(())
     }

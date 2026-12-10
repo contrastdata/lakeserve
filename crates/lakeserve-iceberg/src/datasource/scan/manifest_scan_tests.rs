@@ -1177,17 +1177,21 @@ async fn an_aggregate_over_listed_files_takes_what_their_metadata_answers() -> R
             let source = Arc::new(IcebergTableSource::new(Arc::new(
                 f.scan.clone().with_streamed_files(streamed),
             )));
-            let plan = LogicalPlanBuilder::scan_with_filters("t", source, None, filters.clone())?
-                .aggregate(
-                    Vec::<Expr>::new(),
-                    vec![
-                        count(lit(1)),
-                        count(col("id")),
-                        min(col("id")),
-                        max(col("id")),
-                    ],
-                )?
-                .build()?;
+            let plan = LogicalPlanBuilder::table_scan(
+                datafusion::logical_expr::TableScanBuilder::new("t", source)
+                    .with_filters(filters.clone())
+                    .build()?,
+            )?
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![
+                    count(lit(1)),
+                    count(col("id")),
+                    min(col("id")),
+                    max(col("id")),
+                ],
+            )?
+            .build()?;
             let state = ctx.state();
             let rewritten = IcebergMetadataAggregateRewriter
                 .rewrite(plan, &state)
@@ -1210,5 +1214,70 @@ async fn an_aggregate_over_listed_files_takes_what_their_metadata_answers() -> R
         assert_eq!(listed, planned, "{filters:?}");
         assert!(union, "{filters:?}: no union with the files' metadata");
     }
+    Ok(())
+}
+
+/// A read of files as they are listed knows their count and bytes from the manifest list and
+/// the snapshot's summary, and reads each file once in however many streams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listed_reads_read_each_file_once_in_more_streams() -> Result<()> {
+    use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    use datafusion::physical_plan::ExecutionPlan;
+
+    use super::read_files::IcebergReadFilesExec;
+
+    let mut f = fixture(3, 4, 1).await?;
+    if let Some(snapshot) = f.scan.snapshot.as_mut() {
+        snapshot
+            .summary
+            .additional_properties
+            .insert("total-files-size".to_string(), "1200".to_string());
+    }
+    let ctx = f.session(Duration::ZERO);
+    let filters = [col("id").gt(lit(0))];
+    let ids = async |plan: Arc<dyn ExecutionPlan>| -> Result<Vec<i32>> {
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .map(|ids| ids.values().to_vec())
+                    .unwrap_or_default()
+            })
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    };
+    let plan = f
+        .scan
+        .clone()
+        .with_streamed_files(true)
+        .create_physical_plan(&ctx.state(), Some(&vec![0]), &filters, None, None)
+        .await?;
+    let mut sizes = vec![];
+    plan.apply(|node| {
+        if let Some(read) = node.downcast_ref::<IcebergReadFilesExec>() {
+            sizes.push(read.listed_size());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(sizes, [Some((12, 1200))]);
+    let more = Arc::clone(&plan)
+        .transform_down(|node| {
+            Ok(match node.downcast_ref::<IcebergReadFilesExec>() {
+                Some(read) => {
+                    let streams = 3 * read.file_scan_config().file_groups.len();
+                    Transformed::yes(Arc::new(read.with_streams(streams)) as Arc<dyn ExecutionPlan>)
+                }
+                None => Transformed::no(node),
+            })
+        })?
+        .data;
+    let expected: Vec<i32> = [1, 2, 3].into_iter().flat_map(|id| [id; 4]).collect();
+    assert_eq!(ids(plan).await?, expected);
+    assert_eq!(ids(more).await?, expected);
     Ok(())
 }

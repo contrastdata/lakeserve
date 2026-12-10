@@ -12,12 +12,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
 use datafusion::catalog::Session;
-use datafusion::common::{Result, ToDFSchema};
+use datafusion::common::stats::Precision;
+use datafusion::common::{ColumnStatistics, Result, Statistics, ToDFSchema};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExec;
 use lakeserve_common_datafusion::session::job::JobService;
 
@@ -148,6 +150,17 @@ impl IcebergScan {
         }
     }
 
+    /// The data files of the scan's snapshot, by its summary.
+    pub(crate) fn data_files(&self) -> Option<u64> {
+        self.snapshot
+            .as_ref()?
+            .summary
+            .additional_properties
+            .get("total-data-files")?
+            .parse()
+            .ok()
+    }
+
     /// The scan, reading only the files that an aggregate does not answer by `answers`.
     pub(crate) fn without_answered(&self, answers: Arc<Answers>) -> Self {
         Self {
@@ -207,6 +220,106 @@ impl IcebergScan {
             && self.row_index_column_name.is_none()
             && !files.has_delete_manifests()
             && self.shared_identities().is_some()
+    }
+
+    /// What planning knows, without reading a manifest, of the rows of a read with `filters`
+    /// whose columns are `schema`'s: the rows of the manifests whose partition summaries the
+    /// filters may match, by the manifest list, their bytes in the snapshot's share, and the
+    /// distinct values of the columns that the table's statistics files count, at most the rows;
+    /// with how many such manifests there are, without which the read is empty, and the data
+    /// files they list, if the manifest list counts them.
+    async fn listed_statistics(
+        &self,
+        session: &dyn Session,
+        filters: &[Expr],
+        schema: &ArrowSchema,
+    ) -> Result<(Statistics, usize, Option<u64>)> {
+        let table = self.table_statistics();
+        let summary = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| &snapshot.summary.additional_properties);
+        let total = |key: &str| summary.and_then(|summary| summary.get(key)?.parse::<u64>().ok());
+        let table_url = parse_table_uri(&self.table_uri)?;
+        let cache = self.metadata_cache(session)?;
+        let store_ctx = StoreContext::new(
+            get_object_store_from_session(session, &table_url)?,
+            &table_url,
+        )?
+        .with_metadata_cache(Some(Arc::clone(&cache)))
+        .with_manifest_schemas(Arc::clone(&self.schema_history));
+        let files = self.load_snapshot_files(&cache, &store_ctx).await?;
+        let predicate =
+            (!filters.is_empty()).then(|| Predicate::conjunction(&self.schema, filters));
+        let (mut listed, mut kept, mut candidates) = (0u64, 0u64, 0usize);
+        let mut files_listed = Some(0u64);
+        for manifest in files.data_manifests().iter() {
+            let rows = super::planning::manifest_rows(&manifest.entry);
+            listed = listed.saturating_add(rows);
+            let may_match = predicate.as_ref().is_none_or(|predicate| {
+                let spec = self
+                    .partition_specs
+                    .iter()
+                    .find(|spec| spec.spec_id() == manifest.entry.partition_spec_id);
+                match (spec, manifest.entry.partitions.as_ref()) {
+                    (Some(spec), Some(summaries)) => {
+                        predicate.manifest(spec, summaries).may_match()
+                    }
+                    _ => true,
+                }
+            });
+            if may_match {
+                kept = kept.saturating_add(rows);
+                candidates += 1;
+                files_listed = files_listed
+                    .zip(super::planning::manifest_files(&manifest.entry))
+                    .map(|(files, more)| files.saturating_add(more));
+            }
+        }
+        // A manifest list without counts says nothing of the rows: the summary's stand.
+        let rows = match total("total-records") {
+            Some(records) if listed == 0 => records,
+            _ => kept,
+        };
+        let share = if listed == 0 {
+            1.0
+        } else {
+            kept as f64 / listed as f64
+        };
+        let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+        let column_statistics = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let column = self
+                    .output_schema
+                    .index_of(field.name())
+                    .ok()
+                    .and_then(|index| table.column_statistics.get(index));
+                let distinct_count = column
+                    .and_then(|column| column.distinct_count.get_value())
+                    .map_or(Precision::Absent, |&ndv| Precision::Inexact(ndv.min(rows)));
+                ColumnStatistics {
+                    distinct_count,
+                    // A fixed width's decoded bytes follow from the rows, as planning's estimate
+                    // of them does; a variable width's need the files' column sizes.
+                    byte_size: lakeserve_common_datafusion::statistics::decoded_size_estimate(
+                        field.data_type(),
+                        rows as u64,
+                        None,
+                    ),
+                    ..ColumnStatistics::new_unknown()
+                }
+            })
+            .collect();
+        let statistics = Statistics {
+            num_rows: Precision::Inexact(rows),
+            total_byte_size: total("total-files-size").map_or(Precision::Absent, |bytes| {
+                Precision::Inexact((bytes as f64 * share).round() as usize)
+            }),
+            column_statistics,
+        };
+        Ok((statistics, candidates, files_listed))
     }
 
     /// The scan of the snapshot's files that `filters` may match, read as they are listed.
@@ -358,11 +471,21 @@ impl IcebergScan {
             scan_table: self.scan_table(),
             limited: limit.is_some(),
         };
+        let (statistics, candidates, files_listed) = self
+            .listed_statistics(session, filters, config.projected_schema()?.as_ref())
+            .await?;
+        if candidates == 0 {
+            // No manifest may hold a row: the scan is known empty, as a join with it is.
+            return Ok(Arc::new(EmptyExec::new(
+                self.projected_arrow_schema(projection)?,
+            )));
+        }
         let mut plan: Arc<dyn ExecutionPlan> = Arc::new(IcebergReadFilesExec::new(
             listing,
             config,
             rows,
-            self.summary_row_count(),
+            statistics,
+            files_listed,
         ));
         if let Some(predicate) = conjunction(pushdown_filters.to_vec()) {
             let schema = plan.schema().to_dfschema()?;

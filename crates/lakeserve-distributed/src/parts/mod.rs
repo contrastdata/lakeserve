@@ -53,6 +53,7 @@ use lakeserve_common_datafusion::scan::{
     CachedBytes, MetadataReads, ParquetScanMetadata, ScanPart, file_metadata_cache_for,
     parquet_scan, read_columns,
 };
+use lakeserve_iceberg::physical_plan::IcebergReadFilesExec;
 
 /// The most parts a file range is read in on fewer cores than this; on more, a part per core.
 const MAX_READ_PARTS: usize = 8;
@@ -161,12 +162,21 @@ pub(crate) async fn scans_in_parts(
 /// join that took a limit: it keeps that many of each partition, and the limit above it that
 /// would have kept them of all was removed when it had one partition.
 pub(crate) fn free_scans(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<Arc<dyn ExecutionPlan>>> {
+    free_reads(plan, |node| parquet_scan(node).is_some())
+}
+
+/// The nodes of `plan` that `is_read` picks whose output may have any number of partitions, as
+/// [`free_scans`] tells them.
+fn free_reads(
+    plan: &Arc<dyn ExecutionPlan>,
+    is_read: impl Fn(&Arc<dyn ExecutionPlan>) -> bool,
+) -> Result<Vec<Arc<dyn ExecutionPlan>>> {
     let mut scans = vec![];
     // A node's data is whether its output may have any number of partitions.
     let mut root = PlanContext::<bool>::new_default(Arc::clone(plan));
     root.data = true;
     root.transform_down(|mut node| {
-        if parquet_scan(&node.plan).is_some() {
+        if is_read(&node.plan) {
             if node.data {
                 scans.push(Arc::clone(&node.plan));
             }
@@ -195,7 +205,8 @@ pub(crate) fn free_scans(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<Arc<dyn Ex
 /// The number of hash, sort, aggregate and explicitly distributed partitions is unchanged. With
 /// `cached`, the scans read through a cache, which reads what it holds from local disk: only
 /// those that fetch at least [`MIN_REMOTE_BYTES`] of what they read from their store are read in
-/// more partitions.
+/// more partitions. A read of files as they are listed is read in more streams alike: see
+/// [`remote_read_streams`].
 pub(super) fn overlap_remote_reads(
     plan: Arc<dyn ExecutionPlan>,
     cores: usize,
@@ -204,11 +215,27 @@ pub(super) fn overlap_remote_reads(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     // Only automatic, read-only local queries call this. A scan may change its
     // partition count only where its parent accepts an unspecified distribution.
-    let free = free_scans(&plan)?;
+    let free = free_reads(&plan, |node| {
+        parquet_scan(node).is_some() || node.is::<IcebergReadFilesExec>()
+    })?;
     let mut remaining = available / 8;
     plan.transform_down(|node| {
         if !free.iter().any(|s| Arc::ptr_eq(s, &node)) {
             return Ok(Transformed::no(node));
+        }
+        if let Some(read) = node.downcast_ref::<IcebergReadFilesExec>() {
+            let streams = remote_read_streams(
+                read.file_scan_config(),
+                read.listed_size(),
+                cores,
+                &mut remaining,
+            );
+            return Ok(match streams {
+                Some(streams) => {
+                    Transformed::yes(Arc::new(read.with_streams(streams)) as Arc<dyn ExecutionPlan>)
+                }
+                None => Transformed::no(node),
+            });
         }
         let Some((config, _)) = parquet_scan(&node) else {
             return Ok(Transformed::no(node));
@@ -386,6 +413,39 @@ fn remote_read_groups(
     }
     *remaining -= added_working_set;
     Some(groups)
+}
+
+/// The streams in which a read of files as they are listed, whose streams take them from one
+/// queue, reads them: twice its `config`'s, where a planned scan of the same files would have its
+/// groups split by [`remote_read_groups`]. Its files are not known until they are listed, so the
+/// manifest list's count of them and their bytes, `listed`, stand for them: enough files for two
+/// per stream, of at least the bytes a group needs to be split, and each added stream holds a
+/// file of their average size, which bounds what it reads of one. Unlike a planned scan's, its
+/// files cannot be asked about the cache.
+fn remote_read_streams(
+    config: &FileScanConfig,
+    listed: Option<(u64, u64)>,
+    cores: usize,
+    remaining: &mut usize,
+) -> Option<usize> {
+    let streams = config.file_groups.len();
+    if !config.object_store_url.as_str().starts_with("s3://")
+        || !reads_in_any_order(config)
+        || streams > cores
+    {
+        return None;
+    }
+    let (files, bytes) = listed?;
+    let count = u64::try_from(streams).ok()?.max(1);
+    if files < 2 * count || u128::from(bytes / count) < 2 * MIN_PART_BYTES {
+        return None;
+    }
+    let added = usize::try_from(bytes / files).ok()?.checked_mul(streams)?;
+    if added > *remaining {
+        return None;
+    }
+    *remaining -= added;
+    Some(2 * streams)
 }
 
 /// The bytes a scan reads of `file`: its planned cost, or else its range's or the whole file's
@@ -1106,7 +1166,10 @@ fn part_slices(
 /// group without one.
 fn page_starts(footer: &ParquetMetaData, columns: Option<&[String]>) -> Vec<Option<Vec<u128>>> {
     let groups = footer.num_row_groups();
-    let Some(offsets) = footer.offset_index() else {
+    let Some(page_index) = footer
+        .page_index()
+        .filter(|page_index| page_index.has_offset_indexes())
+    else {
         return vec![None; groups];
     };
     let schema = footer.file_metadata().schema_descr();
@@ -1120,7 +1183,7 @@ fn page_starts(footer: &ParquetMetaData, columns: Option<&[String]>) -> Vec<Opti
             let widest = (0..group.num_columns())
                 .filter(|&leaf| read(leaf))
                 .max_by_key(|&leaf| group.column(leaf).compressed_size())?;
-            let locations = offsets.get(index)?.get(widest)?.page_locations();
+            let locations = page_index.offset_index(index, widest)?.page_locations();
             Some(
                 locations
                     .iter()

@@ -311,8 +311,13 @@ impl RemoteExecutionCodec {
                         options,
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
+                    // The schema evolution adapter goes as its modes (`struct_field_matching`,
+                    // `timezone_mode`), from which decoding builds it again: DataFusion refuses
+                    // to serialize a scan with an adapter factory of its own.
+                    let mut base = file_scan.clone();
+                    base.expr_adapter_factory = None;
                     let base_config = try_encode_message(serialize_file_scan_config(
-                        file_scan,
+                        &base,
                         self,
                         proto_converter,
                     )?)?;
@@ -592,7 +597,11 @@ impl RemoteExecutionCodec {
                 ),
                 dynamic_partition_overwrite: iceberg_commit_exec.dynamic_partition_overwrite(),
                 removed_data_file_paths: iceberg_commit_exec.removed_data_file_paths().to_vec(),
+                remove_dangling_deletes: iceberg_commit_exec.remove_dangling_deletes(),
                 snapshot_id: iceberg_commit_exec.snapshot_id(),
+                expected_table_uuid: iceberg_commit_exec
+                    .expected_table_uuid()
+                    .map(|uuid| uuid.to_string()),
                 validation_json: iceberg_commit_exec
                     .validation()
                     .map(|validation| self.try_encode_json(validation, "Iceberg commit validation"))

@@ -24,6 +24,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
+use lakeserve_common::storage_credentials::StorageCredentials;
 use lakeserve_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
 use lakeserve_common_datafusion::catalog::managed::metadata_location_value;
 use lakeserve_common_datafusion::catalog::{
@@ -76,6 +77,7 @@ use crate::operations::statistics_file::{
 };
 use crate::options::r#gen::{IcebergReadOptions, IcebergWriteOptions};
 use crate::physical_plan::action_schema::iceberg_action_schema;
+use crate::physical_plan::commit::commit_exec::replaced_table_error;
 use crate::physical_plan::commit::validation::{CommitValidation, ConflictFilter, IsolationLevel};
 use crate::physical_plan::plan_builder::{IcebergPlanBuilder, IcebergTableConfig};
 use crate::physical_plan::write_context::{
@@ -181,6 +183,7 @@ impl DataSource for IcebergLakeSource {
                     defer_commit: false,
                     target_file_size: None,
                     preserve_input_partitions: false,
+                    expected_table_uuid: None,
                 },
             )?),
         }))
@@ -223,7 +226,13 @@ impl LakeRelationProvider for IcebergLakeSource {
             return not_impl_err!("{}", relation_type.unsupported_reason());
         }
         crate::scoped::reject_storage_option_layers(&info.options, "Iceberg metadata tables")?;
-        let read = resolve_iceberg_read(ctx, info, IcebergReadPurpose::MetadataRelation).await?;
+        let read = resolve_iceberg_read(
+            ctx,
+            info,
+            IcebergReadPurpose::MetadataRelation,
+            VendedCredentialUse::NotApplied,
+        )
+        .await?;
         Ok(datafusion::datasource::provider_as_source(
             metadata_relation_provider(ctx, read.table_url, read.metadata_location, relation_type)
                 .await?,
@@ -319,8 +328,10 @@ impl LakeSource for IcebergLakeSource {
         ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
+        let scan = build_iceberg_scan(ctx, info).await?;
         Ok(LakeSourceMetadata {
-            schema: self.infer_schema(ctx, info).await?,
+            schema: scan.schema(),
+            iceberg_schema_version: scan.iceberg_schema_version(),
             properties: vec![],
             partition_by: None,
         })
@@ -615,6 +626,9 @@ pub struct IcebergWriteNodeOptions {
     pub target_file_size: Option<u64>,
     /// Keep independently planned file groups together through their writers.
     pub preserve_input_partitions: bool,
+    /// The UUID the table must have when the write commits: a buffered append, planned once its
+    /// table is known by its UUID, fails as if the table were not found if it was replaced.
+    pub expected_table_uuid: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1050,6 +1064,7 @@ pub(crate) async fn plan_iceberg_write(
         defer_commit,
         target_file_size,
         preserve_input_partitions,
+        expected_table_uuid,
     } = node.options().clone();
 
     let replace = matches!(mode, SinkMode::Replace);
@@ -1086,50 +1101,20 @@ pub(crate) async fn plan_iceberg_write(
         }
     }
 
-    let table_url = IcebergLakeSource::parse_table_url(vec![path]).await?;
-
-    let store = ctx
-        .runtime_env()
-        .object_store_registry
-        .get_store(&table_url)
-        .map_err(external_error)?;
-    // A catalog that holds the table's metadata pointer (an Iceberg REST catalog, or one that
-    // swaps the pointer itself) decides whether the table exists, whatever files its location
-    // holds; it creates and replaces tables together with their first snapshot.
-    let pointer_catalog_table = lakehouse_table
-        .as_ref()
-        .filter(|context| {
-            matches!(
-                context.commit,
-                CommitAuthority::IcebergRestCommit | CommitAuthority::IcebergMetadataLocationCas
-            )
-        })
-        .map(|context| context.catalog_table().to_vec());
-    let mut catalog_pointer = None;
-    let exists_res = match planned_metadata_location
-        .as_deref()
-        .or(metadata_location.as_deref())
-    {
-        Some(location) if planned_metadata_location.is_some() || catalog_managed_table => {
-            catalog_pointer = Some(location.to_string());
-            metadata_location_to_object_path_string(location)
-        }
-        _ => match &pointer_catalog_table {
-            Some(catalog_table) => {
-                match IcebergCatalogCommitCoordinator::load_metadata_location(&ctx, catalog_table)
-                    .await?
-                {
-                    Some(location) => {
-                        let path = metadata_location_to_object_path_string(&location);
-                        catalog_pointer = Some(location);
-                        path
-                    }
-                    None => plan_err!("Iceberg table does not exist: {table_url}"),
-                }
-            }
-            None => find_latest_metadata_file(&store, &table_url).await,
-        },
-    };
+    let WriteTarget {
+        table_url,
+        pointer_catalog_table,
+        catalog_pointer,
+        metadata_path: exists_res,
+    } = WriteTarget::find(
+        ctx,
+        path,
+        planned_metadata_location.as_deref(),
+        metadata_location.as_deref(),
+        catalog_managed_table,
+        lakehouse_table.as_ref(),
+    )
+    .await?;
     let table_exists = exists_res.is_ok();
 
     match mode {
@@ -1157,6 +1142,33 @@ pub(crate) async fn plan_iceberg_write(
     } else {
         None
     };
+    if let Some(expected) = expected_table_uuid
+        && table.as_ref().and_then(|table| table.metadata().table_uuid) != Some(expected)
+    {
+        return Err(replaced_table_error(&table_url));
+    }
+    if expected_table_uuid.is_some()
+        && let Some((_, schema_id)) = lakehouse_table
+            .as_ref()
+            .and_then(|t| t.iceberg_schema_version)
+        && let Some(metadata) = table.as_ref().map(|t| t.metadata())
+        && metadata.current_schema_id != schema_id
+    {
+        let prior = metadata.schemas.iter().find(|s| s.schema_id() == schema_id);
+        let same_fields = prior
+            .zip(metadata.current_schema())
+            .is_some_and(|(before, now)| {
+                before.fields().len() == now.fields().len()
+                    && before
+                        .fields()
+                        .iter()
+                        .all(|f| now.as_struct().field_by_id(f.id) == Some(f))
+                    && before.identifier_field_ids().eq(now.identifier_field_ids())
+            });
+        if !same_fields {
+            return plan_err!("table schema changed before the buffered insert committed");
+        }
+    }
     let staged_table = if defer_commit || pointer_catalog_table.is_none() {
         None
     } else {
@@ -1369,8 +1381,9 @@ pub(crate) async fn plan_iceberg_write(
         write_context,
     };
 
-    let mut builder =
-        IcebergPlanBuilder::new(physical_input, table_config, mode.clone()).with_output(output);
+    let mut builder = IcebergPlanBuilder::new(physical_input, table_config, mode.clone())
+        .with_output(output)
+        .with_expected_table_uuid(expected_table_uuid);
     if preserve_input_partitions {
         builder = builder.preserve_input_partitions();
     }
@@ -1392,6 +1405,79 @@ pub(crate) async fn plan_iceberg_write(
         builder.build_writer(ctx).await
     } else {
         builder.build(ctx).await
+    }
+}
+
+/// Where a write finds its table: the table's URL, the name of the table in the catalog
+/// that holds its metadata pointer if one does, and the path of its current metadata file, with
+/// that file's location as the catalog names it.
+pub(crate) struct WriteTarget {
+    pub(crate) table_url: Url,
+    pub(crate) pointer_catalog_table: Option<Vec<String>>,
+    pub(crate) catalog_pointer: Option<String>,
+    /// The path of the current metadata file, or the error that the table has none.
+    pub(crate) metadata_path: Result<String>,
+}
+
+impl WriteTarget {
+    pub(crate) async fn find(
+        ctx: &dyn Session,
+        path: String,
+        planned_metadata_location: Option<&str>,
+        metadata_location: Option<&str>,
+        catalog_managed_table: bool,
+        lakehouse_table: Option<&LakehouseExecutionContext>,
+    ) -> Result<Self> {
+        let table_url = IcebergLakeSource::parse_table_url(vec![path]).await?;
+
+        let store = ctx
+            .runtime_env()
+            .object_store_registry
+            .get_store(&table_url)
+            .map_err(external_error)?;
+        // A catalog that holds the table's metadata pointer (an Iceberg REST catalog, or one that
+        // swaps the pointer itself) decides whether the table exists, whatever files its location
+        // holds; it creates and replaces tables together with their first snapshot.
+        let pointer_catalog_table = lakehouse_table
+            .filter(|context| {
+                matches!(
+                    context.commit,
+                    CommitAuthority::IcebergRestCommit
+                        | CommitAuthority::IcebergMetadataLocationCas
+                )
+            })
+            .map(|context| context.catalog_table().to_vec());
+        let mut catalog_pointer = None;
+        let metadata_path = match planned_metadata_location.or(metadata_location) {
+            Some(location) if planned_metadata_location.is_some() || catalog_managed_table => {
+                catalog_pointer = Some(location.to_string());
+                metadata_location_to_object_path_string(location)
+            }
+            _ => match &pointer_catalog_table {
+                Some(catalog_table) => {
+                    match IcebergCatalogCommitCoordinator::load_metadata_location(
+                        &ctx,
+                        catalog_table,
+                    )
+                    .await?
+                    {
+                        Some(location) => {
+                            let path = metadata_location_to_object_path_string(&location);
+                            catalog_pointer = Some(location);
+                            path
+                        }
+                        None => plan_err!("Iceberg table does not exist: {table_url}"),
+                    }
+                }
+                None => find_latest_metadata_file(&store, &table_url).await,
+            },
+        };
+        Ok(Self {
+            table_url,
+            pointer_catalog_table,
+            catalog_pointer,
+            metadata_path,
+        })
     }
 }
 
@@ -1645,10 +1731,25 @@ pub(crate) async fn build_iceberg_scan(
     mut info: SourceInfo,
 ) -> Result<Arc<IcebergScan>> {
     // A read may give storage credentials of its own, which it alone reads the table with.
+    // Otherwise it reads with those its catalog vended for the access, if any.
     let credentials = crate::scoped::extract_storage_credentials(&mut info.options)?;
-    let read = resolve_iceberg_read(ctx, info, IcebergReadPurpose::DataScan).await?;
-    let (table_url, scoped) = match &credentials {
-        Some(credentials) => {
+    let vended = match &credentials {
+        Some(_) => None,
+        None => vended_storage_credentials(info.lakehouse_table.as_ref()).cloned(),
+    };
+    let catalog_table = info
+        .lakehouse_table
+        .as_ref()
+        .map(|context| context.catalog_table().join("."));
+    let read = resolve_iceberg_read(
+        ctx,
+        info,
+        IcebergReadPurpose::DataScan,
+        VendedCredentialUse::from_applied(credentials.is_some() || vended.is_some()),
+    )
+    .await?;
+    let (table_url, scoped) = match (&credentials, &vended) {
+        (Some(credentials), _) => {
             let (url, scoped) = crate::scoped::scope_read(
                 ctx,
                 &read.table_url,
@@ -1658,7 +1759,25 @@ pub(crate) async fn build_iceberg_scan(
             .await?;
             (url, Some(scoped))
         }
-        None => (read.table_url, None),
+        (None, Some(vended)) => match crate::scoped::scope_read(
+            ctx,
+            &read.table_url,
+            read.metadata_location.as_deref(),
+            vended,
+        )
+        .await
+        {
+            Ok((url, scoped)) => (url, Some(scoped)),
+            Err(error) => {
+                // As before vended credentials were applied: the server's own may still read it.
+                warn!(
+                    "Iceberg REST catalog table {} is read with the server's storage credentials, as those the catalog vended cannot be used: {error}",
+                    catalog_table.as_deref().unwrap_or_default()
+                );
+                (read.table_url, None)
+            }
+        },
+        (None, None) => (read.table_url, None),
     };
     let cache = match &scoped {
         Some(scoped) => Arc::clone(scoped.cache()),
@@ -1698,7 +1817,8 @@ pub(crate) async fn load_iceberg_read_table(
     read_purpose: IcebergReadPurpose,
 ) -> Result<(Table, IcebergReadOptions)> {
     crate::scoped::reject_storage_option_layers(&info.options, "Iceberg table procedures")?;
-    let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
+    let read =
+        resolve_iceberg_read(ctx, info, read_purpose, VendedCredentialUse::NotApplied).await?;
     let table = Table::load_with_metadata_location(
         ctx.runtime_env().as_ref(),
         IcebergMetadataCache::of(ctx.config())?.as_ref(),
@@ -1715,10 +1835,36 @@ struct IcebergResolvedRead {
     options: IcebergReadOptions,
 }
 
+/// Whether an access to a catalog table reads with storage credentials other than the server's:
+/// those its catalog vended, or the read's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VendedCredentialUse {
+    Applied,
+    NotApplied,
+}
+
+impl VendedCredentialUse {
+    fn from_applied(applied: bool) -> Self {
+        if applied {
+            Self::Applied
+        } else {
+            Self::NotApplied
+        }
+    }
+}
+
+/// The storage credentials that the catalog of a table vended for the access in `context`.
+fn vended_storage_credentials(
+    context: Option<&LakehouseExecutionContext>,
+) -> Option<&StorageCredentials> {
+    context?.rest_session.as_ref()?.vended_credentials.get()
+}
+
 async fn resolve_iceberg_read(
     ctx: &dyn Session,
     info: SourceInfo,
     read_purpose: IcebergReadPurpose,
+    vended: VendedCredentialUse,
 ) -> Result<IcebergResolvedRead> {
     let SourceInfo {
         paths,
@@ -1734,10 +1880,10 @@ async fn resolve_iceberg_read(
 
     match read_purpose {
         IcebergReadPurpose::DataScan => {
-            validate_iceberg_read_lakehouse_context(lakehouse_table.as_ref())?
+            validate_iceberg_read_lakehouse_context(lakehouse_table.as_ref(), vended)?
         }
         IcebergReadPurpose::MetadataRelation => {
-            validate_iceberg_lakehouse_storage_access(lakehouse_table.as_ref())?
+            check_iceberg_lakehouse_storage_access(lakehouse_table.as_ref(), vended)?
         }
     }
     let table_url = IcebergLakeSource::parse_table_url(paths).await?;
@@ -1758,11 +1904,12 @@ async fn resolve_iceberg_read(
 
 fn validate_iceberg_read_lakehouse_context(
     lakehouse_table: Option<&LakehouseExecutionContext>,
+    vended: VendedCredentialUse,
 ) -> Result<()> {
     let Some(context) = lakehouse_table else {
         return Ok(());
     };
-    validate_iceberg_lakehouse_storage_access(Some(context))?;
+    check_iceberg_lakehouse_storage_access(Some(context), vended)?;
     if context.scan == ScanAuthority::IcebergRestServerSide {
         // TODO: Implement Iceberg REST server-side scan planning sessions before
         // allowing server-mode tables to fall through to client-side storage access.
@@ -1774,8 +1921,17 @@ fn validate_iceberg_read_lakehouse_context(
     Ok(())
 }
 
+/// Checks how an access to a catalog table that does not read with the storage credentials its
+/// catalog vended may reach storage.
 pub(crate) fn validate_iceberg_lakehouse_storage_access(
     lakehouse_table: Option<&LakehouseExecutionContext>,
+) -> Result<()> {
+    check_iceberg_lakehouse_storage_access(lakehouse_table, VendedCredentialUse::NotApplied)
+}
+
+fn check_iceberg_lakehouse_storage_access(
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    vended: VendedCredentialUse,
 ) -> Result<()> {
     let Some(context) = lakehouse_table else {
         return Ok(());
@@ -1791,16 +1947,13 @@ pub(crate) fn validate_iceberg_lakehouse_storage_access(
             context.catalog_table().join(".")
         );
     }
-    if context
-        .rest_session
-        .as_ref()
-        .is_some_and(|session| session.storage_credential_count > 0)
+    if vended == VendedCredentialUse::NotApplied
+        && vended_storage_credentials(Some(context)).is_some()
     {
-        // TODO: Apply REST vended credentials to operation-scoped storage access, as reads
-        // with storage options do through `crate::scoped` (the credentials are the same
-        // FileIO properties; the catalog context carries only their count so far).
+        // TODO: Apply vended credentials to writes, metadata tables and procedures, which
+        // register no scoped store yet.
         warn!(
-            "Iceberg REST catalog table {} advertises vended storage credentials, which is not implemented yet",
+            "Iceberg REST catalog table {} vends storage credentials, which only reads of its data use; this access uses the server's own",
             context.catalog_table().join(".")
         );
     }
@@ -2076,7 +2229,7 @@ mod tests {
     use lakeserve_common_datafusion::catalog::{
         CatalogProviderId, CatalogTableIdentity, CommitAuthority, IcebergRestTableSessionRef,
         LakehouseAuthority, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
-        TableLifecycle,
+        TableLifecycle, VendedStorageCredentials,
     };
 
     use super::*;
@@ -2101,6 +2254,7 @@ mod tests {
                         defer_commit,
                         target_file_size: None,
                         preserve_input_partitions: false,
+                        expected_table_uuid: None,
                     },
                 )?;
                 let expected = if defer_commit {
@@ -2338,7 +2492,10 @@ mod tests {
             ScanAuthority::IcebergRestServerSide,
         );
 
-        let result = validate_iceberg_read_lakehouse_context(Some(&context));
+        let result = validate_iceberg_read_lakehouse_context(
+            Some(&context),
+            VendedCredentialUse::NotApplied,
+        );
         assert!(matches!(
             &result,
             Err(err) if format!("{err}").contains("requires server-side scan planning")
@@ -2368,6 +2525,7 @@ mod tests {
             scan_planning_mode: Some("client".to_string()),
             storage_credential_count: 0,
             remote_signing_enabled: true,
+            vended_credentials: Default::default(),
         });
 
         let result = validate_iceberg_lakehouse_storage_access(Some(&context));
@@ -2397,9 +2555,56 @@ mod tests {
             scan_planning_mode: Some("client".to_string()),
             storage_credential_count: 1,
             remote_signing_enabled: false,
+            vended_credentials: Default::default(),
         });
 
         let result = validate_iceberg_lakehouse_storage_access(Some(&context));
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn data_reads_take_the_credentials_the_catalog_vended() {
+        let mut context = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("rest".to_string()),
+            vec!["rest".to_string(), "db".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some("s3://bucket/table".to_string()),
+            },
+            LakehouseOperation::Read,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+        assert!(vended_storage_credentials(None).is_none());
+        assert!(vended_storage_credentials(Some(&context)).is_none());
+        let credentials = StorageCredentials::from_vended(
+            "s3",
+            [("s3.access-key-id", "AKIA"), ("s3.secret-access-key", "S")],
+        )
+        .ok()
+        .flatten();
+        assert!(credentials.is_some());
+        context.rest_session = Some(IcebergRestTableSessionRef {
+            fingerprint: "rest-session".to_string(),
+            scan_planning_mode: Some("client".to_string()),
+            storage_credential_count: 1,
+            remote_signing_enabled: false,
+            vended_credentials: VendedStorageCredentials::new(credentials),
+        });
+        assert!(matches!(
+            vended_storage_credentials(Some(&context)),
+            Some(StorageCredentials::S3(_))
+        ));
+        for vended in [
+            VendedCredentialUse::Applied,
+            VendedCredentialUse::NotApplied,
+        ] {
+            assert!(validate_iceberg_read_lakehouse_context(Some(&context), vended).is_ok());
+        }
     }
 }

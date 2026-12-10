@@ -220,6 +220,8 @@ impl GlueClient {
             .clone()
             .unwrap_or_else(|| format!("https://glue.{}.amazonaws.com", options.region));
         let http = reqwest::Client::builder()
+            // Only the Iceberg REST catalog asks for gzip.
+            .no_gzip()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .build()

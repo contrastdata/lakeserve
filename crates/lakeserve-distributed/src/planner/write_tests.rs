@@ -14,6 +14,7 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::union::UnionExec;
 use lakeserve_iceberg::SnapshotUpdateKind;
 use lakeserve_iceberg::physical_plan::write_requirements::{WriteDistribution, WriteKey};
 use lakeserve_iceberg::physical_plan::{
@@ -149,7 +150,7 @@ async fn writing_stages_scan_in_a_partition_per_core() {
         let Some(StagePlan::Leaf { plan, partitioned }) = planner.stage_plan(stage).unwrap() else {
             panic!("a scan of files is a leaf stage");
         };
-        let assignments = planner.place_leaf(&partitioned);
+        let assignments = planner.place_leaf(&partitioned, false);
         assert_eq!(assignments.len(), 2);
         for assignment in assignments {
             let cores = workers[assignment.worker].cores as usize;
@@ -199,6 +200,89 @@ async fn writer_effects_do_not_move_commits_or_barriers() {
     assert_eq!(counts.iter().sum::<usize>(), 3);
     assert_eq!(counts.len(), 2);
     assert!(!placed.exists(|node| Ok(qualify::is_writer(node))).unwrap());
+}
+
+#[tokio::test]
+async fn a_rewrite_of_data_files_stages_its_writers_as_an_insert_does() {
+    let table: url::Url = "file:///distributed-write/".parse().unwrap();
+    // The scan of the file groups: a partition for each writer.
+    let input = UnionExec::try_new(vec![scan(), scan()]).unwrap();
+    let options = IcebergWriterExecOptions {
+        rewrite_lineage: true,
+        ..Default::default()
+    };
+    let context = prepare_iceberg_write_context(
+        &table,
+        None,
+        &options,
+        &[],
+        &PhysicalSinkMode::Append,
+        input.schema().as_ref(),
+    )
+    .unwrap();
+    let writer: Arc<dyn ExecutionPlan> = Arc::new(
+        IcebergWriterExec::new(
+            input,
+            table.clone(),
+            vec![],
+            PhysicalSinkMode::Append,
+            false,
+            options,
+            context,
+        )
+        .unwrap(),
+    );
+    assert_eq!(effects(&writer).unwrap(), Effects::Staged);
+    let rewrite: Arc<dyn ExecutionPlan> = Arc::new(
+        IcebergCommitExec::new(
+            Arc::new(CoalescePartitionsExec::new(writer)),
+            table,
+            None,
+            SnapshotUpdateKind::RewriteDataFiles,
+        )
+        .with_removed_data_file_paths(vec!["file-0.parquet".to_string()])
+        .with_remove_dangling_deletes(true),
+    );
+    assert_eq!(effects(&rewrite).unwrap(), Effects::Immediate);
+    let workers = [worker("a", 2), worker("b", 8)];
+    let options = DistributedOptions {
+        single_worker_threshold: 0,
+        ..Default::default()
+    };
+    let mut planner = planner(&workers, &options).await;
+    let placed = planner
+        .cut_checked(rewrite, &ConfigOptions::default())
+        .unwrap()
+        .unwrap();
+    // The commit stays on the coordinator, with what it replaces.
+    let commit = placed.downcast_ref::<IcebergCommitExec>().unwrap();
+    assert_eq!(
+        commit.snapshot_update_kind(),
+        SnapshotUpdateKind::RewriteDataFiles
+    );
+    assert!(commit.remove_dangling_deletes());
+    assert_eq!(commit.removed_data_file_paths(), &["file-0.parquet"]);
+    assert!(!placed.exists(|node| Ok(qualify::is_writer(node))).unwrap());
+    let gather = writer_gather(&placed);
+    assert_eq!(gather.tasks().len(), 2);
+    for task in gather.tasks() {
+        let decoded =
+            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &task.plan).unwrap();
+        assert_eq!(effects(&decoded).unwrap(), Effects::Staged);
+        let mut lineage = false;
+        decoded
+            .apply(|node| {
+                if let Some(writer) = node.downcast_ref::<IcebergWriterExec>() {
+                    lineage = writer.options().rewrite_lineage;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert!(
+            lineage,
+            "the writers keep the lineage of the rows they rewrite"
+        );
+    }
 }
 
 #[tokio::test]

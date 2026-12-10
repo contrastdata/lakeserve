@@ -12,9 +12,9 @@ use datafusion::physical_expr::{PhysicalExpr, conjunction, split_conjunction};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder, filter_statistics};
 use datafusion::physical_plan::operator_statistics::{
-    ExtendedStatistics, FilterStatisticsProvider, StatisticsProvider, StatisticsResult,
-    ndv_after_selectivity,
+    ExtendedStatistics, StatisticsProvider, StatisticsResult, ndv_after_selectivity,
 };
+use datafusion::physical_plan::statistics::StatisticsArgs;
 
 use super::aggregate::aggregate_selectivity;
 use super::comparison::{comparison_selectivity, literal_ranges, unknown_value_selectivity};
@@ -25,6 +25,66 @@ use super::values::{ScanFiles, boolean_selectivity, compared_distinct, value_sel
 /// The selectivity, in percent, that DataFusion's filter estimate gives a predicate it cannot
 /// analyze, as it estimates the filters of scans (`filter_statistics`).
 const DEFAULT_SELECTIVITY: u8 = 20;
+
+/// DataFusion's estimate of a filter (`FilterExec`'s own), with the distinct count of each column
+/// thinned to the rows that pass the predicate before a fetch (see [`ndv_after_selectivity`]), as
+/// DataFusion's former `FilterStatisticsProvider` estimated filters.
+#[derive(Debug, Default)]
+pub struct FilterStatisticsProvider;
+
+impl StatisticsProvider for FilterStatisticsProvider {
+    fn matches(&self, plan: &dyn ExecutionPlan) -> bool {
+        plan.downcast_ref::<FilterExec>().is_some()
+    }
+
+    fn compute_statistics(
+        &self,
+        plan: &dyn ExecutionPlan,
+        child_stats: &[ExtendedStatistics],
+    ) -> Result<StatisticsResult> {
+        let (Some(filter), [input, ..]) = (plan.downcast_ref::<FilterExec>(), child_stats) else {
+            return Ok(StatisticsResult::Delegate);
+        };
+        let inputs = [Arc::clone(input.base_arc())];
+        let args = StatisticsArgs::new();
+        // The rows that pass the predicate, before the filter's fetch stops it.
+        let unfetched = match filter.fetch() {
+            Some(_) => {
+                let unfetched = FilterExecBuilder::from(filter).with_fetch(None).build()?;
+                unfetched.statistics_from_inputs(&inputs, &args)?
+            }
+            None => filter.statistics_from_inputs(&inputs, &args)?,
+        };
+        let mut statistics = match filter.fetch() {
+            Some(_) => Arc::unwrap_or_clone(filter.statistics_from_inputs(&inputs, &args)?),
+            None => Arc::unwrap_or_clone(Arc::clone(&unfetched)),
+        };
+        if let (Some(&input_rows), Some(&passed)) = (
+            input.base().num_rows.get_value(),
+            unfetched.num_rows.get_value(),
+        ) && input_rows > 0
+            && passed < input_rows
+        {
+            let selectivity = passed as f64 / input_rows as f64;
+            let rows = statistics.num_rows.get_value().copied();
+            for (column, thinned) in statistics
+                .column_statistics
+                .iter_mut()
+                .zip(&unfetched.column_statistics)
+            {
+                if let Some(&distinct) = thinned.distinct_count.get_value() {
+                    let distinct = ndv_after_selectivity(distinct, input_rows, selectivity);
+                    // A fetch leaves no more distinct values than rows.
+                    column.distinct_count =
+                        Precision::Inexact(rows.map_or(distinct, |rows| distinct.min(rows)));
+                }
+            }
+        }
+        Ok(StatisticsResult::Computed(ExtendedStatistics::new(
+            statistics,
+        )))
+    }
+}
 
 /// Estimates the conjuncts of filters that DataFusion's filter estimate cannot: comparisons of
 /// two columns, patterns and functions of a string column, comparisons of aggregates, and
@@ -316,13 +376,15 @@ impl Conjuncts<'_> {
 }
 
 /// The conjunction of `conjuncts`, if there are any.
-fn conjunction_of(conjuncts: Vec<Arc<dyn PhysicalExpr>>) -> Option<Arc<dyn PhysicalExpr>> {
+pub(super) fn conjunction_of(
+    conjuncts: Vec<Arc<dyn PhysicalExpr>>,
+) -> Option<Arc<dyn PhysicalExpr>> {
     (!conjuncts.is_empty()).then(|| conjunction(conjuncts))
 }
 
 /// Whether a conjunct of a scan's filter holds when the scan is planned, unlike the dynamic
 /// filters that joins fill while they run.
-fn is_static(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
+pub(super) fn is_static(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
     conjunct
         .downcast_ref::<DynamicFilterPhysicalExpr>()
         .is_none()
@@ -333,7 +395,7 @@ fn is_static(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
 
 /// `statistics` of the rows a further filter of `selectivity` keeps, its distinct counts thinned
 /// as DataFusion's [`FilterStatisticsProvider`] thins them.
-fn with_selectivity(statistics: Statistics, selectivity: f64) -> Statistics {
+pub(super) fn with_selectivity(statistics: Statistics, selectivity: f64) -> Statistics {
     let selectivity = selectivity.clamp(0.0, 1.0);
     let rows = statistics.num_rows.get_value().copied();
     let scaled = |count: Precision<usize>| {
@@ -388,6 +450,7 @@ mod tests {
     use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use datafusion::physical_plan::test::exec::StatisticsExec;
 
     use crate::statistics::statistics_registry;
@@ -410,12 +473,13 @@ mod tests {
             predicate,
             table("t", 100_000, &[100, 4]),
         )?);
-        let statistics = statistics_registry().compute_base(plan.as_ref())?;
+        let statistics = StatisticsContext::new_with_registry(statistics_registry())
+            .compute(plan.as_ref(), &StatisticsArgs::new())?;
         Ok(*statistics.num_rows.get_value().unwrap_or(&usize::MAX))
     }
 
     #[test]
-    fn comparisons_with_unknown_values_take_postgres_defaults() -> Result<()> {
+    fn comparisons_with_unknown_values_take_defaults() -> Result<()> {
         let unknown = || -> Arc<dyn PhysicalExpr> {
             Arc::new(ScalarSubqueryExpr::new(
                 DataType::Int64,
@@ -425,11 +489,9 @@ mod tests {
             ))
         };
         let t0 = || -> Arc<dyn PhysicalExpr> { Arc::new(Column::new("t0", 0)) };
-        // A third of the rows, and one of the 100 values.
-        assert_eq!(
-            filtered_rows(binary(t0(), Operator::Gt, unknown()))?,
-            33_333
-        );
+        // 5% of the rows, as Oracle takes an unpeeked bind, and one of the 100 values, as
+        // PostgreSQL takes a value it doesn't know.
+        assert_eq!(filtered_rows(binary(t0(), Operator::Gt, unknown()))?, 5000);
         assert_eq!(filtered_rows(binary(unknown(), Operator::Eq, t0()))?, 1000);
         Ok(())
     }
@@ -450,7 +512,8 @@ mod tests {
         let rows = |predicate: Arc<dyn PhysicalExpr>| -> Result<Option<usize>> {
             let plan: Arc<dyn ExecutionPlan> =
                 Arc::new(FilterExec::try_new(predicate, Arc::clone(&input))?);
-            let statistics = statistics_registry().compute_base(plan.as_ref())?;
+            let statistics = StatisticsContext::new_with_registry(statistics_registry())
+                .compute(plan.as_ref(), &StatisticsArgs::new())?;
             Ok(statistics.num_rows.get_value().copied())
         };
         let b = || -> Arc<dyn PhysicalExpr> { Arc::new(Column::new("b", 0)) };
@@ -498,7 +561,8 @@ mod tests {
                 })
                 .build();
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config.clone());
-        let statistics = statistics_registry().compute_base(plan.as_ref())?;
+        let statistics = StatisticsContext::new_with_registry(statistics_registry())
+            .compute(plan.as_ref(), &StatisticsArgs::new())?;
         // The first file's rows and a third of the second's.
         assert_eq!(statistics.num_rows, Precision::Inexact(1333));
         // The same filter above a scan that casts the column.
@@ -522,7 +586,8 @@ mod tests {
             predicate,
             DataSourceExec::from_data_source(scan),
         )?);
-        let statistics = statistics_registry().compute_base(plan.as_ref())?;
+        let statistics = StatisticsContext::new_with_registry(statistics_registry())
+            .compute(plan.as_ref(), &StatisticsArgs::new())?;
         assert_eq!(statistics.num_rows, Precision::Inexact(1333));
         Ok(())
     }
@@ -548,7 +613,8 @@ mod tests {
         let rows = |predicate| -> Result<Option<usize>> {
             let plan: Arc<dyn ExecutionPlan> =
                 Arc::new(FilterExec::try_new(predicate, Arc::clone(&input))?);
-            let statistics = statistics_registry().compute_base(plan.as_ref())?;
+            let statistics = StatisticsContext::new_with_registry(statistics_registry())
+                .compute(plan.as_ref(), &StatisticsArgs::new())?;
             Ok(statistics.num_rows.get_value().copied())
         };
         let d = || -> Arc<dyn PhysicalExpr> { Arc::new(Column::new("d", 0)) };

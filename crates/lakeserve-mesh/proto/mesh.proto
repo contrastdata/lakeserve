@@ -46,6 +46,46 @@ message WorkerRouting {
   // Outstanding core-equivalents from other coordinators. The recipient counts its own dispatches.
   uint32 other_running = 1;
   repeated CachedBuild builds = 2;
+  // The worker's query memory; absent if it has no budget, or the worker does not say.
+  WorkerMemory memory = 3;
+  // The share of the worker's CPU time that was busy, in thousandths, averaged over about two
+  // seconds: the host's CPU, or the cgroup quota that limits the worker. Absent where the worker
+  // cannot read it.
+  optional uint32 cpu_busy_permille = 4;
+  // The share of the same CPU time that the worker's own process used, as cpu_busy_permille.
+  optional uint32 process_busy_permille = 5;
+  // cpu_busy_permille plus the runnable tasks that waited for a CPU, per core, as the same average,
+  // at most 2000: the CPU's demand, which goes on beyond a busy CPU. Other processes' tasks count
+  // as far as the worker's own wait alike. Absent where the kernel does not count waits.
+  optional uint32 cpu_demand_permille = 6;
+}
+
+// A worker's query memory. `free` and `room` count what the worker holds beyond what its
+// allocator counts as used; the floor, the light bytes and grants are as the allocator counts them.
+message WorkerMemory {
+  // What the budget leaves for queries to start with: what the worker does not use, less what the
+  // queries it granted memory have yet to take of their grants.
+  uint64 free = 1;
+  // What the budget leaves beyond what the worker uses.
+  uint64 room = 2;
+  uint64 budget = 3;
+  // What a heavy query may always hold.
+  uint64 query_floor = 4;
+  // What a light query holds at most.
+  uint64 light_bytes = 5;
+  // The grants of the recipient's queries that the worker holds.
+  repeated uint64 grants = 6;
+  // The grants of the recipient's queries that ended on the worker since its last report.
+  repeated EndedGrant ended = 7;
+}
+
+// A grant that ended on a worker.
+message EndedGrant {
+  uint64 id = 1;
+  // The most the query held there at once, as the allocator counts it.
+  uint64 peak = 2;
+  // Whether the query held all it would have: it was not refused memory or cancelled for memory.
+  bool clean = 3;
 }
 
 message CachedBuild {
@@ -107,6 +147,38 @@ message StartTask {
   QueryPolicy policy = 15;
   // What the task's own stage is of the query.
   TaskRole role = 16;
+  // Whether the task's own stage observes the rows its operators output for the coordinator's
+  // history: one that scans tables or reads exchanges, when the coordinator keeps a history.
+  bool observe = 17;
+  // The ranges of data files that the task's scans read and another worker owns, with their
+  // owners: the worker reads the blocks of each range it does not hold from its owner's cache.
+  repeated OwnedRange owned_ranges = 18;
+}
+
+// Bytes `start..end` of a data file, which the worker `owner` of the task's `peers` caches.
+message OwnedRange {
+  // The URL of the object store, such as `s3://bucket`.
+  string store = 1;
+  string location = 2;
+  uint64 start = 3;
+  uint64 end = 4;
+  string owner = 5;
+  // The key that places the range, which reads of it are recorded under.
+  uint64 placement = 6;
+}
+
+// Opens a stream of bytes of a data file that the worker owns, read through its cache, for a
+// worker that does not own them: the bytes as Data frames, then End; or an Error if the worker
+// holds the object at another version or cannot read it.
+message BlockRead {
+  // The URL of the object store, such as `s3://bucket`.
+  string store = 1;
+  string location = 2;
+  // The version of the object the reader knows: its size and entity tag.
+  uint64 size = 3;
+  string e_tag = 4;
+  uint64 start = 5;
+  uint64 end = 6;
 }
 
 // How a query runs, wherever its operators run: the coordinator's QueryPolicy.
@@ -119,6 +191,16 @@ message QueryPolicy {
   // The query runs for EXPLAIN ANALYZE: each stage of the request reports what its operators
   // measured to the coordinator once it ends, as a StageMetrics frame.
   bool analyze = 3;
+  // The memory the coordinator admitted the query with on the receiving worker, which the worker
+  // charges the query until it held it there; absent if it was admitted on no memory.
+  MemoryGrant memory_grant = 4;
+}
+
+message MemoryGrant {
+  // Unique among the grants of the coordinator, not of the worker.
+  uint64 id = 1;
+  // As the allocator counts them.
+  uint64 bytes = 2;
 }
 
 // What a task's own stage is of its query.
@@ -244,10 +326,18 @@ message SharedBuildNode {
 
 // Reads the columns its input left out of the rows of its input.
 message RowFetchNode {
-  // The Parquet scan of the columns to read, as a stage's plan.
+  // The Parquet scan of the columns to read, then the row id, as a stage's plan.
   bytes source = 1;
-  // The positions in the output of the input's columns.
-  repeated uint64 kept = 2;
+  reserved 2;
+  // The input column of the row ids.
+  uint64 row_id = 3;
+  // The bits of a row id that hold its file's key.
+  uint32 file_bits = 4;
+  // The output positions that columns of the source fill, and those columns, in pairs.
+  repeated uint64 fill_positions = 5;
+  repeated uint64 fill_columns = 6;
+  // The output schema, as an Arrow IPC schema message.
+  bytes schema = 7;
 }
 
 // A file planning read: its object, its Parquet metadata and byte ranges.
@@ -291,6 +381,10 @@ message RuntimeFilterBuild {
   // The producers apply the filter in their scans (`RuntimeFilterUse.scan_filter`), which test
   // the summaries of its keys against their row groups: the build summarizes its keys.
   bool summarize = 10;
+  // The narrowest gap between keys that the summaries of each key column leave out, as the
+  // join's `key_summary_min_gaps`: the values the narrowest page of the probe side's scans
+  // spans. None (or 0) for none.
+  repeated uint64 summary_min_gaps = 11;
 }
 
 // A runtime filter the producers of `exchange` apply once the parts of all its `owners` have
@@ -306,6 +400,18 @@ message RuntimeFilterUse {
   optional uint64 scan_filter = 5;
   // How long the producer waits for the filter before its scans read, in milliseconds.
   uint64 scan_wait_ms = 6;
+  // The exchange whose producers apply the filter in their scans, if not `exchange`'s: a stage
+  // further under the probe side, whose scans read the join's dynamic filter through the stages
+  // between (an aggregate grouped by the join's keys, say). Its writer does not apply the filter,
+  // whose keys are not its rows' columns.
+  optional uint32 scan_exchange = 7;
+  // The partitions of `exchange`, by which such a producer finds the owner of a partitioned
+  // join's part that holds a row's keys; 0 for those of the producer's own exchange.
+  uint32 partitions = 8;
+  // Whether the scans still apply a filter that arrives after `scan_wait_ms`, to the files and
+  // rows they have yet to read: one that carries summaries of its keys, or that no writer
+  // applies. A filter the producer waits for none of is always applied as it arrives.
+  bool apply_late = 9;
 }
 
 // One owner's part of a runtime filter: a Bloom filter of the build keys it read.
@@ -323,6 +429,13 @@ message RuntimeFilterPart {
   uint32 filter = 8;
   uint32 chunk = 9;
   uint32 chunks = 10;
+  // The owner gave up on its part, as when it held more keys than the filter may: the filter
+  // will not be complete, and the producers waiting for it stop. No words.
+  bool abandoned = 11;
+  // The summaries of the owner's keys, one per key column (empty bytes for a column it did not
+  // summarize), as `KeySummary::to_bytes` writes them: in chunk 0 of a filter whose build
+  // summarizes its keys (`RuntimeFilterBuild.summarize`), none otherwise.
+  repeated bytes summaries = 12;
 }
 
 message ShuffleStage {
@@ -336,6 +449,8 @@ message ShuffleStage {
   repeated FileTable file_tables = 5;
   // As StartTask.routing_builds, for this producer.
   repeated bytes routing_builds = 6;
+  // As StartTask.observe, for this stage.
+  bool observe = 7;
 }
 
 message ShuffleInput {
@@ -355,6 +470,46 @@ message ShuffleInput {
   // from the others of its query. A reader of filtered rows has a fingerprint only under the
   // join that builds the filter: which rows pass depends on when the filter arrives.
   repeated uint64 filters = 7;
+  // What the exchange's rows are for the coordinator's history, if it keeps one.
+  HistoryRead history = 8;
+}
+
+// The rows of an exchange as the coordinator's history keys them: the plan that feeds the
+// exchange as planning described it, so that a stage that reads the exchange keys its own
+// operators as planning does.
+message HistoryRead {
+  // The rows, if the plan is described.
+  HistoryDescription rows = 1;
+  // If the rows are the states of an aggregation, the aggregation that finishing them computes.
+  HistoryDescription finished = 2;
+  // The dynamic filters, by id, that reduced the rows in the exchange's producers.
+  repeated uint64 filters = 3;
+}
+
+// A relation of the history: an inner join of leaves on equalities of their columns and other
+// conditions, with the leaf column that each of its output columns is.
+message HistoryDescription {
+  repeated HistoryLeaf leaves = 1;
+  repeated HistoryEquality equalities = 2;
+  repeated string residuals = 3;
+  repeated HistoryColumn columns = 4;
+}
+
+message HistoryLeaf {
+  uint64 key = 1;
+  repeated TableVersion tables = 2;
+}
+
+message HistoryEquality {
+  HistoryColumn left = 1;
+  HistoryColumn right = 2;
+}
+
+// A column of a leaf, or none if `present` is false.
+message HistoryColumn {
+  bool present = 1;
+  uint64 scan = 2;
+  string column = 3;
 }
 
 message Peer {

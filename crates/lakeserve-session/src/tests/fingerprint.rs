@@ -382,9 +382,11 @@ async fn averages_preserve_the_underlying_aggregate_order_sensitivity() -> Resul
         )
         .await?;
 
+    // DataFusion's avg says that the order of its rows is nothing to it: an average of decimals
+    // follows from the rows.
     let exact = fingerprints(&tables, "SELECT k, avg(v) FROM t GROUP BY k").await?;
     assert!(root_of(&exact)?.is_some(), "{exact}");
-    assert!(exact.contains("one of several"), "{exact}");
+    assert!(!exact.contains("one of several"), "{exact}");
     // A sum of floating-point numbers depends on the order in which they are added.
     let rounded = fingerprints(&tables, "SELECT k, avg(f) FROM t GROUP BY k").await?;
     let root = rounded.lines().next().unwrap_or_default();
@@ -834,7 +836,7 @@ async fn the_settings_of_a_session_that_change_what_its_queries_mean_change_the_
 /// The directory of the TPC-DS queries in DataFusion's tests: in a checkout of the fork beside
 /// this repository, which `ci/local-forks.toml` builds against, or else in Cargo's checkout of
 /// the commit that Cargo.toml pins.
-fn tpcds_queries() -> Result<PathBuf> {
+pub(super) fn tpcds_queries() -> Result<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let beside = manifest_dir.join("../../../datafusion/datafusion/core/tests/tpc-ds");
     if beside.is_dir() {

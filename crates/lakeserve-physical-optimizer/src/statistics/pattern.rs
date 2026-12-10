@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch};
@@ -112,12 +113,15 @@ pub(super) fn lineage_samples(
     scan_samples(config, &name)
 }
 
-/// The sampled values of the column `name` of the files of a scan.
+/// The sampled values of the column `name` of the files of a scan, once for each file: the
+/// ranges of a file that the scan reads in several partitions share its samples.
 pub(super) fn scan_samples(config: &FileScanConfig, name: &str) -> Result<Option<ArrayRef>> {
+    let mut files = HashSet::new();
     let samples = config
         .file_groups
         .iter()
         .flat_map(|group| group.iter())
+        .filter(|file| files.insert(&file.object_meta.location))
         .filter_map(|file| file.extensions.get::<ColumnSamples>()?.get(name).cloned())
         .collect::<Vec<_>>();
     if samples.is_empty() {
@@ -142,6 +146,7 @@ mod tests {
     use datafusion::physical_expr::expressions::{Column, LikeExpr, lit};
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use datafusion_datasource::source::DataSourceExec;
     use lakeserve_common_datafusion::scan::ColumnSamples;
 
@@ -194,7 +199,8 @@ mod tests {
 
     fn filtered_rows(plan: Arc<dyn ExecutionPlan>, pattern: &str) -> Result<usize> {
         let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(like(pattern), plan)?);
-        let statistics = statistics_registry().compute_base(filter.as_ref())?;
+        let statistics = StatisticsContext::new_with_registry(statistics_registry())
+            .compute(filter.as_ref(), &StatisticsArgs::new())?;
         Ok(*statistics.num_rows.get_value().unwrap_or(&usize::MAX))
     }
 
@@ -219,7 +225,8 @@ mod tests {
     #[test]
     fn scans_estimate_the_patterns_they_apply_from_their_samples() -> Result<()> {
         let plan = scan_with(names(200, 10), Some(like("%green%")));
-        let statistics = statistics_registry().compute_base(plan.as_ref())?;
+        let statistics = StatisticsContext::new_with_registry(statistics_registry())
+            .compute(plan.as_ref(), &StatisticsArgs::new())?;
         assert_eq!(statistics.num_rows, Precision::Inexact(50));
         Ok(())
     }
@@ -230,6 +237,34 @@ mod tests {
         assert_eq!(filtered_rows(scan(names(50, 25)), "%green%")?, 350);
         // Too few values to tell: the default selectivity.
         assert_eq!(filtered_rows(scan(names(5, 5)), "%green%")?, 200);
+        Ok(())
+    }
+
+    #[test]
+    fn files_read_in_ranges_count_their_samples_once() -> Result<()> {
+        let samples = || {
+            ColumnSamples(vec![(
+                "name".to_string(),
+                Arc::new(StringArray::from(names(50, 25))),
+            )])
+        };
+        let range = |start| {
+            PartitionedFile::new("a.parquet", 100)
+                .with_range(start, start + 50)
+                .with_extension(samples())
+        };
+        let schema = Schema::new(vec![Field::new("name", DataType::Utf8View, false)]);
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::new(schema))),
+        )
+        .with_file_groups(vec![
+            FileGroup::new(vec![range(0)]),
+            FileGroup::new(vec![range(50)]),
+        ])
+        .build();
+        let values = super::scan_samples(&config, "name")?.map(|values| values.len());
+        assert_eq!(values, Some(50));
         Ok(())
     }
 }

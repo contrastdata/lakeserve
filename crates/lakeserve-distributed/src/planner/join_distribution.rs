@@ -28,7 +28,6 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::{Distribution, Partitioning, PhysicalExpr};
-use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, PhysicalOptimizerRule,
 };
@@ -36,13 +35,13 @@ use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
 };
+use lakeserve_common_datafusion::input_file::is_volatile;
 use lakeserve_common_datafusion::scan::parquet_scan;
-use lakeserve_common_datafusion::statistics::planning_statistics_registry;
+use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_execution::options::{DistributedOptions, LakeserveOptions};
 
 use super::classify;
@@ -123,12 +122,10 @@ struct Input {
 impl Input {
     fn estimate(
         plan: &Arc<dyn ExecutionPlan>,
-        context: &dyn PhysicalOptimizerContext,
+        estimates: &Estimates<'_>,
+        config: &ConfigOptions,
     ) -> Result<Option<Self>> {
-        let stats = match planning_statistics_registry(context) {
-            Some(registry) => Arc::clone(registry.compute(plan.as_ref())?.base_arc()),
-            None => StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new())?,
-        };
+        let stats = estimates.statistics(plan)?;
         let Some(&rows) = stats.num_rows.get_value() else {
             return Ok(None);
         };
@@ -154,7 +151,7 @@ impl Input {
             bytes,
             table,
             minimum_table: minimum.saturating_add((rows as u64).saturating_mul(32)),
-            scan: replicated_build_bytes(plan, rows_inline_max(context.config_options())?),
+            scan: replicated_build_bytes(plan, rows_inline_max(config)?),
         }))
     }
 
@@ -316,7 +313,7 @@ fn selective_build_scan_rows(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usi
         expr.exists(|e| {
             Ok(e.is::<DynamicFilterPhysicalExpr>()
                 || e.is::<ScalarSubqueryExpr>()
-                || e.is_volatile_node())
+                || lakeserve_common_datafusion::input_file::is_volatile_node(e.as_ref()))
         })
     };
     plan.apply(|node| {
@@ -371,9 +368,9 @@ fn rows_inline_max(config: &ConfigOptions) -> Result<usize> {
 fn place_join(
     node: Arc<dyn ExecutionPlan>,
     pricing: &Pricing,
-    context: &dyn PhysicalOptimizerContext,
+    estimates: &Estimates<'_>,
+    config: &ConfigOptions,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    let config = context.config_options();
     let Some(join) = node.downcast_ref::<HashJoinExec>() else {
         return Ok(Transformed::no(node));
     };
@@ -397,7 +394,7 @@ fn place_join(
         return Ok(Transformed::no(node));
     }
     let mode = *join.partition_mode();
-    let Some(left) = Input::estimate(join.left(), context)? else {
+    let Some(left) = Input::estimate(join.left(), estimates, config)? else {
         return Ok(Transformed::no(node));
     };
     // The stage can occupy fewer workers after pruning. Preserve an established streaming build
@@ -413,7 +410,7 @@ fn place_join(
     {
         return Ok(Transformed::no(node));
     }
-    let Some(right) = Input::estimate(join.right(), context)? else {
+    let Some(right) = Input::estimate(join.right(), estimates, config)? else {
         return Ok(Transformed::no(node));
     };
     let left_repeatable = repeatable_build(join.left())?;
@@ -481,10 +478,10 @@ fn partitioned_on_keys(join: &HashJoinExec, left: bool) -> bool {
 fn filter_groups(
     node: Arc<dyn ExecutionPlan>,
     pricing: &Pricing,
-    context: &dyn PhysicalOptimizerContext,
+    estimates: &Estimates<'_>,
+    config: &ConfigOptions,
     remaining: &mut usize,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    let config = context.config_options();
     let Some(join) = node.downcast_ref::<HashJoinExec>() else {
         return Ok(Transformed::no(node));
     };
@@ -498,7 +495,7 @@ fn filter_groups(
     {
         return Ok(Transformed::no(node));
     }
-    let Some(build) = Input::estimate(join.left(), context)? else {
+    let Some(build) = Input::estimate(join.left(), estimates, config)? else {
         return Ok(Transformed::no(node));
     };
     let Some(rows) = selective_build_scan_rows(join.left())? else {
@@ -524,7 +521,7 @@ fn filter_groups(
         if 5 * bytes > 4 * u128::from(pricing.budget) * workers {
             return Ok(Transformed::no(node));
         }
-        let Some(probe) = Input::estimate(join.right(), context)? else {
+        let Some(probe) = Input::estimate(join.right(), estimates, config)? else {
             return Ok(Transformed::no(node));
         };
         Some(probe.rows)
@@ -548,6 +545,7 @@ fn filter_groups(
         build.rows,
         rows,
         partitioned_groups,
+        estimates,
     )?
     else {
         return Ok(Transformed::no(node));
@@ -604,15 +602,17 @@ impl PhysicalOptimizerRule for CostedJoinDistribution {
             ),
             scan_cap: options.replicated_scan_max_size,
         };
+        // The joins are priced by the estimates of the optimizer run, which chose their modes.
+        let estimates = Estimates::of_optimizer(context);
         let plan = plan
-            .transform_up(|node| place_join(node, &pricing, context))?
+            .transform_up(|node| place_join(node, &pricing, &estimates, config))?
             .data;
         if !options.costed_join_filter_groups {
             return Ok(plan);
         }
         let mut remaining = MAX_GROUP_REDUCTIONS;
         Ok(plan
-            .transform_up(|node| filter_groups(node, &pricing, context, &mut remaining))?
+            .transform_up(|node| filter_groups(node, &pricing, &estimates, config, &mut remaining))?
             .data)
     }
 

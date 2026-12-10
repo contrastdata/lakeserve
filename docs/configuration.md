@@ -189,7 +189,10 @@ Read once at startup.
 | `iceberg_rest`: `sigv4_region` | unset | Sign requests with AWS SigV4 for this region, using the default AWS credential chain. Required by AWS Glue's and S3 Tables' REST endpoints. Must not be empty. | Stable |
 | `iceberg_rest`: `sigv4_service` | `execute-api` | SigV4 service name: `glue` for AWS Glue, `s3tables` for S3 Tables. Requires `sigv4_region`. | Stable |
 | `iceberg_rest`: `warehouse_location` | unset | Where tables of a namespace without a location are created, as `<warehouse_location>/<namespace>.db/<table>`. AWS Glue's REST endpoint needs it for such namespaces. | Stable |
+| `iceberg_rest`: `vended_credentials` | `false` | Whether reads of tables' data use the storage credentials the catalog vends instead of the server's own, as Trino's `iceberg.rest-catalog.vended-credentials-enabled` and Spark's `header.X-Iceberg-Access-Delegation=vended-credentials` do. Turn it on for tables only the catalog grants access to, such as Snowflake-managed storage read through Horizon (see [storage credentials](iceberg.md#storage-credentials)). Such reads bypass the server's shared caches and run on a cluster's coordinator only. | Experimental |
+| `iceberg_rest`: `gzip` | `true` | Ask the catalog for gzip-compressed answers, which shrinks large table metadata 9-14x when the catalog compresses. Set it to `false` for a catalog on the same host or a fast local network, where the catalog's compressing costs more than the smaller transfer saves. | Stable |
 | `iceberg_local`: `warehouse` | required | Warehouse directory, a local path or a URL such as `s3://bucket/prefix`, in Iceberg's Hadoop catalog layout (`<warehouse>/<namespace>/<table>/metadata/v<N>.metadata.json`). A local path may contain spaces but no other URL-escaped character, such as a non-ASCII letter, `%` or `#`. A `file:` URL may escape only a space, as `%20`. Tables under a path with a space can be read by Lakeserve only (see [`iceberg_local` catalogs](iceberg.md#iceberg_local-catalogs)). | Stable |
+| `iceberg_local`: `table_defaults` | none | Table properties that new tables of the catalog get unless their statement sets them, as Iceberg's `table-default.*` catalog properties, such as `{ "lakeserve.maintenance.enabled" = "true" }` (see [maintenance](maintenance.md#which-tables)). | Experimental |
 | `glue`: `region` | required | AWS region of the Glue Data Catalog. Lakeserve writes the metadata files and Glue points to the current one, as Iceberg's `GlueCatalog` does. | Stable |
 | `glue`: `catalog_id` | unset | Catalog (AWS account) id; the caller's account when unset. | Stable |
 | `glue`: `warehouse` | unset | Where tables of a database without a location are created, as `<warehouse>/<database>.db/<table>`. | Stable |
@@ -238,6 +241,7 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | `optimizer.prefer_hash_join` | `true` | Whether hash joins are preferred to sort-merge joins when both inputs need repartitioning. Hash joins are faster but may need much more memory. Workers take the coordinator's value. | Stable |
 | `optimizer.use_statistics_registry` | `true` | Whether join reorder and join input selection use Lakeserve's cardinality estimates (key distinct counts, column ranges, sampled rows). Workers take the coordinator's value. | Stable |
 | `optimizer.expand_views_at_output` | `true` | Whether `Utf8View` and `BinaryView` results are returned as `LargeUtf8` and `LargeBinary`. Workers take the coordinator's value. | Stable |
+| `optimizer.hash_join_key_summary_pushdown` | `true` | Whether hash joins pass summaries of their build keys with their dynamic filters, so scans skip files, row groups and pages that hold none of the keys. A join keeps them only where a scan it filters has files whose bounds on the key tell them apart (a table sorted, clustered or partitioned by it), as fine as that scan's pages. Workers take the coordinator's value. | Stable |
 | `optimizer.history_statistics.enabled` | `true` | Whether the coordinator plans with row counts observed by earlier queries on Iceberg scans and inner equi-joins, while the tables changed by at most `max_drift`. Kept in memory only. | Stable |
 | `optimizer.history_statistics.size_limit` | `0` | Most bytes of those observations, least recently used dropped first; `0` for 1/256 of the server's memory, at most 64 MiB. | Stable |
 | `optimizer.history_statistics.validate_plans` | `true` | Whether a repeated query keeps a plan that uses those observations only while it is not slower. A query that runs again is also tried without the observed joins and without the observations, keeps the fastest (the observations win unless the others are 5% faster), and every 32nd run times another again, so its plan can change between runs. `false` always plans with the observations. | Stable |
@@ -254,6 +258,16 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | `spark.reattach_timeout_secs` | `300` | Seconds a reattachable execution waits for a client that went away, like Spark's `spark.connect.execute.manager.detachedTimeout`. A command keeps running meanwhile; a query stops once it has a response to send. Both hold memory and an admission place until interrupted. | Stable |
 | `spark.shutdown_grace_secs` | `5` | Seconds a stopping server (SIGINT or SIGTERM) lets running executions continue before interrupting them. See [stopping](cli.md#stopping). | Experimental |
 
+## Insert
+
+How a server buffers small inserts and commits them together. See [inserting rows](ingest.md).
+
+| Property | Default | Meaning | [Status](README.md#status) |
+|---|---|---|---|
+| `insert.interval_ms` | `500` | Least milliseconds between two commits of buffered inserts into one table; the first rows into a table commit at once. | Experimental |
+| `insert.commit_size` | `67108864` (64 MiB) | Bytes of waiting rows at which a table commits before its interval ends. | Experimental |
+| `insert.buffer_size` | `268435456` (256 MiB) | Most bytes of inserted rows a server holds over all tables, counted against its memory. More are refused with a retryable error; one statement's rows larger than this commit on their own. Also the largest `POST /v1/ingest` body. | Experimental |
+
 ## Iceberg
 
 | Property | Default | Meaning | [Status](README.md#status) |
@@ -264,12 +278,25 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | `iceberg.position_delete_cache.size_limit` | `0` | Most bytes of decoded position deletes and deletion vectors; `0` for 1/64 of the server's memory. Not set aside from queries. | Stable |
 | `iceberg.metadata_cache.max_entries` | `4096` | Table metadata files kept decoded. | Stable |
 | `iceberg.metadata_cache.max_idle_secs` | `3600` | Seconds a decoded metadata file is kept after its last use. | Stable |
+| `iceberg.metadata_cache.size_limit` | `0` | Most bytes of decoded table metadata files, least recently used evicted first; `0` for 1/64 of the server's memory. A table that commits every second writes a metadata file holding all its snapshots each time. Not set aside from queries. | Stable |
 | `iceberg.snapshot_cache.max_entries` | `256` | Snapshots whose manifest lists are kept decoded. | Stable |
 | `iceberg.snapshot_cache.max_idle_secs` | `3600` | Seconds a decoded snapshot is kept after its last use. | Stable |
 | `iceberg.storage_credentials.max_views_per_session` | `64` | Most views per session that read Iceberg tables with their own storage credentials (`CREATE TEMPORARY VIEW ... USING iceberg OPTIONS ('s3.access-key-id' ...)`). | Stable |
 | `iceberg.storage_credentials.allowed_endpoint_hosts` | `""` | Comma-separated `s3.endpoint` hosts such views may reach over plain HTTP or at non-public addresses. Other endpoints must be HTTPS at a public address, checked at view creation and on every connection. | Stable |
 | `iceberg.manifest_prefetch` | `false` | Whether all data manifests are warmed in the background after a scan or local commit. By default scans fetch only manifests whose partition summaries may match. | Experimental |
 | `iceberg.stream_files` | `true` | Whether a scan whose snapshot's files are not cached reads them as its plan lists them, so data files are read while later manifests are still fetched. It applies to the only scan of a read-only query on a single node; other scans list their files before the query starts, as every scan does when this is `false`. | Experimental |
+
+## Maintenance
+
+These keys run [background table maintenance](maintenance.md) on a coordinator. How each table is
+maintained is set by its own `lakeserve.maintenance.*` properties.
+
+| Property | Default | Meaning | [Status](README.md#status) |
+|---|---|---|---|
+| `maintenance.enabled` | `false` | Whether the coordinator maintains the Iceberg tables that set `lakeserve.maintenance.enabled` to `true`: compaction of small files, delete clean-up, snapshot expiry and statistics. `lakeserve start` sets it. Workers never maintain tables. | Experimental |
+| `maintenance.catalogs` | `[]` | Catalogs whose maintained tables are maintained; each must be in `catalog.list`. Empty means every `iceberg_local` catalog. | Experimental |
+| `maintenance.concurrency` | `2` | Maintenance actions running at once over all tables; must be positive. A table runs one at a time. | Experimental |
+| `maintenance.shutdown_grace_secs` | `5` | Seconds a stopping server waits for running actions, counted from the signal, before cancelling them. | Experimental |
 
 ## Telemetry
 
@@ -339,6 +366,7 @@ least 1 GiB, and at most `size` if set). See [Block cache and spill files](block
 | `admission.background_scan_bytes` | `1073741824` (1 GiB) | Queries whose scans read more bytes than this run in the background, at a lower OS priority. | Stable |
 | `admission.queue_timeout_ms` | unset | A fixed wait in milliseconds, in arrival order without shedding, instead of a wait based on how long queries hold their places. | Experimental |
 | `admission.background_max_running` | `0` | Background queries that run at once; `0` adds no limit beyond `max_running` and the memory each needs (see [capacity](capacity.md#background-queries)). | Experimental |
+| `admission.memory` | `on` | Whether queries start once the memory has room for what their plans need beside what running queries were granted (`on`), or without waiting for memory (`off`), background queries too. See [capacity](capacity.md#waiting-for-memory). | Experimental |
 | `admission.cpu_slots.mode` | `enforce` | How running queries share the cores: `enforce` (work beyond a query's share waits), `observe` (shares computed, nothing waits) or `off`. | Experimental |
 
 ## Mesh

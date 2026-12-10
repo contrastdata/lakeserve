@@ -1009,3 +1009,42 @@ async fn a_commit_is_read_at_once_after_an_idle_gap_or_past_the_hard_limit() {
     );
     assert_eq!(catalog.requests(), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn not_modified_and_commits_keep_when_the_state_was_loaded() {
+    let states = TableStates::new(options());
+    let catalog = Catalog::new();
+    catalog.push(loaded(1, "v1", Some("e1")));
+    let first = states.get(key(), catalog.fetch()).await.unwrap();
+    let loaded_at = states.loaded_at(&key(), &first).unwrap();
+
+    // A 304 validates the held state without sending it again.
+    advance(MAX_STALENESS).await;
+    catalog.push(Ok(Fetched::NotModified));
+    let validated = states.get(key(), catalog.fetch()).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &validated));
+    assert_eq!(states.loaded_at(&key(), &validated), Some(loaded_at));
+
+    // A commit's metadata replaces the held result, with what the catalog sent before.
+    advance(REVALIDATE).await;
+    states.committed(
+        &key(),
+        "v2",
+        &result(2, "v2").metadata,
+        Some("e2".to_string()),
+    );
+    let committed = states.fresh(&key(), None).unwrap();
+    assert_eq!(location(&committed), "v2");
+    assert_eq!(states.loaded_at(&key(), &committed), Some(loaded_at));
+    assert_eq!(states.loaded_at(&key(), &first), None);
+
+    // A full response is loaded now.
+    advance(MAX_STALENESS).await;
+    catalog.push(loaded(3, "v3", Some("e3")));
+    let reloaded = states.get(key(), catalog.fetch()).await.unwrap();
+    assert_eq!(location(&reloaded), "v3");
+    assert_eq!(
+        states.loaded_at(&key(), &reloaded),
+        Some(loaded_at + 2 * MAX_STALENESS + REVALIDATE)
+    );
+}

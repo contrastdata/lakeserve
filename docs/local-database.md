@@ -30,9 +30,17 @@ The configuration file and `LAKESERVE_` variables override these, for example to
 catalog. `catalog.list` replaces the whole list, so name `local` in it too (see
 [how settings combine](configuration.md#how-settings-combine)).
 
-A local database does not maintain its tables. Spark can, through a Hadoop catalog on the
-warehouse directory. A table that sets `write.metadata.delete-after-commit.enabled` keeps at most
+A local database maintains the tables it creates: it merges their small files, rewrites files
+with many deletes, expires old snapshots and keeps their statistics current, in the background
+(see [background table maintenance](maintenance.md)). Tables created before, and tables that set
+`lakeserve.maintenance.enabled` to `false`, are left alone: call `rewrite_data_files` and
+`expire_snapshots` for them (see [maintenance and file deletion](iceberg.md#maintenance-and-file-deletion)).
+A maintained table sets `write.metadata.delete-after-commit.enabled`, so it keeps at most
 `write.metadata.previous-versions-max` (100) old metadata files.
+
+```sh
+curl -s http://127.0.0.1:15080/v1/maintenance   # what maintenance is doing
+```
 
 ## HTTP endpoint and web UI
 

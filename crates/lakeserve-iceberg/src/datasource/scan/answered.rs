@@ -95,7 +95,7 @@ impl TableProvider for AnsweredFiles {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -106,7 +106,7 @@ impl TableProvider for AnsweredFiles {
         )?);
         let listed = listing.schema();
         let fields: Vec<usize> = match projection {
-            Some(projection) => projection.clone(),
+            Some(projection) => projection.to_vec(),
             None => (0..self.schema.fields().len()).collect(),
         };
         let expressions = fields

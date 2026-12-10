@@ -10,7 +10,7 @@ use lakeserve_common_datafusion::catalog::{
     TableLifecycle,
 };
 use tempfile::TempDir;
-use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+use wiremock::matchers::{header, header_regex, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
@@ -140,6 +140,7 @@ impl TestContext {
                     format: "iceberg".to_string(),
                     requirements: vec![],
                     updates: vec![],
+                    expected_local_metadata_location: None,
                     payload: None,
                 },
             )
@@ -155,6 +156,8 @@ fn test_options(properties: HashMap<String, String>) -> IcebergRestCatalogOption
         table_state: TableStateOptions::default(),
         metadata_files: None,
         warehouse_location: None,
+        gzip: true,
+        vended_credentials: true,
     }
 }
 
@@ -181,6 +184,42 @@ fn simple_create_table_options() -> CreateTableOptions {
         is_external: false,
         is_write_precondition: true,
     }
+}
+
+#[test]
+fn a_variant_column_is_created_as_iceberg_variant() -> CatalogResult<()> {
+    // As the plan resolves VARIANT: a struct of the value and the marked metadata.
+    let variant = DataType::Struct(
+        vec![
+            Field::new("value", DataType::Binary, false),
+            lakeserve_common_datafusion::variant::variant_metadata_field(DataType::Binary, false),
+        ]
+        .into(),
+    );
+    let columns = [("id", DataType::Int64), ("v", variant)].map(|(name, data_type)| {
+        CreateTableColumnOptions {
+            name: name.to_string(),
+            data_type,
+            nullable: true,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+        }
+    });
+    let fields = columns_to_nested_fields(&columns, FormatVersion::V3)?;
+    let types = fields
+        .iter()
+        .map(|field| field.field_type.as_ref().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        types,
+        [
+            Type::Primitive(lakeserve_iceberg::PrimitiveType::Long),
+            Type::Primitive(lakeserve_iceberg::PrimitiveType::Variant),
+        ]
+    );
+    Ok(())
 }
 
 fn create_table_response_with_access_session_hints() -> serde_json::Value {
@@ -408,7 +447,7 @@ async fn test_prefix_merge_matrix() {
         None,
     )
     .await;
-    assert_eq!(config.prefix(), Some("default_prefix"));
+    assert_eq!(config.prefix().as_deref(), Some("default_prefix"));
 
     let config = load_merged_test_config(
         HashMap::from([(
@@ -423,7 +462,7 @@ async fn test_prefix_merge_matrix() {
         None,
     )
     .await;
-    assert_eq!(config.prefix(), Some("client_prefix"));
+    assert_eq!(config.prefix().as_deref(), Some("client_prefix"));
 
     let config = load_merged_test_config(
         HashMap::from([(
@@ -441,7 +480,7 @@ async fn test_prefix_merge_matrix() {
         None,
     )
     .await;
-    assert_eq!(config.prefix(), Some("server_prefix"));
+    assert_eq!(config.prefix().as_deref(), Some("server_prefix"));
 
     let config = load_merged_test_config(
         HashMap::new(),
@@ -918,7 +957,7 @@ async fn a_listing_that_times_out_is_retryable() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     Mock::given(method("GET"))
         .and(path(ctx.path("/namespaces/ns1/tables")))
         .respond_with(
@@ -1565,6 +1604,76 @@ async fn test_drop_table() {
     test_drop_table_impl(Some("test")).await;
 }
 
+#[tokio::test]
+async fn s3_tables_drops_a_table_with_its_files() {
+    let mut ctx = TestContext::new(Some("test")).await;
+    ctx.catalog.options.sigv4 = Some(SigV4Options {
+        region: "us-west-2".to_string(),
+        service: Some("s3tables".to_string()),
+    });
+    assert!(ctx.catalog.purges_dropped_tables());
+    Mock::given(method("DELETE"))
+        .and(path(ctx.path("/namespaces/ns1/tables/table1").as_str()))
+        .and(query_param("purgeRequested", "true"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&ctx.server)
+        .await;
+    let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+    for purge in [false, true] {
+        ctx.catalog
+            .drop_table(
+                &namespace,
+                "table1",
+                DropTableOptions {
+                    if_exists: false,
+                    purge,
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_prefix_is_sent_as_the_server_encodes_it() {
+    for (client, server) in [
+        (None, Some("main%7Cwarehouse")),
+        (Some("main|warehouse"), None),
+        (Some("main%7Cwarehouse"), None),
+    ] {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {},
+                "overrides": server.map_or_else(HashMap::new, |prefix| {
+                    HashMap::from([(REST_CATALOG_PROP_PREFIX, prefix)])
+                }),
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/main%7Cwarehouse/namespaces/db1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"namespace": ["db1"], "properties": {}})),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let mut properties = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), mock.uri())]);
+        if let Some(prefix) = client {
+            properties.insert(REST_CATALOG_PROP_PREFIX.to_string(), prefix.to_string());
+        }
+        let catalog =
+            IcebergRestCatalogProvider::try_new("test".to_string(), test_options(properties))
+                .unwrap();
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        catalog.get_database(&namespace).await.unwrap();
+    }
+}
+
 async fn test_drop_view_impl(name: Option<&str>) {
     let ctx = TestContext::new(name).await;
     let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
@@ -2090,6 +2199,7 @@ async fn commit(catalog: &IcebergRestCatalogProvider) -> CatalogResult<Lakehouse
                 format: "iceberg".to_string(),
                 requirements: vec![],
                 updates: vec![],
+                expected_local_metadata_location: None,
                 payload: None,
             },
         )
@@ -2195,6 +2305,131 @@ async fn get_table_of_a_missing_table_asks_once() {
     assert!(matches!(error, CatalogError::NotFound(..)), "{error:?}");
 }
 
+fn table_loaded_gzipped() -> ResponseTemplate {
+    use std::io::Write;
+    let body = serde_json::json!({
+        "metadata-location": "s3://bucket/table/metadata/v1.metadata.json",
+        "metadata": metadata_with_snapshots("s3://bucket/table/", &[1]),
+    });
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&serde_json::to_vec(&body).unwrap())
+        .unwrap();
+    ResponseTemplate::new(200)
+        .insert_header("Content-Encoding", "gzip")
+        .set_body_raw(encoder.finish().unwrap(), "application/json")
+}
+
+/// A catalog that answers `db1.table1` with the mocks a test mounts and asks for it again on
+/// every read, conditionally on the held ETag.
+async fn revalidating_catalog() -> (MockServer, IcebergRestCatalogProvider) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/config"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        })))
+        .mount(&server)
+        .await;
+    let mut options = test_options(HashMap::from([(
+        REST_CATALOG_PROP_URI.to_string(),
+        server.uri(),
+    )]));
+    options.table_state.max_staleness = Duration::ZERO;
+    let catalog = IcebergRestCatalogProvider::try_new("test".to_string(), options).unwrap();
+    (server, catalog)
+}
+
+async fn mount_table_load(
+    server: &MockServer,
+    if_none_match: Option<&'static str>,
+    response: ResponseTemplate,
+    times: u64,
+) {
+    Mock::given(method("GET"))
+        .and(path("/v1/namespaces/db1/tables/table1"))
+        .and(header_regex("Accept-Encoding", r"\bgzip\b"))
+        .and(move |request: &Request| {
+            request.headers.get("If-None-Match").map(|v| v.as_bytes())
+                == if_none_match.map(str::as_bytes)
+        })
+        .respond_with(response)
+        .expect(times)
+        .mount(server)
+        .await;
+}
+
+async fn assert_loads_table(catalog: &IcebergRestCatalogProvider, loads: usize) {
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    for _ in 0..loads {
+        let table = catalog.get_table(&namespace, "table1").await.unwrap();
+        assert_eq!(
+            metadata_location(&table).as_deref(),
+            Some("s3://bucket/table/metadata/v1.metadata.json")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_table_load_asks_for_gzip_and_reads_compressed_or_plain_answers() {
+    for response in [table_loaded_gzipped(), table_loaded()] {
+        let (server, catalog) = revalidating_catalog().await;
+        mount_table_load(&server, None, response, 1).await;
+        assert_loads_table(&catalog, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn a_compressed_answer_is_revalidated_with_its_etag() {
+    for etag in ["\"v1\"", "W/\"v1\""] {
+        let (server, catalog) = revalidating_catalog().await;
+        let loaded = table_loaded_gzipped().insert_header("ETag", etag);
+        mount_table_load(&server, None, loaded, 1).await;
+        mount_table_load(&server, Some(etag), ResponseTemplate::new(304), 2).await;
+        assert_loads_table(&catalog, 3).await;
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_without_gzip_is_not_asked_for_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(|request: &Request| !request.headers.contains_key("Accept-Encoding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let options = IcebergRestCatalogOptions {
+        gzip: false,
+        vended_credentials: true,
+        ..test_options(HashMap::from([(
+            REST_CATALOG_PROP_URI.to_string(),
+            server.uri(),
+        )]))
+    };
+    IcebergRestCatalogProvider::try_new("test".to_string(), options)
+        .unwrap()
+        .prepare()
+        .await
+        .unwrap();
+}
+
+/// A proxy that compresses the answers weakens the catalog's ETag, and a catalog that compares
+/// `If-None-Match` exactly answers only the strong tag with 304.
+#[tokio::test]
+async fn a_catalog_that_answers_a_matching_weak_etag_in_full_gets_strong_ones() {
+    let (server, catalog) = revalidating_catalog().await;
+    let loaded = || table_loaded_gzipped().insert_header("ETag", "W/\"v1\"");
+    mount_table_load(&server, None, loaded(), 1).await;
+    mount_table_load(&server, Some("W/\"v1\""), loaded(), 1).await;
+    mount_table_load(&server, Some("\"v1\""), ResponseTemplate::new(304), 2).await;
+    assert_loads_table(&catalog, 4).await;
+}
+
 #[tokio::test]
 async fn get_table_recovers_when_token_rotates() {
     let dir = TempDir::new().unwrap();
@@ -2247,6 +2482,8 @@ async fn get_table_recovers_when_token_rotates() {
             table_state: TableStateOptions::default(),
             metadata_files: None,
             warehouse_location: None,
+            gzip: true,
+            vended_credentials: true,
         },
     )
     .unwrap();
@@ -2375,6 +2612,7 @@ impl TestContext {
                     format: "iceberg".to_string(),
                     requirements: vec![serde_json::json!({"type": "assert-create"})],
                     updates: create_transaction_updates(),
+                    expected_local_metadata_location: None,
                     payload: None,
                 },
             )
@@ -2717,6 +2955,37 @@ async fn a_namespace_without_a_location_uses_the_warehouse_location() {
 }
 
 #[tokio::test]
+async fn a_created_table_is_not_staged() {
+    let ctx = TestContext::new(Some("test")).await;
+    ctx.mock_get_json(
+        &ctx.path("/namespaces/db1"),
+        serde_json::json!({"namespace": ["db1"], "properties": {}}),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path(ctx.path("/namespaces/db1/tables")))
+        .and(|request: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            body["stage-create"] == false
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(create_table_response_with_access_session_hints()),
+        )
+        .expect(1)
+        .mount(&ctx.server)
+        .await;
+    let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+    let mut options = simple_create_table_options();
+    options.is_write_precondition = false;
+
+    ctx.catalog
+        .create_table(&namespace, "table1", options)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_written_table_takes_the_location_the_catalog_stages() {
     let ctx = TestContext::new(Some("test")).await;
     ctx.mock_get_json(
@@ -2972,6 +3241,167 @@ async fn begin_table_access_preserves_rest_session_hints_without_secret_values()
     assert!(!serialized.contains("session-token-secret"));
     assert!(!serialized.contains("AKIA-SECRET"));
     assert!(!serialized.contains("storage-secret"));
+}
+
+fn vended_load_table_response(config: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "metadata-location": "s3://bucket/table/metadata/v1.metadata.json",
+        "metadata": {
+            "format-version": 2,
+            "table-uuid": "12345678-1234-1234-1234-123456789012",
+            "location": "s3://bucket/table",
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"}
+            ]}]
+        },
+        "config": {"client.region": "us-west-2"},
+        "storage-credentials": [
+            {"prefix": "s3://bucket/", "config": config}
+        ]
+    })
+}
+
+async fn begin_read_access(ctx: &TestContext) -> TableAccessSession {
+    let context = LakehouseExecutionContext::catalog_table_context(
+        CatalogProviderId("test".to_string()),
+        vec!["test".to_string(), "db1".to_string(), "table1".to_string()],
+        CatalogTableIdentity {
+            table_id: None,
+            table_uri: Some("s3://bucket/table".to_string()),
+        },
+        LakehouseOperation::Read,
+        LakehouseFormat::Iceberg,
+        LakehouseAuthority::CatalogAuthoritative {
+            lifecycle: TableLifecycle::External,
+            pointer: MetadataPointerAuthority::IcebergRest,
+            commit: CommitAuthority::IcebergRestCommit,
+        },
+        ScanAuthority::ClientLakeSource,
+    );
+    ctx.catalog
+        .begin_table_access(
+            &Namespace::try_from(vec!["db1".to_string()]).unwrap(),
+            "table1",
+            BeginTableAccessRequest {
+                context,
+                purpose: TableAccessPurpose::DataRead,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn begin_table_access_carries_the_credentials_the_catalog_vended() {
+    let ctx = TestContext::new(Some("test")).await;
+    Mock::given(method("GET"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .and(header(
+            "X-Iceberg-Access-Delegation",
+            REST_ACCESS_DELEGATION_VENDED_CREDENTIALS,
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(vended_load_table_response(
+                serde_json::json!({
+                    "s3.access-key-id": "AKIA-VENDED",
+                    "s3.secret-access-key": "vended-secret",
+                    "s3.session-token": "vended-session",
+                    "s3.session-token-expires-at-ms": "4102444800000"
+                }),
+            )),
+        )
+        .expect(1)
+        .mount(&ctx.server)
+        .await;
+
+    let session = begin_read_access(&ctx).await;
+    let rest_session = session.context.rest_session.as_ref().unwrap();
+    let Some(lakeserve_common::storage_credentials::StorageCredentials::S3(s3)) =
+        rest_session.vended_credentials.get()
+    else {
+        panic!("expected vended S3 credentials");
+    };
+    assert_eq!(s3.access_key_id.expose(), "AKIA-VENDED");
+    assert_eq!(s3.secret_access_key.expose(), "vended-secret");
+    assert_eq!(
+        s3.session_token.as_ref().unwrap().expose(),
+        "vended-session"
+    );
+    assert_eq!(s3.region.as_deref(), Some("us-west-2"));
+
+    for text in [
+        serde_json::to_string(&session.context).unwrap(),
+        format!("{session:?}"),
+    ] {
+        for secret in ["AKIA-VENDED", "vended-secret", "vended-session"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn begin_table_access_leaves_vended_credentials_unused_when_turned_off() {
+    let mut ctx = TestContext::new(Some("test")).await;
+    ctx.catalog.options.vended_credentials = false;
+    Mock::given(method("GET"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(vended_load_table_response(
+                serde_json::json!({
+                    "s3.access-key-id": "AKIA-VENDED",
+                    "s3.secret-access-key": "vended-secret",
+                    "s3.session-token-expires-at-ms": "0"
+                }),
+            )),
+        )
+        .expect(1)
+        .mount(&ctx.server)
+        .await;
+
+    let session = begin_read_access(&ctx).await;
+    let rest_session = session.context.rest_session.as_ref().unwrap();
+    assert_eq!(rest_session.storage_credential_count, 1);
+    assert!(rest_session.vended_credentials.get().is_none());
+}
+
+#[tokio::test]
+async fn begin_table_access_loads_again_for_credentials_about_to_expire() {
+    let ctx = TestContext::new(Some("test")).await;
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 60_000;
+    // Both loads are sent in full: the second one does not revalidate what the first one held.
+    Mock::given(method("GET"))
+        .and(path(ctx.path("/namespaces/db1/tables/table1")))
+        .and(|request: &Request| !request.headers.contains_key("If-None-Match"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"v1\"")
+                .set_body_json(vended_load_table_response(serde_json::json!({
+                    "s3.access-key-id": "AKIA-VENDED",
+                    "s3.secret-access-key": "vended-secret",
+                    "s3.session-token-expires-at-ms": expires_at.to_string()
+                }))),
+        )
+        .expect(2)
+        .mount(&ctx.server)
+        .await;
+
+    let session = begin_read_access(&ctx).await;
+    // Credentials the catalog keeps vending about to expire are still used.
+    assert!(
+        session
+            .context
+            .rest_session
+            .as_ref()
+            .unwrap()
+            .vended_credentials
+            .get()
+            .is_some()
+    );
 }
 
 async fn test_get_view_impl(name: Option<&str>) {
@@ -3514,7 +3944,7 @@ async fn commit_response_timeout_is_unknown() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -3537,9 +3967,9 @@ async fn a_commit_is_not_cut_off_at_the_time_limit_of_reads() {
     let mut ctx = TestContext::new(Some("test")).await;
     ctx.catalog.resolved_catalog_config().await.unwrap();
     ctx.catalog.http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_millis(100), true).unwrap();
     ctx.catalog.write_http_client =
-        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_secs(5)).unwrap();
+        rest_http_client(REST_CONNECT_TIMEOUT, Duration::from_secs(5), true).unwrap();
     Mock::given(method("POST"))
         .and(path(ctx.path("/namespaces/db1/tables/table1")))
         .respond_with(
@@ -3645,6 +4075,8 @@ async fn bootstrap_config_recovers_when_token_rotates_before_response() {
             table_state: TableStateOptions::default(),
             metadata_files: None,
             warehouse_location: None,
+            gzip: true,
+            vended_credentials: true,
         },
     )
     .unwrap();
@@ -3829,6 +4261,8 @@ async fn drop_database_cascade_recovers_when_token_rotates_midway() {
         table_state: TableStateOptions::default(),
         metadata_files: None,
         warehouse_location: None,
+        gzip: true,
+        vended_credentials: true,
     };
     let catalog = IcebergRestCatalogProvider::try_new(String::new(), options).unwrap();
 

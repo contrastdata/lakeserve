@@ -296,7 +296,25 @@ impl PlanResolver<'_> {
                 table,
                 column_match,
             } => {
-                let info = self.resolve_table_info(&table).await?;
+                let mut info = self.resolve_table_info(&table).await?;
+                if let Some(version) = self.buffered_target {
+                    let current = info
+                        .as_mut()
+                        .and_then(|i| i.lakehouse_table.as_mut())
+                        .and_then(|context| context.iceberg_schema_version.as_mut());
+                    let Some(current) = current.filter(|v| v.0 == version.0) else {
+                        return Err(PlanError::analysis(format!(
+                            "[TABLE_OR_VIEW_NOT_FOUND] The table {} was dropped or replaced",
+                            quote_table_name(&table)
+                        )));
+                    };
+                    *current = version;
+                }
+                if !insert_partition.is_empty()
+                    && let Some(context) = info.as_mut().and_then(|i| i.lakehouse_table.as_mut())
+                {
+                    context.iceberg_schema_version = None;
+                }
 
                 // Return early if the target exists and the mode says to skip
                 if matches!(mode, WriteMode::IgnoreIfExists) && info.is_some() {
@@ -424,7 +442,7 @@ impl PlanResolver<'_> {
                     {
                         *items = super::catalog::table::with_default_owner(
                             &write_format,
-                            std::mem::take(items),
+                            defaults.table_properties(&write_format, std::mem::take(items)),
                         );
                     }
                     if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
@@ -674,7 +692,7 @@ impl PlanResolver<'_> {
                     .iter()
                     .map(|part| part.as_ref().to_string())
                     .collect::<Vec<_>>();
-                let lakehouse_table = self
+                let mut lakehouse_table = self
                     .resolve_lakehouse_table_context(
                         &catalog_table,
                         LakehouseOperation::Read,
@@ -726,6 +744,7 @@ impl PlanResolver<'_> {
                                 ))
                             })?;
                         columns = Self::merge_format_columns(columns, metadata.schema.as_ref());
+                        lakehouse_table.iceberg_schema_version = metadata.iceberg_schema_version;
                         Self::use_column_names(
                             &columns,
                             &mut partition_by,

@@ -82,6 +82,11 @@ impl StoreContext {
         self
     }
 
+    pub(crate) fn restrict_to_store(mut self, scope: Arc<str>) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
     pub(crate) fn with_manifest_schemas(mut self, schemas: Arc<[crate::spec::Schema]>) -> Self {
         self.manifest_schemas = schemas;
         self

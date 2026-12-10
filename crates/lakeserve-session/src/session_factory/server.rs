@@ -29,8 +29,10 @@ use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, TARGET_PARTITIONS};
 use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
 use lakeserve_common_datafusion::session::topology::Deployment;
+use lakeserve_common_datafusion::statistics::SessionRegistry;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
+use lakeserve_iceberg::operations::commit_retry::CommitTurns;
 use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
 use lakeserve_object_store::DynamicObjectStoreRegistry;
 use lakeserve_physical_optimizer::{
@@ -90,6 +92,9 @@ pub struct ServerSessionFactory {
     /// The states of tables that the queries of sessions with a maximum staleness read.
     table_pins: Arc<TablePins>,
     iceberg_cache: Arc<IcebergMetadataCache>,
+    /// The turns of the sessions' commit attempts, so that the server commits to a table one
+    /// attempt at a time.
+    commit_turns: Arc<CommitTurns>,
     cardinality_history: Option<Arc<CardinalityHistory>>,
     parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
     plan_artifacts: Option<Arc<ArtifactCache>>,
@@ -157,6 +162,7 @@ impl ServerSessionFactory {
             global_temporary_views: Arc::default(),
             table_pins: Arc::default(),
             iceberg_cache,
+            commit_turns: Arc::default(),
             cardinality_history,
             parquet_reader_factory,
             plan_artifacts,
@@ -208,6 +214,7 @@ impl ServerSessionFactory {
                 .with_table_pins(Arc::clone(&self.table_pins)),
             ))
             .with_extension(Arc::clone(&self.iceberg_cache))
+            .with_extension(Arc::clone(&self.commit_turns))
             .with_extension(Arc::new(ActivityTracker::new()))
             .with_extension(Arc::new(JobService::new(job_runner)))
             .with_extension(Arc::new(Parallelism::new(self.parallelism_configured)))
@@ -239,6 +246,10 @@ impl ServerSessionFactory {
         if let Some(history) = &self.cardinality_history {
             config = config.with_extension(Arc::clone(history));
         }
+        // What holds only the session's configuration estimates as its optimizer rules do.
+        config = config.with_extension(Arc::new(SessionRegistry(
+            statistics_registry_with_history(self.cardinality_history.clone()),
+        )));
         if deployment == Deployment::SingleProcess {
             config = config.with_extension(Arc::new(ScanBytes::default()));
         }
@@ -248,6 +259,10 @@ impl ServerSessionFactory {
 
     fn create_session_state(&self, info: &mut ServerSessionInfo) -> Result<SessionState> {
         let config = self.create_session_config(info)?;
+        let registry = match config.get_extension::<SessionRegistry>() {
+            Some(registry) => registry.0.clone(),
+            None => statistics_registry_with_history(self.cardinality_history.clone()),
+        };
         let runtime = self
             .runtime_env
             .create(|builder| self.mutator.mutate_runtime_env(builder, info))?;
@@ -261,18 +276,13 @@ impl ServerSessionFactory {
             .with_runtime_env(runtime)
             .with_analyzer_rules(default_analyzer_rules())
             .with_optimizer_rules(optimizer_rules)
-            .with_physical_optimizer_rules(get_physical_optimizers(PhysicalOptimizerOptions {
-                enable_join_reorder: self.config.optimizer.enable_join_reorder,
-                before_filter_pushdown: self.physical_optimizer_rules.clone(),
-                before_requirements: std::iter::once(Arc::new(DistinctMetadataRows) as _)
-                    .chain(self.partitioning_rules.iter().cloned())
-                    .collect(),
-                history: self.cardinality_history.clone(),
-                ..Default::default()
-            }))
-            .with_statistics_registry(statistics_registry_with_history(
+            .with_physical_optimizer_rules(get_physical_optimizers(physical_optimizer_options(
+                &self.config,
+                self.physical_optimizer_rules.clone(),
+                &self.partitioning_rules,
                 self.cardinality_history.clone(),
-            ))
+            )))
+            .with_statistics_registry(registry)
             .with_query_planner(new_query_planner());
         let builder = self.mutator.mutate_state(builder, info)?;
         Ok(builder.build())
@@ -289,9 +299,33 @@ impl ServerSessionFactory {
     }
 }
 
+/// The physical optimizer options of the sessions of a server of `config`: its join reorder, the
+/// rules that run before the last filter pushdown, and `partitioning_rules` after the rule that
+/// answers distinct values from metadata, where joins have their modes. The join reorder takes
+/// the server's `history` if it is asked to.
+pub(crate) fn physical_optimizer_options(
+    config: &AppConfig,
+    before_filter_pushdown: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+    partitioning_rules: &[Arc<dyn PhysicalOptimizerRule + Send + Sync>],
+    history: Option<Arc<CardinalityHistory>>,
+) -> PhysicalOptimizerOptions {
+    PhysicalOptimizerOptions {
+        enable_join_reorder: config.optimizer.enable_join_reorder,
+        before_filter_pushdown,
+        before_requirements: std::iter::once(Arc::new(DistinctMetadataRows) as _)
+            .chain(partitioning_rules.iter().cloned())
+            .collect(),
+        history,
+        ..Default::default()
+    }
+}
+
 /// The options every session of the server starts with: `options`, with the execution, Parquet
 /// and optimizer settings of `config` and then its session settings.
-fn session_options(config: &AppConfig, mut options: ConfigOptions) -> Result<ConfigOptions> {
+pub(crate) fn session_options(
+    config: &AppConfig,
+    mut options: ConfigOptions,
+) -> Result<ConfigOptions> {
     // We do not use the DataFusion catalog and schema since we manage catalogs ourselves.
     options.catalog.create_default_catalog_and_schema = false;
     options.catalog.information_schema = false;
@@ -317,7 +351,7 @@ fn apply_execution_options(options: &mut ConfigOptions, config: &AppConfig) -> R
         .execution
         .use_row_number_estimates_to_optimize_partitioning;
     execution.listing_table_ignore_subdirectory = false;
-    super::apply_parquet_config(&mut execution.parquet, &config.parquet);
+    super::apply_parquet_config(&mut execution.parquet, &config.parquet)?;
 
     let optimizer = &mut options.optimizer;
     optimizer.join_reordering = config.optimizer.enable_join_swap;
@@ -328,6 +362,7 @@ fn apply_execution_options(options: &mut ConfigOptions, config: &AppConfig) -> R
         config.optimizer.enable_single_distinct_to_group_by
             != SingleDistinctToGroupByMode::Explicit(false);
     optimizer.expand_views_at_output = config.optimizer.expand_views_at_output;
+    optimizer.hash_join_key_summary_pushdown = config.optimizer.hash_join_key_summary_pushdown;
     Ok(())
 }
 
@@ -335,6 +370,7 @@ fn apply_execution_options(options: &mut ConfigOptions, config: &AppConfig) -> R
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::common::extensions_options;
+    use datafusion::common::parquet_config::{DFParquetCompression, DFTimeUnit};
     use datafusion::config::ConfigExtension;
 
     use super::*;
@@ -375,8 +411,8 @@ mod tests {
         assert!(!parquet.enable_page_index);
         assert_eq!(parquet.metadata_size_hint, Some(32768));
         assert!(parquet.pushdown_filters);
-        assert_eq!(parquet.compression.as_deref(), Some("gzip(3)"));
-        assert_eq!(parquet.coerce_int96.as_deref(), Some("us"));
+        assert_eq!(parquet.compression, Some(DFParquetCompression::Gzip(3)));
+        assert_eq!(parquet.coerce_int96, Some(DFTimeUnit::Microsecond));
         assert_eq!(options.optimizer.hash_join_single_partition_threshold, 1024);
         assert_eq!(options.execution.meta_fetch_concurrency.get(), 512);
         let test = options.extensions.get::<TestOptions>().unwrap();

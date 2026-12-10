@@ -1112,6 +1112,7 @@ mod tests {
                     format: "iceberg".to_string(),
                     requirements: vec![],
                     updates: vec![],
+                    expected_local_metadata_location: None,
                     payload: Some(serde_json::json!({"ok": true})),
                 },
             )

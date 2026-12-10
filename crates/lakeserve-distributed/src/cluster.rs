@@ -1,24 +1,30 @@
 //! The coordinator's view of its workers.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use datafusion::config::ConfigOptions;
 use datafusion::physical_plan::fingerprint::Fingerprint;
 use lakeserve_common_datafusion::history::CardinalityHistory;
+use lakeserve_common_datafusion::session::policy::Grant;
 use lakeserve_execution::reuse::build_savings_bytes;
-use lakeserve_mesh::proto::{StageMetrics, StageObservations, WorkerRouting};
+use lakeserve_mesh::proto::{
+    EndedGrant, StageMetrics, StageObservations, WorkerMemory, WorkerRouting,
+};
 use lakeserve_mesh::{Coordinator, FrameKind, Membership, Mux, WorkerInfo};
 use tokio::sync::watch;
 
 use crate::analyze::StageMetricsReports;
 use crate::key_outcomes::KeyOutcomes;
 use crate::load::{Running, WorkerLoad};
+use crate::locality::ReadLocality;
 use crate::options::{OptionChanges, changed_options, default_entries};
 use crate::placements::Placements;
 use crate::reports::Reports;
+use crate::shedding::{Shares, Shedding};
+use crate::task_times::{Recent, TaskTimer, TaskTimes};
 
 /// The coordinator's handle on the cluster; cheap to clone.
 #[derive(Clone)]
@@ -35,6 +41,14 @@ struct State {
     instance: String,
     next_query: AtomicU64,
     load: Arc<WorkerLoad>,
+    /// Which workers shed, across this coordinator's queries.
+    shedding: Shedding,
+    /// The workers known to have read each file range.
+    locality: ReadLocality,
+    /// How long the tasks of this coordinator took on each worker lately.
+    task_times: Arc<TaskTimes>,
+    /// Whether each piece of work small enough for one worker was last spread.
+    choices: std::sync::Mutex<HashMap<u64, crate::planner::Memory>>,
     /// What the workers' stages observe, for the coordinator's history, if it keeps one.
     reports: Option<Arc<Reports>>,
     /// What the stages of queries that run for EXPLAIN ANALYZE measured.
@@ -45,7 +59,19 @@ struct State {
     key_outcomes: KeyOutcomes,
     /// The last membership version whose workers of another build were reported.
     reported_other_builds: AtomicU64,
+    /// The grants of this coordinator's queries that went to workers, by grant.
+    sent_grants: Mutex<BTreeMap<u64, SentGrant>>,
 }
+
+/// Where a grant of a query went.
+#[derive(Debug, Default)]
+struct SentGrant {
+    /// The workers that report their memory and that it was sent to.
+    workers: BTreeSet<String>,
+}
+
+/// The grants whose workers the coordinator keeps; the oldest are forgotten first.
+const KEPT_GRANTS: usize = 4096;
 
 impl std::fmt::Debug for Cluster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -98,11 +124,16 @@ impl Cluster {
             instance: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
             next_query: AtomicU64::new(1),
             load: Arc::default(),
+            shedding: Shedding::default(),
+            locality: ReadLocality::default(),
+            task_times: Arc::default(),
+            choices: std::sync::Mutex::default(),
             reports,
             metrics,
             placements,
             key_outcomes: KeyOutcomes::default(),
             reported_other_builds: AtomicU64::new(0),
+            sent_grants: Mutex::default(),
         }))
     }
 
@@ -136,47 +167,237 @@ impl Cluster {
         &self.0.load
     }
 
+    /// The workers known to have read each file range.
+    pub(crate) fn locality(&self) -> &ReadLocality {
+        &self.0.locality
+    }
+
+    /// Counts a task as running on `worker` until the returned timer finishes or drops.
+    pub(crate) fn start_task(&self, worker: &str) -> TaskTimer {
+        self.0.task_times.start(worker, self.others_running(worker))
+    }
+
+    /// Records that the task of `timer` finished now, estimated to take `expected` seconds on an
+    /// idle worker, if it was.
+    pub(crate) fn finish_task(&self, timer: TaskTimer, expected: Option<f64>) {
+        let others = self.others_running(timer.worker());
+        timer.finish(expected, others);
+    }
+
+    /// The tasks that other coordinators run on `worker`, as its last report gave them; none if
+    /// it serves this coordinator alone.
+    fn others_running(&self, worker: &str) -> f64 {
+        let workers = self.workers();
+        let Some(info) = workers
+            .iter()
+            .find(|info| info.id == worker && info.coordinators > 1)
+        else {
+            return 0.0;
+        };
+        let reports = self.0.coordinator.routing();
+        reports.get(worker).map_or(0.0, |report| {
+            tasks_of_others(report.routing.other_running, info)
+        })
+    }
+
+    /// What the latest tasks on each of `workers` show of its load; on a worker that serves
+    /// several coordinators, with the others' work as its last report gave it, a task of theirs
+    /// counted as all of the worker's cores and a whole query as one.
+    pub(crate) fn recent(&self, workers: &[WorkerInfo]) -> Vec<Recent> {
+        let reports = if workers.iter().any(|w| w.coordinators > 1) {
+            self.0.coordinator.routing()
+        } else {
+            HashMap::new()
+        };
+        workers
+            .iter()
+            .map(|worker| {
+                let others = reports.get(&worker.id).map_or(0.0, |report| {
+                    tasks_of_others(report.routing.other_running, worker)
+                });
+                let mut recent = self.0.task_times.recent(&worker.id);
+                recent.jobs += others;
+                recent.running += others;
+                recent
+            })
+            .collect()
+    }
+
+    /// Whether the work of `key` was last spread, if it was weighed before.
+    pub(crate) fn previous_choice(&self, key: u64) -> Option<crate::planner::Memory> {
+        self.0
+            .choices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .copied()
+    }
+
+    /// Remembers whether the work of `key` was spread; a bounded memory, forgotten when full.
+    pub(crate) fn remember_choice(&self, key: u64, memory: crate::planner::Memory) {
+        let mut choices = self
+            .0
+            .choices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if choices.len() >= 1 << 16 {
+            choices.clear();
+        }
+        choices.insert(key, memory);
+    }
+
+    /// The share each worker takes of work placed on the workers now, from how busy their CPUs
+    /// last reported being, among the workers that run this coordinator's build.
+    pub(crate) fn shares(&self) -> Shares {
+        let fingerprint = crate::fingerprint::build_fingerprint();
+        let members: Vec<WorkerInfo> = self
+            .membership()
+            .workers
+            .iter()
+            .filter(|w| w.build_fingerprint == fingerprint)
+            .cloned()
+            .collect();
+        self.0
+            .shedding
+            .shares(&members, &self.0.coordinator.routing(), Instant::now())
+    }
+
+    /// Picks the worker of a single-worker query, ranked by `ranking` and the bytes its cached
+    /// `builds` save on each worker, and counts the query on it: see
+    /// [`WorkerLoad::start_single`]. A query admitted with `grant` on its worker goes first to the
+    /// workers whose memory, as they last reported it, has room for the grant, ranked as they
+    /// are: one that would spill elsewhere loses more than its cached data saves. With
+    /// `load_aware`, a worker that sheds for work the running counts do not see, as other
+    /// programs', has room for fewer ([`Shares::uncounted`]).
+    ///
+    /// [`Shares::uncounted`]: crate::shedding::Shares::uncounted
     pub(crate) fn start_single(
         &self,
         ranking: &[(String, u64)],
         builds: &[Vec<u8>],
         live: &[WorkerInfo],
+        grant: Option<Grant>,
+        load_aware: bool,
     ) -> Option<(String, Running)> {
-        let reports =
-            if live.len() > 1 && (!builds.is_empty() || live.iter().any(|w| w.coordinators > 1)) {
-                self.0.coordinator.routing()
-            } else {
-                HashMap::new()
-            };
+        let roomy = grant.map_or_else(HashSet::new, |grant| self.with_room_for(grant));
+        let reports = if live.len() > 1
+            && (load_aware || !builds.is_empty() || live.iter().any(|w| w.coordinators > 1))
+        {
+            self.0.coordinator.routing()
+        } else {
+            HashMap::new()
+        };
+        let now = Instant::now();
+        let shares = load_aware.then(|| self.shares().uncounted(live)).flatten();
+        let mut ranked: Vec<_> = ranking.iter().collect();
         if builds.is_empty()
             || reports
                 .values()
                 .all(|report| report.routing.builds.is_empty())
         {
-            return self.load().start_single(
-                ranking.iter().map(|(id, _)| id),
-                live,
-                &reports,
-                Instant::now(),
-            );
+            ranked.sort_by_key(|(id, _)| !roomy.contains(id));
+        } else {
+            let needed: HashSet<_> = builds
+                .iter()
+                .filter_map(|bytes| {
+                    Some(Fingerprint::from_bytes(bytes.as_slice().try_into().ok()?))
+                })
+                .collect();
+            ranked.sort_by_cached_key(|(id, bytes)| {
+                let saved = reports
+                    .get(id)
+                    .map_or(0, |r| saved_build_bytes(&r.routing, &needed));
+                (
+                    !roomy.contains(id),
+                    std::cmp::Reverse(u128::from(*bytes) + saved),
+                )
+            });
         }
-        let needed: std::collections::HashSet<_> = builds
-            .iter()
-            .filter_map(|bytes| Some(Fingerprint::from_bytes(bytes.as_slice().try_into().ok()?)))
-            .collect();
-        let mut ranked: Vec<_> = ranking.iter().collect();
-        ranked.sort_by_cached_key(|(id, bytes)| {
-            let saved = reports
-                .get(id)
-                .map_or(0, |r| saved_build_bytes(&r.routing, &needed));
-            std::cmp::Reverse(u128::from(*bytes) + saved)
-        });
         self.load().start_single(
             ranked.into_iter().map(|(id, _)| id),
             live,
             &reports,
-            Instant::now(),
+            shares.as_deref(),
+            now,
         )
+    }
+
+    /// The live workers whose free memory, as they last reported it, holds `grant`.
+    fn with_room_for(&self, grant: Grant) -> HashSet<String> {
+        self.worker_memory()
+            .into_iter()
+            .filter(|(_, memory)| memory.free >= grant.bytes)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// What the live workers that report their memory and have a budget last reported of it, by
+    /// worker, unless the report is a few seconds old.
+    pub(crate) fn worker_memory(&self) -> Vec<(String, WorkerMemory)> {
+        let reports = self.0.coordinator.routing();
+        self.workers()
+            .iter()
+            .filter_map(|worker| {
+                let memory = reports.get(&worker.id)?.routing.memory.as_ref()?;
+                (memory.budget > 0).then(|| (worker.id.clone(), memory.clone()))
+            })
+            .collect()
+    }
+
+    /// The grants of this coordinator's queries that ended on the workers since this was last
+    /// asked, oldest first, with the worker of each.
+    pub(crate) fn take_ended_grants(&self) -> Vec<(String, EndedGrant)> {
+        self.0.coordinator.take_ended_grants()
+    }
+
+    fn sent_grants(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, SentGrant>> {
+        self.0
+            .sent_grants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where the grant `id` went, kept until [`Self::reached`] is asked.
+    fn sent_grant(sent: &mut BTreeMap<u64, SentGrant>, id: u64) -> &mut SentGrant {
+        if !sent.contains_key(&id) {
+            while sent.len() >= KEPT_GRANTS {
+                sent.pop_first();
+            }
+        }
+        sent.entry(id).or_default()
+    }
+
+    /// Notes that the grant `id` was sent to `worker`. A worker that reports its memory, or that
+    /// registered a budget for its queries and so reports its memory once it holds a grant of
+    /// this coordinator's, will report what the query held: it counts as reached by the grant
+    /// until [`Self::reached`] is asked. One that does not is never waited for.
+    pub(crate) fn grant_sent(&self, worker: &str, id: u64) {
+        let reports = self.0.coordinator.routing();
+        let reports_memory = reports
+            .get(worker)
+            .and_then(|report| report.routing.memory.as_ref())
+            .is_some_and(|memory| memory.budget > 0)
+            || self
+                .workers()
+                .iter()
+                .any(|live| live.id == worker && live.memory_limit.is_some());
+        if reports_memory {
+            let mut sent = self.sent_grants();
+            Self::sent_grant(&mut sent, id)
+                .workers
+                .insert(worker.to_string());
+        }
+    }
+
+    /// The live workers that report their memory that the grant `id` was sent to, which it is
+    /// forgotten for.
+    pub(crate) fn reached(&self, id: u64) -> Vec<String> {
+        let sent = self.sent_grants().remove(&id).unwrap_or_default();
+        let live = self.workers();
+        sent.workers
+            .into_iter()
+            .filter(|worker| live.iter().any(|live| &live.id == worker))
+            .collect()
     }
 
     /// The live workers.
@@ -222,10 +443,7 @@ impl Cluster {
 }
 
 /// The equivalent scan bytes saved by this worker's confirmed, reusable builds.
-fn saved_build_bytes(
-    report: &WorkerRouting,
-    needed: &std::collections::HashSet<Fingerprint>,
-) -> u128 {
+fn saved_build_bytes(report: &WorkerRouting, needed: &HashSet<Fingerprint>) -> u128 {
     report
         .builds
         .iter()
@@ -239,6 +457,12 @@ fn saved_build_bytes(
             })
         })
         .sum()
+}
+
+/// The tasks of other coordinators on `worker` that it reports as `running`, where a task of theirs
+/// counts as all of the worker's cores and a whole query as one.
+fn tasks_of_others(running: u32, worker: &WorkerInfo) -> f64 {
+    (running as usize).div_ceil(worker.cores.max(1) as usize) as f64
 }
 
 #[cfg(test)]

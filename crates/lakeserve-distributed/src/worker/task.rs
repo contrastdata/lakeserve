@@ -27,6 +27,7 @@ use crate::analyze::report_metrics;
 use crate::error::{fail_stream, worker_lost};
 use crate::ipc::BatchEncoder;
 use crate::options::session_options;
+use crate::proto::subquery_values::SubqueryValues;
 use crate::proto::{RemoteExecutionCodec, decode_remote_physical_expr};
 use crate::query::{decode_policy, decode_role};
 use crate::reports::report_stage;
@@ -39,8 +40,8 @@ use crate::shuffle::{ExchangeKey, ShuffleWriter, Stop, TaskInputs};
 
 impl Worker {
     /// The task context that every task and stage of the request's query shares, with the
-    /// options of the query's session and one memory pool for the query, and the token cancelled
-    /// when the query ends.
+    /// options of the query's session and one memory pool for the query, which holds the grant the
+    /// coordinator admitted the query with here, and the token cancelled when the query ends.
     pub(super) fn query(
         &self,
         request: &StartTask,
@@ -64,8 +65,12 @@ impl Worker {
         }
         *config.options_mut() = session_options(&request.options, &request.unset_options)?;
         // The query runs here as it does on the coordinator: a rerun after running out of
-        // memory is one here too.
-        decode_policy(request.policy.as_ref()).install(&mut config);
+        // memory is one here too. Its pool holds the grant the coordinator admitted it with here.
+        let mut policy = decode_policy(request.policy.as_ref());
+        policy.memory_grant = policy
+            .memory_grant
+            .and_then(|grant| self.grants.register(coordinator, grant));
+        policy.install(&mut config);
         // The stages of the query on this worker share the fingerprints of their nodes.
         if let Some(fingerprints) = fingerprints_for_query(config.options()) {
             config.set_extension(fingerprints);
@@ -73,7 +78,11 @@ impl Worker {
         // Built anew, the session's functions take the query's options, such as its time zone.
         let state =
             SessionStateBuilder::new_from_existing(self.state.as_ref().clone()).with_config(config);
-        let context = query_task_context(state)?;
+        let context = query_task_context(state).inspect_err(|_| {
+            if let Some(grant) = policy.memory_grant {
+                self.grants.forget(grant);
+            }
+        })?;
         let ended = CancellationToken::new();
         let running = RunningQuery {
             context: Arc::downgrade(&context),
@@ -253,7 +262,7 @@ async fn run_plan(
     }
     // The task's own stage is the whole plan when the coordinator placed it on this worker alone.
     let role = decode_role(request.role);
-    let plan = prepare_stage(
+    let (plan, subqueries) = prepare_stage(
         &ctx,
         &request.plan,
         0,
@@ -271,11 +280,12 @@ async fn run_plan(
     if outcome.is_ok() {
         observe_builds(&request.routing_builds, &plan, &ctx);
     }
-    if !request.file_tables.is_empty() {
+    if request.observe {
         let complete = outcome.is_ok();
         report_stage(
             coordinator,
             &plan,
+            &subqueries,
             &request.query_id,
             request.attempt,
             0,
@@ -300,7 +310,7 @@ async fn start_writer(
     if stage.partition_count == 0 {
         return internal_err!("exchange {} has no partitions", stage.exchange);
     }
-    let plan = prepare_stage(
+    let (plan, subqueries) = prepare_stage(
         ctx,
         &stage.plan,
         stage.exchange,
@@ -314,7 +324,7 @@ async fn start_writer(
     let (plan, ranges) = crate::repeated_reads::share(ctx, plan)?;
     // Once the writer ends, what its stage observed goes to the coordinator's history, and for
     // EXPLAIN ANALYZE, what its operators measured.
-    let observe = !stage.file_tables.is_empty();
+    let observe = stage.observe;
     let analyze = QueryPolicy::of(ctx.session_config()).analyze;
     let report = (observe || analyze || !stage.routing_builds.is_empty()).then(|| StageReport {
         coordinator: coordinator.clone(),
@@ -323,6 +333,7 @@ async fn start_writer(
         attempt: request.attempt,
         exchange: stage.exchange,
         observe,
+        subqueries,
         routing_builds: stage.routing_builds.clone(),
         analyze,
     });
@@ -343,7 +354,8 @@ async fn start_writer(
     let filters = request
         .filter_uses
         .iter()
-        .filter(|used| used.exchange == stage.exchange)
+        // A filter forwarded to this stage's scans checks keys that are not its rows' columns.
+        .filter(|used| used.exchange == stage.exchange && used.scan_exchange.is_none())
         .map(|used| writer_filter(worker, used, &key, &hash_exprs, &schema, ctx))
         .collect::<Result<Vec<_>>>()?;
     let scan_filters = scan_filters(worker, request, &key, &plan, stage.partition_count as usize)?;
@@ -377,6 +389,8 @@ struct StageReport {
     exchange: u32,
     /// Whether it reports what it observed, for the coordinator's history.
     observe: bool,
+    /// The values of the scalar subqueries the stage uses, by which it keys what it observed.
+    subqueries: SubqueryValues,
     routing_builds: Vec<Vec<u8>>,
     /// Whether it reports what its operators measured, for EXPLAIN ANALYZE.
     analyze: bool,
@@ -404,18 +418,23 @@ fn spawn_writer(
                 key.query
             );
         }
+        // A stage that was stopped, as when its query ends without reading it, did not run to
+        // its end: its joins' builds may be partial, and the rows its operators counted are
+        // lower bounds, which the coordinator's history must not keep as exact.
+        let complete = matches!(outcome, Ok(true));
         if let Some(report) = report {
-            if outcome.is_ok() {
+            if complete {
                 observe_builds(&report.routing_builds, &report.plan, &ctx);
             }
             if report.observe {
                 report_stage(
                     &report.coordinator,
                     &report.plan,
+                    &report.subqueries,
                     &report.query_id,
                     report.attempt,
                     report.exchange,
-                    outcome.is_ok(),
+                    complete,
                 )
                 .await;
             }
@@ -426,7 +445,7 @@ fn spawn_writer(
                     &report.query_id,
                     report.attempt,
                     report.exchange,
-                    outcome.is_ok(),
+                    complete,
                 )
                 .await;
             }
@@ -475,8 +494,10 @@ fn writer_filter(
 }
 
 /// The dynamic filters of joins in the scans of a writer's stage that the request's runtime
-/// filters fill before the scans read. Any other that no node of the stage fills is completed now,
-/// so that the scans never wait for it.
+/// filters fill before the scans read: those of the stage's exchange, and those forwarded to its
+/// scans from an exchange above it (`RuntimeFilterUse.scan_exchange`), whose parts this worker
+/// holds as that exchange's. Any other that no node of the stage fills is completed now, so that
+/// the scans never wait for it.
 fn scan_filters(
     worker: &Worker,
     request: &StartTask,
@@ -487,25 +508,37 @@ fn scan_filters(
     let mut unfilled = unfilled_scan_filters(plan)?;
     let mut scan_filters = vec![];
     for used in &request.filter_uses {
-        let Some(id) = used.scan_filter.filter(|_| used.exchange == key.exchange) else {
+        let scanned_by = used.scan_exchange.unwrap_or(used.exchange);
+        let Some(id) = used.scan_filter.filter(|_| scanned_by == key.exchange) else {
             continue;
         };
         let Some(dynamic) = unfilled.remove(&id) else {
             continue;
         };
         let filter_key = FilterKey {
-            exchange: key.clone(),
+            exchange: ExchangeKey {
+                exchange: used.exchange,
+                ..key.clone()
+            },
             filter: used.filter,
         };
         let filter = worker
             .runtime_filters
             .filter(&filter_key, used.owners as usize);
-        scan_filters.push(ScanFilter::new(
-            filter,
-            dynamic,
-            Duration::from_millis(used.scan_wait_ms),
-            partitions,
-        ));
+        // A partitioned join's parts are by the partitions of its probe exchange.
+        let partitions = match used.partitions {
+            0 => partitions,
+            of_exchange => of_exchange as usize,
+        };
+        scan_filters.push(
+            ScanFilter::new(
+                filter,
+                dynamic,
+                Duration::from_millis(used.scan_wait_ms),
+                partitions,
+            )
+            .applied_late(used.apply_late),
+        );
     }
     unfilled.values().for_each(complete_unfilled);
     Ok(scan_filters)
@@ -546,4 +579,160 @@ async fn send_output(
         completions.finish()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::SendableRecordBatchStream;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+    use lakeserve_mesh::proto::StageMetrics;
+    use lakeserve_mesh::{
+        Connection, ControlFrame, Frame, FrameKind, MeshCompression, Secret, StreamReceiver,
+    };
+    use tokio::net::TcpListener;
+    use tokio::runtime::Handle;
+    use tokio::sync::mpsc::Receiver;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::shuffle::ExchangeRegistry;
+
+    /// A partition of no rows that ends, or never does.
+    #[derive(Debug)]
+    struct NoRows {
+        schema: SchemaRef,
+        ends: bool,
+    }
+
+    impl PartitionStream for NoRows {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let rows = if self.ends {
+                futures::stream::empty().boxed()
+            } else {
+                futures::stream::pending().boxed()
+            };
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                rows,
+            ))
+        }
+    }
+
+    /// A worker's connection to its coordinator, what the coordinator receives over it, and a
+    /// stream that the coordinator reads from the worker, both of its ends.
+    async fn coordinator() -> (Mux, Receiver<ControlFrame>, StreamSender, StreamReceiver) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let secret = Secret::new(b"test");
+        let accepted = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            Connection::accept(stream, &Secret::new(b"test"), &Handle::current())
+                .await
+                .unwrap()
+        });
+        let connection = Connection::connect(address, &secret, &Handle::current())
+            .await
+            .unwrap();
+        let (coordinator, received) = Mux::new(connection);
+        let (worker, mut control) = Mux::new(accepted.await.unwrap());
+        let receiver = coordinator.open();
+        let read = Frame::new(FrameKind::ShuffleRead, receiver.id(), bytes::Bytes::new());
+        coordinator.send(read).await.unwrap();
+        let sender = control.recv().await.unwrap().stream.unwrap();
+        (worker, received, sender, receiver)
+    }
+
+    /// Runs a writer of one partition of no rows that `ends` or never does, as a task starts
+    /// it, and returns whether its stage reports that it ran to its end; `stop` runs once the
+    /// writer has started.
+    async fn reported_complete(ends: bool, stop: impl FnOnce(&CancellationToken)) -> bool {
+        // The reader keeps its end for the test: it does not cancel.
+        let (worker, mut received, stream, _reader) = coordinator().await;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let partition = NoRows {
+            schema: Arc::clone(&schema),
+            ends,
+        };
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            StreamingTableExec::try_new(
+                schema,
+                vec![Arc::new(partition)],
+                None,
+                vec![],
+                false,
+                None,
+            )
+            .unwrap(),
+        );
+        let (attach, reader) = oneshot::channel();
+        let _ = attach.send(stream);
+        let writer = ShuffleWriter {
+            key: ExchangeKey {
+                query: "q".into(),
+                attempt: 0,
+                exchange: 1,
+            },
+            plan: Arc::clone(&plan),
+            hash_exprs: vec![Arc::new(Column::new("a", 0))],
+            filters: vec![],
+            scan_filters: vec![],
+            encoder: BatchEncoder::new(MeshCompression::None),
+            readers: vec![reader],
+            exchanges: Arc::new(ExchangeRegistry::default()),
+        };
+        let (_task, stopped) = watch::channel(None);
+        let query = CancellationToken::new();
+        let report = StageReport {
+            coordinator: worker,
+            plan,
+            query_id: "q".to_string(),
+            attempt: 0,
+            exchange: 1,
+            observe: true,
+            subqueries: Default::default(),
+            routing_builds: vec![],
+            analyze: true,
+        };
+        spawn_writer(
+            writer,
+            &Arc::new(RuntimeFilterRegistry::default()),
+            Arc::new(TaskContext::default()),
+            Stop {
+                task: stopped,
+                query: query.clone(),
+            },
+            Some(report),
+            None,
+        );
+        stop(&query);
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ControlFrame { frame, .. } = received.recv().await.unwrap();
+                if frame.kind == FrameKind::StageMetrics {
+                    return frame.decode_message::<StageMetrics>().unwrap();
+                }
+            }
+        });
+        received.await.unwrap().complete
+    }
+
+    #[tokio::test]
+    async fn a_stage_whose_inputs_ended_reports_that_it_ran_to_its_end() {
+        assert!(reported_complete(true, |_| {}).await);
+    }
+
+    /// A stage that its query stopped counted only the rows it read until then, none here. Were
+    /// it to report that it ran to its end, the coordinator's history would keep those counts as
+    /// exact and plan the next run of the query as if its operators returned no rows.
+    #[tokio::test]
+    async fn a_stage_that_its_query_stopped_reports_that_it_did_not_run_to_its_end() {
+        assert!(!reported_complete(false, CancellationToken::cancel).await);
+    }
 }

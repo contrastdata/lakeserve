@@ -75,6 +75,26 @@ pub(crate) fn changed_options(
     changes
 }
 
+/// The ratio of groups to rows past which partial aggregation stops reducing once its table
+/// outgrows a core's cache, as DataFusion's options have it by default.
+fn default_uncached_skip_ratio() -> f64 {
+    datafusion::config::ExecutionOptions::default()
+        .skip_partial_aggregation_uncached_ratio_threshold
+}
+
+/// Makes the partial aggregations of the stages that workers run keep reducing past a core's
+/// cache, unless the session set when they stop: their states cross the network to the workers
+/// that finish them, and every row a partial aggregation passes on unreduced costs more there
+/// than the cache misses that it saves.
+pub(crate) fn reduce_before_shuffles(options: &mut ConfigOptions) {
+    let threshold = &mut options
+        .execution
+        .skip_partial_aggregation_uncached_ratio_threshold;
+    if *threshold == default_uncached_skip_ratio() {
+        *threshold = 1.0;
+    }
+}
+
 /// The entries of the default session options that have a value.
 pub(crate) fn default_entries() -> HashMap<String, String> {
     option_entries(&default_session_options())
@@ -111,6 +131,9 @@ mod tests {
 
     use super::*;
 
+    const UNCACHED_SKIP: &str =
+        "datafusion.execution.skip_partial_aggregation_uncached_ratio_threshold";
+
     #[test]
     fn workers_set_the_options_a_session_changed() {
         let defaults = default_entries();
@@ -134,7 +157,10 @@ mod tests {
 
         let worker = session_options(&changed.values, &changed.unset).unwrap();
         assert_eq!(worker.optimizer.hash_join_inlist_pushdown_max_size, 0);
-        assert_eq!(worker.execution.time_zone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(
+            worker.execution.time_zone.as_ref().map(|tz| tz.as_str()),
+            Some("Asia/Tokyo")
+        );
         let lakeserve = worker.extensions.get::<LakeserveOptions>().unwrap();
         assert_eq!(lakeserve.distributed.runtime_filter_max_size, 1024);
     }
@@ -158,6 +184,34 @@ mod tests {
                 setting
             );
         }
+    }
+
+    #[test]
+    fn workers_reduce_before_shuffles_unless_the_session_said_otherwise() {
+        let defaults = default_entries();
+        for (set, sent) in [(None, 1.0), (Some("0.5"), 0.5)] {
+            let mut session = default_session_options();
+            if let Some(value) = set {
+                session.set(UNCACHED_SKIP, value).unwrap();
+            }
+            reduce_before_shuffles(&mut session);
+            let changed = changed_options(&session, &defaults);
+            let worker = session_options(&changed.values, &changed.unset).unwrap();
+            assert_eq!(
+                worker
+                    .execution
+                    .skip_partial_aggregation_uncached_ratio_threshold,
+                sent
+            );
+        }
+        // A query that runs on the coordinator alone keeps the default.
+        assert!(default_uncached_skip_ratio() < 1.0);
+        assert_eq!(
+            default_session_options()
+                .execution
+                .skip_partial_aggregation_uncached_ratio_threshold,
+            default_uncached_skip_ratio()
+        );
     }
 
     #[test]

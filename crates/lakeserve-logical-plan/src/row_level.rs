@@ -4,7 +4,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use datafusion::functions::core::expr_ext::FieldAccessor;
-use datafusion_common::arrow::datatypes::{DataType, Field};
+use datafusion_common::arrow::datatypes::{DataType, Field, Metadata};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, plan_err,
@@ -19,6 +19,7 @@ use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_common_datafusion::logical_expr::ExprWithSource;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::datetime::timestamp_cast::session_wall_clock;
+use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 use lakeserve_function::scalar::struct_function::StructFunction;
 use lakeserve_source::datasource::{
     MergeIntoOptions, OPERATION_COLUMN, OptionLayer, RowLevelCommand, RowLevelOperationType,
@@ -114,7 +115,9 @@ pub fn align_row_level_value(
         .map(|field| field.name().clone())
         .collect();
     let rebuilt = ScalarUDF::from(StructFunction::new(field_names)).call(child_values);
-    let rebuilt = cast(rebuilt, target_type.clone());
+    // The fields already hold the target types: the struct takes the target's fields, including
+    // non-null ones, which a cast from the nullable fields of `struct` refuses.
+    let rebuilt = ScalarUDF::from(SparkStructRename::new(target_type.clone())).call(vec![rebuilt]);
     when(
         value.is_null(),
         lit(ScalarValue::try_new_null(target_type)?),
@@ -393,7 +396,7 @@ impl RowLevelWriteNode {
             output: CommandOutput::Count,
             schema: Arc::new(DFSchema::from_unqualified_fields(
                 vec![Field::new("count", DataType::Int64, true)].into(),
-                Default::default(),
+                Metadata::default(),
             )?),
         })
     }

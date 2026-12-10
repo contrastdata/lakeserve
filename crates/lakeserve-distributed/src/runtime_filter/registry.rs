@@ -208,26 +208,28 @@ impl RuntimeFilter {
         let Some(part) = arrived.parts.get_mut(owner) else {
             return;
         };
-        let added = if let Some(part) = part.as_mut() {
-            if let Arrival::Chunk(chunk) = arrival {
+        let (arriving, summaries) = match arrival {
+            Arrival::Whole(bloom, summaries) => (Err(bloom), summaries),
+            Arrival::Chunk(chunk, summaries) => (Ok(chunk), summaries),
+        };
+        // An owner's summaries come whole, with its first chunk.
+        if !summaries.is_empty()
+            && let Some(of_owner) = arrived.summaries.get_mut(owner)
+        {
+            *of_owner = summaries;
+        }
+        let added = match (part.as_mut(), arriving) {
+            (Some(part), Ok(chunk)) => {
                 part.add(chunk);
+                0
             }
-            0
-        } else {
-            let arriving = match arrival {
-                Arrival::Whole(bloom, summaries) => {
-                    if let Some(of_owner) = arrived.summaries.get_mut(owner) {
-                        *of_owner = summaries;
-                    }
-                    Arriving::whole(bloom)
-                }
-                Arrival::Chunk(chunk) => {
-                    let mut arriving = Arriving::of(chunk);
-                    arriving.add(chunk);
-                    arriving
-                }
-            };
-            part.insert(arriving).bytes()
+            (Some(_), Err(_)) => 0,
+            (None, Err(bloom)) => part.insert(Arriving::whole(bloom)).bytes(),
+            (None, Ok(chunk)) => {
+                let mut arriving = Arriving::of(chunk);
+                arriving.add(chunk);
+                part.insert(arriving).bytes()
+            }
         };
         arrived.bytes += added;
         if added > 0 && !arrived.fits() {
@@ -267,11 +269,11 @@ fn union_summaries(owners: &[OwnerSummaries]) -> Vec<Option<Arc<KeySummary>>> {
         .collect()
 }
 
-/// What arrives of an owner's part of a filter: a chunk of it, or all of it with the summaries of
-/// its keys, if it has them.
+/// What arrives of an owner's part of a filter: a chunk of it, or all of it, with the summaries of
+/// its keys if it has them (a part's first chunk carries them).
 enum Arrival<'a> {
     Whole(Bloom, OwnerSummaries),
-    Chunk(&'a Chunk),
+    Chunk(&'a Chunk, OwnerSummaries),
 }
 
 /// The runtime filters of this worker's writers, by query, attempt, exchange and filter.
@@ -353,8 +355,23 @@ impl RuntimeFilterRegistry {
             },
             filter: part.filter,
         };
+        if part.abandoned {
+            self.abandon(&key, part.owners as usize);
+            return Ok(());
+        }
         let chunk = Chunk::try_from(part)?;
-        let arrival = Arrival::Chunk(&chunk);
+        // A summary that cannot be read leaves its column unsummarized, as one the owner did not
+        // summarize: the filter's parts test the rows all the same.
+        let summaries = part
+            .summaries
+            .iter()
+            .map(|bytes| {
+                (!bytes.is_empty())
+                    .then(|| KeySummary::try_from_bytes(bytes).ok())
+                    .flatten()
+            })
+            .collect();
+        let arrival = Arrival::Chunk(&chunk, summaries);
         self.arrive(&key, part.owner as usize, part.owners as usize, arrival);
         Ok(())
     }
@@ -456,6 +473,77 @@ mod tests {
     }
 
     #[test]
+    fn the_summaries_of_owners_parts_in_chunks_are_united() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+
+        let summary = |keys: Vec<i64>| {
+            let keys: ArrayRef = Arc::new(Int64Array::from(keys));
+            KeySummary::try_new(&[keys], SUMMARY_INTERVALS)
+                .unwrap()
+                .unwrap()
+        };
+        let filters = RuntimeFilterRegistry::default();
+        let united_key = key(8, 0);
+        let filter = filters.filter(&united_key, 3);
+        // Owner 0's part comes in two chunks, its summaries with the first, which arrives last.
+        let words = Bloom::for_keys(1).to_bytes();
+        let half = words.len() / 2;
+        let chunk = |chunk: u32| RuntimeFilterPart {
+            words: words.slice(chunk as usize * half..(chunk as usize + 1) * half),
+            chunk,
+            chunks: 2,
+            summaries: if chunk == 0 {
+                vec![summary(vec![1, 2]).to_bytes()]
+            } else {
+                vec![]
+            },
+            ..part(&united_key, 0, 3)
+        };
+        filters.deliver(&chunk(1)).unwrap();
+        filters.deliver(&chunk(0)).unwrap();
+        // Owner 1 read keys 40 and 41; owner 2 read none of the build's rows.
+        filters
+            .deliver(&RuntimeFilterPart {
+                summaries: vec![summary(vec![40, 41]).to_bytes()],
+                ..part(&united_key, 1, 3)
+            })
+            .unwrap();
+        assert!(filter.complete().is_none());
+        let none: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
+        let empty = KeySummary::try_new(&[none], SUMMARY_INTERVALS)
+            .unwrap()
+            .unwrap();
+        assert!(empty.is_empty());
+        filters
+            .deliver(&RuntimeFilterPart {
+                summaries: vec![empty.to_bytes()],
+                ..part(&united_key, 2, 3)
+            })
+            .unwrap();
+        let (parts, summaries) = filter.complete().unwrap();
+        assert_eq!(parts.len(), 3);
+        let united = summaries[0].as_ref().unwrap();
+        assert!(united.is_exact());
+        assert_eq!(united.num_keys(), Some(4));
+        // A part whose summary cannot be read leaves the column unsummarized.
+        let unreadable = key(9, 0);
+        let filter = filters.filter(&unreadable, 2);
+        filters
+            .deliver(&RuntimeFilterPart {
+                summaries: vec![summary(vec![1]).to_bytes()],
+                ..part(&unreadable, 0, 2)
+            })
+            .unwrap();
+        filters
+            .deliver(&RuntimeFilterPart {
+                summaries: vec![vec![7u8, 7]],
+                ..part(&unreadable, 1, 2)
+            })
+            .unwrap();
+        assert!(filter.complete().unwrap().1[0].is_none());
+    }
+
+    #[test]
     fn parts_are_held_in_the_writers_memory_or_not_at_all() {
         let filters = RuntimeFilterRegistry::default();
         let bytes = Bloom::for_keys(1).to_bytes().len();
@@ -527,6 +615,18 @@ mod tests {
         filters.abandon(&key(3, 0), 1);
         abandoned.settled_within(Duration::from_secs(60)).await;
         assert!(abandoned.complete().is_none());
+        // Abandoned by another worker, whose part will not come: the wait ends at once too.
+        let remote = filters.filter(&key(5, 0), 2);
+        filters
+            .deliver(&RuntimeFilterPart {
+                abandoned: true,
+                ..part(&key(5, 0), 1, 2)
+            })
+            .unwrap();
+        let started = Instant::now();
+        remote.settled_within(Duration::from_secs(60)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(remote.complete().is_none());
         // Late: the wait ends at its timeout.
         let late = filters.filter(&key(4, 0), 1);
         let started = Instant::now();

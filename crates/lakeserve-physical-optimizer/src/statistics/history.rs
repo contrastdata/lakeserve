@@ -1,10 +1,12 @@
 //! The rows that earlier queries observed of scans and inner joins, in place of the estimates of
 //! the other providers: as Firebolt's history-based statistics source comes before its others.
+//! A semi or anti join that the history does not know keeps the share of its kept side's rows
+//! that it kept of others.
 
 use std::sync::Arc;
 
 use datafusion::common::stats::Precision;
-use datafusion::common::{Result, Statistics};
+use datafusion::common::{JoinType, Result, Statistics};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -14,7 +16,9 @@ use datafusion::physical_plan::operator_statistics::{
     ExtendedStatistics, StatisticsProvider, StatisticsResult,
 };
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-use lakeserve_common_datafusion::history::{CardinalityHistory, describe, history_hidden};
+use lakeserve_common_datafusion::history::{
+    CardinalityHistory, Feedback, describe, history_hidden, semi_fraction,
+};
 
 /// The statistics `rest` estimate, the providers after it, except for a leaf or an inner join of
 /// leaves that the history knows (see `lakeserve_common_datafusion::history::describe`): the rows
@@ -46,6 +50,37 @@ impl HistoryStatisticsProvider {
         let base = StatisticsContext::new().compute(plan, &StatisticsArgs::new())?;
         Ok(ExtendedStatistics::new_arc(base))
     }
+
+    /// The rows of a semi or anti join that the share it kept of other rows, which the history
+    /// knows (see `lakeserve_common_datafusion::history::semi_fraction`), makes of its kept side's
+    /// estimated rows; at least one of them if any.
+    fn semi_join_rows(
+        &self,
+        join: &HashJoinExec,
+        child_stats: &[ExtendedStatistics],
+    ) -> Option<f64> {
+        let fraction = semi_fraction(join, None)?;
+        let Feedback::Exact(input) = self.history.lookup(fraction.input, &fraction.tables)? else {
+            return None;
+        };
+        let Feedback::Exact(output) = self.history.lookup(fraction.output, &fraction.tables)?
+        else {
+            return None;
+        };
+        if input <= 0.0 {
+            return None;
+        }
+        let kept = match join.join_type() {
+            JoinType::LeftSemi | JoinType::LeftAnti => child_stats.first(),
+            _ => child_stats.get(1),
+        }?;
+        let rows = *kept.base().num_rows.get_value()? as f64;
+        let share = (output / input).min(1.0);
+        log::debug!(
+            "history: semi join keeps {share:.4} of its kept side's {rows} rows ({output} of {input})"
+        );
+        Some((rows * share).max(rows.min(1.0)))
+    }
 }
 
 impl StatisticsProvider for HistoryStatisticsProvider {
@@ -69,10 +104,20 @@ impl StatisticsProvider for HistoryStatisticsProvider {
                 self.history
                     .lookup(description.key(), &description.tables())
             });
-        let Some(feedback) = feedback else {
-            return Ok(StatisticsResult::Computed(estimated));
+        let kept = keyed
+            .then(|| plan.downcast_ref::<HashJoinExec>())
+            .flatten()
+            .filter(|_| !matches!(feedback, Some(Feedback::Exact(_))))
+            .and_then(|join| self.semi_join_rows(join, child_stats));
+        let statistics = match (feedback, kept) {
+            (None, None) => return Ok(StatisticsResult::Computed(estimated)),
+            (Some(feedback), None) => {
+                with_rows(estimated.base(), |estimate| feedback.apply(estimate))
+            }
+            (feedback, Some(kept)) => with_rows(estimated.base(), |_| {
+                feedback.map_or(kept, |feedback| feedback.apply(kept))
+            }),
         };
-        let statistics = with_rows(estimated.base(), |estimate| feedback.apply(estimate));
         let mut result = ExtendedStatistics::new(statistics);
         result.merge_extensions(&estimated);
         Ok(StatisticsResult::Computed(result))

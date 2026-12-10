@@ -3,8 +3,8 @@
 use std::convert::Infallible;
 use std::fmt::{Display, Write};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use datafusion::execution::cache::Cache as _;
@@ -13,12 +13,17 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use lakeserve_distributed::{JOIN_PRUNING, Placements};
+use lakeserve_distributed::{
+    JOIN_PRUNING, MEMORY_ADMISSION, MemoryAdmissionCounters, Placements, REPEATED_PARTS,
+    WAIT_BUCKETS,
+};
 use lakeserve_execution::admission::Admission;
 use lakeserve_execution::memory_pool::ServerMemoryPool;
 use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
+use lakeserve_maintenance_service::MaintenanceService;
 use lakeserve_memory::{SERVER, ScanGate};
 use lakeserve_spark_connect::http::http1_builder;
+use lakeserve_spark_connect::insert::{AsyncInserts, BufferStats};
 use lakeserve_spark_connect::query_events::QueryCounters;
 use lakeserve_storage::{BlockCache, ObjectStoreCounters};
 use log::{info, warn};
@@ -64,6 +69,10 @@ pub(crate) struct Served {
     pub queries: Arc<QueryCounters>,
     pub admission: Arc<Admission>,
     pub placements: Option<Arc<Placements>>,
+    /// The buffer of inserts, once the coordinator has made it.
+    pub inserts: Arc<OnceLock<Arc<AsyncInserts>>>,
+    /// Table maintenance, once the server has started it.
+    pub maintenance: Arc<OnceLock<Arc<MaintenanceService>>>,
 }
 
 impl Metrics {
@@ -75,8 +84,15 @@ impl Metrics {
         if let Some(served) = &self.served {
             render_queries(&mut out, &served.queries);
             render_admission(&mut out, &served.admission);
+            render_memory_admission(&mut out, &MEMORY_ADMISSION);
             if let Some(placements) = &served.placements {
                 render_placements(&mut out, placements);
+            }
+            if let Some(inserts) = served.inserts.get() {
+                render_inserts(&mut out, &inserts.stats());
+            }
+            if let Some(maintenance) = served.maintenance.get() {
+                render_maintenance(&mut out, maintenance);
             }
         }
         out
@@ -85,6 +101,7 @@ impl Metrics {
     fn render_counters(&self, out: &mut String) {
         let requests = self.object_stores.snapshot();
         let cache = &self.cache;
+        let peers = cache.peer_read_stats();
         for (name, help, value) in [
             (
                 "lakeserve_object_store_get_requests_total",
@@ -157,6 +174,76 @@ impl Metrics {
                 cache.prefetch_skipped_bytes(),
             ),
             (
+                "lakeserve_block_cache_peer_reads_total",
+                "Reads of blocks of ranges other workers own that the block cache asked of those workers' caches.",
+                peers.reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_bytes_total",
+                "Bytes that other workers' caches returned to the block cache's reads.",
+                peers.read_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_admitted_bytes_total",
+                "Bytes read from other workers' caches that the block cache kept, as blocks read from peers a second time lately.",
+                peers.admitted_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_held_reads_total",
+                "Reads from other workers' caches of blocks they held, answered before object storage was asked.",
+                peers.held_reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_held_read_bytes_total",
+                "Bytes of those reads.",
+                peers.held_read_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_held_read_micros_total",
+                "Microseconds from asking for those reads to their last byte.",
+                peers.held_read_micros,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_failures_total",
+                "Reads from other workers' caches that failed or returned other bytes than asked, and went to object storage.",
+                peers.failed,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_declines_total",
+                "Reads from other workers' caches that the owner declined, as it could not serve them without waiting, and that went to object storage at once.",
+                peers.declined,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_hedges_total",
+                "Reads from other workers' caches not answered within an object store request's time, which asked object storage as well.",
+                peers.hedged,
+            ),
+            (
+                "lakeserve_block_cache_peer_read_store_wins_total",
+                "Hedged reads that object storage answered before the other worker's cache.",
+                peers.store_won,
+            ),
+            (
+                "lakeserve_block_cache_peer_served_total",
+                "Reads of blocks this worker owns that the block cache served to other workers.",
+                peers.served,
+            ),
+            (
+                "lakeserve_block_cache_peer_served_bytes_total",
+                "Bytes the block cache served to other workers.",
+                peers.served_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_served_micros_total",
+                "Microseconds the block cache took to read what it served to other workers, from asking for it to its last byte.",
+                peers.served_micros,
+            ),
+            (
+                "lakeserve_block_cache_peer_refused_total",
+                "Reads from other workers that the block cache declined: it could not serve them without waiting for its fetches, or serves as many as it may.",
+                peers.refused,
+            ),
+            (
                 "lakeserve_memory_reclaims_total",
                 "Times the server took memory back from operators by having them spill.",
                 self.pool.reclaim_counters().0,
@@ -173,7 +260,7 @@ impl Metrics {
             ),
             (
                 "lakeserve_memory_cancelled_queries_total",
-                "Queries the server cancelled, each the one that held the most, to stay below its hard limit.",
+                "Queries the server cancelled, each the one that held the most beyond its grant, to stay below its hard limit.",
                 self.pool.cancelled_queries(),
             ),
         ] {
@@ -245,6 +332,31 @@ impl Metrics {
         }
         let pruning = &JOIN_PRUNING;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let repeated = &REPEATED_PARTS;
+        for (name, help, value) in [
+            (
+                "lakeserve_repeated_parts_evaluated_total",
+                "Parts that a query computes more than once, evaluated once first on a cluster.",
+                load(&repeated.evaluated),
+            ),
+            (
+                "lakeserve_repeated_parts_copies_replaced_total",
+                "Copies of repeated parts that read the evaluated rows in place of running.",
+                load(&repeated.copies_replaced),
+            ),
+            (
+                "lakeserve_repeated_parts_bytes_total",
+                "Bytes of the rows of repeated parts evaluated first.",
+                load(&repeated.bytes),
+            ),
+            (
+                "lakeserve_repeated_parts_let_go_total",
+                "Repeated parts evaluated first whose rows passed a cap or that failed: their copies ran as planned.",
+                load(&repeated.let_go),
+            ),
+        ] {
+            write_metric(out, "counter", name, help, value);
+        }
         for (name, help, value) in [
             (
                 "lakeserve_join_pruning_queries_total",
@@ -599,6 +711,17 @@ impl Metrics {
                 Some(self.pool.reserved_by_queries()),
             ),
             (
+                "lakeserve_query_memory_granted_bytes",
+                "Bytes running queries were granted when they were admitted on memory, as the allocator counts them.",
+                Some(
+                    self.pool
+                        .grants()
+                        .iter()
+                        .map(|grant| usize::try_from(grant.bytes).unwrap_or(usize::MAX))
+                        .fold(0, usize::saturating_add),
+                ),
+            ),
+            (
                 "lakeserve_heavy_queries",
                 "Running queries that hold more memory than a light query may.",
                 Some(self.pool.heavy_queries()),
@@ -730,12 +853,105 @@ fn reuse_gauges(
     ]
 }
 
+/// What table maintenance did, and the backlog of the tables it maintains.
+fn render_maintenance(out: &mut String, maintenance: &MaintenanceService) {
+    for (name, help, value) in maintenance.counters().described() {
+        write_metric(
+            out,
+            "counter",
+            &format!("lakeserve_maintenance_{name}"),
+            help,
+            value,
+        );
+    }
+    let status = maintenance.status();
+    let backlogs: Vec<_> = status
+        .tables
+        .iter()
+        .filter_map(|table| table.backlog.as_ref())
+        .collect();
+    let gauges: [(&str, &str, u64); 5] = [
+        (
+            "tables",
+            "Tables that maintenance looks after.",
+            status.tables.len() as u64,
+        ),
+        (
+            "running",
+            "Maintenance actions running now.",
+            status.running as u64,
+        ),
+        (
+            "unfinished_files",
+            "Data files below the size at which a file is done, over the maintained tables.",
+            backlogs.iter().map(|b| b.unfinished_files as u64).sum(),
+        ),
+        (
+            "peak_mergeable_files",
+            "The most unfinished files that compaction could merge in one partition of a maintained table.",
+            backlogs
+                .iter()
+                .map(|b| b.peak_mergeable_files as u64)
+                .max()
+                .unwrap_or(0),
+        ),
+        (
+            "snapshots",
+            "Snapshots of the maintained tables.",
+            backlogs.iter().map(|b| b.snapshots as u64).sum(),
+        ),
+    ];
+    for (name, help, value) in gauges {
+        write_metric(
+            out,
+            "gauge",
+            &format!("lakeserve_maintenance_{name}"),
+            help,
+            value,
+        );
+    }
+}
+
 /// Writes one metric of `kind` (counter or gauge) with its help text.
 fn write_metric(out: &mut String, kind: &str, name: &str, help: &str, value: impl Display) {
     // Writing to a String cannot fail.
     let _ = writeln!(
         out,
         "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+    );
+}
+
+/// What the buffer of inserts did: the statements and rows it took, the commits that held them
+/// and the statements it refused, and what it holds now.
+fn render_inserts(out: &mut String, stats: &BufferStats) {
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_insert_statements_total Inserts whose rows were buffered to be committed together.\n\
+         # TYPE lakeserve_insert_statements_total counter\n\
+         lakeserve_insert_statements_total {}\n\
+         # HELP lakeserve_insert_rows_total Rows of the inserts that were buffered.\n\
+         # TYPE lakeserve_insert_rows_total counter\n\
+         lakeserve_insert_rows_total {}\n\
+         # HELP lakeserve_insert_commits_total Commits of buffered inserts, by how they ended.\n\
+         # TYPE lakeserve_insert_commits_total counter\n\
+         lakeserve_insert_commits_total{{outcome=\"committed\"}} {}\n\
+         lakeserve_insert_commits_total{{outcome=\"failed\"}} {}\n\
+         # HELP lakeserve_insert_refused_total Inserts refused with a retryable error, as the buffer or the table's backlog was full.\n\
+         # TYPE lakeserve_insert_refused_total counter\n\
+         lakeserve_insert_refused_total {}\n\
+         # HELP lakeserve_insert_buffered_bytes Bytes of inserted rows waiting for their commit.\n\
+         # TYPE lakeserve_insert_buffered_bytes gauge\n\
+         lakeserve_insert_buffered_bytes {}\n\
+         # HELP lakeserve_insert_tables Tables whose inserts the server buffers.\n\
+         # TYPE lakeserve_insert_tables gauge\n\
+         lakeserve_insert_tables {}",
+        stats.statements,
+        stats.rows,
+        stats.commits,
+        stats.failed_commits,
+        stats.refused,
+        stats.buffered_bytes,
+        stats.tables,
     );
 }
 
@@ -782,6 +998,82 @@ fn render_admission(out: &mut String, admission: &Admission) {
     );
 }
 
+/// What memory admission did: how long queries waited for memory, by priority, where their needs
+/// came from, the queries that wait now, and those that started as no granted query ran.
+fn render_memory_admission(out: &mut String, admission: &MemoryAdmissionCounters) {
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_memory_admission_wait_seconds How long queries waited for the memory \
+         their plans need before they started, by priority.\n\
+         # TYPE lakeserve_memory_admission_wait_seconds histogram"
+    );
+    for (priority, waits) in ["interactive", "background"].iter().zip(&admission.waits) {
+        let mut count = 0;
+        for (bucket, bound) in waits.buckets.iter().zip(
+            WAIT_BUCKETS
+                .iter()
+                .map(|bound| bound.to_string())
+                .chain(["+Inf".to_string()]),
+        ) {
+            count += load(bucket);
+            let _ = writeln!(
+                out,
+                "lakeserve_memory_admission_wait_seconds_bucket{{priority=\"{priority}\",le=\"{bound}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "lakeserve_memory_admission_wait_seconds_sum{{priority=\"{priority}\"}} {:.6}\n\
+             lakeserve_memory_admission_wait_seconds_count{{priority=\"{priority}\"}} {count}",
+            load(&waits.micros) as f64 / 1e6,
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_memory_admission_needs_total Queries admitted on memory, by where their \
+         need came from: runs of the same plan (exact), of the plan with other literals (shape), \
+         or for a plan never seen, a guess for one that holds state (prior) or little for one \
+         that streams (small).\n\
+         # TYPE lakeserve_memory_admission_needs_total counter"
+    );
+    for (source, count) in MemoryAdmissionCounters::need_sources()
+        .iter()
+        .zip(&admission.needs)
+    {
+        let _ = writeln!(
+            out,
+            "lakeserve_memory_admission_needs_total{{source=\"{source}\"}} {}",
+            load(count)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_memory_admission_waiting Queries that wait for memory, by priority.\n\
+         # TYPE lakeserve_memory_admission_waiting gauge\n\
+         lakeserve_memory_admission_waiting{{priority=\"interactive\"}} {}\n\
+         lakeserve_memory_admission_waiting{{priority=\"background\"}} {}",
+        load(&admission.waiting[0]),
+        load(&admission.waiting[1]),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_memory_admission_progress_starts_total",
+        "Queries that started without room for their need, as the first to wait while no query \
+         admitted on memory ran.",
+        load(&admission.progress_starts),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_memory_admission_overdue_starts_total",
+        "Queries that started without room for their need, as the first to wait after waiting 60 \
+         seconds.",
+        load(&admission.overdue_starts),
+    );
+}
+
 /// The queries a coordinator answered, by how they ended, and the time they took.
 fn render_placements(out: &mut String, placements: &Placements) {
     let counts = placements.counts();
@@ -810,6 +1102,27 @@ fn render_placements(out: &mut String, placements: &Placements) {
          # TYPE lakeserve_stripped_dynamic_filters_total counter\n\
          lakeserve_stripped_dynamic_filters_total {}",
         counts.stripped_filters
+    );
+    let _ = writeln!(
+        out,
+        "# HELP lakeserve_fanout_placed_bytes_total Split bytes of the stages whose scans the \
+         workers split, by whether each went to the worker its range prefers when no worker is \
+         loaded, which caches it (owner), or to another (other).\n\
+         # TYPE lakeserve_fanout_placed_bytes_total counter\n\
+         lakeserve_fanout_placed_bytes_total{{worker=\"owner\"}} {}\n\
+         lakeserve_fanout_placed_bytes_total{{worker=\"other\"}} {}\n\
+         # HELP lakeserve_fanout_stages_total Stages whose scans the workers split, by whether \
+         a worker whose CPU stayed much busier than the others' took less of them (shed) or \
+         cores alone placed them (cores).\n\
+         # TYPE lakeserve_fanout_stages_total counter\n\
+         lakeserve_fanout_stages_total{{placement=\"shed\"}} {}\n\
+         lakeserve_fanout_stages_total{{placement=\"cores\"}} {}",
+        counts.fanout_owner_bytes,
+        counts.fanout_other_bytes,
+        counts.fanout_shed_stages,
+        counts
+            .fanout_stages
+            .saturating_sub(counts.fanout_shed_stages),
     );
 }
 
@@ -913,6 +1226,32 @@ mod placement_tests {
     use super::*;
 
     #[test]
+    fn memory_admission_renders_its_waits_as_a_histogram_by_priority() {
+        let counters = MemoryAdmissionCounters::new();
+        counters.waits[1].observe(std::time::Duration::from_millis(300));
+        counters.waits[1].observe(std::time::Duration::from_secs(20));
+        counters.needs[0].store(3, Ordering::Relaxed);
+        let mut out = String::new();
+        render_memory_admission(&mut out, &counters);
+        let lines: Vec<_> = out.lines().filter(|line| !line.starts_with('#')).collect();
+        for line in [
+            "lakeserve_memory_admission_wait_seconds_bucket{priority=\"interactive\",le=\"+Inf\"} 0",
+            "lakeserve_memory_admission_wait_seconds_bucket{priority=\"background\",le=\"0.1\"} 0",
+            "lakeserve_memory_admission_wait_seconds_bucket{priority=\"background\",le=\"0.5\"} 1",
+            "lakeserve_memory_admission_wait_seconds_bucket{priority=\"background\",le=\"30\"} 2",
+            "lakeserve_memory_admission_wait_seconds_sum{priority=\"background\"} 20.300000",
+            "lakeserve_memory_admission_wait_seconds_count{priority=\"background\"} 2",
+            "lakeserve_memory_admission_needs_total{source=\"exact\"} 3",
+            "lakeserve_memory_admission_needs_total{source=\"small\"} 0",
+            "lakeserve_memory_admission_waiting{priority=\"background\"} 0",
+            "lakeserve_memory_admission_progress_starts_total 0",
+            "lakeserve_memory_admission_overdue_starts_total 0",
+        ] {
+            assert!(lines.contains(&line), "{line} in {lines:#?}");
+        }
+    }
+
+    #[test]
     fn placements_render_by_where_and_why() {
         let mut out = String::new();
         render_placements(&mut out, &Placements::default());
@@ -928,6 +1267,10 @@ mod placement_tests {
                 "lakeserve_query_placements_total{placement=\"coordinator\",reason=\"no_files\"} 0",
                 "lakeserve_query_placements_total{placement=\"coordinator\",reason=\"not_staged\"} 0",
                 "lakeserve_stripped_dynamic_filters_total 0",
+                "lakeserve_fanout_placed_bytes_total{worker=\"owner\"} 0",
+                "lakeserve_fanout_placed_bytes_total{worker=\"other\"} 0",
+                "lakeserve_fanout_stages_total{placement=\"shed\"} 0",
+                "lakeserve_fanout_stages_total{placement=\"cores\"} 0",
             ]
         );
     }

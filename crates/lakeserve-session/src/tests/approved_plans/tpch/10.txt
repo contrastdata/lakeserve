@@ -1,0 +1,19 @@
+ProjectionExec: expr=[#0@0 as #0, CAST(#1@1 AS LargeUtf8) as #1, #2@2 as #2, #3@3 as #3, CAST(#4@4 AS LargeUtf8) as #4, CAST(#5@5 AS LargeUtf8) as #5, CAST(#6@6 AS LargeUtf8) as #6, CAST(#7@7 AS LargeUtf8) as #7]
+  SortPreservingMergeExec: [#2@2 DESC NULLS LAST], fetch=20
+    ProjectionExec: expr=[#8@0 as #0, #9@1 as #1, __eager_final_0@7 as #2, #10@2 as #3, #11@4 as #4, #12@5 as #5, #13@3 as #6, #14@6 as #7]
+      SortExec: TopK(fetch=20), expr=[__eager_final_0@7 DESC NULLS LAST], preserve_partitioning=[true]
+        AggregateExec: mode=SinglePartitioned, gby=[#8@1 as #8, #9@2 as #9, #10@5 as #10, #13@4 as #13, #11@7 as #11, #12@3 as #12, #14@6 as #14], aggr=[sum(__eager_partial_0) as __eager_final_0]
+          ProjectionExec: expr=[__eager_partial_0@1 as __eager_partial_0, c_custkey@2 as #8, c_name@3 as #9, c_address@4 as #12, c_phone@5 as #13, c_acctbal@6 as #10, c_comment@7 as #14, n_name@0 as #11]
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@0, c_nationkey@4)], projection=[n_name@1, __eager_partial_0@2, c_custkey@3, c_name@4, c_address@5, c_phone@7, c_acctbal@8, c_comment@9], key_summaries=off
+              DataSourceExec: projection=[n_nationkey, n_name], file_type=parquet
+              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#15@0, c_custkey@0)], projection=[__eager_partial_0@1, c_custkey@2, c_name@3, c_address@4, c_nationkey@5, c_phone@6, c_acctbal@7, c_comment@8], key_summary_min_gaps=[58971]
+                AggregateExec: mode=FinalPartitioned, gby=[#15@0 as #15], aggr=[sum(lineitem.#16 * 1 - lineitem.#17) as __eager_partial_0]
+                  RepartitionExec: partitioning=Hash([#15@0], 64), input_partitions=64
+                    AggregateExec: mode=Partial, gby=[#15@0 as #15], aggr=[sum(lineitem.#16 * 1 - lineitem.#17) as __eager_partial_0]
+                      HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#18@0, #19@0)], projection=[#15@1, #16@3, #17@4], key_summaries=off
+                        RepartitionExec: partitioning=Hash([#18@0], 64), input_partitions=10
+                          DataSourceExec: projection=[o_orderkey@0 as #18, o_custkey@1 as #15], file_type=parquet, predicate=o_orderdate@4 >= 1993-10-01 AND o_orderdate@4 < 1994-01-01, pruning_predicate=o_orderdate_null_count@1 != row_count@2 AND o_orderdate_max@0 >= 1993-10-01 AND o_orderdate_null_count@1 != row_count@2 AND o_orderdate_min@3 < 1994-01-01, required_guarantees=[]
+                        RepartitionExec: partitioning=Hash([#19@0], 64), input_partitions=64
+                          DataSourceExec: projection=[l_orderkey@0 as #19, l_extendedprice@5 as #16, l_discount@6 as #17], file_type=parquet, predicate=l_returnflag@8 = R AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=l_returnflag_null_count@2 != row_count@3 AND l_returnflag_min@0 <= R AND R <= l_returnflag_max@1, required_guarantees=[l_returnflag in (R)]
+                RepartitionExec: partitioning=Hash([c_custkey@0], 64), input_partitions=32
+                  DataSourceExec: projection=[c_custkey, c_name, c_address, c_nationkey, c_phone, c_acctbal, c_comment], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

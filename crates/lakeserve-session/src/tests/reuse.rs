@@ -2441,15 +2441,12 @@ async fn unsupported_snapshot_maintenance_preserves_the_session_read_state() -> 
     assert_eq!(first.value(COUNT).await?.0, "1000");
     writer.sql("DELETE FROM fact WHERE k < 5").await?;
     assert_eq!(first.value(COUNT).await?.0, "1000");
-    // The catalog owns maintenance. A rejected procedure cannot invalidate a reader.
+    // The catalog owns compaction. A rejected procedure cannot invalidate a reader.
     let error = writer
-        .sql(
-            "CALL system.expire_snapshots(table => 'fact', \
-             older_than => TIMESTAMP '2999-01-01 00:00:00', retain_last => 1)",
-        )
+        .sql("CALL system.rewrite_position_delete_files(table => 'fact')")
         .await
         .err()
-        .ok_or("snapshot expiry belongs to the catalog")?;
+        .ok_or("compaction belongs to the catalog")?;
     assert!(error.to_string().contains("table maintenance"));
     assert_eq!(first.value(COUNT).await?.0, "1000");
     pass(3600).await;
@@ -2494,8 +2491,8 @@ fn page(offset: usize, rows: usize) -> String {
 
 impl Reusing {
     /// Has the session read the scan under a top-N of few rows with late materialization, as
-    /// the sessions of a server do.
-    fn materializing_late(&mut self) {
+    /// the sessions of a server do for larger scans.
+    fn materializing_late(&mut self) -> Result<()> {
         let rules = PhysicalOptimizerOptions {
             before_filter_pushdown: vec![Arc::new(LateMaterialization)],
             ..Default::default()
@@ -2504,6 +2501,8 @@ impl Reusing {
             .with_physical_optimizer_rules(get_physical_optimizers(rules))
             .build();
         self.tables.session = SessionContext::new_with_state(state);
+        // Whatever the size of its columns.
+        self.set("lakeserve.optimizer.late_materialization_min_bytes", "0")
     }
 }
 
@@ -2535,7 +2534,7 @@ async fn spread(window: usize) -> Result<Reusing> {
         );
         reusing.sql(&insert).await?;
     }
-    reusing.materializing_late();
+    reusing.materializing_late()?;
     Ok(reusing)
 }
 
@@ -2607,7 +2606,9 @@ async fn a_page_read_with_late_materialization_is_not_cut_from_a_window() -> Res
         reusing.answer(&first, true).await?,
         (facts_at(0, 100), NEITHER)
     );
-    // A page of more rows, which the planner reads whole, is cut from the window.
+    // A page of more rows than a top-N reads late, which the planner reads whole, is cut
+    // from the window.
+    reusing.set("lakeserve.optimizer.late_materialization_max_rows", "100")?;
     assert_eq!(
         reusing.answer(&spread_page(0, 120), true).await?,
         (facts_at(0, 120), KEPT_BOTH)

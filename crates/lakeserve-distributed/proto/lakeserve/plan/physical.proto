@@ -95,7 +95,15 @@ message ExtendedPhysicalExprNode {
     IcebergPartitionTransformExprNode iceberg_partition_transform = 5;
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     KeySetExprNode key_set = 7;
+    SubqueryValueExprNode subquery_value = 8;
   }
+}
+
+// The value of a scalar subquery that the coordinator evaluated, which decodes as the literal
+// that is its one input: scans prune by literals. The index tells the history which subquery the
+// value is, so that a worker keys the operators that use it as planning keyed them.
+message SubqueryValueExprNode {
+  uint64 index = 1;
 }
 
 // The summaries of a join's build keys that stand in for its dynamic filter in a build evaluated
@@ -707,6 +715,7 @@ enum PartitionedTopKWindowFnKind {
   PARTITIONED_TOP_K_WINDOW_FN_KIND_UNSPECIFIED = 0;
   PARTITIONED_TOP_K_WINDOW_FN_KIND_ROW_NUMBER = 1;
   PARTITIONED_TOP_K_WINDOW_FN_KIND_RANK = 2;
+  PARTITIONED_TOP_K_WINDOW_FN_KIND_DENSE_RANK = 3;
 }
 
 message AppendMode {}
@@ -735,6 +744,7 @@ enum CommandOutput {
   COMMAND_OUTPUT_COUNT = 2;
   COMMAND_OUTPUT_AFFECTED_ROWS = 3;
   COMMAND_OUTPUT_MERGE_ROWS = 4;
+  COMMAND_OUTPUT_APPENDED = 5;
 }
 
 message NoopSinkExecNode {
@@ -859,6 +869,7 @@ enum IcebergSnapshotUpdateKind {
   ICEBERG_SNAPSHOT_UPDATE_KIND_COPY_ON_WRITE = 4;
   ICEBERG_SNAPSHOT_UPDATE_KIND_ROW_LEVEL_REWRITE = 5;
   ICEBERG_SNAPSHOT_UPDATE_KIND_TRUNCATE = 6;
+  ICEBERG_SNAPSHOT_UPDATE_KIND_REWRITE_DATA_FILES = 7;
 }
 
 message IcebergCommitExecNode {
@@ -881,6 +892,10 @@ message IcebergCommitExecNode {
   int64 snapshot_id = 11;
   // The create or replace transaction the commit completes, if any.
   optional string staged_table_json = 12;
+  // Whether a rewrite of data files also removes the delete files left without a data file.
+  bool remove_dangling_deletes = 13;
+  // The UUID the table must have for the commit to go ahead, if any.
+  optional string expected_table_uuid = 14;
 }
 
 message IcebergMetadataScanExecNode {

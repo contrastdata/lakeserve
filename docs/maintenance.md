@@ -1,0 +1,169 @@
+# Background table maintenance
+
+A coordinator can maintain the Iceberg tables it writes on its own: it merges their small data
+files, rewrites the files that many deletes apply to, expires old snapshots and keeps the
+tables' statistics current, so that nobody needs to call `rewrite_data_files`,
+`expire_snapshots` or `ANALYZE`. `lakeserve start` turns it on for its `local` catalog. A
+`lakeserve coordinator` has it off unless `maintenance.enabled` is set, and workers never
+maintain tables. The feature is Experimental; the Status column is defined in
+[README.md](README.md#status).
+
+Each action is the SQL procedure that does the same by hand, run in a session of the server's
+own: [`rewrite_data_files`](iceberg.md#rewrite_data_files),
+[`expire_snapshots`](iceberg.md#snapshot-expiry) and `compute_table_stats`. Tables stay
+ordinary Iceberg tables that other engines read and write as before, and a compacted file is
+written as an insert writes one: with the table's write properties, sort order, column bounds and
+Bloom filters.
+
+## Which tables
+
+A table is maintained when its table property `lakeserve.maintenance.enabled` is `true` and it
+is in a catalog of `maintenance.catalogs`. Empty, the default, means every `iceberg_local`
+catalog. A catalog entry of type `iceberg_local` can set properties for the tables it creates
+with `table_defaults`; `lakeserve start` sets `lakeserve.maintenance.enabled = true` there, so its
+new tables are maintained and its existing ones are not.
+
+```toml
+[maintenance]
+enabled = true
+
+[catalog]
+list = [
+  { name = "local", type = "iceberg_local", warehouse = "/data/warehouse", table_defaults = { "lakeserve.maintenance.enabled" = "true" } },
+]
+```
+
+A new maintained table also gets `write.metadata.delete-after-commit.enabled = true` unless its
+statement sets it, so that its commits do not leave metadata files behind without bound.
+
+```sql
+CREATE TABLE events (id BIGINT, day INT) USING iceberg PARTITIONED BY (day)
+  TBLPROPERTIES ('lakeserve.maintenance.enabled' = 'false');            -- left alone
+ALTER TABLE logs SET TBLPROPERTIES ('lakeserve.maintenance.enabled' = 'true');  -- maintained
+```
+
+Leave a table out when another tool maintains it, such as a catalog's table optimizer. Two
+Lakeserve servers may maintain one table: their commits conflict at worst, and the one that loses
+deletes the files it wrote and tries again later.
+
+## When it looks at a table
+
+The service learns of changes only by reading table metadata. Every 60 seconds it lists the
+catalogs for maintained tables. It compares each table's current snapshot with the last one it
+saw, every 2 seconds for a table that changed recently and up to every 60 seconds for one that
+has not changed for a while. When the snapshot moved, it reads only the manifests added since,
+and the whole table again when its counts are not cached, its size threshold changed, or the
+snapshot it saw is no longer in the table's history. The cache starts empty, keeps at most 256
+tables, and forgets tables not checked for an hour.
+
+## What runs
+
+A table runs one action at a time, and `maintenance.concurrency` (2) limits the actions running
+over all tables. Actions run as [background queries](capacity.md#background-queries).
+
+| Action | When | What it does |
+|---|---|---|
+| Compaction | A partition has a run of unfinished files worth merging (below). | `rewrite_data_files` of exactly those files, with `strategy => 'sort'` when the table has a sort order. |
+| Delete clean-up | A partition has `delete-files` (16) delete files, or they delete `delete-ratio` (30%) of its rows; at most every `delete-min-interval-ms` (10 minutes). | `rewrite_data_files` with Iceberg's delete thresholds and `remove-dangling-deletes`. |
+| Snapshot expiry | The table holds a tenth more snapshots than `max-snapshots` (500), or a snapshot is older than `history.expire.max-snapshot-age-ms` (5 days, checked hourly). Never with `gc.enabled=false`. | `expire_snapshots`, down to `max-snapshots` snapshots when the count asks. Iceberg's retention rules, branches and tags hold. |
+| Statistics | The table has rows and no statistics, or row-level changes and appends since its statistics reach `stats-changed-ratio` (10%) of its rows; at most every `stats-min-interval-ms` (5 minutes). | `compute_table_stats` of the current snapshot. |
+
+A partition under pressure (below) is compacted before anything else of its table.
+
+### Compaction
+
+A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of
+`write.target-file-size-bytes` (512 MiB) unless set. A finished file is never compacted again.
+Within a partition, the service picks the run of consecutive unfinished files, oldest first, that
+removes the most files for the bytes it rewrites, as ClickHouse's merge selector does:
+
+- A run is weighed as its bytes plus `file-cost-bytes` (4 MiB) per file, so that tiny files are
+  neither free to keep nor free to merge.
+- It may be merged only if that weight is at least `base` (8) times its largest file's, so that
+  each byte is rewritten few times. Many unfinished files (`urgent-files-from` 16 to
+  `urgent-files-to` 64) or a youngest file that has waited (`urgent-age-from-ms` 10 seconds to
+  `urgent-age-to-ms` 1 hour) lower the base linearly towards `min-base` (2).
+- A partition with no append for `idle-after-ms` (1 hour) may merge any run, so a partition that
+  stops receiving writes converges to few files.
+- A run reads at most `max-files-per-compaction` (100) files and `max-bytes-per-compaction`
+  (4 GiB). One compaction takes the best run of several partitions within that size, so a table
+  whose inserts each write to many partitions is kept up with.
+
+A table of 1,024 partitions holding one small file each has nothing to merge, and is under no
+pressure.
+
+### Pressure
+
+Pressure is counted per partition, from the unfinished files that a compaction could merge:
+
+| Level | Mergeable files of one partition | Meaning |
+|---|---|---|
+| `compact` | more than `urgent-files-from` (16) | Its compaction runs before the table's other actions. |
+| `slow` | `slow-inserts-files` (150) | Inserts should wait up to `slow-inserts-max-delay-ms` (2 seconds) longer between commits. |
+| `reject` | `reject-inserts-files` (300) | Inserts should be rejected, to be retried after `reject-retry-after-ms` (10 seconds). |
+
+The `slow` and `reject` levels are computed and reported; inserts do not act on them yet.
+
+## Table properties
+
+Every number above is the server's default policy, which a maintained table can override with
+the table property `lakeserve.maintenance.<name>`. A value that does not parse keeps the
+default.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `lakeserve.maintenance.enabled` | unset | `true` to maintain the table. |
+| `lakeserve.maintenance.min-file-size-bytes` | 75% of the target | Size from which a data file is finished. |
+| `lakeserve.maintenance.max-files-per-compaction` | `100` | Most files one compaction reads; at least 2. |
+| `lakeserve.maintenance.max-bytes-per-compaction` | `4294967296` | Most bytes one compaction reads. |
+| `lakeserve.maintenance.base` | `8` | How much larger than its largest file a run must be to merge. |
+| `lakeserve.maintenance.min-base` | `2` | The base that urgency lowers it to. |
+| `lakeserve.maintenance.file-cost-bytes` | `4194304` | Bytes added to each file when runs are weighed. |
+| `lakeserve.maintenance.urgent-files-from`, `-to` | `16`, `64` | Unfinished files of a partition over which the base falls. |
+| `lakeserve.maintenance.urgent-age-from-ms`, `-to-ms` | `10000`, `3600000` | Ages of a run's youngest file over which the base falls. |
+| `lakeserve.maintenance.idle-after-ms` | `3600000` | Time without an append after which any run of a partition may merge. |
+| `lakeserve.maintenance.slow-inserts-files` | `150` | Mergeable files of a partition for `slow` pressure. |
+| `lakeserve.maintenance.reject-inserts-files` | `300` | Mergeable files of a partition for `reject` pressure. |
+| `lakeserve.maintenance.slow-inserts-max-delay-ms` | `2000` | Longest wait `slow` pressure adds between insert commits. |
+| `lakeserve.maintenance.reject-retry-after-ms` | `10000` | Retry hint of a rejected insert. |
+| `lakeserve.maintenance.max-snapshots` | `500` | Snapshots kept however young they are. |
+| `lakeserve.maintenance.expire-interval-ms` | `3600000` | Least time between expiries by age. |
+| `lakeserve.maintenance.stats-changed-ratio` | `0.1` | Share of rows changed since the statistics that has them computed again. |
+| `lakeserve.maintenance.stats-min-interval-ms` | `300000` | Least time between two computations of statistics. |
+| `lakeserve.maintenance.delete-files` | `16` | Delete files of a partition that have its files rewritten. |
+| `lakeserve.maintenance.delete-ratio` | `0.3` | Share of a partition's rows deleted that has its files rewritten. |
+| `lakeserve.maintenance.delete-min-interval-ms` | `600000` | Least time between two delete clean-ups. |
+
+Iceberg's `write.target-file-size-bytes`, `history.expire.max-snapshot-age-ms`,
+`history.expire.min-snapshots-to-keep` and `gc.enabled` apply as they do to the procedures.
+
+## Seeing what it does
+
+`GET /v1/maintenance` on the [HTTP endpoint](http-api.md) returns the service's status as JSON:
+`enabled`, `catalogs`, `running` and, for each maintained table, `table`, `snapshot_id`,
+`running` (the action running, if any), `backlog` (its partitions, data files, unfinished and
+mergeable files, the most mergeable files of one partition, `pressure`, snapshots, delete files
+and whether its statistics are stale), `next`, `consecutive_failures` and `last_error`.
+
+```sh
+curl -s http://127.0.0.1:15080/v1/maintenance
+```
+
+The [metrics endpoint](monitoring.md#table-maintenance) counts what it did. Its log lines come
+from `lakeserve_maintenance_service`.
+
+## Failures, conflicts and stopping
+
+- A commit that loses to another commit of the table is tried again 2 seconds later, planned
+  afresh. Other failures wait 5 seconds, doubling up to 5 minutes, and show in `last_error`.
+- Cancellation does not roll back a commit that already reached the catalog. See
+  [commit state unknown](consistency.md) for commits whose outcome cannot be confirmed.
+  Cancelling a statistics computation after it uploads its statistics file can leave that
+  file unreferenced.
+- A stopping server starts no new action and gives running ones up to
+  `maintenance.shutdown_grace_secs` (5) to finish, counted from the signal, then cancels them.
+- The service keeps nothing that a restart needs: it rebuilds what it knows from table metadata.
+  A server killed during a compaction leaves the table at its last commit, plus the files that
+  compaction had written, which nothing references.
+
+Every setting is listed under [Maintenance](configuration.md#maintenance).

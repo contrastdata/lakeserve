@@ -44,6 +44,11 @@ Present on coordinators only.
 | `lakeserve_admission_running` | gauge | | Queries that hold a place to run. | Stable |
 | `lakeserve_admission_queued` | gauge | | Queries waiting for a place. | Stable |
 | `lakeserve_admission_overloaded` | gauge | | `1` while the queue is overloaded (newest waiters go first, old ones are shed), else `0`. | Stable |
+| `lakeserve_memory_admission_wait_seconds` | histogram | `priority`: `interactive`, `background` | Time queries waited for the memory their plans need before they started (see [capacity](capacity.md#waiting-for-memory)). | Experimental |
+| `lakeserve_memory_admission_needs_total` | counter | `source`: `exact`, `shape`, `prior`, `small` | Queries admitted on memory, by where their need came from: runs of the same plan, runs of the plan with other literals, or for a plan never seen, a guess for one that holds state or little for one that streams. | Experimental |
+| `lakeserve_memory_admission_waiting` | gauge | `priority`: `interactive`, `background` | Queries waiting for memory. | Experimental |
+| `lakeserve_memory_admission_progress_starts_total` | counter | | Queries that started without room for their need, as the first to wait while no query admitted on memory ran. | Experimental |
+| `lakeserve_memory_admission_overdue_starts_total` | counter | | Queries that started without room for their need, as the first to wait after waiting 60 seconds. At most one starts so every 5 seconds. | Experimental |
 
 ### Memory
 
@@ -58,6 +63,7 @@ Present on coordinators only.
 | `lakeserve_query_memory_held_bytes` | gauge | | Bytes running queries hold, including others' allocations they hold. | Stable |
 | `lakeserve_query_memory_adopted_bytes` | gauge | | Bytes running queries hold that other threads allocated for them, such as block cache reads. | Stable |
 | `lakeserve_query_memory_reserved_bytes` | gauge | | Bytes running queries have reserved from the query memory pool. | Stable |
+| `lakeserve_query_memory_granted_bytes` | gauge | | Bytes running queries were granted when admitted on memory, which the budget counts as theirs until they end. | Experimental |
 | `lakeserve_heavy_queries` | gauge | | Running queries that hold more memory than a light query may. | Stable |
 | `lakeserve_scan_gate_waiting_reads` | gauge | | Scan reads waiting for memory to fall below the budget. | Stable |
 | `lakeserve_memory_reclaims_total` | counter | | Times the server made operators spill to free memory. | Stable |
@@ -84,6 +90,19 @@ Present when `admission.cpu_slots.mode` is not `off` (on by default).
 | `lakeserve_cpu_slots_waiting_tasks` | gauge | | Tasks waiting for a CPU slot at the last division. | Experimental |
 | `lakeserve_cpu_slots_contended` | gauge | | `1` if the last division limited a query, else `0`. | Experimental |
 
+### Inserts
+
+Present on a server that buffers inserts (see [inserting rows](ingest.md)).
+
+| Metric | Type | Labels | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve_insert_statements_total` | counter | | Inserts whose rows were buffered to be committed together. | Experimental |
+| `lakeserve_insert_rows_total` | counter | | Rows of those inserts. | Experimental |
+| `lakeserve_insert_commits_total` | counter | `outcome`: `committed`, `failed` | Commits of buffered inserts. | Experimental |
+| `lakeserve_insert_refused_total` | counter | | Inserts refused with a retryable error, as the buffer or the table's backlog of small files was full. | Experimental |
+| `lakeserve_insert_buffered_bytes` | gauge | | Bytes of inserted rows waiting for their commit. | Experimental |
+| `lakeserve_insert_tables` | gauge | | Tables whose inserts the server buffers. | Experimental |
+
 ### Object storage and block cache
 
 Object store counters count requests to remote (S3) stores.
@@ -104,6 +123,20 @@ Object store counters count requests to remote (S3) stores.
 | `lakeserve_block_cache_prefetch_advised_bytes_total` | counter | | Bytes of block files the page cache was asked to read ahead. | Stable |
 | `lakeserve_block_cache_prefetch_skipped_bytes_total` | counter | | Bytes not fetched ahead: the write queue was too full, or enough fetches were already ahead. | Stable |
 | `lakeserve_block_cache_completed_bytes_total` | counter | | Bytes fetched to complete partly fetched blocks while no other fetch was in flight. | Stable |
+| `lakeserve_block_cache_peer_reads_total` | counter | | Reads of blocks of ranges other workers own, asked of those workers' caches (`peer_cache_reads`). | Stable |
+| `lakeserve_block_cache_peer_read_bytes_total` | counter | | Bytes other workers' caches returned to those reads. | Stable |
+| `lakeserve_block_cache_peer_admitted_bytes_total` | counter | | Of those, bytes the block cache kept, as blocks read from peers a second time lately. | Stable |
+| `lakeserve_block_cache_peer_held_reads_total` | counter | | Reads from other workers' caches of blocks they held, answered before object storage was asked. | Stable |
+| `lakeserve_block_cache_peer_held_read_bytes_total` | counter | | Bytes of those reads. | Stable |
+| `lakeserve_block_cache_peer_held_read_micros_total` | counter | | Microseconds from asking for those reads to their last byte; with the reads and bytes, the latency and rate of reads from peers' caches. | Stable |
+| `lakeserve_block_cache_peer_read_failures_total` | counter | | Reads from other workers' caches that failed, or returned other bytes than asked, and went to object storage. | Stable |
+| `lakeserve_block_cache_peer_read_declines_total` | counter | | Reads from other workers' caches that the owner declined, as it could not serve them without waiting, and that went to object storage at once. | Stable |
+| `lakeserve_block_cache_peer_read_hedges_total` | counter | | Reads from other workers' caches not answered within an object store request's time, which then asked object storage as well. | Stable |
+| `lakeserve_block_cache_peer_read_store_wins_total` | counter | | Of those, reads that object storage answered first. | Stable |
+| `lakeserve_block_cache_peer_served_total` | counter | | Reads of blocks this worker owns served to other workers. | Stable |
+| `lakeserve_block_cache_peer_served_bytes_total` | counter | | Bytes served to other workers. | Stable |
+| `lakeserve_block_cache_peer_served_micros_total` | counter | | Microseconds the block cache took to read what it served to other workers, from asking for it to its last byte. | Stable |
+| `lakeserve_block_cache_peer_refused_total` | counter | | Reads from other workers that the cache declined: it could not serve them without waiting for its fetches, or serves as many as it may at once. | Stable |
 | `lakeserve_block_cache_read_buffer_bytes` | gauge | | Bytes held by ranged reads until their readers release them. | Stable |
 | `lakeserve_block_cache_prefetch_held_bytes` | gauge | | Bytes of prefetched blocks kept in memory for their first reads. | Stable |
 
@@ -160,6 +193,30 @@ Present on coordinators started with `--mesh-secret-file`.
 |---|---|---|---|---|
 | `lakeserve_query_placements_total` | counter | `placement`: `workers_full`, `workers_partial`, `coordinator`; with `coordinator`, `reason`: `no_workers`, `scoped_store`, `small_write`, `no_files`, `not_staged` | Queries by where they ran. `workers_full`: the coordinator only gathers and finishes. `workers_partial`: the coordinator runs more. `coordinator` reasons, in order: no live worker runs its build, it reads with its own storage credentials, a write that reads no more than one worker would, no table files, nothing can run on workers. | Stable |
 | `lakeserve_stripped_dynamic_filters_total` | counter | | Dynamic filters lost on workers because the filter's producer and its scan ran in different plan pieces. | Stable |
+| `lakeserve_fanout_placed_bytes_total` | counter | `worker`: `owner`, `other` | File bytes of the stages whose scans the workers split, by whether each range went to the worker that caches it when no worker is loaded (`owner`) or elsewhere (`other`): past its worker's bound, or away from a loaded worker. A rising `other` share means more reads miss the block cache. | Stable |
+| `lakeserve_fanout_stages_total` | counter | `placement`: `shed`, `cores` | Stages whose scans the workers split, by whether a worker whose CPU stayed much busier than the others' took a smaller share of them (`shed`, see `lakeserve.distributed.fanout_load_aware`) or cores alone placed them (`cores`). | Stable |
+
+### Table maintenance
+
+Present on coordinators that run [background table maintenance](maintenance.md).
+
+| Metric | Type | Labels | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve_maintenance_checks_total` | counter | | Looks at a table's current snapshot. | Experimental |
+| `lakeserve_maintenance_compactions_total` | counter | | Compactions committed. | Experimental |
+| `lakeserve_maintenance_compacted_files_total` | counter | | Data files that compactions replaced. | Experimental |
+| `lakeserve_maintenance_compacted_bytes_total` | counter | | Bytes of the data files that compactions replaced. | Experimental |
+| `lakeserve_maintenance_delete_rewrites_total` | counter | | Rewrites of data files for their deletes. | Experimental |
+| `lakeserve_maintenance_expiries_total` | counter | | Snapshot expiries run. | Experimental |
+| `lakeserve_maintenance_statistics_total` | counter | | Statistics computations run. | Experimental |
+| `lakeserve_maintenance_conflicts_total` | counter | | Actions whose commit lost to another commit; they are tried again. | Experimental |
+| `lakeserve_maintenance_failures_total` | counter | | Actions that failed otherwise. | Experimental |
+| `lakeserve_maintenance_cancelled_total` | counter | | Actions cancelled by a stopping server. | Experimental |
+| `lakeserve_maintenance_tables` | gauge | | Tables that maintenance looks after. | Experimental |
+| `lakeserve_maintenance_running` | gauge | | Maintenance actions running now. | Experimental |
+| `lakeserve_maintenance_unfinished_files` | gauge | | Data files below the size at which a file is done, over the maintained tables. | Experimental |
+| `lakeserve_maintenance_peak_mergeable_files` | gauge | | The most unfinished files that compaction could merge in one partition of a maintained table; [pressure](maintenance.md#pressure) follows it. | Experimental |
+| `lakeserve_maintenance_snapshots` | gauge | | Snapshots of the maintained tables. | Experimental |
 
 ### Join pruning
 
@@ -170,6 +227,10 @@ default) evaluates a join's build side first to prune the probe side.
 |---|---|---|---|---|
 | `lakeserve_join_pruning_queries_total` | counter | | Queries that evaluated a join's build side first. | Experimental |
 | `lakeserve_join_pruning_joins_selected_total` | counter | | Joins whose build sides were evaluated first. | Experimental |
+| `lakeserve_repeated_parts_evaluated_total` | counter | | Parts that a query computes more than once, evaluated once first on a cluster (`lakeserve.distributed.repeated_parts`). | Experimental |
+| `lakeserve_repeated_parts_copies_replaced_total` | counter | | Copies of those parts that read the evaluated rows in place of running. | Experimental |
+| `lakeserve_repeated_parts_bytes_total` | counter | | Bytes of the rows of repeated parts evaluated first. | Experimental |
+| `lakeserve_repeated_parts_let_go_total` | counter | | Repeated parts evaluated first whose rows passed a cap or that failed; their copies ran as planned. | Experimental |
 | `lakeserve_join_pruning_joins_evaluated_total` | counter | | Build sides evaluated first that replaced their subplans. | Experimental |
 | `lakeserve_join_pruning_joins_abandoned_total` | counter | | Build sides that passed a cap or failed, so their joins ran as planned. | Experimental |
 | `lakeserve_join_pruning_joins_summary_only_total` | counter | | Builds whose key summaries pruned while their joins built as planned. | Experimental |

@@ -56,9 +56,14 @@ developers' testing and tuning are on [internal settings](internal-settings.md).
 
 | Property | Default | Applies to | Meaning | Status |
 |---|---|---|---|---|
-| `lakeserve.distributed.single_worker_threshold` | `128 MiB` (134217728) | Cluster | A query whose scans decode at most this many bytes runs whole on one worker, as does one of up to 4x this with no more file ranges than a worker has cores. A write of at most this many bytes runs on the coordinator. | Stable |
+| `lakeserve.distributed.single_worker_threshold` | `128 MiB` (134217728) | Cluster | A query whose scans decode at most this many bytes may run whole on one worker, as may one of up to 4x this with no more file ranges than a worker has cores (see `spread_by_cost`). A write of at most this many bytes runs on the coordinator. | Stable |
+| `lakeserve.distributed.spread_by_cost` | `true` | Cluster | Whether a query or stage small enough for one worker is spread over the workers that own its file ranges when that is estimated to cost less: when those workers read the columns it reads of its ranges, and recent tasks on them waited little enough that waiting for the slowest of them costs less than reading the ranges elsewhere. Otherwise it runs whole on the worker where it is expected to finish first, weighing the ranges each holds against how busy it is. See [performance tuning](performance-tuning.md#small-queries-on-a-cluster). | Stable |
+| `lakeserve.distributed.peer_cache_reads` | `true` | Cluster | Whether a worker reads the blocks of file ranges that another worker owns from that worker's block cache, over the mesh, rather than from object storage: each range is then fetched and cached once in the cluster, on its owner, and work may run on any worker at little more cost than on the owner. A read that the owner does not answer within an object store request's time also asks object storage. See [performance tuning](performance-tuning.md#small-queries-on-a-cluster). | Stable |
 | `lakeserve.distributed.replicated_scan_max_size` | `2 GiB` (2147483648) | Cluster | Most bytes a stage may decode in scans that every worker reads whole, such as a collected join's build side. Larger parts of a plan do not run that way. | Stable |
 | `lakeserve.distributed.scan_partitions_per_core` | `4` | Cluster | Partitions per core for a worker's share of a stage's files. A stage that writes uses one per core. | Stable |
+| `lakeserve.distributed.fanout_load_aware` | `true` | Cluster | Whether a stage whose scans are split between the workers gives a smaller share of its bytes to a worker whose host has stayed much busier than the others' (by about a quarter of its CPU time for 3 seconds: three quarters of its share; by almost a half: half; by two thirds: a quarter), as the workers report their hosts' CPU, counting beyond a busy CPU, where the kernel counts run-queue waits, the tasks that wait for it (other programs' only as far as Lakeserve's wait alike), so that a worker still leads a median worker near saturation. Such a worker gives up the same file ranges whatever the query, each to that range's next worker, and only as far as the others have room within their bound. Stages that write, that fit one worker, or that split into fewer than 4 ranges per worker follow cores. | Stable |
+| `lakeserve.distributed.fanout_load_bound` | `1.25` | Cluster | How far over its share of a split stage's bytes a worker may take the file ranges it caches before ranges go to the next worker of their ranking. Lower balances the workers more evenly and moves more ranges away from the worker that caches them. | Stable |
+| `lakeserve.distributed.single_load_aware` | `true` | Cluster | Whether a query that runs whole on one worker counts a worker that sheds split stages (`fanout_load_aware`) for work outside Lakeserve's counts, as another program's, as having that share of its cores, so that fewer such queries go to it before they go to the next worker of their ranking. A worker busy with Lakeserve's own work keeps its room. | Stable |
 
 `datafusion.execution.target_partitions` sets how many partitions a query is planned in; see
 [DataFusion settings](#datafusion-settings-that-lakeserve-changes).
@@ -91,13 +96,19 @@ Join pruning runs the small build sides of collected hash joins first. It then s
 row groups whose key bounds or buckets hold none of the build's keys. It is off by default.
 
 It helps when a filter selects few keys and the large table keeps those keys together. It can add
-latency when most files must still be read. To try it, compare a query with these settings off
-and on:
+latency when most files must still be read. To try it, compare a query with it off and on:
 
 ```sql
 SET lakeserve.distributed.join_pruning=true;
-SET datafusion.optimizer.hash_join_key_summary_pushdown=true;
 ```
+
+Runtime pruning by the summaries of join keys (`datafusion.optimizer.hash_join_key_summary_pushdown`)
+is on by default. A hash join keeps its summaries only where a scan its filter reaches has files
+whose bounds on the key tell them apart, and only as fine as that scan's pages, so tables whose
+files each hold the key's whole range pay nothing for it. On a cluster, a join's runtime filter
+carries the summaries to the scans of the stages that feed it, a partitioned join's too: each
+worker summarizes the keys of its partitions, the producers unite them, and their scans skip row
+groups and pages before they read. A summary whose gaps rule out little is not sent.
 
 With join pruning off, `build_once` and `adaptive_join_distribution` still use
 `join_pruning_max_build_rows`, `join_pruning_max_build_bytes`, `join_pruning_share_builds`,
@@ -145,6 +156,12 @@ configuration.
 | `lakeserve.optimizer.group_limit_max_groups` | `1000` | Both | For a grouped aggregation under `LIMIT` without `ORDER BY`, the most groups for which only the first groups seen are aggregated (each over all its rows). `0` aggregates every group. On a cluster it bounds `group_limit_key_query`. | Experimental |
 | `lakeserve.distributed.group_limit_key_query` | `true` | Cluster | Whether such an aggregation across several workers first queries for its group keys and aggregates only those. It aggregates every group unless the key query finds at least 4x as many groups as the limit keeps, and at least 1,024. When off, every group is built. | Experimental |
 
+## Inserts
+
+| Property | Default | Applies to | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve.async_insert` | `true` | Both | Whether the session's `INSERT ... VALUES` statements and inserts of local relations into Iceberg tables are buffered and committed with other sessions' inserts into the same table (see [inserting rows](ingest.md)). With `false`, each commits on its own when it runs. | Experimental |
+
 ## Staleness and consistency
 
 | Property | Default | Applies to | Meaning | Status |
@@ -163,9 +180,10 @@ No value means unset; run `RESET lakeserve.max_staleness_secs` to return to the 
 
 | Property | Default | Applies to | Meaning | Status |
 |---|---|---|---|---|
-| `lakeserve.optimizer.enable_eager_aggregation` | `true` | Both | Whether aggregations are partly computed below joins that multiply their input. | Stable |
+| `lakeserve.optimizer.enable_eager_aggregation` | `true` | Both | Whether aggregations are partly computed below joins that multiply their input, or below the joins of dimensions whose join keys they group by. | Stable |
 | `lakeserve.optimizer.duplicate_insensitive_joins` | `true` | Both | Whether, under `SELECT DISTINCT`, a `GROUP BY` with only `MIN`, `MAX` or `DISTINCT` aggregates, and on the side of an `INTERSECT`, `EXCEPT`, `IN` or `EXISTS` that only filters, an inner join that returns the columns of one side only becomes a semi join, and the filtering side of a semi or anti join drops duplicate keys in each partition before it is shuffled or broadcast. | Stable |
-| `lakeserve.optimizer.late_materialization_max_rows` | `100` | Both | Most rows of a top-N (`ORDER BY ... LIMIT`) over a Parquet scan for which the scan first reads only the sort and filter columns, then the other columns for the kept rows. `0` reads every column in the scan. | Stable |
+| `lakeserve.optimizer.late_materialization_max_rows` | `1000` | Both | Most rows of a top-N (`ORDER BY ... LIMIT`, with or without `OFFSET`) for which the Parquet scans under it, through filters, projections, hash joins and exchanges, first read only the columns that the plan reads (sort keys, filters, join keys), then the other columns for the rows that the top-N returns. A scan is narrowed only if its statistics show that it saves a fraction of the bytes it would read (see the next setting). `0` reads every column in the scans. | Stable |
+| `lakeserve.optimizer.late_materialization_min_bytes` | `16777216` | Both | Fewest compressed bytes of the columns a scan would read late for which it does: below, reading them in the scan costs less than the round trip that reads them late. `0` reads them late whatever the scan. | Stable |
 | `lakeserve.optimizer.bucket_aware_joins` | `true` | Both | Whether joins and aggregations on the bucket columns of `bucket(n, column)` tables read each bucket in its own partition instead of hashing. Different bucket counts meet in their greatest common divisor when that is at least a quarter of the target partitions. Turn it off if a few large buckets leave too little parallelism. | Stable |
 | `lakeserve.optimizer.column_group_statistics` | `true` | Both | Whether estimates on several columns of one table use the joint distinct counts in the table's statistics (`compute_table_stats(column_groups => ...)`) instead of treating the columns as independent. | Stable |
 | `lakeserve.optimizer.predicate_transfer` | `false` | One process | Whether inputs of a tree of inner and semi hash joins pass Bloom filters of their keys to each other before the joins run, so a join order chosen from a wrong estimate costs less. No effect on a cluster. | Experimental |
@@ -194,7 +212,7 @@ section overrides it.
 | `datafusion.execution.time_zone` | none | the server's time zone | Follows `spark.sql.session.timeZone`. Setting it sets the session time zone; `RESET` returns to the server's. | Stable |
 | `datafusion.optimizer.use_statistics_registry` | `false` | `true` | Join reordering and join input selection use Lakeserve's statistics. Preset by `optimizer.use_statistics_registry`. | Stable |
 | `datafusion.optimizer.expand_views_at_output` | `false` | `true` | Results return `Utf8View` and `BinaryView` columns as `LargeUtf8` and `LargeBinary`. Preset by `optimizer.expand_views_at_output`. | Stable |
-| `datafusion.optimizer.hash_join_key_summary_pushdown` | `false` | `false` | Added in Lakeserve's DataFusion branch: scans prune by summaries of join keys as the joins build them. See [join pruning](#joins-pruning). | Experimental |
+| `datafusion.optimizer.hash_join_key_summary_pushdown` | `false` | `true` | Added in Lakeserve's DataFusion branch: scans prune by summaries of join keys as the joins build them, where the scanned files' bounds on the key tell them apart. Preset by `optimizer.hash_join_key_summary_pushdown`. See [join pruning](#joins-pruning). | Stable |
 | `datafusion.execution.meta_fetch_concurrency` | `32` | `512` | Files whose metadata a scan reads at once while planning. Preset by `execution.meta_fetch_concurrency`. | Stable |
 | `datafusion.execution.spill_compression` | `uncompressed` | `lz4_frame` | Preset by `runtime.temporary_files.compression`. | Stable |
 | `datafusion.execution.listing_table_ignore_subdirectory` | `true` | `false` | Listing a directory of files reads its subdirectories too. | Stable |

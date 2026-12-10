@@ -52,6 +52,12 @@ mod cardinality;
 mod double_eager;
 mod fact_joins;
 mod join_extrema;
+mod key_aligned;
+
+pub(crate) use double_eager::PARTITION_COUNT_PREFIX;
+
+/// How the partial aggregates that a pre-aggregation outputs are named, followed by their index.
+pub(crate) const PARTIAL_PREFIX: &str = "__eager_partial_";
 
 /// The pre-aggregation must reduce each partition of its input at least this many times.
 const MIN_REDUCTION: u64 = 10;
@@ -99,8 +105,10 @@ impl OptimizerRule for EagerAggregation {
             Some(rewritten)
         } else if let Some(rewritten) = join_extrema::rewrite(aggregate, &bounds)? {
             Some(rewritten)
+        } else if let Some(rewritten) = fact_joins::rewrite(aggregate)? {
+            Some(rewritten)
         } else {
-            fact_joins::rewrite(aggregate)?
+            key_aligned::rewrite(aggregate)?
         };
         match rewritten {
             Some(rewritten) => Ok(Transformed::yes(rewritten)),
@@ -185,7 +193,7 @@ fn rewrite_aggregate(aggregate: &Aggregate, bounds: &Bounds) -> Result<Option<Lo
         return Ok(None);
     }
     let partial_names = (0..pushable.len())
-        .map(|i| format!("__eager_partial_{i}"))
+        .map(|i| format!("{PARTIAL_PREFIX}{i}"))
         .collect::<Vec<_>>();
     let joined = pre_aggregated_join(join, side, fact_groups, &pushable, &partial_names)?;
     let final_names = (0..pushable.len())
@@ -724,7 +732,7 @@ fn filtered_domain(mut input: &LogicalPlan, index: usize) -> Option<u64> {
 mod tests {
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::functions_aggregate::expr_fn::{count, sum};
-    use datafusion::logical_expr::{LogicalPlanBuilder, col};
+    use datafusion::logical_expr::col;
 
     use super::*;
 
@@ -734,17 +742,13 @@ mod tests {
             Field::new("a", DataType::Int64, false),
             Field::new("b", DataType::Int64, false),
         ]);
-        let plan = LogicalPlanBuilder::scan_with_filters(
-            "t",
-            datafusion::logical_expr::logical_plan::builder::table_source(&schema),
-            None,
-            vec![],
-        )
-        .unwrap()
-        .aggregate(vec![col("k")], aggregates)
-        .unwrap()
-        .build()
-        .unwrap();
+        let plan =
+            datafusion::logical_expr::logical_plan::builder::table_scan(Some("t"), &schema, None)
+                .unwrap()
+                .aggregate(vec![col("k")], aggregates)
+                .unwrap()
+                .build()
+                .unwrap();
         match plan {
             LogicalPlan::Aggregate(aggregate) => aggregate,
             _ => unreachable!(),

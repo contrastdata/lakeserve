@@ -1,19 +1,24 @@
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use datafusion::common::stats::Precision;
-use datafusion::common::{ColumnStatistics, JoinType, NullEquality, Result, Statistics};
+use datafusion::common::{
+    ColumnStatistics, JoinType, NullEquality, Result, ScalarValue, Statistics,
+};
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion::physical_plan::operator_statistics::{
-    ExtendedStatistics, StatisticsProvider, StatisticsResult,
+    ExtendedStatistics, StatisticsProvider, StatisticsRegistry, StatisticsResult,
 };
-use lakeserve_common_datafusion::scan::ColumnGroupStatistics;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use lakeserve_common_datafusion::scan::{ColumnGroupStatistics, position};
 
 use super::column_groups::{GroupUse, TableColumns, leaf_group_statistics, table_column};
 use super::domain::{ColumnDomain, Origin, base_column, column_domain, column_origins};
+use super::sample::sampled_values;
 
 /// The fraction of its rows an anti join keeps at least when a key has no domain, as in Trino's
 /// `SemiJoinStatsCalculator`: distinct counts of filtered inputs tell how many values the two
@@ -25,7 +30,8 @@ const MIN_ANTI_JOIN_SELECTIVITY: f64 = 0.5;
 /// `eqjoinsel_inner` and DuckDB's join order optimizer. A semi join keeps the fraction of the
 /// domain the other side's key values cover, as in PostgreSQL's `eqjoinsel_semi`. Keys without
 /// a domain count their distinct values, as DataFusion's own estimate does, and then an anti
-/// join keeps at least [`MIN_ANTI_JOIN_SELECTIVITY`] of its rows.
+/// join keeps at least [`MIN_ANTI_JOIN_SELECTIVITY`] of its rows. A key of a filter that planning
+/// ran on its table's rows joins as [`sampled_domain`] estimates it.
 #[derive(Debug, Default)]
 pub struct EquiJoinStatisticsProvider;
 
@@ -82,9 +88,22 @@ impl StatisticsProvider for EquiJoinStatisticsProvider {
                 };
                 let left_padded = matches!(join_type, JoinType::Right | JoinType::Full);
                 let right_padded = matches!(join_type, JoinType::Left | JoinType::Full);
-                let columns = scale_columns(left, rows, left_padded)
+                let mut columns = scale_columns(left, rows, left_padded)
                     .chain(scale_columns(right, rows, right_padded))
                     .collect::<Vec<_>>();
+                if join_type == JoinType::Inner {
+                    let width = left.column_statistics.len();
+                    for (l, r) in &keys {
+                        let (Some(li), Some(ri)) = (l.index, r.index) else {
+                            continue;
+                        };
+                        if let Some(range) = shared_range(&l.statistics, &r.statistics) {
+                            for index in [li, width + ri] {
+                                with_range(&mut columns[index], &range);
+                            }
+                        }
+                    }
+                }
                 (rows, columns)
             }
             _ => {
@@ -110,25 +129,24 @@ impl StatisticsProvider for EquiJoinStatisticsProvider {
                 } else {
                     semi
                 };
-                let key_indices = keys
-                    .iter()
-                    .filter_map(|(key, _)| key.index)
-                    .collect::<Vec<_>>();
-                let columns = scale_columns(outer, rows, false)
-                    .enumerate()
-                    .map(|(index, mut column)| {
-                        if key_indices.contains(&index) {
-                            column.null_count = key_null_count(
-                                &outer.column_statistics[index],
-                                outer_rows,
-                                rows,
-                                is_anti,
-                                null_equality,
-                            );
-                        }
-                        column
-                    })
-                    .collect();
+                let mut columns = scale_columns(outer, rows, false).collect::<Vec<_>>();
+                for (key, other) in &keys {
+                    let Some(index) = key.index else {
+                        continue;
+                    };
+                    columns[index].null_count = key_null_count(
+                        &outer.column_statistics[index],
+                        outer_rows,
+                        rows,
+                        is_anti,
+                        null_equality,
+                    );
+                    if !is_anti
+                        && let Some(range) = shared_range(&key.statistics, &other.statistics)
+                    {
+                        with_range(&mut columns[index], &range);
+                    }
+                }
                 (rows, columns)
             }
         };
@@ -163,6 +181,78 @@ struct JoinKey {
     rows: usize,
     /// The table column the key reads, if its table's statistics count groups of its columns.
     table: Option<KeyTable>,
+    /// Where the key's values lie, if they are integers, dates, times or decimals.
+    positions: Option<KeyPositions>,
+}
+
+/// Where the values of a join key lie, as positions on a line its type's values map to in order
+/// a step apart (see [`position`]).
+struct KeyPositions {
+    /// The least and greatest value on this side.
+    low: f64,
+    high: f64,
+    /// The least and greatest value of the column in the table the key reads.
+    table_low: f64,
+    table_high: f64,
+    /// The values on this side in a sample of its rows, in order, if planning ran its filter.
+    sampled: Option<Arc<[f64]>>,
+}
+
+impl KeyPositions {
+    /// Where the key's values lie: by the values of a filter that planning ran, if the key passes
+    /// them on, and else by the bounds of `statistics`, within the `table` bounds of the column
+    /// it reads.
+    fn try_new(
+        input: &Arc<dyn ExecutionPlan>,
+        index: usize,
+        statistics: &ColumnStatistics,
+        table: Option<(f64, f64)>,
+    ) -> Result<Option<Self>> {
+        let sampled = match sampled_values(input, index)? {
+            Some(column) => match &column.positions {
+                Some(sampled) if !sampled.is_empty() => Some(Arc::clone(sampled)),
+                _ => return Ok(None),
+            },
+            None => None,
+        };
+        let (low, high) = match &sampled {
+            Some(sampled) => (sampled[0], sampled[sampled.len() - 1]),
+            None => match (
+                statistics.min_value.get_value().and_then(position),
+                statistics.max_value.get_value().and_then(position),
+            ) {
+                (Some(low), Some(high)) => (low, high),
+                _ => return Ok(None),
+            },
+        };
+        let (table_low, table_high) = table.unwrap_or((low, high));
+        Ok(Some(Self {
+            low,
+            high,
+            table_low: table_low.min(low),
+            table_high: table_high.max(high),
+            sampled,
+        }))
+    }
+
+    /// The fraction of this side's rows whose key lies from `low` to `high`: of the sampled ones,
+    /// or else of a range of values spread evenly over its bounds.
+    fn kept(&self, low: f64, high: f64) -> f64 {
+        match &self.sampled {
+            Some(sampled) => {
+                let start = sampled.partition_point(|&value| value < low);
+                let end = sampled.partition_point(|&value| value <= high);
+                (end - start) as f64 / sampled.len() as f64
+            }
+            None => ((high - low + 1.0) / (self.high - self.low + 1.0)).min(1.0),
+        }
+    }
+
+    /// The fraction of the values of the key's table column from `low` to `high`, spread evenly
+    /// over its bounds.
+    fn held(&self, low: f64, high: f64) -> f64 {
+        ((high - low + 1.0) / (self.table_high - self.table_low + 1.0)).min(1.0)
+    }
 }
 
 /// The table column that a key reads, of a scan with counts of groups of the table's columns.
@@ -197,6 +287,15 @@ impl JoinKey {
                 column: table_column(config, index)?,
             })
         });
+        let positions = match index {
+            Some(index) => KeyPositions::try_new(
+                input,
+                index,
+                &statistics,
+                domain.and_then(|domain| domain.bounds),
+            )?,
+            None => None,
+        };
         Ok(Self {
             index,
             distinct: distinct_count(rows, &statistics),
@@ -205,6 +304,7 @@ impl JoinKey {
             origins,
             rows,
             table,
+            positions,
         })
     }
 
@@ -268,8 +368,23 @@ fn distinct_count(rows: usize, statistics: &ColumnStatistics) -> usize {
 }
 
 fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKey)]) -> usize {
-    if left_rows == 0 || right_rows == 0 || keys.iter().any(|(l, r)| l.is_disjoint(r)) {
+    if left_rows == 0 || right_rows == 0 {
         return 0;
+    }
+    let Some(domain) = inner_join_domain(keys) else {
+        return 0;
+    };
+    // Keys that can match keep at least a row, as PostgreSQL clamps an estimate of rows to one: an
+    // estimate rounded down to none would make every join above it free to plan.
+    let rows = left_rows as u128 * right_rows as u128 / domain as u128;
+    usize::try_from(rows).unwrap_or(usize::MAX).max(1)
+}
+
+/// The domain that an inner join on `keys` divides the product of its sides' rows by, at least
+/// one; `None` where the keys' values cannot meet.
+fn inner_join_domain(keys: &[(JoinKey, JoinKey)]) -> Option<usize> {
+    if keys.iter().any(|(l, r)| l.is_disjoint(r)) {
+        return None;
     }
     // Keys are taken as correlated when their values on both sides come from a shared relation
     // or they share a column, as `a = x AND a = y` when `x = y` already holds, and keys of
@@ -287,10 +402,14 @@ fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKe
         groups = others;
     }
     let domain = groups.iter().fold(1usize, |domain, group| {
-        domain.saturating_mul(correlated_domain(group))
+        let group_domain = match group.as_slice() {
+            [(l, r)] => sampled_domain(l, r),
+            _ => None,
+        };
+        domain.saturating_mul(group_domain.unwrap_or_else(|| correlated_domain(group)))
     });
-    let rows = left_rows as u128 * right_rows as u128 / domain.max(1) as u128;
-    usize::try_from(rows).unwrap_or(usize::MAX)
+    // Keys whose sampled values cannot meet match no row.
+    (domain != usize::MAX).then_some(domain.max(1))
 }
 
 /// Whether the values of two keys come from a shared relation on both sides, or the keys share a
@@ -302,10 +421,99 @@ fn are_correlated((l1, r1): &(JoinKey, JoinKey), (l2, r2): &(JoinKey, JoinKey)) 
         || (l1.may_share_origin(l2) && r1.may_share_origin(r2))
 }
 
+/// The domain that an inner join on keys `a` and `b` divides the product of their rows by, when
+/// planning ran the filter of either side: as Spark joins equi-height histograms of two keys, the
+/// rows of each side within the range both sides' values reach join as the domain of that range
+/// holds, the larger of the two sides' table domains spread evenly over their bounds. A sampled
+/// side's rows lie as its sample does, and the other side's spread evenly over its bounds. Where
+/// a filter keeps the keys of one year of a table of two hundred, the year's rows of a key that
+/// holds five of them join with them, rather than a fraction of them as wide as the table's.
+fn sampled_domain(a: &JoinKey, b: &JoinKey) -> Option<usize> {
+    let (pa, pb) = (a.positions.as_ref()?, b.positions.as_ref()?);
+    if pa.sampled.is_none() && pb.sampled.is_none() {
+        return None;
+    }
+    let (ta, tb) = (a.domain.as_ref()?, b.domain.as_ref()?);
+    let (low, high) = (pa.low.max(pb.low), pa.high.min(pb.high));
+    let kept = if low > high {
+        0.0
+    } else {
+        pa.kept(low, high) * pb.kept(low, high)
+    };
+    if kept <= 0.0 {
+        return Some(usize::MAX);
+    }
+    let held = (ta.distinct as f64 * pa.held(low, high))
+        .max(tb.distinct as f64 * pb.held(low, high))
+        .max(1.0);
+    let domain = (held / kept).round();
+    Some(if domain >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        (domain as usize).max(1)
+    })
+}
+
+/// An output column of a plan: a key of one side of a join that the join reorder plans.
+pub(crate) type PlanColumn<'a> = (&'a Arc<dyn ExecutionPlan>, usize);
+
+/// What an inner join on `keys`, pairs of output columns of the plans on its two sides, keeps of
+/// the product of its sides' rows, as [`EquiJoinStatisticsProvider`] estimates a join of the
+/// same keys with the statistics of `registry`: the inverse of the domain it divides by, and none
+/// where the keys' values cannot meet. The join reorder estimates its joins by this, so that it
+/// plans with the estimates that every later rule reads.
+pub(crate) fn equi_join_selectivity(
+    registry: &StatisticsRegistry,
+    keys: &[(PlanColumn<'_>, PlanColumn<'_>)],
+) -> Result<Option<f64>> {
+    let mut joined = Vec::with_capacity(keys.len());
+    for (left, right) in keys {
+        let (Some(left), Some(right)) = (plan_key(registry, *left)?, plan_key(registry, *right)?)
+        else {
+            return Ok(None);
+        };
+        joined.push((left, right));
+    }
+    if joined.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        inner_join_domain(&joined).map_or(0.0, |domain| 1.0 / domain as f64),
+    ))
+}
+
+/// The distinct values that the output column `key` of a plan can hold as a join key, as
+/// [`EquiJoinStatisticsProvider`] counts them with the statistics of `registry`: those of the
+/// table column it reads, or else its own.
+pub(crate) fn key_domain(
+    registry: &StatisticsRegistry,
+    key: PlanColumn<'_>,
+) -> Result<Option<usize>> {
+    Ok(plan_key(registry, key)?.map(|key| key.domain()))
+}
+
+/// The join key of the output column `index` of `plan`, with the statistics of `registry`.
+fn plan_key(
+    registry: &StatisticsRegistry,
+    (plan, index): PlanColumn<'_>,
+) -> Result<Option<JoinKey>> {
+    let statistics = StatisticsContext::new_with_registry(registry.clone())
+        .compute(plan.as_ref(), &StatisticsArgs::new())?;
+    let (Some(&rows), Some(field)) = (
+        statistics.num_rows.get_value(),
+        plan.schema().fields().get(index).cloned(),
+    ) else {
+        return Ok(None);
+    };
+    let column: PhysicalExprRef = Arc::new(Column::new(field.name(), index));
+    JoinKey::try_new(plan, &statistics, rows, &column).map(Some)
+}
+
 /// The domain of correlated keys. As DataFusion does, take the most selective key, and as many
-/// values as the keys can hold together on the side where they can hold fewer: those of the
-/// combinations of a table's columns that its statistics count, or bound, if one side's keys are
-/// columns of one table, and else the product of the keys' domains.
+/// values as the keys can hold together on the side that holds the other's (see
+/// [`composite_domain`]): those of the combinations of a table's columns that its statistics
+/// count, or bound, if the side's keys are columns of one table, and else the product of the
+/// keys' domains.
 fn correlated_domain(keys: &[&(JoinKey, JoinKey)]) -> usize {
     let mut domain = keys
         .iter()
@@ -331,9 +539,50 @@ fn correlated_domain(keys: &[&(JoinKey, JoinKey)]) -> usize {
         };
         let left = composite(&keys.iter().map(|(l, _)| l).collect::<Vec<_>>());
         let right = composite(&keys.iter().map(|(_, r)| r).collect::<Vec<_>>());
-        domain = domain.max(left.min(right));
+        let distinct = keys.iter().map(|(l, r)| {
+            (
+                l.domain.map(|domain| domain.distinct),
+                r.domain.map(|domain| domain.distinct),
+            )
+        });
+        domain = domain.max(composite_domain(left, right, distinct));
     }
     domain.max(1)
+}
+
+/// The combinations of several keys that a join matches, of the `left` and `right` its two
+/// sides' keys can take, by how many distinct values each side's table holds of each key,
+/// `distinct`, if known. As System R takes the values of the side with fewer distinct values of
+/// a key to lie among the other's (Selinger et al., "Access path selection in a relational
+/// database management system", SIGMOD 1979), a side whose tables hold no fewer values of any key
+/// can hold the other's combinations, and the join matches its own: the returns of a sale hold
+/// fewer of its tickets than the sales do, and match the sales' combinations of ticket, item and
+/// customer. Where both sides can, as the referenced table of a foreign key and the referencing
+/// table hold the same values of each key, the side with fewer combinations holds them, and where
+/// neither can, the side with more.
+pub(crate) fn composite_domain(
+    left: usize,
+    right: usize,
+    distinct: impl IntoIterator<Item = (Option<usize>, Option<usize>)>,
+) -> usize {
+    let (mut left_holds, mut right_holds) = (true, true);
+    for (l, r) in distinct {
+        if let (Some(l), Some(r)) = (l, r) {
+            left_holds &= l >= r;
+            right_holds &= r >= l;
+        }
+    }
+    match (left_holds, right_holds) {
+        (true, true) => left.min(right),
+        (true, false) => left,
+        (false, true) => right,
+        (false, false) => left.max(right),
+    }
+}
+
+/// The distinct values that the table output column `index` of `plan` was read from holds.
+pub(crate) fn table_distinct(plan: &Arc<dyn ExecutionPlan>, index: usize) -> Result<Option<usize>> {
+    Ok(column_domain(plan, index)?.map(|domain| domain.distinct))
 }
 
 /// The combinations of the values of one side's keys, of at most `rows`, if they are columns of
@@ -427,6 +676,40 @@ fn scale_columns(
     })
 }
 
+/// The range of the values of two keys that a join holds equal: the values both sides' bounds
+/// allow, as Trino's estimate of an equality of two columns and Spark's join estimation narrow
+/// the joined columns to the intersection of their ranges. Where a semi join keeps the dates of
+/// the weeks of one year, their week numbers lie in that year's, not across the whole table.
+fn shared_range(a: &ColumnStatistics, b: &ColumnStatistics) -> Option<(ScalarValue, ScalarValue)> {
+    let bound = |a: &Precision<ScalarValue>, b: &Precision<ScalarValue>, keep: Ordering| match (
+        a.get_value(),
+        b.get_value(),
+    ) {
+        (Some(a), Some(b)) if a.data_type() == b.data_type() => {
+            Some(if a.partial_cmp(b)? == keep { a } else { b }.clone())
+        }
+        (Some(_), Some(_)) => None,
+        (a, b) => a.or(b).cloned(),
+    };
+    let min = bound(&a.min_value, &b.min_value, Ordering::Greater)?;
+    let max = bound(&a.max_value, &b.max_value, Ordering::Less)?;
+    (min.partial_cmp(&max)? != Ordering::Greater).then_some((min, max))
+}
+
+/// `column` with its values in `range`, of at most as many distinct values as it holds.
+fn with_range(column: &mut ColumnStatistics, (min, max): &(ScalarValue, ScalarValue)) {
+    column.min_value = Precision::Inexact(min.clone());
+    column.max_value = Precision::Inexact(max.clone());
+    if let Some(width) = Interval::try_new(min.clone(), max.clone())
+        .ok()
+        .and_then(|interval| interval.cardinality())
+    {
+        column.distinct_count = column.distinct_count.min(&Precision::Inexact(
+            usize::try_from(width).unwrap_or(usize::MAX),
+        ));
+    }
+}
+
 /// The null count of a key column of a semi or anti join's output: a semi join drops null keys
 /// unless nulls match, and an anti join keeps them.
 fn key_null_count(
@@ -474,7 +757,7 @@ mod tests {
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::stats::Precision;
-    use datafusion::common::{JoinType, NullEquality, Result, Statistics};
+    use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, Statistics};
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::PhysicalExprRef;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
@@ -525,7 +808,8 @@ mod tests {
     }
 
     fn estimated_rows(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>> {
-        let statistics = statistics_registry().compute(plan.as_ref())?;
+        let statistics = StatisticsContext::new_with_registry(statistics_registry())
+            .compute_extended(plan.as_ref(), &StatisticsArgs::new())?;
         Ok(statistics.base().num_rows.get_value().copied())
     }
 
@@ -548,6 +832,18 @@ mod tests {
     }
 
     #[test]
+    fn joins_that_can_match_keep_at_least_a_row() -> Result<()> {
+        // A hundred of 100,000 orders, and a hundred of their 100,000 line items, each filtered
+        // by a column of its own: the domain of the key spreads them so that a tenth of a row
+        // matches, which keeps a row rather than none.
+        let orders = equals_one(table("o", 100_000, &[100_000, 1000]), 1)?;
+        let lineitem = equals_one(table("l", 100_000, &[100_000, 1000]), 1)?;
+        let plan = join(lineitem, orders, &[(0, 0)], JoinType::Inner)?;
+        assert_eq!(estimated_rows(&plan)?, Some(1));
+        Ok(())
+    }
+
+    #[test]
     fn composite_keys_hold_at_most_their_table_rows() -> Result<()> {
         // 80 part suppliers of 20 parts and 10 suppliers, filtered to one supplier; 600 line
         // items of the same parts and suppliers.
@@ -555,6 +851,17 @@ mod tests {
         let lineitem = table("l", 600, &[20, 10]);
         let plan = join(lineitem, partsupp, &[(0, 0), (1, 1)], JoinType::Inner)?;
         assert_eq!(estimated_rows(&plan)?, Some(60));
+        Ok(())
+    }
+
+    #[test]
+    fn keys_of_a_side_holding_more_values_match_its_combinations() -> Result<()> {
+        // 1000 sales lines of 200 tickets and 50 items; 100 returns of lines of 80 of the tickets.
+        let sales = table("ss", 1000, &[200, 50]);
+        let returns = table("sr", 100, &[80, 50]);
+        let plan = join(returns, sales, &[(0, 0), (1, 1)], JoinType::Inner)?;
+        // Each return matches the line it returns.
+        assert_eq!(estimated_rows(&plan)?, Some(100));
         Ok(())
     }
 
@@ -685,11 +992,51 @@ mod tests {
     }
 
     #[test]
+    fn joined_keys_lie_in_the_range_both_sides_hold() -> Result<()> {
+        // Keys from 1 to 1000 joined with keys from 1 to 100 lie from 1 to 100 on both sides.
+        let statistics = |plan: &Arc<dyn ExecutionPlan>| {
+            StatisticsContext::new_with_registry(statistics_registry())
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+        };
+        let hundred = Precision::Inexact(ScalarValue::Int64(Some(100)));
+        let inner = join(
+            table("a", 5000, &[1000]),
+            table("b", 300, &[100]),
+            &[(0, 0)],
+            JoinType::Inner,
+        )?;
+        let inner = statistics(&inner)?;
+        let columns = &inner.column_statistics;
+        assert_eq!(columns[0].max_value, hundred);
+        assert_eq!(columns[1].max_value, hundred);
+        assert_eq!(columns[0].distinct_count, Precision::Inexact(100));
+        let semi = join(
+            table("a", 5000, &[1000]),
+            table("b", 300, &[100]),
+            &[(0, 0)],
+            JoinType::LeftSemi,
+        )?;
+        assert_eq!(statistics(&semi)?.column_statistics[0].max_value, hundred);
+        let anti = join(
+            table("a", 5000, &[1000]),
+            table("b", 300, &[100]),
+            &[(0, 0)],
+            JoinType::LeftAnti,
+        )?;
+        assert_eq!(
+            statistics(&anti)?.column_statistics[0].max_value,
+            Precision::Inexact(ScalarValue::Int64(Some(1000)))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn join_output_columns_follow_the_estimated_rows() -> Result<()> {
         let orders = equals_one(table("o", 1000, &[1000, 3]), 1)?;
         let lineitem = equals_one(table("l", 4000, &[1000, 50]), 1)?;
         let plan = join(lineitem, orders, &[(0, 0)], JoinType::Inner)?;
-        let statistics = statistics_registry().compute_base(plan.as_ref())?;
+        let statistics = StatisticsContext::new_with_registry(statistics_registry())
+            .compute(plan.as_ref(), &StatisticsArgs::new())?;
         // 26 rows of four 8-byte columns.
         assert_eq!(statistics.total_byte_size, Precision::Inexact(26 * 8 * 4));
         assert_eq!(

@@ -12,6 +12,7 @@ use lakeserve_common_datafusion::catalog::display::DefaultCatalogDisplay;
 use lakeserve_common_datafusion::session::config::SessionConfigService;
 use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
+use lakeserve_common_datafusion::utils::datetime::config_time_zone;
 use lakeserve_plan::catalog::SparkCatalogObjectDisplay;
 use lakeserve_plan::formatter::SparkPlanFormatter;
 use lakeserve_session::runtime::ServerResources;
@@ -21,17 +22,14 @@ use lakeserve_session::session_factory::{
 use lakeserve_session::session_manager::{SessionManager, create_session_manager};
 
 use crate::error::SparkResult;
+use crate::insert::AsyncInserts;
 use crate::session::{SparkSession, SparkSessionOptions};
 
 /// The session mutator that makes a server session a Spark session.
 struct SparkSessionMutator {
     config: Arc<AppConfig>,
-}
-
-impl SparkSessionMutator {
-    fn new(config: Arc<AppConfig>) -> Self {
-        Self { config }
-    }
+    /// The server's buffer of inserts, which every session reaches.
+    inserts: Option<Arc<AsyncInserts>>,
 }
 
 impl ServerSessionMutator for SparkSessionMutator {
@@ -64,13 +62,17 @@ impl ServerSessionMutator for SparkSessionMutator {
         // seed a session that never calls `conf.set` leaves `execution.time_zone = None`, so
         // Parquet schema inference treats a non-UTC server as UTC. `handle_config_set` and
         // `handle_config_unset` keep the two in sync thereafter.
-        let session_timezone = spark
-            .plan_config()
-            .map_err(|e| internal_datafusion_err!("{e}"))?
-            .session_timezone
-            .to_string();
+        let session_timezone = config_time_zone(
+            &spark
+                .plan_config()
+                .map_err(|e| internal_datafusion_err!("{e}"))?
+                .session_timezone,
+        )?;
         let mut config = config;
         config.options_mut().execution.time_zone = Some(session_timezone);
+        if let Some(inserts) = &self.inserts {
+            config = config.with_extension(Arc::clone(inserts));
+        }
         Ok(config
             .with_extension(Arc::new(plan_service))
             .with_extension(spark)
@@ -96,15 +98,19 @@ impl ServerSessionMutator for SparkSessionMutator {
 }
 
 /// Creates the session manager of a Spark Connect server, whose sessions execute plans with job
-/// runners from `job_runners`.
+/// runners from `job_runners` and buffer their inserts in `inserts`, if given.
 pub fn create_spark_session_manager(
     config: Arc<AppConfig>,
     runtime: RuntimeHandle,
     resources: ServerResources,
     job_runners: Box<dyn SessionJobRunnerFactory>,
+    inserts: Option<Arc<AsyncInserts>>,
     system: &mut ActorSystem,
 ) -> SparkResult<SessionManager> {
-    let mutator = Box::new(SparkSessionMutator::new(Arc::clone(&config)));
+    let mutator = Box::new(SparkSessionMutator {
+        config: Arc::clone(&config),
+        inserts,
+    });
     let sessions = Box::new(ServerSessionFactory::try_new(
         Arc::clone(&config),
         runtime.clone(),

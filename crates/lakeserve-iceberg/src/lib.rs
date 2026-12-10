@@ -14,13 +14,21 @@
 //! ([`IcebergTableSource`], [`IcebergPhysicalPlanner`]), writes, row-level `DELETE`, `UPDATE` and
 //! `MERGE`, and the [`operations`] that commit new snapshots.
 
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: lakeserve_memory::TrackingAllocator<std::alloc::System> =
+    lakeserve_memory::TrackingAllocator::new(std::alloc::System, &lakeserve_memory::SERVER);
+
 mod bloom_workload;
+pub mod buffered_append;
 pub mod cache;
 pub(crate) mod catalog_support;
+pub mod catalog_tables;
 pub mod datasource;
 pub mod ddl;
 mod equality_schema;
 pub mod error;
+pub mod file_counts;
 pub mod io;
 pub mod lake_source;
 pub mod logical;

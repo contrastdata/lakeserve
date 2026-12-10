@@ -81,6 +81,9 @@ struct Held {
     result: Arc<LoadTableResult>,
     etag: Option<String>,
     validated_at: Instant,
+    /// When the catalog last sent the result in full. A 304 or a commit keeps what was sent with
+    /// it, such as vended credentials, so they keep this time.
+    loaded_at: Instant,
 }
 
 impl Held {
@@ -130,6 +133,19 @@ impl TableEntry {
         max_staleness: Duration,
         refresh_files: Option<&TableMetadataFiles>,
     ) -> Result<Arc<Held>, FetchError> {
+        self.apply_loaded(fetched, observed, max_staleness, refresh_files, false)
+    }
+
+    /// [`Self::apply`], where `keeps_loaded` says that a loaded result is held state with new
+    /// metadata, so it keeps the time the held state was loaded.
+    fn apply_loaded(
+        &self,
+        fetched: Fetched,
+        observed: Option<&Arc<Held>>,
+        max_staleness: Duration,
+        refresh_files: Option<&TableMetadataFiles>,
+        keeps_loaded: bool,
+    ) -> Result<Arc<Held>, FetchError> {
         let mut slot = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let previous = slot.as_ref();
         if let Some(observed) = observed {
@@ -157,6 +173,7 @@ impl TableEntry {
                 result: Arc::clone(&previous.result),
                 etag: previous.etag.clone(),
                 validated_at: now,
+                loaded_at: previous.loaded_at,
             },
             // A 304 answers an ETag, and without held state none was sent.
             (Fetched::NotModified, _) => {
@@ -171,10 +188,13 @@ impl TableEntry {
                     "catalog returned older table metadata".into(),
                 )));
             }
-            (Fetched::Loaded { result, etag }, _) => Held {
+            (Fetched::Loaded { result, etag }, previous) => Held {
                 result: Arc::new(result),
                 etag,
                 validated_at: now,
+                loaded_at: previous
+                    .filter(|_| keeps_loaded)
+                    .map_or(now, |previous| previous.loaded_at),
             },
         };
         let next = Arc::new(next);
@@ -285,17 +305,24 @@ impl TableStates {
         let mut result = previous.result.as_ref().clone();
         result.metadata_location = Some(metadata_location.to_string());
         result.metadata = Box::new(metadata.clone());
-        let _ = entry.apply(
+        let _ = entry.apply_loaded(
             Fetched::Loaded { result, etag },
             Some(&previous),
             self.options.max_staleness,
             None,
+            true,
         );
     }
 
     /// Drops held state, so that the next query loads the table from the catalog.
     pub fn invalidate(&self, key: &TableKey) {
         self.entries.invalidate(key);
+    }
+
+    /// When the catalog last sent `result` in full, if it is the state held for `key`.
+    pub fn loaded_at(&self, key: &TableKey, result: &Arc<LoadTableResult>) -> Option<Instant> {
+        let held = self.entries.get(key)?.held()?;
+        Arc::ptr_eq(&held.result, result).then_some(held.loaded_at)
     }
 
     /// Returns the table's load result, from held state or from `fetch`.

@@ -3,11 +3,14 @@
 //! location. Sessions reach it as an extension of their configuration.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::prelude::SessionConfig;
 use lakeserve_common::storage_credentials::is_scoped_scheme;
+use lakeserve_common_datafusion::scan::FilterSample;
+use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use url::Url;
 
@@ -16,6 +19,7 @@ use crate::datasource::scan::FrequentItems;
 use crate::datasource::scan::snapshot_files::{ManifestCache, SnapshotCache, manifest_cache};
 use crate::operations::statistics_file::SnapshotSketches;
 use crate::spec::TableMetadata;
+use crate::utils::external_error;
 
 /// How long the files a commit wrote are kept for the reads after it.
 const WRITTEN_TTL: Duration = Duration::from_secs(300);
@@ -25,6 +29,8 @@ const WRITTEN_TTL: Duration = Duration::from_secs(300);
 pub struct IcebergMetadataCacheOptions {
     pub metadata_max_entries: u64,
     pub metadata_max_idle: Duration,
+    /// The bytes of decoded metadata files, as measured when each was decoded.
+    pub metadata_size_limit: u64,
     pub snapshot_max_entries: u64,
     pub snapshot_max_idle: Duration,
     /// The bytes of resolved manifests, as estimated.
@@ -38,7 +44,9 @@ pub struct IcebergMetadataCacheOptions {
     /// The bytes of the manifests and manifest lists that this process wrote, kept for the reads
     /// right after their commits.
     pub written_size_limit: u64,
-    /// The bytes of the frequent items sketches read from statistics files, as estimated.
+    /// The bytes of each kind of statistics kept, as estimated: the frequent items sketches read
+    /// from statistics files, the sketches of snapshots, and the samples of the rows that filters
+    /// of scans of small tables keep.
     pub statistics_size_limit: u64,
     /// Whether writes keep the statistics of the snapshots they commit.
     pub statistics_on_write: bool,
@@ -52,6 +60,7 @@ impl Default for IcebergMetadataCacheOptions {
         Self {
             metadata_max_entries: 4096,
             metadata_max_idle: Duration::from_secs(3600),
+            metadata_size_limit: 256 << 20,
             snapshot_max_entries: 256,
             snapshot_max_idle: Duration::from_secs(3600),
             manifest_size_limit: 4 << 30,
@@ -66,9 +75,14 @@ impl Default for IcebergMetadataCacheOptions {
     }
 }
 
+/// A decoded metadata file together with its estimated memory footprint in bytes.
+type CachedMetadata = (Arc<TableMetadata>, u64);
+
 /// The Iceberg metadata a server holds in memory.
 pub struct IcebergMetadataCache {
-    metadata: Cache<String, Arc<TableMetadata>>,
+    metadata: Cache<String, CachedMetadata>,
+    metadata_size_limit: u64,
+    metadata_used: Arc<AtomicU64>,
     pub(crate) snapshots: SnapshotCache,
     pub(crate) manifests: ManifestCache,
     pub(crate) manifest_prefetch: bool,
@@ -84,6 +98,10 @@ pub struct IcebergMetadataCache {
     /// The sketches of statistics files, by the file's location, which commits of appends merge
     /// their rows' sketches into.
     snapshot_sketches: Cache<String, Arc<SnapshotSketches>>,
+    /// The samples of the rows that the filters of scans of small tables keep, by the table's
+    /// location, its snapshot, the filters and the sampled columns: a snapshot's files never
+    /// change, so a query that repeats a filter does not run it again.
+    filter_samples: Cache<String, Arc<FilterSample>>,
     statistics_on_write: bool,
     statistics_max_column_groups: usize,
     /// Whether the cache is of one read with storage credentials of its own, rather than the
@@ -130,12 +148,15 @@ impl IcebergMetadataCache {
     }
 
     pub fn new(options: &IcebergMetadataCacheOptions) -> Self {
+        let metadata_used = Arc::new(AtomicU64::default());
         Self {
-            metadata: Cache::builder()
-                .name("iceberg-table-metadata")
-                .max_capacity(options.metadata_max_entries)
-                .time_to_idle(options.metadata_max_idle)
-                .build(),
+            metadata: metadata_cache(options, Arc::clone(&metadata_used)),
+            metadata_used,
+            metadata_size_limit: if options.metadata_max_entries == 0 {
+                0
+            } else {
+                options.metadata_size_limit
+            },
             snapshots: moka::future::Cache::builder()
                 .name("iceberg-snapshot-files")
                 .max_capacity(options.snapshot_max_entries)
@@ -175,6 +196,13 @@ impl IcebergMetadataCache {
                     u32::try_from(key.len() + bytes).unwrap_or(u32::MAX)
                 })
                 .build(),
+            filter_samples: Cache::builder()
+                .name("iceberg-filter-samples")
+                .max_capacity(options.statistics_size_limit)
+                .weigher(|key: &String, sample: &Arc<FilterSample>| {
+                    u32::try_from(key.len() + sample.memory_size()).unwrap_or(u32::MAX)
+                })
+                .build(),
         }
     }
 
@@ -208,6 +236,7 @@ impl IcebergMetadataCache {
         // A session holds a bounded number of such reads; each keeps at most about 13 MiB.
         let mut cache = Self::new(&IcebergMetadataCacheOptions {
             metadata_max_entries: 4,
+            metadata_size_limit: 4 << 20,
             snapshot_max_entries: 2,
             manifest_size_limit: 8 << 20,
             manifest_prefetch: false,
@@ -241,20 +270,57 @@ impl IcebergMetadataCache {
     }
 
     /// Records the metadata file at the absolute `location`.
-    pub fn insert_table_metadata(&self, location: String, metadata: Arc<TableMetadata>) {
-        self.metadata.insert(location, metadata);
+    pub fn insert_table_metadata(
+        &self,
+        location: String,
+        metadata: Arc<TableMetadata>,
+        json_bytes: usize,
+    ) {
+        let bytes = estimate_metadata_bytes(&metadata)
+            .max(json_bytes as u64)
+            .saturating_add(location.len() as u64);
+        if bytes > self.metadata_size_limit {
+            self.metadata.invalidate(&location);
+            return;
+        }
+        self.metadata_used.fetch_add(bytes, Ordering::Relaxed);
+        self.metadata.insert(location, (metadata, bytes));
+    }
+
+    /// Decodes `json`, the metadata file at the absolute `location`, and records it.
+    pub fn decode_table_metadata(&self, location: &str, json: &[u8]) -> Result<Arc<TableMetadata>> {
+        let metadata = Arc::new(TableMetadata::from_json(json).map_err(external_error)?);
+        self.insert_table_metadata(location.to_string(), Arc::clone(&metadata), json.len());
+        Ok(metadata)
     }
 
     /// Holds the metadata file this process just wrote at the absolute `location`, as a read
     /// of `json`, its contents, gives it: the commit that publishes it and the reads that follow
     /// find it without reading the file back.
     pub(crate) fn insert_written_metadata(&self, location: &str, json: &[u8]) {
-        match TableMetadata::from_json(json) {
-            Ok(metadata) => self.insert_table_metadata(location.to_string(), Arc::new(metadata)),
-            Err(error) => {
-                log::warn!("cannot hold the Iceberg metadata written at {location}: {error}")
-            }
+        if let Err(error) = self.decode_table_metadata(location, json) {
+            log::warn!("cannot hold the Iceberg metadata written at {location}: {error}")
         }
+    }
+
+    /// The metadata files held decoded.
+    pub fn table_metadata_entries(&self) -> u64 {
+        self.metadata.entry_count()
+    }
+
+    /// The bytes of the metadata files held decoded, as measured when each was decoded.
+    pub fn table_metadata_memory_used(&self) -> u64 {
+        self.metadata_used.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes of decoded metadata files the cache holds.
+    pub fn table_metadata_memory_limit(&self) -> u64 {
+        self.metadata_size_limit
+    }
+
+    /// The snapshots whose files are held.
+    pub fn snapshot_entries(&self) -> u64 {
+        self.snapshots.entry_count()
     }
 
     /// Keeps the bytes of a manifest or manifest list that this process wrote at `path`.
@@ -302,8 +368,19 @@ impl IcebergMetadataCache {
         self.statistics.insert(location, sketches);
     }
 
+    /// The sample of the rows that a filter of a scan keeps, by `key`: the table's location, its
+    /// snapshot, the filters and the sampled columns, if held.
+    pub(crate) fn filter_sample(&self, key: &str) -> Option<Arc<FilterSample>> {
+        self.filter_samples.get(key)
+    }
+
+    /// Holds the sample of the rows that a filter of a scan keeps, by `key`.
+    pub(crate) fn insert_filter_sample(&self, key: String, sample: Arc<FilterSample>) {
+        self.filter_samples.insert(key, sample);
+    }
+
     pub(crate) fn table_metadata(&self, location: &str) -> Option<Arc<TableMetadata>> {
-        self.metadata.get(location)
+        self.metadata.get(location).map(|(metadata, _)| metadata)
     }
 
     /// The bytes of resolved manifests held, as estimated.
@@ -330,6 +407,64 @@ impl IcebergMetadataCache {
     }
 }
 
+/// Cheaply estimates the heap footprint of a decoded `TableMetadata` so the cache can bound
+/// memory without cloning or probing the allocator on every commit.
+fn estimate_metadata_bytes(metadata: &TableMetadata) -> u64 {
+    let snapshots: usize = metadata
+        .snapshots
+        .iter()
+        .map(|s| {
+            let summary_bytes: usize = s
+                .summary()
+                .additional_properties
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 64)
+                .sum();
+            256 + s.manifest_list().len() + summary_bytes
+        })
+        .sum();
+    let properties: usize = metadata
+        .properties
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 64)
+        .sum();
+    let logs = metadata.snapshot_log.len() * 24 + metadata.metadata_log.len() * 128;
+    let schemas = metadata.schemas.len() * 2048;
+    (1024 + metadata.location.len() + snapshots + properties + logs + schemas) as u64
+}
+
+/// The cache of decoded metadata files that `options` bound: by their bytes, and by their count
+/// as each weighs at least its share of the bytes. A table that commits often writes a new
+/// metadata file each time, so the cache evicts the least recently used first, which keeps the
+/// newest versions of the tables in use.
+fn metadata_cache(
+    options: &IcebergMetadataCacheOptions,
+    used: Arc<AtomicU64>,
+) -> Cache<String, CachedMetadata> {
+    let unit = options
+        .metadata_size_limit
+        .div_ceil(u64::from(u32::MAX - 1))
+        .max(1);
+    let capacity = if options.metadata_max_entries == 0 {
+        0
+    } else {
+        options.metadata_size_limit / unit
+    };
+    let least = capacity.div_ceil(options.metadata_max_entries.max(1));
+    Cache::builder()
+        .name("iceberg-table-metadata")
+        .max_capacity(capacity)
+        .weigher(move |_: &String, (_, bytes): &CachedMetadata| {
+            u32::try_from(bytes.div_ceil(unit).max(least)).unwrap_or(u32::MAX)
+        })
+        .eviction_listener(move |_, (_, bytes), _| {
+            used.fetch_sub(bytes, Ordering::Relaxed);
+        })
+        .eviction_policy(EvictionPolicy::lru())
+        .time_to_idle(options.metadata_max_idle)
+        .build()
+}
+
 /// `config` with a cache of its own, as every session of a server has.
 #[cfg(test)]
 pub(crate) fn with_metadata_cache(config: SessionConfig) -> SessionConfig {
@@ -348,4 +483,178 @@ pub(crate) fn with_planned_files(config: SessionConfig) -> SessionConfig {
             ..Default::default()
         },
     )))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A metadata file of a table with `snapshots` snapshots, each with a summary, as JSON.
+    fn metadata_json(snapshots: i64) -> Vec<u8> {
+        let entries = (1..=snapshots)
+            .map(|id| {
+                serde_json::json!({
+                    "snapshot-id": id,
+                    "sequence-number": id,
+                    "timestamp-ms": 1000 + id,
+                    "manifest-list": format!("file:///t/metadata/snap-{id}-1-00000000-0000-0000-0000-000000000000.avro"),
+                    "summary": {
+                        "operation": "append",
+                        "added-data-files": "1",
+                        "added-records": "2000",
+                        "added-files-size": "1048576",
+                        "total-records": (id * 2000).to_string(),
+                        "total-files-size": (id * 1048576).to_string(),
+                        "total-data-files": id.to_string(),
+                        "lakeserve.ingest.sequence": id.to_string(),
+                    },
+                    "schema-id": 0,
+                })
+            })
+            .collect::<Vec<_>>();
+        let json = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "2b974367-972e-436e-a89b-f0cb8f03ebce",
+            "location": "file:///t",
+            "last-sequence-number": snapshots,
+            "last-updated-ms": 1000 + snapshots,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": false, "type": "long"}
+            ]}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": {},
+            "current-snapshot-id": snapshots,
+            "snapshots": entries,
+            "snapshot-log": [],
+            "metadata-log": [],
+        });
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    fn location(version: usize) -> String {
+        format!("file:///t/metadata/v{version}.metadata.json")
+    }
+
+    #[test]
+    fn decoded_metadata_files_are_bounded_by_their_measured_bytes_keeping_the_newest() {
+        let json = metadata_json(300);
+        let cache = IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+            metadata_size_limit: 16 << 20,
+            ..Default::default()
+        });
+        cache.decode_table_metadata(&location(0), &json).unwrap();
+        cache.metadata.run_pending_tasks();
+        let one = cache.table_metadata_memory_used();
+        // What decoding left allocated: the snapshots and their summaries, at least a third of
+        // the JSON they came from.
+        assert!(one > json.len() as u64 / 3, "{one} of {}", json.len());
+        // A table that commits every second writes a metadata file each time: far more of them
+        // than fit.
+        let versions = usize::try_from(4 * (16 << 20) / one).unwrap();
+        for version in 1..=versions {
+            cache
+                .decode_table_metadata(&location(version), &json)
+                .unwrap();
+            assert!(cache.table_metadata(&location(version)).is_some());
+        }
+        cache.metadata.run_pending_tasks();
+        assert!(cache.table_metadata_memory_used() <= 16 << 20);
+        assert!(cache.table_metadata_entries() < versions as u64 / 2);
+        assert!(cache.table_metadata(&location(versions)).is_some());
+        assert!(cache.table_metadata(&location(0)).is_none());
+    }
+
+    #[test]
+    fn review_metadata_entry_limit_handles_zero_and_large_budgets() {
+        for (entries, expected) in [(0, 0), (1, 1)] {
+            let cache = IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+                metadata_max_entries: entries,
+                metadata_size_limit: 16 << 30,
+                ..Default::default()
+            });
+            for version in 0..8 {
+                cache
+                    .decode_table_metadata(&location(version), &metadata_json(1))
+                    .unwrap();
+            }
+            cache.metadata.run_pending_tasks();
+            assert_eq!(cache.table_metadata_entries(), expected);
+        }
+    }
+
+    #[test]
+    fn review_metadata_usage_excludes_unused_entry_allowance() {
+        let cache = IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+            metadata_max_entries: 1,
+            metadata_size_limit: 64 << 20,
+            ..Default::default()
+        });
+        cache
+            .decode_table_metadata(&location(0), &metadata_json(1))
+            .unwrap();
+        cache.metadata.run_pending_tasks();
+        assert!(cache.table_metadata_memory_used() < 64 << 10);
+        cache.metadata.invalidate(&location(0));
+        cache.metadata.run_pending_tasks();
+        assert_eq!(cache.table_metadata_memory_used(), 0);
+    }
+
+    #[test]
+    fn decoded_metadata_files_are_bounded_by_their_count_too() {
+        let json = metadata_json(2);
+        let cache = IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+            metadata_max_entries: 8,
+            metadata_size_limit: 64 << 20,
+            ..Default::default()
+        });
+        for version in 0..32 {
+            cache
+                .decode_table_metadata(&location(version), &json)
+                .unwrap();
+        }
+        cache.metadata.run_pending_tasks();
+        assert_eq!(cache.table_metadata_entries(), 8);
+        assert!(cache.table_metadata(&location(31)).is_some());
+    }
+
+    #[test]
+    fn review_metadata_written_locally_cannot_bypass_the_byte_limit() {
+        let mut value: serde_json::Value = serde_json::from_slice(&metadata_json(1)).unwrap();
+        value["schemas"][0]["fields"][0]["name"] = "x".repeat(128 << 10).into();
+        let json = serde_json::to_vec(&value).unwrap();
+        let metadata = Arc::new(TableMetadata::from_json(&json).unwrap());
+        let cache = IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+            metadata_size_limit: 64 << 10,
+            ..Default::default()
+        });
+        cache.insert_table_metadata(location(1), metadata, json.len());
+        cache.metadata.run_pending_tasks();
+        assert!(cache.table_metadata(&location(1)).is_none());
+    }
+
+    #[test]
+    fn a_copy_of_metadata_in_hand_weighs_what_it_holds() {
+        let json = metadata_json(100);
+        let metadata = Arc::new(TableMetadata::from_json(&json).unwrap());
+        let cache = IcebergMetadataCache::new(&IcebergMetadataCacheOptions::default());
+        cache.decode_table_metadata(&location(0), &json).unwrap();
+        cache.insert_table_metadata(location(1), metadata, json.len());
+        cache.metadata.run_pending_tasks();
+        let both = cache.table_metadata_memory_used();
+        cache.metadata.invalidate(&location(1));
+        cache.metadata.run_pending_tasks();
+        let decoded = cache.table_metadata_memory_used();
+        let copied = both - decoded;
+        assert!(
+            copied > decoded / 2 && copied < decoded * 2,
+            "{copied} {decoded}"
+        );
+    }
 }

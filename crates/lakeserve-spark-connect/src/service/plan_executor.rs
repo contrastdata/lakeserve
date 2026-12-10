@@ -14,7 +14,7 @@ use lakeserve_common_datafusion::history::timed;
 use lakeserve_common_datafusion::scan::ScanBytes;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
-use lakeserve_plan::resolve_and_execute_plan_replannable;
+use lakeserve_plan::{plan_replannable, resolve_logical_plan};
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
 
@@ -23,6 +23,7 @@ use crate::executor::{
     Executor, ExecutorBatch, ExecutorMetadata, ExecutorMode, ExecutorOutput, ExecutorOutputStream,
     ScanMeter, to_arrow_batch,
 };
+use crate::insert;
 use crate::query_events::{Execution, QueryEvent};
 use crate::service::config_manager::handle_sql_config;
 use crate::session::SparkSession;
@@ -209,6 +210,7 @@ async fn handle_execute_plan(
     // As in Spark, interrupts find the execution while its plan is resolved and waits to run.
     // It leaves the session if it does not start, and once its response stream is dropped if it
     // cannot be reattached; one that can be leaves once released.
+    let execution = metadata.execution.clone();
     let mut registration = Registration {
         executor: spark.add_executor(Executor::planning(metadata))?,
         spark: Arc::clone(&spark),
@@ -223,13 +225,18 @@ async fn handle_execute_plan(
                 let span = Span::enter_with_parent("JobRunner::execute", &span);
                 return Ok(service.runner().execute(ctx, plan).in_span(span).await?);
             }
+            let named = resolve_logical_plan(ctx, spark.plan_config()?, plan).await?;
+            // An append of the statement's own rows may be committed with others.
+            if let Some(stream) = insert::buffered(ctx, &named.plan, execution).await? {
+                return Ok(stream);
+            }
             // A run that fails for memory runs again on the plan made then, from what it saw.
-            let (plan, replan, validation) =
-                resolve_and_execute_plan_replannable(ctx, spark.plan_config()?, plan).await?;
+            let (plan, replan, scope, validation) = plan_replannable(ctx, named).await?;
             let span = Span::enter_with_parent("JobRunner::execute", &span);
-            let stream = service
-                .runner()
-                .execute_replannable(ctx, plan, replan)
+            // The runner decides what to evaluate first, prune and distribute by the estimates
+            // the query was planned with.
+            let stream = scope
+                .run(service.runner().execute_replannable(ctx, plan, replan))
                 .in_span(span)
                 .await?;
             // A query's run is timed for the history to keep what plans it faster.

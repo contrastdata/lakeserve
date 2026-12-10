@@ -18,12 +18,14 @@ use std::sync::Arc;
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result};
+use lakeserve_common_datafusion::error::CommitValidationError;
 pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
 
 use crate::cache::IcebergMetadataCache;
 use crate::datasource::scan::IcebergScan;
 use crate::io::StoreContext;
+use crate::operations::purge::is_not_found;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{PartitionSpec, Schema, Snapshot, TableMetadata};
@@ -32,19 +34,48 @@ use crate::utils::external_error;
 /// High-level representation of an Iceberg table backed by ObjectStore + metadata.
 /// The metadata file at the absolute `location`, whose object is `metadata_file` in `store`,
 /// read once and held in `cache`.
+///
+/// A file that no longer exists fails as a commit conflict ([`metadata_file_gone`]): the
+/// statement that knew the location read a state of the table that later commits replaced.
 pub async fn load_table_metadata(
     store: &Arc<dyn object_store::ObjectStore>,
     cache: &IcebergMetadataCache,
     location: &str,
     metadata_file: &str,
 ) -> Result<Arc<TableMetadata>> {
+    load_present_table_metadata(store, cache, location, metadata_file)
+        .await?
+        .ok_or_else(|| metadata_file_gone(location))
+}
+
+/// The metadata file at `location`, as [`load_table_metadata`] reads it, or `None` if the file
+/// does not exist.
+pub async fn load_present_table_metadata(
+    store: &Arc<dyn object_store::ObjectStore>,
+    cache: &IcebergMetadataCache,
+    location: &str,
+    metadata_file: &str,
+) -> Result<Option<Arc<TableMetadata>>> {
     if let Some(metadata) = cache.table_metadata(location) {
-        return Ok(metadata);
+        return Ok(Some(metadata));
     }
-    let bytes = metadata_loader::load_metadata_file_bytes(store, metadata_file).await?;
-    let metadata = Arc::new(TableMetadata::from_json(&bytes).map_err(external_error)?);
-    cache.insert_table_metadata(location.to_string(), Arc::clone(&metadata));
-    Ok(metadata)
+    let bytes = match metadata_loader::load_metadata_file_bytes(store, metadata_file).await {
+        Ok(bytes) => bytes,
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    cache.decode_table_metadata(location, &bytes).map(Some)
+}
+
+/// The error of a statement that needs the table's metadata file at `location` after later
+/// commits replaced it and their clean-up (`write.metadata.delete-after-commit.enabled`)
+/// deleted it: a commit conflict, which running the statement again resolves.
+pub fn metadata_file_gone(location: &str) -> DataFusionError {
+    DataFusionError::External(Box::new(CommitValidationError(format!(
+        "Commit conflict: the table changed while the statement ran: its metadata file \
+         {location} was replaced by later commits and deleted by their clean-up of old metadata \
+         files (write.metadata.delete-after-commit.enabled); run the statement again"
+    ))))
 }
 
 pub struct Table {
@@ -426,5 +457,29 @@ mod tests {
             format_timestamp_ms(1_510_871_468_123),
             "2017-11-16T22:31:08.123+00:00"
         );
+    }
+
+    #[tokio::test]
+    async fn a_metadata_file_that_is_gone_is_a_commit_conflict() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let cache = IcebergMetadataCache::new(&Default::default());
+        let location = "memory:///t/metadata/v3.metadata.json";
+        let error = load_table_metadata(&store, &cache, location, "t/metadata/v3.metadata.json")
+            .await
+            .err();
+        let conflict = error.as_ref().and_then(|error| match error {
+            DataFusionError::External(error) => error.downcast_ref::<CommitValidationError>(),
+            _ => None,
+        });
+        assert!(
+            conflict.is_some_and(|conflict| conflict.0.contains(location)),
+            "{error:?}"
+        );
+        assert!(matches!(
+            load_present_table_metadata(&store, &cache, location, "t/metadata/v3.metadata.json")
+                .await,
+            Ok(None)
+        ));
     }
 }

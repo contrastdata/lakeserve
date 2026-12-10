@@ -15,18 +15,36 @@ use super::snapshot_files::{CachedManifest, ScanDeletes, load_scan_snapshot_in_b
 use crate::cache::IcebergMetadataCache;
 use crate::datasource::predicate::{Predicate, compare};
 use crate::io::StoreContext;
-use crate::spec::delete_index::MatchedDeletes;
+use crate::spec::delete_index::{MatchedDeletes, referenced_path};
 use crate::spec::types::values::{Datum, PrimitiveLiteral};
 use crate::spec::types::{PrimitiveType, Type};
 use crate::spec::{DataFile, ManifestFile, PartitionSpec, Schema};
 use crate::utils::{get_object_store_from_session, parse_table_uri};
 
 #[derive(Debug, Clone)]
-pub(crate) struct IcebergFileScanTask {
+pub struct IcebergFileScanTask {
     pub data_file: Arc<DataFile>,
     pub data_sequence_number: i64,
     pub deletes: MatchedDeletes,
     pub residual: Vec<Expr>,
+}
+
+impl IcebergFileScanTask {
+    /// The delete files that apply to the file.
+    pub fn delete_files(&self) -> usize {
+        self.deletes.positional.len() + self.deletes.equality.len()
+    }
+
+    /// The rows that the deletion vector or the position delete files of this file alone
+    /// remove; a delete file of a whole partition counts for none.
+    pub fn deleted_records(&self) -> u64 {
+        self.deletes
+            .positional
+            .iter()
+            .filter(|delete| referenced_path(&delete.data_file).is_some())
+            .map(|delete| delete.data_file.record_count)
+            .fold(0, u64::saturating_add)
+    }
 }
 
 /// A request-scoped selection from the source's fixed snapshot. Projection does
@@ -427,9 +445,15 @@ impl IcebergScan {
 
 /// The live rows of a data manifest by the manifest list's counts; zero when they are missing,
 /// which keeps loading manifests until their files hold enough rows.
-fn manifest_rows(manifest: &ManifestFile) -> u64 {
+pub(super) fn manifest_rows(manifest: &ManifestFile) -> u64 {
     let rows = |count: Option<i64>| count.and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
     rows(manifest.added_rows_count).saturating_add(rows(manifest.existing_rows_count))
+}
+
+/// The live data files of a data manifest by the manifest list's counts, if it has them.
+pub(super) fn manifest_files(manifest: &ManifestFile) -> Option<u64> {
+    let files = |count: Option<i32>| count.and_then(|n| u64::try_from(n).ok());
+    Some(files(manifest.added_files_count)?.saturating_add(files(manifest.existing_files_count)?))
 }
 
 /// Keeps the first of `files`, as many as hold `limit` rows.

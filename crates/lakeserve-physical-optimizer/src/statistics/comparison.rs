@@ -42,13 +42,15 @@ pub(super) fn comparison_selectivity(expr: &dyn PhysicalExpr, input: &Statistics
 }
 
 /// The fraction of rows that an inequality keeps against a value unknown when the plan is made,
-/// PostgreSQL's `DEFAULT_INEQ_SEL`.
-const UNKNOWN_VALUE_INEQUALITY_SELECTIVITY: f64 = 1.0 / 3.0;
+/// as Oracle estimates a range predicate on a bind variable it does not peek at: estimates of
+/// subqueries leave unknown the values that compare with few rows, the extremes of groups, and
+/// thresholds near them keep few.
+const UNKNOWN_VALUE_INEQUALITY_SELECTIVITY: f64 = 0.05;
 
 /// The fraction of rows `expr` keeps if it compares a column of `input` with a value unknown
 /// when the plan is made, such as a scalar subquery's: an equality keeps one of the column's
 /// distinct values, as in PostgreSQL's `var_eq_non_const`, and an inequality
-/// [`UNKNOWN_VALUE_INEQUALITY_SELECTIVITY`], as in its `scalarineqsel`.
+/// [`UNKNOWN_VALUE_INEQUALITY_SELECTIVITY`].
 pub(super) fn unknown_value_selectivity(
     expr: &dyn PhysicalExpr,
     input: &Statistics,
@@ -100,7 +102,8 @@ pub(super) struct LiteralRanges {
 }
 
 /// What the comparisons among `conjuncts` of a column with literals keep, for the columns of types
-/// that DataFusion's interval analysis does not cover, as decimals, and the other conjuncts. The
+/// that DataFusion's interval analysis does not cover, as decimals, and for columns compared
+/// through a cast, and the other conjuncts. The
 /// comparisons of a column bound one range of it, as PostgreSQL's `clauselist_selectivity` pairs a
 /// column's lower and upper bounds, which keeps the part of the column's range it overlaps, as
 /// Trino's `ComparisonStatsCalculator` estimates it.
@@ -181,18 +184,19 @@ fn literal_bound(
 )> {
     let binary = expr.downcast_ref::<BinaryExpr>()?;
     // A cast of the column, as a comparison with a value of a wider type has, keeps its order.
-    let (column, value, op) = match (
-        column_of(binary.left()),
-        binary.right().downcast_ref::<Literal>(),
-    ) {
-        (Some(column), Some(value)) => (column, value, *binary.op()),
+    let (compared, value, op) = match binary.right().downcast_ref::<Literal>() {
+        Some(value) if column_of(binary.left()).is_some() => (binary.left(), value, *binary.op()),
         _ => (
-            column_of(binary.right())?,
+            binary.right(),
             binary.left().downcast_ref::<Literal>()?,
             binary.op().swap()?,
         ),
     };
-    if is_datatype_supported(schema.field(column.index()).data_type()) {
+    let column = column_of(compared)?;
+    // DataFusion's interval analysis estimates the comparisons of a column of a type that it
+    // covers, but not through a cast that may lose values (apache/datafusion#25531), such as the
+    // cast of an integer to a double that a comparison with a double gives it.
+    if compared.is::<Column>() && is_datatype_supported(schema.field(column.index()).data_type()) {
         return None;
     }
     let statistics = input.column_statistics.get(column.index())?;
@@ -367,6 +371,7 @@ mod tests {
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use datafusion::physical_plan::test::exec::StatisticsExec;
 
     use crate::statistics::statistics_registry;
@@ -410,7 +415,8 @@ mod tests {
         predicate: Arc<dyn PhysicalExpr>,
     ) -> Result<usize> {
         let filter: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, plan)?);
-        let statistics = statistics_registry().compute_base(filter.as_ref())?;
+        let statistics = StatisticsContext::new_with_registry(statistics_registry())
+            .compute(filter.as_ref(), &StatisticsArgs::new())?;
         Ok(*statistics.num_rows.get_value().unwrap_or(&usize::MAX))
     }
 

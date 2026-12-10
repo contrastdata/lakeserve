@@ -33,14 +33,18 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{Column, DFSchema, NullEquality, Result};
+use datafusion::common::{Column, DFSchema, NullEquality, Result, ScalarValue};
 use datafusion::logical_expr::{
     Aggregate, Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator,
     Projection,
 };
+use lakeserve_function::scalar::math::spark_decimal_divide::{
+    SparkDecimalDivide, spark_decimal_divide_type,
+};
 
 use super::{
-    MIN_ROWS, filtered_domain, final_aggregate, pushable_aggregates, restore_output, table_scan,
+    MIN_ROWS, PARTIAL_PREFIX, filtered_domain, final_aggregate, pushable_aggregates,
+    restore_output, table_scan,
 };
 
 /// The fewest groups, by statistics, of the aggregate above that make it costly enough to repay a
@@ -50,9 +54,9 @@ const MIN_GROUPS: u64 = 100_000;
 const MIN_FACT_REDUCTION: u64 = 4;
 
 /// The inputs of a tree of inner equi-joins and the pairs of columns they are joined on.
-struct JoinGraph {
-    inputs: Vec<Arc<LogicalPlan>>,
-    pairs: Vec<(Column, Column)>,
+pub(super) struct JoinGraph {
+    pub(super) inputs: Vec<Arc<LogicalPlan>>,
+    pub(super) pairs: Vec<(Column, Column)>,
     null_equality: NullEquality,
 }
 
@@ -144,7 +148,7 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     }
 
     let partial_names = (0..pushable.len())
-        .map(|i| format!("__eager_partial_{i}"))
+        .map(|i| format!("{PARTIAL_PREFIX}{i}"))
         .collect::<Vec<_>>();
     let fact_inputs: Vec<usize> = (0..graph.inputs.len())
         .filter(|i| facts.contains(i))
@@ -196,7 +200,7 @@ pub(super) fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
 
 /// The inputs and join pairs of the inner equi-joins at the root of `plan`, through projections
 /// of columns, if there is at least one join.
-fn join_graph(plan: &LogicalPlan) -> Option<JoinGraph> {
+pub(super) fn join_graph(plan: &LogicalPlan) -> Option<JoinGraph> {
     let mut graph = JoinGraph {
         inputs: vec![],
         pairs: vec![],
@@ -402,7 +406,7 @@ fn fixed_width(column: &Column, schema: &DFSchema) -> bool {
 
 /// `inputs` joined in order on the pairs of `graph` between each and those before it, if each
 /// has one and the joins build.
-fn join_inputs(
+pub(super) fn join_inputs(
     graph: &JoinGraph,
     inputs: impl IntoIterator<Item = Arc<LogicalPlan>>,
 ) -> Option<LogicalPlan> {
@@ -452,8 +456,9 @@ fn pairs_between(graph: &JoinGraph, left: &LogicalPlan, right: &LogicalPlan) -> 
         .collect()
 }
 
-/// Whether evaluating `expr` cannot fail on any row: columns, literals, casts that widen a number
-/// and sums, differences and products of decimals whose exact results fit 38 digits, or of floats.
+/// Whether evaluating `expr` cannot fail on any row: columns, literals, casts that widen a number,
+/// sums, differences and products of decimals whose exact results fit 38 digits, or of floats,
+/// and decimal quotients that cannot overflow.
 pub(super) fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(..) => true,
@@ -492,8 +497,34 @@ pub(super) fn cannot_fail(expr: &Expr, schema: &DFSchema) -> bool {
                 (l, r) => l.is_floating() && r.is_floating(),
             }
         }
+        Expr::ScalarFunction(function) => {
+            let Some(divide) = function.func.inner().downcast_ref::<SparkDecimalDivide>() else {
+                return false;
+            };
+            let [dividend, divisor] = function.args.as_slice() else {
+                return false;
+            };
+            cannot_fail(dividend, schema)
+                && cannot_fail(divisor, schema)
+                && (!divide.fail_on_overflow() || quotient_fits(divide, divisor))
+        }
         _ => false,
     }
+}
+
+/// Whether every quotient of `divide` by the constant `divisor` fits its result type: a divisor
+/// of at least 1 in magnitude gives a quotient no larger than the dividend, which a result type
+/// with as many integer digits and no smaller scale holds after rounding.
+fn quotient_fits(divide: &SparkDecimalDivide, divisor: &Expr) -> bool {
+    let Expr::Literal(ScalarValue::Decimal128(Some(value), _, scale), _) = divisor else {
+        return false;
+    };
+    let at_least_one = 10u128
+        .checked_pow(u32::from((*scale).max(0).unsigned_abs()))
+        .is_some_and(|one| value.unsigned_abs() >= one);
+    let ((p1, s1), (p2, s2)) = divide.operands();
+    let (p, s) = spark_decimal_divide_type(p1, s1, p2, s2);
+    at_least_one && s >= s1 && i32::from(p) - i32::from(s) >= i32::from(p1) - i32::from(s1)
 }
 
 /// Whether every value of `from` is a value of `to`.
@@ -570,6 +601,29 @@ mod tests {
     }
 
     #[test]
+    fn decimal_quotients_by_constants_of_at_least_one_cannot_fail() {
+        let schema = schema();
+        let quotient_cannot_fail = |dividend: (u8, i8), divisor: Expr, ansi: bool| {
+            let dividend_type = DataType::Decimal128(dividend.0, dividend.1);
+            let quotient = SparkDecimalDivide::new(dividend, (1, 0), ansi)
+                .into_udf()
+                .call(vec![cast(col("price"), dividend_type), divisor]);
+            cannot_fail(&quotient, &schema)
+        };
+        let constant = |value, scale| lit(ScalarValue::Decimal128(Some(value), 1, scale));
+        // decimal(15, 2) / 2 is decimal(19, 6): the quotient keeps the integer digits.
+        assert!(quotient_cannot_fail((15, 2), constant(2, 0), true));
+        assert!(quotient_cannot_fail((15, 2), constant(-2, 0), true));
+        // Dividing by 0.5 doubles the dividend; by a column, the divisor may be anything.
+        assert!(!quotient_cannot_fail((15, 2), constant(5, 1), true));
+        assert!(!quotient_cannot_fail((15, 2), col("discount"), true));
+        // decimal(38, 0) / 2 is decimal(38, 6), with fewer integer digits.
+        assert!(!quotient_cannot_fail((38, 0), constant(2, 0), true));
+        // Without ANSI mode an overflow is NULL.
+        assert!(quotient_cannot_fail((15, 2), constant(5, 1), false));
+    }
+
+    #[test]
     fn decimal_products_must_fit_38_digits() {
         let schema = DFSchema::try_from(Schema::new(vec![
             Field::new("a", DataType::Decimal128(20, 2), false),
@@ -600,7 +654,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -653,40 +707,49 @@ mod tests {
             &[73_049, 200],
         );
         let condition = col("dates.year").eq(year);
-        let dates =
-            LogicalPlanBuilder::scan_with_filters("dates", dates, None, vec![condition.clone()])
-                .unwrap()
-                .filter(condition)
+        let dates = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new("dates", dates)
+                .with_filters(vec![condition.clone()])
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .filter(condition)
+        .unwrap()
+        .build()
+        .unwrap();
+        // A condition that simplified to `true` filters no customer.
+        LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new("customers", customers)
+                .with_filters(vec![lit(true)])
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+        .join(
+            LogicalPlanBuilder::scan("sales", sales, None)
                 .unwrap()
                 .build()
-                .unwrap();
-        // A condition that simplified to `true` filters no customer.
-        LogicalPlanBuilder::scan_with_filters("customers", customers, None, vec![lit(true)])
-            .unwrap()
-            .join(
-                LogicalPlanBuilder::scan("sales", sales, None)
-                    .unwrap()
-                    .build()
-                    .unwrap(),
-                JoinType::Inner,
-                (vec!["customers.c_key"], vec!["sales.customer"]),
-                None,
-            )
-            .unwrap()
-            .join(
-                dates,
-                JoinType::Inner,
-                (vec!["sales.day"], vec!["dates.d_key"]),
-                None,
-            )
-            .unwrap()
-            .aggregate(
-                vec![col("customers.name"), col("dates.year")],
-                vec![sum(col("sales.amount")).alias("total")],
-            )
-            .unwrap()
-            .build()
-            .unwrap()
+                .unwrap(),
+            JoinType::Inner,
+            (vec!["customers.c_key"], vec!["sales.customer"]),
+            None,
+        )
+        .unwrap()
+        .join(
+            dates,
+            JoinType::Inner,
+            (vec!["sales.day"], vec!["dates.d_key"]),
+            None,
+        )
+        .unwrap()
+        .aggregate(
+            vec![col("customers.name"), col("dates.year")],
+            vec![sum(col("sales.amount")).alias("total")],
+        )
+        .unwrap()
+        .build()
+        .unwrap()
     }
 
     async fn sorted_rows(plan: LogicalPlan) -> String {
