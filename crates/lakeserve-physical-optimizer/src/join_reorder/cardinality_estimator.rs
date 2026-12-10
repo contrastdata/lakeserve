@@ -67,6 +67,16 @@ impl SetStatistics {
         }
     }
 
+    /// The distinct values of key column `column` in these rows, as the statistics of the plan
+    /// that joins the set count them, if they do.
+    pub fn distinct(&self, column: &StableColumn) -> Option<f64> {
+        let index = self.position((column.relation_id, column.column_index))?;
+        let distinct = *self.statistics.column_statistics[index]
+            .distinct_count
+            .get_value()?;
+        Some((distinct as f64).clamp(1.0, self.rows().max(1.0)))
+    }
+
     fn position(&self, key: RelationKey) -> Option<usize> {
         self.columns.iter().position(|&column| column == key)
     }
@@ -250,7 +260,7 @@ impl CardinalityEstimator {
             } else {
                 self.join((next, &leaf), (joined, &statistics), &edges)
             };
-            joined = joined | next;
+            joined |= next;
         }
         trace!(
             "CardinalityEstimator: {set:?} estimated at {} rows",
@@ -509,12 +519,12 @@ mod tests {
         }
     }
 
-    /// A graph of `plans`, with the session's statistics, and edges `(left, right, pairs,
-    /// join_type)` joining columns of the two relations.
-    fn graph(
-        plans: &[Arc<dyn ExecutionPlan>],
-        edges: &[(usize, usize, &[(usize, usize)], JoinType)],
-    ) -> Result<QueryGraph> {
+    /// An edge of a test graph: its two relations, the pairs of their columns it equates, and its
+    /// join type.
+    type Edge<'a> = (usize, usize, &'a [(usize, usize)], JoinType);
+
+    /// A graph of `plans`, with the session's statistics, and `edges`.
+    fn graph(plans: &[Arc<dyn ExecutionPlan>], edges: &[Edge<'_>]) -> Result<QueryGraph> {
         let mut graph = QueryGraph::new();
         for (id, plan) in plans.iter().enumerate() {
             let statistics = session(plan)?;

@@ -877,9 +877,14 @@ impl PlanEnumerator {
         if probe_keys.iter().any(|key| key.relation_id != relation) {
             return None;
         }
-        let build_keys = self
-            .cardinality_estimator
-            .key_distinct(&build_keys)
+        // The build's distinct keys: of one key, as the statistics of the build count them, and
+        // of several, as their relation's statistics count their combinations.
+        let distinct = match build_keys.as_slice() {
+            [key] => build.output_statistics().distinct(key),
+            _ => None,
+        };
+        let build_keys = distinct
+            .or_else(|| self.cardinality_estimator.key_distinct(&build_keys))
             .map_or(build.cardinality, |distinct| {
                 distinct.min(build.cardinality)
             });
