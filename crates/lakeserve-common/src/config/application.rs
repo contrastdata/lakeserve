@@ -174,8 +174,8 @@ pub struct RuntimeConfig {
     /// Whether queries read files at `http://` and `https://` URLs of hosts other than object
     /// stores.
     pub read_http_urls: bool,
-    /// The time slice, in microseconds, that the mesh's and the I/O runtime's threads ask the
-    /// scheduler for; `0` keeps the kernel's.
+    /// The time slice, in microseconds, that the mesh's, the I/O runtime's and the peer-serving
+    /// threads ask the scheduler for; `0` keeps the kernel's.
     pub latency_slice_us: u64,
 }
 

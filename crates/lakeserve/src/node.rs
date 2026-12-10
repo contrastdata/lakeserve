@@ -57,7 +57,13 @@ pub(crate) struct Runtimes {
     operators: Runtime,
     mesh: Runtime,
     background: Runtime,
+    serving: Runtime,
 }
+
+/// The threads that serve other workers' reads of the block cache. A read of held bytes copies a
+/// few megabytes from the page cache, so few threads keep up with many readers; that they are
+/// idle when a read arrives is what makes it start at once.
+const SERVING_THREADS: usize = 4;
 
 impl Runtimes {
     /// The runtimes, with `mesh_threads` threads for the mesh's connections: they never wait for
@@ -67,6 +73,12 @@ impl Runtimes {
         let mesh = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(mesh_threads.max(1))
             .thread_name("mesh")
+            .enable_all()
+            .on_thread_start(move || ask_latency_slice(slice))
+            .build()?;
+        let serving = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(SERVING_THREADS)
+            .thread_name("peer-serve")
             .enable_all()
             .on_thread_start(move || ask_latency_slice(slice))
             .build()?;
@@ -80,6 +92,7 @@ impl Runtimes {
             operators,
             mesh,
             background: background_runtime(config.runtime.stack_size)?,
+            serving,
         })
     }
 
@@ -95,6 +108,11 @@ impl Runtimes {
 
     pub(crate) fn mesh(&self) -> &Handle {
         self.mesh.handle()
+    }
+
+    /// Where the block cache serves other workers' reads of its blocks.
+    pub(crate) fn serving(&self) -> &Handle {
+        self.serving.handle()
     }
 
     /// Where queries that read much run, at a lower priority than short ones.

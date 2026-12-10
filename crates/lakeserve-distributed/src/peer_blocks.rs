@@ -376,14 +376,14 @@ impl BlockServer {
         }
     }
 
-    /// Serves `read` on `stream`, without waiting for it: on the runtime of the caller, the
-    /// mesh's router, so that a read of held bytes starts as soon as the router yields, rather
-    /// than once a thread of the cache's runtime wakes. Waits for the disk and fetches from the
-    /// store run on the cache's runtime all the same.
+    /// Serves `read` on `stream`, without waiting for it, on the cache's serving runtime: its
+    /// threads are idle when a read arrives, so the read does not wait for a busy thread of the
+    /// cache's own runtime, and one that waits for memory or a lock holds up no router of the mesh.
     pub(crate) fn serve(&self, read: BlockRead, stream: StreamSender) {
         let server = self.clone();
-        let runtime = Handle::try_current().unwrap_or_else(|_| self.runtime.clone());
-        runtime.spawn(async move { server.serve_read(read, stream).await });
+        self.cache
+            .serving_runtime()
+            .spawn(async move { server.serve_read(read, stream).await });
     }
 
     /// The cached store whose objects `scope` names, opening it as a scan would.

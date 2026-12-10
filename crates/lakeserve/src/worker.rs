@@ -51,6 +51,7 @@ pub(crate) fn run(mut config: Config, memory: u64, args: WorkerArgs) -> Result<(
             args.metrics_address,
             None,
         )?;
+        node.block_cache.serve_peers_on(runtimes.serving().clone());
         let session = worker_session(&app, runtimes.handle(), &node)?;
         let options = WorkerOptions {
             id: args.id.unwrap_or_else(host_name),
