@@ -283,7 +283,25 @@ async fn serve_peer(connection: Connection, peer: SocketAddr, services: &PeerSer
         runtime_filters,
         blocks,
     } = services;
-    let (_mux, mut control) = Mux::new(connection);
+    // Block reads start from the connection's router itself, which spawns their serving: a read
+    // is answered sooner than through this loop, a hop that waits for a thread under load.
+    let inline_blocks = blocks.clone();
+    let (_mux, mut control) = Mux::with_inline(connection, move |control: ControlFrame| {
+        let (Some(blocks), FrameKind::BlockRead) = (&inline_blocks, control.frame.kind) else {
+            return Some(control);
+        };
+        match (control.frame.decode_message::<BlockRead>(), control.stream) {
+            (Ok(read), Some(stream)) => {
+                blocks.serve(read, stream);
+                None
+            }
+            // This loop fails the reads it cannot serve.
+            (_, stream) => Some(ControlFrame {
+                frame: control.frame,
+                stream,
+            }),
+        }
+    });
     // Never wait in this loop: the connection's router, and every stream on it, waits for it.
     while let Some(ControlFrame { frame, stream }) = control.recv().await {
         match (frame.kind, stream) {

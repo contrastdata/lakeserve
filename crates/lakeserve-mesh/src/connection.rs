@@ -4,7 +4,9 @@
 //! both sides before any other frame is accepted. Until then a peer may declare frames of at most
 //! 1 KiB, and a listener authenticates at most 1024 connections at once. The frames that follow
 //! are neither encrypted nor authenticated. A writer task sends queued frames, control frames
-//! ahead of data frames, and a reader task forwards incoming frames.
+//! ahead of data frames; whoever takes the connection reads its incoming frames ([`Incoming`]),
+//! in the task that routes them, so that a frame reaches its stream without passing through
+//! another task first.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -92,6 +94,39 @@ fn nonce() -> MeshResult<Vec<u8>> {
 }
 
 type Transport = Framed<TcpStream, FrameCodec>;
+
+/// A connection's incoming frames, read by the task that takes them.
+pub(crate) struct Incoming {
+    stream: futures::stream::SplitStream<Transport>,
+    shutdown: CancellationToken,
+    peer: SocketAddr,
+}
+
+impl std::fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Incoming")
+            .field("peer", &self.peer)
+            .finish()
+    }
+}
+
+impl Incoming {
+    /// The next frame; `None` once either side ended the connection or it failed. Ending
+    /// the connection, it cancels the connection's writer too.
+    pub(crate) async fn next(&mut self) -> Option<Frame> {
+        let frame = tokio::select! {
+            _ = self.shutdown.cancelled() => None,
+            frame = self.stream.next() => frame,
+        };
+        match frame {
+            Some(Ok(frame)) => return Some(frame),
+            Some(Err(e)) => log::warn!("mesh connection with {} failed: {e}", self.peer),
+            None => {}
+        }
+        self.shutdown.cancel();
+        None
+    }
+}
 
 /// Which end of the handshake a connection takes.
 #[derive(Debug, Clone, Copy)]
@@ -212,7 +247,7 @@ impl Sender {
 pub struct Connection {
     pub(crate) peer: SocketAddr,
     pub(crate) sender: Sender,
-    pub(crate) receiver: mpsc::Receiver<Frame>,
+    pub(crate) incoming: Incoming,
     /// The mesh runtime, which drives the connection.
     pub(crate) runtime: Handle,
 }
@@ -267,10 +302,13 @@ impl Connection {
         let (sink, stream) = transport.split();
         let (control, control_rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
         let (data, data_rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
-        let (incoming, receiver) = mpsc::channel::<Frame>(QUEUE_FRAMES);
         let shutdown = CancellationToken::new();
         runtime.spawn(write_frames(sink, control_rx, data_rx, shutdown.clone()));
-        runtime.spawn(read_frames(stream, incoming, peer, shutdown.clone()));
+        let incoming = Incoming {
+            stream,
+            shutdown: shutdown.clone(),
+            peer,
+        };
         Ok(Self {
             peer,
             sender: Sender {
@@ -278,7 +316,7 @@ impl Connection {
                 data,
                 shutdown,
             },
-            receiver,
+            incoming,
             runtime,
         })
     }
@@ -377,34 +415,6 @@ async fn write_frames(
     let _ = sink.close().await;
 }
 
-/// Forwards incoming frames until either side ends the connection.
-async fn read_frames(
-    mut stream: futures::stream::SplitStream<Transport>,
-    incoming: mpsc::Sender<Frame>,
-    peer: SocketAddr,
-    shutdown: CancellationToken,
-) {
-    loop {
-        let frame = tokio::select! {
-            _ = shutdown.cancelled() => break,
-            frame = stream.next() => frame,
-        };
-        match frame {
-            Some(Ok(frame)) => {
-                if incoming.send(frame).await.is_err() {
-                    break;
-                }
-            }
-            Some(Err(e)) => {
-                log::warn!("mesh connection with {peer} failed: {e}");
-                break;
-            }
-            None => break,
-        }
-    }
-    shutdown.cancel();
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
@@ -443,8 +453,8 @@ mod tests {
             .send(Frame::new(FrameKind::End, 1, vec![]))
             .await
             .unwrap();
-        assert_eq!(server.receiver.recv().await.unwrap().kind, FrameKind::Data);
-        assert_eq!(server.receiver.recv().await.unwrap().kind, FrameKind::End);
+        assert_eq!(server.incoming.next().await.unwrap().kind, FrameKind::Data);
+        assert_eq!(server.incoming.next().await.unwrap().kind, FrameKind::End);
     }
 
     #[tokio::test]
@@ -464,7 +474,7 @@ mod tests {
             .send(Frame::new(FrameKind::Data, 1, payload.clone()))
             .await
             .unwrap();
-        assert_eq!(server.receiver.recv().await.unwrap().payload, payload);
+        assert_eq!(server.incoming.next().await.unwrap().payload, payload);
     }
 
     #[tokio::test]
