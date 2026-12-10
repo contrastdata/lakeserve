@@ -393,6 +393,9 @@ impl RemoteExecutionCodec {
             "spark_murmur3_hash" | "hash" => Ok(Arc::new(ScalarUDF::from(SparkMurmur3Hash::new()))),
             "spark_reverse" | "reverse" => Ok(Arc::new(ScalarUDF::from(SparkReverse::new()))),
             "spark_xxhash64" | "xxhash64" => Ok(Arc::new(ScalarUDF::from(SparkXxhash64::new()))),
+            lakeserve_execution::row_fetch::FileKey::NAME => Ok(Arc::new(ScalarUDF::from(
+                lakeserve_execution::row_fetch::FileKey::new(),
+            ))),
             "hll_sketch_estimate" => {
                 Ok(Arc::new(ScalarUDF::from(HllSketchEstimateFunction::new())))
             }
@@ -757,6 +760,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkVersion>()
             || node_inner.is::<SparkWidthBucket>()
             || node_inner.is::<SparkXxhash64>()
+            || node_inner.is::<lakeserve_execution::row_fetch::FileKey>()
             || node_inner.is::<SparkYearMonthInterval>()
             || node_inner.is::<YearMonthIntervalMonths>()
             || node_inner.is::<SparkToJson>()

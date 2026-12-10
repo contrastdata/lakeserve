@@ -23,7 +23,6 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{Distribution, LexOrdering, Partitioning, PhysicalExprRef};
-use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
@@ -32,6 +31,7 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use lakeserve_common_datafusion::input_file::is_volatile;
 pub(crate) use lakeserve_common_datafusion::scan::JoinPruned;
 use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
 use lakeserve_common_datafusion::statistics::decoded_size_estimate;
@@ -333,10 +333,12 @@ pub(super) fn fetched_top_n<'a>(
     ordering: &LexOrdering,
     fetch: usize,
 ) -> Option<&'a Arc<dyn ExecutionPlan>> {
-    let merge = plan
-        .downcast_ref::<RowFetchExec>()?
-        .input()
-        .downcast_ref::<SortPreservingMergeExec>()?;
+    // The fetches of the rows of each narrowed scan, stacked.
+    let mut below = plan.downcast_ref::<RowFetchExec>()?.input();
+    while let Some(fetch) = below.downcast_ref::<RowFetchExec>() {
+        below = fetch.input();
+    }
+    let merge = below.downcast_ref::<SortPreservingMergeExec>()?;
     (merge.fetch().is_some_and(|rows| fetch <= rows)
         && plan.properties().output_ordering() == Some(ordering))
     .then(|| merge.input())
@@ -879,6 +881,7 @@ mod tests {
             PartitionedFile::new("units.parquet", 300)
                 .with_range(start, end)
                 .with_extension(ParquetScanMetadata {
+                    dictionaries: None,
                     row_groups: vec![group(4, 10), group(104, 20)],
                     columns: vec![].into(),
                 })

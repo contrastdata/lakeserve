@@ -187,9 +187,9 @@ multiples of `n`.
   multiple of the page size.
 - `lakeserve.reuse.subplans` must be on. A window larger than
   `lakeserve.reuse.subplans_max_size` is computed again for each page.
-- A page whose offset plus rows is at most `lakeserve.optimizer.late_materialization_max_rows`,
-  such as a first page of 100 rows, uses late materialization and keeps no window. The next page
-  sorts and keeps it.
+- A first page of at most `lakeserve.optimizer.late_materialization_max_rows` rows whose scans
+  are worth reading late, such as a first page of 100 rows over wide rows, uses late
+  materialization and keeps no window. The next page sorts and keeps it.
 - Pages from one window never repeat or skip a row. Pages from two windows, or from a window
   recomputed after eviction, may repeat or skip rows that sort alike.
 - A write to a table changes its windows. The next page sorts again.

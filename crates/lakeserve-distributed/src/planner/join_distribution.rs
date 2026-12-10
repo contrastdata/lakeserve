@@ -28,7 +28,6 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::{Distribution, Partitioning, PhysicalExpr};
-use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, PhysicalOptimizerRule,
 };
@@ -40,6 +39,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
 };
+use lakeserve_common_datafusion::input_file::is_volatile;
 use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_execution::options::{DistributedOptions, LakeserveOptions};
@@ -313,7 +313,7 @@ fn selective_build_scan_rows(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usi
         expr.exists(|e| {
             Ok(e.is::<DynamicFilterPhysicalExpr>()
                 || e.is::<ScalarSubqueryExpr>()
-                || e.is_volatile_node())
+                || lakeserve_common_datafusion::input_file::is_volatile_node(e.as_ref()))
         })
     };
     plan.apply(|node| {

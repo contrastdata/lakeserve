@@ -146,6 +146,21 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   where a scan planned from its files would read them in more partitions, so that its fetches
   overlap its decoding as a planned scan's do. Such a scan used to read in one stream per core
   and keep the network link part idle on the first query of a table after a restart.
+- A top-N (`ORDER BY ... LIMIT`, up to 1000 rows by default) reads the columns it only returns
+  for the rows it keeps, through filters, projections, hash joins of any type and exchanges, and
+  for a page past an `OFFSET` only for the page's rows. Each Parquet scan under it reads the
+  columns the plan reads, with a row id in place of the others, and the rows' other columns are
+  read after the top-N by file and row index, on the workers that read the files where the
+  top-N runs on them. A scan is narrowed only where the sizes of its row groups, pages and
+  dictionaries show that it saves most of their bytes, and, for a top-N in the order of a column
+  that the files are clustered by, of the files its filter would leave. On TPC-H and TPC-DS SF100,
+  top-N queries over joins with wide columns took 0.3 to 0.5 times as long warm on a cluster of
+  four workers and in one process (`lineitem` joined with `orders`, top 100: 1.6 s instead of
+  3.6 s on the cluster, 0.44 s instead of 1.35 s in one process); the plans of the TPC-H and
+  TPC-DS suites, and of ClickBench but for the late materialization it already did, are
+  unchanged. `lakeserve.optimizer.late_materialization_max_rows` (now 1000, was 100) caps the
+  rows, and `lakeserve.optimizer.late_materialization_min_bytes` (16 MiB) the bytes a scan must
+  save.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
   their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
   `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only

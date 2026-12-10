@@ -333,6 +333,7 @@ mod tests {
             })
             .into();
         file.with_extension(ParquetScanMetadata {
+            dictionaries: None,
             row_groups,
             columns: vec!["k".to_string()].into(),
         })
