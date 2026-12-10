@@ -17,7 +17,9 @@ use datafusion::common::{
     ColumnStatistics, DataFusionError, Result, ScalarValue, Statistics, internal_err,
 };
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
+};
 use datafusion::datasource::source::{DataSource, OpenArgs};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
@@ -197,6 +199,8 @@ pub struct IcebergReadFilesExec {
     rows: Arc<FileRows>,
     /// What planning knows of the rows the read returns, by the snapshot's metadata.
     statistics: Arc<Statistics>,
+    /// The data files the listing may give, by the manifest list's counts, if it has them.
+    files_listed: Option<u64>,
     /// The execution under way, which the first partition to run starts.
     execution: Arc<Mutex<Option<Execution>>>,
     /// The read's own metrics: the files it was listed and those its filters ruled out.
@@ -210,6 +214,7 @@ impl IcebergReadFilesExec {
         config: FileScanConfig,
         rows: FileRows,
         statistics: Statistics,
+        files_listed: Option<u64>,
     ) -> Self {
         let properties = Self::properties_of(&config);
         Self {
@@ -217,6 +222,7 @@ impl IcebergReadFilesExec {
             config,
             rows: Arc::new(rows),
             statistics: Arc::new(statistics),
+            files_listed,
             execution: Arc::default(),
             metrics: ExecutionPlanMetricsSet::new(),
             properties,
@@ -226,6 +232,27 @@ impl IcebergReadFilesExec {
     /// The URL of the table whose files the plan reads.
     pub fn table_url(&self) -> &str {
         &self.rows.table_url
+    }
+
+    /// The scan of the files, with as many empty file groups as the read has streams.
+    pub fn file_scan_config(&self) -> &FileScanConfig {
+        &self.config
+    }
+
+    /// The data files the listing may give and their bytes, by the manifest list and the
+    /// snapshot's summary, if they count both.
+    pub fn listed_size(&self) -> Option<(u64, u64)> {
+        let bytes = *self.statistics.total_byte_size.get_value()?;
+        Some((self.files_listed?, u64::try_from(bytes).ok()?))
+    }
+
+    /// The read in `streams` streams. They take their files from one queue, so any number of
+    /// them reads the same files.
+    pub fn with_streams(&self, streams: usize) -> Self {
+        let config = FileScanConfigBuilder::from(self.config.clone())
+            .with_file_groups(vec![FileGroup::new(vec![]); streams.max(1)])
+            .build();
+        self.with_config(config)
     }
 
     fn properties_of(config: &FileScanConfig) -> Arc<PlanProperties> {
