@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,6 @@ use prost::Message;
 use tokio::runtime::Handle;
 
 use crate::peers::Peers;
-use crate::planner::RANGE_BYTES;
 
 /// The most ranges the directory keeps: past it, it forgets the older half (two generations, as
 /// [`crate::locality::ReadLocality`] keeps its readers).
@@ -61,6 +61,8 @@ struct Inner {
     own: String,
     peers: Arc<Peers>,
     directory: Mutex<Directory>,
+    /// The connection to an owner the next read goes over, of those kept for reads of blocks.
+    next_lane: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +142,7 @@ impl PeerBlocks {
                 own,
                 peers,
                 directory: Mutex::default(),
+                next_lane: AtomicUsize::new(0),
             }),
         }
     }
@@ -240,9 +243,10 @@ impl Inner {
             start: read.range.start,
             end: read.range.end,
         };
-        // Reads of the blocks of one range share a connection; those of others spread over the
-        // connections kept to the owner for reads of blocks.
-        let lane = (read.range.start / RANGE_BYTES) as usize;
+        // Reads take the connections kept to the owner in turn. An owner sends the bytes of the
+        // reads on one connection in order, so a burst of reads on one would queue each behind the
+        // bytes of all before it and be held to the bandwidth of one connection.
+        let lane = self.next_lane.fetch_add(1, Ordering::Relaxed);
         let mux = self.peers.connect_for_blocks(address, lane).await?;
         let mut stream = mux.open();
         mux.send(Frame::new(
