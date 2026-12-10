@@ -1,0 +1,15 @@
+SortPreservingMergeExec: [#0@1 DESC NULLS LAST, #1@0 DESC NULLS LAST]
+  ProjectionExec: expr=[#2@0 as #1, count(Int64(1))@1 as #0]
+    SortExec: expr=[count(Int64(1))@1 DESC NULLS LAST, #2@0 DESC NULLS LAST], preserve_partitioning=[true]
+      AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
+        RepartitionExec: partitioning=Hash([#2@0], 64), input_partitions=64
+          AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
+            ProjectionExec: expr=[CASE WHEN __eager_final_0@1 IS NOT NULL THEN __eager_final_0@1 ELSE 0 END as #2]
+              AggregateExec: mode=SinglePartitioned, gby=[#3@0 as #3], aggr=[sum(__eager_partial_0) as __eager_final_0]
+                HashJoinExec: mode=Partitioned, join_type=Right, on=[(#4@0, #3@0)], projection=[#3@2, __eager_partial_0@1]
+                  AggregateExec: mode=FinalPartitioned, gby=[#4@0 as #4], aggr=[count(orders.#5) as __eager_partial_0]
+                    RepartitionExec: partitioning=Hash([#4@0], 64), input_partitions=64
+                      AggregateExec: mode=Partial, gby=[#4@1 as #4], aggr=[count(orders.#5) as __eager_partial_0]
+                        DataSourceExec: projection=[o_orderkey@0 as #5, o_custkey@1 as #4], file_type=parquet, predicate=o_comment@8 NOT LIKE %special%requests%
+                  RepartitionExec: partitioning=Hash([#3@0], 64), input_partitions=32
+                    DataSourceExec: projection=[c_custkey@0 as #3], file_type=parquet

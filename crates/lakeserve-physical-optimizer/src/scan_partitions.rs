@@ -26,6 +26,7 @@ use lakeserve_common_datafusion::scan::{
     ParquetScanMetadata, RowGroupStatistics, StatisticsForBounds, read_columns,
 };
 
+use crate::join_shape::{CollectThresholds, InputSize};
 use crate::statistics::{SessionStatistics, session_statistics};
 
 /// Correct automatic parallelism using Parquet's actual units of scan work.
@@ -316,8 +317,7 @@ fn probes_with_scan(plan: &Arc<dyn ExecutionPlan>, partitions: usize) -> bool {
 }
 
 /// Whether the build side of `join` is estimated past the session's thresholds for collecting a
-/// build, by its bytes where the estimate holds them and else by its rows, as join selection
-/// tells them.
+/// build, as join selection tells them (see [`InputSize::below`]).
 fn past_collect_thresholds(
     join: &HashJoinExec,
     statistics: &SessionStatistics<'_>,
@@ -326,15 +326,9 @@ fn past_collect_thresholds(
     let Ok(build) = statistics.compute(join.left().as_ref()) else {
         return false;
     };
-    let optimizer = &config.optimizer;
-    match (
-        build.total_byte_size.get_value(),
-        build.num_rows.get_value(),
-    ) {
-        (Some(&bytes), _) if bytes != 0 => bytes > optimizer.hash_join_single_partition_threshold,
-        (_, Some(&rows)) => rows > optimizer.hash_join_single_partition_threshold_rows,
-        _ => false,
-    }
+    let size = InputSize::of(join.left().as_ref(), &build);
+    (size.rows.is_some() || size.bytes.is_some())
+        && !size.below(&CollectThresholds::of(&config.optimizer))
 }
 
 /// Whether the build side of `join` is estimated to hold at least [`EXCHANGED_BUILD_ROWS`] rows.

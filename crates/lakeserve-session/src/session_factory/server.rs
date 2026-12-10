@@ -276,15 +276,12 @@ impl ServerSessionFactory {
             .with_runtime_env(runtime)
             .with_analyzer_rules(default_analyzer_rules())
             .with_optimizer_rules(optimizer_rules)
-            .with_physical_optimizer_rules(get_physical_optimizers(PhysicalOptimizerOptions {
-                enable_join_reorder: self.config.optimizer.enable_join_reorder,
-                before_filter_pushdown: self.physical_optimizer_rules.clone(),
-                before_requirements: std::iter::once(Arc::new(DistinctMetadataRows) as _)
-                    .chain(self.partitioning_rules.iter().cloned())
-                    .collect(),
-                history: self.cardinality_history.clone(),
-                ..Default::default()
-            }))
+            .with_physical_optimizer_rules(get_physical_optimizers(physical_optimizer_options(
+                &self.config,
+                self.physical_optimizer_rules.clone(),
+                &self.partitioning_rules,
+                self.cardinality_history.clone(),
+            )))
             .with_statistics_registry(registry)
             .with_query_planner(new_query_planner());
         let builder = self.mutator.mutate_state(builder, info)?;
@@ -302,9 +299,33 @@ impl ServerSessionFactory {
     }
 }
 
+/// The physical optimizer options of the sessions of a server of `config`: its join reorder, the
+/// rules that run before the last filter pushdown, and `partitioning_rules` after the rule that
+/// answers distinct values from metadata, where joins have their modes. The join reorder takes
+/// the server's `history` if it is asked to.
+pub(crate) fn physical_optimizer_options(
+    config: &AppConfig,
+    before_filter_pushdown: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+    partitioning_rules: &[Arc<dyn PhysicalOptimizerRule + Send + Sync>],
+    history: Option<Arc<CardinalityHistory>>,
+) -> PhysicalOptimizerOptions {
+    PhysicalOptimizerOptions {
+        enable_join_reorder: config.optimizer.enable_join_reorder,
+        before_filter_pushdown,
+        before_requirements: std::iter::once(Arc::new(DistinctMetadataRows) as _)
+            .chain(partitioning_rules.iter().cloned())
+            .collect(),
+        history,
+        ..Default::default()
+    }
+}
+
 /// The options every session of the server starts with: `options`, with the execution, Parquet
 /// and optimizer settings of `config` and then its session settings.
-fn session_options(config: &AppConfig, mut options: ConfigOptions) -> Result<ConfigOptions> {
+pub(crate) fn session_options(
+    config: &AppConfig,
+    mut options: ConfigOptions,
+) -> Result<ConfigOptions> {
     // We do not use the DataFusion catalog and schema since we manage catalogs ourselves.
     options.catalog.create_default_catalog_and_schema = false;
     options.catalog.information_schema = false;

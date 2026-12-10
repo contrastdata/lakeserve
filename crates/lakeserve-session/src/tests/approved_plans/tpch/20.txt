@@ -1,0 +1,22 @@
+ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as #1]
+  SortPreservingMergeExec: [#0@0 ASC]
+    SortExec: expr=[#0@0 ASC], preserve_partitioning=[true]
+      ProjectionExec: expr=[#2@0 as #0, #3@1 as #1]
+        HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#4@0, #5@0)], projection=[#2@1, #3@2], key_summaries=off
+          CoalescePartitionsExec
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#6@0, #7@3)], projection=[#4@1, #2@2, #3@3], key_summaries=off
+              DataSourceExec: projection=[n_nationkey@0 as #6], file_type=parquet, predicate=n_name@1 = CANADA, pruning_predicate=n_name_null_count@2 != row_count@3 AND n_name_min@0 <= CANADA AND CANADA <= n_name_max@1, required_guarantees=[n_name in (CANADA)]
+              DataSourceExec: projection=[s_suppkey@0 as #4, s_name@1 as #2, s_address@2 as #3, s_nationkey@3 as #7], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+          ProjectionExec: expr=[#8@0 as #5]
+            HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#9@0, #10@1), (#8@1, #11@2)], filter=CAST(#12@0 AS Decimal128(27, 3)) > #13@1, projection=[#8@1], key_summaries=off
+              RepartitionExec: partitioning=Hash([#9@0, #8@1], 64), input_partitions=64
+                HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#14@0, #9@0)], key_summary_min_gaps=[49550]
+                  RepartitionExec: partitioning=Hash([#14@0], 64), input_partitions=25
+                    DataSourceExec: projection=[p_partkey@0 as #14], file_type=parquet, predicate=p_name@1 LIKE forest%, pruning_predicate=p_name_null_count@2 != row_count@3 AND p_name_min@0 <= foresu AND forest <= p_name_max@1, required_guarantees=[]
+                  RepartitionExec: partitioning=Hash([#9@0], 64), input_partitions=64
+                    DataSourceExec: projection=[ps_partkey@0 as #9, ps_suppkey@1 as #8, ps_availqty@2 as #12], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              ProjectionExec: expr=[0.5 * sum(lineitem.#15)@2 as #13, #10@0 as #10, #11@1 as #11]
+                AggregateExec: mode=FinalPartitioned, gby=[#10@0 as #10, #11@1 as #11], aggr=[sum(#15) as sum(lineitem.#15)]
+                  RepartitionExec: partitioning=Hash([#10@0, #11@1], 64), input_partitions=64
+                    AggregateExec: mode=Partial, gby=[#10@0 as #10, #11@1 as #11], aggr=[sum(#15) as sum(lineitem.#15)]
+                      DataSourceExec: projection=[l_partkey@1 as #10, l_suppkey@2 as #11, l_quantity@4 as #15], file_type=parquet, predicate=l_shipdate@10 >= 1994-01-01 AND l_shipdate@10 < 1995-01-01 AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=l_shipdate_null_count@1 != row_count@2 AND l_shipdate_max@0 >= 1994-01-01 AND l_shipdate_null_count@1 != row_count@2 AND l_shipdate_min@3 < 1995-01-01, required_guarantees=[]

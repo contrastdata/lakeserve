@@ -1,0 +1,10 @@
+ProjectionExec: expr=[#0@1 as #1, #2@2 as #3, spark_decimal_arithmetic(spark_decimal_divide(spark_numeric_cast(#0@1, NULL, "DECIMAL(17,2)", "DECIMAL(15,4)", fail), CASE WHEN __common_expr_1@0 = 0.0000 THEN CAST(raise_error(Division by zero) AS Decimal128(15, 4)) ELSE __common_expr_1@0 END), 100) as #4]
+  ProjectionExec: expr=[spark_numeric_cast(#2@1, NULL, "DECIMAL(17,2)", "DECIMAL(15,4)", fail) as __common_expr_1, #0@0 as #0, #2@1 as #2]
+    GlobalLimitExec: skip=0, fetch=100
+      CrossJoinExec
+        ProjectionExec: expr=[sum(store_sales.#5)@0 as #0]
+          AggregateExec: mode=Single, gby=[], aggr=[sum(store_sales.#5)]
+            EmptyExec
+        ProjectionExec: expr=[sum(store_sales.#6)@0 as #2]
+          AggregateExec: mode=Single, gby=[], aggr=[sum(store_sales.#6)]
+            EmptyExec

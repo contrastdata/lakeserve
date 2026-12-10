@@ -209,39 +209,38 @@ fn emitted_pair_set(
         .collect()
 }
 
-fn assert_strict_left_deep(plan: &Arc<DPPlan>, dp_table: &JoinSetMap<Arc<DPPlan>>) {
-    match &plan.plan_type {
-        PlanType::Leaf { .. } => {}
-        PlanType::Join {
-            left_set,
-            right_set,
-            ..
-        } => {
-            assert_eq!(
-                right_set.cardinality(),
-                1,
-                "each greedy step should add exactly one base relation"
-            );
-            let right_plan = dp_table.get(right_set).unwrap();
-            assert!(
-                matches!(right_plan.plan_type, PlanType::Leaf { .. }),
-                "right side must be a leaf in strict left-deep plan"
-            );
-
-            let left_plan = dp_table.get(left_set).unwrap();
-            assert_strict_left_deep(left_plan, dp_table);
-        }
+/// Asserts that `plan` is linear: each join adds one base relation, as the build or the probe
+/// side of the plan of the relations before it. Returns the relations of its first join.
+fn assert_linear(plan: &Arc<DPPlan>, dp_table: &JoinSetMap<Arc<DPPlan>>) -> JoinSet {
+    let PlanType::Join {
+        left_set,
+        right_set,
+        ..
+    } = &plan.plan_type
+    else {
+        return plan.join_set;
+    };
+    let (added, before) = if right_set.cardinality() == 1 {
+        (right_set, left_set)
+    } else {
+        (left_set, right_set)
+    };
+    assert_eq!(
+        added.cardinality(),
+        1,
+        "each greedy step should add exactly one base relation"
+    );
+    assert!(
+        matches!(
+            dp_table.get(added).unwrap().plan_type,
+            PlanType::Leaf { .. }
+        ),
+        "the added side must be a leaf in a linear plan"
+    );
+    if before.cardinality() == 1 {
+        return plan.join_set;
     }
-}
-
-fn leftmost_relation_id(plan: &Arc<DPPlan>, dp_table: &JoinSetMap<Arc<DPPlan>>) -> usize {
-    match &plan.plan_type {
-        PlanType::Leaf { relation_id } => *relation_id,
-        PlanType::Join { left_set, .. } => {
-            let left_plan = dp_table.get(left_set).unwrap();
-            leftmost_relation_id(left_plan, dp_table)
-        }
-    }
+    assert_linear(dp_table.get(before).unwrap(), dp_table)
 }
 
 #[test]
@@ -436,25 +435,27 @@ fn a_twin_finds_the_join_order_it_would_find_alone() -> Result<()> {
 }
 
 #[test]
-fn test_solve_greedy_generates_strict_left_deep_plan() -> Result<()> {
+fn test_solve_greedy_generates_linear_plan() -> Result<()> {
     let graph = create_star_graph(&[1_000_000.0, 4_000.0, 3_000.0, 2_000.0, 1_500.0], 0)?;
     let mut enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
 
     let plan = enumerator.solve_greedy()?;
     assert_eq!(plan.join_set.cardinality(), 5);
-    assert_strict_left_deep(&plan, &enumerator.dp_table);
+    assert_linear(&plan, &enumerator.dp_table);
 
     Ok(())
 }
 
 #[test]
 fn test_solve_greedy_starts_from_largest_relation() -> Result<()> {
-    let graph = create_star_graph(&[1_000.0, 2_000.0, 50_000.0, 3_000.0], 2)?;
+    // The largest relation is a spoke of the star: starting from it, the first join is the one
+    // of it and the hub, which no other start leads to.
+    let graph = create_star_graph(&[1_000.0, 2_000.0, 50_000.0, 3_000.0], 0)?;
     let mut enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
 
     let plan = enumerator.solve_greedy()?;
-    let start_relation = leftmost_relation_id(&plan, &enumerator.dp_table);
-    assert_eq!(start_relation, 2);
+    let first = assert_linear(&plan, &enumerator.dp_table);
+    assert_eq!(first, JoinSet::from_iter([0, 2])?, "{first:?}");
 
     Ok(())
 }

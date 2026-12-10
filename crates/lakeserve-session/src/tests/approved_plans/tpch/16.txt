@@ -1,0 +1,18 @@
+ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as #1, #2@2 as #2, #3@3 as #3]
+  SortPreservingMergeExec: [#3@3 DESC NULLS LAST, #0@0 ASC, #1@1 ASC, #2@2 ASC]
+    ProjectionExec: expr=[#4@0 as #0, #5@1 as #1, #6@2 as #2, count(alias1)@3 as #3]
+      SortExec: expr=[count(alias1)@3 DESC NULLS LAST, #4@0 ASC, #5@1 ASC, #6@2 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#4@0 as #4, #5@1 as #5, #6@2 as #6], aggr=[count(alias1)]
+          RepartitionExec: partitioning=Hash([#4@0, #5@1, #6@2], 64), input_partitions=64
+            AggregateExec: mode=Partial, gby=[#4@0 as #4, #5@1 as #5, #6@2 as #6], aggr=[count(alias1)]
+              AggregateExec: mode=FinalPartitioned, gby=[#4@0 as #4, #5@1 as #5, #6@2 as #6, alias1@3 as alias1], aggr=[]
+                RepartitionExec: partitioning=Hash([#4@0, #5@1, #6@2, alias1@3], 64), input_partitions=64
+                  AggregateExec: mode=Partial, gby=[#4@1 as #4, #5@2 as #5, #6@3 as #6, #7@0 as alias1], aggr=[]
+                    HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(#8@0, #7@0)], null_aware
+                      CoalescePartitionsExec
+                        DataSourceExec: projection=[s_suppkey@0 as #8], file_type=parquet, predicate=s_comment@6 LIKE %Customer%Complaints%
+                      HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#9@0, #10@0)], projection=[#7@5, #4@1, #5@2, #6@3], key_summary_min_gaps=[49550]
+                        RepartitionExec: partitioning=Hash([#9@0], 64), input_partitions=25
+                          DataSourceExec: projection=[p_partkey@0 as #9, p_brand@3 as #4, p_type@4 as #5, p_size@5 as #6], file_type=parquet, predicate=p_size@5 IN (SET) ([49, 14, 23, 45, 19, 3, 36, 9]) AND p_brand@3 != Brand#11 AND p_type@4 NOT LIKE MEDIUM POLISHED%, pruning_predicate=(p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 49 AND 49 <= p_size_max@1 OR p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 14 AND 14 <= p_size_max@1 OR p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 23 AND 23 <= p_size_max@1 OR p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 45 AND 45 <= p_size_max@1 OR p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 19 AND 19 <= p_size_max@1 OR p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 3 AND 3 <= p_size_max@1 OR p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 36 AND 36 <= p_size_max@1 OR p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 9 AND 9 <= p_size_max@1) AND p_brand_null_count@6 != row_count@3 AND (p_brand_min@4 != Brand#11 OR Brand#11 != p_brand_max@5) AND p_type_null_count@9 != row_count@3 AND (p_type_min@7 NOT LIKE MEDIUM POLISHED% OR p_type_max@8 NOT LIKE MEDIUM POLISHED%), required_guarantees=[p_brand not in (Brand#11), p_size in (14, 19, 23, 3, 36, 45, 49, 9)]
+                        RepartitionExec: partitioning=Hash([#10@0], 64), input_partitions=64
+                          DataSourceExec: projection=[ps_partkey@0 as #10, ps_suppkey@1 as #7], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
