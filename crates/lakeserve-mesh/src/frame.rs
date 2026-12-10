@@ -119,6 +119,22 @@ impl Frame {
         M::decode(self.payload.clone())
             .map_err(|e| MeshError::Protocol(format!("invalid {:?} payload: {e}", self.kind)))
     }
+
+    /// The header that goes before the frame's payload on the wire.
+    pub(crate) fn header(&self) -> MeshResult<[u8; HEADER_LEN]> {
+        let length = self.payload.len();
+        if length > MAX_FRAME_PAYLOAD {
+            return Err(MeshError::Protocol(format!(
+                "frame payload of {length} bytes exceeds {MAX_FRAME_PAYLOAD}"
+            )));
+        }
+        let mut header = [0u8; HEADER_LEN];
+        header[..4].copy_from_slice(&(length as u32).to_le_bytes());
+        header[4] = self.kind as u8;
+        header[5] = self.flags;
+        header[8..].copy_from_slice(&self.stream.to_le_bytes());
+        Ok(header)
+    }
 }
 
 /// Encodes frames, and decodes those whose declared payload is at most `max_payload` bytes,
@@ -184,18 +200,9 @@ impl Encoder<Frame> for FrameCodec {
     type Error = MeshError;
 
     fn encode(&mut self, frame: Frame, dst: &mut BytesMut) -> MeshResult<()> {
-        let length = frame.payload.len();
-        if length > MAX_FRAME_PAYLOAD {
-            return Err(MeshError::Protocol(format!(
-                "frame payload of {length} bytes exceeds {MAX_FRAME_PAYLOAD}"
-            )));
-        }
-        dst.reserve(HEADER_LEN + length);
-        dst.put_u32_le(length as u32);
-        dst.put_u8(frame.kind as u8);
-        dst.put_u8(frame.flags);
-        dst.put_u16_le(0);
-        dst.put_u64_le(frame.stream);
+        let header = frame.header()?;
+        dst.reserve(HEADER_LEN + frame.payload.len());
+        dst.put_slice(&header);
         dst.put_slice(&frame.payload);
         Ok(())
     }
