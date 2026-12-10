@@ -34,9 +34,11 @@ These keep one decision in one place, so that a rule doesn't quietly undo what a
   the reorder's model leaves out, is listed in `RESHAPING_RULES` in
   `lakeserve-session/src/tests/server_plans.rs` with the reason.
 - **Estimates.** Read rows and distinct values through `session_statistics`, and improve an
-  estimate as a provider in `src/statistics/`, where every rule sees it. The join reorder still
-  estimates join sets with its own estimator, which shares the domain functions of
-  `statistics/join.rs`. A fix to one of the two estimators may belong in the other.
+  estimate as a provider in `src/statistics/`, where every rule sees it. The join reorder
+  estimates each join of two of its relations with the session's join estimate
+  (`equi_join_selectivity` in `statistics/join.rs`), so a better estimate of joins belongs there.
+  The reorder's own estimator only combines those estimates over its sets of relations, counting
+  one join for each pair that a class of equal keys holds.
 - **Placement.** Put a rule in `get_physical_optimizers` next to the rules it depends on, and
   say why in a comment if its place matters.
 

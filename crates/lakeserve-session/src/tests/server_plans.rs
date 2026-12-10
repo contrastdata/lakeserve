@@ -594,7 +594,7 @@ const DIVERGENCE: f64 = 10.0;
 /// apart. The reorder's estimator and the session's statistics are two estimators of joins; a
 /// change that widens the gap between them makes the reorder decide by numbers that no later rule
 /// sees, and one that narrows it lowers this count.
-const DIVERGENT_JOINS: usize = 15;
+const DIVERGENT_JOINS: usize = 0;
 
 /// The joins whose build side or mode a rule after the join reorder changes, of every statement of
 /// both suites, other than [`RESHAPING_RULES`]: the reorder costs each join in the shape it gives

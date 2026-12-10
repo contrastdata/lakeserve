@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -112,9 +113,9 @@ pub struct JoinEdge {
     // pub selectivity: f64,
     /// Parsed equi-join pairs from the join condition
     pub equi_pairs: Vec<(StableColumn, StableColumn)>,
-    /// What the edge keeps of the product of its relations' rows when it joins on one key of
-    /// relations one of which planning ran the filter of, by where the filter's rows lie.
-    pub sampled_selectivity: Option<f64>,
+    /// What the edge keeps of the product of its relations' rows by its equalities, as the
+    /// session's statistics estimate a join of the same keys, if they do.
+    pub session_selectivity: Option<f64>,
 }
 
 impl JoinEdge {
@@ -133,7 +134,7 @@ impl JoinEdge {
             join_type,
             null_equality: NullEquality::NullEqualsNothing,
             equi_pairs,
-            sampled_selectivity: None,
+            session_selectivity: None,
         }
     }
 }
@@ -144,6 +145,9 @@ pub struct QueryGraph {
     pub relations: Vec<RelationNode>,
     /// Original edges vector for backward compatibility and edge access by index
     pub edges: Vec<JoinEdge>,
+    /// The distinct values each key of an equality can hold, as the session's statistics count
+    /// them for a join (see `crate::statistics::key_domain`), where they do.
+    pub key_domains: HashMap<StableColumn, f64>,
     /// Cache for neighbor lookups before applying the caller's forbidden set.
     neighbor_cache: JoinSetMap<Vec<JoinSet>>,
 }

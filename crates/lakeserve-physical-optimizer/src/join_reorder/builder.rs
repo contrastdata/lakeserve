@@ -22,7 +22,7 @@ use log::trace;
 use crate::join_reorder::JoinReorderOptions;
 use crate::join_reorder::graph::{JoinEdge, QueryGraph, RelationNode, StableColumn};
 use crate::join_reorder::join_set::JoinSet;
-use crate::statistics::sampled_join_selectivity;
+use crate::statistics::{equi_join_selectivity, key_domain};
 
 type PhysicalExprRef = Arc<dyn PhysicalExpr>;
 type EquiPair = (StableColumn, StableColumn);
@@ -115,7 +115,7 @@ impl GraphBuilder {
 
         if let Ok(original_column_map) = result {
             self.add_implied_edges()?;
-            self.add_sampled_selectivities()?;
+            self.add_session_selectivities()?;
             // Reordering needs at least 2 relations.
             if self.graph.relation_count() >= 2 {
                 Ok(Some((self.graph.clone(), original_column_map)))
@@ -196,42 +196,53 @@ impl GraphBuilder {
         Ok(())
     }
 
-    /// Estimates each inner edge on one key between two relations, one of which planning ran
-    /// the filter of, as the statistics registry estimates such joins (see
-    /// [`sampled_join_selectivity`]): the domain of its key's class spreads the filter's rows
-    /// over the whole table, wherever they lie.
-    fn add_sampled_selectivities(&mut self) -> Result<()> {
+    /// Estimates each inner edge as the session's statistics estimate a join of the same keys of
+    /// its relations (see [`equi_join_selectivity`]), and the domain of each of its keys, so that
+    /// the reorder plans with the estimates that every later rule reads. The reorder still counts
+    /// one join of each pair of relations that a class of equal keys holds (see
+    /// `CardinalityEstimator::set_cardinality`).
+    fn add_session_selectivities(&mut self) -> Result<()> {
         let Some(registry) = &self.statistics_registry else {
             return Ok(());
         };
-        let mut sampled = Vec::with_capacity(self.graph.edges.len());
+        let plan = |column: &StableColumn| {
+            self.graph
+                .get_relation(column.relation_id)
+                .map(|relation| (&relation.plan, column.column_index))
+        };
+        let mut selectivities = Vec::with_capacity(self.graph.edges.len());
+        let mut domains = HashMap::new();
         for edge in &self.graph.edges {
-            let selectivity = match edge.equi_pairs.as_slice() {
-                [(left, right)]
-                    if edge.join_type == JoinType::Inner
-                        && edge.null_equality == NullEquality::NullEqualsNothing =>
-                {
-                    match (
-                        self.graph.get_relation(left.relation_id),
-                        self.graph.get_relation(right.relation_id),
-                    ) {
-                        (Some(l), Some(r)) => sampled_join_selectivity(
-                            registry,
-                            &l.plan,
-                            left.column_index,
-                            &r.plan,
-                            right.column_index,
-                        )?,
-                        _ => None,
-                    }
+            if edge.join_type != JoinType::Inner
+                || edge.null_equality != NullEquality::NullEqualsNothing
+            {
+                selectivities.push(None);
+                continue;
+            }
+            let keys = edge
+                .equi_pairs
+                .iter()
+                .map(|(left, right)| Some((plan(left)?, plan(right)?)))
+                .collect::<Option<Vec<_>>>();
+            selectivities.push(match keys {
+                Some(keys) => equi_join_selectivity(registry, &keys)?,
+                None => None,
+            });
+            for column in edge.equi_pairs.iter().flat_map(|(l, r)| [l, r]) {
+                if domains.contains_key(column) {
+                    continue;
                 }
-                _ => None,
-            };
-            sampled.push(selectivity);
+                if let Some(key) = plan(column)
+                    && let Some(domain) = key_domain(registry, key)?
+                {
+                    domains.insert(column.clone(), domain as f64);
+                }
+            }
         }
-        for (edge, selectivity) in self.graph.edges.iter_mut().zip(sampled) {
-            edge.sampled_selectivity = selectivity;
+        for (edge, selectivity) in self.graph.edges.iter_mut().zip(selectivities) {
+            edge.session_selectivity = selectivity;
         }
+        self.graph.key_domains = domains;
         Ok(())
     }
 

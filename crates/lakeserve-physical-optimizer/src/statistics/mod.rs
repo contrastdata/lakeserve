@@ -21,7 +21,7 @@ pub use self::filter::{
 };
 pub use self::history::HistoryStatisticsProvider;
 pub use self::join::EquiJoinStatisticsProvider;
-pub(crate) use self::join::{composite_domain, sampled_join_selectivity, table_distinct};
+pub(crate) use self::join::{composite_domain, equi_join_selectivity, key_domain, table_distinct};
 pub use self::sample::SampledFilterStatisticsProvider;
 pub use self::subquery::EstimateScalarSubqueries;
 
