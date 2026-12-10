@@ -58,8 +58,8 @@ rely on it across releases.
 | Work in progress | Being built. Requests that use it are rejected with an error saying so. |
 | Not implemented | Accepted for compatibility with Spark or Iceberg and ignored, or recognised and rejected. Where an item is ignored, its page says so, since an ignored option can change a result. |
 
-Lakeserve is preview software. Until 1.0, configuration and on-disk state may change between
-releases, even for Stable items. The release notes describe each change.
+Until 1.0, configuration and on-disk state may change between releases, even for Stable
+items. The release notes describe each change.
 
 ## Versions
 

@@ -226,13 +226,14 @@ impl IcebergScan {
     /// whose columns are `schema`'s: the rows of the manifests whose partition summaries the
     /// filters may match, by the manifest list, their bytes in the snapshot's share, and the
     /// distinct values of the columns that the table's statistics files count, at most the rows;
-    /// with how many such manifests there are, without which the read is empty.
+    /// with how many such manifests there are, without which the read is empty, and the data
+    /// files they list, if the manifest list counts them.
     async fn listed_statistics(
         &self,
         session: &dyn Session,
         filters: &[Expr],
         schema: &ArrowSchema,
-    ) -> Result<(Statistics, usize)> {
+    ) -> Result<(Statistics, usize, Option<u64>)> {
         let table = self.table_statistics();
         let summary = self
             .snapshot
@@ -251,6 +252,7 @@ impl IcebergScan {
         let predicate =
             (!filters.is_empty()).then(|| Predicate::conjunction(&self.schema, filters));
         let (mut listed, mut kept, mut candidates) = (0u64, 0u64, 0usize);
+        let mut files_listed = Some(0u64);
         for manifest in files.data_manifests().iter() {
             let rows = super::planning::manifest_rows(&manifest.entry);
             listed = listed.saturating_add(rows);
@@ -269,6 +271,9 @@ impl IcebergScan {
             if may_match {
                 kept = kept.saturating_add(rows);
                 candidates += 1;
+                files_listed = files_listed
+                    .zip(super::planning::manifest_files(&manifest.entry))
+                    .map(|(files, more)| files.saturating_add(more));
             }
         }
         // A manifest list without counts says nothing of the rows: the summary's stand.
@@ -314,7 +319,7 @@ impl IcebergScan {
             }),
             column_statistics,
         };
-        Ok((statistics, candidates))
+        Ok((statistics, candidates, files_listed))
     }
 
     /// The scan of the snapshot's files that `filters` may match, read as they are listed.
@@ -466,7 +471,7 @@ impl IcebergScan {
             scan_table: self.scan_table(),
             limited: limit.is_some(),
         };
-        let (statistics, candidates) = self
+        let (statistics, candidates, files_listed) = self
             .listed_statistics(session, filters, config.projected_schema()?.as_ref())
             .await?;
         if candidates == 0 {
@@ -475,8 +480,13 @@ impl IcebergScan {
                 self.projected_arrow_schema(projection)?,
             )));
         }
-        let mut plan: Arc<dyn ExecutionPlan> =
-            Arc::new(IcebergReadFilesExec::new(listing, config, rows, statistics));
+        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(IcebergReadFilesExec::new(
+            listing,
+            config,
+            rows,
+            statistics,
+            files_listed,
+        ));
         if let Some(predicate) = conjunction(pushdown_filters.to_vec()) {
             let schema = plan.schema().to_dfschema()?;
             let predicate = simplify_expr(session, &schema, predicate)?;
