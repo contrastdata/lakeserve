@@ -7,6 +7,20 @@
     may require a larger stack size to avoid stack overflow during query planning.
   experimental: false
 
+- key: runtime.latency_slice_us
+  type: number
+  default: "100"
+  description: |
+    The time slice, in microseconds, that the threads which move data between nodes and the
+    block cache ask the Linux scheduler for: the worker threads of the mesh's and the I/O
+    runtimes and of those that serve other workers' reads of the block cache, not their
+    blocking threads. Under EEVDF
+    (Linux 6.12 and later) a thread that wakes with a shorter slice than the running one's
+    takes the CPU at once, where it would otherwise wait up to the running thread's slice
+    (about 3 ms), or the next scheduler tick. A read from a peer's cache wakes such threads
+    several times, on both nodes. `0` keeps the kernel's default.
+  experimental: true
+
 - key: runtime.read_http_urls
   type: boolean
   default: "false"

@@ -38,7 +38,7 @@ pub(crate) fn run(mut config: Config, memory: u64, args: WorkerArgs) -> Result<(
     } = config;
     admission.install_cpu_slots(std::thread::available_parallelism().map_or(1, |n| n.get()));
     let app = Arc::new(app);
-    let runtimes = Runtimes::try_new(&app, mesh.threads)?;
+    let runtimes = Runtimes::try_new(&app, mesh.threads, true)?;
     // Telemetry starts on the runtime and shuts down outside it, as shutting down blocks on it.
     let _telemetry = runtimes.block_on(async { TelemetryGuard::try_new(&app) })?;
     runtimes.block_on(async {
@@ -51,6 +51,9 @@ pub(crate) fn run(mut config: Config, memory: u64, args: WorkerArgs) -> Result<(
             args.metrics_address,
             None,
         )?;
+        if let Some(serving) = runtimes.serving() {
+            node.block_cache.serve_peers_on(serving.clone());
+        }
         let session = worker_session(&app, runtimes.handle(), &node)?;
         let options = WorkerOptions {
             id: args.id.unwrap_or_else(host_name),

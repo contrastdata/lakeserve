@@ -23,8 +23,8 @@ pub struct StreamReceiver {
     /// Whether the consumer said how much it takes ([`StreamReceiver::expect`]): its window then
     /// grows no further.
     expected: bool,
-    /// The frames of a message so far, while it continues.
-    pending: Option<BytesMut>,
+    /// The frames of a message so far, while it continues; joined, in one copy, once it ends.
+    pending: Option<Vec<Bytes>>,
     finished: bool,
 }
 
@@ -122,14 +122,14 @@ impl StreamReceiver {
                     }
                     if frame.flags & FLAG_MORE != 0 {
                         self.pending
-                            .get_or_insert_with(BytesMut::new)
-                            .extend_from_slice(&frame.payload);
+                            .get_or_insert_with(Vec::new)
+                            .push(frame.payload);
                         continue;
                     }
                     return Some(Ok(match self.pending.take() {
-                        Some(mut message) => {
-                            message.extend_from_slice(&frame.payload);
-                            message.freeze()
+                        Some(mut parts) => {
+                            parts.push(frame.payload);
+                            join(&parts)
                         }
                         None => frame.payload,
                     }));
@@ -200,4 +200,13 @@ impl Drop for StreamReceiver {
                 .send_detached(Frame::new(FrameKind::Cancel, self.id, Bytes::new()));
         }
     }
+}
+
+/// `parts` in one buffer, copied once.
+fn join(parts: &[Bytes]) -> Bytes {
+    let mut message = BytesMut::with_capacity(parts.iter().map(Bytes::len).sum());
+    for part in parts {
+        message.extend_from_slice(part);
+    }
+    message.freeze()
 }

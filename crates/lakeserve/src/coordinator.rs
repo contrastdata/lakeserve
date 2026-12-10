@@ -223,7 +223,7 @@ pub(crate) fn run_engine(
         ..
     } = config;
     let app = Arc::new(app);
-    let runtimes = Runtimes::try_new(&app, mesh_config.threads)?;
+    let runtimes = Runtimes::try_new(&app, mesh_config.threads, false)?;
     // Telemetry starts on the runtime and shuts down outside it, as shutting down blocks on it.
     let _telemetry = runtimes.block_on(async { TelemetryGuard::try_new(&app) })?;
     runtimes.block_on(async {

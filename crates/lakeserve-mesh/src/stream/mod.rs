@@ -20,7 +20,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::connection::{Connection, QUEUE_FRAMES, Sender};
+use crate::connection::{Connection, Incoming, QUEUE_FRAMES, Sender};
 use crate::error::{MeshError, MeshResult};
 use crate::frame::{Frame, FrameKind};
 
@@ -41,7 +41,7 @@ pub struct ControlFrame {
     pub stream: Option<StreamSender>,
 }
 
-struct Incoming {
+struct IncomingStream {
     frames: mpsc::UnboundedSender<MeshResult<Frame>>,
     /// Bytes the peer may still send on the stream.
     allowance: Arc<AtomicI64>,
@@ -63,7 +63,7 @@ impl Outgoing {
 #[derive(Default)]
 struct Streams {
     closed: bool,
-    incoming: HashMap<u64, Incoming>,
+    incoming: HashMap<u64, IncomingStream>,
     outgoing: HashMap<u64, Outgoing>,
 }
 
@@ -187,10 +187,21 @@ impl Mux {
     /// Takes over a connection: data frames go to their streams, other frames to the returned
     /// receiver. The connection closes when the peer closes it or on [`Mux::close`].
     pub fn new(connection: Connection) -> (Self, mpsc::Receiver<ControlFrame>) {
+        Self::with_inline(connection, Some)
+    }
+
+    /// As [`Mux::new`], but `inline` first sees each frame bound for the receiver, in the task
+    /// that reads the connection, and passes on those it returns: a frame it takes reaches it
+    /// without waiting for another task to run. It must never wait, as the connection's every
+    /// stream waits for it.
+    pub fn with_inline(
+        connection: Connection,
+        inline: impl Fn(ControlFrame) -> Option<ControlFrame> + Send + 'static,
+    ) -> (Self, mpsc::Receiver<ControlFrame>) {
         let Connection {
             peer,
             sender,
-            receiver,
+            incoming,
             runtime,
         } = connection;
         let inner = Arc::new(Inner {
@@ -202,7 +213,7 @@ impl Mux {
             budget: AtomicU64::new(CONNECTION_BUDGET),
         });
         let (control, control_rx) = mpsc::channel(QUEUE_FRAMES);
-        runtime.spawn(route(Arc::clone(&inner), receiver, control));
+        runtime.spawn(route(Arc::clone(&inner), incoming, control, inline));
         (Self { inner }, control_rx)
     }
 
@@ -220,7 +231,7 @@ impl Mux {
         if streams.closed {
             let _ = frames.send(Err(MeshError::Closed));
         } else {
-            let incoming = Incoming {
+            let incoming = IncomingStream {
                 frames,
                 allowance: Arc::clone(&allowance),
             };
@@ -244,14 +255,15 @@ impl Mux {
     }
 }
 
-/// Routes a connection's incoming frames: data to its stream, credits and cancellations to the
-/// producers, and the rest to the layer above.
+/// Reads and routes a connection's incoming frames: data to its stream, credits and cancellations
+/// to the producers, and the rest through `inline` to the layer above.
 async fn route(
     inner: Arc<Inner>,
-    mut frames: mpsc::Receiver<Frame>,
+    mut frames: Incoming,
     control: mpsc::Sender<ControlFrame>,
+    inline: impl Fn(ControlFrame) -> Option<ControlFrame>,
 ) {
-    while let Some(frame) = frames.recv().await {
+    while let Some(frame) = frames.next().await {
         match frame.kind {
             FrameKind::Data | FrameKind::End | FrameKind::Error if frame.stream != 0 => {
                 inner.deliver(frame)
@@ -262,7 +274,9 @@ async fn route(
                 let stream = (kind.opens_stream() && frame.stream != 0)
                     .then(|| StreamSender::register(&inner, frame.stream));
                 // A consumer that is gone drops the frame, and with it the stream.
-                let _ = control.send(ControlFrame { frame, stream }).await;
+                if let Some(frame) = inline(ControlFrame { frame, stream }) {
+                    let _ = control.send(frame).await;
+                }
             }
         }
     }
@@ -318,6 +332,35 @@ mod tests {
         let request = producer.recv().await.unwrap();
         assert_eq!(request.frame.kind, FrameKind::StartTask);
         (receiver, request.stream.unwrap())
+    }
+
+    #[tokio::test]
+    async fn frames_taken_inline_skip_the_receiver_and_their_streams_still_work() {
+        let (client, server) = connections().await;
+        let (consumer, _) = Mux::new(client);
+        let (taken, mut senders) = mpsc::unbounded_channel();
+        let (_producer, mut control) =
+            Mux::with_inline(server, move |frame: ControlFrame| match frame.frame.kind {
+                FrameKind::BlockRead => {
+                    let _ = taken.send(frame.stream);
+                    None
+                }
+                _ => Some(frame),
+            });
+        let mut read = consumer.open();
+        let request = Frame::new(FrameKind::BlockRead, read.id(), Bytes::new());
+        consumer.send(request).await.unwrap();
+        let task = consumer.open();
+        let request = Frame::new(FrameKind::StartTask, task.id(), Bytes::new());
+        consumer.send(request).await.unwrap();
+        // Only the frame not taken reaches the receiver.
+        let passed = control.recv().await.unwrap();
+        assert_eq!(passed.frame.kind, FrameKind::StartTask);
+        let mut sender = senders.recv().await.unwrap().unwrap();
+        sender.send(Bytes::from_static(b"block")).await.unwrap();
+        sender.finish().await.unwrap();
+        assert_eq!(read.next().await.unwrap().unwrap(), &b"block"[..]);
+        assert!(read.next().await.is_none());
     }
 
     #[tokio::test]
