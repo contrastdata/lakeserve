@@ -2606,7 +2606,9 @@ async fn a_page_read_with_late_materialization_is_not_cut_from_a_window() -> Res
         reusing.answer(&first, true).await?,
         (facts_at(0, 100), NEITHER)
     );
-    // A page of more rows, which the planner reads whole, is cut from the window.
+    // A page of more rows than a top-N reads late, which the planner reads whole, is cut
+    // from the window.
+    reusing.set("lakeserve.optimizer.late_materialization_max_rows", "100")?;
     assert_eq!(
         reusing.answer(&spread_page(0, 120), true).await?,
         (facts_at(0, 120), KEPT_BOTH)

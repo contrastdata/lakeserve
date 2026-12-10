@@ -73,7 +73,14 @@ impl PhysicalOptimizerRule for LateMaterialization {
         }
         let config = Arc::new(config.clone());
         plan.transform_down(|node| {
-            let rewritten = match kept_rows(&node, window) {
+            // A page that the session cuts from a window keeps the window's rows whole, which
+            // later pages take.
+            if let Some(window) = window
+                && is_window_page(&node, window)
+            {
+                return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+            }
+            let rewritten = match kept_rows(&node) {
                 // A plan that cannot be rewritten runs as it is.
                 Some(rows) if rows <= max_rows => fetched_late(&node, rows, min_bytes, &config)
                     .unwrap_or_else(|error| {
@@ -103,9 +110,8 @@ impl PhysicalOptimizerRule for LateMaterialization {
 /// The most rows that `node` returns, if the columns its rows leave out are read above it: a
 /// merge of the sorted partitions of a top-N, a top-N of one partition, or a limit that skips
 /// some of the rows of a top-N under nodes that pass them on, so that only those it returns
-/// are read, unless it is a page that the session cuts from a window of `window` rows it keeps
-/// ([`crate::pagination`]), whose other pages then read none.
-fn kept_rows(node: &Arc<dyn ExecutionPlan>, window: Option<usize>) -> Option<usize> {
+/// are read.
+fn kept_rows(node: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     if node.output_partitioning().partition_count() != 1 {
         return None;
     }
@@ -125,11 +131,6 @@ fn kept_rows(node: &Arc<dyn ExecutionPlan>, window: Option<usize>) -> Option<usi
     }
     let limit = node.downcast_ref::<GlobalLimitExec>()?;
     let rows = limit.fetch().filter(|_| limit.skip() > 0)?;
-    if let Some(window) = window
-        && (limit.skip() / window + 1).saturating_mul(window) >= limit.skip().saturating_add(rows)
-    {
-        return None;
-    }
     // The top-N: a sort with a fetch, under nodes that keep its rows.
     let mut below = Arc::clone(limit.input());
     loop {
@@ -149,6 +150,16 @@ fn kept_rows(node: &Arc<dyn ExecutionPlan>, window: Option<usize>) -> Option<usi
         };
         below = Arc::clone(input);
     }
+}
+
+/// Whether `node` is a page past an offset that lies in one window of `window` rows, which the
+/// session cuts from the window's rows and keeps them for its other pages
+/// ([`crate::pagination`]).
+fn is_window_page(node: &Arc<dyn ExecutionPlan>, window: usize) -> bool {
+    node.downcast_ref::<GlobalLimitExec>().is_some_and(|limit| {
+        let (skip, rows) = (limit.skip(), limit.fetch().unwrap_or(usize::MAX));
+        skip > 0 && (skip / window + 1).saturating_mul(window) >= skip.saturating_add(rows)
+    })
 }
 
 /// What the nodes above a column need of it.
