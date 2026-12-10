@@ -1,0 +1,14 @@
+ProjectionExec: expr=[#0@0 as #0, #1@1 as #1, CAST(#2@2 AS LargeUtf8) as #2, #3@3 as #3]
+  SortPreservingMergeExec: [#3@3 DESC NULLS LAST, #0@0 ASC, #1@1 ASC, #2@2 ASC], fetch=100
+    ProjectionExec: expr=[#4@0 as #0, #5@1 as #1, #6@2 as #2, sum(store_sales.#7)@3 as #3]
+      SortExec: TopK(fetch=100), expr=[sum(store_sales.#7)@3 DESC NULLS LAST, #5@1 ASC, #6@2 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#4@0 as #4, #5@1 as #5, #6@2 as #6], aggr=[sum(store_sales.#7)]
+          RepartitionExec: partitioning=Hash([#4@0, #5@1, #6@2], 64), input_partitions=64
+            AggregateExec: mode=Partial, gby=[#4@0 as #4, #5@2 as #5, #6@3 as #6], aggr=[sum(store_sales.#7)]
+              ProjectionExec: expr=[d_year@2 as #4, ss_ext_sales_price@3 as #7, i_category_id@0 as #5, i_category@1 as #6]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@1)], projection=[i_category_id@1, i_category@2, d_year@3, ss_ext_sales_price@5], key_summaries=off
+                  CoalescePartitionsExec
+                    DataSourceExec: projection=[i_item_sk, i_category_id, i_category], file_type=parquet, predicate=i_manager_id@20 = 1, pruning_predicate=i_manager_id_null_count@2 != row_count@3 AND i_manager_id_min@0 <= 1 AND 1 <= i_manager_id_max@1, required_guarantees=[i_manager_id in (1)]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[d_year@1, ss_item_sk@3, ss_ext_sales_price@4]
+                    DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_moy@8 = 12 AND d_year@6 = 1998, pruning_predicate=d_moy_null_count@2 != row_count@3 AND d_moy_min@0 <= 12 AND 12 <= d_moy_max@1 AND d_year_null_count@6 != row_count@3 AND d_year_min@4 <= 1998 AND 1998 <= d_year_max@5, required_guarantees=[d_moy in (12), d_year in (1998)]
+                    DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

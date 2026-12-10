@@ -19,6 +19,7 @@ use lakeserve_common_datafusion::history::{Feedback, describe};
 
 use crate::join_reorder::JoinReorderOptions;
 use crate::join_reorder::dp_plan::DPPlan;
+use crate::join_reorder::enumerator::RegionGrouping;
 use crate::join_reorder::graph::QueryGraph;
 use crate::join_reorder::join_set::JoinSet;
 
@@ -36,11 +37,13 @@ struct Regions {
 
 static REGIONS: LazyLock<Mutex<Regions>> = LazyLock::new(Mutex::default);
 
-/// The key of the enumeration of `graph` with `options`, given what the history observed of its
-/// joins (`None` if planning keeps no history).
+/// The key of the enumeration of `graph` with `options`, below an aggregation that groups its
+/// rows by `grouping`, given what the history observed of its joins (`None` if planning keeps no
+/// history).
 pub(crate) fn key(
     graph: &QueryGraph,
     options: &JoinReorderOptions,
+    grouping: Option<&RegionGrouping>,
     observed: Option<&[(JoinSet, Feedback)]>,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -55,11 +58,16 @@ pub(crate) fn key(
     if let Some(history) = &options.history {
         history.options().switch_margin.to_bits().hash(&mut hasher);
     }
+    format!("{grouping:?}").hash(&mut hasher);
     for relation in &graph.relations {
         relation.relation_id.hash(&mut hasher);
         relation.initial_cardinality.to_bits().hash(&mut hasher);
         relation.base_cardinality.to_bits().hash(&mut hasher);
         hash_statistics(&relation.statistics, &mut hasher);
+        relation.session_statistics.is_some().hash(&mut hasher);
+        if let Some(statistics) = &relation.session_statistics {
+            hash_statistics(statistics, &mut hasher);
+        }
         // A relation the history describes is known by its key (what it reads and keeps);
         // another by its plan.
         let description = describe(relation.plan.as_ref());
@@ -174,21 +182,26 @@ mod tests {
         let graph = QueryGraph::new();
         let options = JoinReorderOptions::default();
         let set = JoinSet::new_singleton(0).unwrap();
-        let without = key(&graph, &options, None);
+        let without = key(&graph, &options, None, None);
         let observed = [(set, Feedback::Exact(10.0))];
-        let with = key(&graph, &options, Some(&observed));
+        let with = key(&graph, &options, None, Some(&observed));
         // What the history observed is part of the key, and so is what it observed it to be.
         assert_ne!(without, with);
         assert_ne!(
             with,
-            key(&graph, &options, Some(&[(set, Feedback::AtLeast(10.0))]))
+            key(
+                &graph,
+                &options,
+                None,
+                Some(&[(set, Feedback::AtLeast(10.0))])
+            )
         );
-        assert_eq!(with, key(&graph, &options, Some(&observed)));
+        assert_eq!(with, key(&graph, &options, None, Some(&observed)));
         let other = JoinReorderOptions {
             emit_threshold: options.emit_threshold + 1,
             ..options.clone()
         };
-        assert_ne!(without, key(&graph, &other, None));
+        assert_ne!(without, key(&graph, &other, None, None));
 
         let plan = Arc::new(DPPlan::new_leaf(0, 10.0).unwrap());
         put(with, vec![(set, Arc::clone(&plan))]);

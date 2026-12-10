@@ -72,6 +72,9 @@ pub struct RelationNode {
     pub base_cardinality: f64,
     /// Statistics provided by DataFusion.
     pub statistics: Statistics,
+    /// The session's statistics of `plan`, as the rules after the reorder read them, if the
+    /// reorder has the session's statistics registry.
+    pub session_statistics: Option<Arc<Statistics>>,
 }
 
 impl RelationNode {
@@ -88,7 +91,13 @@ impl RelationNode {
             initial_cardinality,
             base_cardinality,
             statistics,
+            session_statistics: None,
         }
+    }
+
+    pub fn with_session_statistics(mut self, statistics: Option<Arc<Statistics>>) -> Self {
+        self.session_statistics = statistics;
+        self
     }
 }
 
@@ -112,9 +121,6 @@ pub struct JoinEdge {
     // pub selectivity: f64,
     /// Parsed equi-join pairs from the join condition
     pub equi_pairs: Vec<(StableColumn, StableColumn)>,
-    /// What the edge keeps of the product of its relations' rows when it joins on one key of
-    /// relations one of which planning ran the filter of, by where the filter's rows lie.
-    pub sampled_selectivity: Option<f64>,
 }
 
 impl JoinEdge {
@@ -133,7 +139,6 @@ impl JoinEdge {
             join_type,
             null_equality: NullEquality::NullEqualsNothing,
             equi_pairs,
-            sampled_selectivity: None,
         }
     }
 }

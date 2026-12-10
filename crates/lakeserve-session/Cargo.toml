@@ -49,7 +49,11 @@ chrono = { workspace = true }
 indexmap = { workspace = true }
 
 [dev-dependencies]
+lakeserve-function = { path = "../lakeserve-function" }
 lakeserve-maintenance = { path = "../lakeserve-maintenance" }
+datasketches = { workspace = true }
+env_logger = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 opentelemetry = { workspace = true }

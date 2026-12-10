@@ -45,7 +45,6 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr::{AcrossPartitions, LexOrdering, PhysicalExprRef};
-use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
@@ -57,6 +56,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_datasource::ScanCost;
 use futures::StreamExt;
 use lakeserve_common_datafusion::fingerprint::fingerprint_in;
+use lakeserve_common_datafusion::input_file::is_volatile;
 use lakeserve_common_datafusion::scan::{
     FileBucket, FileBuckets, ParquetScanMetadata, bounds_tell_units_apart, parquet_scan,
     unit_bounds,

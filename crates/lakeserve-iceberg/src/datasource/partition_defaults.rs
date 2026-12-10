@@ -700,6 +700,7 @@ mod tests {
         let mut file = PartitionedFile::new("a.parquet", 1)
             .with_extension(IdentityPartitionDefaults::default())
             .with_extension(ParquetScanMetadata {
+                dictionaries: None,
                 row_groups: vec![],
                 columns: vec![].into(),
             })

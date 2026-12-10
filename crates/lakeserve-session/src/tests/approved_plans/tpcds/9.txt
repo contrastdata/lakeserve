@@ -1,0 +1,79 @@
+ScalarSubqueryExec: subqueries=15
+  ProjectionExec: expr=[CASE WHEN scalar_subquery(<pending>) > 409437 THEN scalar_subquery(<pending>) ELSE scalar_subquery(<pending>) END as #0, CASE WHEN scalar_subquery(<pending>) > 4595804 THEN scalar_subquery(<pending>) ELSE scalar_subquery(<pending>) END as #1, CASE WHEN scalar_subquery(<pending>) > 1333710 THEN scalar_subquery(<pending>) ELSE scalar_subquery(<pending>) END as #2, CASE WHEN scalar_subquery(<pending>) > 2361102 THEN scalar_subquery(<pending>) ELSE scalar_subquery(<pending>) END as #3, CASE WHEN scalar_subquery(<pending>) > 1517817 THEN scalar_subquery(<pending>) ELSE scalar_subquery(<pending>) END as #4]
+    RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=1
+      DataSourceExec: file_type=parquet, predicate=r_reason_sk@0 = 1, pruning_predicate=r_reason_sk_null_count@2 != row_count@3 AND r_reason_sk_min@0 <= 1 AND 1 <= r_reason_sk_max@1, required_guarantees=[r_reason_sk in (1)]
+  ProjectionExec: expr=[count(Int64(1))@0 as #5]
+    AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          DataSourceExec: file_type=parquet, predicate=ss_quantity@10 >= 1 AND ss_quantity@10 <= 20, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 1 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 20, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#6)@0 as #7]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#6)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#6)]
+          DataSourceExec: projection=[ss_ext_tax@18 as #6], file_type=parquet, predicate=ss_quantity@10 >= 1 AND ss_quantity@10 <= 20, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 1 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 20, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#8)@0 as #9]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#8)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#8)]
+          DataSourceExec: projection=[ss_net_paid@20 as #8], file_type=parquet, predicate=ss_quantity@10 >= 1 AND ss_quantity@10 <= 20, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 1 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 20, required_guarantees=[]
+  ProjectionExec: expr=[count(Int64(1))@0 as #10]
+    AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          DataSourceExec: file_type=parquet, predicate=ss_quantity@10 >= 21 AND ss_quantity@10 <= 40, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 21 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 40, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#11)@0 as #12]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#11)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#11)]
+          DataSourceExec: projection=[ss_ext_tax@18 as #11], file_type=parquet, predicate=ss_quantity@10 >= 21 AND ss_quantity@10 <= 40, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 21 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 40, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#13)@0 as #14]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#13)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#13)]
+          DataSourceExec: projection=[ss_net_paid@20 as #13], file_type=parquet, predicate=ss_quantity@10 >= 21 AND ss_quantity@10 <= 40, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 21 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 40, required_guarantees=[]
+  ProjectionExec: expr=[count(Int64(1))@0 as #15]
+    AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          DataSourceExec: file_type=parquet, predicate=ss_quantity@10 >= 41 AND ss_quantity@10 <= 60, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 41 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 60, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#16)@0 as #17]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#16)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#16)]
+          DataSourceExec: projection=[ss_ext_tax@18 as #16], file_type=parquet, predicate=ss_quantity@10 >= 41 AND ss_quantity@10 <= 60, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 41 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 60, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#18)@0 as #19]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#18)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#18)]
+          DataSourceExec: projection=[ss_net_paid@20 as #18], file_type=parquet, predicate=ss_quantity@10 >= 41 AND ss_quantity@10 <= 60, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 41 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 60, required_guarantees=[]
+  ProjectionExec: expr=[count(Int64(1))@0 as #20]
+    AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          DataSourceExec: file_type=parquet, predicate=ss_quantity@10 >= 61 AND ss_quantity@10 <= 80, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 61 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 80, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#21)@0 as #22]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#21)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#21)]
+          DataSourceExec: projection=[ss_ext_tax@18 as #21], file_type=parquet, predicate=ss_quantity@10 >= 61 AND ss_quantity@10 <= 80, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 61 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 80, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#23)@0 as #24]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#23)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#23)]
+          DataSourceExec: projection=[ss_net_paid@20 as #23], file_type=parquet, predicate=ss_quantity@10 >= 61 AND ss_quantity@10 <= 80, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 61 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 80, required_guarantees=[]
+  ProjectionExec: expr=[count(Int64(1))@0 as #25]
+    AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+          DataSourceExec: file_type=parquet, predicate=ss_quantity@10 >= 81 AND ss_quantity@10 <= 100, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 81 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 100, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#26)@0 as #27]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#26)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#26)]
+          DataSourceExec: projection=[ss_ext_tax@18 as #26], file_type=parquet, predicate=ss_quantity@10 >= 81 AND ss_quantity@10 <= 100, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 81 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 100, required_guarantees=[]
+  ProjectionExec: expr=[avg(store_sales.#28)@0 as #29]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(store_sales.#28)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(store_sales.#28)]
+          DataSourceExec: projection=[ss_net_paid@20 as #28], file_type=parquet, predicate=ss_quantity@10 >= 81 AND ss_quantity@10 <= 100, pruning_predicate=ss_quantity_null_count@1 != row_count@2 AND ss_quantity_max@0 >= 81 AND ss_quantity_null_count@1 != row_count@2 AND ss_quantity_min@3 <= 100, required_guarantees=[]

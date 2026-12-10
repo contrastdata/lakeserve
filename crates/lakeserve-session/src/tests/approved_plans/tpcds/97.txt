@@ -1,0 +1,21 @@
+ProjectionExec: expr=[sum(CASE WHEN ssci.#0 IS NOT NULL AND csci.#1 IS NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END)@0 as #2, sum(CASE WHEN ssci.#0 IS NULL AND csci.#1 IS NOT NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END)@1 as #3, sum(CASE WHEN ssci.#0 IS NOT NULL AND csci.#1 IS NOT NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END)@2 as #4]
+  GlobalLimitExec: skip=0, fetch=100
+    AggregateExec: mode=Final, gby=[], aggr=[sum(CASE WHEN __common_expr_1 AND csci.#1 IS NULL THEN 1 ELSE 0 END) as sum(CASE WHEN ssci.#0 IS NOT NULL AND csci.#1 IS NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END), sum(CASE WHEN ssci.#0 IS NULL AND csci.#1 IS NOT NULL THEN 1 ELSE 0 END) as sum(CASE WHEN ssci.#0 IS NULL AND csci.#1 IS NOT NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END), sum(CASE WHEN __common_expr_1 AND csci.#1 IS NOT NULL THEN 1 ELSE 0 END) as sum(CASE WHEN ssci.#0 IS NOT NULL AND csci.#1 IS NOT NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[sum(CASE WHEN __common_expr_1 AND csci.#1 IS NULL THEN 1 ELSE 0 END) as sum(CASE WHEN ssci.#0 IS NOT NULL AND csci.#1 IS NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END), sum(CASE WHEN ssci.#0 IS NULL AND csci.#1 IS NOT NULL THEN 1 ELSE 0 END) as sum(CASE WHEN ssci.#0 IS NULL AND csci.#1 IS NOT NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END), sum(CASE WHEN __common_expr_1 AND csci.#1 IS NOT NULL THEN 1 ELSE 0 END) as sum(CASE WHEN ssci.#0 IS NOT NULL AND csci.#1 IS NOT NULL THEN Int32(1) WHEN Boolean(true) THEN Int32(0) END)]
+          ProjectionExec: expr=[#0@0 IS NOT NULL as __common_expr_1, #0@0 as #0, #1@1 as #1]
+            HashJoinExec: mode=Partitioned, join_type=Full, on=[(#1@0, #0@0), (#5@1, #6@1)], projection=[#0@2, #1@0]
+              ProjectionExec: expr=[#7@0 as #1, #8@1 as #5]
+                AggregateExec: mode=FinalPartitioned, gby=[#7@0 as #7, #8@1 as #8], aggr=[]
+                  RepartitionExec: partitioning=Hash([#7@0, #8@1], 64), input_partitions=64
+                    AggregateExec: mode=Partial, gby=[#7@0 as #7, #8@1 as #8], aggr=[]
+                      HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#9@0, #10@0)], projection=[#7@1, #8@2]
+                        DataSourceExec: projection=[d_date_sk@0 as #9], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
+                        DataSourceExec: projection=[cs_sold_date_sk@0 as #10, cs_bill_customer_sk@3 as #7, cs_item_sk@15 as #8], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              ProjectionExec: expr=[#11@0 as #0, #12@1 as #6]
+                AggregateExec: mode=FinalPartitioned, gby=[#11@0 as #11, #12@1 as #12], aggr=[]
+                  RepartitionExec: partitioning=Hash([#11@0, #12@1], 64), input_partitions=64
+                    AggregateExec: mode=Partial, gby=[#11@1 as #11, #12@0 as #12], aggr=[]
+                      HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#13@0, #14@0)], projection=[#12@1, #11@2]
+                        DataSourceExec: projection=[d_date_sk@0 as #13], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
+                        DataSourceExec: projection=[ss_sold_date_sk@0 as #14, ss_item_sk@2 as #12, ss_customer_sk@3 as #11], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

@@ -1,0 +1,32 @@
+ProjectionExec: expr=[#0@0 as #0, #1@1 as #1, #2@2 as #2, #3@3 as #3, CAST(#4@4 AS LargeUtf8) as #4, #5@5 as #5, #6@6 as #6]
+  SortPreservingMergeExec: [#0@0 ASC, #1@1 ASC, #2@2 ASC, #3@3 ASC, #4@4 ASC], fetch=100
+    ProjectionExec: expr=[#7@0 as #0, #8@1 as #1, #9@2 as #2, #10@3 as #3, #11@4 as #4, count(Int64(1))@5 as #5, sum(foo.#12)@6 as #6]
+      SortExec: TopK(fetch=100), expr=[#7@0 ASC, #8@1 ASC, #9@2 ASC, #10@3 ASC, #11@4 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#7@0 as #7, #8@1 as #8, #9@2 as #9, #10@3 as #10, #11@4 as #11], aggr=[count(Int64(1)), sum(foo.#12)]
+          RepartitionExec: partitioning=Hash([#7@0, #8@1, #9@2, #10@3, #11@4], 64), input_partitions=192
+            AggregateExec: mode=Partial, gby=[#7@0 as #7, #8@1 as #8, #9@2 as #9, #10@3 as #10, #11@4 as #11], aggr=[count(Int64(1)), sum(foo.#12)]
+              UnionExec
+                ProjectionExec: expr=[store as #7, ss_addr_sk as #8, d_year@2 as #9, d_qoy@3 as #10, i_category@0 as #11, CAST(ss_ext_sales_price@5 AS Decimal128(7, 2);N) as #12]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@4)], projection=[i_category@1, d_date_sk@2, d_year@3, d_qoy@4, ss_sold_date_sk@5, ss_ext_sales_price@7], key_summaries=off
+                    CoalescePartitionsExec
+                      DataSourceExec: projection=[i_item_sk, i_category], file_type=parquet
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)]
+                      DataSourceExec: projection=[d_date_sk, d_year, d_qoy], file_type=parquet
+                      RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=64
+                        DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_ext_sales_price], file_type=parquet, predicate=ss_addr_sk@6 IS NULL AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=ss_addr_sk_null_count@0 > 0, required_guarantees=[]
+                ProjectionExec: expr=[web as #7, ws_web_page_sk as #8, d_year@2 as #9, d_qoy@3 as #10, i_category@0 as #11, ws_ext_sales_price@5 as #12]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@4)], projection=[i_category@1, d_date_sk@2, d_year@3, d_qoy@4, ws_sold_date_sk@5, ws_ext_sales_price@7], key_summaries=off
+                    CoalescePartitionsExec
+                      DataSourceExec: projection=[i_item_sk, i_category], file_type=parquet
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@0)]
+                      DataSourceExec: projection=[d_date_sk, d_year, d_qoy], file_type=parquet
+                      RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=64
+                        DataSourceExec: projection=[ws_sold_date_sk, ws_item_sk, ws_ext_sales_price], file_type=parquet, predicate=ws_web_page_sk@12 IS NULL AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=ws_web_page_sk_null_count@0 > 0, required_guarantees=[]
+                ProjectionExec: expr=[catalog as #7, cs_warehouse_sk as #8, d_year@2 as #9, d_qoy@3 as #10, i_category@0 as #11, cs_ext_sales_price@5 as #12]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@4)], projection=[i_category@1, d_date_sk@2, d_year@3, d_qoy@4, cs_sold_date_sk@5, cs_ext_sales_price@7], key_summaries=off
+                    CoalescePartitionsExec
+                      DataSourceExec: projection=[i_item_sk, i_category], file_type=parquet
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_sold_date_sk@0)]
+                      DataSourceExec: projection=[d_date_sk, d_year, d_qoy], file_type=parquet
+                      RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=64
+                        DataSourceExec: projection=[cs_sold_date_sk, cs_item_sk, cs_ext_sales_price], file_type=parquet, predicate=cs_warehouse_sk@14 IS NULL AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=cs_warehouse_sk_null_count@0 > 0, required_guarantees=[]

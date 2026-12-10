@@ -35,6 +35,8 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
 use lakeserve_common_datafusion::statistics::Estimates;
 
+use crate::join_shape::{CollectThresholds, InputSize};
+
 // Bound plan growth: each reduction duplicates a small, filtered scan. This is a
 // single pass over the original tree, never a fixed point over the added joins.
 const MAX_REDUCTIONS: usize = 64;
@@ -139,13 +141,11 @@ fn visit(
         let keys: Arc<dyn ExecutionPlan> =
             Arc::new(ProjectionExec::try_new(expr, Arc::clone(source))?);
         let key_stats = context.estimates.statistics(&keys)?;
-        // Match JoinSelection's byte-first collection threshold: the benefit
+        // The keys must be a build that join selection collects: the benefit
         // estimate does not account for hash-repartitioning the target scan.
-        let can_collect = match key_stats.total_byte_size.get_value() {
-            Some(&bytes) => bytes < config.optimizer.hash_join_single_partition_threshold,
-            None => rows < max_rows,
-        };
-        if !can_collect {
+        let mut key_size = InputSize::of(keys.as_ref(), &key_stats);
+        key_size.rows = key_size.rows.or(Some(rows));
+        if !key_size.below(&CollectThresholds::of(&config.optimizer)) {
             continue;
         }
         let restriction = Restriction {

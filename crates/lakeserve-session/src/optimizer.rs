@@ -16,6 +16,7 @@ use lakeserve_execution::optimizer::grouped_extrema::GroupedExtrema;
 use lakeserve_execution::optimizer::late_materialization::LateMaterialization;
 use lakeserve_execution::optimizer::partition_pre_aggregation::PartitionPreAggregation;
 use lakeserve_execution::optimizer::pre_aggregated_probe_side::PreAggregatedProbeSide;
+use lakeserve_execution::optimizer::predicate_transfer::PredicateTransfer;
 use lakeserve_execution::optimizer::window_group_limit::WindowGroupLimit;
 
 pub(crate) mod distinct_membership;
@@ -50,6 +51,13 @@ pub fn server_physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
         Arc::new(GroupLimit),
         Arc::new(WindowGroupLimit),
     ]
+}
+
+/// The plan rewrites whose operators run in one process, for a coordinator that runs every query
+/// itself: predicate transfer, last among the rules before the filter pushdown that hands scans
+/// their dynamic filters (after [`server_physical_optimizer_rules`]).
+pub fn local_physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
+    vec![Arc::new(PredicateTransfer)]
 }
 
 /// The physical rules that every server session runs once joins have their modes, before the

@@ -1,0 +1,10 @@
+ProjectionExec: expr=[spark_decimal_divide(spark_decimal_arithmetic(100.00, sum(CASE WHEN part.#0 LIKE Utf8("PROMO%") THEN lineitem.#1 * Int32(1) - lineitem.#2 WHEN Boolean(true) THEN Int32(0) END)@0), CASE WHEN sum(lineitem.#1 * Int32(1) - lineitem.#2)@1 = 0.0000 THEN CAST(raise_error(Division by zero) AS Decimal128(38, 4)) ELSE sum(lineitem.#1 * Int32(1) - lineitem.#2)@1 END) as #3]
+  AggregateExec: mode=Final, gby=[], aggr=[sum(CASE WHEN part.#0 LIKE PROMO% THEN __common_expr_1 ELSE 0.0000 END) as sum(CASE WHEN part.#0 LIKE Utf8("PROMO%") THEN lineitem.#1 * Int32(1) - lineitem.#2 WHEN Boolean(true) THEN Int32(0) END), sum(__common_expr_1) as sum(lineitem.#1 * Int32(1) - lineitem.#2)]
+    CoalescePartitionsExec
+      AggregateExec: mode=Partial, gby=[], aggr=[sum(CASE WHEN part.#0 LIKE PROMO% THEN __common_expr_1 ELSE 0.0000 END) as sum(CASE WHEN part.#0 LIKE Utf8("PROMO%") THEN lineitem.#1 * Int32(1) - lineitem.#2 WHEN Boolean(true) THEN Int32(0) END), sum(__common_expr_1) as sum(lineitem.#1 * Int32(1) - lineitem.#2)]
+        ProjectionExec: expr=[#1@0 * (1 - #2@1) as __common_expr_1, #0@2 as #0]
+          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#4@0, #5@0)], projection=[#1@1, #2@2, #0@4], key_summaries=off
+            RepartitionExec: partitioning=Hash([#4@0], 64), input_partitions=11
+              DataSourceExec: projection=[l_partkey@1 as #4, l_extendedprice@5 as #1, l_discount@6 as #2], file_type=parquet, predicate=l_shipdate@10 >= 1995-09-01 AND l_shipdate@10 < 1995-10-01, pruning_predicate=l_shipdate_null_count@1 != row_count@2 AND l_shipdate_max@0 >= 1995-09-01 AND l_shipdate_null_count@1 != row_count@2 AND l_shipdate_min@3 < 1995-10-01, required_guarantees=[]
+            RepartitionExec: partitioning=Hash([#5@0], 64), input_partitions=25
+              DataSourceExec: projection=[p_partkey@0 as #5, p_type@4 as #0], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

@@ -4,6 +4,7 @@
 mod bloom;
 mod buckets;
 mod column_groups;
+mod fetched;
 mod filter_sample;
 mod frequencies;
 mod groups_memo;
@@ -40,6 +41,7 @@ use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::config::ConfigNonZeroUsize;
 use datafusion_common::stats::Precision;
 use datafusion_common::{DataFusionError, Result, ScalarValue, Statistics};
+pub use fetched::{cached_footer, chunk_ranges, read_and_fetched};
 pub use filter_sample::{
     FilterSample, FilterSampler, SampledColumn, is_sampled_type, position, scan_filter_sample,
 };
@@ -276,12 +278,31 @@ pub fn without_statistics_bounds(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dy
 #[derive(Debug)]
 pub struct ParquetScanMetadata {
     pub row_groups: Vec<ParquetRowGroup>,
+    /// If every column chunk of the file has an offset index, by which a read of a few rows
+    /// reads the pages that hold them rather than the chunks: the compressed bytes of the
+    /// dictionary pages of each top-level column of each row group, in the order of
+    /// [`ParquetRowGroup::column_sizes`], which such a read reads as well.
+    pub dictionaries: Option<Vec<Vec<u64>>>,
     /// The scan's top-level column names, in the order of [`ParquetRowGroup::column_sizes`],
     /// which the files of a scan share.
     pub columns: Arc<[String]>,
 }
 
 impl ParquetScanMetadata {
+    /// The compressed bytes of the dictionary pages of the top-level columns `read` in row group
+    /// `index`, if the file has an offset index.
+    pub fn dictionary_bytes(&self, index: usize, read: &[&str]) -> Option<u64> {
+        let sizes = self.dictionaries.as_ref()?.get(index)?;
+        Some(
+            self.columns
+                .iter()
+                .zip(sizes)
+                .filter(|(column, _)| read.contains(&column.as_str()))
+                .map(|(_, size)| size)
+                .sum(),
+        )
+    }
+
     /// The compressed bytes of row group `index` that reading the top-level columns `read`
     /// decodes; all of them if `read` is `None`.
     pub fn read_bytes(&self, index: usize, read: Option<&[&str]>) -> u64 {
@@ -614,8 +635,35 @@ fn scan_metadata(
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let offset_index = metadata.row_groups().iter().all(|group| {
+        group
+            .columns()
+            .iter()
+            .all(|chunk| chunk.offset_index_offset().is_some())
+    });
+    let dictionaries = offset_index.then(|| {
+        metadata
+            .row_groups()
+            .iter()
+            .map(|group| {
+                let mut sizes = vec![0; n_file_columns];
+                for (leaf, chunk) in group.columns().iter().enumerate() {
+                    // The dictionary page comes first, up to the first data page.
+                    if let Some(dictionary) = chunk.dictionary_page_offset() {
+                        sizes[schema.get_column_root_idx(leaf)] +=
+                            u64::try_from(chunk.data_page_offset() - dictionary).unwrap_or(0);
+                    }
+                }
+                match &mapping {
+                    Some(indices) => indices.iter().map(|i| i.map_or(0, |i| sizes[i])).collect(),
+                    None => sizes,
+                }
+            })
+            .collect()
+    });
     Some(ParquetScanMetadata {
         row_groups,
+        dictionaries,
         columns,
     })
 }

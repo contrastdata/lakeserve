@@ -27,7 +27,7 @@ use tokio::runtime::Handle;
 
 use super::*;
 use crate::options::OptionChanges;
-use crate::test::{files, hash_join, parquet_scan_of, scan_with_row_identity, worker};
+use crate::test::{fetched_schema, files, hash_join, parquet_scan_of, scan_with_row_id, worker};
 
 /// A build every worker of a stage runs whole must return the same rows on each (U1): one
 /// that keeps the first rows it reads, or computes a volatile expression, would not, and its
@@ -345,12 +345,20 @@ async fn workers_fetch_the_rows_of_the_top_n_of_their_splits() {
     let mut planner = planner(&workers, &options).await;
     let ordering =
         LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))]).unwrap();
-    let top = SortExec::new(ordering.clone(), scan_with_row_identity("a"))
+    let top = SortExec::new(ordering.clone(), scan_with_row_id("a"))
         .with_fetch(Some(10))
         .with_preserve_partitioning(true);
     let top = SortPreservingMergeExec::new(ordering.clone(), Arc::new(top)).with_fetch(Some(10));
     let fetch: Arc<dyn ExecutionPlan> = Arc::new(
-        RowFetchExec::try_new(Arc::new(top), scan_with_row_identity("b"), vec![0]).unwrap(),
+        RowFetchExec::try_new(
+            Arc::new(top),
+            scan_with_row_id("b"),
+            1,
+            24,
+            vec![(1, 0)],
+            fetched_schema(),
+        )
+        .unwrap(),
     );
     let stage_of = |plan: &Arc<dyn ExecutionPlan>| {
         let gather = plan.downcast_ref::<GatherExec>().unwrap();
@@ -363,6 +371,22 @@ async fn workers_fetch_the_rows_of_the_top_n_of_their_splits() {
         Arc::new(merge.with_fetch(Some(rows)))
     };
     let placed = planner.cut(merge(10)).unwrap().data;
+    assert_eq!(stage_of(placed.children()[0]), "RowFetchExec");
+
+    // So does each worker over the fetches of the rows of two scans, one over the other.
+    let stacked: Arc<dyn ExecutionPlan> = Arc::new(
+        RowFetchExec::try_new(
+            Arc::clone(&fetch),
+            scan_with_row_id("b"),
+            1,
+            24,
+            vec![(1, 0)],
+            fetched_schema(),
+        )
+        .unwrap(),
+    );
+    let merged = SortPreservingMergeExec::new(ordering.clone(), stacked).with_fetch(Some(10));
+    let placed = planner.cut(Arc::new(merged)).unwrap().data;
     assert_eq!(stage_of(placed.children()[0]), "RowFetchExec");
 
     // A gather of more rows, or of every row, would return rows of each worker's top-N

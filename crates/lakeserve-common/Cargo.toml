@@ -35,6 +35,7 @@ secrecy = { workspace = true }
 toml = { workspace = true }
 fastrace = { workspace = true }
 log = { workspace = true }
+libc = { workspace = true }
 pin-project-lite = { workspace = true }
 icu_casemap = { workspace = true }
 regex = { workspace = true }

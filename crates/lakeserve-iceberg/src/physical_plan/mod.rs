@@ -52,5 +52,5 @@ pub use writer_exec::IcebergWriterExec;
 pub use writer_options::{IcebergWriterExecOptions, WriteStatisticsOptions};
 
 pub use crate::datasource::scan::list_files::IcebergListFilesExec;
-pub use crate::datasource::scan::read_files::IcebergReadFilesExec;
+pub use crate::datasource::scan::read_files::{IcebergReadFilesExec, ReadOverlap};
 pub use crate::row_lineage::RowLineage;

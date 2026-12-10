@@ -21,6 +21,7 @@ use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
 };
 use datafusion::datasource::source::{DataSource, OpenArgs};
+use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
@@ -33,15 +34,18 @@ use datafusion::physical_plan::metrics::{
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    PlanProperties,
+    DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan, ExecutionPlanProperties,
+    Partitioning, PlanProperties,
 };
 use datafusion_datasource::file_stream::{FileFeed, SharedWorkSource};
 use futures::stream::{self, select_all};
 use futures::{StreamExt, TryStreamExt};
 use lakeserve_common_datafusion::scan::{
-    ArrivingFilePlanner, FileBounds, ScanTable, file_metadata_cache_for,
+    ArrivingFilePlanner, CachedBytes, FileBounds, ScanTable, file_metadata_cache_for,
+    read_and_fetched, read_columns,
 };
+use object_store::ObjectStore;
+use tokio::sync::watch;
 
 use super::list_files::{FILE_PATH, FILE_SIZE, FileColumn, RECORD_COUNT};
 use crate::io::StoreContext;
@@ -54,6 +58,132 @@ const FOOTERS_IN_FLIGHT: usize = 512;
 /// The footers that a read under a limit plans at once: its streams stop once they find its rows,
 /// so few files are planned ahead of them, as planning a limited scan plans a first wave.
 const LIMITED_FOOTERS_IN_FLIGHT: usize = 16;
+
+/// The files whose reads tell how many of a read's added streams join the others, as planning
+/// tells what a scan of many files fetches from as many of them.
+const OVERLAP_SAMPLE_FILES: usize = 256;
+
+/// How a read given more streams than it was planned with adds them as it runs. Its first
+/// `streams` take any file; of the others, as many join them as the share of the bytes its first
+/// files read that it fetches from its store, as a planned scan is read in more partitions only
+/// when it fetches much of its store: a stream that waits for a fetch leaves its core to one that
+/// decodes, while a read of files that a cache holds decodes on every core already. The rest end
+/// without a file.
+#[derive(Clone)]
+pub struct ReadOverlap {
+    /// The streams that take any file.
+    pub streams: usize,
+    /// The bytes of ranges of a file that the cache its readers read through holds; `None` if
+    /// no cache that tells serves them, and they fetch all they read.
+    pub cached: Option<Arc<CachedBytes>>,
+    /// The bytes that the added streams may hold between them: each a file, at most the most
+    /// that a file of the sample reads.
+    pub budget: u64,
+    /// The fewest bytes that the read fetches, by its sample, for any stream to join.
+    pub least_fetched: u64,
+}
+
+impl fmt::Debug for ReadOverlap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadOverlap")
+            .field("streams", &self.streams)
+            .field("cached", &self.cached.is_some())
+            .field("budget", &self.budget)
+            .field("least_fetched", &self.least_fetched)
+            .finish()
+    }
+}
+
+/// What the files of a read's sample read, and fetch from its store.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FetchSample {
+    pub files: u64,
+    pub read: u64,
+    pub fetched: u64,
+    /// The most that one of the files reads.
+    pub largest: u64,
+}
+
+impl FetchSample {
+    fn add(&mut self, read: u64, fetched: u64) {
+        self.files += 1;
+        self.read = self.read.saturating_add(read);
+        self.fetched = self.fetched.saturating_add(fetched);
+        self.largest = self.largest.max(read);
+    }
+}
+
+impl ReadOverlap {
+    /// How many of `added` streams join, by `sample` of a read whose listing gives `files` files,
+    /// or the sample's if it took them all: none if the read, each file of the sample standing
+    /// for its share of them, fetches fewer than [`Self::least_fetched`] bytes; else the share of
+    /// `added` that the sample's fetched bytes are of those it reads, as far as the budget holds
+    /// a file as large as the sample's largest for each.
+    pub(crate) fn joining(&self, added: usize, sample: &FetchSample, files: Option<u64>) -> usize {
+        if added == 0 || sample.files == 0 || sample.read == 0 {
+            return 0;
+        }
+        let listed = files.map_or(sample.files, |files| files.max(sample.files));
+        let fetched = u128::from(sample.fetched) * u128::from(listed) / u128::from(sample.files);
+        if fetched < u128::from(self.least_fetched) {
+            return 0;
+        }
+        let added = added as u128;
+        let share = (added * u128::from(sample.fetched)).div_ceil(u128::from(sample.read));
+        let room = u128::from(self.budget) / u128::from(sample.largest.max(1));
+        usize::try_from(share.min(room).min(added)).unwrap_or(0)
+    }
+}
+
+/// How a read's feed tells its added streams whether they join: by the files it plans first.
+struct Joining {
+    overlap: ReadOverlap,
+    added: usize,
+    /// The files the listing may give, by the manifest list.
+    files: Option<u64>,
+    store: Arc<dyn ObjectStore>,
+    footers: Arc<FileMetadataCache>,
+    columns: Option<Vec<String>>,
+    sample: FetchSample,
+    told: watch::Sender<Option<usize>>,
+    joined: Count,
+}
+
+impl Joining {
+    /// Adds the planned `files` to the sample until it is full, then tells the streams.
+    fn sample(&mut self, files: &[PartitionedFile]) {
+        if self.told.borrow().is_some() {
+            return;
+        }
+        for file in files {
+            let cached = |ranges: &[std::ops::Range<u64>]| {
+                self.overlap.cached.as_ref().map_or(0, |cached| {
+                    (**cached)(&self.store, &file.object_meta.location, ranges)
+                })
+            };
+            // A file whose footer planning did not cache is read, and fetched, whole.
+            let (read, fetched) =
+                read_and_fetched(self.footers.as_ref(), file, self.columns.as_deref(), cached)
+                    .unwrap_or_else(|| (file.effective_size(), file.effective_size()));
+            self.sample.add(read, fetched);
+            if self.sample.files >= OVERLAP_SAMPLE_FILES as u64 {
+                self.tell(self.files);
+                return;
+            }
+        }
+    }
+
+    /// Tells the streams how many of them join, by the sample, the listing's `files` standing for
+    /// what it has yet to give.
+    fn tell(&self, files: Option<u64>) {
+        if self.told.borrow().is_some() {
+            return;
+        }
+        let joining = self.overlap.joining(self.added, &self.sample, files);
+        self.joined.add(joining);
+        let _ = self.told.send(Some(joining));
+    }
+}
 
 /// How the rows of a listing become the files of the read.
 pub(crate) struct FileRows {
@@ -181,13 +311,15 @@ fn batch_column(batch: &RecordBatch, name: &str) -> Result<Arc<dyn Array>> {
 }
 
 /// What one execution of the read shares among its partitions: the queue of files they take
-/// from, and the task that fills it from the listing.
-#[derive(Debug)]
+/// from, the task that fills it from the listing, and how many added streams join.
+#[derive(Debug, Clone)]
 struct Execution {
     source: SharedWorkSource,
     /// The task, which every partition's stream holds: it runs while any of them does, though
     /// the plan may be dropped once they are created.
     feeding: Arc<SpawnedTask<()>>,
+    /// How many of the added streams join, once the feed tells.
+    joining: watch::Receiver<Option<usize>>,
 }
 
 /// Reads the Parquet data files that its input lists.
@@ -201,6 +333,8 @@ pub struct IcebergReadFilesExec {
     statistics: Arc<Statistics>,
     /// The data files the listing may give, by the manifest list's counts, if it has them.
     files_listed: Option<u64>,
+    /// How the read adds the streams it has beyond those it was planned with, if it has any.
+    overlap: Option<ReadOverlap>,
     /// The execution under way, which the first partition to run starts.
     execution: Arc<Mutex<Option<Execution>>>,
     /// The read's own metrics: the files it was listed and those its filters ruled out.
@@ -223,6 +357,7 @@ impl IcebergReadFilesExec {
             rows: Arc::new(rows),
             statistics: Arc::new(statistics),
             files_listed,
+            overlap: None,
             execution: Arc::default(),
             metrics: ExecutionPlanMetricsSet::new(),
             properties,
@@ -246,13 +381,19 @@ impl IcebergReadFilesExec {
         Some((self.files_listed?, u64::try_from(bytes).ok()?))
     }
 
-    /// The read in `streams` streams. They take their files from one queue, so any number of
-    /// them reads the same files.
-    pub fn with_streams(&self, streams: usize) -> Self {
+    /// The read with as many streams again as `overlap`'s, which join them as `overlap` tells.
+    /// The streams take their files from one queue, so any number of them reads the same files.
+    pub fn with_overlap(&self, overlap: ReadOverlap) -> Self {
+        let streams = overlap.streams.max(1);
         let config = FileScanConfigBuilder::from(self.config.clone())
-            .with_file_groups(vec![FileGroup::new(vec![]); streams.max(1)])
+            .with_file_groups(vec![FileGroup::new(vec![]); 2 * streams])
             .build();
-        self.with_config(config)
+        // A read in other streams is another node: it counts its own metrics.
+        Self {
+            overlap: Some(ReadOverlap { streams, ..overlap }),
+            metrics: ExecutionPlanMetricsSet::new(),
+            ..self.with_config(config)
+        }
     }
 
     fn properties_of(config: &FileScanConfig) -> Arc<PlanProperties> {
@@ -278,16 +419,13 @@ impl IcebergReadFilesExec {
 
     /// The queue that the read's partitions share in this execution, which a task fills with
     /// the files of every partition of the listing.
-    fn source(
-        &self,
-        context: &Arc<TaskContext>,
-    ) -> Result<(SharedWorkSource, Arc<SpawnedTask<()>>)> {
+    fn source(&self, context: &Arc<TaskContext>) -> Result<Execution> {
         let mut execution = self
             .execution
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(execution) = execution.as_ref() {
-            return Ok((execution.source.clone(), Arc::clone(&execution.feeding)));
+            return Ok(execution.clone());
         }
         let (source, feed) = SharedWorkSource::fed(self.config.file_groups.len());
         let inputs = (0..self.input.output_partitioning().partition_count())
@@ -315,9 +453,26 @@ impl IcebergReadFilesExec {
                         dynamic_filters(&predicate).is_empty() || parquet.statistics_bounds()
                     })
             });
+        let footers = file_metadata_cache_for(&context.runtime_env().cache_manager, url);
+        let (told, joining) = watch::channel(None);
+        let joining_streams = self.overlap.as_ref().map(|overlap| Joining {
+            overlap: overlap.clone(),
+            added: self
+                .config
+                .file_groups
+                .len()
+                .saturating_sub(overlap.streams),
+            files: self.files_listed,
+            store: Arc::clone(&store),
+            footers: Arc::clone(&footers),
+            columns: read_columns(&self.config),
+            sample: FetchSample::default(),
+            told,
+            joined: MetricBuilder::new(&self.metrics).global_counter("streams_joined"),
+        });
         let planner = Arc::new(ArrivingFilePlanner::new(
             store,
-            file_metadata_cache_for(&context.runtime_env().cache_manager, url),
+            footers,
             metadata_size_hint,
             Some(Arc::clone(self.config.file_schema())),
             page_index,
@@ -336,13 +491,19 @@ impl IcebergReadFilesExec {
             listed: MetricBuilder::new(&self.metrics).global_counter("files_listed"),
             ruled_out: MetricBuilder::new(&self.metrics).global_counter("files_ruled_out"),
         });
-        let feeding = SpawnedTask::spawn(feed_files(select_all(inputs), selection, feed));
-        let feeding = Arc::new(feeding);
-        *execution = Some(Execution {
-            source: source.clone(),
-            feeding: Arc::clone(&feeding),
-        });
-        Ok((source, feeding))
+        let feeding = SpawnedTask::spawn(feed_files(
+            select_all(inputs),
+            selection,
+            feed,
+            joining_streams,
+        ));
+        let started = Execution {
+            source,
+            feeding: Arc::new(feeding),
+            joining,
+        };
+        *execution = Some(started.clone());
+        Ok(started)
     }
 }
 
@@ -409,11 +570,13 @@ fn dynamic_filters(predicate: &Arc<dyn PhysicalExpr>) -> Vec<Arc<dyn PhysicalExp
 
 /// Gives `feed` the files of the rows of `listing` that `selection` keeps, each planned as it
 /// arrives. The listing is read only as fast as the selection plans its files, so a read that
-/// ends early stops listing too.
+/// ends early stops listing too. With `joining`, the first files planned tell how many of the
+/// read's added streams join.
 async fn feed_files(
     listing: futures::stream::SelectAll<SendableRecordBatchStream>,
     selection: Arc<FileSelection>,
     feed: FileFeed,
+    mut joining: Option<Joining>,
 ) {
     let kept = listing
         .map(|batch| {
@@ -443,7 +606,14 @@ async fn feed_files(
                 }
             }
         }
+        if let Some(joining) = joining.as_mut() {
+            joining.sample(&files);
+        }
         feed.push(files);
+    }
+    // A listing of fewer files than a sample is told by all of them.
+    if let Some(joining) = &joining {
+        joining.tell(None);
     }
     feed.finish();
 }
@@ -455,6 +625,14 @@ impl DisplayAs for IcebergReadFilesExec {
             "IcebergReadFilesExec: partitions={}, ",
             self.config.file_groups.len()
         )?;
+        if let Some(overlap) = &self.overlap {
+            let added = self
+                .config
+                .file_groups
+                .len()
+                .saturating_sub(overlap.streams);
+            write!(f, "added_streams={added}, ")?;
+        }
         // The scan's projection, predicate and limit, as a Parquet scan shows them.
         let mut scan = String::new();
         let _ =
@@ -526,11 +704,45 @@ impl ExecutionPlan for IcebergReadFilesExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let (source, feeding) = self.source(&context)?;
-        let stream = self.config.open_with_args(
-            OpenArgs::new(partition, context)
-                .with_shared_state(Some(Arc::new(source) as Arc<dyn Any + Send + Sync>)),
-        )?;
+        let Execution {
+            source,
+            feeding,
+            mut joining,
+        } = self.source(&context)?;
+        let open = {
+            let config = self.config.clone();
+            move || {
+                config.open_with_args(
+                    OpenArgs::new(partition, context)
+                        .with_shared_state(Some(Arc::new(source) as Arc<dyn Any + Send + Sync>)),
+                )
+            }
+        };
+        let stream: SendableRecordBatchStream = match &self.overlap {
+            // An added stream waits to be told whether it joins.
+            Some(overlap) if partition >= overlap.streams => {
+                let index = partition - overlap.streams;
+                let schema = self.schema();
+                let empty = Arc::clone(&schema);
+                let joined = async move {
+                    let joins = joining
+                        .wait_for(Option::is_some)
+                        .await
+                        .is_ok_and(|told| told.is_some_and(|joining| index < joining));
+                    if joins {
+                        open()
+                    } else {
+                        Ok(Box::pin(EmptyRecordBatchStream::new(empty))
+                            as SendableRecordBatchStream)
+                    }
+                };
+                Box::pin(RecordBatchStreamAdapter::new(
+                    schema,
+                    stream::once(joined).try_flatten(),
+                ))
+            }
+            _ => open()?,
+        };
         let schema = stream.schema();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
@@ -600,5 +812,53 @@ impl ExecutionPlan for IcebergReadFilesExec {
             filters: pushed.filters,
             updated_node,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FetchSample, ReadOverlap};
+
+    #[test]
+    fn added_streams_join_by_the_share_their_read_fetches() {
+        let overlap = ReadOverlap {
+            streams: 8,
+            cached: None,
+            budget: 8 << 20,
+            least_fetched: 64 << 20,
+        };
+        let sample = |files, read, fetched| FetchSample {
+            files,
+            read,
+            fetched,
+            largest: 1 << 20,
+        };
+        // Files the cache holds none of: every added stream joins; all of them: none does.
+        assert_eq!(overlap.joining(8, &sample(64, 64 << 20, 64 << 20), None), 8);
+        assert_eq!(overlap.joining(8, &sample(64, 64 << 20, 0), None), 0);
+        // A quarter fetched: a quarter of them, rounded up.
+        assert_eq!(
+            overlap.joining(8, &sample(64, 256 << 20, 64 << 20), None),
+            2
+        );
+        assert_eq!(
+            overlap.joining(8, &sample(64, 256 << 20, 65 << 20), None),
+            3
+        );
+        // Fewer fetched bytes than the least, unless each file of the sample stands for more.
+        assert_eq!(overlap.joining(8, &sample(64, 32 << 20, 32 << 20), None), 0);
+        assert_eq!(
+            overlap.joining(8, &sample(64, 32 << 20, 32 << 20), Some(128)),
+            8
+        );
+        // The budget holds as many files as large as the sample's largest.
+        let tight = ReadOverlap {
+            budget: 3 << 20,
+            ..overlap.clone()
+        };
+        assert_eq!(tight.joining(8, &sample(64, 64 << 20, 64 << 20), None), 3);
+        // Nothing to add, or nothing sampled.
+        assert_eq!(overlap.joining(0, &sample(64, 64 << 20, 64 << 20), None), 0);
+        assert_eq!(overlap.joining(8, &FetchSample::default(), Some(100)), 0);
     }
 }

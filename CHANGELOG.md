@@ -135,6 +135,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- The server warns when other files on the block cache's disks leave it less than half its size,
+  and logs when it has its space again. The cache keeps a fifth of each disk free, so on a disk
+  that other files fill it shrinks to 1 GiB, and queries found little of what they read cached
+  without any sign of why.
 - `POST /v1/ingest?table=<name>` (Experimental) appends newline-delimited JSON or an Arrow IPC
   stream, optionally gzip-compressed, to an Iceberg table through the insert buffer, and answers
   the rows and the snapshot that holds them. Inserts into tables with
@@ -176,10 +180,30 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 ### Faster
 
 - A scan that reads its files as they are listed, as the only scan of a read-only query does
-  while its table's manifests are not cached yet, reads them from S3 in twice as many streams
-  where a scan planned from its files would read them in more partitions, so that its fetches
-  overlap its decoding as a planned scan's do. Such a scan used to read in one stream per core
-  and keep the network link part idle on the first query of a table after a restart.
+  while its table's manifests are not cached yet, is given as many streams again where a scan
+  planned from its files would be read in more partitions. The added streams join while it runs,
+  in the share of what its first files read that it fetches from the object store, so that its
+  fetches overlap its decoding as a planned scan's do, and a scan of files on local disk keeps
+  one stream per core. Such a scan used to read in one stream per core, and leave the network
+  link part idle on the first query of a table after a restart. A planned scan whose added
+  partitions do not all fit in the query's memory splits as many of its groups as do, each
+  counted by what it reads of its largest file rather than the whole file, where it used to split
+  none.
+- A top-N (`ORDER BY ... LIMIT`, up to 1000 rows by default) reads the columns it only returns
+  for the rows it keeps, through filters, projections, hash joins of any type and exchanges, and
+  for a page past an `OFFSET` only for the page's rows. Each Parquet scan under it reads the
+  columns the plan reads, with a row id in place of the others, and the rows' other columns are
+  read after the top-N by file and row index, on the workers that read the files where the
+  top-N runs on them. A scan is narrowed only where the sizes of its row groups, pages and
+  dictionaries show that it saves most of their bytes, and, for a top-N in the order of a column
+  that the files are clustered by, of the files its filter would leave. On TPC-H and TPC-DS SF100,
+  top-N queries over joins with wide columns took 0.3 to 0.5 times as long warm on a cluster of
+  four workers and in one process (`lineitem` joined with `orders`, top 100: 1.6 s instead of
+  3.6 s on the cluster, 0.44 s instead of 1.35 s in one process); the plans of the TPC-H and
+  TPC-DS suites, and of ClickBench but for the late materialization it already did, are
+  unchanged. `lakeserve.optimizer.late_materialization_max_rows` (now 1000, was 100) caps the
+  rows, and `lakeserve.optimizer.late_materialization_min_bytes` (16 MiB) the bytes a scan must
+  save.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
   their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
   `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
@@ -227,6 +251,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   store. The `lakeserve_block_cache_peer_*` metrics count both sides. On four workers, first passes
   over TPC-DS and TPC-H at SF10 made 30-42% fewer requests to the store and took 1-6% less time,
   and warm passes at SF100 made almost none (3 instead of 583 over TPC-DS).
+- Reads from a peer's cache wait less. A worker's mesh and I/O threads, and four new threads that
+  serve other workers' reads, ask Linux 6.12 and later for a 100 µs time slice
+  (`runtime.latency_slice_us`; `0` keeps the kernel's), so that each of the handoffs of a read
+  preempts a busy query thread at once rather than waiting up to its slice; renicing them could
+  not. Reads spread over the connections kept to each worker, and the mesh writes payloads
+  without copying them first. On four workers over TPC-DS at SF100, a read of a block the peer
+  holds took 3.4 ms instead of 6.0 ms on first passes and 4.1 ms instead of 7.4 ms on warm ones;
+  query times did not change. On one host, the mesh carried 18 GB/s with 16 reads in flight, up
+  from 7 GB/s.
 
 ## 0.2.1 (2026-12-08)
 

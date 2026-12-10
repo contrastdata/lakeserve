@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::FutureExt;
 use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_mesh::proto::{BlockRead, ErrorMessage, OwnedRange, Peer};
-use lakeserve_mesh::{Frame, FrameKind, StreamSender};
+use lakeserve_mesh::{Frame, FrameKind, MeshResult, StreamSender};
 use lakeserve_storage::{
     BlockCache, BlockCacheObjectStore, PeerAnswer, PeerDeclined, PeerRead, PeerReadError,
     PeerReads, PeerReply, PeerStatus,
@@ -31,7 +32,6 @@ use prost::Message;
 use tokio::runtime::Handle;
 
 use crate::peers::Peers;
-use crate::planner::RANGE_BYTES;
 
 /// The most ranges the directory keeps: past it, it forgets the older half (two generations, as
 /// [`crate::locality::ReadLocality`] keeps its readers).
@@ -61,6 +61,8 @@ struct Inner {
     own: String,
     peers: Arc<Peers>,
     directory: Mutex<Directory>,
+    /// The connection to an owner the next read goes over, of those kept for reads of blocks.
+    next_lane: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +142,7 @@ impl PeerBlocks {
                 own,
                 peers,
                 directory: Mutex::default(),
+                next_lane: AtomicUsize::new(0),
             }),
         }
     }
@@ -240,9 +243,10 @@ impl Inner {
             start: read.range.start,
             end: read.range.end,
         };
-        // Reads of the blocks of one range share a connection; those of others spread over the
-        // connections kept to the owner for reads of blocks.
-        let lane = (read.range.start / RANGE_BYTES) as usize;
+        // Reads take the connections kept to the owner in turn. An owner sends the bytes of the
+        // reads on one connection in order, so a burst of reads on one would queue each behind the
+        // bytes of all before it and be held to the bandwidth of one connection.
+        let lane = self.next_lane.fetch_add(1, Ordering::Relaxed);
         let mux = self.peers.connect_for_blocks(address, lane).await?;
         let mut stream = mux.open();
         mux.send(Frame::new(
@@ -372,10 +376,13 @@ impl BlockServer {
         }
     }
 
-    /// Serves `read` on `stream`, without waiting for it.
+    /// Serves `read` on `stream`, without waiting for it, on the cache's serving runtime: its
+    /// threads are idle when a read arrives, so the read does not wait for a busy thread of the
+    /// cache's own runtime, and one that waits for memory or a lock holds up no router of the mesh.
     pub(crate) fn serve(&self, read: BlockRead, stream: StreamSender) {
         let server = self.clone();
-        self.runtime
+        self.cache
+            .serving_runtime()
             .spawn(async move { server.serve_read(read, stream).await });
     }
 
@@ -429,19 +436,43 @@ impl BlockServer {
                 self.cache.count_refused();
                 stream.finish().await
             }
+            // Bytes it fetches first are read on the cache's runtime, where the store's client
+            // runs.
+            (Ok(()), Some(serving)) if byte == FETCHING => {
+                self.runtime.spawn(async move {
+                    let fetched = store
+                        .read_for_peer(&location, read.size, &read.e_tag, range, &serving)
+                        .await;
+                    if let Err(e) = send_bytes(fetched, stream).await {
+                        log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
+                    }
+                });
+                return;
+            }
             (Ok(()), Some(serving)) => {
-                let read = store.read_for_peer(&location, read.size, &read.e_tag, range, &serving);
-                match read.await {
-                    Ok(bytes) => match stream.send(bytes).await {
-                        Ok(()) => stream.finish().await,
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => stream.fail(fail(e.to_string())).await,
-                }
+                let held = store.read_for_peer(&location, read.size, &read.e_tag, range, &serving);
+                send_bytes(held.await, stream).await
             }
         };
         if let Err(e) = sent {
             log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
+        }
+    }
+}
+
+/// Sends the bytes of a read, or why it failed, and ends the stream.
+async fn send_bytes(read: object_store::Result<Bytes>, mut stream: StreamSender) -> MeshResult<()> {
+    match read {
+        Ok(bytes) => {
+            stream.send(bytes).await?;
+            stream.finish().await
+        }
+        Err(e) => {
+            let error = ErrorMessage {
+                message: e.to_string(),
+                ..Default::default()
+            };
+            stream.fail(error).await
         }
     }
 }

@@ -1,0 +1,20 @@
+ProjectionExec: expr=[count(DISTINCT cs1.#0)@0 as #1, sum(cs1.#2)@1 as #3, sum(cs1.#4)@2 as #5]
+  GlobalLimitExec: skip=0, fetch=100
+    AggregateExec: mode=Final, gby=[], aggr=[count(DISTINCT cs1.#0), sum(cs1.#2), sum(cs1.#4)]
+      CoalescePartitionsExec
+        AggregateExec: mode=Partial, gby=[], aggr=[count(DISTINCT cs1.#0), sum(cs1.#2), sum(cs1.#4)]
+          HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(#0@0, #6@0)], key_summary_min_gaps=[29422]
+            CoalescePartitionsExec
+              HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#0@1, #7@1)], filter=#8@0 != #9@1, projection=[#0@1, #2@2, #4@3], key_summary_min_gaps=[2227]
+                CoalescePartitionsExec
+                  ProjectionExec: expr=[cs_warehouse_sk@0 as #8, cs_order_number@1 as #0, cs_ext_ship_cost@2 as #2, cs_net_profit@3 as #4]
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cc_call_center_sk@0, cs_call_center_sk@0)], projection=[cs_warehouse_sk@2, cs_order_number@3, cs_ext_ship_cost@4, cs_net_profit@5], key_summaries=off
+                      DataSourceExec: projection=[cc_call_center_sk], file_type=parquet, predicate=cc_county@25 IN (SET) ([Daviess County, Franklin Parish, Barrow County, Luce County, Fairfield County]), pruning_predicate=cc_county_null_count@2 != row_count@3 AND cc_county_min@0 <= Daviess County AND Daviess County <= cc_county_max@1 OR cc_county_null_count@2 != row_count@3 AND cc_county_min@0 <= Franklin Parish AND Franklin Parish <= cc_county_max@1 OR cc_county_null_count@2 != row_count@3 AND cc_county_min@0 <= Barrow County AND Barrow County <= cc_county_max@1 OR cc_county_null_count@2 != row_count@3 AND cc_county_min@0 <= Luce County AND Luce County <= cc_county_max@1 OR cc_county_null_count@2 != row_count@3 AND cc_county_min@0 <= Fairfield County AND Fairfield County <= cc_county_max@1, required_guarantees=[cc_county in (Barrow County, Daviess County, Fairfield County, Franklin Parish, Luce County)]
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ca_address_sk@0, cs_ship_addr_sk@0)], projection=[cs_call_center_sk@2, cs_warehouse_sk@3, cs_order_number@4, cs_ext_ship_cost@5, cs_net_profit@6], key_summaries=off
+                        CoalescePartitionsExec
+                          DataSourceExec: projection=[ca_address_sk], file_type=parquet, predicate=ca_state@8 = GA, pruning_predicate=ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= GA AND GA <= ca_state_max@1, required_guarantees=[ca_state in (GA)]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_ship_date_sk@0)], projection=[cs_ship_addr_sk@2, cs_call_center_sk@3, cs_warehouse_sk@4, cs_order_number@5, cs_ext_ship_cost@6, cs_net_profit@7]
+                          DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_date@2 >= 1999-04-01 AND d_date@2 <= 1999-05-31, pruning_predicate=d_date_null_count@1 != row_count@2 AND d_date_max@0 >= 1999-04-01 AND d_date_null_count@1 != row_count@2 AND d_date_min@3 <= 1999-05-31, required_guarantees=[]
+                          DataSourceExec: projection=[cs_ship_date_sk, cs_ship_addr_sk, cs_call_center_sk, cs_warehouse_sk, cs_order_number, cs_ext_ship_cost, cs_net_profit], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                DataSourceExec: projection=[cs_warehouse_sk@14 as #9, cs_order_number@17 as #7], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+            DataSourceExec: projection=[cr_order_number@16 as #6], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

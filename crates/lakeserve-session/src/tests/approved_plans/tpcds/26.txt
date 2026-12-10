@@ -1,0 +1,19 @@
+ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, #1@1 as #1, #2@2 as #2, #3@3 as #3, #4@4 as #4]
+  SortPreservingMergeExec: [#0@0 ASC], fetch=100
+    ProjectionExec: expr=[#5@0 as #0, avg(catalog_sales.#6)@1 as #1, avg(catalog_sales.#7)@2 as #2, avg(catalog_sales.#8)@3 as #3, avg(catalog_sales.#9)@4 as #4]
+      SortExec: TopK(fetch=100), expr=[#5@0 ASC], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#5@0 as #5], aggr=[avg(catalog_sales.#6), avg(catalog_sales.#7), avg(catalog_sales.#8), avg(catalog_sales.#9)]
+          RepartitionExec: partitioning=Hash([#5@0], 64), input_partitions=3
+            AggregateExec: mode=Partial, gby=[#5@4 as #5], aggr=[avg(catalog_sales.#6), avg(catalog_sales.#7), avg(catalog_sales.#8), avg(catalog_sales.#9)]
+              ProjectionExec: expr=[cs_quantity@0 as #6, cs_list_price@1 as #7, cs_sales_price@2 as #9, cs_coupon_amt@3 as #8, i_item_id@4 as #5]
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_promo_sk@0, cs_promo_sk@0)], projection=[cs_quantity@2, cs_list_price@3, cs_sales_price@4, cs_coupon_amt@5, i_item_id@6], key_summaries=off
+                  DataSourceExec: projection=[p_promo_sk], file_type=parquet, predicate=p_channel_email@9 = N OR p_channel_event@14 = N, pruning_predicate=p_channel_email_null_count@2 != row_count@3 AND p_channel_email_min@0 <= N AND N <= p_channel_email_max@1 OR p_channel_event_null_count@6 != row_count@3 AND p_channel_event_min@4 <= N AND N <= p_channel_event_max@5, required_guarantees=[]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cs_item_sk@0, i_item_sk@0)], projection=[cs_promo_sk@1, cs_quantity@2, cs_list_price@3, cs_sales_price@4, cs_coupon_amt@5, i_item_id@7], key_summaries=off
+                    CoalescePartitionsExec
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cd_demo_sk@0, cs_bill_cdemo_sk@0)], projection=[cs_item_sk@2, cs_promo_sk@3, cs_quantity@4, cs_list_price@5, cs_sales_price@6, cs_coupon_amt@7], key_summaries=off
+                        CoalescePartitionsExec
+                          DataSourceExec: projection=[cd_demo_sk], file_type=parquet, predicate=cd_gender@1 = F AND cd_marital_status@2 = W AND cd_education_status@3 = Primary, pruning_predicate=cd_gender_null_count@2 != row_count@3 AND cd_gender_min@0 <= F AND F <= cd_gender_max@1 AND cd_marital_status_null_count@6 != row_count@3 AND cd_marital_status_min@4 <= W AND W <= cd_marital_status_max@5 AND cd_education_status_null_count@9 != row_count@3 AND cd_education_status_min@7 <= Primary AND Primary <= cd_education_status_max@8, required_guarantees=[cd_education_status in (Primary), cd_gender in (F), cd_marital_status in (W)]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_sold_date_sk@0)], projection=[cs_bill_cdemo_sk@2, cs_item_sk@3, cs_promo_sk@4, cs_quantity@5, cs_list_price@6, cs_sales_price@7, cs_coupon_amt@8]
+                          DataSourceExec: projection=[d_date_sk], file_type=parquet, predicate=d_year@6 = 1998, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 1998 AND 1998 <= d_year_max@1, required_guarantees=[d_year in (1998)]
+                          DataSourceExec: projection=[cs_sold_date_sk, cs_bill_cdemo_sk, cs_item_sk, cs_promo_sk, cs_quantity, cs_list_price, cs_sales_price, cs_coupon_amt], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    DataSourceExec: projection=[i_item_sk, i_item_id], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

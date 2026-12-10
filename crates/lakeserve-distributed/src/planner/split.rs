@@ -544,6 +544,7 @@ mod tests {
         let size = 4 + mib(200) + 1000;
         let file =
             PartitionedFile::new("f".to_string(), size).with_extension(ParquetScanMetadata {
+                dictionaries: None,
                 row_groups,
                 columns: vec![].into(),
             });
@@ -642,6 +643,7 @@ mod tests {
         let unit = |group: i64| {
             let mut unit =
                 PartitionedFile::new("f".to_string(), size).with_extension(ParquetScanMetadata {
+                    dictionaries: None,
                     row_groups: row_groups
                         .iter()
                         .map(|g| ParquetRowGroup {
@@ -707,6 +709,7 @@ mod tests {
             .collect();
         let file =
             PartitionedFile::new("f".to_string(), size).with_extension(ParquetScanMetadata {
+                dictionaries: None,
                 row_groups,
                 columns: vec![].into(),
             });
@@ -737,6 +740,7 @@ mod tests {
         let size = 4 + 8 * 1024 + 100;
         let file =
             PartitionedFile::new("f".to_string(), size).with_extension(ParquetScanMetadata {
+                dictionaries: None,
                 row_groups,
                 columns: vec![].into(),
             });

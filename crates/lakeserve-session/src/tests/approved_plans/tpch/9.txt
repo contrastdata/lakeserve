@@ -1,0 +1,27 @@
+ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, #1@1 as #1, #2@2 as #2]
+  SortPreservingMergeExec: [#0@0 ASC, #1@1 DESC NULLS LAST]
+    ProjectionExec: expr=[#3@0 as #0, #4@1 as #1, sum(profit.#5)@2 as #2]
+      SortExec: expr=[#3@0 ASC, #4@1 DESC NULLS LAST], preserve_partitioning=[true]
+        AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3, #4@1 as #4], aggr=[sum(profit.#5)]
+          RepartitionExec: partitioning=Hash([#3@0, #4@1], 64), input_partitions=64
+            AggregateExec: mode=Partial, gby=[#3@0 as #3, #4@1 as #4], aggr=[sum(profit.#5)]
+              ProjectionExec: expr=[n_name@1 as #3, date_part(year, o_orderdate@4) as #4, l_extendedprice@6 * (1 - l_discount@7) - ps_supplycost@3 * l_quantity@5 as #5]
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(p_partkey@2, l_partkey@1), (s_suppkey@3, l_suppkey@2)], projection=[n_nationkey@0, n_name@1, s_nationkey@4, ps_supplycost@7, o_orderdate@8, l_quantity@11, l_extendedprice@12, l_discount@13], key_summaries=off
+                  RepartitionExec: partitioning=Hash([p_partkey@2, s_suppkey@3], 64), input_partitions=64
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@0, s_nationkey@2)], key_summaries=off
+                      DataSourceExec: projection=[n_nationkey, n_name], file_type=parquet
+                      HashJoinExec: mode=Partitioned, join_type=Inner, on=[(p_partkey@0, ps_partkey@2)], key_summary_min_gaps=[49550]
+                        RepartitionExec: partitioning=Hash([p_partkey@0], 64), input_partitions=25
+                          DataSourceExec: projection=[p_partkey], file_type=parquet, predicate=p_name@1 LIKE %green%
+                        RepartitionExec: partitioning=Hash([ps_partkey@2], 64), input_partitions=64
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_suppkey@0, ps_suppkey@1)], key_summaries=off
+                            CoalescePartitionsExec
+                              DataSourceExec: projection=[s_suppkey, s_nationkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                            RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=64
+                              DataSourceExec: projection=[ps_partkey, ps_suppkey, ps_supplycost], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  RepartitionExec: partitioning=Hash([l_partkey@1, l_suppkey@2], 64), input_partitions=64
+                    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_orderkey@0, l_orderkey@0)], projection=[o_orderdate@1, l_partkey@3, l_suppkey@4, l_quantity@5, l_extendedprice@6, l_discount@7], key_summaries=off
+                      RepartitionExec: partitioning=Hash([o_orderkey@0], 64), input_partitions=64
+                        DataSourceExec: projection=[o_orderkey, o_orderdate], file_type=parquet
+                      RepartitionExec: partitioning=Hash([l_orderkey@0], 64), input_partitions=64
+                        DataSourceExec: projection=[l_orderkey, l_partkey, l_suppkey, l_quantity, l_extendedprice, l_discount], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible

@@ -22,6 +22,7 @@ lakeserve-telemetry = { path = "../lakeserve-telemetry" }
 
 async-trait = { workspace = true }
 datafusion = { workspace = true }
+datafusion-spark = { workspace = true }
 futures = { workspace = true }
 hashbrown = { workspace = true }
 log = { workspace = true }

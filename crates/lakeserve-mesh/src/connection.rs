@@ -4,9 +4,13 @@
 //! both sides before any other frame is accepted. Until then a peer may declare frames of at most
 //! 1 KiB, and a listener authenticates at most 1024 connections at once. The frames that follow
 //! are neither encrypted nor authenticated. A writer task sends queued frames, control frames
-//! ahead of data frames, and a reader task forwards incoming frames.
+//! ahead of data frames, writing each payload from where it lies rather than copying it into a
+//! buffer first; whoever takes the connection reads its incoming frames ([`Incoming`]),
+//! in the task that routes them, so that a frame reaches its stream without passing through
+//! another task first.
 
 use std::future::Future;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,14 +18,16 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
+use tokio::io::AsyncWriteExt;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc};
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Framed, FramedParts};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{MeshError, MeshResult};
-use crate::frame::{Frame, FrameCodec, FrameKind, MAX_FRAME_PAYLOAD};
+use crate::frame::{Frame, FrameCodec, FrameKind, HEADER_LEN, MAX_FRAME_PAYLOAD};
 use crate::proto::{Hello, HelloAck};
 use crate::runtime::on_runtime;
 
@@ -49,6 +55,11 @@ const UNACKNOWLEDGED_TIMEOUT: Duration = Duration::from_secs(10);
 const NONCE_LEN: usize = 32;
 /// Frames queued per connection and direction before senders wait.
 pub(crate) const QUEUE_FRAMES: usize = 1024;
+/// The most frames, and bytes, that one write of the writer task sends: many small frames go in
+/// one system call, while a control frame queued during a write waits for a few data frames at
+/// most.
+const WRITE_FRAMES: usize = 64;
+const WRITE_BYTES: usize = 512 << 10;
 
 /// The mesh's shared secret.
 #[derive(Clone)]
@@ -92,6 +103,39 @@ fn nonce() -> MeshResult<Vec<u8>> {
 }
 
 type Transport = Framed<TcpStream, FrameCodec>;
+
+/// A connection's incoming frames, read by the task that takes them.
+pub(crate) struct Incoming {
+    stream: Framed<OwnedReadHalf, FrameCodec>,
+    shutdown: CancellationToken,
+    peer: SocketAddr,
+}
+
+impl std::fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Incoming")
+            .field("peer", &self.peer)
+            .finish()
+    }
+}
+
+impl Incoming {
+    /// The next frame; `None` once either side ended the connection or it failed. Ending
+    /// the connection, it cancels the connection's writer too.
+    pub(crate) async fn next(&mut self) -> Option<Frame> {
+        let frame = tokio::select! {
+            _ = self.shutdown.cancelled() => None,
+            frame = self.stream.next() => frame,
+        };
+        match frame {
+            Some(Ok(frame)) => return Some(frame),
+            Some(Err(e)) => log::warn!("mesh connection with {} failed: {e}", self.peer),
+            None => {}
+        }
+        self.shutdown.cancel();
+        None
+    }
+}
 
 /// Which end of the handshake a connection takes.
 #[derive(Debug, Clone, Copy)]
@@ -212,7 +256,7 @@ impl Sender {
 pub struct Connection {
     pub(crate) peer: SocketAddr,
     pub(crate) sender: Sender,
-    pub(crate) receiver: mpsc::Receiver<Frame>,
+    pub(crate) incoming: Incoming,
     /// The mesh runtime, which drives the connection.
     pub(crate) runtime: Handle,
 }
@@ -264,13 +308,22 @@ impl Connection {
             .map_err(|_| MeshError::Timeout(format!("handshake with {peer}")))??;
         transport.codec_mut().max_payload = MAX_FRAME_PAYLOAD;
 
-        let (sink, stream) = transport.split();
+        // The handshake sent all it wrote; what it read past its last frame begins the next, and
+        // may hold whole frames: the reader must decode them before it waits for the socket.
+        let parts = transport.into_parts();
+        let (read, write) = parts.io.into_split();
+        let mut read = FramedParts::new::<Frame>(read, parts.codec);
+        read.read_buf = parts.read_buf;
+        let stream = Framed::from_parts(read);
         let (control, control_rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
         let (data, data_rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
-        let (incoming, receiver) = mpsc::channel::<Frame>(QUEUE_FRAMES);
         let shutdown = CancellationToken::new();
-        runtime.spawn(write_frames(sink, control_rx, data_rx, shutdown.clone()));
-        runtime.spawn(read_frames(stream, incoming, peer, shutdown.clone()));
+        runtime.spawn(write_frames(write, control_rx, data_rx, shutdown.clone()));
+        let incoming = Incoming {
+            stream,
+            shutdown: shutdown.clone(),
+            peer,
+        };
         Ok(Self {
             peer,
             sender: Sender {
@@ -278,7 +331,7 @@ impl Connection {
                 data,
                 shutdown,
             },
-            receiver,
+            incoming,
             runtime,
         })
     }
@@ -348,12 +401,13 @@ fn is_connection_error(e: &std::io::Error) -> bool {
 
 /// Writes queued frames, control frames first, flushing once per batch of ready frames.
 async fn write_frames(
-    mut sink: futures::stream::SplitSink<Transport, Frame>,
+    mut socket: OwnedWriteHalf,
     mut control: mpsc::Receiver<Frame>,
     mut data: mpsc::Receiver<Frame>,
     shutdown: CancellationToken,
 ) {
-    'write: loop {
+    let mut frames = Vec::with_capacity(WRITE_FRAMES);
+    loop {
         let frame = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
@@ -361,48 +415,50 @@ async fn write_frames(
             Some(frame) = data.recv() => frame,
             else => break,
         };
-        if sink.feed(frame).await.is_err() {
-            break;
-        }
-        while let Ok(frame) = control.try_recv().or_else(|_| data.try_recv()) {
-            if sink.feed(frame).await.is_err() {
-                break 'write;
+        // What else is queued goes in the same write, control frames first.
+        let mut bytes = frame.payload.len();
+        frames.push(frame);
+        while frames.len() < WRITE_FRAMES && bytes < WRITE_BYTES {
+            match control.try_recv().or_else(|_| data.try_recv()) {
+                Ok(frame) => {
+                    bytes += frame.payload.len();
+                    frames.push(frame);
+                }
+                Err(_) => break,
             }
         }
-        if sink.flush().await.is_err() {
+        if let Err(e) = write_all(&mut socket, &frames).await {
+            log::debug!("mesh write failed: {e}");
             break;
         }
+        frames.clear();
     }
     shutdown.cancel();
-    let _ = sink.close().await;
+    let _ = socket.shutdown().await;
 }
 
-/// Forwards incoming frames until either side ends the connection.
-async fn read_frames(
-    mut stream: futures::stream::SplitStream<Transport>,
-    incoming: mpsc::Sender<Frame>,
-    peer: SocketAddr,
-    shutdown: CancellationToken,
-) {
-    loop {
-        let frame = tokio::select! {
-            _ = shutdown.cancelled() => break,
-            frame = stream.next() => frame,
-        };
-        match frame {
-            Some(Ok(frame)) => {
-                if incoming.send(frame).await.is_err() {
-                    break;
-                }
-            }
-            Some(Err(e)) => {
-                log::warn!("mesh connection with {peer} failed: {e}");
-                break;
-            }
-            None => break,
+/// Writes `frames` with as few system calls as the socket takes, each payload from where it lies.
+async fn write_all(socket: &mut OwnedWriteHalf, frames: &[Frame]) -> MeshResult<()> {
+    let headers = frames
+        .iter()
+        .map(Frame::header)
+        .collect::<MeshResult<Vec<[u8; HEADER_LEN]>>>()?;
+    let mut slices = Vec::with_capacity(2 * frames.len());
+    for (header, frame) in headers.iter().zip(frames) {
+        slices.push(IoSlice::new(header));
+        if !frame.payload.is_empty() {
+            slices.push(IoSlice::new(&frame.payload));
         }
     }
-    shutdown.cancel();
+    let mut rest = &mut slices[..];
+    while !rest.is_empty() {
+        let written = socket.write_vectored(rest).await?;
+        if written == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+        }
+        IoSlice::advance_slices(&mut rest, written);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -443,8 +499,98 @@ mod tests {
             .send(Frame::new(FrameKind::End, 1, vec![]))
             .await
             .unwrap();
-        assert_eq!(server.receiver.recv().await.unwrap().kind, FrameKind::Data);
-        assert_eq!(server.receiver.recv().await.unwrap().kind, FrameKind::End);
+        assert_eq!(server.incoming.next().await.unwrap().kind, FrameKind::Data);
+        assert_eq!(server.incoming.next().await.unwrap().kind, FrameKind::End);
+    }
+
+    #[tokio::test]
+    async fn frames_written_in_batches_arrive_whole_and_in_order() {
+        let (client, server) = pair(b"secret", b"secret").await;
+        let (client, mut server) = (client.unwrap(), server.unwrap());
+        // Far more than a socket buffer holds, so that writes are partial and batches large.
+        let frames = 300u64;
+        let sender = client.sender.clone();
+        let writer = tokio::spawn(async move {
+            for i in 0..frames {
+                let payload = vec![i as u8; (i as usize * 7919) % (256 << 10)];
+                sender
+                    .send(Frame::new(FrameKind::Data, i, payload))
+                    .await
+                    .unwrap();
+                if i % 50 == 0 {
+                    sender
+                        .send(Frame::new(
+                            FrameKind::Credit,
+                            i,
+                            7u64.to_le_bytes().to_vec(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut data = 0;
+        while data < frames {
+            let frame = server.incoming.next().await.unwrap();
+            if frame.kind == FrameKind::Credit {
+                assert_eq!(&frame.payload[..], &7u64.to_le_bytes());
+                continue;
+            }
+            assert_eq!(frame.stream, data);
+            assert_eq!(frame.payload.len(), (data as usize * 7919) % (256 << 10));
+            assert!(frame.payload.iter().all(|&b| b == data as u8));
+            data += 1;
+        }
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_frame_read_with_the_handshake_is_delivered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let secret = Secret::new(b"secret");
+        let accepting = secret.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            Connection::accept(stream, &accepting, &Handle::current()).await
+        });
+        // A client that sends its first frame in the same write as its last of the handshake, so
+        // that the server reads both at once.
+        let mut client = Framed::new(
+            TcpStream::connect(address).await.unwrap(),
+            FrameCodec::handshake(),
+        );
+        let client_nonce = nonce().unwrap();
+        let hello = Hello {
+            nonce: client_nonce.clone(),
+            proof: vec![],
+        };
+        client
+            .send(Frame::control(FrameKind::Hello, &hello))
+            .await
+            .unwrap();
+        let hello: Hello = next_frame(&mut client, FrameKind::Hello)
+            .await
+            .unwrap()
+            .decode_message()
+            .unwrap();
+        let proof = secret.proof(b"client", &hello.nonce, &client_nonce);
+        client
+            .feed(Frame::control(FrameKind::HelloAck, &HelloAck { proof }))
+            .await
+            .unwrap();
+        client
+            .feed(Frame::new(FrameKind::Data, 3, vec![9u8]))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let mut server = server.await.unwrap().unwrap();
+        // Without the frame decoded at once, the server waits for bytes that never come.
+        let frame = tokio::time::timeout(Duration::from_secs(5), server.incoming.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((frame.kind, frame.stream), (FrameKind::Data, 3));
     }
 
     #[tokio::test]
@@ -464,7 +610,7 @@ mod tests {
             .send(Frame::new(FrameKind::Data, 1, payload.clone()))
             .await
             .unwrap();
-        assert_eq!(server.receiver.recv().await.unwrap().payload, payload);
+        assert_eq!(server.incoming.next().await.unwrap().payload, payload);
     }
 
     #[tokio::test]

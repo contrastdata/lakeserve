@@ -490,6 +490,8 @@ pub struct BlockCache {
     prefetch_room: u64,
     /// Where blocks that other servers own are read, if this server is one of a cluster's.
     peers: OnceLock<Arc<dyn PeerReads>>,
+    /// Where peers' reads of this cache's blocks are served, if not on `runtime`.
+    serving: OnceLock<Handle>,
     /// The bytes of reads from peers in flight, bounded as `fetches` bound those from the store,
     /// apart from them: a read from a peer waits for the peer, which may wait for its own fetches
     /// from the store, so the two never wait for each other's permits.
@@ -614,6 +616,7 @@ impl BlockCache {
             io: io_rate::IoRate::default(),
             prefetch_room: write_queue_size / 2,
             peers: OnceLock::new(),
+            serving: OnceLock::new(),
             peer_fetches: Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK),
             peer_serving: Arc::new(Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK)),
             peer: peers::PeerCounters::default(),
@@ -645,9 +648,21 @@ impl BlockCache {
     }
 
     /// The runtime of the cache's own work, its fetches and writes, which query operators do not
-    /// hold: where its serving of peers' reads runs too.
+    /// hold.
     pub fn runtime(&self) -> &Handle {
         &self.runtime
+    }
+
+    /// Serves peers' reads of this cache's blocks on `runtime`, whose threads have nothing else to
+    /// do, rather than on the cache's own, whose threads may all be busy when a read arrives. Set
+    /// once; later calls change nothing.
+    pub fn serve_peers_on(&self, runtime: Handle) {
+        let _ = self.serving.set(runtime);
+    }
+
+    /// Where peers' reads of this cache's blocks are served.
+    pub fn serving_runtime(&self) -> &Handle {
+        self.serving.get().unwrap_or(&self.runtime)
     }
 
     /// Counts a peer's read that this cache declined, as [`PeerStatus::Busy`].
