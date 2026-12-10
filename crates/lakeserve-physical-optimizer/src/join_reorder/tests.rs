@@ -53,8 +53,11 @@ fn test_recursive_optimizer_with_boundaries() -> Result<()> {
     )?);
 
     let join_reorder = JoinReorder::default();
-    let optimized_plan =
-        join_reorder.find_and_optimize_regions(aggregate.clone(), &join_reorder.options, None)?;
+    let optimized_plan = join_reorder.find_and_optimize_regions(
+        aggregate.clone(),
+        &join_reorder.options,
+        &SessionStatistics::default(),
+    )?;
 
     // Should complete without errors and preserve the structure
     assert_eq!(optimized_plan.name(), "AggregateExec");
@@ -148,8 +151,11 @@ fn test_recursive_boundary_handling_with_aggregate() -> Result<()> {
     let root_plan = Arc::new(ProjectionExec::try_new(projection_exprs, aggregate)?);
 
     let join_reorder = JoinReorder::default();
-    let optimized_plan =
-        join_reorder.find_and_optimize_regions(root_plan.clone(), &join_reorder.options, None)?;
+    let optimized_plan = join_reorder.find_and_optimize_regions(
+        root_plan.clone(),
+        &join_reorder.options,
+        &SessionStatistics::default(),
+    )?;
 
     // The optimized plan should have the same structure at the top level
     // (ProjectionExec -> AggregateExec), with joins underneath optimized
@@ -252,7 +258,7 @@ fn test_nested_boundary_handling() -> Result<()> {
     let optimized_plan = join_reorder.find_and_optimize_regions(
         upper_aggregate.clone(),
         &join_reorder.options,
-        None,
+        &SessionStatistics::default(),
     )?;
 
     // Should complete without errors and preserve the aggregate boundaries
@@ -339,8 +345,11 @@ fn test_nested_reorderable_region_under_leaf_is_optimized() -> Result<()> {
     )?);
 
     let join_reorder = JoinReorder::default();
-    let optimized_plan =
-        join_reorder.find_and_optimize_regions(root, &join_reorder.options, None)?;
+    let optimized_plan = join_reorder.find_and_optimize_regions(
+        root,
+        &join_reorder.options,
+        &SessionStatistics::default(),
+    )?;
 
     // Root region should be optimized (>= 3 relations), producing a ProjectionExec.
     assert_eq!(optimized_plan.name(), "ProjectionExec");
@@ -434,8 +443,11 @@ fn test_reorder_with_complex_projection() -> Result<()> {
 
     // 4. Run the optimizer
     let optimizer = JoinReorder::default();
-    let optimized_plan =
-        optimizer.find_and_optimize_regions(original_plan.clone(), &optimizer.options, None)?;
+    let optimized_plan = optimizer.find_and_optimize_regions(
+        original_plan.clone(),
+        &optimizer.options,
+        &SessionStatistics::default(),
+    )?;
 
     // 5. Assertions
     assert_eq!(optimized_plan.name(), "ProjectionExec");
@@ -655,7 +667,8 @@ fn test_plan_shape_star_schema_dp_completes_and_is_locked() -> Result<()> {
     let root = hash_inner_join(j2, dim_l, "f_id", "l_id")?;
 
     let reorder = JoinReorder::default();
-    let optimized = reorder.find_and_optimize_regions(root, &reorder.options, None)?;
+    let optimized =
+        reorder.find_and_optimize_regions(root, &reorder.options, &SessionStatistics::default())?;
 
     // The optimizer must wrap the reordered join tree in a ProjectionExec that pins the
     // original output column order. This is itself an invariant we want locked.
@@ -731,7 +744,8 @@ fn test_plan_shape_greedy_fallback_when_emit_threshold_exceeded() -> Result<()> 
         ..JoinReorderOptions::default()
     };
     let reorder = JoinReorder::new(opts);
-    let optimized = reorder.find_and_optimize_regions(root, &reorder.options, None)?;
+    let optimized =
+        reorder.find_and_optimize_regions(root, &reorder.options, &SessionStatistics::default())?;
 
     assert_eq!(optimized.name(), "ProjectionExec");
     let join_tree = Arc::clone(optimized.children()[0]);
@@ -782,7 +796,8 @@ fn test_plan_shape_snowflake_chain_dp_completes() -> Result<()> {
     let root = hash_inner_join(j3, d4, "f_id", "d_id")?;
 
     let reorder = JoinReorder::default();
-    let optimized = reorder.find_and_optimize_regions(root, &reorder.options, None)?;
+    let optimized =
+        reorder.find_and_optimize_regions(root, &reorder.options, &SessionStatistics::default())?;
     assert_eq!(optimized.name(), "ProjectionExec");
     let join_tree = Arc::clone(optimized.children()[0]);
     let shape_str = shape(&join_tree);
@@ -823,7 +838,8 @@ fn test_joins_match_an_equivalence_class_once() -> Result<()> {
     let root = hash_inner_join(hash_inner_join(c, a, "c_id", "a_id")?, b, "c_id", "b_id")?;
 
     let reorder = JoinReorder::default();
-    let optimized = reorder.find_and_optimize_regions(root, &reorder.options, None)?;
+    let optimized =
+        reorder.find_and_optimize_regions(root, &reorder.options, &SessionStatistics::default())?;
     let mut joins = vec![];
     let mut plans = vec![optimized];
     while let Some(plan) = plans.pop() {
@@ -846,7 +862,11 @@ fn test_plan_shape_two_relation_join_is_not_reordered() -> Result<()> {
     let root = hash_inner_join(a, b, "a_id", "b_id")?;
 
     let reorder = JoinReorder::default();
-    let optimized = reorder.find_and_optimize_regions(root.clone(), &reorder.options, None)?;
+    let optimized = reorder.find_and_optimize_regions(
+        root.clone(),
+        &reorder.options,
+        &SessionStatistics::default(),
+    )?;
 
     assert_eq!(shape(&optimized), shape(&(root as Arc<dyn ExecutionPlan>)));
     assert!(

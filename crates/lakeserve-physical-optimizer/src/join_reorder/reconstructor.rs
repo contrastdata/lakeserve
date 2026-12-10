@@ -37,8 +37,8 @@ pub struct PlanReconstructor<'a> {
     pending_filters: Vec<PendingFilter>,
     /// Required stable columns for each JoinSet in the chosen join tree.
     ///
-    /// When present, the reconstructor will add projections to keep join inputs/outputs narrow
-    /// before `JoinSelection` runs, which can significantly impact physical operator choices.
+    /// When present, the reconstructor will add projections to keep join inputs/outputs narrow,
+    /// which can significantly impact physical operator choices.
     required_output_cols: JoinSetMap<HashSet<(usize, usize)>>,
 }
 
@@ -445,7 +445,7 @@ impl<'a> PlanReconstructor<'a> {
                 left_set,
                 right_set,
                 edge_indices,
-            } => self.reconstruct_join(*left_set, *right_set, edge_indices)?,
+            } => self.reconstruct_join(*left_set, *right_set, edge_indices, dp_plan.mode)?,
         };
 
         // If we just reconstructed the root join set (entire reorderable region),
@@ -524,12 +524,14 @@ impl<'a> PlanReconstructor<'a> {
         Ok((plan, column_map))
     }
 
-    /// Reconstruct Join node.
+    /// Reconstruct Join node, a hash join in the `mode` the enumerator decided (see
+    /// [`DPPlan::mode`]), and partitioned without one.
     fn reconstruct_join(
         &mut self,
         left_set: JoinSet,
         right_set: JoinSet,
         edge_indices: &[usize],
+        mode: Option<PartitionMode>,
     ) -> Result<(Arc<dyn ExecutionPlan>, ColumnMap)> {
         let current_join_set = left_set | right_set;
         // Find left and right subplans from DP table
@@ -622,10 +624,10 @@ impl<'a> PlanReconstructor<'a> {
             left_plan,
             right_plan,
             on_conditions,
-            join_filter,         // Use JoinEdge.filter for non-equi conditions
-            &join_type,          // Use determined join type
-            projection.clone(),  // projection
-            PartitionMode::Auto, // partition_mode
+            join_filter,        // Use JoinEdge.filter for non-equi conditions
+            &join_type,         // Use determined join type
+            projection.clone(), // projection
+            mode.unwrap_or(PartitionMode::Partitioned),
             null_equality,
             false, // null_aware
         )?);
@@ -1357,6 +1359,14 @@ impl<'a> PlanReconstructor<'a> {
             result = Arc::new(BinaryExpr::new(result, Operator::And, filter));
         }
         Ok(result)
+    }
+
+    /// The joins reconstructed so far, each with the relations it joins.
+    pub fn joins(&self) -> impl Iterator<Item = (JoinSet, &Arc<dyn ExecutionPlan>)> {
+        self.plan_cache
+            .iter()
+            .filter(|(set, _)| set.cardinality() > 1)
+            .map(|(set, (plan, _))| (*set, plan))
     }
 
     /// Clear plan cache.

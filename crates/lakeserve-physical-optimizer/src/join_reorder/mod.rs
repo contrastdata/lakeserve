@@ -9,8 +9,8 @@ use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::joins::HashJoinExec;
-use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, displayable, replace_children_if_necessary};
 use lakeserve_common_datafusion::history::{CardinalityHistory, observed_joins_hidden};
@@ -22,12 +22,13 @@ use crate::join_reorder::builder::{
 };
 use crate::join_reorder::dp_plan::DPPlan;
 use crate::join_reorder::enumerator::{
-    JoinReorderFallbackReason, JoinReorderStatus, PlanEnumerator,
+    JoinReorderFallbackReason, JoinReorderStatus, PlanEnumerator, RegionGrouping,
 };
 use crate::join_reorder::graph::{QueryGraph, StableColumn};
 use crate::join_reorder::join_set::{JoinSet, JoinSetMap, JoinSetSet};
 use crate::join_reorder::reconstructor::PlanReconstructor;
-use crate::statistics::session_statistics;
+use crate::join_shape::Grouping;
+use crate::statistics::{SessionStatistics, session_statistics};
 
 mod builder;
 mod cardinality_estimator;
@@ -61,13 +62,15 @@ pub struct JoinReorderOptions {
     /// The weight of rows against bytes in the size of a join's inputs and output, as Spark's
     /// `spark.sql.cbo.joinReorder.card.weight`: 1 counts rows only.
     pub row_count_weight: f64,
-    /// The weight of the rows a join moves between workers: both inputs of a partitioned join,
-    /// the build side of a broadcast one.
+    /// The weight of the rows a join moves between partitions: both inputs of a partitioned
+    /// join, the build side of a collected one.
     pub network_weight: f64,
-    /// The bytes and rows below which a join broadcasts its build side, as join selection
-    /// decides: the session's `hash_join_single_partition_threshold` and `_rows`.
-    pub broadcast_bytes: usize,
-    pub broadcast_rows: usize,
+    /// The bytes and rows below which join selection collects a build: the session's
+    /// `hash_join_single_partition_threshold` and `_rows`.
+    pub collect_bytes: usize,
+    pub collect_rows: usize,
+    /// The partitions of the query, among which a collected build is shared.
+    pub partitions: usize,
     /// The rows that earlier queries observed of scans and joins, which take the place of
     /// estimates of the same (see `lakeserve_common_datafusion::history`).
     pub history: Option<Arc<CardinalityHistory>>,
@@ -89,8 +92,9 @@ impl Default for JoinReorderOptions {
             output_weight: 1.0,
             row_count_weight: 0.7,
             network_weight: 1.0,
-            broadcast_bytes: 1024 * 1024,
-            broadcast_rows: 128 * 1024,
+            collect_bytes: 1024 * 1024,
+            collect_rows: 128 * 1024,
+            partitions: 1,
             history: None,
         }
     }
@@ -191,17 +195,13 @@ impl PhysicalOptimizerRule for JoinReorder {
             return Ok(plan);
         }
 
-        // Copy selective dimension keys below aggregates and semi joins whose filter side is
-        // more than a scan, which join enumeration never reorders across. This runs first so
-        // that enumeration sees the statistics of the reduced inputs.
         let statistics = session_statistics(context);
-        let plan = early_filter::propagate(plan, config, &self.options, statistics.estimates())?;
-
         // Search and optimize reorderable regions. We traverse bottom-up so nested reorderable
         // regions inside "leaf" plans (as seen by a higher-level region) are also visited.
         let options = JoinReorderOptions {
-            broadcast_bytes: config.optimizer.hash_join_single_partition_threshold,
-            broadcast_rows: config.optimizer.hash_join_single_partition_threshold_rows,
+            collect_bytes: config.optimizer.hash_join_single_partition_threshold,
+            collect_rows: config.optimizer.hash_join_single_partition_threshold_rows,
+            partitions: config.execution.target_partitions,
             // A query planned without the history, or without the joins it observed, to time it
             // so, does without them here.
             history: self
@@ -215,7 +215,7 @@ impl PhysicalOptimizerRule for JoinReorder {
         // the history observed of them as every other rule sees them; the enumerator adds what
         // it observed of their joins. So the join order planned without observed joins is the
         // one planning picks when the reorder keeps no history.
-        self.find_and_optimize_regions(plan, &options, statistics.registry())
+        self.find_and_optimize_regions(plan, &options, &statistics)
     }
 
     fn name(&self) -> &str {
@@ -233,9 +233,9 @@ impl JoinReorder {
         &self,
         plan: Arc<dyn ExecutionPlan>,
         options: &JoinReorderOptions,
-        registry: Option<&StatisticsRegistry>,
+        statistics: &SessionStatistics<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.optimize_regions(plan, options, registry, Some(false))
+        self.optimize_regions(plan, options, statistics, None, Some(false))
     }
 
     /// [`Self::find_and_optimize_regions`] of `plan`, which a region rooted above it holds whole
@@ -244,11 +244,13 @@ impl JoinReorder {
     /// within it plan no region of their own: a region of no more than `max_relations` relations
     /// is built whole from its root, seen through every inner join and plain projection. A larger
     /// one is cut where the graph fills, so each of its joins is tried in turn, bottom-up.
+    /// `grouping` tells what the nearest aggregation above `plan` groups its rows by.
     fn optimize_regions(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         options: &JoinReorderOptions,
-        registry: Option<&StatisticsRegistry>,
+        statistics: &SessionStatistics<'_>,
+        grouping: Option<&Grouping>,
         absorbed: Option<bool>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         trace!("find_and_optimize_regions: Processing {}", plan.name());
@@ -261,11 +263,19 @@ impl JoinReorder {
 
         // Optimize children first so any nested reorderable regions inside "leaf" plans
         // (from the perspective of the current region) are not skipped.
+        let groupings = Grouping::of_children(&plan, grouping);
         let optimized_children = plan
             .children()
             .into_iter()
-            .map(|child| {
-                self.optimize_regions(Arc::clone(child), options, registry, children_absorbed)
+            .zip(&groupings)
+            .map(|(child, below)| {
+                self.optimize_regions(
+                    Arc::clone(child),
+                    options,
+                    statistics,
+                    below.as_ref(),
+                    children_absorbed,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -283,7 +293,7 @@ impl JoinReorder {
         // Attempt to optimize a reorderable region rooted at this node.
         // Soft fallback: if join reordering fails for any reason, log a warning and return
         // the plan with optimized children.
-        match self.try_optimize_region(Arc::clone(&plan), options, registry) {
+        match self.try_optimize_region(Arc::clone(&plan), options, statistics, grouping) {
             Ok(Some(new_plan)) => Ok(new_plan),
             Ok(None) => Ok(plan),
             Err(e) => {
@@ -294,7 +304,7 @@ impl JoinReorder {
                 );
                 if children_absorbed == Some(true) {
                     // The joins within it planned no region of their own: each now tries one.
-                    self.optimize_regions(original, options, registry, None)
+                    self.optimize_regions(original, options, statistics, grouping, None)
                 } else {
                     Ok(plan)
                 }
@@ -309,12 +319,13 @@ impl JoinReorder {
         &self,
         plan: Arc<dyn ExecutionPlan>,
         options: &JoinReorderOptions,
-        registry: Option<&StatisticsRegistry>,
+        statistics: &SessionStatistics<'_>,
+        grouping: Option<&Grouping>,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         // Attempt to build a query graph starting from the current node.
         // The GraphBuilder will traverse downwards to find a complete reorderable region.
-        let mut graph_builder =
-            GraphBuilder::new(options.clone()).with_statistics_registry(registry.cloned());
+        let mut graph_builder = GraphBuilder::new(options.clone())
+            .with_statistics_registry(statistics.registry().cloned());
         let Some((query_graph, target_column_map)) = graph_builder.build(plan.clone())? else {
             return Ok(None);
         };
@@ -331,7 +342,12 @@ impl JoinReorder {
         );
 
         let baseline_graph = options.history.is_some().then(|| query_graph.clone());
-        let mut enumerator = PlanEnumerator::new(query_graph, options.clone());
+        let region_grouping = grouping
+            .map(|grouping| region_grouping(grouping, &target_column_map, statistics))
+            .transpose()?
+            .flatten();
+        let mut enumerator =
+            PlanEnumerator::new(query_graph, options.clone()).with_grouping(region_grouping);
         // A region planned before from the same inputs takes the join order found then.
         let key = enumerator.memo_key(options);
         debug!(
@@ -368,9 +384,9 @@ impl JoinReorder {
             PlanReconstructor::new(&enumerator.dp_table, &enumerator.query_graph);
         reconstructor.validate_reconstruction_plan(&best_plan)?;
         // Pre-compute required output columns for each join subtree based on the original
-        // region-root output columns. This keeps intermediate join outputs narrow before
-        // `JoinSelection` runs, helping avoid plan-shape regressions when we see through
-        // projection nodes while building the query graph.
+        // region-root output columns. This keeps intermediate join outputs narrow, helping avoid
+        // plan-shape regressions when we see through projection nodes while building the query
+        // graph.
         reconstructor.prepare_required_output_columns(&best_plan, &target_column_map)?;
         let (join_tree, final_map) = reconstructor.reconstruct(&best_plan)?;
 
@@ -378,6 +394,22 @@ impl JoinReorder {
             "JoinReorder: Reconstructed join tree (before final projection):\n{}",
             displayable(join_tree.as_ref()).indent(true)
         );
+        // The modes chosen above rest on the enumerator's estimates; the session's estimates of
+        // the same joins are what every other rule sees. A wide gap points at the model.
+        if log::log_enabled!(log::Level::Debug) {
+            for (set, join) in reconstructor.joins() {
+                let Some(planned) = enumerator.dp_table.get(&set) else {
+                    continue;
+                };
+                debug!(
+                    "JoinReorder: join of {} relations ({:?}) estimated at {:.0} rows; the session estimates {:?}",
+                    set.cardinality(),
+                    planned.mode,
+                    planned.cardinality,
+                    statistics.estimates().rows(join)
+                );
+            }
+        }
 
         // Preserve original output column names from the region root
         let target_names: Vec<String> = (0..plan.schema().fields().len())
@@ -409,13 +441,17 @@ impl JoinReorder {
         if let Some(graph) = baseline_graph.clone()
             && enumerator.uses_history()
         {
-            enumerator = enumerator.with_twin(PlanEnumerator::new(
-                graph,
-                JoinReorderOptions {
-                    history: None,
-                    ..options.clone()
-                },
-            ));
+            let grouping = enumerator.grouping().cloned();
+            enumerator = enumerator.with_twin(
+                PlanEnumerator::new(
+                    graph,
+                    JoinReorderOptions {
+                        history: None,
+                        ..options.clone()
+                    },
+                )
+                .with_grouping(grouping),
+            );
         }
         let solve_result = enumerator.solve_with_status()?;
         let relation_count = enumerator.query_graph.relation_count();
@@ -483,6 +519,7 @@ impl JoinReorder {
             return Ok((enumerator, best));
         };
         // The twin's join order if the enumeration completed, else one planned anew.
+        let grouping = enumerator.grouping().cloned();
         let twin = enumerator.take_twin();
         let (baseline, baseline_plan) =
             match twin.and_then(|twin| twin.full_plan().map(|plan| (twin, plan))) {
@@ -494,7 +531,8 @@ impl JoinReorder {
                             history: None,
                             ..options.clone()
                         },
-                    );
+                    )
+                    .with_grouping(grouping);
                     let plan = match baseline.solve_with_status()?.plan {
                         Some(plan) => plan,
                         None => baseline.solve_greedy()?,
@@ -710,6 +748,52 @@ impl JoinReorder {
     }
 }
 
+/// `grouping`, of the output of a region whose columns `columns` map to its relations, in the
+/// region's columns; `None` where it groups by none of them.
+fn region_grouping(
+    grouping: &Grouping,
+    columns: &ColumnMap,
+    statistics: &SessionStatistics<'_>,
+) -> Result<Option<RegionGrouping>> {
+    let Some(aggregate) = grouping.aggregate.downcast_ref::<AggregateExec>() else {
+        return Ok(None);
+    };
+    let region_columns = grouping
+        .columns
+        .iter()
+        .map(|column| match columns.get((*column)?)? {
+            ColumnMapEntry::Stable {
+                relation_id,
+                column_index,
+            } => Some((*relation_id, *column_index)),
+            ColumnMapEntry::Expression { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    if region_columns.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let input = statistics.compute(aggregate.input().as_ref())?;
+    let group_by = aggregate.group_expr();
+    let distinct = group_by
+        .expr()
+        .iter()
+        .map(|(expr, _)| {
+            let column = expr.downcast_ref::<Column>()?;
+            input
+                .column_statistics
+                .get(column.index())?
+                .distinct_count
+                .get_value()
+                .copied()
+        })
+        .collect();
+    Ok(Some(RegionGrouping {
+        columns: region_columns,
+        distinct,
+        sets: group_by.groups().to_vec(),
+    }))
+}
+
 /// Whether a query graph sees through `plan` to its inputs: an inner hash join or a plain
 /// projection.
 fn sees_through(plan: &dyn ExecutionPlan) -> bool {
@@ -742,6 +826,56 @@ fn find_physical_index(stable_col: &StableColumn, map: &ColumnMap) -> Option<usi
         } => relation_id == &stable_col.relation_id && column_index == &stable_col.column_index,
         _ => false,
     })
+}
+
+/// Copies the keys of selective dimension joins below the aggregations and semi joins that the
+/// join reorder does not reorder across (see [`early_filter`]). It runs before join selection,
+/// which gives the semi joins it adds their modes, and so before the join reorder, which then
+/// sees the statistics of the reduced inputs.
+#[derive(Debug, Default)]
+pub struct EarlySemiJoinReduction {
+    options: JoinReorderOptions,
+}
+
+impl EarlySemiJoinReduction {
+    pub fn new(options: JoinReorderOptions) -> Self {
+        Self { options }
+    }
+}
+
+impl PhysicalOptimizerRule for EarlySemiJoinReduction {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !plan.exists(|node| Ok(node.is::<HashJoinExec>()))? {
+            return Ok(plan);
+        }
+        let statistics = session_statistics(context);
+        early_filter::propagate(
+            plan,
+            context.config_options(),
+            &self.options,
+            statistics.estimates(),
+        )
+    }
+
+    fn name(&self) -> &str {
+        "EarlySemiJoinReduction"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
 }
 
 impl Debug for JoinReorder {

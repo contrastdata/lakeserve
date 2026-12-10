@@ -69,8 +69,10 @@ pub struct GraphBuilder {
     /// The statistics of the relations below their filters: each operator's own, whose rows and
     /// distinct counts describe the same rows. The session's estimates may correct the rows but
     /// not the distinct counts, and the reorder's model divides one by the other: a relation of
-    /// few corrected rows and many distinct values looks like a cheap cross join. The reorder
-    /// corrects its joins by the history itself (see `history`).
+    /// few corrected rows and many distinct values looks like a cheap cross join. A leaf takes
+    /// the corrected rows with these as the rows before reduction, which bound its keys'
+    /// domains, as a filtered one does (see `leaf_statistics`). The reorder corrects its joins
+    /// by the history itself (see `history`).
     relations: Estimates<'static>,
 }
 
@@ -769,28 +771,14 @@ impl GraphBuilder {
                 .with_estimated_selectivity(selectivity);
 
             (adjusted, base * selectivity, base)
-        } else if plan.is::<ProjectionExec>() {
+        } else {
             // Preserve ProjectionExec as a relation leaf, but prefer its input statistics
             // (ProjectionExec may not have accurate stats of its own).
             let mut cur = plan.clone();
             while let Some(p) = cur.downcast_ref::<ProjectionExec>() {
                 cur = p.input().clone();
             }
-            let stats = self.statistics(&cur)?;
-            let initial_cardinality = match stats.num_rows {
-                Precision::Exact(count) => count as f64,
-                Precision::Inexact(count) => count as f64,
-                Precision::Absent => 1000.0, // Default estimation
-            };
-            (stats, initial_cardinality, initial_cardinality)
-        } else {
-            let stats = self.statistics(&plan)?;
-            let initial_cardinality = match stats.num_rows {
-                Precision::Exact(count) => count as f64,
-                Precision::Inexact(count) => count as f64,
-                Precision::Absent => 1000.0, // Default estimation
-            };
-            (stats, initial_cardinality, initial_cardinality)
+            self.leaf_statistics(&plan, &cur)?
         };
 
         let relation_node = RelationNode::new(
@@ -817,6 +805,48 @@ impl GraphBuilder {
         }
 
         Ok(output_map)
+    }
+
+    /// The statistics, rows and rows before reduction of a leaf `plan` that is neither grouped
+    /// nor filtered, whose operator below its projections is `input`.
+    ///
+    /// The rows are those the session estimates, as every other rule sizes the leaf by, if it
+    /// estimates them: a semi join or a filter below a projection keeps the few rows the
+    /// registry estimates, not the probe side's or the default selectivity's. The column
+    /// statistics stay the operator's own, as a filtered relation's are those of its input, and
+    /// the rows before reduction bound the domains of its keys.
+    fn leaf_statistics(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        input: &Arc<dyn ExecutionPlan>,
+    ) -> Result<(datafusion::common::Statistics, f64, f64)> {
+        let mut stats = self.statistics(input)?;
+        let own = match stats.num_rows {
+            Precision::Exact(count) | Precision::Inexact(count) => count as f64,
+            Precision::Absent => 1000.0, // Default estimation
+        };
+        let Some(rows) = self
+            .statistics_registry
+            .as_ref()
+            .and_then(|_| self.estimates.rows(plan))
+        else {
+            return Ok((stats, own, own));
+        };
+        let rows = rows as f64;
+        if rows != own {
+            let width = stats
+                .total_byte_size
+                .get_value()
+                .filter(|_| own > 0.0)
+                .map(|&bytes| bytes as f64 / own);
+            stats = stats.to_inexact();
+            stats.num_rows = Precision::Inexact(rows as usize);
+            stats.total_byte_size = match width {
+                Some(width) => Precision::Inexact((rows * width) as usize),
+                None => Precision::Absent,
+            };
+        }
+        Ok((stats, rows, own.max(rows)))
     }
 
     /// If `plan` is a FilterExec (possibly a chain of stacked FilterExecs), returns:

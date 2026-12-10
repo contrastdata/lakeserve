@@ -1,4 +1,5 @@
 use datafusion::error::Result;
+use datafusion::physical_plan::joins::PartitionMode;
 
 use crate::join_reorder::join_set::JoinSet;
 
@@ -18,6 +19,9 @@ pub struct DPPlan {
     pub plan_type: PlanType,
     /// The relations whose rows stream through its joins, as their probe sides.
     pub streams: Vec<Stream>,
+    /// The mode of the hash join at its root, which the reorder decides and costs (see
+    /// [`crate::join_shape`]); `None` for a leaf.
+    pub mode: Option<PartitionMode>,
 }
 
 /// A relation whose rows stream through the joins of a plan, as their probe sides.
@@ -41,6 +45,7 @@ impl DPPlan {
             width: 1.0,
             plan_type: PlanType::Leaf { relation_id },
             streams: vec![],
+            mode: None,
         })
     }
 
@@ -63,7 +68,13 @@ impl DPPlan {
                 edge_indices,
             },
             streams: vec![],
+            mode: None,
         }
+    }
+
+    pub fn with_mode(mut self, mode: PartitionMode) -> Self {
+        self.mode = Some(mode);
+        self
     }
 
     pub fn with_streams(mut self, streams: Vec<Stream>) -> Self {

@@ -19,13 +19,13 @@ use lakeserve_common_datafusion::session::topology::ProcessResources;
 use lakeserve_execution::memory_pool::{
     MemoryArbiter, MemoryJoinSetTracer, ServerMemoryPool, SpillSharePool,
 };
-use lakeserve_execution::optimizer::predicate_transfer::PredicateTransfer;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_memory::SERVER;
 use lakeserve_mesh::Secret;
 use lakeserve_object_store::{ObjectStoreLayers, cleanup};
+use lakeserve_session::optimizer::local_physical_optimizer_rules;
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
 use lakeserve_storage::{
@@ -161,13 +161,12 @@ impl Node {
     }
 
     /// Adds the plan rewrites whose operators run in one process, for a coordinator that runs
-    /// every query itself: predicate transfer, last among the rules before the filter pushdown
-    /// that hands scans their dynamic filters. A coordinator with workers never has them, so
-    /// that no plan it places on workers holds their operators.
+    /// every query itself (see [`local_physical_optimizer_rules`]). A coordinator with workers
+    /// never has them, so that no plan it places on workers holds their operators.
     pub(crate) fn with_local_rules(mut self) -> Self {
         self.resources
             .physical_optimizer_rules
-            .push(Arc::new(PredicateTransfer));
+            .extend(local_physical_optimizer_rules());
         self
     }
 

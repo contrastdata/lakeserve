@@ -107,6 +107,11 @@ impl JoinSet {
         Self(self.0 ^ other.0)
     }
 
+    /// Whether relation `relation` is in the set.
+    pub fn contains(&self, relation: usize) -> bool {
+        relation < 64 && self.bits() & (1u64 << relation) != 0
+    }
+
     /// Returns the number of relations in the set.
     pub fn cardinality(&self) -> u32 {
         self.0.count_ones()

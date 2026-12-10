@@ -8,6 +8,8 @@ use datafusion::prelude::SessionContext;
 pub use job_runner::{RuntimeJobRunnerFactory, SessionJobRunnerFactory};
 use lakeserve_common::config::{ParquetConfig, ParquetWriterVersion, TemporaryFileCompression};
 pub use server::{ServerSessionFactory, ServerSessionInfo, ServerSessionMutator};
+#[cfg(test)]
+pub(crate) use server::{physical_optimizer_options, session_options};
 
 /// Creates the sessions of a server, in the tasks of the requests that need them.
 pub trait SessionFactory<I>: Send + Sync {

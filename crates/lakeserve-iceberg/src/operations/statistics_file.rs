@@ -28,10 +28,10 @@ use crate::spec::{BlobMetadata, Operation, Snapshot, StatisticsFile, TableMetada
 use crate::utils::external_error;
 
 /// The blob type of a theta sketch of a column's values.
-pub(crate) const THETA_SKETCH_BLOB: &str = "apache-datasketches-theta-v1";
+pub const THETA_SKETCH_BLOB: &str = "apache-datasketches-theta-v1";
 /// The blob type of a frequent items sketch of a column's values, with the `stride` of the
 /// values it counted as a property.
-pub(crate) const FREQUENT_ITEMS_BLOB: &str = "lakeserve-frequent-items-v1";
+pub const FREQUENT_ITEMS_BLOB: &str = "lakeserve-frequent-items-v1";
 /// The blob type of a theta sketch of the distinct combinations of the values of a group of
 /// columns, nulls counted as values (`iceberg_theta_sketch` of several columns), with its estimate
 /// (`ndv`) as a property; `fields` are the group's field IDs, ascending.
@@ -39,7 +39,7 @@ pub(crate) const COLUMN_GROUP_BLOB: &str = "lakeserve-column-group-theta-v1";
 const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
 /// The property of a theta sketch blob that tells the stride of its column's frequent items
 /// sketch, which only the file's footer lists.
-pub(crate) const FREQUENT_ITEMS_STRIDE: &str = "lakeserve.frequent-items-stride";
+pub const FREQUENT_ITEMS_STRIDE: &str = "lakeserve.frequent-items-stride";
 /// The property of a statistics file's theta blobs that tells how many row changes before the
 /// file's snapshot its sketches don't reflect: those of row-level writes and of commits without
 /// statistics between an earlier file and an append that merged its rows into that file's
@@ -49,11 +49,11 @@ pub(crate) const UNREFLECTED_ROWS: &str = "lakeserve.unreflected-rows";
 /// The property of a statistics file's theta blobs that names the snapshot whose rows its
 /// sketches were last computed of in full: the file's own for `compute_table_stats` and for a
 /// write of all the snapshot's rows, and that of the statistics an append merged into.
-pub(crate) const BASE_SNAPSHOT_ID: &str = "lakeserve.base-snapshot-id";
+pub const BASE_SNAPSHOT_ID: &str = "lakeserve.base-snapshot-id";
 /// The property of the first theta blob of a statistics file that lists the groups of columns
 /// whose combinations the file's [`COLUMN_GROUP_BLOB`] blobs count, with their estimates, as
 /// `1,2:1200;3,4,5:400`: the table's metadata tells them, so that planning and writes read no file.
-pub(crate) const COLUMN_GROUPS: &str = "lakeserve.column-groups";
+pub const COLUMN_GROUPS: &str = "lakeserve.column-groups";
 /// The fewest values a frequent items sketch counts for its counts to stand for its column: a
 /// stride from an estimate of rows that the write did not reach leaves fewer.
 const MIN_FREQUENT_ITEMS_COUNTED: u64 = WRITE_FREQUENT_ITEMS_SAMPLE / 16;
@@ -376,7 +376,7 @@ pub(crate) fn listed_column_groups(file: &StatisticsFile) -> Vec<(Vec<i32>, u64)
 }
 
 /// The Puffin file of `blobs`, uncompressed, and the size of its footer.
-pub(crate) fn encode_puffin(blobs: &[(BlobMetadata, Vec<u8>)]) -> Result<(Vec<u8>, i64)> {
+pub fn encode_puffin(blobs: &[(BlobMetadata, Vec<u8>)]) -> Result<(Vec<u8>, i64)> {
     let mut bytes = PUFFIN_MAGIC.to_vec();
     let mut entries = Vec::with_capacity(blobs.len());
     for (blob, payload) in blobs {
@@ -411,7 +411,7 @@ pub(crate) fn encode_puffin(blobs: &[(BlobMetadata, Vec<u8>)]) -> Result<(Vec<u8
 /// The table metadata's entry for a statistics file at `location` of `blobs`: it lists the
 /// blob types that the Puffin specification defines, so that readers that accept only those
 /// still read the table.
-pub(crate) fn statistics_file(
+pub fn statistics_file(
     snapshot_id: i64,
     location: String,
     file_size: usize,

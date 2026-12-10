@@ -73,8 +73,9 @@ pub struct CardinalityEstimator {
     /// The equalities of each edge, by edge index: the equivalence set of each and the
     /// relations it joins.
     edge_classes: Vec<Vec<ClassPair>>,
-    /// The edges, least selective first: the order in which a set's edges join its relations.
-    edges_by_selectivity: Vec<usize>,
+    /// The edges, those on most keys and then the least selective first: the order in which a
+    /// set's edges join its relations.
+    edge_order: Vec<usize>,
 }
 
 /// An equality of an edge: its equivalence set, if it has one, and the relations it joins.
@@ -144,7 +145,7 @@ impl CardinalityEstimator {
             edge_key_rows: vec![],
             edge_selectivity: vec![],
             edge_classes: vec![],
-            edges_by_selectivity: vec![],
+            edge_order: vec![],
         };
 
         estimator.populate_initial_distinct_counts();
@@ -173,13 +174,23 @@ impl CardinalityEstimator {
                     .collect()
             })
             .collect();
+        let classes = |index: usize| {
+            let mut classes = estimator.edge_classes[index]
+                .iter()
+                .filter_map(|pair| pair.class)
+                .collect::<Vec<_>>();
+            classes.sort_unstable();
+            classes.dedup();
+            classes.len()
+        };
         let mut order = (0..estimator.graph.edges.len()).collect::<Vec<_>>();
         order.sort_by(|&a, &b| {
-            estimator.edge_selectivity[b]
-                .total_cmp(&estimator.edge_selectivity[a])
+            classes(b)
+                .cmp(&classes(a))
+                .then(estimator.edge_selectivity[b].total_cmp(&estimator.edge_selectivity[a]))
                 .then(a.cmp(&b))
         });
-        estimator.edges_by_selectivity = order;
+        estimator.edge_order = order;
 
         trace!(
             "CardinalityEstimator: Initialized with {} equivalence sets.",
@@ -386,44 +397,37 @@ impl CardinalityEstimator {
         Some(domain as f64)
     }
 
-    /// Estimate TDom (Total Domain) for an equivalence set.
+    /// Estimate TDom (Total Domain) for an equivalence set: the most distinct values of any of
+    /// its columns, each at most its relation's rows before its filters, as PostgreSQL's
+    /// `eqjoinsel` clamps each side's distinct values to its rows before taking the larger. A
+    /// relation of few rows holds few of the key's values; it does not make the domain that small,
+    /// which would match each of its rows to a share of all the other side's rows.
     fn estimate_tdom_for_set(&self, set: &mut EquivalenceSet) {
-        let mut max_known_distinct: f64 = 0.0;
-        let mut min_base_card: f64 = f64::INFINITY;
-        let mut has_known_stats = false;
-
-        for stable_col in &set.columns {
-            if let Some(distinct_count) = self.initial_distinct_counts.get(stable_col) {
-                max_known_distinct = max_known_distinct.max(*distinct_count);
-                has_known_stats = true;
-            }
-
-            if let Some(relation) = self.graph.get_relation(stable_col.relation_id) {
-                min_base_card = min_base_card.min(relation.base_cardinality);
-            }
-        }
-
-        // Prefer any usable distinct-count statistics. Do not inflate TDom to a table cardinality
-        // because some columns in the equivalence set lack column stats: that would make join
-        // selectivity unrealistically tiny and underestimate join sizes.
-        //
-        // If no stats exist, use a conservative upper bound: the smallest relation cardinality in
-        // the equivalence set. Domain cardinality cannot exceed any participating relation's row
-        // count, and using `min` avoids the pathological underestimation caused by `max`.
-        let mut tdom = if has_known_stats {
-            max_known_distinct.max(1.0)
-        } else if min_base_card.is_finite() {
-            min_base_card.max(1.0)
-        } else {
-            1.0
+        let base_card = |column: &StableColumn| {
+            self.graph
+                .get_relation(column.relation_id)
+                .map(|relation| relation.base_cardinality)
+                .filter(|rows| rows.is_finite())
         };
-
-        // Enforce the obvious upper bound when relation cardinalities are available.
-        if min_base_card.is_finite() {
-            tdom = tdom.min(min_base_card).max(1.0);
-        }
-
-        set.set_t_dom_count(tdom);
+        let known = set
+            .columns
+            .iter()
+            .filter_map(|column| {
+                let distinct = *self.initial_distinct_counts.get(column)?;
+                Some(base_card(column).map_or(distinct, |rows| distinct.min(rows)))
+            })
+            .fold(None, |most: Option<f64>, distinct| {
+                Some(most.map_or(distinct, |most| most.max(distinct)))
+            });
+        // Without statistics, the smallest relation's rows bound the values all of them share;
+        // the largest would make the join look unrealistically selective.
+        let tdom = known.unwrap_or_else(|| {
+            set.columns
+                .iter()
+                .filter_map(base_card)
+                .fold(f64::INFINITY, f64::min)
+        });
+        set.set_t_dom_count(if tdom.is_finite() { tdom.max(1.0) } else { 1.0 });
     }
 
     /// Estimate cardinality after joining a set of relations.
@@ -601,6 +605,13 @@ impl CardinalityEstimator {
     /// join first, so that the estimate does not depend on which of the equalities the query
     /// states (Swami and Schiefer, "On the estimation of join result sizes", EDBT 1994: of a
     /// key's `n` relations, `n - 1` joins count).
+    ///
+    /// Edges on several keys join before those on fewer: their domain is that of the keys'
+    /// combinations, which can be far smaller than the product of the keys' domains, as a foreign
+    /// key of two columns matches one row of its table. Equalities on one key each, implied
+    /// through other relations, would otherwise close both keys first and leave that bound unused:
+    /// lineitem and partsupp, each joined to part and to supplier, would join on part and
+    /// supplier independently rather than on the partsupp rows they share.
     pub fn set_cardinality(&self, set: JoinSet) -> f64 {
         let rows = set
             .iter()
@@ -611,7 +622,7 @@ impl CardinalityEstimator {
             })
             .product::<f64>();
         let mut joined = JoinedClasses::default();
-        self.edges_by_selectivity
+        self.edge_order
             .iter()
             .copied()
             .filter(|&index| self.graph.edges[index].join_set.is_subset(&set))
@@ -1125,6 +1136,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_relation_of_few_rows_does_not_shrink_the_domain() -> Result<()> {
+        use datafusion::logical_expr::JoinType;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+
+        // Seven dates, whose key's statistics count all 73,049 of the table, and 144,000,000
+        // sales of 1,823 of them.
+        let mut graph = QueryGraph::new();
+        let schema: Arc<Schema> =
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        for (id, rows, distinct) in [(0, 7.0, 73_049), (1, 144_000_000.0, 1_823)] {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[0].distinct_count = Precision::Inexact(distinct);
+            graph.add_relation(RelationNode::new(
+                Arc::new(EmptyExec::new(schema.clone())),
+                id,
+                rows,
+                rows,
+                stats,
+            ));
+        }
+        let column = |relation_id: usize| StableColumn {
+            relation_id,
+            column_index: 0,
+            name: format!("k{relation_id}"),
+        };
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(0)?,
+            JoinSet::new_singleton(1)?,
+            Arc::new(BinaryExpr::new(Arc::clone(&key), Operator::Eq, key)),
+            JoinType::Inner,
+            vec![(column(0), column(1))],
+        ))?;
+        let estimator = CardinalityEstimator::new(graph);
+        // The dates hold at most 7 values; the sales hold 1,823, each matched by 1/1,823 of them.
+        assert!(close(estimator.get_tdom_for_edge(0), 1_823.0));
+        assert!(close(
+            estimator.set_cardinality(JoinSet::from_iter([0, 1])?),
+            7.0 * 144_000_000.0 / 1_823.0
+        ));
+        Ok(())
+    }
+
     /// A graph of relations with `rows` rows each and no statistics, and edges joining
     /// `(left, right, key, residual)`: column `key` of each, also comparing the two with `<` if
     /// `residual`.
@@ -1358,6 +1414,50 @@ mod tests {
         // Part holds lineitem and partsupp to one part already: the edge between them joins on the
         // supplier only, and each lineitem still has its one part.
         let all = JoinSet::from_iter([0, 1, 2])?;
+        assert!(close(estimator.set_cardinality(all), 6_000.0));
+        Ok(())
+    }
+
+    #[test]
+    fn an_edge_of_two_keys_counts_before_the_equalities_it_implies() -> Result<()> {
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+
+        // Part (0), supplier (1), lineitem (2) and partsupp (3): part joins lineitem and partsupp
+        // on the part key (key 0), supplier joins both on the supplier key (key 1), and lineitem
+        // joins partsupp on both keys, whose combinations are the 800 partsupp rows rather than
+        // the 200 parts times the 10 suppliers.
+        let mut graph = keyed_graph(
+            &[200.0, 10.0, 6_000.0, 800.0],
+            &[
+                (0, 2, 0, false),
+                (1, 2, 1, false),
+                (0, 3, 0, false),
+                (1, 3, 1, false),
+            ],
+        )?;
+        let column = |relation: usize, key: usize| StableColumn {
+            relation_id: relation,
+            column_index: key,
+            name: format!("R{relation}.C{key}"),
+        };
+        let eq = |key: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("l", key)),
+                Operator::Eq,
+                Arc::new(Column::new("r", key)),
+            ))
+        };
+        graph.add_edge(JoinEdge::new(
+            JoinSet::new_singleton(2)?,
+            JoinSet::new_singleton(3)?,
+            Arc::new(BinaryExpr::new(eq(0), Operator::And, eq(1))),
+            JoinType::Inner,
+            vec![(column(2, 0), column(3, 0)), (column(2, 1), column(3, 1))],
+        ))?;
+        let estimator = CardinalityEstimator::new(graph);
+        // Each lineitem has one part, one supplier and one partsupp row of both.
+        let all = JoinSet::from_iter([0, 1, 2, 3])?;
         assert!(close(estimator.set_cardinality(all), 6_000.0));
         Ok(())
     }

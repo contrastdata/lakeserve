@@ -836,7 +836,7 @@ async fn the_settings_of_a_session_that_change_what_its_queries_mean_change_the_
 /// The directory of the TPC-DS queries in DataFusion's tests: in a checkout of the fork beside
 /// this repository, which `ci/local-forks.toml` builds against, or else in Cargo's checkout of
 /// the commit that Cargo.toml pins.
-fn tpcds_queries() -> Result<PathBuf> {
+pub(super) fn tpcds_queries() -> Result<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let beside = manifest_dir.join("../../../datafusion/datafusion/core/tests/tpc-ds");
     if beside.is_dir() {

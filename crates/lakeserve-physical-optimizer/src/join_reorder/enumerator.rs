@@ -4,6 +4,7 @@ use std::sync::Arc;
 use datafusion::common::JoinType;
 use datafusion::common::stats::Precision;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::physical_plan::joins::PartitionMode;
 use lakeserve_common_datafusion::history::Feedback;
 use log::{trace, warn};
 
@@ -15,6 +16,11 @@ use crate::join_reorder::graph::{QueryGraph, StableColumn};
 use crate::join_reorder::history::HistoryLookup;
 use crate::join_reorder::join_set::{JoinSet, JoinSetMap};
 use crate::join_reorder::{JoinReorderOptions, memo};
+
+mod shape;
+
+use shape::CollectRules;
+pub use shape::RegionGrouping;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinReorderFallbackReason {
@@ -43,6 +49,15 @@ pub struct PlanEnumerator {
     cost_model: CostModel,
     /// The width of each relation's rows relative to the mean, by relation id.
     widths: Vec<f64>,
+    /// The mean bytes of a row of the graph's relations, if their statistics tell it.
+    row_width: Option<f64>,
+    /// The bytes of a row of each relation in its columns of fixed width, and whether all its
+    /// columns have a fixed width, by relation id.
+    fixed_widths: Vec<(usize, bool)>,
+    /// What the nearest aggregation above the region groups its rows by.
+    grouping: Option<RegionGrouping>,
+    /// The session's rules for collecting a build, which decide the mode of each join.
+    collect_rules: CollectRules,
     /// Counter for tracking the number of plans generated/evaluated
     emit_count: usize,
     options: JoinReorderOptions,
@@ -268,7 +283,21 @@ impl PlanEnumerator {
                 Corrections::solve(edges, &observed)
             });
         let (widths, row_width) = relative_widths(&query_graph);
-        let cost_model = CostModel::new(&options, row_width);
+        let cost_model = CostModel::new(&options);
+        let mut fixed_widths = vec![(0, false); query_graph.relations.len()];
+        for relation in &query_graph.relations {
+            let schema = relation.plan.schema();
+            let widths = schema
+                .fields()
+                .iter()
+                .map(|field| field.data_type().primitive_width());
+            if let Some(entry) = fixed_widths.get_mut(relation.relation_id) {
+                *entry = (
+                    widths.clone().flatten().sum(),
+                    widths.clone().all(|width| width.is_some()),
+                );
+            }
+        }
 
         Self {
             query_graph,
@@ -276,6 +305,10 @@ impl PlanEnumerator {
             cardinality_estimator,
             cost_model,
             widths,
+            row_width,
+            fixed_widths,
+            grouping: None,
+            collect_rules: CollectRules::of(&options),
             emit_count: 0,
             options,
             anchor_relations,
@@ -287,6 +320,18 @@ impl PlanEnumerator {
             #[cfg(test)]
             emitted_pairs: Vec::new(),
         }
+    }
+
+    /// This enumerator, for a region whose rows the nearest aggregation above groups by
+    /// `grouping`.
+    pub fn with_grouping(mut self, grouping: Option<RegionGrouping>) -> Self {
+        self.grouping = grouping;
+        self
+    }
+
+    /// What the nearest aggregation above the region groups its rows by.
+    pub fn grouping(&self) -> Option<&RegionGrouping> {
+        self.grouping.as_ref()
     }
 
     /// This enumerator, with `twin` costing every pair it emits as well; `twin` enumerates the
@@ -310,11 +355,12 @@ impl PlanEnumerator {
     /// The key of this enumeration in the memo of join orders (see [`memo`]), if it is one the
     /// memo may keep: one that found all it may know of the graph's joins before planning.
     pub fn memo_key(&self, options: &JoinReorderOptions) -> Option<u64> {
+        let grouping = self.grouping.as_ref();
         match &self.history {
-            None => Some(memo::key(&self.query_graph, options, None)),
+            None => Some(memo::key(&self.query_graph, options, grouping, None)),
             Some(history) => history
                 .observed_joins()
-                .map(|observed| memo::key(&self.query_graph, options, Some(&observed))),
+                .map(|observed| memo::key(&self.query_graph, options, grouping, Some(&observed))),
         }
     }
 
@@ -411,7 +457,8 @@ impl PlanEnumerator {
                 let right = self.costed(child(right_set)?.as_ref(), table)?;
                 let parent = *left_set | *right_set;
                 let cardinality = self.cardinality_of(parent);
-                let (mut cost, streams) = self.join_cost(&left, &right, edge_indices, cardinality);
+                let (mut cost, streams, mode) =
+                    self.join_cost(&left, &right, edge_indices, cardinality);
                 if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
                     cost += cardinality * self.options.fact_anchor_penalty_multiplier;
                 }
@@ -424,7 +471,8 @@ impl PlanEnumerator {
                         cardinality,
                     )
                     .with_width(left.width + right.width)
-                    .with_streams(streams),
+                    .with_streams(streams)
+                    .with_mode(mode),
                 ))
             }
         }
@@ -749,19 +797,13 @@ impl PlanEnumerator {
 
         // Estimate join cardinality and cost
         let new_cardinality = self.cardinality_of(parent);
-        let forward = self.join_cost(&left_plan, &right_plan, edge_indices, new_cardinality);
-        let (physical_left, physical_right, (mut new_cost, streams)) =
-            if self.query_graph.can_swap_physical_order(edge_indices) {
-                let reverse =
-                    self.join_cost(&right_plan, &left_plan, edge_indices, new_cardinality);
-                if reverse.0 < forward.0 {
-                    (right, left, reverse)
-                } else {
-                    (left, right, forward)
-                }
-            } else {
-                (left, right, forward)
-            };
+        let (swapped, (mut new_cost, streams, mode)) =
+            self.cheaper_order(&left_plan, &right_plan, edge_indices, new_cardinality);
+        let (physical_left, physical_right) = if swapped {
+            (right, left)
+        } else {
+            (left, right)
+        };
         if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
             new_cost += new_cardinality * self.options.fact_anchor_penalty_multiplier;
         }
@@ -775,7 +817,8 @@ impl PlanEnumerator {
                 new_cardinality,
             )
             .with_width(left_plan.width + right_plan.width)
-            .with_streams(streams),
+            .with_streams(streams)
+            .with_mode(mode),
         );
 
         // Update DP table if cost is better
@@ -851,16 +894,40 @@ impl PlanEnumerator {
     }
 
     /// The cost of joining `build` and `probe` by `edge_indices` into `cardinality` rows, with
-    /// the dynamic filter of the build on the probe side, and its streams.
+    /// the dynamic filter of the build on the probe side, its streams, and the join's mode.
     fn join_cost(
         &self,
         build: &DPPlan,
         probe: &DPPlan,
         edge_indices: &[usize],
         cardinality: f64,
-    ) -> (f64, Vec<Stream>) {
+    ) -> (f64, Vec<Stream>, PartitionMode) {
         let filter = self.probe_filter(build, probe, edge_indices, cardinality);
-        self.cost_model.join(build, probe, cardinality, filter)
+        let mode = self.mode(build, probe, edge_indices, cardinality);
+        let (cost, streams) = self
+            .cost_model
+            .join(build, probe, cardinality, filter, mode);
+        (cost, streams, mode)
+    }
+
+    /// The cheaper physical order of a join of `left` and `right` by `edge_indices` into
+    /// `cardinality` rows, where the edges allow either: whether `right` builds, and the join's
+    /// cost, streams and mode.
+    fn cheaper_order(
+        &self,
+        left: &DPPlan,
+        right: &DPPlan,
+        edge_indices: &[usize],
+        cardinality: f64,
+    ) -> (bool, (f64, Vec<Stream>, PartitionMode)) {
+        let forward = self.join_cost(left, right, edge_indices, cardinality);
+        if self.query_graph.can_swap_physical_order(edge_indices) {
+            let reverse = self.join_cost(right, left, edge_indices, cardinality);
+            if reverse.0 < forward.0 {
+                return (true, reverse);
+            }
+        }
+        (false, forward)
     }
 
     /// Create a JoinSet containing all relations.
@@ -895,8 +962,8 @@ impl PlanEnumerator {
 
     /// Greedy join reorder algorithm as fallback when DP exceeds threshold.
     ///
-    /// This fallback constructs a strict left-deep tree to avoid catastrophic bushy plans on
-    /// large star/snowflake schemas.
+    /// This fallback constructs a linear tree, each join adding one relation as its build or its
+    /// probe side, to avoid catastrophic bushy plans on large star/snowflake schemas.
     pub fn solve_greedy(&mut self) -> Result<Arc<DPPlan>> {
         let relation_count = self.query_graph.relation_count();
 
@@ -954,12 +1021,13 @@ impl PlanEnumerator {
         })?;
         let mut remaining = all_relations_set - current_set;
 
-        // Grow the plan one relation at a time to preserve left-deep shape.
+        // Grow the plan one relation at a time to keep the tree linear.
         while remaining.bits() != 0 {
             let mut best_next_rel: Option<usize> = None;
             let mut best_edges = Vec::new();
             let mut best_cardinality = f64::INFINITY;
             let mut best_cost = f64::INFINITY;
+            let mut best_join = (false, vec![], PartitionMode::Partitioned);
 
             // Prefer connected extensions first.
             for next_rel in remaining.iter() {
@@ -980,10 +1048,8 @@ impl PlanEnumerator {
 
                 let next_plan = Arc::clone(next_plan);
                 let new_cardinality = self.cardinality_of(current_set | next_set);
-                let next_plan = &next_plan;
-                let new_cost =
-                    self.cost_model
-                        .compute_cost(&current_plan, next_plan, new_cardinality);
+                let (swapped, (new_cost, streams, mode)) =
+                    self.cheaper_order(&current_plan, &next_plan, &edge_indices, new_cardinality);
 
                 if new_cardinality < best_cardinality
                     || (new_cardinality == best_cardinality && new_cost < best_cost)
@@ -992,6 +1058,7 @@ impl PlanEnumerator {
                     best_edges = edge_indices;
                     best_cardinality = new_cardinality;
                     best_cost = new_cost;
+                    best_join = (swapped, streams, mode);
                 }
             }
 
@@ -1007,10 +1074,9 @@ impl PlanEnumerator {
                     })?;
 
                     let new_cardinality = current_plan.cardinality * next_plan.cardinality;
-                    let new_cost =
-                        self.cost_model
-                            .compute_cost(&current_plan, next_plan, new_cardinality)
-                            + 1_000_000.0;
+                    let (swapped, (new_cost, streams, mode)) =
+                        self.cheaper_order(&current_plan, next_plan, &[], new_cardinality);
+                    let new_cost = new_cost + 1_000_000.0;
 
                     if new_cardinality < best_cardinality
                         || (new_cardinality == best_cardinality && new_cost < best_cost)
@@ -1019,6 +1085,7 @@ impl PlanEnumerator {
                         best_edges = Vec::new();
                         best_cardinality = new_cardinality;
                         best_cost = new_cost;
+                        best_join = (swapped, streams, mode);
                     }
                 }
             }
@@ -1032,15 +1099,17 @@ impl PlanEnumerator {
             let next_set = JoinSet::new_singleton(next_rel)?;
             let next_join_set = current_set | next_set;
             let next_width = self.widths[next_rel];
+            let (swapped, streams, mode) = best_join;
+            let (build, probe) = if swapped {
+                (next_set, current_set)
+            } else {
+                (current_set, next_set)
+            };
             let new_plan = Arc::new(
-                DPPlan::new_join(
-                    current_set,
-                    next_set,
-                    best_edges,
-                    best_cost,
-                    best_cardinality,
-                )
-                .with_width(current_plan.width + next_width),
+                DPPlan::new_join(build, probe, best_edges, best_cost, best_cardinality)
+                    .with_width(current_plan.width + next_width)
+                    .with_streams(streams)
+                    .with_mode(mode),
             );
 
             self.dp_table.insert(next_join_set, new_plan.clone());

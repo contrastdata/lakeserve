@@ -34,8 +34,9 @@ use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
 };
-use crate::join_reorder::JoinReorder;
+use crate::join_reorder::{EarlySemiJoinReduction, JoinReorder};
 pub use crate::join_reorder::{JoinReorderOptions, reduce_join_groups};
+pub use crate::join_shape::{Disagreement, JoinShape, disagreements, join_shapes};
 use crate::narrow_partitioning::NarrowAggregatePartitioning;
 use crate::offset::OffsetSafeRequirements;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
@@ -52,6 +53,7 @@ mod explicit_repartition;
 mod filter_pushdown;
 mod input_file_name;
 mod join_reorder;
+mod join_shape;
 mod key_summaries;
 mod mixed_numeric;
 mod narrow_partitioning;
@@ -97,19 +99,28 @@ pub fn get_physical_optimizers(
         // that a join against such a row becomes a filter that keeps the other input's order.
         Arc::new(EliminateConstantJoin::new()),
     ];
-    if options.enable_join_reorder {
-        rules.push(Arc::new(JoinReorder::new(JoinReorderOptions {
-            // The join reorder plans with the history only if it is asked to.
-            history: options
-                .history
-                .clone()
-                .filter(|history| history.options().join_reorder),
-            ..options.join_reorder
-        })));
+    let join_reorder = options.enable_join_reorder.then(|| JoinReorderOptions {
+        // The join reorder plans with the history only if it is asked to.
+        history: options
+            .history
+            .clone()
+            .filter(|history| history.options().join_reorder),
+        ..options.join_reorder
+    });
+    if let Some(join_reorder) = &join_reorder {
+        rules.push(Arc::new(EarlySemiJoinReduction::new(join_reorder.clone())));
     }
     rules.push(Arc::new(JoinSelection::new()));
     rules.push(Arc::new(CollectSmallBuilds));
     rules.push(Arc::new(SelectSemiJoinBuildSide));
+    // After the rules that give joins their modes: the join reorder decides the order, build
+    // sides and modes of the joins it plans, by the costs it plans them with, so that join
+    // selection does not decide them again by other estimates (see `join_shape`). Later rules
+    // change them only for what the reorder does not model, such as bucketed inputs or the
+    // dynamic filters that reduce a pre-aggregated build.
+    if let Some(join_reorder) = join_reorder {
+        rules.push(Arc::new(JoinReorder::new(join_reorder)));
+    }
     rules.push(Arc::new(AggregateResultJoinKeys));
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
     rules.push(Arc::new(correlation_cast::OptimizeCorrelationCasts));

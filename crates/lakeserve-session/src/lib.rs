@@ -51,6 +51,8 @@ mod tests {
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;
+    mod server_plans;
+    mod sf100;
     mod statistics_on_write;
     mod storage_credentials;
     mod tables;
@@ -78,7 +80,22 @@ mod tests {
         let mut state = SessionStateBuilder::new()
             .with_query_planner(crate::planner::new_query_planner())
             .build();
-        let catalog_manager = CatalogManager::try_new(CatalogManagerOptions {
+        state
+            .config_mut()
+            .set_extension(Arc::new(catalog_manager(catalog, pins)?));
+        state.config_mut().set_extension(Arc::new(plan_service()));
+        state
+            .config_mut()
+            .set_extension(Arc::new(DataSourceRegistry::new()));
+        Ok(SessionContext::new_with_state(state))
+    }
+
+    /// The catalogs of a server whose sessions share `catalog` and the table states `pins`.
+    fn catalog_manager(
+        catalog: Arc<dyn CatalogProvider>,
+        pins: Arc<TablePins>,
+    ) -> Result<CatalogManager, Box<dyn std::error::Error>> {
+        Ok(CatalogManager::try_new(CatalogManagerOptions {
             catalogs: HashMap::from([
                 ("spark_catalog".to_string(), catalog),
                 (
@@ -91,17 +108,15 @@ mod tests {
             global_temporary_database: vec!["global_temp".to_string()],
             global_temporary_views: Default::default(),
         })?
-        .with_table_pins(pins);
-        let plan_service = PlanService::new(
+        .with_table_pins(pins))
+    }
+
+    /// How a Spark server shows plans and catalog objects.
+    fn plan_service() -> PlanService {
+        PlanService::new(
             Box::new(DefaultCatalogDisplay::<SparkCatalogObjectDisplay>::default()),
             Box::new(SparkPlanFormatter),
-        );
-        state.config_mut().set_extension(Arc::new(catalog_manager));
-        state.config_mut().set_extension(Arc::new(plan_service));
-        state
-            .config_mut()
-            .set_extension(Arc::new(DataSourceRegistry::new()));
-        Ok(SessionContext::new_with_state(state))
+        )
     }
 
     #[test]
