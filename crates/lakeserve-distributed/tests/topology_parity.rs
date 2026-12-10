@@ -18,7 +18,10 @@ use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::common::JoinType;
 use datafusion::functions_aggregate::expr_fn::{count, sum};
 use datafusion::functions_window::expr_fn::row_number;
-use datafusion::logical_expr::{ExprFunctionExt, col, lit};
+use datafusion::logical_expr::{
+    ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCteId,
+    MaterializedCtePlan, MaterializedCteScan, col, lit,
+};
 use datafusion::physical_plan::common::collect;
 use datafusion::prelude::{DataFrame, ParquetReadOptions, SessionConfig, SessionContext};
 use lakeserve_common_datafusion::session::job::JobRunner;
@@ -45,6 +48,8 @@ enum Property {
     WorkersFull,
     /// Whole on the coordinator, by design: the query reads no table files.
     CoordinatorNoFiles,
+    /// Where its materialized CTEs leave it, once they are computed first.
+    AfterCtes,
 }
 
 impl Property {
@@ -53,6 +58,9 @@ impl Property {
             Self::SingleWorker => placement.starts_with("Placement: single_worker"),
             Self::WorkersFull => placement.contains(", full"),
             Self::CoordinatorNoFiles => placement == "Placement: coordinator (no_files)",
+            Self::AfterCtes => {
+                placement == "Placement: decided once its common table expressions are evaluated"
+            }
         }
     }
 }
@@ -103,6 +111,12 @@ const CASES: &[Case] = &[
         single_worker: Property::SingleWorker,
         fan_out: Property::WorkersFull,
         any_rows: true,
+    },
+    Case {
+        name: "materialized_cte",
+        single_worker: Property::AfterCtes,
+        fan_out: Property::AfterCtes,
+        any_rows: false,
     },
     Case {
         name: "no_files",
@@ -218,6 +232,42 @@ async fn frame(name: &str, ctx: &SessionContext, table: &str) -> DataFrame {
             .unwrap()
             .limit(0, Some(5))
             .unwrap(),
+        // WITH totals AS MATERIALIZED (SELECT k, sum(id) AS total FROM t GROUP BY k)
+        // SELECT a.k, a.total, b.k FROM totals a JOIN totals b ON a.total < b.total
+        // WHERE a.k = 1
+        "materialized_cte" => {
+            let body = t()
+                .await
+                .aggregate(vec![col("k")], vec![sum(col("id")).alias("total")])
+                .unwrap()
+                .into_unoptimized_plan();
+            let id = MaterializedCteId::next();
+            let scan = |alias: &str| {
+                LogicalPlanBuilder::from(LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(
+                    MaterializedCteScan::new(id, "totals", Arc::clone(body.schema())),
+                )))
+                .alias(alias)
+                .unwrap()
+            };
+            let continuation = scan("a")
+                .filter(col("a.k").eq(lit(1i64)))
+                .unwrap()
+                .join_on(
+                    scan("b").build().unwrap(),
+                    JoinType::Inner,
+                    vec![col("a.total").lt(col("b.total"))],
+                )
+                .unwrap()
+                .project(vec![col("a.k"), col("a.total"), col("b.k")])
+                .unwrap()
+                .build()
+                .unwrap();
+            let plan = LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
+                MaterializedCte::try_new(id, "totals", Arc::new(body), Arc::new(continuation))
+                    .unwrap(),
+            ));
+            DataFrame::new(ctx.state(), plan)
+        }
         // SELECT 1 + 1 AS two
         "no_files" => ctx
             .read_empty()

@@ -15,6 +15,7 @@ use datafusion::physical_plan::fingerprint::{
     Fingerprint, Fingerprinter, InQueryFingerprint, NoFingerprint, NodeFingerprint,
     PlanFingerprint, PlanFingerprints, fingerprint_plan, fingerprint_plan_in_query,
 };
+use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion::prelude::SessionConfig;
 use datafusion_common::config::ConfigOptions;
 use datafusion_datasource::ScanCost;
@@ -65,7 +66,7 @@ pub fn fingerprint_salt(options: &ConfigOptions) -> Fingerprint {
 
 /// The fingerprints of `plan` and of every node under it, as a session with `options` runs it.
 pub fn plan_fingerprints(plan: &dyn ExecutionPlan, options: &ConfigOptions) -> PlanFingerprint {
-    fingerprint_plan(plan, &fingerprint_salt(options), &scan)
+    fingerprint_plan(plan, &fingerprint_salt(options), &rule)
 }
 
 /// The fingerprints of `plan` and of every node under it within one query, as a session with
@@ -74,14 +75,14 @@ pub fn plan_in_query_fingerprints(
     plan: &dyn ExecutionPlan,
     options: &ConfigOptions,
 ) -> InQueryFingerprint {
-    fingerprint_plan_in_query(plan, &fingerprint_salt(options), &scan)
+    fingerprint_plan_in_query(plan, &fingerprint_salt(options), &rule)
 }
 
 /// The fingerprints of the plans of one query of a session with `options`, which the parts of
 /// the query that ask for them share: each node's is that of [`plan_fingerprints`], computed
 /// once, under a salt computed once.
 pub fn query_fingerprints(options: &ConfigOptions) -> PlanFingerprints {
-    PlanFingerprints::new(fingerprint_salt(options), scan)
+    PlanFingerprints::new(fingerprint_salt(options), rule)
 }
 
 /// The fingerprint of `plan`, without those of the nodes under it, in a query of a session with
@@ -94,6 +95,31 @@ pub fn fingerprint_in(plan: &Arc<dyn ExecutionPlan>, config: &SessionConfig) -> 
     let mut fingerprint = plan_fingerprints(plan.as_ref(), config.options());
     fingerprint.inputs.clear();
     fingerprint
+}
+
+/// The fingerprint of `plan` where a node of another plan returns its rows, as the scans of a
+/// materialized common table expression return those of its body: under no salt of its own,
+/// since the node's fingerprint, which it is written into, has the salt of its session.
+pub fn fingerprint_within(plan: &dyn ExecutionPlan) -> PlanFingerprint {
+    fingerprint_plan(plan, &Fingerprint::from_bytes([0; 16]), &rule)
+}
+
+/// The rules of the nodes whose fingerprints a session tells apart beyond their own: see
+/// [`scan`] and [`materialized_cte`].
+fn rule(
+    plan: &dyn ExecutionPlan,
+    state: &mut Fingerprinter,
+) -> Option<Result<NodeFingerprint, NoFingerprint>> {
+    scan(plan, state).or_else(|| materialized_cte(plan))
+}
+
+/// The rule of the node that computes a materialized common table expression: it returns the
+/// rows of its continuation, its second input, whose scans of the expression have the
+/// fingerprint of its body, its first.
+fn materialized_cte(plan: &dyn ExecutionPlan) -> Option<Result<NodeFingerprint, NoFingerprint>> {
+    (plan as &dyn Any)
+        .downcast_ref::<MaterializedCteExec>()
+        .map(|_| Ok(NodeFingerprint::Deterministic))
 }
 
 /// The rule of a scan of files, which carry what planning attached to them.

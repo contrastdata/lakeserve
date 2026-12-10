@@ -1,96 +1,57 @@
-SortPreservingMergeExec: [#0@8 ASC, #1@9 ASC], fetch=100
-  SortExec: TopK(fetch=100), expr=[#0@8 ASC, #1@9 ASC], preserve_partitioning=[true]
-    ProjectionExec: expr=[#2@0 as #3, #4@1 as #5, #6@2 as #7, #8@3 as #9, #10@4 as #11, #12@5 as #13, #14@6 as #15, #16@7 as #17, checked_subtract(#16@7, #14@6) as #0, #18@8 - #19@9 as #1]
-      HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#6@1, #20@1), (#8@2, #21@2), (#10@3, #22@3), (#12@4, #23@4)], filter=spark_decimal_divide(spark_numeric_cast(#16@0, NULL, "BIGINT", "DECIMAL(17,2)", fail), CASE WHEN spark_numeric_cast(#14@1, NULL, "BIGINT", "DECIMAL(17,2)", fail) = 0.00 THEN CAST(raise_error(Division by zero) AS Decimal128(17, 2)) ELSE spark_numeric_cast(#14@1, NULL, "BIGINT", "DECIMAL(17,2)", fail) END) < 0.90000000000000000000, projection=[#2@7, #4@0, #6@1, #8@2, #10@3, #12@4, #14@12, #16@5, #18@6, #19@13], key_summaries=off
-        ProjectionExec: expr=[#24@0 as #4, #25@1 as #6, #26@2 as #8, #27@3 as #10, #28@4 as #12, spark_checked_sum(sales_detail.#29)@5 as #16, sum(sales_detail.#30)@6 as #18]
-          AggregateExec: mode=FinalPartitioned, gby=[#24@0 as #24, #25@1 as #25, #26@2 as #26, #27@3 as #27, #28@4 as #28], aggr=[spark_checked_sum(sales_detail.#29), sum(sales_detail.#30)]
-            RepartitionExec: partitioning=Hash([#25@1, #26@2, #27@3, #28@4], 64), input_partitions=64
-              AggregateExec: mode=Partial, gby=[#24@0 as #24, #25@1 as #25, #26@2 as #26, #27@3 as #27, #28@4 as #28], aggr=[spark_checked_sum(sales_detail.#29), sum(sales_detail.#30)]
-                AggregateExec: mode=FinalPartitioned, gby=[#24@0 as #24, #25@1 as #25, #26@2 as #26, #27@3 as #27, #28@4 as #28, #29@5 as #29, #30@6 as #30], aggr=[]
-                  RepartitionExec: partitioning=Hash([#24@0, #25@1, #26@2, #27@3, #28@4, #29@5, #30@6], 64), input_partitions=192
-                    AggregateExec: mode=Partial, gby=[#24@0 as #24, #25@1 as #25, #26@2 as #26, #27@3 as #27, #28@4 as #28, #29@5 as #29, #30@6 as #30], aggr=[]
-                      UnionExec
-                        ProjectionExec: expr=[#31@0 as #24, #32@1 as #25, #33@2 as #26, #34@3 as #27, #35@4 as #28, checked_subtract(#36@5, CASE WHEN #37@6 IS NOT NULL THEN #37@6 ELSE 0 END) as #29, #38@7 - CASE WHEN #39@8 IS NOT NULL THEN #39@8 ELSE 0.00 END as #30]
-                          HashJoinExec: mode=Partitioned, join_type=Left, on=[(#40@1, #41@1), (#42@0, #43@0)], projection=[#31@8, #32@4, #33@5, #34@6, #35@7, #36@2, #37@11, #38@3, #39@12], key_summary_min_gaps=[29422, 18446744073709551615]
-                            RepartitionExec: partitioning=Hash([#40@1, #42@0], 64), input_partitions=64
-                              ProjectionExec: expr=[cs_item_sk@5 as #42, cs_order_number@6 as #40, cs_quantity@7 as #36, cs_ext_sales_price@8 as #38, i_brand_id@0 as #32, i_class_id@1 as #33, i_category_id@2 as #34, i_manufact_id@3 as #35, d_year@4 as #31]
-                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, cs_item_sk@6, cs_order_number@7, cs_quantity@8, cs_ext_sales_price@9], key_summaries=off
-                                  RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
-                                    DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
-                                  RepartitionExec: partitioning=Hash([cs_item_sk@1], 64), input_partitions=64
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_sold_date_sk@0)], projection=[d_year@1, cs_item_sk@3, cs_order_number@4, cs_quantity@5, cs_ext_sales_price@6]
-                                      DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 = 2002, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1, required_guarantees=[d_year in (2002)]
-                                      DataSourceExec: projection=[cs_sold_date_sk, cs_item_sk, cs_order_number, cs_quantity, cs_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            RepartitionExec: partitioning=Hash([#41@1, #43@0], 64), input_partitions=16
-                              DataSourceExec: projection=[cr_item_sk@2 as #43, cr_order_number@16 as #41, cr_return_quantity@17 as #37, cr_return_amount@18 as #39], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                        ProjectionExec: expr=[#44@0 as #24, #45@1 as #25, #46@2 as #26, #47@3 as #27, #48@4 as #28, checked_subtract(#49@5, CASE WHEN #50@6 IS NOT NULL THEN #50@6 ELSE 0 END) as #29, #51@7 - CASE WHEN #52@8 IS NOT NULL THEN #52@8 ELSE 0.00 END as #30]
-                          HashJoinExec: mode=Partitioned, join_type=Left, on=[(#53@1, #54@1), (#55@0, #56@0)], projection=[#44@8, #45@4, #46@5, #47@6, #48@7, #49@2, #50@11, #51@3, #52@12], key_summaries=off
-                            RepartitionExec: partitioning=Hash([#53@1, #55@0], 64), input_partitions=64
-                              ProjectionExec: expr=[ss_item_sk@5 as #55, ss_ticket_number@6 as #53, ss_quantity@7 as #49, ss_ext_sales_price@8 as #51, i_brand_id@0 as #45, i_class_id@1 as #46, i_category_id@2 as #47, i_manufact_id@3 as #48, d_year@4 as #44]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, ss_item_sk@6, ss_ticket_number@7, ss_quantity@8, ss_ext_sales_price@9], key_summaries=off
-                                  CoalescePartitionsExec
-                                    DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[d_year@1, ss_item_sk@3, ss_ticket_number@4, ss_quantity@5, ss_ext_sales_price@6]
-                                    DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 = 2002, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1, required_guarantees=[d_year in (2002)]
-                                    DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_ticket_number, ss_quantity, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            RepartitionExec: partitioning=Hash([#54@1, #56@0], 64), input_partitions=31
-                              DataSourceExec: projection=[sr_item_sk@2 as #56, sr_ticket_number@9 as #54, sr_return_quantity@10 as #50, sr_return_amt@11 as #52], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                        ProjectionExec: expr=[#57@0 as #24, #58@1 as #25, #59@2 as #26, #60@3 as #27, #61@4 as #28, checked_subtract(#62@5, CASE WHEN #63@6 IS NOT NULL THEN #63@6 ELSE 0 END) as #29, #64@7 - CASE WHEN #65@8 IS NOT NULL THEN #65@8 ELSE 0.00 END as #30]
-                          HashJoinExec: mode=Partitioned, join_type=Left, on=[(#66@1, #67@1), (#68@0, #69@0)], projection=[#57@8, #58@4, #59@5, #60@6, #61@7, #62@2, #63@11, #64@3, #65@12], key_summaries=off
-                            RepartitionExec: partitioning=Hash([#66@1, #68@0], 64), input_partitions=64
-                              ProjectionExec: expr=[ws_item_sk@5 as #68, ws_order_number@6 as #66, ws_quantity@7 as #62, ws_ext_sales_price@8 as #64, i_brand_id@0 as #58, i_class_id@1 as #59, i_category_id@2 as #60, i_manufact_id@3 as #61, d_year@4 as #57]
-                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, ws_item_sk@6, ws_order_number@7, ws_quantity@8, ws_ext_sales_price@9], key_summaries=off
-                                  RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
-                                    DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
-                                  RepartitionExec: partitioning=Hash([ws_item_sk@1], 64), input_partitions=64
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@0)], projection=[d_year@1, ws_item_sk@3, ws_order_number@4, ws_quantity@5, ws_ext_sales_price@6]
-                                      DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 = 2002, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1, required_guarantees=[d_year in (2002)]
-                                      DataSourceExec: projection=[ws_sold_date_sk, ws_item_sk, ws_order_number, ws_quantity, ws_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            RepartitionExec: partitioning=Hash([#67@1, #69@0], 64), input_partitions=16
-                              DataSourceExec: projection=[wr_item_sk@2 as #69, wr_order_number@13 as #67, wr_return_quantity@14 as #63, wr_return_amt@15 as #65], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-        ProjectionExec: expr=[#24@0 as #2, #25@1 as #20, #26@2 as #21, #27@3 as #22, #28@4 as #23, spark_checked_sum(sales_detail.#29)@5 as #14, sum(sales_detail.#30)@6 as #19]
-          AggregateExec: mode=FinalPartitioned, gby=[#24@0 as #24, #25@1 as #25, #26@2 as #26, #27@3 as #27, #28@4 as #28], aggr=[spark_checked_sum(sales_detail.#29), sum(sales_detail.#30)]
-            RepartitionExec: partitioning=Hash([#25@1, #26@2, #27@3, #28@4], 64), input_partitions=64
-              AggregateExec: mode=Partial, gby=[#24@0 as #24, #25@1 as #25, #26@2 as #26, #27@3 as #27, #28@4 as #28], aggr=[spark_checked_sum(sales_detail.#29), sum(sales_detail.#30)]
-                AggregateExec: mode=FinalPartitioned, gby=[#24@0 as #24, #25@1 as #25, #26@2 as #26, #27@3 as #27, #28@4 as #28, #29@5 as #29, #30@6 as #30], aggr=[]
-                  RepartitionExec: partitioning=Hash([#24@0, #25@1, #26@2, #27@3, #28@4, #29@5, #30@6], 64), input_partitions=192
-                    AggregateExec: mode=Partial, gby=[#24@0 as #24, #25@1 as #25, #26@2 as #26, #27@3 as #27, #28@4 as #28, #29@5 as #29, #30@6 as #30], aggr=[]
-                      UnionExec
-                        ProjectionExec: expr=[#31@0 as #24, #32@1 as #25, #33@2 as #26, #34@3 as #27, #35@4 as #28, checked_subtract(#36@5, CASE WHEN #37@6 IS NOT NULL THEN #37@6 ELSE 0 END) as #29, #38@7 - CASE WHEN #39@8 IS NOT NULL THEN #39@8 ELSE 0.00 END as #30]
-                          HashJoinExec: mode=Partitioned, join_type=Left, on=[(#40@1, #41@1), (#42@0, #43@0)], projection=[#31@8, #32@4, #33@5, #34@6, #35@7, #36@2, #37@11, #38@3, #39@12], key_summary_min_gaps=[29422, 18446744073709551615]
-                            RepartitionExec: partitioning=Hash([#40@1, #42@0], 64), input_partitions=64
-                              ProjectionExec: expr=[cs_item_sk@5 as #42, cs_order_number@6 as #40, cs_quantity@7 as #36, cs_ext_sales_price@8 as #38, i_brand_id@0 as #32, i_class_id@1 as #33, i_category_id@2 as #34, i_manufact_id@3 as #35, d_year@4 as #31]
-                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, cs_item_sk@6, cs_order_number@7, cs_quantity@8, cs_ext_sales_price@9], key_summaries=off
-                                  RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
-                                    DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
-                                  RepartitionExec: partitioning=Hash([cs_item_sk@1], 64), input_partitions=64
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_sold_date_sk@0)], projection=[d_year@1, cs_item_sk@3, cs_order_number@4, cs_quantity@5, cs_ext_sales_price@6]
-                                      DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 = 2001, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1, required_guarantees=[d_year in (2001)]
-                                      DataSourceExec: projection=[cs_sold_date_sk, cs_item_sk, cs_order_number, cs_quantity, cs_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            RepartitionExec: partitioning=Hash([#41@1, #43@0], 64), input_partitions=16
-                              DataSourceExec: projection=[cr_item_sk@2 as #43, cr_order_number@16 as #41, cr_return_quantity@17 as #37, cr_return_amount@18 as #39], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                        ProjectionExec: expr=[#44@0 as #24, #45@1 as #25, #46@2 as #26, #47@3 as #27, #48@4 as #28, checked_subtract(#49@5, CASE WHEN #50@6 IS NOT NULL THEN #50@6 ELSE 0 END) as #29, #51@7 - CASE WHEN #52@8 IS NOT NULL THEN #52@8 ELSE 0.00 END as #30]
-                          HashJoinExec: mode=Partitioned, join_type=Left, on=[(#53@1, #54@1), (#55@0, #56@0)], projection=[#44@8, #45@4, #46@5, #47@6, #48@7, #49@2, #50@11, #51@3, #52@12], key_summaries=off
-                            RepartitionExec: partitioning=Hash([#53@1, #55@0], 64), input_partitions=64
-                              ProjectionExec: expr=[ss_item_sk@5 as #55, ss_ticket_number@6 as #53, ss_quantity@7 as #49, ss_ext_sales_price@8 as #51, i_brand_id@0 as #45, i_class_id@1 as #46, i_category_id@2 as #47, i_manufact_id@3 as #48, d_year@4 as #44]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, ss_item_sk@6, ss_ticket_number@7, ss_quantity@8, ss_ext_sales_price@9], key_summaries=off
-                                  CoalescePartitionsExec
-                                    DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[d_year@1, ss_item_sk@3, ss_ticket_number@4, ss_quantity@5, ss_ext_sales_price@6]
-                                    DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 = 2001, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1, required_guarantees=[d_year in (2001)]
-                                    DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_ticket_number, ss_quantity, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            RepartitionExec: partitioning=Hash([#54@1, #56@0], 64), input_partitions=31
-                              DataSourceExec: projection=[sr_item_sk@2 as #56, sr_ticket_number@9 as #54, sr_return_quantity@10 as #50, sr_return_amt@11 as #52], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                        ProjectionExec: expr=[#57@0 as #24, #58@1 as #25, #59@2 as #26, #60@3 as #27, #61@4 as #28, checked_subtract(#62@5, CASE WHEN #63@6 IS NOT NULL THEN #63@6 ELSE 0 END) as #29, #64@7 - CASE WHEN #65@8 IS NOT NULL THEN #65@8 ELSE 0.00 END as #30]
-                          HashJoinExec: mode=Partitioned, join_type=Left, on=[(#66@1, #67@1), (#68@0, #69@0)], projection=[#57@8, #58@4, #59@5, #60@6, #61@7, #62@2, #63@11, #64@3, #65@12], key_summaries=off
-                            RepartitionExec: partitioning=Hash([#66@1, #68@0], 64), input_partitions=64
-                              ProjectionExec: expr=[ws_item_sk@5 as #68, ws_order_number@6 as #66, ws_quantity@7 as #62, ws_ext_sales_price@8 as #64, i_brand_id@0 as #58, i_class_id@1 as #59, i_category_id@2 as #60, i_manufact_id@3 as #61, d_year@4 as #57]
-                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, ws_item_sk@6, ws_order_number@7, ws_quantity@8, ws_ext_sales_price@9], key_summaries=off
-                                  RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
-                                    DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
-                                  RepartitionExec: partitioning=Hash([ws_item_sk@1], 64), input_partitions=64
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@0)], projection=[d_year@1, ws_item_sk@3, ws_order_number@4, ws_quantity@5, ws_ext_sales_price@6]
-                                      DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 = 2001, pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1, required_guarantees=[d_year in (2001)]
-                                      DataSourceExec: projection=[ws_sold_date_sk, ws_item_sk, ws_order_number, ws_quantity, ws_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            RepartitionExec: partitioning=Hash([#67@1, #69@0], 64), input_partitions=16
-                              DataSourceExec: projection=[wr_item_sk@2 as #69, wr_order_number@13 as #67, wr_return_quantity@14 as #63, wr_return_amt@15 as #65], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+MaterializedCteExec: name=all_sales
+  ProjectionExec: expr=[#0@0 as #1, #2@1 as #3, #4@2 as #5, #6@3 as #7, #8@4 as #9, spark_checked_sum(sales_detail.#10)@5 as #11, sum(sales_detail.#12)@6 as #13]
+    AggregateExec: mode=FinalPartitioned, gby=[#0@0 as #0, #2@1 as #2, #4@2 as #4, #6@3 as #6, #8@4 as #8], aggr=[spark_checked_sum(sales_detail.#10), sum(sales_detail.#12)]
+      RepartitionExec: partitioning=Hash([#0@0, #2@1, #4@2, #6@3, #8@4], 64), input_partitions=64
+        AggregateExec: mode=Partial, gby=[#0@0 as #0, #2@1 as #2, #4@2 as #4, #6@3 as #6, #8@4 as #8], aggr=[spark_checked_sum(sales_detail.#10), sum(sales_detail.#12)]
+          AggregateExec: mode=FinalPartitioned, gby=[#0@0 as #0, #2@1 as #2, #4@2 as #4, #6@3 as #6, #8@4 as #8, #10@5 as #10, #12@6 as #12], aggr=[]
+            RepartitionExec: partitioning=Hash([#0@0, #2@1, #4@2, #6@3, #8@4, #10@5, #12@6], 64), input_partitions=192
+              AggregateExec: mode=Partial, gby=[#0@0 as #0, #2@1 as #2, #4@2 as #4, #6@3 as #6, #8@4 as #8, #10@5 as #10, #12@6 as #12], aggr=[]
+                UnionExec
+                  ProjectionExec: expr=[#14@0 as #0, #15@1 as #2, #16@2 as #4, #17@3 as #6, #18@4 as #8, checked_subtract(#19@5, CASE WHEN #20@6 IS NOT NULL THEN #20@6 ELSE 0 END) as #10, #21@7 - CASE WHEN #22@8 IS NOT NULL THEN #22@8 ELSE 0.00 END as #12]
+                    HashJoinExec: mode=Partitioned, join_type=Left, on=[(#23@1, #24@1), (#25@0, #26@0)], projection=[#14@8, #15@4, #16@5, #17@6, #18@7, #19@2, #20@11, #21@3, #22@12], key_summary_min_gaps=[29422, 18446744073709551615]
+                      RepartitionExec: partitioning=Hash([#23@1, #25@0], 64), input_partitions=64
+                        ProjectionExec: expr=[cs_item_sk@5 as #25, cs_order_number@6 as #23, cs_quantity@7 as #19, cs_ext_sales_price@8 as #21, i_brand_id@0 as #15, i_class_id@1 as #16, i_category_id@2 as #17, i_manufact_id@3 as #18, d_year@4 as #14]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, cs_item_sk@6, cs_order_number@7, cs_quantity@8, cs_ext_sales_price@9], key_summaries=off
+                            CoalescePartitionsExec
+                              DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, cs_sold_date_sk@0)], projection=[d_year@1, cs_item_sk@3, cs_order_number@4, cs_quantity@5, cs_ext_sales_price@6]
+                              DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 IN (SET) ([2002, 2001]), pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 OR d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1, required_guarantees=[d_year in (2001, 2002)]
+                              DataSourceExec: projection=[cs_sold_date_sk, cs_item_sk, cs_order_number, cs_quantity, cs_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                      RepartitionExec: partitioning=Hash([#24@1, #26@0], 64), input_partitions=16
+                        DataSourceExec: projection=[cr_item_sk@2 as #26, cr_order_number@16 as #24, cr_return_quantity@17 as #20, cr_return_amount@18 as #22], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  ProjectionExec: expr=[#27@0 as #0, #28@1 as #2, #29@2 as #4, #30@3 as #6, #31@4 as #8, checked_subtract(#32@5, CASE WHEN #33@6 IS NOT NULL THEN #33@6 ELSE 0 END) as #10, #34@7 - CASE WHEN #35@8 IS NOT NULL THEN #35@8 ELSE 0.00 END as #12]
+                    HashJoinExec: mode=Partitioned, join_type=Left, on=[(#36@1, #37@1), (#38@0, #39@0)], projection=[#27@8, #28@4, #29@5, #30@6, #31@7, #32@2, #33@11, #34@3, #35@12], key_summaries=off
+                      RepartitionExec: partitioning=Hash([#36@1, #38@0], 64), input_partitions=64
+                        ProjectionExec: expr=[ss_item_sk@5 as #38, ss_ticket_number@6 as #36, ss_quantity@7 as #32, ss_ext_sales_price@8 as #34, i_brand_id@0 as #28, i_class_id@1 as #29, i_category_id@2 as #30, i_manufact_id@3 as #31, d_year@4 as #27]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, ss_item_sk@6, ss_ticket_number@7, ss_quantity@8, ss_ext_sales_price@9], key_summaries=off
+                            CoalescePartitionsExec
+                              DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ss_sold_date_sk@0)], projection=[d_year@1, ss_item_sk@3, ss_ticket_number@4, ss_quantity@5, ss_ext_sales_price@6]
+                              DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 IN (SET) ([2002, 2001]), pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 OR d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1, required_guarantees=[d_year in (2001, 2002)]
+                              DataSourceExec: projection=[ss_sold_date_sk, ss_item_sk, ss_ticket_number, ss_quantity, ss_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                      RepartitionExec: partitioning=Hash([#37@1, #39@0], 64), input_partitions=31
+                        DataSourceExec: projection=[sr_item_sk@2 as #39, sr_ticket_number@9 as #37, sr_return_quantity@10 as #33, sr_return_amt@11 as #35], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                  ProjectionExec: expr=[#40@0 as #0, #41@1 as #2, #42@2 as #4, #43@3 as #6, #44@4 as #8, checked_subtract(#45@5, CASE WHEN #46@6 IS NOT NULL THEN #46@6 ELSE 0 END) as #10, #47@7 - CASE WHEN #48@8 IS NOT NULL THEN #48@8 ELSE 0.00 END as #12]
+                    HashJoinExec: mode=Partitioned, join_type=Left, on=[(#49@1, #50@1), (#51@0, #52@0)], projection=[#40@8, #41@4, #42@5, #43@6, #44@7, #45@2, #46@11, #47@3, #48@12], key_summaries=off
+                      RepartitionExec: partitioning=Hash([#49@1, #51@0], 64), input_partitions=64
+                        ProjectionExec: expr=[ws_item_sk@5 as #51, ws_order_number@6 as #49, ws_quantity@7 as #45, ws_ext_sales_price@8 as #47, i_brand_id@0 as #41, i_class_id@1 as #42, i_category_id@2 as #43, i_manufact_id@3 as #44, d_year@4 as #40]
+                          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, ws_item_sk@1)], projection=[i_brand_id@1, i_class_id@2, i_category_id@3, i_manufact_id@4, d_year@5, ws_item_sk@6, ws_order_number@7, ws_quantity@8, ws_ext_sales_price@9], key_summaries=off
+                            RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
+                              DataSourceExec: projection=[i_item_sk, i_brand_id, i_class_id, i_category_id, i_manufact_id], file_type=parquet, predicate=i_category@12 = Sports, pruning_predicate=i_category_null_count@2 != row_count@3 AND i_category_min@0 <= Sports AND Sports <= i_category_max@1, required_guarantees=[i_category in (Sports)]
+                            RepartitionExec: partitioning=Hash([ws_item_sk@1], 64), input_partitions=64
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, ws_sold_date_sk@0)], projection=[d_year@1, ws_item_sk@3, ws_order_number@4, ws_quantity@5, ws_ext_sales_price@6]
+                                DataSourceExec: projection=[d_date_sk, d_year], file_type=parquet, predicate=d_year@6 IN (SET) ([2002, 2001]), pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2002 AND 2002 <= d_year_max@1 OR d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 2001 AND 2001 <= d_year_max@1, required_guarantees=[d_year in (2001, 2002)]
+                                DataSourceExec: projection=[ws_sold_date_sk, ws_item_sk, ws_order_number, ws_quantity, ws_ext_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                      RepartitionExec: partitioning=Hash([#50@1, #52@0], 64), input_partitions=16
+                        DataSourceExec: projection=[wr_item_sk@2 as #52, wr_order_number@13 as #50, wr_return_quantity@14 as #46, wr_return_amt@15 as #48], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+  SortPreservingMergeExec: [#53@8 ASC, #54@9 ASC], fetch=100
+    SortExec: TopK(fetch=100), expr=[#53@8 ASC, #54@9 ASC], preserve_partitioning=[true]
+      ProjectionExec: expr=[#55@0 as #56, #1@1 as #57, #3@2 as #58, #5@3 as #59, #7@4 as #60, #9@5 as #61, #62@6 as #63, #11@7 as #64, checked_subtract(#11@7, #62@6) as #53, #13@8 - #65@9 as #54]
+        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#3@1, #66@1), (#5@2, #67@2), (#7@3, #68@3), (#9@4, #69@4)], filter=spark_decimal_divide(spark_numeric_cast(#11@0, NULL, "BIGINT", "DECIMAL(17,2)", fail), CASE WHEN spark_numeric_cast(#62@1, NULL, "BIGINT", "DECIMAL(17,2)", fail) = 0.00 THEN CAST(raise_error(Division by zero) AS Decimal128(17, 2)) ELSE spark_numeric_cast(#62@1, NULL, "BIGINT", "DECIMAL(17,2)", fail) END) < 0.90000000000000000000, projection=[#55@7, #1@0, #3@1, #5@2, #7@3, #9@4, #62@12, #11@5, #13@6, #65@13]
+          RepartitionExec: partitioning=Hash([#3@1, #5@2, #7@3, #9@4], 64), input_partitions=64
+            FilterExec: #1@0 = 2002
+              MaterializedCteScanExec: name=all_sales
+          RepartitionExec: partitioning=Hash([#66@1, #67@2, #68@3, #69@4], 64), input_partitions=64
+            ProjectionExec: expr=[#1@0 as #55, #3@1 as #66, #5@2 as #67, #7@3 as #68, #9@4 as #69, #11@5 as #62, #13@6 as #65]
+              FilterExec: #1@0 = 2001
+                MaterializedCteScanExec: name=all_sales

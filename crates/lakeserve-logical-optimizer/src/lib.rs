@@ -21,6 +21,7 @@ mod first_row_totals;
 mod input_file_metadata;
 mod join_condition_subquery;
 mod lateral_join;
+pub mod materialized_cte;
 mod outer_subquery;
 mod ranked_group_join;
 mod resolve_lambda_variables;

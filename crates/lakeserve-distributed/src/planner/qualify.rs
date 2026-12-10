@@ -411,6 +411,7 @@ pub(super) fn leaf_qualifies<'a>(
         Split::CollectsBuild => return collected_join_qualifies(plan, inputs, leaf_qualifies),
         Split::PerPartition | Split::LeafPerPartition => true,
         Split::KeyPartitioned | Split::Exchange | Split::ByRequirement => reads_key_groups(plan),
+        Split::InProcess => return inputs.refuse(Reason::Operator, plan),
     };
     if !local {
         return inputs.refuse(Reason::Operator, plan);
@@ -465,6 +466,7 @@ pub(super) fn intermediate_qualifies<'a>(
         Split::LeafPerPartition | Split::FileScan | Split::ByRequirement => {
             reads_key_partitions(plan)
         }
+        Split::InProcess => return inputs.refuse(Reason::Operator, plan),
     };
     if !local {
         return inputs.refuse(Reason::Operator, plan);
@@ -764,6 +766,12 @@ pub(crate) fn uses_scalar_subquery(plan: &Arc<dyn ExecutionPlan>) -> Result<bool
         })
     })?;
     Ok(found)
+}
+
+/// Whether a node of `plan` runs only in the process that runs another (see
+/// [`Split::InProcess`]): no worker runs the plan whole.
+pub(crate) fn runs_in_process(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+    plan.exists(|node| Ok(split(node.as_ref()) == Split::InProcess))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

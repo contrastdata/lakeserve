@@ -566,6 +566,11 @@ impl PlanResolverState {
         Ok(())
     }
 
+    /// Defines the CTE `table_ref` as `cte`.
+    pub(super) fn insert_cte_info(&mut self, table_ref: TableReference, cte: CteInfo) {
+        self.ctes.insert(table_ref, Arc::new(cte));
+    }
+
     pub fn ctes(&self) -> impl Iterator<Item = &Arc<CteInfo>> {
         self.ctes.values()
     }

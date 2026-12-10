@@ -53,6 +53,9 @@ pub(crate) enum Split {
     /// by key, in an intermediate stage when it requires them partitioned by key and keeps no
     /// number of rows. Operators not otherwise classified, such as windows partitioned by key.
     ByRequirement,
+    /// Runs only in the process that runs another node of the plan, whose state it reads: in no
+    /// stage.
+    InProcess,
 }
 
 /// Whether two processes that run an operator over the same input rows return the same rows.
@@ -314,10 +317,12 @@ pub(crate) static OPERATORS: &[Entry] = &[
     immediate(&["NoopSinkExec"]),
     immediate(&["RemoteCheckpointCommitExec"]),
     immediate(&["RemoteCheckpointWriteExec"]),
-    // A materialized CTE's scans read the rows that its node keeps in the process that runs it:
-    // the coordinator runs the plan.
-    immediate(&["MaterializedCteExec"]),
-    immediate(&["MaterializedCteScanExec"]),
+    // A materialized CTE's scans read the rows that its node keeps in the process that runs it,
+    // which runs them all: on a cluster, the runner computes the CTE first and puts its rows in
+    // place of its scans. `CteScanExec` is a scan with the CTE's body.
+    Entry::new(&["CteScanExec"]).split(Split::InProcess),
+    Entry::new(&["MaterializedCteExec"]).split(Split::InProcess),
+    Entry::new(&["MaterializedCteScanExec"]).split(Split::InProcess),
     // Operators whose rows differ between two runs over the same rows.
     Entry::new(&["AsyncFuncExec", "async_func"])
         // Not repeatable: an asynchronous function may answer differently each time it is called.

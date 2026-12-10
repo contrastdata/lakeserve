@@ -98,6 +98,28 @@ owners, so a busy owner hands work to an idle worker more readily, and the owner
 it as core time taken from its own tasks. Peer reads are costed only for files of S3 stores, when
 every worker keeps a disk cache.
 
+## Common table expressions read more than once
+
+A query that reads a `WITH` table in several places computes it once when its body ends in an
+aggregation, a `DISTINCT`, windows over one, or a union of these
+(`lakeserve.optimizer.materialize_ctes`, on by default). Each reference reads the rows of that one
+computation, which the body reads within the filters of all its references: a query that compares
+the totals of two years reads the sales of both years once.
+
+A body is planned again at each reference instead when:
+
+- the query reads it once, or every reference reads the same rows: identical copies are computed
+  once anyway (`lakeserve.reuse.shared_subplans`);
+- a reference filters on a value the body computes, such as `total > 0`, rather than on a column
+  it groups by. Through the joins between references, each copy may read far fewer rows than the
+  whole body would.
+
+`EXPLAIN` shows a CTE computed once as `MaterializedCteExec`, with `MaterializedCteScanExec` at
+each reference. On a cluster, its body runs first as a query of its own, split between the workers,
+and its rows stand in for its scans. A body that reads a scalar subquery waits for the subquery. A
+body whose rows pass `lakeserve.distributed.repeated_parts_max_bytes` is not evaluated first: the
+coordinator computes that CTE as the query runs.
+
 ## Bucketed tables and window limits
 
 - **Bucket-aware joins** (`lakeserve.optimizer.bucket_aware_joins`) read each bucket of a table

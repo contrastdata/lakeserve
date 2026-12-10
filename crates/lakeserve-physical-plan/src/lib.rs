@@ -7,6 +7,7 @@ pub mod catalog_command;
 pub mod coalesce;
 pub mod data_source;
 pub mod lake_procedure;
+pub mod materialized_cte;
 pub mod merge_cardinality_check;
 pub mod monotonic_id;
 pub mod range;

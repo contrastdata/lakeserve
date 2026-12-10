@@ -122,9 +122,10 @@ pub(crate) struct Evaluated {
 
 /// The memory of the rows of the parts evaluated first, and the rows sent to the workers, held
 /// while the query runs.
+#[derive(Default)]
 pub(crate) struct PartsMemory {
-    reservations: Vec<MemoryReservation>,
-    shared: Vec<Arc<SharedRows>>,
+    pub(super) reservations: Vec<MemoryReservation>,
+    pub(super) shared: Vec<Arc<SharedRows>>,
 }
 
 /// A part chosen to be evaluated: the first of its copies, and the nodes of all of them.
@@ -250,7 +251,7 @@ impl DistributedJobRunner {
 
     /// The rows of `part`, evaluated as a query of its own, if they stay within `max_bytes` and
     /// the memory of the query, which `reservation` holds them in.
-    async fn evaluate_part(
+    pub(super) async fn evaluate_part(
         &self,
         ctx: &SessionContext,
         part: &Arc<dyn ExecutionPlan>,
@@ -480,7 +481,7 @@ fn scan_bytes(plan: &Arc<dyn ExecutionPlan>) -> Result<u64> {
 /// evaluated part no longer is: if `collect`, as the part's rows fit a collected join's build, an
 /// inner or right-semi join collects them instead, as join pruning does with the builds it
 /// evaluates, and runs in a stage.
-fn substitute(
+pub(super) fn substitute(
     plan: &Arc<dyn ExecutionPlan>,
     copies: &HashSet<usize>,
     source: &MemorySourceConfig,

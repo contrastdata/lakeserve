@@ -519,6 +519,13 @@ config_namespace! {
         /// what the query computes is not kept for later queries by them. 0 chooses the files of
         /// every scan of such a query at planning.
         pub listed_join_scan_min_files: u64, default = 0
+        /// Whether a common table expression that a query reads more than once, and whose
+        /// body ends in an aggregation, a deduplication or windows over one, is computed once
+        /// for all its references when they read different rows of it: the body reads the rows
+        /// that any reference reads, filtered on the columns it groups by, and each reference
+        /// filters those rows. One whose references read the same rows, or filter on a value
+        /// that the body computes, is planned in each place.
+        pub materialize_ctes: bool, default = true
     }
 }
 
