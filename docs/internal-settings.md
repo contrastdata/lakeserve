@@ -15,8 +15,8 @@ explain how to set a key.
 | `lakeserve.distributed.top_n_scan_parts` | `8` | Both | Parts a scan below a top-N splits each file range into, reading likely first rows first and skipping the rest by the top-N's filter. Below 2, ranges are read whole. | Internal |
 | `lakeserve.distributed.dynamic_scans_tail` | `0.25` | Cluster | Share of each worker's pieces of a steered scan, by bytes, its smallest, that the coordinator holds back and grants as workers ask; a worker starts with at least two pieces per stream. | Internal |
 | `lakeserve.distributed.dynamic_scans_min_bytes` | `64 MiB` (67108864) | Cluster | Fewest bytes per worker of a split scan for its pieces to move. | Internal |
-| `lakeserve.distributed.dynamic_scans_cold_us` | `100000` | Cluster | Fixed cost, in microseconds, that a piece read by a worker other than the one that caches it must repay (the object store's first bytes for its footer and column chunks). | Internal |
-| `lakeserve.distributed.dynamic_scans_cold_percent` | `200` | Cluster | How much slower, in percent, a piece reads on a worker that does not cache it. | Internal |
+| `lakeserve.distributed.dynamic_scans_cold_us` | `100000` | Cluster | Fixed cost, in microseconds, that a piece read by a worker other than the one that caches it must repay (the object store's first bytes for its footer and column chunks). When workers read one another's caches (`peer_cache_reads`), such a piece reads from its owner's cache, and costs at most `2000`. | Internal |
+| `lakeserve.distributed.dynamic_scans_cold_percent` | `200` | Cluster | How much slower, in percent, a piece reads on a worker that does not cache it; at most `120` when it reads from its owner's cache. | Internal |
 | `lakeserve.distributed.dynamic_scans_prior_rate` | `128 MiB` (134217728) | Cluster | Bytes per second a scan's stream is taken to read until it has measured its own rate. | Internal |
 | `lakeserve.distributed.scan_bytes_in_flight` | `0` | Both | Bytes a Parquet scan through the block cache keeps in flight. `0` uses twice the store's measured delivery rate times its first-byte latency, at least 16 MiB. No effect without a block cache. | Internal |
 

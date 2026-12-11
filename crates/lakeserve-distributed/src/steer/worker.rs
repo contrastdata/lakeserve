@@ -483,6 +483,9 @@ pub(crate) struct SteerContext<'a> {
     pub(crate) mux: &'a Mux,
     pub(crate) query: &'a str,
     pub(crate) ctx: &'a Arc<TaskContext>,
+    /// Whether the task reads the ranges other workers own from their caches: it was told their
+    /// owners, and this worker reads its peers' caches.
+    pub(crate) peer_reads: bool,
 }
 
 /// `plan` with each scan of `scans` reading from a queue of its own, which this worker fills
@@ -499,6 +502,11 @@ pub(crate) fn install(
         return Ok(plan);
     }
     let options = &LakeserveOptions::of(steer.ctx.session_config().options())?.distributed;
+    let (cold_us, cold_slowdown) = super::model::cold_costs(
+        options.dynamic_scans_cold_us as f64,
+        options.dynamic_scans_cold_percent as f64 / 100.0,
+        steer.peer_reads,
+    );
     // Two queues of one scan would each read every piece the task holds.
     let mut seen = HashSet::new();
     let installed = plan
@@ -566,8 +574,8 @@ pub(crate) fn install(
                 progress,
                 streams,
                 mux: steer.mux.clone(),
-                cold_us: options.dynamic_scans_cold_us as f64,
-                cold_slowdown: options.dynamic_scans_cold_percent as f64 / 100.0,
+                cold_us,
+                cold_slowdown,
                 prior_rate: options.dynamic_scans_prior_rate as f64,
                 told: Mutex::default(),
                 sequence: AtomicU64::new(0),

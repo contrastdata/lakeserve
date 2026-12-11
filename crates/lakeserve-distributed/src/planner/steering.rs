@@ -142,10 +142,22 @@ impl StagePlanner<'_> {
                 steering.marks[index].insert(scan.node, tag);
                 tasks.push((index, task));
             }
+            // A piece moved to another worker reads from its owner's cache when the workers read
+            // one another's, as every task of the stage knows the owners of its ranges.
+            let peer_reads = super::split::reads_peers(
+                self.options.peer_cache_reads,
+                self.workers,
+                std::iter::once(scan.config.object_store_url.as_str()),
+            );
+            let (cold_us, cold_slowdown) = crate::steer::model::cold_costs(
+                self.options.dynamic_scans_cold_us as f64,
+                self.options.dynamic_scans_cold_percent as f64 / 100.0,
+                peer_reads,
+            );
             let priors = Priors {
                 rate: self.options.dynamic_scans_prior_rate as f64,
-                cold_us: self.options.dynamic_scans_cold_us as f64,
-                cold_slowdown: self.options.dynamic_scans_cold_percent as f64 / 100.0,
+                cold_us,
+                cold_slowdown,
             };
             let broker = ScanBroker::new(
                 &self.query.cluster,

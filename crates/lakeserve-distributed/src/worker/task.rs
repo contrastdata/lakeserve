@@ -286,6 +286,7 @@ async fn run_plan(
             mux: coordinator,
             query: &request.query_id,
             ctx: &ctx,
+            peer_reads: worker.blocks.is_some() && !request.owned_ranges.is_empty(),
         },
         &mut steering,
     )?;
@@ -348,6 +349,7 @@ async fn start_writer(
             mux: coordinator,
             query: &request.query_id,
             ctx,
+            peer_reads: worker.blocks.is_some() && !request.owned_ranges.is_empty(),
         },
         &mut steering,
     )?;

@@ -30,6 +30,27 @@ const MIN_MOVES: usize = 16;
 const MIN_GAIN_SHARE: f64 = 0.02;
 const MIN_GAIN_US: f64 = 1_000.0;
 
+/// The fixed cost, in microseconds, and the slowdown of a piece read from the cache of the worker
+/// that owns it, at most: a block that owner holds reaches a reader in 3 to 4 ms, against tens of
+/// milliseconds for an object store's first byte, and a stream reads it about as fast as from its
+/// own cache.
+const PEER_COLD_US: f64 = 2_000.0;
+const PEER_COLD_SLOWDOWN: f64 = 1.2;
+
+/// The fixed cost, in microseconds, and the slowdown of a piece read away from the worker that
+/// caches it, from where it comes: from object storage, `store_us` and `store_slowdown` (the
+/// session's `dynamic_scans_cold_us` and `dynamic_scans_cold_percent`); from its owner's cache,
+/// when the workers read one another's caches (`peer_reads`), no more than a peer's read takes.
+pub(crate) fn cold_costs(store_us: f64, store_slowdown: f64, peer_reads: bool) -> (f64, f64) {
+    match peer_reads {
+        true => (
+            store_us.min(PEER_COLD_US),
+            store_slowdown.min(PEER_COLD_SLOWDOWN),
+        ),
+        false => (store_us, store_slowdown),
+    }
+}
+
 /// How fast a worker's streams read, and what a piece costs there when its cache is cold.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Speed {
@@ -762,6 +783,17 @@ mod tests {
             asked * 4 < passed * 5,
             "{asked} asked for {passed} that pass"
         );
+    }
+
+    #[test]
+    fn a_piece_read_from_its_owners_cache_costs_no_more_than_a_peers_read() {
+        assert_eq!(cold_costs(100_000.0, 2.0, false), (100_000.0, 2.0));
+        assert_eq!(
+            cold_costs(100_000.0, 2.0, true),
+            (PEER_COLD_US, PEER_COLD_SLOWDOWN)
+        );
+        // Cheaper settings hold either way.
+        assert_eq!(cold_costs(0.0, 1.0, true), (0.0, 1.0));
     }
 
     #[test]
