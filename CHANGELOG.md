@@ -216,6 +216,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the memory those queries take at their peak fell (Q33 3.3 GB instead of 10.7 GB); TPC-H and TPC-DS
   at SF10, on one node and on two workers, did not change. Keys with a string are not fused. Turn it
   off with `datafusion.execution.fused_aggregation = false`.
+- A fused `GROUP BY` whose exact plan has not run yet leaves the partial aggregation once its
+  table outgrows a core's cache, rather than twice that, when the last run of a plan of the same
+  shape (the same plan but for the data its scans read and the literals that choose rows) left it,
+  or when the group columns' distinct counts say the groups cannot fit. A run with a new constant,
+  or over newly ingested files, no longer starts cold.
+- A hash join that collects its build side and keeps it (`LEFT`, `FULL`, semi, anti and `EXISTS`
+  joins) emits the build rows left after probing from all of its partitions, each a share, when the
+  build side has at least 2^18 rows. The last partition to finish probing used to emit them all
+  alone, a serial step that also left one partition with most of the join's rows for the operators
+  above it. Such a build side is large mostly when its estimate was low.
 - A scan that reads its files as they are listed, as the only scan of a read-only query does
   while its table's manifests are not cached yet, is given as many streams again where a scan
   planned from its files would be read in more partitions. The added streams join while it runs,
