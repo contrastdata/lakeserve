@@ -647,7 +647,8 @@
     one. `catalog_id` selects another account's catalog, `warehouse` is where tables of a database
     without a location are created (`<warehouse>/<database>.db/<table>`), `endpoint` overrides the
     Glue API endpoint, and `skip_archive` (true) skips Glue's table versions on each commit. It
-    holds table state as an `iceberg_rest` catalog does, with the same settings.
+    holds table state as an `iceberg_rest` catalog does, with the same settings, except that
+    `request_timeout_secs` defaults to 60.
   experimental: false
 
 - key: catalog.default_catalog

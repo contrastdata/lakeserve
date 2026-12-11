@@ -450,9 +450,14 @@ pub struct CatalogCacheConfig {
     /// The tables whose loaded state is held.
     #[serde(default = "default_table_max_entries")]
     pub table_max_entries: u64,
-    /// The time limit of one request to load a table.
-    #[serde(default = "default_request_timeout_secs")]
-    pub request_timeout_secs: u64,
+    /// The time limit of one request to load a table; unset (or 0) for the catalog type's own:
+    /// 10 s for an Iceberg catalog and 60 s for a `glue` catalog.
+    #[serde(
+        default,
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub request_timeout_secs: Option<u64>,
 }
 
 fn default_table_revalidate_secs() -> u64 {
@@ -465,10 +470,6 @@ fn default_table_max_staleness_secs() -> u64 {
 
 fn default_table_max_entries() -> u64 {
     4096
-}
-
-fn default_request_timeout_secs() -> u64 {
-    10
 }
 
 impl Default for CatalogCacheConfig {
@@ -486,7 +487,7 @@ impl Default for CatalogCacheConfig {
             table_revalidate_secs: default_table_revalidate_secs(),
             table_max_staleness_secs: default_table_max_staleness_secs(),
             table_max_entries: default_table_max_entries(),
-            request_timeout_secs: default_request_timeout_secs(),
+            request_timeout_secs: None,
         }
     }
 }
@@ -1189,6 +1190,12 @@ mod tests {
         assert_eq!(cache.table_max_entries, 4096);
         assert_eq!(cache.table_revalidate_secs, 10);
         assert_eq!(cache.table_max_staleness_secs, 600);
+        assert_eq!(cache.request_timeout_secs, None);
+        let config = load_with_file("timeout", &catalog("request_timeout_secs = 30")).unwrap();
+        let CatalogType::IcebergRest { cache, .. } = &config.catalog.list[0] else {
+            unreachable!()
+        };
+        assert_eq!(cache.request_timeout_secs, Some(30));
         assert!(load_with_file("service", &catalog(r#"sigv4_service = "glue""#)).is_err());
         assert!(load_with_file("region", &catalog(r#"sigv4_region = """#)).is_err());
         let stale = catalog("table_revalidate_secs = 900");
