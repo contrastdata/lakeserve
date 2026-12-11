@@ -87,6 +87,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A `glue` catalog that cannot fetch AWS credentials to sign a request (an instance or container
+  credential endpoint, or an STS refresh, does not answer) retries it and serves held table state
+  through it, as an unreachable Glue or `iceberg_rest` catalog does, instead of failing at once as
+  if the request could never be signed. A Glue table that points at a metadata file that does not
+  exist fails with an error naming the file, instead of as a catalog briefly unavailable.
 - A `GROUP BY` over several columns could give a group another group's aggregates, or lose
   groups when its memory ran short, where two different keys have the same hash, as
   `(a, 1, NULL)` and `(a, NULL, 1)` do.

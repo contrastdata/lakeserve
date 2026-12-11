@@ -11,8 +11,8 @@ use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::table_state::{FetchError, Fetched, TableKey, TableVersion};
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::spec::TableMetadata;
-use lakeserve_iceberg::table::load_table_metadata;
 use lakeserve_iceberg::table::metadata_loader::metadata_location_to_object_path_string;
+use lakeserve_iceberg::table::{load_present_table_metadata, load_table_metadata};
 use lakeserve_iceberg::utils::{file_url_from_absolute_path, parse_absolute_url};
 
 use crate::client::{GlueClient, GlueError, Table};
@@ -141,11 +141,19 @@ impl Fetch {
         }
         let (store, file) =
             metadata_file(&self.object_stores, &location).map_err(FetchError::Failed)?;
-        let metadata = load_table_metadata(&store, &self.metadata_cache, &location, &file)
+        let metadata = load_present_table_metadata(&store, &self.metadata_cache, &location, &file)
             .await
             .map_err(|e| {
                 FetchError::Unavailable(CatalogError::External(format!(
                     "cannot read {location}: {e}"
+                )))
+            })?
+            // Glue points the table at a file that does not exist: that lasts until the table
+            // is pointed elsewhere, so it is reported rather than covered by held state.
+            .ok_or_else(|| {
+                FetchError::Failed(CatalogError::External(format!(
+                    "Glue table {} points at metadata file {location}, which does not exist",
+                    qualified(database, table)
                 )))
             })?;
         Ok(Fetched::Loaded {

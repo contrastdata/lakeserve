@@ -33,6 +33,11 @@ pub enum GlueError {
     /// The request may or may not have reached Glue.
     #[error("Glue request failed: {0}")]
     Transport(String),
+    /// The credentials to sign the request with could not be fetched (an instance or
+    /// container credential endpoint, or an STS refresh, did not answer); nothing was sent.
+    #[error("cannot get AWS credentials to sign the Glue request: {0}")]
+    Credentials(String),
+    /// The request cannot be signed, however often it is tried.
     #[error("cannot sign Glue request: {0}")]
     Signing(String),
     #[error("{0}")]
@@ -72,7 +77,10 @@ impl GlueError {
     }
 
     pub(crate) fn retryable(&self) -> bool {
-        self.ambiguous_transient()
+        // Credentials that could not be fetched are an outage, as an unreachable Glue is:
+        // the request was not sent, so it is retried and held table state outlasts it.
+        matches!(self, Self::Credentials(_))
+            || self.ambiguous_transient()
             || matches!(
                 self.kind(),
                 Some("ThrottlingException" | "ResourceNotReadyException")
@@ -198,7 +206,7 @@ impl GlueCredentials for DefaultGlueCredentials {
         let credentials = credentials
             .credentials()
             .await
-            .map_err(|e| GlueError::Signing(e.to_string()))?;
+            .map_err(|e| GlueError::Credentials(e.to_string()))?;
         Ok(credentials.into())
     }
 }
