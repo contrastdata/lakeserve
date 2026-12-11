@@ -62,7 +62,27 @@ pub(crate) struct Speed {
     pub(crate) cold_slowdown: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Access {
+    Local,
+    Peer,
+    Store,
+}
+
 impl Speed {
+    pub(crate) fn for_access(self, access: Access, store: (f64, f64)) -> Self {
+        let (cold_us, cold_slowdown) = match access {
+            Access::Local => (0.0, 1.0),
+            Access::Peer => return self,
+            Access::Store => store,
+        };
+        Self {
+            cold_us,
+            cold_slowdown,
+            ..self
+        }
+    }
+
     /// The time a piece of `bytes` takes on one stream.
     pub(crate) fn warm_us(&self, bytes: u64) -> f64 {
         bytes as f64 * 1e6 / self.rate.max(MIN_RATE)
@@ -159,6 +179,7 @@ impl Slots {
 pub(crate) struct Candidate {
     /// The pieces' positions in the victim's queue.
     pub(crate) positions: Vec<usize>,
+    pub(crate) read_us: Option<f64>,
     pub(crate) bytes: u64,
 }
 
@@ -227,7 +248,9 @@ impl Release<'_> {
             for &p in &candidate.positions {
                 given[p] = true;
             }
-            let cold = self.thief.cold_us(candidate.bytes);
+            let cold = candidate
+                .read_us
+                .unwrap_or_else(|| self.thief.cold_us(candidate.bytes));
             thief.run(cold);
             added += cold - self.victim.warm_us(candidate.bytes);
             chosen.push(index);
@@ -283,6 +306,7 @@ pub(crate) fn candidates_from_back<K: Eq + std::hash::Hash + Clone>(
         .filter_map(|entry| match entry {
             Ok(position) => Some(Candidate {
                 positions: vec![position],
+                read_us: None,
                 bytes: bytes[position],
             }),
             Err((key, of)) => {
@@ -290,6 +314,7 @@ pub(crate) fn candidates_from_back<K: Eq + std::hash::Hash + Clone>(
                 (positions.len() == of).then(|| {
                     positions.sort_unstable();
                     Candidate {
+                        read_us: None,
                         bytes: positions.iter().map(|&p| bytes[p]).sum(),
                         positions,
                     }
@@ -638,6 +663,35 @@ mod tests {
 
     fn singles(bytes: &[u64]) -> Vec<Candidate> {
         candidates_from_back(bytes, |_| None::<((), usize)>)
+    }
+
+    #[test]
+    fn a_short_queue_is_worth_moving_for_a_hit_but_not_a_store_read() {
+        let queue = [MIB; 6];
+        let thief = Speed {
+            cold_us: 2_000.0,
+            cold_slowdown: 1.2,
+            ..speed(100.0)
+        };
+        let release = Release {
+            queue: &queue,
+            victim_slots: Slots::new([0.0]),
+            victim: speed(100.0),
+            thief_slots: Slots::new([0.0]),
+            thief,
+            thief_busy: 0.0,
+        };
+        let choose = |access| {
+            let mut candidates = singles(&queue);
+            let cost = thief.for_access(access, (100_000.0, 2.0));
+            for candidate in &mut candidates {
+                candidate.read_us = Some(cost.cold_us(candidate.bytes));
+            }
+            release.choose(&candidates)
+        };
+        assert!(choose(Access::Store).is_empty());
+        assert!(!choose(Access::Peer).is_empty());
+        assert_eq!(choose(Access::Local).len(), 3);
     }
 
     #[test]

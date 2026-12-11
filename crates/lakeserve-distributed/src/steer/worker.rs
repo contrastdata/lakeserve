@@ -28,8 +28,8 @@ use tokio::task::JoinHandle;
 
 use super::files::{PieceKey, bytes, cost, decode_grant, part_of};
 use super::model::{
-    Candidate, REPORT_SLACK, REPORT_SLACK_US, RateEstimate, Release, Speed, candidates_from_back,
-    thief_side,
+    Access, Candidate, REPORT_SLACK, REPORT_SLACK_US, RateEstimate, Release, Speed,
+    candidates_from_back, thief_side,
 };
 use super::{STEERING, SteeringCounters};
 
@@ -120,6 +120,7 @@ struct ScanQueue {
     /// before it measured.
     cold_us: f64,
     cold_slowdown: f64,
+    store_costs: (f64, f64),
     prior_rate: f64,
     /// What the coordinator was last told of the queue, and how many reports it made: the
     /// coordinator keeps the latest of those that cross on the way.
@@ -353,8 +354,27 @@ impl ScanQueue {
             request.thief_demand_permille,
         );
         let bytes: Vec<u64> = snapshot.iter().map(|(bytes, _, _)| *bytes).collect();
-        let candidates: Vec<Candidate> =
+        let mut candidates: Vec<Candidate> =
             candidates_from_back(&bytes, |position| snapshot[position].1.clone());
+        if let Some(peer_default) = request.peer_default {
+            let local: HashSet<_> = request.local_pieces.iter().copied().collect();
+            let exceptions: HashSet<_> = request.other_remote_pieces.iter().copied().collect();
+            let access = |candidate: &Candidate| {
+                let key = snapshot[candidate.positions[0]].2.fingerprint();
+                if local.contains(&key) {
+                    Access::Local
+                } else if peer_default != exceptions.contains(&key) {
+                    Access::Peer
+                } else {
+                    Access::Store
+                }
+            };
+            candidates.sort_by_cached_key(access);
+            for candidate in &mut candidates {
+                let speed = thief_speed.for_access(access(candidate), self.store_costs);
+                candidate.read_us = Some(speed.cold_us(candidate.bytes));
+            }
+        }
         let release = Release {
             queue: &bytes,
             victim_slots,
@@ -576,6 +596,10 @@ pub(crate) fn install(
                 mux: steer.mux.clone(),
                 cold_us,
                 cold_slowdown,
+                store_costs: (
+                    options.dynamic_scans_cold_us as f64,
+                    options.dynamic_scans_cold_percent as f64 / 100.0,
+                ),
                 prior_rate: options.dynamic_scans_prior_rate as f64,
                 told: Mutex::default(),
                 sequence: AtomicU64::new(0),

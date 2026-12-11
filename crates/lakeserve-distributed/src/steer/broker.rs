@@ -18,10 +18,10 @@ use prost::Message;
 use tokio::sync::Notify;
 
 use super::files::{PieceKey, bytes, encode_grant};
-use super::model::{Asker, MIN_RATE, Slots, Speed, could_gain, give_away, may_release};
+use super::model::{Access, Asker, MIN_RATE, Slots, Speed, could_gain, give_away, may_release};
 use super::{STEERING, SteeringCounters};
 use crate::cluster::Cluster;
-use crate::locality::RangeRead;
+use crate::locality::{RangeRead, worker_bit};
 
 /// How long a request waits at the coordinator before it is answered with nothing, for the
 /// worker to ask again with what it measured since.
@@ -137,6 +137,26 @@ pub(crate) struct Priors {
     pub(crate) rate: f64,
     pub(crate) cold_us: f64,
     pub(crate) cold_slowdown: f64,
+    pub(crate) store_costs: (f64, f64),
+}
+
+#[derive(Debug)]
+pub(crate) struct PlannedRead {
+    pub(crate) read: RangeRead,
+    pub(crate) holders: u64,
+    pub(crate) owner_held: bool,
+}
+
+impl PlannedRead {
+    fn access(&self, worker: u64) -> Access {
+        if self.holders & worker != 0 {
+            Access::Local
+        } else if self.owner_held {
+            Access::Peer
+        } else {
+            Access::Store
+        }
+    }
 }
 
 /// A steered scan of a query, as the coordinator sees it.
@@ -150,7 +170,9 @@ pub(crate) struct ScanBroker {
     priors: Priors,
     /// The file range each piece reads, as the cluster's locality knows ranges: a worker given a
     /// piece is recorded as its reader.
-    reads: HashMap<PieceKey, RangeRead>,
+    reads: HashMap<PieceKey, PlannedRead>,
+    any_local: u64,
+    any_peer: bool,
     state: Mutex<BrokerState>,
     /// Wakes the requests waiting for pieces when the tail or a task changes.
     changed: Arc<Notify>,
@@ -367,7 +389,7 @@ impl ScanBroker {
         store: String,
         priors: Priors,
         planned: Vec<PlannedTask>,
-        reads: HashMap<PieceKey, RangeRead>,
+        reads: HashMap<PieceKey, PlannedRead>,
     ) -> Arc<Self> {
         let now = Instant::now();
         let mut pieces = HashMap::new();
@@ -414,6 +436,8 @@ impl ScanBroker {
             scan,
             store,
             priors,
+            any_local: reads.values().fold(0, |mask, read| mask | read.holders),
+            any_peer: reads.values().any(|read| read.owner_held),
             reads,
             state: Mutex::new(BrokerState {
                 pieces,
@@ -592,7 +616,7 @@ impl ScanBroker {
         // adds that its other queries lose (all of it if unknown), from its CPU demand, which a
         // saturated CPU's waiting tasks carry past 1.
         let busy = self.cluster.cpu_load(&state.tasks[asker].worker);
-        let given = state.tail_for(asker, busy.unwrap_or(1.0), now, self.priors);
+        let given = state.tail_for(asker, busy.unwrap_or(1.0), now, self.priors, &self.reads);
         if !given.is_empty() {
             let files = state.grant(asker, &given);
             let worker = state.tasks[asker].worker.clone();
@@ -600,7 +624,8 @@ impl ScanBroker {
             // The worker given the pieces caches their ranges once it reads them.
             let reads = files
                 .iter()
-                .filter_map(|file| self.reads.get(&PieceKey::of(file)));
+                .filter_map(|file| self.reads.get(&PieceKey::of(file)))
+                .map(|planned| &planned.read);
             self.cluster.locality().record(&worker, reads);
             return Ok(Answer::Grant(files));
         }
@@ -643,8 +668,17 @@ impl ScanBroker {
         };
         // Of the tasks whose last reports do not rule out a move to the asker, the one that would
         // end last; a task ruled out is skipped for the next, not asked.
+        let worker = worker_bit(&state.tasks[asker].worker);
+        let mut optimistic = thief.clone();
+        if self.any_local & worker != 0 {
+            optimistic.cold_cost = 0;
+            optimistic.cold_slowdown = 1000;
+        } else if !self.any_peer && !self.reads.is_empty() {
+            optimistic.cold_cost = self.priors.store_costs.0 as u64;
+            optimistic.cold_slowdown = (self.priors.store_costs.1 * 1000.0) as u32;
+        }
         let asking = Asker {
-            thief: &thief,
+            thief: &optimistic,
             // As the release tells it, in thousandths.
             busy: busy.map(|busy| f64::from((busy * 1000.0) as u32) / 1000.0),
             peer_rate: state.peer_rate(),
@@ -680,7 +714,7 @@ impl ScanBroker {
         let thief_busy_permille = busy.map(|busy| (busy * 1000.0) as u32);
         let peer_rate = asking.peer_rate;
         let thief_demand_permille = asking.thief_demand;
-        let release = WorkRelease {
+        let mut release = WorkRelease {
             query_id: self.query.to_string(),
             scan: self.scan,
             task: victim as u32,
@@ -691,7 +725,27 @@ impl ScanBroker {
             peer_rate,
             victim_demand_permille: demands[victim],
             thief_demand_permille,
+            ..Default::default()
         };
+        if !self.reads.is_empty() {
+            release.peer_default = Some(false);
+            if self.any_peer || self.any_local & worker != 0 {
+                let mut peers = vec![];
+                let mut stores = vec![];
+                for key in &state.tasks[victim].held {
+                    match self.reads.get(key).map(|read| read.access(worker)) {
+                        Some(Access::Local) => release.local_pieces.push(key.fingerprint()),
+                        Some(Access::Peer) => peers.push(key),
+                        _ => stores.push(key),
+                    }
+                }
+                let peer_default = peers.len() > stores.len();
+                release.peer_default = Some(peer_default);
+                let exceptions = if peer_default { stores } else { peers };
+                release.other_remote_pieces =
+                    exceptions.into_iter().map(PieceKey::fingerprint).collect();
+            }
+        }
         Ok(Answer::Release(
             id,
             state.tasks[victim].worker.clone(),
@@ -834,7 +888,14 @@ impl BrokerState {
     /// The tail pieces that `asker` gets now: those given up for it, its own tail largest first,
     /// and pieces of other tasks' tails it would finish before their own tasks, until its queue
     /// would hold two pieces per stream.
-    fn tail_for(&self, asker: usize, busy: f64, now: Instant, priors: Priors) -> Vec<usize> {
+    fn tail_for(
+        &self,
+        asker: usize,
+        busy: f64,
+        now: Instant,
+        priors: Priors,
+        reads: &HashMap<PieceKey, PlannedRead>,
+    ) -> Vec<usize> {
         let task = &self.tasks[asker];
         let queued = task
             .reported
@@ -873,6 +934,7 @@ impl BrokerState {
         }
         let asker_idle = queued == 0;
         let asker_speed = self.speed(asker, priors);
+        let worker = worker_bit(&self.tasks[asker].worker);
         let mut asker_slots = self.free_slots(asker, now, priors);
         // Each home's finish and speed, worked out once.
         let mut homes: Vec<Option<(f64, Speed)>> = vec![None; self.tasks.len()];
@@ -885,6 +947,9 @@ impl BrokerState {
                 continue;
             }
             let home = &self.tasks[piece.home];
+            let asker_speed = reads.get(&piece.key).map_or(asker_speed, |read| {
+                asker_speed.for_access(read.access(worker), priors.store_costs)
+            });
             // A home that reads no more, or that is stalled, leaves its pieces to whoever asks;
             // one that reads gets them unless the asker would finish them first, cache-cold.
             let give = !home.asks() || home.stalled(now, asker_idle) || {
@@ -1351,6 +1416,24 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
+    #[test]
+    fn only_the_asker_and_a_reachable_owner_lower_the_read_cost() {
+        let mut planned = PlannedRead {
+            read: RangeRead {
+                location: "part.parquet".into(),
+                range: 0,
+                columns: Arc::from([]),
+            },
+            holders: 1,
+            owner_held: false,
+        };
+        assert_eq!(planned.access(1), Access::Local);
+        assert_eq!(planned.access(2), Access::Store);
+        planned.owner_held = true;
+        assert_eq!(planned.access(2), Access::Peer);
+        assert_eq!(planned.access(1), Access::Local);
+    }
+
     fn file(name: &str, bytes: u64) -> (PartitionedFile, u64) {
         (PartitionedFile::new(name, bytes), bytes)
     }
@@ -1377,6 +1460,13 @@ mod tests {
     /// A broker of tasks of one stream each, each with the pieces of its plan and its tail, all
     /// started.
     async fn broker(tasks: Vec<(Vec<PartitionedFile>, Vec<PartitionedFile>)>) -> Arc<ScanBroker> {
+        broker_with_reads(tasks, HashMap::new()).await
+    }
+
+    async fn broker_with_reads(
+        tasks: Vec<(Vec<PartitionedFile>, Vec<PartitionedFile>)>,
+        reads: HashMap<PieceKey, PlannedRead>,
+    ) -> Arc<ScanBroker> {
         let planned = tasks
             .into_iter()
             .enumerate()
@@ -1391,6 +1481,7 @@ mod tests {
             rate: 100.0 * MIB as f64,
             cold_us: 0.0,
             cold_slowdown: 1.0,
+            store_costs: (0.0, 1.0),
         };
         let broker = ScanBroker::new(
             &cluster().await,
@@ -1399,7 +1490,7 @@ mod tests {
             "s3://b".into(),
             priors,
             planned,
-            HashMap::new(),
+            reads,
         );
         let count = broker.state().tasks.len();
         for task in 0..count {
@@ -1490,6 +1581,50 @@ mod tests {
         report(&broker2, 1, 1, 10_000_000, 100);
         assert_eq!(granted(answer(&broker2, &request(0, 0, 0, 100))), ["u"]);
         assert!(broker2.ledger().once);
+    }
+
+    #[tokio::test]
+    async fn a_release_sends_local_pieces_and_only_the_minority_remote_tier() {
+        let files = ["local", "peer1", "peer2", "store"].map(|name| piece(name, MIB));
+        let reads = files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let holders = match index {
+                    0 => worker_bit("w0"),
+                    1 | 2 => worker_bit("w1"),
+                    _ => 0,
+                };
+                (
+                    PieceKey::of(file),
+                    PlannedRead {
+                        read: RangeRead {
+                            location: file.object_meta.location.to_string(),
+                            range: 0,
+                            columns: Arc::from([]),
+                        },
+                        holders,
+                        owner_held: matches!(index, 1 | 2),
+                    },
+                )
+            })
+            .collect();
+        let broker = broker_with_reads(
+            vec![(vec![piece("own", MIB)], vec![]), (files.to_vec(), vec![])],
+            reads,
+        )
+        .await;
+        report(&broker, 1, 4, 5_000_000, 1);
+        let Answer::Release(_, _, release) = answer(&broker, &request(0, 0, 0, 100)) else {
+            panic!("expected a release");
+        };
+        let wire = WorkRelease::decode(release.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(wire.peer_default, Some(true));
+        assert_eq!(wire.local_pieces, [PieceKey::of(&files[0]).fingerprint()]);
+        assert_eq!(
+            wire.other_remote_pieces,
+            [PieceKey::of(&files[3]).fingerprint()]
+        );
     }
 
     #[tokio::test]
@@ -1933,6 +2068,7 @@ mod tests {
             rate: 100.0 * MIB as f64,
             cold_us: 0.0,
             cold_slowdown: 1.0,
+            store_costs: (0.0, 1.0),
         };
         let broker = ScanBroker::new(
             &cluster().await,

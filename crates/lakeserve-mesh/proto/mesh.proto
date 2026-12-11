@@ -683,6 +683,9 @@ message WorkRelease {
   // its pieces on the thief that much faster.
   optional uint32 thief_demand_permille = 9;
   optional uint32 victim_demand_permille = 10;
+  optional bool peer_default = 11;
+  repeated fixed64 local_pieces = 12;
+  repeated fixed64 other_remote_pieces = 13;
 }
 
 // The files a worker gave up, as ranges of the pieces its task was given.

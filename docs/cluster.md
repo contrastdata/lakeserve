@@ -64,8 +64,8 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   queue; once that holds no more than one piece per stream, or a stream waits, the worker asks
   the coordinator for more, while its streams still read.
 - The coordinator gives the worker its own tail first. Otherwise it gives a piece of another
-  worker's tail if the asker would finish it, reading it cold, before that worker would, by more
-  than the work reading it cold adds (weighed as below). Only once the asker has nothing queued
+  worker's tail if the asker would finish it before that worker would, by more
+  than the work the move adds (weighed as below). Only once the asker has nothing queued
   does it ask the worker expected to end last to give up unstarted pieces. That worker decides,
   with its queue and what its streams read: pieces move only if the asker, reached a round trip
   later and reading them from the giver's cache or the store, ends sooner with them than the giver
@@ -85,7 +85,15 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   pieces up whatever the load, as the asker reads them in less time than it would; streams that
   end a little apart, as in any balanced scan, keep theirs while the cluster is busy. A piece a
   stream took stays.
-- The coordinator makes the same decision before it asks, on what the worker last reported of its
+- Before recording the new placements, the coordinator looks up which workers previously read
+  all the requested columns of each range. It prices each move as local if the asker did, as a
+  peer read if the owner did and peer reads are enabled, and otherwise at the configured store
+  cost. This history estimates residency, not availability: eviction, worker-bit collisions and
+  reads still in flight can make it wrong. Both tail grants and worker releases use these prices.
+  Workers consider local candidates first, then peer, then store, from the back within each tier.
+  Release messages name only local ranges and exceptions to the common remote tier by a short
+  hash. The full range identity still determines which pieces can move.
+- The coordinator checks for a possible gain at the cheapest plausible tier before it asks, on what the worker last reported of its
   queue (the bytes of each piece queued and when each stream is free of its current one), as the
   queue would stand now had it read on, allowing 10% for it to have read slower, and for half the
   gain the worker requires: it asks only a worker that could give pieces up, and otherwise the
