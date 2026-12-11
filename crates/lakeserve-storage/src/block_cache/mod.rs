@@ -995,8 +995,8 @@ impl BlockCache {
 
     /// `known`, which the cache knows, with the entity tag of `meta`, an answer of the store at
     /// its version, if it knew none: a planner's metadata, which may name none, keys the blocks
-    /// of an object some reads learn of first, and without the tag no peer serves a reader that
-    /// knows it, nor is the object read from peers or fetched only if unchanged.
+    /// of an object some reads learn of first, and the tag lets later reads check the version
+    /// against peers and issue conditional requests to the store.
     fn with_e_tag_of(&self, known: &Arc<Object>, meta: &ObjectMeta) -> Arc<Object> {
         let Some(tagged) = known.with_e_tag_of(meta) else {
             return Arc::clone(known);

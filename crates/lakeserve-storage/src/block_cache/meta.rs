@@ -63,9 +63,14 @@ impl Object {
 
     /// Whether `meta` is of this version: of its size, and of its entity tag if both have one.
     pub(super) fn is_version_of(&self, meta: &ObjectMeta) -> bool {
-        self.meta.size == meta.size
-            && match (&self.meta.e_tag, &meta.e_tag) {
-                (Some(known), Some(e_tag)) => known == e_tag,
+        self.matches_version(meta.size, meta.e_tag.as_deref())
+    }
+
+    /// Local and peer reads require the same size and compare tags when both are known.
+    pub(super) fn matches_version(&self, size: u64, e_tag: Option<&str>) -> bool {
+        self.meta.size == size
+            && match (self.meta.e_tag.as_deref(), e_tag) {
+                (Some(known), Some(tag)) => known == tag,
                 _ => true,
             }
     }

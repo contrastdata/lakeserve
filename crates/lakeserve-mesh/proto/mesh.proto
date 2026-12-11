@@ -179,9 +179,9 @@ message BlockRead {
   // The URL of the object store, such as `s3://bucket`.
   string store = 1;
   string location = 2;
-  // The version of the object the reader knows: its size and entity tag.
+  // The plan may give the reader only the size. Compare tags when both workers know one.
   uint64 size = 3;
-  string e_tag = 4;
+  optional string e_tag = 4;
   uint64 start = 5;
   uint64 end = 6;
   // The reader takes only blocks the worker holds: one it would fetch first, it declines.
