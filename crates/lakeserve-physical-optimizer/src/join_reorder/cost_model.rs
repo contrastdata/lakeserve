@@ -12,6 +12,8 @@ pub struct ProbeFilter {
     pub kept: f64,
     /// The rows of the relation that reach the filter, which it looks up.
     pub rows: f64,
+    /// The distinct key columns of the relation that the filter reads.
+    pub keys: usize,
 }
 
 /// Cost model for evaluating the quality of a join plan.
@@ -77,7 +79,12 @@ impl CostModel {
         // does not pay there, in its join: the rows that the filters of the joins below keep.
         // The more selective filters thus go below, as predicates of equal cost are ordered by
         // their selectivity (Hellerstein and Stonebraker, "Predicate migration", SIGMOD 1993).
-        let lookups = filter.map_or(0.0, |filter| filter.rows * self.filter_lookup_weight);
+        // A lookup decodes and hashes each of its key columns, so a filter on several keys costs
+        // as many times more a row: of two filters that keep about as many rows, the one on
+        // fewer keys goes below, and the other checks only the rows that one keeps.
+        let lookups = filter.map_or(0.0, |filter| {
+            filter.rows * filter.keys.max(1) as f64 * self.filter_lookup_weight
+        });
         let output = self.size(cardinality, build.width + probe.width) * self.output_weight;
         let build_size = self.size(build_rows, build.width);
         let probe_size = self.size(probe_rows * kept, probe.width);
@@ -210,6 +217,7 @@ mod tests {
                 relation,
                 kept,
                 rows: 0.0,
+                keys: 1,
             })
         };
 
@@ -268,6 +276,7 @@ mod tests {
                     relation: 0,
                     kept,
                     rows: 1_000_000.0 * plan.kept(0),
+                    keys: 1,
                 })
             };
             let rows = 1_000_000.0 * first_kept;
@@ -338,6 +347,74 @@ mod tests {
         let streams = |skips| model.join(&tenth, &probe, 10.0, None, COLLECTED, skips).1;
         let (skipped, read) = (streams(true), streams(false));
         assert!((skipped[0].share - read[0].share * 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_dynamic_filter_on_fewer_keys_runs_first() {
+        let model = CostModel::default();
+        let sales = DPPlan::new_leaf(0, 1_000_000.0).unwrap();
+        let dates = DPPlan::new_leaf(1, 10.0).unwrap();
+        let returns = DPPlan::new_leaf(2, 10.0).unwrap();
+
+        // The dates keep 2% of the sales by one key, the returns 1% by three: the returns'
+        // filter is the more selective, but each lookup of it costs three of the dates'.
+        let cost = |first: (&DPPlan, f64, usize), second: (&DPPlan, f64, usize)| {
+            let filter = |plan: &DPPlan, kept, keys| {
+                Some(ProbeFilter {
+                    relation: 0,
+                    kept,
+                    rows: 1_000_000.0 * plan.kept(0),
+                    keys,
+                })
+            };
+            let rows = 1_000_000.0 * first.1;
+            let (cost, streams) = model.join(
+                first.0,
+                &sales,
+                rows,
+                filter(&sales, first.1, first.2),
+                COLLECTED,
+                false,
+            );
+            let below = DPPlan::new_join(first.0.join_set, sales.join_set, vec![0], cost, rows)
+                .with_width(2.0)
+                .with_streams(streams);
+            let rows = rows * second.1;
+            model
+                .join(
+                    second.0,
+                    &below,
+                    rows,
+                    filter(&below, second.1, second.2),
+                    COLLECTED,
+                    false,
+                )
+                .0
+        };
+        let (dated, returned) = ((&dates, 0.02, 1), (&returns, 0.01, 3));
+        assert!(cost(dated, returned) < cost(returned, dated));
+
+        // On as many keys, the more selective one runs first.
+        let returned = (&returns, 0.01, 1);
+        assert!(cost(returned, dated) < cost(dated, returned));
+
+        // A filter's lookups cost by its keys.
+        let lookups = |keys| {
+            let filter = Some(ProbeFilter {
+                relation: 0,
+                kept: 1.0,
+                rows: 1_000_000.0,
+                keys,
+            });
+            model
+                .join(&dates, &sales, 1_000_000.0, filter, COLLECTED, false)
+                .0
+                - model
+                    .join(&dates, &sales, 1_000_000.0, None, COLLECTED, false)
+                    .0
+        };
+        assert!((lookups(1) - 20_000.0).abs() < 1e-6);
+        assert!((lookups(3) - 60_000.0).abs() < 1e-6);
     }
 
     #[test]

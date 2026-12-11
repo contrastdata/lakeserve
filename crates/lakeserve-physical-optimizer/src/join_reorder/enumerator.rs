@@ -835,8 +835,8 @@ impl PlanEnumerator {
 
     /// The dynamic filter that a join of `build` and `probe` by `edge_indices`, expected to hold
     /// `expected` rows, applies to the probe side: the relation whose columns the probe keys
-    /// all are, the fraction of the probe rows that the filter keeps, and the rows it looks up,
-    /// those of the relation that the filters of the probe side keep.
+    /// all are, the fraction of the probe rows that the filter keeps, the rows it looks up,
+    /// those of the relation that the filters of the probe side keep, and the keys it reads.
     ///
     /// The filter keeps the probe rows whose keys the build holds: the rows that find a match
     /// in the join's estimate, its rows over the build's rows per key. Estimating a filtered
@@ -893,10 +893,16 @@ impl PlanEnumerator {
             0.0
         };
         let rows = self.query_graph.get_relation(relation)?.initial_cardinality;
+        // The columns the filter reads: keys that equal one probe column to several of the
+        // build's, as an implied edge adds, read it once.
+        let mut columns: Vec<_> = probe_keys.iter().map(|key| key.column_index).collect();
+        columns.sort_unstable();
+        columns.dedup();
         Some(ProbeFilter {
             relation,
             kept: matched.min(1.0),
             rows: rows * probe.kept(relation),
+            keys: columns.len(),
         })
     }
 

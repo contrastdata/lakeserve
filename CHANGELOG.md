@@ -211,6 +211,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- The join reorder costs the lookups of a join's dynamic filter by the key columns it reads, each
+  of which a lookup decodes and hashes, so that of two filters that keep about as many rows, the
+  one on fewer keys goes first. TPC-DS q25, q29 and q17 at SF10 filtered `store_sales` by a Bloom
+  filter on three keys of `store_returns` before their dates, which keep nearly the same rows, and
+  run 11-17% faster on one node and 5-8% on a coordinator and two workers. q72, whose filter on
+  two keys keeps a ten-thousandth of `inventory`, keeps its order.
+
 - A `GROUP BY` of fixed-width keys, such as integers, dates and timestamps, whose aggregates are
   `count`, `sum`, `avg`, `min` or `max` of numbers runs as one operator in place of its partial
   aggregation, exchange and final aggregation. Each partition begins in the partial aggregation and
