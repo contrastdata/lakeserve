@@ -88,6 +88,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Query history recorded the rows of an operator whose row counters another operator of the same
+  plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
+  copies the scan of a dimension's filtered keys below an aggregation that way): each counted the
+  rows of both. TPC-DS q59 at SF10 recorded its 365 dates as 730, and from its second run on chose
+  a join order that took a quarter longer than the one it planned without history. Such
+  operators are no longer recorded; the operators above them still are.
+
 - A `glue` catalog that cannot fetch AWS credentials to sign a request (an instance or container
   credential endpoint, or an STS refresh, does not answer) retries it and serves held table state
   through it, as an unreachable Glue or `iceberg_rest` catalog does, instead of failing at once as

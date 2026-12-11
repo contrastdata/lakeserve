@@ -199,6 +199,7 @@ mod tests {
     use datafusion::object_store::{ObjectStore, ObjectStoreExt};
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_plan::execution_plan::reset_plan_states;
     use datafusion::physical_plan::filter::FilterExec;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
@@ -516,6 +517,46 @@ mod tests {
         let plan = star(&tables, 1, FACT_ROWS).await;
         // Not run: no operator counted rows.
         assert!(observe(&plan).is_empty());
+    }
+
+    /// The rows observed of the scans of `copy` joined to `d`, each a scan of the same 100 rows,
+    /// once the join has run; and of all the plan's operators.
+    async fn observed_scans(
+        tables: &Tables,
+        d: Arc<dyn ExecutionPlan>,
+        copy: Arc<dyn ExecutionPlan>,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let plan = join(copy, d, ("a", "a"));
+        collect(Arc::clone(&plan), Arc::clone(&tables.context))
+            .await
+            .unwrap();
+        let observations = observe(&plan);
+        let rows = |leaf: bool| {
+            observations
+                .iter()
+                .filter(|observation| !leaf || observation.leaves.len() == 1)
+                .map(|observation| observation.rows)
+                .collect::<Vec<_>>()
+        };
+        (rows(true), rows(false))
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_counts_with_its_scan_is_not_observed() {
+        let tables = Tables::new();
+        // Two scans of their own count 100 rows each.
+        let d = tables.scan("d", 1, 100, &[("a", |i| i)]).await;
+        let other = tables.scan("d", 1, 100, &[("a", |i| i)]).await;
+        let (scans, _) = observed_scans(&tables, d, other).await;
+        assert_eq!(scans, vec![100, 100]);
+        // A copy with state of its own, as the join reorder copies the scan of a dimension's
+        // keys, keeps the scan's counters: each counts the 200 rows of both, which neither
+        // output. Neither is observed; the join over them counts its own.
+        let d = tables.scan("d", 1, 100, &[("a", |i| i)]).await;
+        let copy = reset_plan_states(Arc::clone(&d)).unwrap();
+        let (scans, all) = observed_scans(&tables, d, copy).await;
+        assert!(scans.is_empty(), "{scans:?}");
+        assert!(!all.contains(&200), "{all:?}");
     }
 }
 
