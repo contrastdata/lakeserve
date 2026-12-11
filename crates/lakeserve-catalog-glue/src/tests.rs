@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use aws_credential_types::Credentials;
 use aws_smithy_runtime_api::client::identity::Identity;
+use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
+use datafusion::object_store::ObjectStore;
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::provider::{
     AlterTableOptions, CatalogProvider, DropDatabaseOptions, Namespace,
@@ -98,6 +100,24 @@ fn provider_with(
     credentials: Arc<dyn GlueCredentials>,
     revalidate: std::time::Duration,
 ) -> GlueCatalogProvider {
+    provider_reading(
+        server,
+        credentials,
+        revalidate,
+        Arc::new(DefaultObjectStoreRegistry::new()),
+        true,
+    )
+}
+
+/// A provider that reads files through `object_stores`, and warms changed snapshots when
+/// `prefetch_on_refresh`.
+fn provider_reading(
+    server: &MockServer,
+    credentials: Arc<dyn GlueCredentials>,
+    revalidate: std::time::Duration,
+    object_stores: Arc<dyn ObjectStoreRegistry>,
+    prefetch_on_refresh: bool,
+) -> GlueCatalogProvider {
     let client = GlueClient::new(
         GlueClientOptions {
             region: "us-west-2".to_string(),
@@ -117,12 +137,11 @@ fn provider_with(
                 revalidate_after: revalidate,
                 ..TableStateOptions::default()
             },
-            object_stores: Arc::new(
-                datafusion::execution::object_store::DefaultObjectStoreRegistry::new(),
-            ),
+            object_stores,
             metadata_cache: Arc::new(lakeserve_iceberg::cache::IcebergMetadataCache::new(
                 &Default::default(),
             )),
+            prefetch_on_refresh,
         },
     )
 }
@@ -1350,4 +1369,114 @@ async fn a_table_created_again_with_the_same_glue_version_is_read_anew() {
     assert_eq!(first_column(&provider, "t").await, "Grp");
     provider.held_table("db", "t", true).await.unwrap();
     assert_eq!(first_column(&provider, "t").await, "Other");
+}
+
+/// Object stores that count the requests for the store of `table`, which only warming a
+/// snapshot makes: metadata files are read by their own URLs.
+#[derive(Debug)]
+struct CountingStores {
+    stores: DefaultObjectStoreRegistry,
+    table: url::Url,
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+impl ObjectStoreRegistry for CountingStores {
+    fn register_store(
+        &self,
+        url: &url::Url,
+        store: Arc<dyn ObjectStore>,
+    ) -> Option<Arc<dyn ObjectStore>> {
+        self.stores.register_store(url, store)
+    }
+
+    fn get_store(&self, url: &url::Url) -> datafusion::common::Result<Arc<dyn ObjectStore>> {
+        if *url == self.table {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.stores.get_store(url)
+    }
+}
+
+/// A metadata file of the table at `location` whose current snapshot reads `manifest_list`.
+fn snapshot_metadata_json(location: &str, manifest_list: &str, updated_ms: i64) -> String {
+    let mut metadata: serde_json::Value =
+        serde_json::from_str(&metadata_json(location, "Grp")).unwrap();
+    metadata["last-sequence-number"] = 1.into();
+    metadata["last-updated-ms"] = updated_ms.into();
+    metadata["current-snapshot-id"] = 1.into();
+    metadata["snapshots"] = serde_json::json!([{
+        "snapshot-id": 1,
+        "sequence-number": 1,
+        "timestamp-ms": 1,
+        "manifest-list": manifest_list,
+        "summary": {"operation": "append"},
+        "schema-id": 0,
+    }]);
+    metadata["refs"] = serde_json::json!({"main": {"snapshot-id": 1, "type": "branch"}});
+    metadata.to_string()
+}
+
+#[tokio::test]
+async fn a_revalidation_that_finds_a_new_snapshot_warms_its_manifests() {
+    for enabled in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let location = format!("file://{}/t", dir.path().display());
+        let metadata = dir.path().join("t/metadata");
+        std::fs::create_dir_all(&metadata).unwrap();
+        // The second version changes only a property; the third has a new snapshot.
+        let files: Vec<String> = [("list-a", 1), ("list-a", 2), ("list-b", 3)]
+            .iter()
+            .enumerate()
+            .map(|(n, (list, updated))| {
+                let file = metadata.join(format!("0000{n}-v.metadata.json"));
+                let list = format!("{location}/metadata/{list}.avro");
+                std::fs::write(&file, snapshot_metadata_json(&location, &list, *updated)).unwrap();
+                format!("file://{}", file.display())
+            })
+            .collect();
+        let server = MockServer::start().await;
+        let stores = Arc::new(CountingStores {
+            stores: DefaultObjectStoreRegistry::new(),
+            table: url::Url::parse(&location).unwrap(),
+            requests: Default::default(),
+        });
+        let provider = provider_reading(
+            &server,
+            Arc::new(StaticCredentials),
+            std::time::Duration::ZERO,
+            stores.clone(),
+            enabled,
+        );
+        let warms = || stores.requests.load(std::sync::atomic::Ordering::Relaxed);
+        // Glue answers each version in turn; each read past the interval revalidates in the
+        // background, so wait for each version to be held.
+        for (n, (file, expected)) in files.iter().zip([0, 0, 1]).enumerate() {
+            server.reset().await;
+            Mock::given(target("GetTable"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(glue_table(file, &n.to_string())),
+                )
+                .mount(&server)
+                .await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while provider
+                .held_table("db", "t", false)
+                .await
+                .unwrap()
+                .location
+                != *file
+            {
+                assert!(std::time::Instant::now() < deadline, "never revalidated");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let expected = if enabled { expected } else { 0 };
+            while warms() < expected {
+                assert!(std::time::Instant::now() < deadline, "never warmed");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(warms(), expected, "{file}");
+        }
+    }
 }

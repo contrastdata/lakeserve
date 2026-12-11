@@ -16,7 +16,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Glue's table version and the metadata file it points at validate held state, so an unchanged table
   costs one `GetTable` and no read of its metadata file. On TPC-DS at scale factor 10, first passes
   took 6% less time and warm passes 12% less: about one small query in ten had waited some 30–55 ms
-  for Glue.
+  for Glue. A background revalidation that finds a new snapshot of a `glue` table now reads its
+  manifest list and manifests ahead of the next query, as it does for Iceberg catalogs
+  (`iceberg.manifest_prefetch_on_refresh`).
 - Interrupted Iceberg writes and statistics jobs clean up unpublished uploads. A merged
   deletion vector stays available to readers after its commit. Maintained tables check for
   old, unreferenced files daily (with each table's first check spread randomly across the

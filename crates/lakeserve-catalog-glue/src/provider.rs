@@ -27,7 +27,9 @@ use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::spec::TableMetadata;
 
 use crate::client::{Database, GlueClient, GlueError, Table};
-use crate::state::{Fetch, HeldTable, iceberg_location, load_metadata, table_key};
+use crate::state::{
+    Fetch, HeldTable, iceberg_location, load_metadata, prefetch_changed_snapshot, table_key,
+};
 use crate::status::table_status;
 use crate::table_input::{is_iceberg, metadata_location, renamed_input, table_input};
 
@@ -44,6 +46,8 @@ pub struct GlueCatalogOptions {
     /// Reads metadata files.
     pub object_stores: Arc<dyn ObjectStoreRegistry>,
     pub metadata_cache: Arc<IcebergMetadataCache>,
+    /// Whether a background revalidation that finds a new snapshot warms its manifests.
+    pub prefetch_on_refresh: bool,
 }
 
 impl std::fmt::Debug for GlueCatalogOptions {
@@ -102,10 +106,22 @@ impl GlueCatalogProvider {
             .max_capacity(held)
             .time_to_live(options.table_state.revalidate_after)
             .build();
+        let mut tables = TableStates::new(options.table_state);
+        if options.prefetch_on_refresh {
+            let object_stores = Arc::clone(&options.object_stores);
+            let metadata_cache = Arc::clone(&options.metadata_cache);
+            tables = tables.with_on_change(move |previous, next| {
+                if let Err(error) =
+                    prefetch_changed_snapshot(&object_stores, &metadata_cache, previous, next)
+                {
+                    log::warn!("cannot warm refreshed Glue table snapshot: {error}");
+                }
+            });
+        }
         Self {
             name,
             client: Arc::new(client),
-            tables: TableStates::new(options.table_state),
+            tables,
             statuses: TableStatuses::new(held),
             options,
             recent,

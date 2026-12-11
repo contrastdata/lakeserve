@@ -56,6 +56,8 @@ pub struct CatalogFactoryContext<'a> {
     pub object_stores: Arc<dyn ObjectStoreRegistry>,
     /// The server's decoded Iceberg metadata.
     pub iceberg_cache: Arc<IcebergMetadataCache>,
+    /// Whether a background revalidation that finds a new snapshot warms its manifests.
+    pub prefetch_on_refresh: bool,
 }
 
 impl SharedCatalogProviders {
@@ -268,6 +270,7 @@ fn catalog_provider(
                     runtime,
                     object_stores: Arc::clone(&metadata_files.object_stores),
                     iceberg_cache: Arc::clone(&metadata_files.cache),
+                    prefetch_on_refresh: metadata_files.prefetch_on_refresh,
                 };
                 shared
                     .factories
