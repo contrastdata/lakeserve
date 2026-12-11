@@ -85,6 +85,14 @@ impl DPPlan {
         self
     }
 
+    /// The rows its output is expected to hold, which the reorder costs it by (see
+    /// [`SetStatistics::expected`]); its cardinality where it has no statistics.
+    pub fn expected(&self) -> f64 {
+        self.statistics
+            .as_ref()
+            .map_or(self.cardinality, |statistics| statistics.expected())
+    }
+
     /// The statistics of its output.
     pub fn output_statistics(&self) -> Arc<SetStatistics> {
         self.statistics

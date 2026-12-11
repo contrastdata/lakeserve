@@ -109,8 +109,20 @@ pub(crate) struct SideKey<'a> {
     pub lineage: &'a KeyLineage,
 }
 
-/// The rows of a join of type `join_type` of `left` and `right` on `on`, and the statistics of
-/// the columns of both sides (of the outer side for a semi or anti join) in them; `None` where a
+/// The estimate of a join: its rows, the rows it is expected to keep before they are counted, and
+/// the statistics of its columns.
+pub(crate) struct Joined {
+    /// The rows, at least one where keys can match, as PostgreSQL clamps an estimate of rows.
+    pub rows: usize,
+    /// The rows the estimate expects, of which `rows` is the count: neither rounded nor clamped,
+    /// so that a join that keeps a fraction of a row in expectation tells how far below one row
+    /// it is. A join above it keeps that fraction of the rows its count gives it.
+    pub expected: f64,
+    /// The statistics of the columns of both sides (of the outer side for a semi or anti join).
+    pub columns: Vec<ColumnStatistics>,
+}
+
+/// The estimate of a join of type `join_type` of `left` and `right` on `on`; `None` where a
 /// side's rows are unknown or the join is on no key.
 ///
 /// An inner join of `l` and `r` rows keeps `l * r / d` rows, where `d` is the largest domain of
@@ -126,7 +138,7 @@ pub(crate) fn join_statistics(
     left: &Statistics,
     right: &Statistics,
     on: &[(SideKey<'_>, SideKey<'_>)],
-) -> Option<(usize, Vec<ColumnStatistics>)> {
+) -> Option<Joined> {
     let (Some(&left_rows), Some(&right_rows)) =
         (left.num_rows.get_value(), right.num_rows.get_value())
     else {
@@ -153,6 +165,14 @@ pub(crate) fn join_statistics(
                 JoinType::Full => inner.max(left_rows) + inner.max(right_rows) - inner,
                 _ => inner,
             };
+            let inner = inner_join_expected(left_rows, right_rows, &keys);
+            let (l, r) = (left_rows as f64, right_rows as f64);
+            let expected = match join_type {
+                JoinType::Left => inner.max(l),
+                JoinType::Right => inner.max(r),
+                JoinType::Full => inner.max(l) + inner.max(r) - inner,
+                _ => inner,
+            };
             let left_padded = matches!(join_type, JoinType::Right | JoinType::Full);
             let right_padded = matches!(join_type, JoinType::Left | JoinType::Full);
             let mut columns = scale_columns(left, rows, left_padded)
@@ -171,7 +191,11 @@ pub(crate) fn join_statistics(
                     }
                 }
             }
-            (rows, columns)
+            Joined {
+                rows,
+                expected,
+                columns,
+            }
         }
         _ => {
             let is_left = matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
@@ -182,8 +206,9 @@ pub(crate) fn join_statistics(
                 let keys = keys.into_iter().map(|(l, r)| (r, l)).collect();
                 (right, right_rows, keys)
             };
-            let semi = semi_join_rows(outer_rows, &keys, null_equality);
-            let rows = if is_anti {
+            let semi_expected = semi_join_expected(outer_rows, &keys, null_equality);
+            let semi = (semi_expected.ceil() as usize).min(outer_rows);
+            let (rows, expected) = if is_anti {
                 let has_domains = keys
                     .iter()
                     .all(|(outer, inner)| outer.domain.is_some() && inner.domain.is_some());
@@ -192,9 +217,12 @@ pub(crate) fn join_statistics(
                 } else {
                     (outer_rows as f64 * MIN_ANTI_JOIN_SELECTIVITY).ceil() as usize
                 };
-                (outer_rows - semi).max(floor)
+                (
+                    (outer_rows - semi).max(floor),
+                    (outer_rows as f64 - semi_expected).max(floor as f64),
+                )
             } else {
-                semi
+                (semi, semi_expected)
             };
             let mut columns = scale_columns(outer, rows, false).collect::<Vec<_>>();
             for (key, other) in &keys {
@@ -212,7 +240,11 @@ pub(crate) fn join_statistics(
                     with_range(&mut columns[index], &range);
                 }
             }
-            (rows, columns)
+            Joined {
+                rows,
+                expected,
+                columns,
+            }
         }
     })
 }
@@ -457,6 +489,16 @@ fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKe
     usize::try_from(rows).unwrap_or(usize::MAX).max(1)
 }
 
+/// The rows that [`inner_join_rows`] counts, as expected: neither rounded down nor clamped.
+fn inner_join_expected(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKey)]) -> f64 {
+    if left_rows == 0 || right_rows == 0 {
+        return 0.0;
+    }
+    inner_join_domain(keys).map_or(0.0, |domain| {
+        left_rows as f64 * right_rows as f64 / domain as f64
+    })
+}
+
 /// The domain that an inner join on `keys` divides the product of its sides' rows by, at least
 /// one; `None` where the keys' values cannot meet.
 fn inner_join_domain(keys: &[(JoinKey, JoinKey)]) -> Option<usize> {
@@ -650,16 +692,18 @@ fn shared_rows(keys: &[&JoinKey]) -> usize {
 
 /// The rows of the outer side that find a match: each key's values match in the fraction of
 /// the domain the inner side's distinct values cover.
-fn semi_join_rows(
+/// The rows of `outer_rows` that a semi join on `keys` is expected to keep, which its estimate
+/// counts rounded up.
+fn semi_join_expected(
     outer_rows: usize,
     keys: &[(JoinKey, JoinKey)],
     null_equality: NullEquality,
-) -> usize {
+) -> f64 {
     if keys
         .iter()
         .any(|(outer, inner)| inner.rows == 0 || outer.is_disjoint(inner))
     {
-        return 0;
+        return 0.0;
     }
     let selectivity = keys
         .iter()
@@ -672,7 +716,7 @@ fn semi_join_rows(
             }
         })
         .product::<f64>();
-    ((outer_rows as f64 * selectivity).ceil() as usize).min(outer_rows)
+    (outer_rows as f64 * selectivity).min(outer_rows as f64)
 }
 
 /// One input's column statistics in `rows` output rows, as DataFusion scales them: sizes and

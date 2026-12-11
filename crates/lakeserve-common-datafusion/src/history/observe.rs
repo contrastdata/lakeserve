@@ -1150,6 +1150,7 @@ fn reading(plan: &dyn ExecutionPlan) -> Reading {
         | "CooperativeExec"
         | "BufferExec"
         | "RuntimeFilterBuildExec"
+        | "StealJoinExec"
         | "SortPreservingMergeExec"
         | "UnionExec"
         | "InterleaveExec"

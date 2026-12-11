@@ -313,6 +313,17 @@ impl QueryGraph {
         })
     }
 
+    /// Whether a hash join on these edges, whose build side is its left, ends without reading
+    /// its probe side when the build side has no rows: a join whose every row needs a build row
+    /// (see [`JoinType::empty_build_side_produces_empty_result`]). A join on no edge is not a
+    /// hash join.
+    pub fn skips_probe_without_build(&self, edge_indices: &[usize]) -> bool {
+        !edge_indices.is_empty()
+            && self
+                .join_type_for_edges(edge_indices)
+                .is_ok_and(JoinType::empty_build_side_produces_empty_result)
+    }
+
     pub fn join_type_for_edges(&self, edge_indices: &[usize]) -> Result<JoinType> {
         let Some(&first_index) = edge_indices.first() else {
             return Ok(JoinType::Inner);

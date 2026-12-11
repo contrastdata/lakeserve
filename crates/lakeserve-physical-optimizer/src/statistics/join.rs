@@ -11,7 +11,7 @@ use datafusion::physical_plan::operator_statistics::{
 };
 
 pub(crate) use self::estimate::{
-    KeyLineage, SideKey, cross_statistics, join_statistics, scaled_statistics,
+    Joined, KeyLineage, SideKey, cross_statistics, join_statistics, scaled_statistics,
 };
 
 mod estimate;
@@ -82,8 +82,11 @@ impl StatisticsProvider for EquiJoinStatisticsProvider {
                 )
             })
             .collect::<Vec<_>>();
-        let Some((rows, column_statistics)) =
-            join_statistics(join_type, null_equality, left, right, &keys)
+        let Some(Joined {
+            rows,
+            columns: column_statistics,
+            ..
+        }) = join_statistics(join_type, null_equality, left, right, &keys)
         else {
             return Ok(StatisticsResult::Delegate);
         };
