@@ -211,6 +211,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On one node, a part that a query computes twice, such as a common table expression that two of
+  its subqueries read, is computed once also when one of the copies reads the runtime filter of a
+  join above it: that copy reads the rows the other computes, of which the filter only prunes rows
+  the join drops anyway. TPC-DS q1, q30 and q81 at SF10 computed their expression twice and run
+  9-20% faster.
+
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
   times its compressed bytes a row. The scan measures its join filters in the order the joins
