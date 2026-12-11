@@ -144,6 +144,10 @@ impl StagePlanner<'_> {
             .collect();
         let (mut assignments, writers): (Vec<_>, Vec<_>) = assignments.into_iter().unzip();
         let steering = self.steer_leaf(plan, partitioned, &mut assignments)?;
+        // The pieces of a steered scan move between the workers as it runs, so each task knows
+        // the owners of every range of the stage: a piece another worker's task gave up reads
+        // from that range's owner's cache, as the task's own do, not from object storage.
+        let steered_stage = steering.marks.iter().any(|marks| !marks.is_empty());
         let steered = steering.marks.into_iter().zip(steering.tasks);
         for (((assignment, writers), sized), (marks, steering)) in
             assignments.into_iter().zip(writers).zip(sized).zip(steered)
@@ -165,7 +169,10 @@ impl StagePlanner<'_> {
             // the worker that is given them.
             let reads = assignment.reads();
             let stage = self.with_steered_splits(plan, partitioned, assignment, &marks)?;
-            let owned_ranges = self.owned_ranges(&stage, Some(worker));
+            let owned_ranges = match steered_stage {
+                true => self.owned_ranges(plan, Some(worker)),
+                false => self.owned_ranges(&stage, Some(worker)),
+            };
             let stage = match writers {
                 Some(writers) => resize_leaf_writer(stage, writers)?,
                 None => stage,
