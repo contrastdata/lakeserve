@@ -285,8 +285,8 @@ fn catalog_provider(
     }
 }
 
-/// How an Iceberg catalog holds the state of its tables.
-fn table_state_options(cache: &CatalogCacheConfig) -> TableStateOptions {
+/// How a catalog of Iceberg tables holds the state of its tables.
+pub fn table_state_options(cache: &CatalogCacheConfig) -> TableStateOptions {
     TableStateOptions {
         revalidate_after: Duration::from_secs(cache.table_revalidate_secs),
         max_staleness: Duration::from_secs(cache.table_max_staleness_secs),

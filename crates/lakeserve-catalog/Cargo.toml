@@ -23,6 +23,7 @@ async-trait = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 moka = { workspace = true }
+rand = { workspace = true }
 url = { workspace = true }
 log = { workspace = true }
 
@@ -32,5 +33,6 @@ lakeserve-common = { path = "../lakeserve-common" }
 lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 
 [dev-dependencies]
+futures = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

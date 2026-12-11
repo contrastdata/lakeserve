@@ -60,7 +60,8 @@ use crate::r#gen::{ApiClient, ApiError, RequestSigner};
 use crate::metadata_files::TableMetadataFiles;
 use crate::sigv4::{SigV4Options, SigV4Signer};
 use crate::table_state::{
-    FetchError, Fetched, TableKey, TableStateOptions, TableStates, TableStatuses,
+    FetchError, Fetched, TableKey, TableStateOptions, TableStates, TableStatuses, hold_commit,
+    table_states,
 };
 
 pub const REST_CATALOG_PROP_URI: &str = "uri";
@@ -324,8 +325,7 @@ impl IcebergRestCatalogProvider {
             REST_WRITE_REQUEST_TIMEOUT,
             options.gzip,
         )?;
-        let table_states = TableStates::new(options.table_state)
-            .with_refresh_files(options.metadata_files.clone());
+        let table_states = table_states(options.table_state, options.metadata_files.clone());
         let table_statuses = TableStatuses::new(options.table_state.max_tables);
         Ok(Self {
             name,
@@ -2012,7 +2012,8 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 .await;
         }
         for key in &state_keys {
-            self.table_states.committed(
+            hold_commit(
+                &self.table_states,
                 key,
                 &response.metadata_location,
                 &response.metadata,

@@ -15,6 +15,7 @@ use lakeserve_catalog::provider::{
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
     LakeSourceCreateMetadataMode, Namespace, TableCreationDefaults,
 };
+use lakeserve_catalog::table_state::{TableStateOptions, TableStates, TableStatuses};
 use lakeserve_catalog::utils::{quote_name_if_needed, quote_namespace_if_needed};
 use lakeserve_common_datafusion::catalog::managed::{
     metadata_location_update, metadata_location_value, previous_metadata_location_update,
@@ -24,10 +25,9 @@ use lakeserve_common_datafusion::catalog::{
 };
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::spec::TableMetadata;
-use lakeserve_iceberg::table::load_table_metadata;
-use lakeserve_iceberg::table::metadata_loader::metadata_location_to_object_path_string;
 
 use crate::client::{Database, GlueClient, GlueError, Table};
+use crate::state::{Fetch, HeldTable, iceberg_location, load_metadata, table_key};
 use crate::status::table_status;
 use crate::table_input::{is_iceberg, metadata_location, renamed_input, table_input};
 
@@ -38,9 +38,9 @@ pub struct GlueCatalogOptions {
     pub warehouse: Option<String>,
     /// Whether commits skip archiving the previous table version in Glue.
     pub skip_archive: bool,
-    /// How long a loaded table's state serves reads before Glue is asked again; commits always
-    /// ask, and this server's own commits replace it.
-    pub table_revalidate: std::time::Duration,
+    /// How loaded tables' state is held, as every catalog of Iceberg tables holds it: commits
+    /// always ask Glue, and this server's own commits replace it.
+    pub table_state: TableStateOptions,
     /// Reads metadata files.
     pub object_stores: Arc<dyn ObjectStoreRegistry>,
     pub metadata_cache: Arc<IcebergMetadataCache>,
@@ -57,10 +57,12 @@ impl std::fmt::Debug for GlueCatalogOptions {
 
 pub struct GlueCatalogProvider {
     name: String,
-    client: GlueClient,
+    client: Arc<GlueClient>,
     options: GlueCatalogOptions,
-    /// Recently loaded table states, by database and table.
-    tables: moka::sync::Cache<(String, String), TableStatus>,
+    /// The loaded tables' state.
+    tables: TableStates<HeldTable>,
+    /// Their statuses, converted once per state.
+    statuses: TableStatuses<HeldTable>,
     /// Glue's answers of the last moment, by database and table, which a commit swaps against:
     /// Glue's table version guards the swap, so an answer that has gone stale only costs a
     /// retry. A commit consumes the answer it uses.
@@ -82,34 +84,30 @@ impl std::fmt::Debug for GlueCatalogProvider {
     }
 }
 
-/// Table states held at once.
-const HELD_TABLES: u64 = 4096;
 /// How long a Glue answer serves the commit that follows it.
 const RECENT_READ: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl GlueCatalogProvider {
     pub fn new(name: String, client: GlueClient, options: GlueCatalogOptions) -> Self {
-        let tables = moka::sync::Cache::builder()
-            .max_capacity(HELD_TABLES)
-            .time_to_live(options.table_revalidate)
-            .build();
+        let held = options.table_state.max_tables;
         let recent = moka::sync::Cache::builder()
-            .max_capacity(HELD_TABLES)
+            .max_capacity(held)
             .time_to_live(RECENT_READ)
             .build();
         let absent = moka::sync::Cache::builder()
-            .max_capacity(HELD_TABLES)
+            .max_capacity(held)
             .time_to_live(RECENT_READ)
             .build();
         let database_locations = moka::sync::Cache::builder()
-            .max_capacity(HELD_TABLES)
-            .time_to_live(options.table_revalidate)
+            .max_capacity(held)
+            .time_to_live(options.table_state.revalidate_after)
             .build();
         Self {
             name,
-            client,
+            client: Arc::new(client),
+            tables: TableStates::new(options.table_state),
+            statuses: TableStatuses::new(held),
             options,
-            tables,
             recent,
             absent,
             database_locations,
@@ -118,100 +116,78 @@ impl GlueCatalogProvider {
 
     fn forget(&self, database: &str, table: &str) {
         let key = (database.to_string(), table.to_string());
-        self.tables.invalidate(&key);
+        self.tables.invalidate(&table_key(database, table));
         self.recent.invalidate(&key);
         self.absent.invalidate(&key);
     }
 
     async fn load_metadata(&self, location: &str) -> CatalogResult<Arc<TableMetadata>> {
-        let url = url::Url::parse(location)
-            .map_err(|e| CatalogError::External(format!("metadata location {location}: {e}")))?;
-        let store = self
-            .options
-            .object_stores
-            .get_store(&url)
-            .map_err(|e| CatalogError::External(e.to_string()))?;
-        let file = metadata_location_to_object_path_string(location)
-            .map_err(|e| CatalogError::External(e.to_string()))?;
-        load_table_metadata(&store, &self.options.metadata_cache, location, &file)
-            .await
-            .map_err(|e| CatalogError::External(format!("cannot read {location}: {e}")))
+        load_metadata(
+            &self.options.object_stores,
+            &self.options.metadata_cache,
+            location,
+        )
+        .await
     }
 
-    /// The Glue table `database.table` if it is an Iceberg table, with its metadata location.
-    async fn iceberg_table(&self, database: &str, table: &str) -> CatalogResult<(Table, String)> {
-        let key = (database.to_string(), table.to_string());
-        if self.absent.contains_key(&key) {
-            return Err(CatalogError::NotFound(
-                CatalogObject::Table,
-                qualified(database, table),
-            ));
-        }
-        let glue = match self.client.get_table(database, table).await {
-            Ok(glue) => glue,
-            Err(e) => {
-                if e.is_not_found() {
-                    self.absent.insert(key, ());
-                }
-                return Err(table_error(database, table, e));
-            }
-        };
-        self.recent.insert(key, glue.clone());
-        Self::iceberg_location(database, table, glue)
-    }
-
-    /// The metadata location of a Glue table that is an Iceberg table.
-    fn iceberg_location(
+    /// The table's state: held, or as Glue has it now when `current` or when held state is too
+    /// old (see [`TableStates`]).
+    pub(crate) async fn held_table(
+        &self,
         database: &str,
         table: &str,
-        glue: Table,
-    ) -> CatalogResult<(Table, String)> {
-        if !is_iceberg(&glue) {
-            return Err(CatalogError::NotSupported(format!(
-                "{} is not an Iceberg table",
-                qualified(database, table)
-            )));
+        current: bool,
+    ) -> CatalogResult<Arc<HeldTable>> {
+        let key = table_key(database, table);
+        if !current && let Some(held) = self.tables.fresh(&key, None) {
+            return Ok(held);
         }
-        let location = metadata_location(&glue)
-            .ok_or_else(|| {
-                CatalogError::External(format!(
-                    "Glue table {} has no metadata_location",
-                    qualified(database, table)
-                ))
-            })?
-            .to_string();
-        Ok((glue, location))
-    }
-
-    /// The table's current state, as Glue has it now.
-    async fn status(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
-        let name = database_name(database)?;
-        let (glue, location) = self.iceberg_table(&name, table).await?;
-        let metadata = self.load_metadata(&location).await?;
-        let status = table_status(&self.name, database, &glue, &metadata, &location)?;
-        self.tables
-            .insert((name, table.to_string()), status.clone());
-        Ok(status)
-    }
-
-    /// The table's state as Glue answered within the last moment, or as Glue has it now.
-    async fn commit_status(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
-        let name = database_name(database)?;
-        let Some(glue) = self.recent.get(&(name.clone(), table.to_string())) else {
-            return self.status(database, table).await;
+        let fetch = Fetch {
+            client: Arc::clone(&self.client),
+            recent: self.recent.clone(),
+            absent: self.absent.clone(),
+            object_stores: Arc::clone(&self.options.object_stores),
+            metadata_cache: Arc::clone(&self.options.metadata_cache),
+            database: database.to_string(),
+            table: table.to_string(),
         };
-        let (glue, location) = Self::iceberg_location(&name, table, glue)?;
-        let metadata = self.load_metadata(&location).await?;
-        table_status(&self.name, database, &glue, &metadata, &location)
+        let fetch = move |etag: Option<String>| fetch.clone().fetch(etag);
+        if current {
+            self.tables.current(key, fetch).await
+        } else {
+            self.tables.get(key, fetch).await
+        }
     }
 
-    /// The table's state, as loaded within the revalidation interval.
-    async fn held_status(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+    /// The Glue table `database.table` as Glue has it now, if it is an Iceberg table, without
+    /// reading its metadata, and the location of its metadata file.
+    async fn glue_table(&self, database: &str, table: &str) -> CatalogResult<(Table, String)> {
+        let glue = self
+            .client
+            .get_table(database, table)
+            .await
+            .map_err(|e| table_error(database, table, e))?;
+        iceberg_location(database, table, glue)
+    }
+
+    /// The status of the table's state, held or as Glue has it now (see [`Self::held_table`]).
+    async fn status(
+        &self,
+        database: &Namespace,
+        table: &str,
+        current: bool,
+    ) -> CatalogResult<TableStatus> {
         let name = database_name(database)?;
-        if let Some(status) = self.tables.get(&(name, table.to_string())) {
-            return Ok(status);
-        }
-        self.status(database, table).await
+        let held = self.held_table(&name, table, current).await?;
+        self.statuses.get(database, table, &held, |held| {
+            table_status(
+                &self.name,
+                database,
+                &held.glue,
+                &held.metadata,
+                &held.location,
+            )
+        })
     }
 
     /// The location of a new table, as Iceberg's Glue catalog chooses it.
@@ -247,7 +223,8 @@ impl GlueCatalogProvider {
     }
 
     /// Moves the table's metadata pointer from `previous` to `new`: creates the table when
-    /// `previous` is `None`. Fails with a conflict when the pointer moved since.
+    /// `previous` is `None`. Fails with a conflict when the pointer moved since. The state this
+    /// commit made is held as fresh; after any other outcome, the next statement asks Glue.
     async fn swap_metadata_location(
         &self,
         database: &str,
@@ -256,12 +233,42 @@ impl GlueCatalogProvider {
         new: &str,
         publish_deadline: Option<PublishDeadline>,
     ) -> CatalogResult<()> {
+        let key = table_key(database, table);
+        match self
+            .swap(database, table, previous, new, publish_deadline)
+            .await
+        {
+            Ok(Some(committed)) => {
+                self.tables.committed(&key, None, move |_| Some(committed));
+                Ok(())
+            }
+            Ok(None) => {
+                self.tables.invalidate(&key);
+                Ok(())
+            }
+            Err(e) => {
+                self.tables.invalidate(&key);
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Self::swap_metadata_location`], returning the table's state when the commit is known
+    /// to have made it.
+    async fn swap(
+        &self,
+        database: &str,
+        table: &str,
+        previous: Option<&str>,
+        new: &str,
+        publish_deadline: Option<PublishDeadline>,
+    ) -> CatalogResult<Option<HeldTable>> {
         if publish_deadline.is_some() {
             lakeserve_catalog::publication::preparing();
         }
         let key = (database.to_string(), table.to_string());
         let recent = self.recent.remove(&key);
-        self.forget(database, table);
+        self.absent.invalidate(&key);
         let metadata = self.load_metadata(new).await?;
         // A create needs no read: Glue refuses a table that exists.
         let current = match (previous, recent) {
@@ -325,7 +332,8 @@ impl GlueCatalogProvider {
             if e.state_unknown() {
                 return self
                     .check_commit(database, table, previous, new, &metadata, e)
-                    .await;
+                    .await
+                    .map(|()| None);
             }
             if publish_deadline.is_some() {
                 lakeserve_catalog::publication::preparing_retry();
@@ -348,12 +356,11 @@ impl GlueCatalogProvider {
             storage_descriptor: input.storage_descriptor,
             version_id: None,
         };
-        let namespace = Namespace::try_from(vec![database.to_string()])?;
-        if let Ok(status) = table_status(&self.name, &namespace, &committed, &metadata, new) {
-            self.tables
-                .insert((database.to_string(), table.to_string()), status);
-        }
-        Ok(())
+        Ok(Some(HeldTable {
+            glue: committed,
+            location: new.to_string(),
+            metadata,
+        }))
     }
 
     /// Resolves a lost answer from the pointer or the same table's retained metadata history.
@@ -603,7 +610,7 @@ impl CatalogProvider for GlueCatalogProvider {
         }
         let name = database_name(database)?;
         if options.mode.ignore_if_exists()
-            && let Ok(existing) = self.status(database, table).await
+            && let Ok(existing) = self.status(database, table, true).await
         {
             return Ok(existing);
         }
@@ -632,7 +639,7 @@ impl CatalogProvider for GlueCatalogProvider {
             Err(CatalogError::Conflict(_)) if previous.is_none() && !options.mode.is_replace() => {
                 if options.mode.ignore_if_exists() {
                     self.forget(&name, table);
-                    return self.status(database, table).await;
+                    return self.status(database, table, true).await;
                 }
                 return Err(CatalogError::AlreadyExists(
                     CatalogObject::Table,
@@ -641,7 +648,7 @@ impl CatalogProvider for GlueCatalogProvider {
             }
             result => result?,
         }
-        self.held_status(database, table).await
+        self.status(database, table, false).await
     }
 
     fn create_table_metadata_requirement(
@@ -703,7 +710,7 @@ impl CatalogProvider for GlueCatalogProvider {
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
-        self.held_status(database, table).await
+        self.status(database, table, false).await
     }
 
     async fn get_table_for_commit(
@@ -711,7 +718,7 @@ impl CatalogProvider for GlueCatalogProvider {
         database: &Namespace,
         table: &str,
     ) -> CatalogResult<TableStatus> {
-        self.commit_status(database, table).await
+        self.status(database, table, true).await
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
@@ -781,7 +788,7 @@ impl CatalogProvider for GlueCatalogProvider {
         let to = database_name(destination_database)?;
         self.forget(&from, table);
         self.forget(&to, destination_table);
-        let (glue, _) = self.iceberg_table(&from, table).await?;
+        let (glue, _) = self.glue_table(&from, table).await?;
         match self
             .client
             .create_table(&to, &renamed_input(&glue, destination_table), None)
@@ -925,7 +932,7 @@ fn database_name(database: &Namespace) -> CatalogResult<String> {
     Ok(database.head.to_string())
 }
 
-fn qualified(database: &str, table: &str) -> String {
+pub(crate) fn qualified(database: &str, table: &str) -> String {
     format!(
         "{}.{}",
         quote_name_if_needed(database),
@@ -940,7 +947,7 @@ fn database_error(database: &str, error: GlueError) -> CatalogError {
     catalog_error(error)
 }
 
-fn table_error(database: &str, table: &str, error: GlueError) -> CatalogError {
+pub(crate) fn table_error(database: &str, table: &str, error: GlueError) -> CatalogError {
     if error.is_not_found() {
         return CatalogError::NotFound(CatalogObject::Table, qualified(database, table));
     }

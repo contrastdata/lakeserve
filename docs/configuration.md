@@ -204,10 +204,10 @@ Read once at startup.
 
 | Option | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `table_revalidate_secs` | `10` | Soft limit, in seconds, of held table state (see below). In a `glue` catalog, how long a loaded table is used before it is loaded again. | Stable |
-| `table_max_staleness_secs` | `600` | Hard limit, in seconds, of held table state; at least `table_revalidate_secs`. Ignored by `glue` catalogs. | Experimental |
-| `table_max_entries` | `4096` | Tables whose state is held; at least 1. Ignored by `glue` catalogs, which hold 4096. | Stable |
-| `request_timeout_secs` | `10` | Time limit, in seconds, of a table load request. Other `iceberg_rest` reads get 60 s or this value if longer, and commits and DDL get 300 s; all have a 10 s connect timeout. Timed-out lookups and `SHOW` listings fail with a retryable error; a timed-out commit has an unknown outcome. Ignored by `glue` catalogs, which use 60 s. | Stable |
+| `table_revalidate_secs` | `10` | Soft limit, in seconds, of held table state (see below). | Stable |
+| `table_max_staleness_secs` | `600` | Hard limit, in seconds, of held table state; at least `table_revalidate_secs`. | Experimental |
+| `table_max_entries` | `4096` | Tables whose state is held; at least 1. | Stable |
+| `request_timeout_secs` | `10` | Time limit, in seconds, of a table load request. Other `iceberg_rest` reads get 60 s or this value if longer, and commits and DDL get 300 s; all have a 10 s connect timeout. Timed-out lookups and `SHOW` listings fail with a retryable error; a timed-out commit has an unknown outcome. Other `glue` calls get 60 s. | Stable |
 | `database_cache_type` | `none` | Cache of database listings: `none`, `global` (one per catalog) or `session`. This server's writes invalidate it; other writers' changes appear when entries expire. | Experimental |
 | `database_cache_size` | `0` | Listings kept; `0` for no limit. | Experimental |
 | `database_cache_ttl_secs` | `0` | Seconds a listing is kept; `0` for no expiry. | Experimental |
@@ -218,12 +218,10 @@ Read once at startup.
 | `view_cache_size` | `0` | Listings kept; `0` for no limit. | Experimental |
 | `view_cache_ttl_secs` | `0` | Seconds a listing is kept; `0` for no expiry. | Experimental |
 
-On `glue` entries, `table_max_staleness_secs`, `table_max_entries` and `request_timeout_secs`
-are validated but Not implemented.
-
 ### Table state limits
 
-An `iceberg_rest` or `iceberg_local` catalog holds the state of tables it loads:
+An `iceberg_rest`, `iceberg_local` or `glue` catalog holds the state of tables it loads, all in
+the same way:
 
 - Younger than `table_revalidate_secs`: used without asking the catalog.
 - Older: used at once while a background request revalidates it.
