@@ -202,8 +202,10 @@ config_namespace! {
         /// How far over its share of a stage's split bytes a worker may be given the ranges that
         /// it caches before ranges go to the next worker of their ranking, at least 1. Higher
         /// keeps more ranges with the worker that caches them; lower balances the workers more
-        /// evenly.
-        pub fanout_load_bound: f64, default = 1.25
+        /// evenly. 0 derives it from where a range read away from its owner comes from: 1 when
+        /// the workers read one another's caches (`peer_cache_reads`), as such a range then
+        /// reads from its owner's cache, and 1.25 when it would come from object storage.
+        pub fanout_load_bound: f64, default = 0.0
         /// Whether a query that runs whole on one worker gives a worker that sheds split stages
         /// (`fanout_load_aware`) for work outside Lakeserve's counts, as another program's,
         /// fewer of such queries before they go to the next worker of its ranking: as many fewer

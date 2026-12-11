@@ -875,7 +875,7 @@ fn whole_or_spread<'a>(
         decoded,
         stages,
         workers,
-        options.fanout_load_bound,
+        split::load_bound(options.fanout_load_bound, peer_reads),
         &recent,
         cluster.locality(),
         previous,

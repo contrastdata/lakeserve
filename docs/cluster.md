@@ -25,7 +25,9 @@ the plan runs.
 
 A stage whose scans are split between workers is placed when its query starts: each 64 MiB file
 range goes to the worker that rendezvous hashing prefers for it, which caches it, within
-`lakeserve.distributed.fanout_load_bound` of the worker's share of the stage. Every worker reports
+`lakeserve.distributed.fanout_load_bound` of the worker's share of the stage: by default its share
+exactly when the workers read one another's caches, as a range given to another worker then reads
+from its owner's cache, and a quarter over it when such a range would come from object storage. Every worker reports
 to its coordinators, about once a second, how busy its CPU has been over the last two seconds or so,
 the host's or, under a cgroup quota, the quota's (`worker/cpu.rs`). Where the kernel counts how
 long runnable tasks wait for a CPU (`/proc/schedstat`), a worker also reports its CPU's demand: the

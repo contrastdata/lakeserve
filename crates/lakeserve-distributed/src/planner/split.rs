@@ -93,6 +93,24 @@ pub(crate) fn serve_peers(workers: &[WorkerInfo]) -> bool {
     (workers.iter()).all(|worker| worker.disk_cache_bytes.is_some_and(|bytes| bytes > 0))
 }
 
+/// How far over its share of a stage a worker may take the ranges it caches when ranges read away
+/// from it come from object storage: a cold read costs that worker's share several times over.
+const STORE_LOAD_BOUND: f64 = 1.25;
+
+/// How far over its share of a stage a worker may take the ranges it caches, before they go to the
+/// next worker of their ranking: `configured` if set, otherwise 1 when the stage's workers read
+/// one another's caches (`peer_reads`), as a range given to another worker then reads from its
+/// owner's cache at a small part of the cost of the stage's slowest worker running longer, and
+/// [`STORE_LOAD_BOUND`] when it would come from object storage. A bound over 1 also gives back to
+/// a loaded worker, which sheds part of its share, much of what it shed.
+pub(crate) fn load_bound(configured: f64, peer_reads: bool) -> f64 {
+    match configured > 0.0 && configured.is_finite() {
+        true => configured.max(1.0),
+        false if peer_reads => 1.0,
+        false => STORE_LOAD_BOUND,
+    }
+}
+
 /// Whether work that reads files of the stores at `stores` reads them from peers' caches, when
 /// the session reads peers' caches (`on`) and runs on `workers`.
 pub(crate) fn reads_peers<'a>(
@@ -471,6 +489,17 @@ mod tests {
 
     use super::*;
     use crate::test::worker;
+
+    #[test]
+    fn the_load_bound_balances_workers_that_read_each_others_caches() {
+        assert_eq!(load_bound(0.0, true), 1.0);
+        assert_eq!(load_bound(0.0, false), STORE_LOAD_BOUND);
+        assert_eq!(load_bound(f64::NAN, false), STORE_LOAD_BOUND);
+        // A configured bound holds either way, and never below 1.
+        assert_eq!(load_bound(1.5, true), 1.5);
+        assert_eq!(load_bound(1.1, false), 1.1);
+        assert_eq!(load_bound(0.5, true), 1.0);
+    }
 
     #[test]
     fn work_reads_peers_caches_only_of_stores_they_serve_on_workers_that_cache() {
