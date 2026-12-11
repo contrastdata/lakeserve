@@ -2,15 +2,23 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
-use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, Statistics};
+use datafusion::common::{
+    ColumnStatistics, JoinType, NullEquality, Result, ScalarValue, Statistics,
+};
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::test::exec::StatisticsExec;
+use lakeserve_common_datafusion::scan::ColumnGroupStatistics;
 
 use crate::statistics::statistics_registry;
 use crate::statistics::tests::table;
@@ -318,4 +326,104 @@ fn join_output_columns_follow_the_estimated_rows() -> Result<()> {
         Precision::Inexact(26)
     );
     Ok(())
+}
+
+/// A scan of `rows` rows of table `name`, whose string columns `{name}0`, `{name}1`... have no
+/// statistics but their null count, as columns of a table without sketches of their values.
+fn uncounted(name: &str, rows: usize, columns: usize) -> Arc<dyn ExecutionPlan> {
+    let column = |index: usize| format!("{name}{index}");
+    let schema = Arc::new(Schema::new(
+        (0..columns)
+            .map(|index| Field::new(column(index), DataType::Utf8, false))
+            .collect::<Vec<_>>(),
+    ));
+    let statistics = Statistics {
+        num_rows: Precision::Inexact(rows),
+        total_byte_size: Precision::Absent,
+        column_statistics: (0..columns)
+            .map(|_| ColumnStatistics {
+                null_count: Precision::Inexact(0),
+                ..ColumnStatistics::new_unknown()
+            })
+            .collect(),
+    };
+    let mut file = PartitionedFile::new(format!("{name}.parquet"), 100);
+    file.extensions
+        .insert_arc(Arc::new(ColumnGroupStatistics::new(
+            name.to_string(),
+            vec![],
+            false,
+        )));
+    let config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::local_filesystem(),
+        Arc::new(ParquetSource::new(schema)),
+    )
+    .with_statistics(statistics)
+    .with_file(file)
+    .build();
+    DataSourceExec::from_data_source(config)
+}
+
+#[test]
+fn a_table_joined_with_itself_on_uncounted_columns_is_not_taken_to_join_on_a_key() -> Result<()> {
+    // 10,000 customer demographics joined with themselves on their marital status: taken to
+    // hold 200 values, not one a row.
+    let plan = join(
+        uncounted("cd", 10_000, 2),
+        uncounted("cd", 10_000, 2),
+        &[(0, 0)],
+        JoinType::Inner,
+    )?;
+    assert_eq!(estimated_rows(&plan)?, Some(10_000 * 10_000 / 200));
+    // On marital status and education: as many combinations as their values make.
+    let plan = join(
+        uncounted("cd", 1_000_000, 2),
+        uncounted("cd", 100_000, 2),
+        &[(0, 0), (1, 1)],
+        JoinType::Inner,
+    )?;
+    assert_eq!(
+        estimated_rows(&plan)?,
+        Some(1_000_000 * 100_000 / (200 * 200))
+    );
+    // Grouped by the key on one side, as totals by customer joined with the customers' totals of
+    // another year, or on both: as before.
+    for (left, right) in [
+        (
+            group_by_first(uncounted("cd", 10_000, 2))?,
+            uncounted("cd", 10_000, 2),
+        ),
+        (
+            group_by_first(uncounted("cd", 10_000, 2))?,
+            group_by_first(uncounted("cd", 10_000, 2))?,
+        ),
+    ] {
+        let plan = join(left, right, &[(0, 0)], JoinType::Inner)?;
+        assert_eq!(estimated_rows(&plan)?, Some(10_000));
+    }
+    // Different columns of the table, or columns of different tables, join as before: as if
+    // the side with more rows held a value a row.
+    for (right, keys) in [
+        (uncounted("cd", 10_000, 2), [(0, 1)]),
+        (uncounted("c", 10_000, 2), [(0, 0)]),
+    ] {
+        let plan = join(uncounted("cd", 10_000, 2), right, &keys, JoinType::Inner)?;
+        assert_eq!(estimated_rows(&plan)?, Some(10_000));
+    }
+    Ok(())
+}
+
+/// `SELECT {first} FROM input GROUP BY {first}`, of the first column of `input`.
+fn group_by_first(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let name = input.schema().field(0).name().clone();
+    let group = PhysicalGroupBy::new_single(vec![(column(&input, 0), name)]);
+    let schema = input.schema();
+    Ok(Arc::new(AggregateExec::try_new(
+        AggregateMode::Single,
+        group,
+        vec![],
+        vec![],
+        input,
+        schema,
+    )?))
 }
