@@ -217,15 +217,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- On a cluster, when a join is copied to filter groups by their keys before aggregation, the
-  copy now reads only the columns it needs for those keys, the join and its filters. The original
-  join still returns all the columns the query asks for.
-
 - On one node, a part that a query computes twice, such as a common table expression that two of
   its subqueries read, is computed once also when one of the copies reads the runtime filter of a
   join above it: that copy reads the rows the other computes, of which the filter only prunes rows
   the join drops anyway. TPC-DS q1, q30 and q81 at SF10 computed their expression twice and run
   9-20% faster.
+
+- On a cluster, the planner can copy a dimension join to filter rows before aggregation. The
+  copy now projects the inputs of inner joins down to the columns needed for the keys, join
+  conditions and filters. In TPC-DS q81 the copy reads the customer and address keys without
+  carrying customer names and street addresses through the join.
 
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
