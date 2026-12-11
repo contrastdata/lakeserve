@@ -220,8 +220,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   On a 16-core c6a.4xlarge, ClickBench's hot run took 6% less time in total (Q33 1.15 s instead of
   1.96 s, Q16 0.22 s instead of 0.34 s), its 10-connection test ran 8% more queries a second, and
   the memory those queries take at their peak fell (Q33 3.3 GB instead of 10.7 GB); TPC-H and TPC-DS
-  at SF10, on one node and on two workers, did not change. Keys with a string are not fused. Turn it
-  off with `datafusion.execution.fused_aggregation = false`.
+  at SF10, on one node and on two workers, did not change. Keys with two or more strings are not fused. Turn
+  it off with `datafusion.execution.fused_aggregation = false`.
+- A fused `GROUP BY` may also have one string among its keys. A string of up to 12 bytes is held
+  in the group's row and compared as two words; a longer one is copied once per core and compared
+  by its length and first bytes before the rest. On ClickBench (100M rows, c6a.4xlarge) the hot
+  run took 6.6% less time in total (Q34 2.30 s instead of 2.86 s, Q13 0.42 s instead of 0.50 s)
+  and the 10-connection test ran 8% more queries a second, with no spill. `min` and `max` of
+  strings are still not fused.
+- A fused `GROUP BY` may hold more than its query's share of memory while memory is free: when
+  other queries need it, the pool makes the run hand over to the final aggregation, as it takes
+  memory back from a final aggregation's table. Fused runs used to be refused at the share and
+  hand over, then spill, with memory still free.
 - A fused `GROUP BY` whose exact plan has not run yet leaves the partial aggregation once its
   table outgrows a core's cache, rather than twice that, when the last run of a plan of the same
   shape (the same plan but for the data its scans read and the literals that choose rows) left it,
