@@ -11,8 +11,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `glue` catalogs hold table state as `iceberg_rest` and `iceberg_local` catalogs do, with the same
   code: state past `table_revalidate_secs` is used at once while one background request revalidates
   it, instead of every query waiting for Glue, and `table_max_staleness_secs`, `table_max_entries`
-  and `request_timeout_secs` now apply to `glue` catalogs too: a table load, also the one before a
-  commit, gives up after `request_timeout_secs` (10 s) rather than 60 s, with a retryable error.
+  and `request_timeout_secs` now apply to `glue` catalogs too. Unset, `request_timeout_secs` keeps
+  a Glue table load, also the one before a commit, at 60 s, as before; set, it limits Glue loads as
+  it does Iceberg ones, and a load past it fails with a retryable error.
   Glue's table version and the metadata file it points at validate held state, so an unchanged table
   costs one `GetTable` and no read of its metadata file. On TPC-DS at scale factor 10, first passes
   took 6% less time and warm passes 12% less: about one small query in ten had waited some 30–55 ms
