@@ -13,18 +13,30 @@ use datafusion::common::{
 };
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::AggregateExec;
 use lakeserve_common_datafusion::scan::{ColumnGroupStatistics, position};
 
 use crate::statistics::column_groups::{
     GroupUse, TableColumns, leaf_group_statistics, table_column,
 };
-use crate::statistics::domain::{ColumnDomain, Origin, base_column, column_domain, column_origins};
+use crate::statistics::domain::{
+    ColumnDomain, Origin, base_column, column_domain, column_origins, source_column,
+};
 use crate::statistics::sample::sampled_values;
 
 /// The fraction of its rows an anti join keeps at least when a key has no domain, as in Trino's
 /// `SemiJoinStatsCalculator`: distinct counts of filtered inputs tell how many values the two
 /// sides have, not how many of them match.
 const MIN_ANTI_JOIN_SELECTIVITY: f64 = 0.5;
+
+/// The distinct values taken to lie in a column whose values nothing counts, of a join of two
+/// relations that read it in the same table: as PostgreSQL's `get_variable_numdistinct` takes a
+/// column without statistics to hold `DEFAULT_NUM_DISTINCT` values. A key whose values are not
+/// counted is otherwise taken to be unique, which a join of a table with another reading one of
+/// its keys may well be, but a join of a table with itself on a column, as of two rows of
+/// customer demographics on their marital status, is not: taken as unique, it keeps as many rows
+/// as its smaller side, where it keeps a large fraction of the product of its sides.
+const UNCOUNTED_SELF_JOIN_DISTINCT: usize = 200;
 
 /// How far apart, as a fraction, two counts of the same distinct values can be: three times the
 /// relative standard error of a theta sketch of 4096 entries, the size Iceberg and Trino write.
@@ -38,7 +50,25 @@ pub(crate) struct KeyLineage {
     domain: Option<ColumnDomain>,
     origins: Vec<Origin>,
     table: Option<KeyTable>,
+    /// Whether an aggregation grouped by the column on its way from its table: its values may be
+    /// one a row, as of a key grouped on.
+    grouped: bool,
     sample: Sample,
+}
+
+/// Whether output column `index` of `plan` passes an aggregation that groups by it on its way
+/// from the leaf it is read from.
+fn grouped(plan: &Arc<dyn ExecutionPlan>, index: usize) -> bool {
+    let (mut plan, mut index) = (plan, index);
+    loop {
+        if plan.downcast_ref::<AggregateExec>().is_some() {
+            return true;
+        }
+        match source_column(plan.as_ref(), index) {
+            Some((input, input_index)) => (plan, index) = (input, input_index),
+            None => return false,
+        }
+    }
 }
 
 /// The values that planning sampled of a column, from the filter directly below it.
@@ -75,6 +105,7 @@ impl KeyLineage {
             domain: column_domain(plan, index)?,
             origins: column_origins(plan, index)?,
             table,
+            grouped: grouped(plan, index),
             sample,
         })
     }
@@ -147,7 +178,7 @@ pub(crate) fn join_statistics(
     if on.is_empty() || matches!(join_type, JoinType::LeftMark | JoinType::RightMark) {
         return None;
     }
-    let keys = on
+    let mut keys = on
         .iter()
         .map(|(l, r)| {
             (
@@ -158,6 +189,9 @@ pub(crate) fn join_statistics(
         .collect::<Vec<_>>();
     Some(match join_type {
         JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+            for (l, r) in &mut keys {
+                bound_uncounted_self_join(l, r);
+            }
             let inner = inner_join_rows(left_rows, right_rows, &keys);
             let rows = match join_type {
                 JoinType::Left => inner.max(left_rows),
@@ -302,6 +336,9 @@ struct JoinKey {
     statistics: ColumnStatistics,
     /// The distinct values on this side.
     distinct: usize,
+    /// Whether the statistics count the key's distinct values, or bound them: else `distinct` is
+    /// the side's rows.
+    counted: bool,
     domain: Option<ColumnDomain>,
     /// The leaves the key's values come from: see [`column_origins`]; none if unknown.
     origins: Vec<Origin>,
@@ -309,6 +346,8 @@ struct JoinKey {
     rows: usize,
     /// The table column the key reads, if its table's statistics count groups of its columns.
     table: Option<KeyTable>,
+    /// Whether an aggregation grouped by the key on its way from its table.
+    grouped: bool,
     /// Where the key's values lie, if they are integers, dates, times or decimals.
     positions: Option<KeyPositions>,
 }
@@ -405,14 +444,17 @@ impl JoinKey {
                 lineage.domain.and_then(|domain| domain.bounds),
             )
         });
+        let counted = counted_distinct(rows, &statistics);
         Self {
             index,
-            distinct: distinct_count(rows, &statistics),
+            distinct: counted.unwrap_or_else(|| non_null(rows, &statistics)),
+            counted: counted.is_some() || lineage.domain.is_some(),
             statistics,
             domain: lineage.domain,
             origins: lineage.origins.clone(),
             rows,
             table: lineage.table.clone(),
+            grouped: lineage.grouped,
             positions,
         }
     }
@@ -457,13 +499,13 @@ impl JoinKey {
     }
 }
 
-/// The distinct values of a column in `rows` rows, as DataFusion's join estimate counts them:
-/// the distinct count, or else the non-null rows, at most the values between its bounds.
-fn distinct_count(rows: usize, statistics: &ColumnStatistics) -> usize {
+/// The distinct values of a column in `rows` rows that its statistics count, or the most its
+/// bounds hold, at most its non-null rows, as DataFusion's join estimate counts them; `None` if
+/// they do neither, where DataFusion counts the non-null rows.
+fn counted_distinct(rows: usize, statistics: &ColumnStatistics) -> Option<usize> {
     if let Some(&distinct) = statistics.distinct_count.get_value() {
-        return distinct.min(rows);
+        return Some(distinct.min(rows));
     }
-    let non_null = rows.saturating_sub(*statistics.null_count.get_value().unwrap_or(&0));
     let range = match (
         statistics.min_value.get_value(),
         statistics.max_value.get_value(),
@@ -473,7 +515,29 @@ fn distinct_count(rows: usize, statistics: &ColumnStatistics) -> usize {
             .and_then(|interval| interval.cardinality()),
         _ => None,
     };
-    range.map_or(non_null, |range| non_null.min(range as usize))
+    range.map(|range| non_null(rows, statistics).min(range as usize))
+}
+
+/// The rows of `rows` whose column `statistics` describe is not null.
+fn non_null(rows: usize, statistics: &ColumnStatistics) -> usize {
+    rows.saturating_sub(*statistics.null_count.get_value().unwrap_or(&0))
+}
+
+/// Takes each of a pair of join keys that read the same column of the same table, and whose
+/// values nothing counts, to hold [`UNCOUNTED_SELF_JOIN_DISTINCT`] values rather than one a row;
+/// but not where an aggregation grouped by either, as a table's totals by customer joined with
+/// its totals of another year by customer, whose keys are one a row.
+fn bound_uncounted_self_join(left: &mut JoinKey, right: &mut JoinKey) {
+    let same_column = match (&left.table, &right.table) {
+        (Some(l), Some(r)) => l.statistics.table == r.statistics.table && l.column == r.column,
+        _ => false,
+    };
+    let uncounted = |key: &JoinKey| !key.counted && !key.grouped;
+    if same_column && uncounted(left) && uncounted(right) {
+        for key in [left, right] {
+            key.distinct = key.distinct.min(UNCOUNTED_SELF_JOIN_DISTINCT);
+        }
+    }
 }
 
 fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKey)]) -> usize {
