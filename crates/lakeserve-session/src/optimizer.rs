@@ -18,6 +18,7 @@ use lakeserve_execution::optimizer::partition_pre_aggregation::PartitionPreAggre
 use lakeserve_execution::optimizer::pre_aggregated_probe_side::PreAggregatedProbeSide;
 use lakeserve_execution::optimizer::predicate_transfer::PredicateTransfer;
 use lakeserve_execution::optimizer::window_group_limit::WindowGroupLimit;
+use lakeserve_logical_optimizer::materialized_cte::ReviseMaterializedCtes;
 
 pub(crate) mod distinct_membership;
 mod grouped_distinct;
@@ -26,7 +27,12 @@ mod input_file_metadata;
 pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let mut rules = lakeserve_logical_optimizer::default_analyzer_rules();
     rules.push(Arc::new(input_file_metadata::ResolveInputFileMetadata));
-    rules
+    // The CTEs that a plan computes once are revised by what their references read before the
+    // plan is analyzed, by an analysis of a copy of it with the rules that follow.
+    let ctes = ReviseMaterializedCtes::new(rules.clone());
+    std::iter::once(Arc::new(ctes) as Arc<dyn AnalyzerRule + Send + Sync>)
+        .chain(rules)
+        .collect()
 }
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {

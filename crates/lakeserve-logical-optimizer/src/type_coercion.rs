@@ -94,6 +94,14 @@ fn coerce_output(plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPla
     if !config.optimizer.expand_views_at_output {
         return Ok(plan);
     }
+    // A materialized CTE returns the rows of its continuation: the output of the query is the
+    // continuation's.
+    if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan {
+        let continuation = coerce_output(Arc::unwrap_or_clone(cte.continuation), config)?;
+        return Ok(LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
+            MaterializedCte::try_new(cte.id, cte.name, cte.cte, Arc::new(continuation))?,
+        )));
+    }
 
     let outer_refs = plan.expressions();
     if outer_refs.is_empty() {

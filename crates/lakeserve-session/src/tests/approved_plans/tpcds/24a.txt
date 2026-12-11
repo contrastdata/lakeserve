@@ -1,53 +1,40 @@
 ScalarSubqueryExec: subqueries=1
-  ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as #1, CAST(#2@2 AS LargeUtf8) as #2, #3@3 as #3]
-    SortPreservingMergeExec: [#0@0 ASC, #1@1 ASC, #2@2 ASC]
-      ProjectionExec: expr=[#4@0 as #0, #5@1 as #1, #6@2 as #2, sum(ssales.#7)@3 as #3]
-        SortExec: expr=[#4@0 ASC, #5@1 ASC, #6@2 ASC], preserve_partitioning=[true]
-          FilterExec: CAST(sum(ssales.#7)@3 AS Decimal128(33, 8)) > scalar_subquery(<pending>)
-            AggregateExec: mode=FinalPartitioned, gby=[#4@0 as #4, #5@1 as #5, #6@2 as #6], aggr=[sum(ssales.#7)]
-              RepartitionExec: partitioning=Hash([#4@0, #5@1, #6@2], 64), input_partitions=64
-                AggregateExec: mode=Partial, gby=[#4@0 as #4, #5@1 as #5, #6@2 as #6], aggr=[sum(ssales.#7)]
-                  ProjectionExec: expr=[#8@0 as #4, #9@1 as #5, #10@2 as #6, sum(store_sales.#11)@10 as #7]
-                    AggregateExec: mode=FinalPartitioned, gby=[#8@0 as #8, #9@1 as #9, #10@2 as #10, #12@3 as #12, #13@4 as #13, #14@5 as #14, #15@6 as #15, #16@7 as #16, #17@8 as #17, #18@9 as #18], aggr=[sum(store_sales.#11)]
-                      RepartitionExec: partitioning=Hash([#8@0, #9@1, #10@2, #12@3, #13@4, #14@5, #15@6, #16@7, #17@8, #18@9], 64), input_partitions=31
-                        AggregateExec: mode=Partial, gby=[#8@9 as #8, #9@8 as #9, #10@1 as #10, #12@10 as #12, #13@2 as #13, #14@5 as #14, #15@3 as #15, #16@7 as #16, #17@6 as #17, #18@4 as #18], aggr=[sum(store_sales.#11)]
-                          ProjectionExec: expr=[ss_sales_price@10 as #11, s_store_name@5 as #10, s_state@6 as #13, i_current_price@0 as #15, i_size@1 as #18, i_color@2 as #14, i_units@3 as #17, i_manager_id@4 as #16, c_first_name@8 as #9, c_last_name@9 as #8, ca_state@7 as #12]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ss_ticket_number@12, sr_ticket_number@1), (ss_item_sk@11, sr_item_sk@0)], projection=[i_current_price@1, i_size@2, i_color@3, i_units@4, i_manager_id@5, s_store_name@6, s_state@7, ca_state@8, c_first_name@9, c_last_name@10, ss_sales_price@13], key_summaries=off
-                              CoalescePartitionsExec
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@5)], key_summaries=off
-                                  CoalescePartitionsExec
-                                    DataSourceExec: projection=[i_item_sk, i_current_price, i_size, i_color, i_units, i_manager_id], file_type=parquet, predicate=i_color@17 = orchid, pruning_predicate=i_color_null_count@2 != row_count@3 AND i_color_min@0 <= orchid AND orchid <= i_color_max@1, required_guarantees=[i_color in (orchid)]
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@2), (c_customer_sk@4, ss_customer_sk@1)], projection=[s_store_name@1, s_state@2, ca_state@3, c_first_name@5, c_last_name@6, ss_item_sk@7, ss_ticket_number@10, ss_sales_price@11], key_summaries=off
-                                    CoalescePartitionsExec
-                                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ca_address_sk@3, c_current_addr_sk@1)], filter=R4.C4@0 != upper(R5.C3@1), projection=[s_store_sk@0, s_store_name@1, s_state@2, ca_state@4, c_customer_sk@6, c_first_name@8, c_last_name@9], key_summaries=off
-                                        CoalescePartitionsExec
-                                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_zip@3, ca_zip@2)], projection=[s_store_sk@0, s_store_name@1, s_state@2, ca_address_sk@4, ca_state@5, ca_country@7], key_summaries=off
-                                            DataSourceExec: projection=[s_store_sk, s_store_name, s_state, s_zip], file_type=parquet, predicate=s_market_id@10 = 7, pruning_predicate=s_market_id_null_count@2 != row_count@3 AND s_market_id_min@0 <= 7 AND 7 <= s_market_id_max@1, required_guarantees=[s_market_id in (7)]
-                                            DataSourceExec: projection=[ca_address_sk, ca_state, ca_zip, ca_country], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                        DataSourceExec: projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name, c_birth_country], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                    DataSourceExec: projection=[ss_item_sk, ss_customer_sk, ss_store_sk, ss_ticket_number, ss_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                              DataSourceExec: projection=[sr_item_sk, sr_ticket_number], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-  ProjectionExec: expr=[CAST(0.05 * avg(ssales.#19)@0 AS Decimal128(33, 8)) as #20]
-    AggregateExec: mode=Final, gby=[], aggr=[avg(ssales.#19)]
+  MaterializedCteExec: name=ssales
+    ProjectionExec: expr=[#0@0 as #1, #2@1 as #3, #4@2 as #5, #6@3 as #7, #8@4 as #9, #10@5 as #11, #12@6 as #13, #14@7 as #15, #16@8 as #17, #18@9 as #19, sum(store_sales.#20)@10 as #21]
+      AggregateExec: mode=FinalPartitioned, gby=[#0@0 as #0, #2@1 as #2, #4@2 as #4, #6@3 as #6, #8@4 as #8, #10@5 as #10, #12@6 as #12, #14@7 as #14, #16@8 as #16, #18@9 as #18], aggr=[sum(store_sales.#20)]
+        RepartitionExec: partitioning=Hash([#0@0, #2@1, #4@2, #6@3, #8@4, #10@5, #12@6, #14@7, #16@8, #18@9], 64), input_partitions=3
+          AggregateExec: mode=Partial, gby=[#0@9 as #0, #2@8 as #2, #4@1 as #4, #6@10 as #6, #8@2 as #8, #10@5 as #10, #12@3 as #12, #14@7 as #14, #16@6 as #16, #18@4 as #18], aggr=[sum(store_sales.#20)]
+            ProjectionExec: expr=[ss_sales_price@5 as #20, s_store_name@0 as #4, s_state@1 as #8, i_current_price@6 as #12, i_size@7 as #18, i_color@8 as #10, i_units@9 as #16, i_manager_id@10 as #14, c_first_name@3 as #2, c_last_name@4 as #0, ca_state@2 as #6]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ss_item_sk@5, i_item_sk@0)], projection=[s_store_name@0, s_state@1, ca_state@2, c_first_name@3, c_last_name@4, ss_sales_price@6, i_current_price@9, i_size@10, i_color@11, i_units@12, i_manager_id@13], key_summaries=off
+                CoalescePartitionsExec
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ss_ticket_number@6, sr_ticket_number@1), (ss_item_sk@5, sr_item_sk@0)], projection=[s_store_name@0, s_state@1, ca_state@2, c_first_name@3, c_last_name@4, ss_item_sk@5, ss_sales_price@7, sr_item_sk@8], key_summaries=off
+                    CoalescePartitionsExec
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@2), (c_customer_sk@4, ss_customer_sk@1)], projection=[s_store_name@1, s_state@2, ca_state@3, c_first_name@5, c_last_name@6, ss_item_sk@7, ss_ticket_number@10, ss_sales_price@11], key_summaries=off
+                        CoalescePartitionsExec
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ca_address_sk@3, c_current_addr_sk@1)], filter=R1.C4@1 != upper(R0.C3@0), projection=[s_store_sk@0, s_store_name@1, s_state@2, ca_state@4, c_customer_sk@6, c_first_name@8, c_last_name@9], key_summaries=off
+                            CoalescePartitionsExec
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_zip@3, ca_zip@2)], projection=[s_store_sk@0, s_store_name@1, s_state@2, ca_address_sk@4, ca_state@5, ca_country@7], key_summaries=off
+                                DataSourceExec: projection=[s_store_sk, s_store_name, s_state, s_zip], file_type=parquet, predicate=s_market_id@10 = 7, pruning_predicate=s_market_id_null_count@2 != row_count@3 AND s_market_id_min@0 <= 7 AND 7 <= s_market_id_max@1, required_guarantees=[s_market_id in (7)]
+                                DataSourceExec: projection=[ca_address_sk, ca_state, ca_zip, ca_country], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                            DataSourceExec: projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name, c_birth_country], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                        DataSourceExec: projection=[ss_item_sk, ss_customer_sk, ss_store_sk, ss_ticket_number, ss_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                    DataSourceExec: projection=[sr_item_sk, sr_ticket_number], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                DataSourceExec: projection=[i_item_sk, i_current_price, i_size, i_color, i_units, i_manager_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+    ProjectionExec: expr=[CAST(#22@0 AS LargeUtf8) as #22, CAST(#23@1 AS LargeUtf8) as #23, CAST(#24@2 AS LargeUtf8) as #24, #25@3 as #25]
+      RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=1, maintains_sort_order=true
+        SortPreservingMergeExec: [#22@0 ASC, #23@1 ASC, #24@2 ASC]
+          ProjectionExec: expr=[#1@0 as #22, #3@1 as #23, #5@2 as #24, sum(ssales.#21)@3 as #25]
+            SortExec: expr=[#1@0 ASC, #3@1 ASC, #5@2 ASC], preserve_partitioning=[true]
+              FilterExec: CAST(sum(ssales.#21)@3 AS Decimal128(33, 8)) > scalar_subquery(<pending>)
+                AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #3@1 as #3, #5@2 as #5], aggr=[sum(ssales.#21)]
+                  RepartitionExec: partitioning=Hash([#1@0, #3@1, #5@2], 64), input_partitions=64
+                    AggregateExec: mode=Partial, gby=[#1@0 as #1, #3@1 as #3, #5@2 as #5], aggr=[sum(ssales.#21)]
+                      FilterExec: #11@3 = orchid, projection=[#1@0, #3@1, #5@2, #21@4]
+                        ProjectionExec: expr=[#1@0 as #1, #3@1 as #3, #5@2 as #5, #11@5 as #11, #21@10 as #21]
+                          MaterializedCteScanExec: name=ssales
+  ProjectionExec: expr=[CAST(0.05 * avg(ssales.#26)@0 AS Decimal128(33, 8)) as #27]
+    AggregateExec: mode=Final, gby=[], aggr=[avg(ssales.#26)]
       CoalescePartitionsExec
-        AggregateExec: mode=Partial, gby=[], aggr=[avg(ssales.#19)]
-          ProjectionExec: expr=[sum(store_sales.#11)@10 as #19]
-            AggregateExec: mode=FinalPartitioned, gby=[#8@0 as #8, #9@1 as #9, #10@2 as #10, #12@3 as #12, #13@4 as #13, #14@5 as #14, #15@6 as #15, #16@7 as #16, #17@8 as #17, #18@9 as #18], aggr=[sum(store_sales.#11)]
-              RepartitionExec: partitioning=Hash([#8@0, #9@1, #10@2, #12@3, #13@4, #14@5, #15@6, #16@7, #17@8, #18@9], 64), input_partitions=3
-                AggregateExec: mode=Partial, gby=[#8@9 as #8, #9@8 as #9, #10@1 as #10, #12@10 as #12, #13@2 as #13, #14@5 as #14, #15@3 as #15, #16@7 as #16, #17@6 as #17, #18@4 as #18], aggr=[sum(store_sales.#11)]
-                  ProjectionExec: expr=[ss_sales_price@5 as #11, s_store_name@0 as #10, s_state@1 as #13, i_current_price@6 as #15, i_size@7 as #18, i_color@8 as #14, i_units@9 as #17, i_manager_id@10 as #16, c_first_name@3 as #9, c_last_name@4 as #8, ca_state@2 as #12]
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ss_item_sk@5, i_item_sk@0)], projection=[s_store_name@0, s_state@1, ca_state@2, c_first_name@3, c_last_name@4, ss_sales_price@6, i_current_price@9, i_size@10, i_color@11, i_units@12, i_manager_id@13], key_summaries=off
-                      CoalescePartitionsExec
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ss_ticket_number@6, sr_ticket_number@1), (ss_item_sk@5, sr_item_sk@0)], projection=[s_store_name@0, s_state@1, ca_state@2, c_first_name@3, c_last_name@4, ss_item_sk@5, ss_sales_price@7, sr_item_sk@8], key_summaries=off
-                          CoalescePartitionsExec
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, ss_store_sk@2), (c_customer_sk@4, ss_customer_sk@1)], projection=[s_store_name@1, s_state@2, ca_state@3, c_first_name@5, c_last_name@6, ss_item_sk@7, ss_ticket_number@10, ss_sales_price@11], key_summaries=off
-                              CoalescePartitionsExec
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ca_address_sk@3, c_current_addr_sk@1)], filter=R1.C4@1 != upper(R0.C3@0), projection=[s_store_sk@0, s_store_name@1, s_state@2, ca_state@4, c_customer_sk@6, c_first_name@8, c_last_name@9], key_summaries=off
-                                  CoalescePartitionsExec
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_zip@3, ca_zip@2)], projection=[s_store_sk@0, s_store_name@1, s_state@2, ca_address_sk@4, ca_state@5, ca_country@7], key_summaries=off
-                                      DataSourceExec: projection=[s_store_sk, s_store_name, s_state, s_zip], file_type=parquet, predicate=s_market_id@10 = 7, pruning_predicate=s_market_id_null_count@2 != row_count@3 AND s_market_id_min@0 <= 7 AND 7 <= s_market_id_max@1, required_guarantees=[s_market_id in (7)]
-                                      DataSourceExec: projection=[ca_address_sk, ca_state, ca_zip, ca_country], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                  DataSourceExec: projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name, c_birth_country], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                              DataSourceExec: projection=[ss_item_sk, ss_customer_sk, ss_store_sk, ss_ticket_number, ss_sales_price], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                          DataSourceExec: projection=[sr_item_sk, sr_ticket_number], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                      DataSourceExec: projection=[i_item_sk, i_current_price, i_size, i_color, i_units, i_manager_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+        AggregateExec: mode=Partial, gby=[], aggr=[avg(ssales.#26)]
+          ProjectionExec: expr=[#21@10 as #26]
+            MaterializedCteScanExec: name=ssales

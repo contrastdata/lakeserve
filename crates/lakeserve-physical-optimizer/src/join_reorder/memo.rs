@@ -151,8 +151,28 @@ fn lookup(key: u64) -> Option<JoinOrder> {
     Some(Arc::clone(order))
 }
 
-/// Keeps `order`, the plans of the sets of the join order found for `key`.
+/// Keeps `order`, the plans of the sets of the join order found for `key`, without their
+/// statistics.
+///
+/// The memo is the process's and outlives the query that planned the order, but the statistics
+/// of a plan know the leaves of the query's plan that its columns come from, and with them
+/// whatever those leaves hold, such as the rows that a CTE buffered and the memory that the
+/// query reserved for them. Only enumeration reads the statistics; a remembered order is only
+/// rebuilt into joins.
 pub(crate) fn put(key: u64, order: Vec<(JoinSet, Arc<DPPlan>)>) {
+    let order = order
+        .into_iter()
+        .map(|(set, plan)| {
+            let plan = match plan.statistics {
+                Some(_) => Arc::new(DPPlan {
+                    statistics: None,
+                    ..DPPlan::clone(&plan)
+                }),
+                None => plan,
+            };
+            (set, plan)
+        })
+        .collect();
     let Ok(mut regions) = REGIONS.lock() else {
         return;
     };
@@ -175,6 +195,7 @@ pub(crate) fn put(key: u64, order: Vec<(JoinSet, Arc<DPPlan>)>) {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::join_reorder::cardinality_estimator::SetStatistics;
     use crate::join_reorder::dp_plan::DPPlan;
 
     #[test]
@@ -209,5 +230,22 @@ mod tests {
         assert_eq!(order.len(), 1);
         assert!(Arc::ptr_eq(&order[0].1, &plan));
         assert!(lookup(without).is_none());
+    }
+
+    #[test]
+    fn a_kept_order_holds_nothing_of_the_statistics_it_was_planned_with() {
+        let set = JoinSet::new_singleton(0).unwrap();
+        let statistics = Arc::new(SetStatistics::of_rows(10.0));
+        let plan = DPPlan::new_leaf(0, 10.0)
+            .unwrap()
+            .with_statistics(Arc::clone(&statistics));
+        let key = u64::MAX - 1;
+        put(key, vec![(set, Arc::new(plan))]);
+        // The statistics reach the leaves of the query that planned the order.
+        assert_eq!(Arc::strong_count(&statistics), 1);
+        let order = lookup(key).unwrap();
+        assert_eq!(order[0].0, set);
+        assert!(order[0].1.statistics.is_none());
+        assert_eq!(order[0].1.cardinality, 10.0);
     }
 }

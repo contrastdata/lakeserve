@@ -7,6 +7,7 @@ mod background;
 mod group_limits;
 mod join_pruning;
 mod local;
+mod materialized_ctes;
 pub(crate) mod ranked_distinct;
 mod repeated_parts;
 mod rerun;
@@ -25,6 +26,7 @@ use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
+use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
@@ -576,11 +578,16 @@ impl DistributedJobRunner {
             };
             (Arc::clone(write), first, Some(permit), None)
         } else {
-            let plan = if self.cluster.is_some() {
-                let plan = self.evaluate_scalar_subqueries(ctx, plan).await?;
-                self.admit_group_limits(ctx, plan).await?
+            let (plan, ctes) = if self.cluster.is_some() {
+                // The CTEs whose bodies read no scalar subquery first, which a subquery may scan,
+                // then the subqueries, then the other CTEs.
+                let first = self.evaluate_materialized_ctes(ctx, plan).await?;
+                let plan = self.evaluate_scalar_subqueries(ctx, first.plan).await?;
+                let then = self.evaluate_materialized_ctes(ctx, plan).await?;
+                let plan = self.admit_group_limits(ctx, then.plan).await?;
+                (plan, [first.memory, then.memory])
             } else {
-                plan
+                (plan, [None, None])
             };
             // Parts that the plan computes more than once run once, first; the rows that stand
             // in for them are held until the query ends.
@@ -592,8 +599,8 @@ impl DistributedJobRunner {
             {
                 lines.extend(report.lines());
             }
-            let memory = match (pruned.memory, repeated.memory) {
-                (None, None) => None,
+            let memory = match (pruned.memory, repeated.memory, ctes) {
+                (None, None, [None, None]) => None,
                 held => Some(held),
             };
             (Arc::clone(&pruned.plan), pruned.plan, None, memory)
@@ -641,19 +648,22 @@ impl DistributedJobRunner {
                 } else {
                     replan
                 };
-                let plan = match replan {
+                let (plan, ctes) = match replan {
                     Some(replan) => {
                         let plan = replan().await?;
                         if runner.cluster.is_some() {
-                            let plan = runner.evaluate_scalar_subqueries(&ctx, plan).await?;
-                            runner.admit_group_limits(&ctx, plan).await?
+                            let first = runner.evaluate_materialized_ctes(&ctx, plan).await?;
+                            let plan = runner.evaluate_scalar_subqueries(&ctx, first.plan).await?;
+                            let then = runner.evaluate_materialized_ctes(&ctx, plan).await?;
+                            let plan = runner.admit_group_limits(&ctx, then.plan).await?;
+                            (plan, [first.memory, then.memory])
                         } else {
-                            plan
+                            (plan, [None, None])
                         }
                     }
                     // The plan's operators hold what the first run built, such as join tables
                     // and their memory, until reset.
-                    None => reset_for_rerun(plan)?,
+                    None => (reset_for_rerun(plan)?, [None, None]),
                 };
                 let Some(exclusive) = runner.background.gate.exclusive(RERUN_MEMORY_WAIT).await
                 else {
@@ -666,10 +676,14 @@ impl DistributedJobRunner {
                 }
                 .install(state.config_mut());
                 let ctx = SessionContext::new_with_state(state);
-                runner
+                let rows = runner
                     .execute_at_priority(&ctx, plan, Some(exclusive), keeps)
                     .await
-                    .map(|(rows, _)| rows)
+                    .map(|(rows, _)| rows)?;
+                Ok(match ctes {
+                    [None, None] => rows,
+                    held => held_until_done(rows, held),
+                })
             })
         };
         let stream = rerun_once(first, Rerun::OutOfMemory, rerun);
@@ -787,6 +801,13 @@ impl JobRunner for DistributedJobRunner {
         let Some(cluster) = &self.cluster else {
             return Ok(None);
         };
+        // A query computes its materialized CTEs first and is placed with their rows
+        // (`evaluate_materialized_ctes`), which explaining does not compute.
+        if plan.exists(|node| Ok(node.is::<MaterializedCteExec>()))? {
+            return Ok(Some(
+                "Placement: decided once its common table expressions are evaluated".to_string(),
+            ));
+        }
         let state = planning_state(ctx.state());
         let plan = explained_group_limits(cluster, plan, &state)?;
         // Where the query would run, and why, leads: a query the coordinator keeps whole shows

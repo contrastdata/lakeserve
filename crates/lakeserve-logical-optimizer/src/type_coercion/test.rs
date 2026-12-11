@@ -15,7 +15,8 @@ use datafusion_expr::logical_plan::{EmptyRelation, Projection, Sort, table_scan}
 use datafusion_expr::test::function_stub::avg_udaf;
 use datafusion_expr::{
     AccumulatorFactoryFunction, AggregateUDF, BinaryExpr, Case, ColumnarValue, Expr, ExprSchemable,
-    Filter, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Filter, LogicalPlan, MaterializedCte, MaterializedCteId, MaterializedCtePlan,
+    MaterializedCteScan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     SimpleAggregateUDF, Subquery, Union, Volatility, cast, col, create_udaf, grouping_set, is_true,
     lit,
 };
@@ -260,6 +261,34 @@ fn merge_into_resolves_and_coerces_target_and_source_columns() -> Result<()> {
         panic!("expected INSERT");
     };
     assert_eq!(values[0].to_string(), "CAST(source.id AS UInt32)");
+    Ok(())
+}
+
+#[test]
+fn coerce_utf8view_output_of_a_materialized_cte() -> Result<()> {
+    // The output of the query is that of the continuation of a CTE that it computes once.
+    let body = LogicalPlan::Projection(Projection::try_new(
+        vec![col("a")],
+        empty_with_type(DataType::Utf8View),
+    )?);
+    let id = MaterializedCteId::next();
+    let scan = LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(MaterializedCteScan::new(
+        id,
+        "c",
+        Arc::clone(body.schema()),
+    )));
+    let continuation =
+        LogicalPlan::Projection(Projection::try_new(vec![col("a")], Arc::new(scan))?);
+    let plan = LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(MaterializedCte::try_new(
+        id,
+        "c",
+        Arc::new(body),
+        Arc::new(continuation),
+    )?));
+    let mut options = ConfigOptions::default();
+    options.optimizer.expand_views_at_output = true;
+    let plan = TypeCoercion::new().analyze(plan, &options)?;
+    assert_eq!(plan.schema().field(0).data_type(), &DataType::LargeUtf8);
     Ok(())
 }
 

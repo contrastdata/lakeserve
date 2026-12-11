@@ -73,7 +73,7 @@ pub(crate) use self::placement::FanoutStats;
 use self::placement::planned_files;
 pub(crate) use self::qualify::{
     Effects, JoinPruned, Reason, WhyNot, effects, mark_evaluated_build, replicated_build_bytes,
-    scan_bytes_of, uses_scalar_subquery,
+    runs_in_process, scan_bytes_of, uses_scalar_subquery,
 };
 use self::qualify::{
     PartitionedScan, StageInputs, bytes_before_pruning, co_partitioned, evaluated_build_bytes,
@@ -1445,7 +1445,7 @@ impl<'a> StagePlanner<'a> {
         &self,
         plan: &Arc<dyn ExecutionPlan>,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if effects(plan)? != Effects::None {
+        if effects(plan)? != Effects::None || runs_in_process(plan)? {
             return Ok(None);
         }
         let Some(scans) =

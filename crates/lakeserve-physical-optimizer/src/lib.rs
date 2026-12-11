@@ -48,6 +48,7 @@ mod barrier;
 mod collect_left;
 mod collect_small_builds;
 mod correlation_cast;
+mod cte_scans;
 mod empty_inputs;
 mod explicit_repartition;
 mod filter_pushdown;
@@ -154,6 +155,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
+    rules.push(Arc::new(cte_scans::CteScanBodies));
     // The physical planner checks the final plan's requirements after the rules.
 
     rules

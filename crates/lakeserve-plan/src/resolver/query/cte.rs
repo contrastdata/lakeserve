@@ -1,8 +1,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion_expr::{LogicalPlan, SubqueryAlias};
+use datafusion_expr::{
+    LogicalPlan, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, SubqueryAlias,
+};
 use lakeserve_common::spec;
+use lakeserve_execution::options::LakeserveOptions;
+use lakeserve_logical_optimizer::materialized_cte::{self, ReviseMaterializedCtes};
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -27,6 +31,9 @@ pub(in crate::resolver) struct CteInfo {
     origins: Vec<usize>,
     /// The DataFrame plan IDs bound to the output attributes when the CTE is defined.
     bindings: datafusion_common::HashMap<usize, datafusion_common::HashSet<i64>>,
+    /// The id that the references read the rows of the CTE by, if they read one computation of
+    /// it (see [`materialized_cte`]) rather than a copy of its plan each.
+    materialized: Option<MaterializedCteId>,
 }
 
 impl CteInfo {
@@ -50,7 +57,27 @@ impl CteInfo {
             kind,
             origins,
             bindings,
+            materialized: None,
         })
+    }
+
+    /// The plan that a reference reads: a scan of the rows of the CTE if it is computed once for
+    /// its references, or else its plan.
+    pub(super) fn reference_plan(&self) -> LogicalPlan {
+        match self.materialized {
+            Some(id) => LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(
+                MaterializedCteScan::new(id, self.name(), Arc::clone(self.plan.schema())),
+            )),
+            None => self.plan.as_ref().clone(),
+        }
+    }
+
+    /// The name of the CTE, as its plan's alias has it.
+    fn name(&self) -> String {
+        match self.plan.as_ref() {
+            LogicalPlan::SubqueryAlias(alias) => alias.alias.to_string(),
+            _ => String::new(),
+        }
     }
 
     /// Spark renews repeated CTERelationRef and parameter-view attributes
@@ -111,8 +138,11 @@ impl PlanResolver<'_> {
             .into_iter()
             .rev() // Reverse back to original order
             .collect();
+        let materialize = !recursive && self.materializes_ctes();
         let mut scope = state.enter_cte_scope();
         let state = scope.state();
+        // The CTEs that the query's references read one computation of, in their order.
+        let mut materialized = vec![];
         for (name, query) in ctes.into_iter() {
             let reference = self.resolve_table_reference(&spec::ObjectName::bare(name.clone()))?;
             let plan = if recursive {
@@ -124,14 +154,44 @@ impl PlanResolver<'_> {
                 Arc::new(plan),
                 reference.clone(),
             )?);
-            state.insert_cte(reference, plan, CteKind::Definition)?;
+            let mut cte = CteInfo::try_new(plan, CteKind::Definition, state)?;
+            if materialize && materialized_cte::worth_materializing(&cte.plan) {
+                let id = MaterializedCteId::next();
+                cte.materialized = Some(id);
+                materialized.push((id, cte.name(), Arc::clone(&cte.plan)));
+            }
+            state.insert_cte_info(reference, cte);
         }
-        let plan = self.resolve_query_plan(input, state).await?;
+        let mut plan = self.resolve_query_plan(input, state).await?;
+        // A later CTE may read an earlier one, so the earlier one declares around it.
+        for (id, name, body) in materialized.into_iter().rev() {
+            plan = materialized_cte::declare(plan, id, &name, body)?;
+        }
         // Spark's `WithCTE` also has the CTE definitions as children, so
         // missing-reference recovery resolves only against the query output.
         Self::restore_cte_output_bindings(&plan, state)?;
         state.register_missing_input_boundary(&plan);
         Ok(plan)
+    }
+
+    /// Whether the session computes once a CTE that a query reads more than once
+    /// (`lakeserve.optimizer.materialize_ctes`): only if its analyzer revises such CTEs by what
+    /// their references read ([`ReviseMaterializedCtes`]), without which each would be computed
+    /// whole, whatever its references read.
+    fn materializes_ctes(&self) -> bool {
+        let state = self.ctx.state_ref();
+        let state = state.read();
+        let revises = state
+            .analyzer()
+            .rules
+            .iter()
+            .any(|rule| rule.name() == ReviseMaterializedCtes::NAME);
+        // A session without Lakeserve's options has their defaults.
+        revises
+            && LakeserveOptions::of(state.config().options()).map_or(
+                LakeserveOptions::default().optimizer.materialize_ctes,
+                |options| options.optimizer.materialize_ctes,
+            )
     }
 
     /// A Union is a plan-ID lookup leaf, but WithCTE also exposes its definitions.
@@ -156,6 +216,94 @@ impl PlanResolver<'_> {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionContext;
+    use datafusion_common::tree_node::TreeNode;
+    use datafusion_expr::{LogicalPlan, MaterializedCtePlan};
+    use lakeserve_logical_optimizer::default_analyzer_rules;
+    use lakeserve_logical_optimizer::materialized_cte::ReviseMaterializedCtes;
+
+    use crate::error::PlanResult;
+    use crate::testing::{create_session, resolve_sql};
+
+    const TOTALS: &str = "WITH totals AS (SELECT k, sum(v) AS total \
+         FROM VALUES (1, 10), (1, 20), (2, 5), (3, 7) AS t(k, v) GROUP BY k) ";
+
+    /// A session whose analyzer revises the CTEs that it computes once, as a server's does.
+    fn revising_session() -> PlanResult<SessionContext> {
+        let rules = default_analyzer_rules();
+        let revise = Arc::new(ReviseMaterializedCtes::new(rules.clone()));
+        let state = SessionStateBuilder::new_from_existing(create_session()?.state())
+            .with_analyzer_rules(std::iter::once(revise as _).chain(rules).collect())
+            .build();
+        Ok(SessionContext::new_with_state(state))
+    }
+
+    /// Whether the plan of `sql` in `ctx` computes a CTE once, and the rows `sql` returns.
+    async fn run(ctx: &SessionContext, sql: &str) -> PlanResult<(bool, Vec<Vec<String>>)> {
+        let plan = resolve_sql(ctx, sql, false).await?;
+        let materialized = plan.exists(|node| {
+            Ok(matches!(
+                node,
+                LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
+            ))
+        })?;
+        let mut rows = vec![];
+        for batch in ctx.execute_logical_plan(plan).await?.collect().await? {
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| array_value_to_string(column, row))
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+        }
+        rows.sort();
+        Ok((materialized, rows))
+    }
+
+    #[tokio::test]
+    async fn an_aggregating_cte_read_twice_is_computed_once() -> PlanResult<()> {
+        let sql = format!(
+            "{TOTALS} SELECT a.k, a.total, b.total FROM totals a JOIN totals b ON a.k + 1 = b.k"
+        );
+        let (materialized, rows) = run(&revising_session()?, &sql).await?;
+        assert!(materialized);
+        assert_eq!(rows, vec![vec!["1", "30", "5"], vec!["2", "5", "7"]]);
+        // A session whose analyzer would not revise it by what its references read plans each
+        // reference in place.
+        let (materialized, same) = run(&create_session()?, &sql).await?;
+        assert!(!materialized);
+        assert_eq!(same, rows);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cte_read_once_or_without_an_aggregation_is_planned_in_place() -> PlanResult<()> {
+        let ctx = revising_session()?;
+        let (materialized, rows) =
+            run(&ctx, &format!("{TOTALS} SELECT k, total FROM totals")).await?;
+        assert!(!materialized);
+        assert_eq!(rows.len(), 3);
+        let (materialized, rows) = run(
+            &ctx,
+            "WITH t AS (SELECT * FROM VALUES (1), (2) AS t(n)) \
+             SELECT a.n FROM t a JOIN t b ON a.n = b.n",
+        )
+        .await?;
+        assert!(!materialized);
+        assert_eq!(rows, vec![vec!["1"], vec!["2"]]);
         Ok(())
     }
 }
