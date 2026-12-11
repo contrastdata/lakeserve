@@ -94,6 +94,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Query history recorded the rows of an operator whose row counters another operator of the same
+  plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
+  copies the scan of a dimension's filtered keys below an aggregation that way): each counted the
+  rows of both. TPC-DS q59 at SF10 recorded its 365 dates as 730, and from its second run on chose
+  a join order that took a quarter longer than the one it planned without history. Such
+  operators are no longer recorded; the operators above them still are.
+
 - A `glue` catalog that cannot fetch AWS credentials to sign a request (an instance or container
   credential endpoint, or an STS refresh, does not answer) retries it and serves held table state
   through it, as an unreachable Glue or `iceberg_rest` catalog does, instead of failing at once as
@@ -209,6 +216,27 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- On one node, a part that a query computes twice, such as a common table expression that two of
+  its subqueries read, is computed once also when one of the copies reads the runtime filter of a
+  join above it: that copy reads the rows the other computes, of which the filter only prunes rows
+  the join drops anyway. TPC-DS q1, q30 and q81 at SF10 computed their expression twice and run
+  9-20% faster.
+
+- A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
+  to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
+  times its compressed bytes a row. The scan measures its join filters in the order the joins
+  pushed them, nearest first, and the first one goes on to filter while decoding whatever its
+  columns cost: TPC-DS q37 and q82 at SF10 tested their items before their dates, whose sorted
+  column decodes for almost nothing, and run 12-19% faster on one node and 13-18% on a
+  coordinator and two workers.
+
+- The join reorder costs the lookups of a join's dynamic filter by the key columns it reads, each
+  of which a lookup decodes and hashes, so that of two filters that keep about as many rows, the
+  one on fewer keys goes first. TPC-DS q25, q29 and q17 at SF10 filtered `store_sales` by a Bloom
+  filter on three keys of `store_returns` before their dates, which keep nearly the same rows, and
+  run 11-17% faster on one node and 5-8% on a coordinator and two workers. q72, whose filter on
+  two keys keeps a ten-thousandth of `inventory`, keeps its order.
 
 - A `GROUP BY` of fixed-width keys, such as integers, dates and timestamps, whose aggregates are
   `count`, `sum`, `avg`, `min` or `max` of numbers runs as one operator in place of its partial
