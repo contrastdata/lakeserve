@@ -538,6 +538,7 @@ mod block_read_tests {
                 end: meta.size,
                 owner: "b".into(),
                 placement: 0,
+                held_only: false,
             }],
         );
         let read = |e_tag: &str, range: std::ops::Range<u64>| PeerRead {
@@ -577,6 +578,63 @@ mod block_read_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_owner_serves_a_moved_range_only_once_it_holds_it() {
+        let objects = Arc::new(InMemory::new());
+        let data: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+        let path = Path::from("t/0.parquet");
+        objects
+            .put(&path, PutPayload::from(data.clone()))
+            .await
+            .unwrap();
+        let meta = objects.head(&path).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (address, cache) = owner(Arc::clone(&objects), Some(&dir)).await;
+        let worker = |id: &str, address: &str| Peer {
+            worker_id: id.into(),
+            address: address.into(),
+        };
+        let reader = |held_only: bool| {
+            let peers = Arc::new(Peers::new(Secret::new(&[7; 32]), Handle::current()));
+            let blocks = PeerBlocks::new("a".into(), peers);
+            blocks.learn(
+                &[worker("a", "127.0.0.1:1"), worker("b", &address)],
+                &[OwnedRange {
+                    store: "memory://bucket/".into(),
+                    location: path.to_string(),
+                    start: 0,
+                    end: meta.size,
+                    owner: "b".into(),
+                    placement: 0,
+                    held_only,
+                }],
+            );
+            blocks
+        };
+        let (moved, placed) = (reader(true), reader(false));
+        let range = 5..(2 << 20) + 7;
+        let read = || PeerRead {
+            scope: Arc::from("memory://bucket"),
+            location: path.clone(),
+            size: meta.size,
+            e_tag: meta.e_tag.clone().unwrap(),
+            range: range.clone(),
+        };
+        // The owner holds none of it: it declines rather than fetch it, and is asked again.
+        let declined = moved.read(read()).unwrap().await;
+        assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerDeclined>()));
+        assert_eq!(cache.peer_read_stats().served, 0);
+        assert!(moved.read(read()).is_some());
+        // Once a read of the range it owns cached it there, it serves it from its cache.
+        let fetched = placed.read(read()).unwrap().await.unwrap();
+        assert!(!fetched.held);
+        fetched.bytes.await.unwrap();
+        let held = moved.read(read()).unwrap().await.unwrap();
+        assert!(held.held);
+        let bytes = held.bytes.await.unwrap();
+        assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_owner_without_a_disk_cache_fails_reads_and_is_left_alone() {
         let objects = Arc::new(InMemory::new());
         let path = Path::from("t/0.parquet");
@@ -602,6 +660,7 @@ mod block_read_tests {
                 end: meta.size,
                 owner: "b".into(),
                 placement: 0,
+                held_only: false,
             }],
         );
         let read = || PeerRead {

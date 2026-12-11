@@ -242,8 +242,11 @@ impl BlockCacheObjectStore {
             )));
         }
         let key = self.location_key(location);
+        // Of the version the reader knows, as reads of this server would take it: an object the
+        // cache learned without an entity tag, from a planner's metadata or kept by an earlier
+        // process, is of any version of its size, until the store names its tag.
         let is_version = |object: &Object| {
-            object.meta.size == size && object.meta.e_tag.as_deref() == Some(e_tag)
+            object.meta.size == size && object.meta.e_tag.as_deref().is_none_or(|tag| tag == e_tag)
         };
         if self
             .cache
@@ -1364,7 +1367,7 @@ impl BlockCacheObjectStore {
     ) -> Result<Arc<Object>> {
         let key = self.location_key(location);
         match known {
-            Some(known) if known.is_version_of(meta) => Ok(Arc::clone(known)),
+            Some(known) if known.is_version_of(meta) => Ok(self.cache.with_e_tag_of(known, meta)),
             Some(known) => {
                 self.cache.forget(known);
                 self.cache.observe(&key, meta);

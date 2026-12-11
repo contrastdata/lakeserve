@@ -67,21 +67,24 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   does it ask the worker expected to end last to give up unstarted pieces. That worker decides,
   with its queue and what its streams read: pieces move only if the asker, reached a round trip
   later and reading them from the store, ends sooner with them than the giver would, net of the
-  work the move adds. A moved piece is read cold where the giver would read it warm: the
-  coordinator tells the asker the owners of the pieces it places, for it to read them from their
-  caches (`peer_cache_reads`), but not of those it moves, whose owner is mostly the busy giver,
-  so the asker reads them from the object store. What that adds on the asker is taken from its
-  other queries in the share its CPU is busy (its CPU demand as it last reported, up to a
-  saturated CPU). The giver's rate counts only once its streams finished a piece and ran 50 ms:
-  a scan that has not read yet, as one whose streams wait for another input, shows no slowness
-  and gives up nothing. The asker is taken to read the giver's
-  pieces no faster than the median of the scan's measured rates, or than the giver would without
-  the CPU demand it has beyond the asker's (a stream gets the share of a CPU that its demand
-  leaves), whichever is higher, as its own rate was measured on its own pieces, which may be
-  smaller or prune more. So a worker slowed by load, or by ranges slower than their bytes, gives
-  pieces up whatever the load, as the asker reads them in less time than it would; streams that
-  end a little apart, as in any balanced scan, keep theirs while the cluster is busy. A piece a
-  stream took stays.
+  work the move adds. A moved piece is read cold where the giver would read it warm: with
+  `peer_cache_reads`, the coordinator tells the asker the owners of the pieces it gives. A piece
+  of the asker's own tail is read from its owner as any piece a plan places is. A piece moved
+  from another task is one its owner, mostly the busy giver, has not started, which it holds only
+  if an earlier query read it there: the asker reads from the owner only the blocks it holds,
+  and the rest from the object store, so the owner fetches nothing for it and no block is fetched
+  twice. Without `peer_cache_reads`, the asker reads them all from the object store. What that
+  adds on the asker is taken from its other queries in the share its CPU is busy (its CPU demand
+  as it last reported, up to a saturated CPU). The giver's rate counts
+  only once its streams finished a piece and ran 50 ms: a scan that has not read yet, as one
+  whose streams wait for another input, shows no slowness and gives up nothing. The asker is
+  taken to read the giver's pieces no faster than the median of the scan's measured rates, or
+  than the giver would without the CPU demand it has beyond the asker's (a stream gets the share
+  of a CPU that its demand leaves), whichever is higher, as its own rate was measured on its own
+  pieces, which may be smaller or prune more. So a worker slowed by load, or by ranges slower
+  than their bytes, gives pieces up whatever the load, as the asker reads them in less time than
+  it would; streams that end a little apart, as in any balanced scan, keep theirs while the
+  cluster is busy. A piece a stream took stays.
 - The coordinator makes the same decision before it asks, on what the worker last reported of its
   queue (the bytes of each piece queued and when each stream is free of its current one), as the
   queue would stand now had it read on, allowing 10% for it to have read slower, and for half the
@@ -99,7 +102,8 @@ their files in any order, outside writes and bucket groups, in stages of several
 least `dynamic_scans_min_bytes` per worker and more pieces than streams. EXPLAIN shows `steered=` on
 the gathers of steered stages, and `lakeserve_steered_*` counts what moved. A steered scan has no
 fingerprint by its files: no worker keeps or reuses its rows. Moving pieces trades object store
-reads for time: a moved piece is read where no cache holds it, and both workers may then cache it.
+reads for time: a moved piece is read where no cache holds it, from its owner's cache where the
+owner holds it and workers read peers' caches, and from the store otherwise.
 On the bench clusters under mixed concurrent load, the cluster read 10-35% more bytes from the
 store with steering on; scans that move nothing read the same.
 

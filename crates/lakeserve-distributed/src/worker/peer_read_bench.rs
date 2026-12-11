@@ -320,6 +320,7 @@ fn peer_read_bench() {
             end: file_bytes,
             owner: "b".into(),
             placement: 0,
+            held_only: false,
         }],
     );
     let read = {

@@ -304,10 +304,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   (`lakeserve.distributed.weighted_shuffle_ownership`). On clusters of four 16- and 8-vCPU
   workers with a CPU hog switched on and off on one of them, long queries in concurrent mixes ran
   13-26% faster on average; steady mixes and the TPC-H and ClickBench suites stayed within 2.4%,
-  and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A moved range is
-  read from the object store by a worker that does not cache it: under mixed concurrent load the
-  cluster read up to 8% more bytes from the store. Turn `dynamic_scans` off where store reads
-  cost more than tail latency.
+  and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A worker given a
+  range that another worker owns reads it from the owner's cache when workers read their peers'
+  caches (`peer_cache_reads`): a range of its own task's plan as any range a plan places, and a
+  range moved from another task only where the owner already holds it, so that a busy owner does
+  not fetch it for another worker; without `peer_cache_reads`, from the store. Under mixed
+  concurrent load on both clusters, together with the fix to peer reads of Iceberg files below,
+  the cluster read 7-22% fewer bytes from the store in all but one mix, which moved no ranges, with
+  mean latencies from 6% lower to 3% higher, but 3-9% higher for long ClickBench queries on the
+  8-vCPU cluster, whose workers now serve each other more reads. Turn `dynamic_scans` off where
+  store reads cost more than tail latency.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
   their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
   `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
@@ -350,11 +356,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   range that another worker owns from that worker's cache, over the mesh, rather than from object
   storage (`lakeserve.distributed.peer_cache_reads`, on by default). The owner fetches a block it
   lacks once, so the cluster fetches each range once and keeps one copy of it; a worker caches a
-  block it reads from a peer only the second time it reads it. An owner that cannot serve a read
-  at once declines it, and a read that takes longer than the store would is also sent to the
-  store. The `lakeserve_block_cache_peer_*` metrics count both sides. On four workers, first passes
-  over TPC-DS and TPC-H at SF10 made 30-42% fewer requests to the store and took 1-6% less time,
-  and warm passes at SF100 made almost none (3 instead of 583 over TPC-DS).
+  block it reads from a peer only the second time it reads it. An owner that cannot serve a read at
+  once declines it, and a read that takes longer than the store would is also sent to the store. An
+  owner also serves the files of an Iceberg table that it first learned of from a query's plan,
+  which names no entity tag: it took them for changed objects and failed every read of them by a
+  peer that knew the tag, backing that peer off it for up to 30 s, and now takes the tag from the
+  store's answer. The `lakeserve_block_cache_peer_*` metrics count both sides. On four workers,
+  first passes over TPC-DS and TPC-H at SF10 made 30-42% fewer requests to the store and took 1-6%
+  less time, and warm passes at SF100 made almost none (3 instead of 583 over TPC-DS).
 - Reads from a peer's cache wait less. A worker's mesh and I/O threads, and four new threads that
   serve other workers' reads, ask Linux 6.12 and later for a 100 µs time slice
   (`runtime.latency_slice_us`; `0` keeps the kernel's), so that each of the handoffs of a read

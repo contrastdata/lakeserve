@@ -6,16 +6,16 @@ use std::sync::Arc;
 
 use datafusion::common::Result;
 use datafusion::physical_plan::ExecutionPlan;
-use lakeserve_common_datafusion::scan::{Steered, parquet_scan};
+use lakeserve_common_datafusion::scan::{Steered, is_scoped_store_url, parquet_scan};
 use lakeserve_common_datafusion::utils::plan::node_id;
 
 use super::StagePlanner;
 use super::placement::Assignment;
 use super::qualify::PartitionedScan;
-use super::split::{Split, divide_splits, range_read};
+use super::split::{Split, divide_splits, owned_range, peer_readable, range_read, serve_peers};
 use super::write::writer_partitions;
 use crate::parts::free_scans;
-use crate::steer::broker::{PlannedTask, Priors, hold_back};
+use crate::steer::broker::{PieceRange, PlannedTask, Priors, hold_back};
 use crate::steer::files::PieceKey;
 use crate::steer::{ScanBroker, TaskSteering};
 
@@ -65,6 +65,10 @@ impl StagePlanner<'_> {
             return Ok(steering);
         }
         let free = free_scans(stage)?;
+        // Whether the workers read the ranges others own from their caches, as the ranges of
+        // tasks' plans are read; then a worker given a piece is told who owns it.
+        let peers =
+            self.options.peer_cache_reads && self.workers.len() > 1 && serve_peers(self.workers);
         for scan in partitioned {
             let Some(node) = free.iter().find(|free| node_id(free) == scan.node) else {
                 continue;
@@ -100,7 +104,12 @@ impl StagePlanner<'_> {
                 continue;
             }
             let id = self.query.cluster.brokers().next_scan();
-            // The range each piece reads, for the locality of the workers it goes to.
+            let store = scan.config.object_store_url.as_str();
+            let owners = peers
+                && !is_scoped_store_url(&scan.config.object_store_url)
+                && peer_readable(store);
+            // The range each piece reads, for the locality of the workers it goes to, and its
+            // owner, for them to read it from.
             let mut reads = HashMap::new();
             let mut planned = vec![];
             let mut tasks = vec![];
@@ -129,7 +138,15 @@ impl StagePlanner<'_> {
                     })
                     .collect();
                 for split in kept.iter().chain(&tail) {
-                    reads.insert(PieceKey::of(&split.file), range_read(split));
+                    let owned = match owners {
+                        true => owned_range(self.workers, store, split).map(|(_, owned)| owned),
+                        false => None,
+                    };
+                    let range = PieceRange {
+                        read: range_read(split),
+                        owned,
+                    };
+                    reads.insert(PieceKey::of(&split.file), range);
                 }
                 let tail = tail.into_iter().map(|split| split.file).collect();
                 planned.push(PlannedTask {
@@ -151,7 +168,7 @@ impl StagePlanner<'_> {
                 &self.query.cluster,
                 Arc::clone(&self.query.id),
                 id,
-                scan.config.object_store_url.as_str().to_string(),
+                store.to_string(),
                 priors,
                 planned,
                 reads,

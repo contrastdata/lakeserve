@@ -13,6 +13,9 @@ pub(super) struct Object {
     pub(super) location: String,
     pub(super) meta: ObjectMeta,
     pub(super) key: String,
+    /// Whether `key` names the entity tag of `meta`: not for an object first known without one,
+    /// as from a planner's metadata, whose tag the store gave later.
+    keyed: bool,
 }
 
 impl Object {
@@ -22,8 +25,39 @@ impl Object {
         let key = format!("{location}#{}#{e_tag}", meta.size);
         Self {
             location,
+            keyed: meta.e_tag.is_some(),
             meta,
             key,
+        }
+    }
+
+    /// This object with the entity tag of `meta`, which the store gave of it at its size, if it
+    /// knew none: its blocks keep their key. `None` if it knew one, or `meta` has none or is of
+    /// another version.
+    pub(super) fn with_e_tag_of(&self, meta: &ObjectMeta) -> Option<Self> {
+        if self.meta.e_tag.is_some() || meta.e_tag.is_none() || !self.is_version_of(meta) {
+            return None;
+        }
+        Some(Self {
+            location: self.location.clone(),
+            meta: ObjectMeta {
+                e_tag: meta.e_tag.clone(),
+                ..self.meta.clone()
+            },
+            key: self.key.clone(),
+            keyed: false,
+        })
+    }
+
+    /// The metadata to keep beside its blocks, from which a later process derives their key: its
+    /// entity tag only if the key names it.
+    pub(super) fn kept_meta(&self) -> ObjectMeta {
+        match self.keyed {
+            true => self.meta.clone(),
+            false => ObjectMeta {
+                e_tag: None,
+                ..self.meta.clone()
+            },
         }
     }
 
