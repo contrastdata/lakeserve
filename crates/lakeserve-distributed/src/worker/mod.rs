@@ -637,7 +637,7 @@ mod block_read_tests {
         let reply = moved.read(read()).unwrap();
         assert!(!reply.keep);
         let declined = reply.answer.await;
-        assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerDeclined>()));
+        assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerNotHeld>()));
         assert!(moved.read(read()).is_some());
         // `a` owns the range now, and `b` held it: `a` keeps what it takes, and `b`, which holds
         // nothing yet, declines rather than fetch.
@@ -645,7 +645,7 @@ mod block_read_tests {
         let reply = held_only.read(read()).unwrap();
         assert!(reply.keep);
         let declined = reply.answer.await;
-        assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerDeclined>()));
+        assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerNotHeld>()));
         assert_eq!(cache.peer_read_stats().served_bytes, 0);
         // Having declined, `b` is not asked again: `a` fetches the range itself.
         assert!(held_only.read(read()).is_none());

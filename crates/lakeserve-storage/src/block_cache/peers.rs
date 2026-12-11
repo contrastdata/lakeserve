@@ -70,6 +70,17 @@ impl fmt::Display for PeerDeclined {
 
 impl std::error::Error for PeerDeclined {}
 
+#[derive(Debug)]
+pub struct PeerNotHeld;
+
+impl fmt::Display for PeerNotHeld {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("peer does not hold the requested blocks")
+    }
+}
+
+impl std::error::Error for PeerNotHeld {}
+
 /// A peer's first answer to a read: whether its cache holds the bytes, or fetches them from the
 /// store first, and then the bytes.
 pub struct PeerAnswer {

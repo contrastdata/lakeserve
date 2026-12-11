@@ -62,8 +62,8 @@ pub struct PrefetchScope {
 
 impl PrefetchScope {
     /// Keeps `bytes` of block `id` of `files` for the first read of it.
-    pub(super) fn hold(&self, files: &Arc<BlockFiles>, id: u128, bytes: Bytes) {
-        if files.hold(id, bytes, self.address()) {
+    pub(super) fn hold(&self, files: &Arc<BlockFiles>, id: u128, bytes: Bytes, tier: super::Tier) {
+        if files.hold(id, bytes, tier, self.address()) {
             lock(&self.held)
                 .get_or_insert_with(|| (Arc::clone(files), vec![]))
                 .1
@@ -141,7 +141,7 @@ impl BlockCacheObjectStore {
         let mut in_files = vec![];
         for (block, span) in spans {
             match files.peek(Unit::Block.key(&object.key, block)) {
-                Some(Block::Fetched(_)) => {}
+                Some(Block::Fetched(..)) => {}
                 Some(Block::File(file)) => in_files.push((file, span)),
                 None => {
                     // Slices may hold the span, or some of it, as they hold the end of an

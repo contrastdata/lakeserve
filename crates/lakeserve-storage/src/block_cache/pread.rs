@@ -97,7 +97,7 @@ impl PiecesRead {
             }
             let piece = &self.pieces[at];
             let bytes = match &piece.block {
-                Block::Fetched(bytes) => bytes,
+                Block::Fetched(bytes, _) => bytes,
                 // The file's checksums follow the block's bytes, which a piece does not reach past.
                 Block::File(file) if piece.range.end > file.size as usize => return false,
                 Block::File(_) => continue,

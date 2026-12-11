@@ -107,6 +107,15 @@ workers may then cache it.
 On the bench clusters under mixed concurrent load, the cluster read 10-35% more bytes from the
 store with steering on; scans that move nothing read the same.
 
+For scans using the block cache, EXPLAIN ANALYZE counts demand lookups by source:
+`cache_memory` (bytes in memory), `cache_disk` (a local file, including OS page-cache hits),
+`cache_peer_held`, `cache_peer_fetching` and `cache_store` (direct object storage). A shared
+fetch counts for each reader; a prefetch counts when consumed, against its source. These are
+blocks or slices requested, not bytes or network requests. `moved_owner_miss` counts a scan
+reader once if it falls back to the store after the owner explicitly reports missing data on
+a held-only request. A busy peer, a timeout or a store hedge winning alone is not such a miss.
+The corresponding process counters are `lakeserve_<name>_total`.
+
 A stage above an exchange cannot move its partitions this way. An exchange streams: a partition
 ends only when every producer ends, and a producer stops feeding all partitions while one's queue
 is full, so no worker can take a partition after finishing another; every owner reads its

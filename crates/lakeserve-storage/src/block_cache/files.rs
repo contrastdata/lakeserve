@@ -292,7 +292,7 @@ pub(super) enum Block {
     /// The block's file.
     File(BlockFile),
     /// The block's bytes, as fetched.
-    Fetched(Bytes),
+    Fetched(Bytes, super::Tier),
 }
 
 /// The file of block `id`, of a generation of its own and of `size` bytes, which name it, with
@@ -645,6 +645,7 @@ impl Writers {
 
 /// A prefetched block's bytes, kept for its first read by a prefetch scope.
 struct Held {
+    tier: super::Tier,
     bytes: Bytes,
     scope: usize,
     /// Whether `bytes` count toward the bytes kept: once the block has left the queue of
@@ -844,8 +845,8 @@ impl BlockFiles {
     /// while it is written, else its file. With `counts`, the read counts as a use of it for
     /// eviction, unless it takes kept bytes: a prefetch and the read it fetched for are one use.
     pub(super) fn get(&self, id: u128, counts: bool) -> Option<Block> {
-        if let Some(bytes) = self.take_held(id) {
-            return Some(Block::Fetched(bytes));
+        if let Some((bytes, tier)) = self.take_held(id) {
+            return Some(Block::Fetched(bytes, tier));
         }
         let entry = if counts {
             self.index_of(id).get(&id)
@@ -853,7 +854,7 @@ impl BlockFiles {
             self.index_of(id).peek(&id)
         }?;
         Some(match entry.bytes() {
-            Some(bytes) => Block::Fetched(bytes),
+            Some(bytes) => Block::Fetched(bytes, super::Tier::Memory),
             None => Block::File(entry.file(id)),
         })
     }
@@ -864,14 +865,14 @@ impl BlockFiles {
         self.index_of(id)
             .peek(&id)
             .map(|entry| match entry.bytes() {
-                Some(bytes) => Block::Fetched(bytes),
+                Some(bytes) => Block::Fetched(bytes, super::Tier::Memory),
                 None => Block::File(entry.file(id)),
             })
     }
 
     /// Keeps `bytes` of prefetched block `id` for its first read, for the prefetch scope at
     /// address `scope`, unless bytes are kept of it already; then whether it keeps them.
-    pub(super) fn hold(&self, id: u128, bytes: Bytes, scope: usize) -> bool {
+    pub(super) fn hold(&self, id: u128, bytes: Bytes, tier: super::Tier, scope: usize) -> bool {
         let mut held = lock(&self.held);
         let hash_map::Entry::Vacant(vacant) = held.entry(id) else {
             return false;
@@ -884,6 +885,7 @@ impl BlockFiles {
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         vacant.insert(Held {
+            tier,
             bytes,
             scope,
             counted: !waiting,
@@ -918,13 +920,13 @@ impl BlockFiles {
     }
 
     /// The bytes kept of block `id` for its first read, which this read is.
-    fn take_held(&self, id: u128) -> Option<Bytes> {
+    fn take_held(&self, id: u128) -> Option<(Bytes, super::Tier)> {
         if self.held_count.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let mut kept = lock(&self.held).remove(&id)?;
         self.uncount(&kept);
-        Some(std::mem::take(&mut kept.bytes))
+        Some((std::mem::take(&mut kept.bytes), kept.tier))
     }
 
     /// Takes `kept`, which left the bytes kept, off their count.
@@ -1219,7 +1221,7 @@ impl BlockFiles {
             _ if e.raw_os_error() == Some(libc::EIO) => {
                 let dir = match read.block(at) {
                     Block::File(file) => self.dir_of(file.id),
-                    Block::Fetched(_) => &self.dirs[0].0,
+                    Block::Fetched(..) => &self.dirs[0].0,
                 };
                 self.report(dir, "cannot read a cached block", &e);
                 ReadError::Lost { read, at }
@@ -1233,7 +1235,7 @@ impl BlockFiles {
     /// thread, and others on a blocking thread.
     pub(super) async fn read_whole(&self, block: Block) -> Option<Bytes> {
         match block {
-            Block::Fetched(bytes) => Some(bytes),
+            Block::Fetched(bytes, _) => Some(bytes),
             Block::File(file) => {
                 let path = file.path(self.dir_of(file.id));
                 let len = file_len(u64::from(file.size)) as usize;

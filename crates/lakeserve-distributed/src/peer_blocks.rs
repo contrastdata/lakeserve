@@ -24,8 +24,8 @@ use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_mesh::proto::{BlockRead, ErrorMessage, OwnedRange, Peer};
 use lakeserve_mesh::{Frame, FrameKind, MeshResult, StreamSender};
 use lakeserve_storage::{
-    BlockCache, BlockCacheObjectStore, PeerAnswer, PeerDeclined, PeerRead, PeerReadError,
-    PeerReads, PeerReply, PeerStatus,
+    BlockCache, BlockCacheObjectStore, PeerAnswer, PeerDeclined, PeerNotHeld, PeerRead,
+    PeerReadError, PeerReads, PeerReply, PeerStatus,
 };
 use object_store::path::Path;
 use prost::Message;
@@ -290,6 +290,7 @@ impl Inner {
             Some(status) => match status?.first() {
                 Some(&HELD) => true,
                 Some(&FETCHING) => false,
+                Some(&NOT_HELD) => return Err(Box::new(PeerNotHeld)),
                 _ => return Err(Box::new(PeerDeclined)),
             },
             None => return Err(format!("worker {owner} answered nothing").into()),
@@ -365,7 +366,7 @@ impl PeerReads for PeerBlocks {
                     // An owner that declines is asked again: it was busy, not failing. A worker
                     // that only held the range is not: this worker fetches the range itself.
                     Err(e) => {
-                        if !e.is::<PeerDeclined>() {
+                        if !e.is::<PeerDeclined>() && !e.is::<PeerNotHeld>() {
                             inner.answered(&owner, false);
                         }
                         if keep {
@@ -398,6 +399,7 @@ impl Drop for Outcome {
 const HELD: u8 = 1;
 const FETCHING: u8 = 0;
 const BUSY: u8 = 2;
+const NOT_HELD: u8 = 3;
 
 /// What serves peers' reads of the blocks of ranges this worker owns: its block cache, over the
 /// stores of its runtime, on the cache's own runtime, which neither query operators nor the
@@ -467,7 +469,7 @@ impl BlockServer {
             // A read of only what this worker holds, as of a piece steering moved off it or of a
             // range it held before it changed owners: the reader fetches the rest from the store
             // itself, at once, rather than wait for this worker to fetch it first.
-            (PeerStatus::Fetching, Some(_)) if read.held_only => BUSY,
+            (PeerStatus::Fetching, Some(_)) if read.held_only => NOT_HELD,
             (PeerStatus::Fetching, Some(_)) => FETCHING,
             (PeerStatus::Busy, _) => BUSY,
             // Unable to serve: the reader leaves this worker alone for a while.
@@ -478,7 +480,7 @@ impl BlockServer {
             }
         };
         // A declined read gives back its serving room at once.
-        let serving = serving.filter(|_| byte != BUSY);
+        let serving = serving.filter(|_| byte != BUSY && byte != NOT_HELD);
         let sent = match (stream.send(Bytes::copy_from_slice(&[byte])).await, serving) {
             (Err(e), _) => Err(e),
             (Ok(()), None) => {
