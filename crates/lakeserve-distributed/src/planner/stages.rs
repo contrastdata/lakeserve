@@ -170,7 +170,7 @@ impl StagePlanner<'_> {
             let reads = assignment.reads();
             let stage = self.with_steered_splits(plan, partitioned, assignment, &marks)?;
             let owned_ranges = match steered_stage {
-                true => self.owned_ranges(plan, Some(worker)),
+                true => self.steered_owned_ranges(plan, &stage, worker),
                 false => self.owned_ranges(&stage, Some(worker)),
             };
             let stage = match writers {
@@ -223,6 +223,24 @@ impl StagePlanner<'_> {
     /// The ranges that the scans of `plan` read, with the workers that own them, those of the
     /// worker `except` left out, for the worker that runs it to read the rest from their owners'
     /// caches; none unless the session reads peers' caches.
+    /// The owners of the ranges of a steered stage `plan`, for its task `stage` on `worker`: of the
+    /// ranges placed on it, as [`Self::owned_ranges`] gives them; of the rest, which it reads only
+    /// of a piece moved to it, owners asked only for what they hold. A piece is moved off a worker
+    /// that is behind, and on a first read of the data that worker would fetch it from the store
+    /// before it served it: the worker it was moved to reads it from the store at once instead,
+    /// and from the owner's cache once the owner holds it.
+    fn steered_owned_ranges(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        stage: &Arc<dyn ExecutionPlan>,
+        worker: usize,
+    ) -> Vec<OwnedRange> {
+        super::split::with_movable(
+            self.owned_ranges(stage, Some(worker)),
+            self.owned_ranges(plan, Some(worker)),
+        )
+    }
+
     pub(super) fn owned_ranges(
         &self,
         plan: &Arc<dyn ExecutionPlan>,

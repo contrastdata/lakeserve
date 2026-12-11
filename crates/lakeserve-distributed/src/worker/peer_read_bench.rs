@@ -321,6 +321,7 @@ fn peer_read_bench() {
             owner: "b".into(),
             placement: 0,
             held_only: false,
+            keep: false,
         }],
     );
     let read = {

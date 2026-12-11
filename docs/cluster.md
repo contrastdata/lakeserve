@@ -68,13 +68,14 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   than the work reading it cold adds (weighed as below). Only once the asker has nothing queued
   does it ask the worker expected to end last to give up unstarted pieces. That worker decides,
   with its queue and what its streams read: pieces move only if the asker, reached a round trip
-  later and reading them from the store, ends sooner with them than the giver would, net of the
-  work the move adds. A moved piece is read cold where the giver would read it warm: the
-  coordinator tells the asker the owners of the pieces it places, for it to read them from their
-  caches (`peer_cache_reads`), but not of those it moves, whose owner is mostly the busy giver,
-  so the asker reads them from the object store. What that adds on the asker is taken from its
-  other queries in the share its CPU is busy (its CPU demand as it last reported, up to a
-  saturated CPU). The giver's rate counts only once its streams finished a piece and ran 50 ms:
+  later and reading them from the giver's cache or the store, ends sooner with them than the giver
+  would, net of the work the move adds. Every task of a steered stage learns the owners of all of
+  the stage's ranges (`peer_cache_reads`): those placed on it as any task does, and those that may
+  be moved to it with their owners to be asked only for the blocks they hold. A moved piece is read
+  from its owner's cache if the owner holds it, and from the object store at once if not, rather
+  than waiting for an owner that is behind to fetch it first. What that adds on the asker is
+  taken from its other queries in the share its CPU is busy (its CPU demand as it last reported,
+  up to a saturated CPU). The giver's rate counts only once its streams finished a piece and ran 50 ms:
   a scan that has not read yet, as one whose streams wait for another input, shows no slowness
   and gives up nothing. The asker is taken to read the giver's
   pieces no faster than the median of the scan's measured rates, or than the giver would without
@@ -101,7 +102,8 @@ their files in any order, outside writes and bucket groups, in stages of several
 least `dynamic_scans_min_bytes` per worker and more pieces than streams. EXPLAIN shows `steered=` on
 the gathers of steered stages, and `lakeserve_steered_*` counts what moved. A steered scan has no
 fingerprint by its files: no worker keeps or reuses its rows. Moving pieces trades object store
-reads for time: a moved piece is read where no cache holds it, and both workers may then cache it.
+reads for time: a moved piece that its owner does not hold yet is read from the store, and both
+workers may then cache it.
 On the bench clusters under mixed concurrent load, the cluster read 10-35% more bytes from the
 store with steering on; scans that move nothing read the same.
 

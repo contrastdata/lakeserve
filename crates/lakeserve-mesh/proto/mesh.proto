@@ -167,10 +167,14 @@ message OwnedRange {
   string owner = 5;
   // The key that places the range, which reads of it are recorded under.
   uint64 placement = 6;
+  // `owner` is asked only for the blocks it holds, and declines the rest rather than fetch them: a
+  // range of a steered stage that the task's worker was not placed, which it reads only if a piece
+  // is moved to it, or one the task's worker owns, below.
+  bool held_only = 7;
   // `owner` is not the range's owner but a worker that read it, as the coordinator recorded, of a
   // range the task's worker owns: as after the workers changed, when the range's new owner reads
-  // what its previous one holds. It is asked only for the blocks it holds.
-  bool held_only = 7;
+  // what its previous one holds. The task's worker keeps what it takes.
+  bool keep = 8;
 }
 
 // Opens a stream of bytes of a data file that the worker owns, read through its cache, for a

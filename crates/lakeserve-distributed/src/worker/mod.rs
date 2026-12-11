@@ -539,6 +539,7 @@ mod block_read_tests {
                 owner: "b".into(),
                 placement: 0,
                 held_only: false,
+                keep: false,
             }],
         );
         let read = |e_tag: &str, range: std::ops::Range<u64>| PeerRead {
@@ -585,7 +586,7 @@ mod block_read_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_worker_that_only_held_a_range_serves_what_it_holds_and_fetches_nothing() {
+    async fn a_worker_asked_only_for_what_it_holds_serves_that_and_fetches_nothing() {
         let objects = Arc::new(InMemory::new());
         let data: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
         let path = Path::from("t/0.parquet");
@@ -596,7 +597,7 @@ mod block_read_tests {
         let meta = objects.head(&path).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (address, cache) = owner(Arc::clone(&objects), Some(&dir)).await;
-        let directory = |held_only: bool| {
+        let directory = |held_only: bool, keep: bool| {
             let peers = Arc::new(Peers::new(Secret::new(&[7; 32]), Handle::current()));
             let blocks = PeerBlocks::new("a".into(), peers);
             blocks.learn(
@@ -618,6 +619,7 @@ mod block_read_tests {
                     owner: "b".into(),
                     placement: 0,
                     held_only,
+                    keep,
                 }],
             );
             blocks
@@ -629,9 +631,17 @@ mod block_read_tests {
             e_tag: meta.e_tag.clone().unwrap(),
             range: 0..(1 << 20),
         };
+        // A piece steering may move to `a`: `b`, its owner, which holds nothing yet, declines
+        // rather than fetch, and is asked again next time.
+        let moved = directory(true, false);
+        let reply = moved.read(read()).unwrap();
+        assert!(!reply.keep);
+        let declined = reply.answer.await;
+        assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerDeclined>()));
+        assert!(moved.read(read()).is_some());
         // `a` owns the range now, and `b` held it: `a` keeps what it takes, and `b`, which holds
         // nothing yet, declines rather than fetch.
-        let held_only = directory(true);
+        let held_only = directory(true, true);
         let reply = held_only.read(read()).unwrap();
         assert!(reply.keep);
         let declined = reply.answer.await;
@@ -640,12 +650,25 @@ mod block_read_tests {
         // Having declined, `b` is not asked again: `a` fetches the range itself.
         assert!(held_only.read(read()).is_none());
         // Once `b` holds the bytes, as the range's owner before, it serves them.
-        let fetched = directory(false).read(read()).unwrap().answer.await.unwrap();
+        let fetched = directory(false, false)
+            .read(read())
+            .unwrap()
+            .answer
+            .await
+            .unwrap();
         assert!(!fetched.held);
         fetched.bytes.await.unwrap();
-        let answer = directory(true).read(read()).unwrap().answer.await.unwrap();
+        let answer = directory(true, true)
+            .read(read())
+            .unwrap()
+            .answer
+            .await
+            .unwrap();
         assert!(answer.held);
         assert_eq!(&answer.bytes.await.unwrap()[..], &data[..1 << 20]);
+        let answer = moved.read(read()).unwrap().answer.await.unwrap();
+        assert!(answer.held);
+        answer.bytes.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -675,6 +698,7 @@ mod block_read_tests {
                 owner: "b".into(),
                 placement: 0,
                 held_only: false,
+                keep: false,
             }],
         );
         let read = || PeerRead {

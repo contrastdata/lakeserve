@@ -127,7 +127,7 @@ pub(crate) fn reads_peers<'a>(
 /// have none: no cache shares them.
 ///
 /// Of the ranges `except` owns, with `locality`, each that another worker read is given with that
-/// worker, to be asked only for what it holds ([`OwnedRange::held_only`]): the worker that owned
+/// worker, to be asked only for what it holds and kept ([`OwnedRange::keep`]): the worker that owned
 /// it before the workers changed, or one that read it while its owner shed load or ran another
 /// query. A worker reads a range it owns from its own cache; on a miss it takes the blocks such a
 /// worker holds before it asks the store, so that a range that changed owners moves from one
@@ -181,11 +181,31 @@ pub(crate) fn owned_ranges(
                 owner: workers[owner].id.clone(),
                 placement: split.range,
                 held_only,
+                keep: held_only,
             });
         }
         Ok(TreeNodeRecursion::Continue)
     });
     owned
+}
+
+/// The owners of the ranges of a steered stage for one of its tasks: `placed`, those of the ranges
+/// placed on its worker, as they are, and of the rest of the stage's, `stage`, which the worker
+/// reads only of a piece moved to it, owners asked only for what they hold
+/// ([`OwnedRange::held_only`]).
+pub(crate) fn with_movable(mut placed: Vec<OwnedRange>, stage: Vec<OwnedRange>) -> Vec<OwnedRange> {
+    let known: HashSet<(String, String, u64)> = placed
+        .iter()
+        .map(|range| (range.store.clone(), range.location.clone(), range.start))
+        .collect();
+    let movable = stage.into_iter().filter(|range| {
+        !known.contains(&(range.store.clone(), range.location.clone(), range.start))
+    });
+    placed.extend(movable.map(|range| OwnedRange {
+        held_only: true,
+        ..range
+    }));
+    placed
 }
 
 /// The worker other than `owner` first in the range's ranking that read every one of `columns` of
@@ -562,6 +582,42 @@ mod tests {
         // Once the owner read all of it, it holds it itself, whoever else does.
         locality.record(&workers[owner].id, &[read(&["x", "y"])]);
         assert_eq!(held_by(&locality), None);
+    }
+
+    #[test]
+    fn a_steered_task_asks_the_owners_of_ranges_placed_elsewhere_only_for_what_they_hold() {
+        let range = |location: &str, owner: &str, held_only: bool, keep: bool| OwnedRange {
+            store: "s3://bucket".into(),
+            location: location.into(),
+            start: 0,
+            end: 100,
+            owner: owner.into(),
+            placement: 0,
+            held_only,
+            keep,
+        };
+        let placed = vec![
+            range("t/0", "b", false, false),
+            range("t/1", "c", true, true),
+        ];
+        let stage = vec![
+            range("t/0", "b", false, false),
+            range("t/1", "c", true, true),
+            range("t/2", "b", false, false),
+            range("t/3", "c", true, true),
+        ];
+        assert_eq!(
+            with_movable(placed, stage),
+            [
+                // Placed on the task's worker: its owner fetches what it lacks, as before.
+                range("t/0", "b", false, false),
+                range("t/1", "c", true, true),
+                // Moved to it only if the owner falls behind: the owner serves what it holds.
+                range("t/2", "b", true, false),
+                // A range the task's worker owns, held by another, stays one it keeps.
+                range("t/3", "c", true, true),
+            ]
+        );
     }
 
     #[test]
