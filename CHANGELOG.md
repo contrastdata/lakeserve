@@ -67,13 +67,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     seconds, and what it holds after.
     What is free for a new query leaves room for the memory the allocator keeps beside what it
     counts, in the most recent proportion, which falls by half every ten seconds.
-  - The first waiting query starts while only small queries admitted on memory run, or none; a
-    background query does not wait for interactive ones. It also starts once it waited a
+  - The first waiting query starts while only small queries admitted on memory run, those that
+    need at most an eighth of a heavy query's floor, or none; a background query does not wait
+    for interactive ones. It also starts once it waited a
     minute, whatever the memory, but at most one query starts that way every 5 seconds
     (`lakeserve_memory_admission_overdue_starts_total`), so a query whose client stopped reading
-    holds the others back a minute only. A query that needs at most an eighth of a heavy query's
-    floor is small: it starts as soon as it fits, however long others waited. One that needs no
-    more than a light query holds, as a plan that streams its rows, starts at once.
+    holds the others back a minute only. A query that needs no more than a light query holds, as
+    a plan that streams its rows, starts at once.
+  - Queries waiting for memory start smallest first: a query counts as having waited 10 seconds
+    longer for each halving of its need below a heavy query's floor, and an interactive one 10
+    seconds more, at most a minute in all. How long a query waits now grows smoothly with its
+    need. Before, one that needed at most an eighth of the floor started as soon as it fit and
+    any larger one waited for every query ahead of it: beside ClickBench on 8 connections, a
+    query needing 587 MiB took 8.9 s where one needing 559 MiB took 1.3 s.
   - Queries waiting for memory hold no `background_max_running` place, and keep their place in
     the memory queue while they wait for one. A query that runs again alone after running out of
     memory waits only for those that run, granted what its plan needs with the failed run kept.
