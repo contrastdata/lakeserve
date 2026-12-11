@@ -217,6 +217,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a cluster, when a join is copied to filter groups by their keys before aggregation, the
+  copy now reads only the columns it needs for those keys, the join and its filters. The original
+  join still returns all the columns the query asks for.
+
 - On one node, a part that a query computes twice, such as a common table expression that two of
   its subqueries read, is computed once also when one of the copies reads the runtime filter of a
   join above it: that copy reads the rows the other computes, of which the filter only prunes rows
