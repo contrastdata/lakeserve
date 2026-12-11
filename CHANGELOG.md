@@ -217,6 +217,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
+  `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its
+  equalities match it. A comparison keeps the share of the matched pairs that Trino's
+  `ComparisonStatsCalculator` gives it from the two sides' ranges and distinct counts, also of a
+  column moved or scaled by a constant; a condition no estimate can read keeps 0.9 of them, Trino's
+  coefficient for an unknown filter. The planner already filters each side by the parts of an `OR`
+  that read that side alone, so, as PostgreSQL's `consider_new_or_clause` does, the `OR` keeps its
+  own share over what those filters keep, rather than counting them twice. The join reorder and
+  every later rule read the same estimate, so join order, build sides and modes follow it.
+
 - Repeated queries that scan the same table more than once can reuse a join order planned
   with observed row counts. For example, TPC-DS q64 joins two copies of the date table on
   different customer columns. On one node and on a cluster, the planner now uses those join

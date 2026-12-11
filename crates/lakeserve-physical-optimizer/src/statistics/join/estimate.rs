@@ -7,11 +7,16 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::stats::Precision;
 use datafusion::common::{
-    ColumnStatistics, JoinType, NullEquality, Result, ScalarValue, Statistics,
+    ColumnStatistics, JoinSide, JoinType, NullEquality, Result, ScalarValue, Statistics,
 };
+use datafusion::logical_expr::Operator;
 use datafusion::logical_expr::interval_arithmetic::Interval;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+use datafusion::physical_expr::utils::{collect_columns, split_disjunction};
+use datafusion::physical_expr::{PhysicalExpr, split_conjunction};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use lakeserve_common_datafusion::scan::{ColumnGroupStatistics, position};
@@ -22,6 +27,7 @@ use crate::statistics::column_groups::{
 use crate::statistics::domain::{
     ColumnDomain, Origin, base_column, column_domain, column_origins, source_column,
 };
+use crate::statistics::filter::{conjunction_of, join_filter_selectivity};
 use crate::statistics::sample::sampled_values;
 
 /// The fraction of its rows an anti join keeps at least when a key has no domain, as in Trino's
@@ -153,8 +159,205 @@ pub(crate) struct Joined {
     pub columns: Vec<ColumnStatistics>,
 }
 
-/// The estimate of a join of type `join_type` of `left` and `right` on `on`; `None` where a
-/// side's rows are unknown or the join is on no key.
+/// The condition of a join besides its equalities: `predicate`, over `schema`, whose columns are
+/// those of the join's sides that `columns` names, by side and index, of the relations that
+/// `relations` identifies (see [`column_relation`]).
+pub(crate) struct ResidualFilter<'a> {
+    pub predicate: &'a Arc<dyn PhysicalExpr>,
+    pub schema: &'a SchemaRef,
+    pub columns: &'a [(JoinSide, usize)],
+    pub relations: &'a [usize],
+}
+
+/// An identity of the relation that output column `index` of `plan` comes from: the operator
+/// where following the column through those that pass it on (see [`source_column`]) ends, its
+/// scan or the operator that computes it. Columns of a relation end in the same operator above
+/// any joins it is a side of.
+pub(crate) fn column_relation(plan: &Arc<dyn ExecutionPlan>, index: usize) -> usize {
+    let (mut plan, mut index) = (plan, index);
+    while let Some((input, column)) = source_column(plan.as_ref(), index) {
+        (plan, index) = (input, column);
+    }
+    Arc::as_ptr(plan).cast::<()>() as usize
+}
+
+/// The fraction of the pairs of rows of an inner join, of `pairs`, that the conjuncts of
+/// `filter` keep beyond what the relations' own filters keep of them.
+///
+/// The planner pushes to a relation the disjunction of the parts of each term of a disjunctive
+/// condition that read that relation alone, as DataFusion's `extract_or_clauses_for_join` and
+/// PostgreSQL's `extract_restriction_or_clauses` derive them, and the relation's estimate counts
+/// it. As PostgreSQL's `consider_new_or_clause` adjusts the selectivity of the condition it
+/// derives them from, such a condition keeps its selectivity over that of each disjunction a
+/// relation holds of it, at most all pairs.
+fn residual_selectivity(
+    filter: &ResidualFilter<'_>,
+    pairs: &Statistics,
+    join_type: JoinType,
+) -> Result<f64> {
+    let selectivity = |predicate: &Arc<dyn PhysicalExpr>| {
+        join_filter_selectivity(predicate, filter.schema, pairs)
+    };
+    if join_type != JoinType::Inner {
+        return selectivity(filter.predicate);
+    }
+    let relation = |column: &Column| filter.relations.get(column.index()).copied();
+    let mut kept = 1.0;
+    let mut others = vec![];
+    for conjunct in split_conjunction(filter.predicate) {
+        let terms = split_disjunction(conjunct);
+        if terms.len() < 2 {
+            others.push(Arc::clone(conjunct));
+            continue;
+        }
+        let mut relations = vec![];
+        for column in collect_columns(conjunct) {
+            if let Some(relation) = relation(&column)
+                && !relations.contains(&relation)
+            {
+                relations.push(relation);
+            }
+        }
+        let mut conjunct_kept = selectivity(conjunct)?;
+        for relation_id in relations {
+            let of_relation = |term: &&Arc<dyn PhysicalExpr>| {
+                let parts = split_conjunction(term)
+                    .into_iter()
+                    .filter(|part| {
+                        collect_columns(part)
+                            .iter()
+                            .all(|column| relation(column) == Some(relation_id))
+                    })
+                    .cloned()
+                    .collect();
+                conjunction_of(parts)
+            };
+            let Some(held) = terms.iter().map(of_relation).collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            let held = held
+                .into_iter()
+                .reduce(|a, b| Arc::new(BinaryExpr::new(a, Operator::Or, b)) as _);
+            let Some(held) = held else {
+                continue;
+            };
+            let held_kept = selectivity(&held)?;
+            if held_kept > 0.0 {
+                conjunct_kept /= held_kept;
+            }
+        }
+        kept *= conjunct_kept.min(1.0);
+    }
+    if let Some(others) = conjunction_of(others) {
+        kept *= selectivity(&others)?;
+    }
+    Ok(kept)
+}
+
+/// The rows of a join of type `join_type` of `left` and `right` on `on` and `filter`, and the
+/// statistics of the columns of both sides (of the outer side for a semi or anti join) in them;
+/// `None` where a side's rows are unknown or the join is on no key.
+///
+/// The filter keeps the fraction of the pairs of rows that the equalities match that a filter of
+/// those pairs keeps, as Trino's join estimate applies the `FilterStatsCalculator` to a join's
+/// filter and PostgreSQL multiplies a join's other clauses into its selectivity: of the rows of an
+/// inner or semi join, of the matched rows of an outer join, and of the rows an anti join drops;
+/// a mark join keeps its rows.
+pub(crate) fn join_statistics(
+    join_type: JoinType,
+    null_equality: NullEquality,
+    left: &Statistics,
+    right: &Statistics,
+    on: &[(SideKey<'_>, SideKey<'_>)],
+    filter: Option<&ResidualFilter<'_>>,
+) -> Option<Joined> {
+    let joined = equi_join_statistics(join_type, null_equality, left, right, on)?;
+    let Some(filter) = filter else {
+        return Some(joined);
+    };
+    let Joined {
+        rows,
+        expected,
+        columns,
+    } = joined;
+    let (matched_rows, matched_expected, matched) = match join_type {
+        JoinType::Inner => (rows, expected, columns.clone()),
+        _ => {
+            let inner = equi_join_statistics(JoinType::Inner, null_equality, left, right, on)?;
+            (inner.rows, inner.expected, inner.columns)
+        }
+    };
+    let width = left.column_statistics.len();
+    let pairs = Statistics {
+        num_rows: Precision::Inexact(matched_rows),
+        total_byte_size: Precision::Absent,
+        column_statistics: filter
+            .columns
+            .iter()
+            .map(|&(side, index)| {
+                match side {
+                    JoinSide::Left => matched.get(index),
+                    JoinSide::Right => matched.get(width + index),
+                    JoinSide::None => None,
+                }
+                .cloned()
+                .unwrap_or_else(ColumnStatistics::new_unknown)
+            })
+            .collect(),
+    };
+    // An estimate that fails leaves the join as its equalities match it.
+    let Ok(kept) = residual_selectivity(filter, &pairs, join_type) else {
+        return Some(Joined {
+            rows,
+            expected,
+            columns,
+        });
+    };
+    let kept = kept.clamp(0.0, 1.0);
+    let side_rows = |side: &Statistics| side.num_rows.get_value().map_or(0.0, |&r| r as f64);
+    let (left_rows, right_rows) = (side_rows(left), side_rows(right));
+    // The filter keeps of the rows the equalities count, and of the rows they expect, alike.
+    let filtered = |rows: f64, pairs: f64| {
+        let pairs_kept = pairs * kept;
+        match join_type {
+            JoinType::Left => pairs_kept.max(left_rows),
+            JoinType::Right => pairs_kept.max(right_rows),
+            JoinType::Full => pairs_kept.max(left_rows) + pairs_kept.max(right_rows) - pairs_kept,
+            JoinType::LeftAnti => rows + (left_rows - rows).max(0.0) * (1.0 - kept),
+            JoinType::RightAnti => rows + (right_rows - rows).max(0.0) * (1.0 - kept),
+            JoinType::Inner => pairs_kept,
+            JoinType::LeftSemi | JoinType::RightSemi => rows * kept,
+            // A mark join keeps every row of its side.
+            JoinType::LeftMark | JoinType::RightMark => rows,
+        }
+    };
+    let expected = filtered(expected, matched_expected);
+    let filtered = filtered(rows as f64, matched_rows as f64);
+    // A join that keeps rows keeps at least one, as `inner_join_rows` does.
+    let filtered = if rows == 0 && filtered < 0.5 {
+        0
+    } else {
+        (filtered.round() as usize).max(1)
+    };
+    // An anti join keeps rows of its side that its equalities drop.
+    let statistics = match join_type {
+        JoinType::LeftAnti => left.clone(),
+        JoinType::RightAnti => right.clone(),
+        _ => Statistics {
+            num_rows: Precision::Inexact(rows),
+            total_byte_size: Precision::Absent,
+            column_statistics: columns,
+        },
+    };
+    Some(Joined {
+        rows: filtered,
+        expected,
+        columns: scale_columns(&statistics, filtered, false).collect(),
+    })
+}
+
+/// The rows and column statistics of a join of type `join_type` of `left` and `right` on the
+/// equalities `on` alone (see [`join_statistics`]).
 ///
 /// An inner join of `l` and `r` rows keeps `l * r / d` rows, where `d` is the largest domain of
 /// the joined keys, as in PostgreSQL's `eqjoinsel_inner` and DuckDB's join order optimizer. A
@@ -163,7 +366,7 @@ pub(crate) struct Joined {
 /// DataFusion's own estimate does, and then an anti join keeps at least
 /// [`MIN_ANTI_JOIN_SELECTIVITY`] of its rows. A key whose values lie in part of its table's
 /// range joins as [`range_domain`] estimates it.
-pub(crate) fn join_statistics(
+fn equi_join_statistics(
     join_type: JoinType,
     null_equality: NullEquality,
     left: &Statistics,

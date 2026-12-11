@@ -3,7 +3,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::common::{
-    ColumnStatistics, JoinType, NullEquality, Result, ScalarValue, Statistics,
+    ColumnStatistics, JoinSide, JoinType, NullEquality, Result, ScalarValue, Statistics,
 };
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
@@ -15,6 +15,7 @@ use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::test::exec::StatisticsExec;
@@ -426,4 +427,147 @@ fn group_by_first(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan
         input,
         schema,
     )?))
+}
+
+/// A join of `left` and `right` on their columns 0, keeping the pairs whose column 1 of `left`
+/// compares by `op` with column 1 of `right` plus `offset`.
+fn filtered_join(
+    left: Arc<dyn ExecutionPlan>,
+    right: Arc<dyn ExecutionPlan>,
+    op: Operator,
+    offset: i64,
+    join_type: JoinType,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let filter = |left: PhysicalExprRef, right: PhysicalExprRef| -> PhysicalExprRef {
+        Arc::new(BinaryExpr::new(
+            left,
+            op,
+            Arc::new(BinaryExpr::new(right, Operator::Plus, lit(offset))),
+        ))
+    };
+    join_on_filter(left, right, filter, join_type)
+}
+
+/// A join of `left` and `right` on their columns 0, keeping the pairs that `filter` of column 1
+/// of `left` and column 1 of `right` keeps.
+fn join_on_filter(
+    left: Arc<dyn ExecutionPlan>,
+    right: Arc<dyn ExecutionPlan>,
+    filter: impl Fn(PhysicalExprRef, PhysicalExprRef) -> PhysicalExprRef,
+    join_type: JoinType,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = Arc::new(Schema::new(vec![
+        left.schema().field(1).clone(),
+        right.schema().field(1).clone(),
+    ]));
+    let expression = filter(
+        Arc::new(Column::new(schema.field(0).name(), 0)),
+        Arc::new(Column::new(schema.field(1).name(), 1)),
+    );
+    let filter = JoinFilter::new(
+        expression,
+        vec![
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Left,
+            },
+            ColumnIndex {
+                index: 1,
+                side: JoinSide::Right,
+            },
+        ],
+        schema,
+    );
+    let on = vec![(column(&left, 0), column(&right, 0))];
+    Ok(Arc::new(HashJoinExec::try_new(
+        left,
+        right,
+        on,
+        Some(filter),
+        &join_type,
+        None,
+        PartitionMode::Partitioned,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?))
+}
+
+#[test]
+fn join_filters_keep_the_pairs_they_estimate() -> Result<()> {
+    // 1000 items of 10 categories priced from 1 to 100, and one average price per category.
+    let item = || table("i", 1000, &[10, 100]);
+    let average = || table("a", 10, &[10, 100]);
+    let rows = |op: Operator, offset: i64, join_type: JoinType| -> Result<Option<usize>> {
+        estimated_rows(&filtered_join(item(), average(), op, offset, join_type)?)
+    };
+    // No price exceeds an average by 200: the join keeps no pair but at least a row.
+    assert_eq!(rows(Operator::Gt, 200, JoinType::Inner)?, Some(1));
+    assert_eq!(rows(Operator::Lt, 200, JoinType::Inner)?, Some(1000));
+    assert_eq!(rows(Operator::Gt, 200, JoinType::LeftSemi)?, Some(1));
+    // An outer join keeps the items no pair matches, and an anti join keeps them all, or none
+    // when every pair is kept.
+    assert_eq!(rows(Operator::Gt, 200, JoinType::Left)?, Some(1000));
+    assert_eq!(rows(Operator::Gt, 200, JoinType::LeftAnti)?, Some(1000));
+    assert_eq!(rows(Operator::Lt, 200, JoinType::LeftAnti)?, Some(0));
+    assert_eq!(rows(Operator::Gt, 200, JoinType::LeftMark)?, Some(1000));
+    // About half the prices exceed their category's average.
+    let half = rows(Operator::Gt, 0, JoinType::LeftSemi)?.unwrap_or_default();
+    assert!((400..=600).contains(&half), "{half}");
+    Ok(())
+}
+
+#[test]
+fn disjunctions_keep_what_their_relations_have_not_kept_already() -> Result<()> {
+    let equals = |column: PhysicalExprRef, value: i64| -> PhysicalExprRef {
+        Arc::new(BinaryExpr::new(column, Operator::Eq, lit(value)))
+    };
+    let either = |a: PhysicalExprRef, b: PhysicalExprRef| -> PhysicalExprRef {
+        Arc::new(BinaryExpr::new(a, Operator::Or, b))
+    };
+    let both = |a: PhysicalExprRef, b: PhysicalExprRef| -> PhysicalExprRef {
+        Arc::new(BinaryExpr::new(a, Operator::And, b))
+    };
+    // Items and offers of 10 categories and 100 grades, each filtered to grades 1 and 2, as
+    // the planner derives from the join's condition that pairs them by grade.
+    let filtered = |plan: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+        let grade = column(&plan, 1);
+        let predicate = either(equals(Arc::clone(&grade), 1), equals(grade, 2));
+        Ok(Arc::new(FilterExec::try_new(predicate, plan)?))
+    };
+    let item = filtered(table("i", 100_000, &[10, 100]))?;
+    let offer = filtered(table("o", 10_000, &[10, 100]))?;
+    let left_rows = estimated_rows(&item)?.unwrap_or_default();
+    let right_rows = estimated_rows(&offer)?.unwrap_or_default();
+    let pairs = left_rows * right_rows / 10;
+    let filter = |i: PhysicalExprRef, o: PhysicalExprRef| {
+        either(
+            both(equals(Arc::clone(&i), 1), equals(Arc::clone(&o), 1)),
+            both(equals(i, 2), equals(o, 2)),
+        )
+    };
+    let inner = join_on_filter(item, offer, filter, JoinType::Inner)?;
+    // Of the pairs of the grades both sides kept, about half have equal grades.
+    let rows = estimated_rows(&inner)?.unwrap_or_default();
+    assert!(
+        pairs * 2 / 5 <= rows && rows <= pairs * 3 / 5,
+        "{rows} of {pairs}"
+    );
+    Ok(())
+}
+
+#[test]
+fn join_filters_that_cannot_be_estimated_keep_most_pairs() -> Result<()> {
+    let item = table("i", 1000, &[10, 100]);
+    let average = table("a", 10, &[10, 100]);
+    // A comparison of a value that no estimate can take, such as a function of a column.
+    let filter = |i: PhysicalExprRef, a: PhysicalExprRef| -> PhysicalExprRef {
+        Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(i, Operator::Modulo, lit(7i64))),
+            Operator::Gt,
+            Arc::new(BinaryExpr::new(a, Operator::Modulo, lit(7i64))),
+        ))
+    };
+    let plan = join_on_filter(item, average, filter, JoinType::Inner)?;
+    assert_eq!(estimated_rows(&plan)?, Some(900));
+    Ok(())
 }

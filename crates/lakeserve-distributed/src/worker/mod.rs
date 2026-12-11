@@ -541,17 +541,18 @@ mod block_read_tests {
                 held_only: false,
             }],
         );
-        let read = |e_tag: &str, range: std::ops::Range<u64>| PeerRead {
+        let read = |e_tag: Option<&str>, range: std::ops::Range<u64>| PeerRead {
             scope: Arc::from("memory://bucket"),
             location: path.clone(),
             size: meta.size,
-            e_tag: e_tag.into(),
+            e_tag: e_tag.map(str::to_owned),
             range,
         };
-        let e_tag = meta.e_tag.clone().unwrap();
+        let e_tag = meta.e_tag.as_deref();
+        assert!(e_tag.is_some());
         let range = (1 << 20) + 3..(4 << 20) + 9;
         let answer = blocks
-            .read(read(&e_tag, range.clone()))
+            .read(read(e_tag, range.clone()))
             .unwrap()
             .await
             .unwrap();
@@ -565,16 +566,24 @@ mod block_read_tests {
             (1, range.end - range.start)
         );
         let again = blocks
-            .read(read(&e_tag, range.clone()))
+            .read(read(e_tag, range.clone()))
             .unwrap()
             .await
             .unwrap();
         assert!(again.held);
         assert_eq!(again.bytes.await.unwrap(), bytes);
+        // A reader that knows only the planned size can use the same cached bytes.
+        let planned = blocks.read(read(None, range)).unwrap().await.unwrap();
+        assert!(planned.held);
+        assert_eq!(planned.bytes.await.unwrap(), bytes);
         // Another version of the object is refused, and the owner left alone for a while.
-        let refused = blocks.read(read("other", 0..10)).unwrap().await.unwrap();
+        let refused = blocks
+            .read(read(Some("other"), 0..10))
+            .unwrap()
+            .await
+            .unwrap();
         assert!(refused.bytes.await.is_err());
-        assert!(blocks.read(read(&e_tag, 0..10)).is_none());
+        assert!(blocks.read(read(e_tag, 0..10)).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -616,7 +625,7 @@ mod block_read_tests {
             scope: Arc::from("memory://bucket"),
             location: path.clone(),
             size: meta.size,
-            e_tag: meta.e_tag.clone().unwrap(),
+            e_tag: meta.e_tag.clone(),
             range: range.clone(),
         };
         // The owner holds none of it: it declines rather than fetch it, and is asked again.
@@ -667,7 +676,7 @@ mod block_read_tests {
             scope: Arc::from("memory://bucket"),
             location: path.clone(),
             size: meta.size,
-            e_tag: meta.e_tag.clone().unwrap(),
+            e_tag: meta.e_tag.clone(),
             range: 0..(2 << 20),
         };
         let failed = blocks.read(read()).unwrap().await;
