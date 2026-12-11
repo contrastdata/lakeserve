@@ -20,7 +20,7 @@ use crate::join_reorder::graph::{QueryGraph, RelationNode, StableColumn};
 use crate::join_reorder::join_set::JoinSet;
 use crate::statistics::column_groups::relation_group_domain;
 use crate::statistics::{
-    KeyLineage, SideKey, cross_statistics, join_statistics, scaled_statistics,
+    Joined, KeyLineage, SideKey, cross_statistics, join_statistics, scaled_statistics,
 };
 
 /// A column of a relation of a graph: the relation's id and the column's index in it.
@@ -35,6 +35,13 @@ pub struct SetStatistics {
     statistics: Statistics,
     /// The lineage of each key column.
     lineage: Vec<KeyLineage>,
+    /// The rows the set is expected to hold, of which the rows of `statistics` are the count:
+    /// neither rounded nor clamped to one (see [`Joined::expected`]). The count is what every
+    /// rule after the reorder reads, and the reorder reports; the expectation, which joins
+    /// carry from set to set, is what the reorder costs plans by. A count clamped to one row
+    /// and joined again would make each set above a very selective join several times larger
+    /// than expected, the more so the earlier the join, and the reorder would put it last.
+    expected: f64,
 }
 
 impl SetStatistics {
@@ -48,6 +55,7 @@ impl SetStatistics {
                 column_statistics: vec![],
             },
             lineage: vec![],
+            expected: expected(rows),
         }
     }
 
@@ -58,11 +66,36 @@ impl SetStatistics {
             .map_or(0.0, |&rows| rows as f64)
     }
 
+    /// The rows the set is expected to hold (see [`SetStatistics::expected`]).
+    pub fn expected(&self) -> f64 {
+        self.expected
+    }
+
+    /// The expected rows as a fraction of the counted ones: below one where the count was clamped
+    /// up to a row, about one otherwise.
+    fn fraction(&self) -> f64 {
+        let rows = self.rows();
+        if rows > 0.0 {
+            self.expected / rows
+        } else {
+            1.0
+        }
+    }
+
+    /// These statistics, expecting `expected` rows of the ones they count.
+    pub fn expecting(self, expected: f64) -> Self {
+        Self {
+            expected: self::expected(expected),
+            ..self
+        }
+    }
+
     /// These statistics of `rows` rows, as an operator that keeps `rows` of them has them: what
     /// the history observed of a set, or its corrected estimate.
     pub fn with_rows(&self, rows: f64) -> Self {
         Self {
             statistics: scaled_statistics(&self.statistics, count(rows)),
+            expected: expected(rows),
             ..self.clone()
         }
     }
@@ -88,6 +121,15 @@ impl SetStatistics {
             index,
             lineage: index.map_or(unknown, |index| &self.lineage[index]),
         }
+    }
+}
+
+/// `rows` estimated rows as an expectation: none where they are not a number of rows.
+fn expected(rows: f64) -> f64 {
+    if rows.is_finite() && rows > 0.0 {
+        rows
+    } else {
+        0.0
     }
 }
 
@@ -180,14 +222,37 @@ impl CardinalityEstimator {
             .iter()
             .map(|&(l, r)| (left.side(l, &unknown), right.side(r, &unknown)))
             .collect::<Vec<_>>();
-        let (rows, column_statistics) = join_statistics(
+        let Joined {
+            rows,
+            expected,
+            columns: column_statistics,
+        } = join_statistics(
             join_type,
             null_equality,
             &left.statistics,
             &right.statistics,
             &keys,
         )
-        .unwrap_or_else(|| cross_statistics(join_type, &left.statistics, &right.statistics));
+        .unwrap_or_else(|| {
+            let (rows, columns) = cross_statistics(join_type, &left.statistics, &right.statistics);
+            Joined {
+                rows,
+                expected: rows as f64,
+                columns,
+            }
+        });
+        // The join's rows are as many in proportion as each side's that they grow with: an inner
+        // join's with both sides', a semi join's with both the side it keeps and the matches of
+        // the other, an outer or anti join's with the side it keeps.
+        let (left_fraction, right_fraction) = match join_type {
+            JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi => {
+                (left.fraction(), right.fraction())
+            }
+            JoinType::Left | JoinType::LeftAnti | JoinType::LeftMark => (left.fraction(), 1.0),
+            JoinType::Right | JoinType::RightAnti | JoinType::RightMark => (1.0, right.fraction()),
+            JoinType::Full => (1.0, 1.0),
+        };
+        let expected = expected * left_fraction * right_fraction;
         let keeps_left = !matches!(
             join_type,
             JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
@@ -221,6 +286,7 @@ impl CardinalityEstimator {
                 column_statistics,
             },
             lineage,
+            expected,
         }
     }
 
@@ -398,6 +464,7 @@ fn leaf_statistics(relation: &RelationNode, columns: &[usize]) -> SetStatistics 
     };
     let rows = rows.unwrap_or_else(|| count(relation.initial_cardinality));
     SetStatistics {
+        expected: rows as f64,
         columns: columns
             .iter()
             .map(|&index| (relation.relation_id, index))
@@ -627,6 +694,62 @@ mod tests {
         )?)?;
         assert_eq!(abc.rows(), session);
         assert_eq!(estimator.estimate(set(&[0, 1, 2])).rows(), session);
+        Ok(())
+    }
+
+    #[test]
+    fn joins_above_a_join_expected_below_a_row_keep_its_fraction() -> Result<()> {
+        // Ten rows of a and ten of b, each of ten thousand values of their key: they are expected
+        // to match a hundredth of a row. The session counts one row, as it does again for each
+        // join above, while the rows the joins are expected to hold stay a hundredth of what they
+        // count, whichever order they join in.
+        let a = equals_one(table("a", 10_000, &[10_000, 1000]), 1)?;
+        let b = equals_one(table("b", 10_000, &[10_000, 1000]), 1)?;
+        let c = table("c", 1_000_000, &[10_000]);
+        let estimator = CardinalityEstimator::new(graph(
+            &[Arc::clone(&a), Arc::clone(&b), Arc::clone(&c)],
+            &[
+                (0, 1, &[(0, 0)], JoinType::Inner),
+                (1, 2, &[(0, 0)], JoinType::Inner),
+            ],
+        )?);
+        let ab = estimator.join(
+            (set(&[0]), &estimator.leaf(0)),
+            (set(&[1]), &estimator.leaf(1)),
+            &[0],
+        );
+        let session = rows(&hash_join(
+            Arc::clone(&a),
+            Arc::clone(&b),
+            &[(0, 0)],
+            JoinType::Inner,
+        )?)?;
+        assert_eq!((ab.rows(), session), (1.0, 1.0));
+        assert!((ab.expected() - 0.01).abs() < 1e-9, "{}", ab.expected());
+
+        let abc = estimator.join((set(&[0, 1]), &ab), (set(&[2]), &estimator.leaf(2)), &[1]);
+        let session = rows(&hash_join(
+            hash_join(a, b, &[(0, 0)], JoinType::Inner)?,
+            c,
+            &[(2, 0)],
+            JoinType::Inner,
+        )?)?;
+        assert_eq!(abc.rows(), session);
+        assert!((abc.expected() - abc.rows() * 0.01).abs() < 1e-9);
+
+        // Joined b and c first, the three are expected to hold as many rows.
+        let bc = estimator.join(
+            (set(&[1]), &estimator.leaf(1)),
+            (set(&[2]), &estimator.leaf(2)),
+            &[1],
+        );
+        let bca = estimator.join((set(&[0]), &estimator.leaf(0)), (set(&[1, 2]), &bc), &[0]);
+        assert!(
+            (bca.expected() - abc.expected()).abs() <= 0.01 * abc.expected(),
+            "{} {}",
+            bca.expected(),
+            abc.expected()
+        );
         Ok(())
     }
 

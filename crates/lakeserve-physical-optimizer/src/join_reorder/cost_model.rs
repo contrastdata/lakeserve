@@ -44,7 +44,17 @@ impl CostModel {
 
     /// The cost of joining `build` and `probe` in `mode` into `cardinality` rows, and its streams
     /// (see [`DPPlan::streams`]), where the build's dynamic filter keeps `filter`'s fraction of
-    /// the rows of a relation of the probe side.
+    /// the rows of a relation of the probe side. The rows of the plans are those they are
+    /// expected to hold (see [`DPPlan::expected`]).
+    ///
+    /// A collected join that `skips_probe` reads no row of its probe side when its build side has
+    /// none, and so runs none of the probe side's joins or scans: everything the probe side
+    /// costs is spent only if the build has a row. A build expected to hold `b < 1` rows has one
+    /// with probability at most `b` (Markov's inequality), and the probe side is costed at that
+    /// share; a build expected to hold a row or more is taken to have one. So a plan that builds
+    /// first what very selective joins keep of small tables, expected to be a fraction of a row,
+    /// is cheaper by the large probe side it likely skips, while the bound discounts no probe
+    /// side more than the expected rows of its build require.
     ///
     /// The filter runs in that relation's scan, before the probe side's joins and exchanges: the
     /// probe side's intermediate results that stream its rows, and the rows the join probes and
@@ -57,7 +67,9 @@ impl CostModel {
         cardinality: f64,
         filter: Option<ProbeFilter>,
         mode: PartitionMode,
+        skips_probe: bool,
     ) -> (f64, Vec<Stream>) {
+        let (build_rows, probe_rows) = (build.expected(), probe.expected());
         let kept = filter.map_or(1.0, |filter| filter.kept.clamp(0.0, 1.0));
         let filtered = filter.map_or(0.0, |filter| probe.share(filter.relation));
         let probe_cost = (probe.cost - filtered * (1.0 - kept)).max(0.0);
@@ -67,8 +79,8 @@ impl CostModel {
         // their selectivity (Hellerstein and Stonebraker, "Predicate migration", SIGMOD 1993).
         let lookups = filter.map_or(0.0, |filter| filter.rows * self.filter_lookup_weight);
         let output = self.size(cardinality, build.width + probe.width) * self.output_weight;
-        let build_size = self.size(build.cardinality, build.width);
-        let probe_size = self.size(probe.cardinality * kept, probe.width);
+        let build_size = self.size(build_rows, build.width);
+        let probe_size = self.size(probe_rows * kept, probe.width);
         // A join that collects its build moves only that side; a partitioned join moves both
         // inputs, as Trino's join reorder counts the network cost of a join.
         let build_terms = build_size * (self.build_side_weight + self.network_weight);
@@ -79,7 +91,15 @@ impl CostModel {
                 } else {
                     self.network_weight
                 });
-        let cost = build.cost + probe_cost + output + build_terms + probe_terms + lookups;
+        // The probe side's part, which a collected join spends only if its build has a row. A
+        // partitioned join's probe side is read by an exchange that runs whatever the builds.
+        let runs_probe = if skips_probe && mode == PartitionMode::CollectLeft {
+            build_rows.min(1.0)
+        } else {
+            1.0
+        };
+        let probe_part = (probe_cost + output + probe_terms + lookups) * runs_probe;
+        let cost = build.cost + build_terms + probe_part;
         // The shares of a probe side come from the intermediate results along its probe path, and
         // a relation's share counts those after the relation joined it: of two relations of the
         // probe side, the share of the one joined later is part of the other's. The filtered rows
@@ -95,7 +115,8 @@ impl CostModel {
             let filtered_here = filter.is_some_and(|filter| filter.relation == relation);
             Stream {
                 relation,
-                share: share - share.min(filtered) * (1.0 - kept) + probe_terms + output,
+                share: (share - share.min(filtered) * (1.0 - kept) + probe_terms + output)
+                    * runs_probe,
                 kept: probe.kept(relation) * if filtered_here { kept } else { 1.0 },
             }
         });
@@ -130,7 +151,8 @@ mod tests {
 
     impl CostModel {
         fn compute_cost(&self, build: &DPPlan, probe: &DPPlan, cardinality: f64) -> f64 {
-            self.join(build, probe, cardinality, None, COLLECTED).0
+            self.join(build, probe, cardinality, None, COLLECTED, false)
+                .0
         }
     }
 
@@ -193,7 +215,7 @@ mod tests {
 
         // Sales joined with their items: the items probe every sale, and the sales stream
         // through the join.
-        let (cost, streams) = model.join(&items, &sales, 1_000_000.0, None, COLLECTED);
+        let (cost, streams) = model.join(&items, &sales, 1_000_000.0, None, COLLECTED, false);
         let sold = DPPlan::new_join(items.join_set, sales.join_set, vec![0], cost, 1_000_000.0)
             .with_width(2.0)
             .with_streams(streams);
@@ -202,9 +224,11 @@ mod tests {
 
         // A tenth of the sales on the dates of the build: the join of the dates probes a tenth of
         // them, and the join of the items below takes a tenth of what it spent on them.
-        let unfiltered = model.join(&dates, &sold, 100_000.0, None, COLLECTED).0;
+        let unfiltered = model
+            .join(&dates, &sold, 100_000.0, None, COLLECTED, false)
+            .0;
         let filtered = model
-            .join(&dates, &sold, 100_000.0, filter(1, 0.1), COLLECTED)
+            .join(&dates, &sold, 100_000.0, filter(1, 0.1), COLLECTED, false)
             .0;
         let probed = 1_000_000.0 * 0.9 * (0.7 + 0.3 * 2.0) * 0.1;
         assert!((unfiltered - filtered - sold.share(1) * 0.9 - probed).abs() < 1e-6);
@@ -212,13 +236,14 @@ mod tests {
         // On a relation of the build side of the join below, it saves the join's probe only:
         // that build is costed at its estimate.
         let filtered = model
-            .join(&dates, &sold, 100_000.0, filter(2, 0.1), COLLECTED)
+            .join(&dates, &sold, 100_000.0, filter(2, 0.1), COLLECTED, false)
             .0;
         assert!((unfiltered - filtered - probed).abs() < 1e-6);
 
         // The dates keep a tenth of the sales and the items below them a tenth of that: the items
         // take a tenth of what the sales still cost, not of what building the items cost.
-        let (cost, streams) = model.join(&dates, &sold, 100_000.0, filter(1, 0.1), COLLECTED);
+        let (cost, streams) =
+            model.join(&dates, &sold, 100_000.0, filter(1, 0.1), COLLECTED, false);
         let dated = DPPlan::new_join(dates.join_set, sold.join_set, vec![1], cost, 100_000.0)
             .with_width(3.0)
             .with_streams(streams);
@@ -246,17 +271,73 @@ mod tests {
                 })
             };
             let rows = 1_000_000.0 * first_kept;
-            let (cost, streams) =
-                model.join(first, &sales, rows, filter(&sales, first_kept), COLLECTED);
+            let (cost, streams) = model.join(
+                first,
+                &sales,
+                rows,
+                filter(&sales, first_kept),
+                COLLECTED,
+                false,
+            );
             let below = DPPlan::new_join(first.join_set, sales.join_set, vec![0], cost, rows)
                 .with_width(2.0)
                 .with_streams(streams);
             let rows = rows * second_kept;
             model
-                .join(second, &below, rows, filter(&below, second_kept), COLLECTED)
+                .join(
+                    second,
+                    &below,
+                    rows,
+                    filter(&below, second_kept),
+                    COLLECTED,
+                    false,
+                )
                 .0
         };
         assert!(cost(&dates, 0.01, &stores, 0.5) < cost(&stores, 0.5, &dates, 0.01));
+    }
+
+    #[test]
+    fn a_collected_build_expected_below_a_row_discounts_the_probe_side_it_skips() {
+        use std::sync::Arc;
+
+        use crate::join_reorder::cardinality_estimator::SetStatistics;
+
+        let model = CostModel::default();
+        let mut probe = DPPlan::new_leaf(0, 1_000_000.0).unwrap();
+        probe.cost = 5_000_000.0;
+        // A build counted as one row, as estimates are, and expected to hold `expected`.
+        let build = |expected: f64| {
+            DPPlan::new_leaf(1, 1.0)
+                .unwrap()
+                .with_statistics(Arc::new(SetStatistics::of_rows(1.0).expecting(expected)))
+        };
+        let cost =
+            |build: &DPPlan, mode, skips| model.join(build, &probe, 10.0, None, mode, skips).0;
+
+        // A build expected to hold a tenth of a row has one at most a tenth of the time: all the
+        // probe side costs, beyond what building costs, counts a tenth.
+        let tenth = build(0.1);
+        let building =
+            model.size(0.1, tenth.width) * (model.build_side_weight + model.network_weight);
+        let read = cost(&tenth, COLLECTED, false) - building;
+        assert!(read > probe.cost);
+        assert!((cost(&tenth, COLLECTED, true) - (building + read * 0.1)).abs() < 1e-6);
+
+        // A partitioned join's exchange reads its probe side whatever the build holds, and a build
+        // expected to hold a row is taken to have one.
+        let partitioned = PartitionMode::Partitioned;
+        assert_eq!(
+            cost(&tenth, partitioned, true),
+            cost(&tenth, partitioned, false)
+        );
+        let one = build(1.0);
+        assert_eq!(cost(&one, COLLECTED, true), cost(&one, COLLECTED, false));
+
+        // The probe side's streams carry the same share.
+        let streams = |skips| model.join(&tenth, &probe, 10.0, None, COLLECTED, skips).1;
+        let (skipped, read) = (streams(true), streams(false));
+        assert!((skipped[0].share - read[0].share * 0.1).abs() < 1e-6);
     }
 
     #[test]
@@ -266,7 +347,7 @@ mod tests {
         let build = DPPlan::new_leaf(1, 1000.0).unwrap();
 
         // output 1.3 * 1,000,000 + build + probe 0.1 * 1,000,000 + moved
-        let cost = |mode| model.join(&build, &probe, 1_000_000.0, None, mode).0;
+        let cost = |mode| model.join(&build, &probe, 1_000_000.0, None, mode, false).0;
         assert_eq!(
             cost(PartitionMode::CollectLeft),
             1_300_000.0 + 1000.0 + 100_000.0 + 1000.0
