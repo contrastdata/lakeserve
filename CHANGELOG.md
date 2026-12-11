@@ -85,6 +85,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A `GROUP BY` over several columns could give a group another group's aggregates, or lose
+  groups when its memory ran short, where two different keys have the same hash, as
+  `(a, 1, NULL)` and `(a, NULL, 1)` do.
 - `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
@@ -193,6 +196,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A `GROUP BY` of fixed-width keys, such as integers, dates and timestamps, whose aggregates are
+  `count`, `sum`, `avg`, `min` or `max` of numbers runs as one operator in place of its partial
+  aggregation, exchange and final aggregation. Each partition begins in the partial aggregation and
+  stays there while that reduces its rows; past that it aggregates in a table that stays in a core's
+  cache and passes its other rows on as they are, and each output partition builds its table once.
+  It hands over to the final aggregation, which spills, when the query's memory runs out. Plans and
+  `EXPLAIN` do not change; `EXPLAIN ANALYZE` shows its `fused_*` metrics on the final aggregation.
+  On a 16-core c6a.4xlarge, ClickBench's hot run took 6% less time in total (Q33 1.15 s instead of
+  1.96 s, Q16 0.22 s instead of 0.34 s), its 10-connection test ran 8% more queries a second, and
+  the memory those queries take at their peak fell (Q33 3.3 GB instead of 10.7 GB); TPC-H and TPC-DS
+  at SF10, on one node and on two workers, did not change. Keys with a string are not fused. Turn it
+  off with `datafusion.execution.fused_aggregation = false`.
 - A scan that reads its files as they are listed, as the only scan of a read-only query does
   while its table's manifests are not cached yet, is given as many streams again where a scan
   planned from its files would be read in more partitions. The added streams join while it runs,
