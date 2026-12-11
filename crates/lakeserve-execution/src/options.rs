@@ -189,6 +189,16 @@ config_namespace! {
         pub dynamic_scans_cold_percent: u64, default = 200
         /// What a stream is taken to read per second, in bytes, until it measures what it does.
         pub dynamic_scans_prior_rate: u64, default = 128 << 20
+        /// Whether a worker runs a partitioned hash join whose output comes from its probe side
+        /// with outputs that help each other: each probes its own partition's table with its own
+        /// partition's probe rows, and while it waits for more of them, probes other partitions'
+        /// tables with the probe rows those have already waiting, of partitions that handed out
+        /// enough batches to be worth it. A partition that a hot key or a few colliding keys make
+        /// larger than the others is then probed by every core that waits for rows of its own,
+        /// while each partition still builds its own table. Not for joins that read a scan of
+        /// their stage, whose output partitioning or order a node above relies on, that are
+        /// null-aware or have a limit.
+        pub steal_partitioned_joins: bool, default = true
         /// How far over its share of a stage's split bytes a worker may be given the ranges that
         /// it caches before ranges go to the next worker of their ranking, at least 1. Higher
         /// keeps more ranges with the worker that caches them; lower balances the workers more

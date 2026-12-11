@@ -76,7 +76,7 @@ it derived from `memory`, `block_cache`, `admission` and `mesh` at startup, in l
 | `runtime.temporary_files.max_size` | `auto` | Most bytes all spill files take; `0` disables spilling, so a query that needs to spill fails. `auto` is 90% of the free space plus the block cache's usage on that disk (at most 64 GiB in the OS temporary directory), recomputed every 5 s. | Stable |
 | `runtime.temporary_files.compression` | `lz4_frame` | Codec of spill files (Arrow IPC): `uncompressed`, `lz4_frame` or `zstd`. Workers take the coordinator's value. | Stable |
 | `runtime.read_http_urls` | `false`; `true` for `lakeserve local` and a `lakeserve start` on loopback addresses | Read files at `http://` and `https://` URLs of web servers ([HTTP and HTTPS URLs](sql-data-sources.md#http-and-https-urls)). It lets any client make the server request any URL it reaches, including private addresses and cloud metadata endpoints. | Experimental |
-| `runtime.latency_slice_us` | `100` | Time slice, in microseconds, that the worker threads of the mesh's, the I/O and the peer-serving runtimes ask the Linux scheduler for (their blocking threads keep the kernel's). Under EEVDF (Linux 6.12 and later) a thread waking with a shorter slice preempts a query thread at once instead of waiting up to that thread's slice (about 3 ms) or the next tick, which shortens reads from peers' caches. `0` keeps the kernel's default. | Experimental |
+| `runtime.latency_slice_us` | `100` | Time slice, in microseconds, that the worker threads of the mesh's, the I/O and the peer-serving runtimes ask the Linux scheduler for (their blocking threads keep the kernel's). Under EEVDF (Linux 6.12 and later) a thread waking with a shorter slice preempts a query thread at once instead of waiting up to that thread's slice (about 3 ms) or the next tick, which shortens reads from peers' caches. `0` keeps the kernel's default, which on Linux 6.12 and later makes reads from peers' caches slower on busy nodes; earlier kernels ignore the setting. | Experimental |
 | `runtime.stack_size` | `8388608` (8 MiB) | Stack bytes per runtime thread. Raise it if deeply nested expressions overflow the stack while planning. | Stable |
 
 ## Execution
@@ -204,10 +204,10 @@ Read once at startup.
 
 | Option | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `table_revalidate_secs` | `10` | Soft limit, in seconds, of held table state (see below). In a `glue` catalog, how long a loaded table is used before it is loaded again. | Stable |
-| `table_max_staleness_secs` | `600` | Hard limit, in seconds, of held table state; at least `table_revalidate_secs`. Ignored by `glue` catalogs. | Experimental |
-| `table_max_entries` | `4096` | Tables whose state is held; at least 1. Ignored by `glue` catalogs, which hold 4096. | Stable |
-| `request_timeout_secs` | `10` | Time limit, in seconds, of a table load request. Other `iceberg_rest` reads get 60 s or this value if longer, and commits and DDL get 300 s; all have a 10 s connect timeout. Timed-out lookups and `SHOW` listings fail with a retryable error; a timed-out commit has an unknown outcome. Ignored by `glue` catalogs, which use 60 s. | Stable |
+| `table_revalidate_secs` | `10` | Soft limit, in seconds, of held table state (see below). | Stable |
+| `table_max_staleness_secs` | `600` | Hard limit, in seconds, of held table state; at least `table_revalidate_secs`. | Experimental |
+| `table_max_entries` | `4096` | Tables whose state is held; at least 1. | Stable |
+| `request_timeout_secs` | `10`, `60` in `glue` | Time limit, in seconds, of a table load request; `0` for the default. Other `iceberg_rest` reads get 60 s or this value if longer, and commits and DDL get 300 s; all have a 10 s connect timeout. Timed-out lookups and `SHOW` listings fail with a retryable error; a timed-out commit has an unknown outcome. Other `glue` calls get 60 s. | Stable |
 | `database_cache_type` | `none` | Cache of database listings: `none`, `global` (one per catalog) or `session`. This server's writes invalidate it; other writers' changes appear when entries expire. | Experimental |
 | `database_cache_size` | `0` | Listings kept; `0` for no limit. | Experimental |
 | `database_cache_ttl_secs` | `0` | Seconds a listing is kept; `0` for no expiry. | Experimental |
@@ -218,12 +218,10 @@ Read once at startup.
 | `view_cache_size` | `0` | Listings kept; `0` for no limit. | Experimental |
 | `view_cache_ttl_secs` | `0` | Seconds a listing is kept; `0` for no expiry. | Experimental |
 
-On `glue` entries, `table_max_staleness_secs`, `table_max_entries` and `request_timeout_secs`
-are validated but Not implemented.
-
 ### Table state limits
 
-An `iceberg_rest` or `iceberg_local` catalog holds the state of tables it loads:
+An `iceberg_rest`, `iceberg_local` or `glue` catalog holds the state of tables it loads, all in
+the same way:
 
 - Younger than `table_revalidate_secs`: used without asking the catalog.
 - Older: used at once while a background request revalidates it.

@@ -339,7 +339,19 @@ impl Join {
 /// whose producers wait `wait_ms` for a partitioned join's filter of at most `max_rows` build
 /// rows (the default if `None`), with summaries or not.
 fn partitioned_session(wait_ms: u64, max_rows: Option<usize>) -> SessionContext {
+    partitioned_session_with(wait_ms, max_rows, &[])
+}
+
+/// [`partitioned_session`], with the session options `more`.
+fn partitioned_session_with(
+    wait_ms: u64,
+    max_rows: Option<usize>,
+    more: &[(&str, &str)],
+) -> SessionContext {
     let mut options = default_session_options();
+    for (option, value) in more {
+        options.set(option, value).unwrap();
+    }
     let mut set = |option: &str, value: &str| options.set(option, value).unwrap();
     set("lakeserve.distributed.single_worker_threshold", "0");
     // No build side is collected, by DataFusion's thresholds or by the cluster's pricing.
@@ -583,4 +595,73 @@ async fn producers_of_a_partitioned_join_that_keeps_every_probe_row_scan_every_r
         probe_rows_scanned(clustered.as_ref(), &ctx, Join::OneKeyRight, tables).await;
     assert!(ran_partitioned(&stages), "{stages}");
     assert_eq!(scanned, PROBE_ROWS, "{stages}");
+}
+
+/// A partitioned join whose outputs help each other with the probe rows of a large partition.
+const STEAL_JOINS: [(&str, &str); 2] = [
+    ("lakeserve.distributed.steal_partitioned_joins", "true"),
+    ("lakeserve.reuse.enabled", "false"),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joins_whose_outputs_steal_probe_rows_return_the_partitioned_rows() {
+    let (build, probe) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_build_table(build.path());
+    write_probe_table(probe.path());
+    let tables = (
+        build.path().to_str().unwrap(),
+        probe.path().to_str().unwrap(),
+    );
+    let local = DistributedJobRunnerFactory::new(None, background())
+        .create("session".to_string())
+        .unwrap();
+    let (clustered, _cluster) = start_cluster(2).await;
+    for join in [
+        Join::OneKey,
+        Join::TwoKeys,
+        Join::TwoKeysLeft,
+        Join::OneKeyRight,
+    ] {
+        let (rows, matched) = join.expected();
+        let expected =
+            joined_rows(local.as_ref(), &partitioned_session(0, None), join, tables).await;
+        assert_eq!(expected.len(), rows, "{join:?} in one process");
+        for wait_ms in [0, 1, 10_000] {
+            let ctx = partitioned_session_with(wait_ms, None, &STEAL_JOINS);
+            let clustered_rows = joined_rows(clustered.as_ref(), &ctx, join, tables).await;
+            assert!(
+                clustered_rows == expected,
+                "{join:?}, wait {wait_ms} ms: {} rows on two workers, {} in one process",
+                clustered_rows.len(),
+                expected.len()
+            );
+        }
+        let ctx = partitioned_session_with(10_000, None, &STEAL_JOINS);
+        let (scanned, stages) = probe_rows_scanned(clustered.as_ref(), &ctx, join, tables).await;
+        // A join that keeps its build rows emits them once its probe ends: it keeps its
+        // partitions. The others run the partitioned join under outputs that help each other.
+        match join {
+            Join::TwoKeysLeft => {
+                assert!(ran_partitioned(&stages), "{join:?}:\n{stages}");
+                assert!(!stages.contains("StealJoinExec"), "{join:?}:\n{stages}");
+            }
+            _ => {
+                assert!(
+                    stages.contains("StealJoinExec: partitions=")
+                        && stages.contains("HashJoinExec: mode=Partitioned")
+                        && stages.contains("written by worker"),
+                    "{join:?}:\n{stages}"
+                );
+            }
+        }
+        // The producers still apply the join's filter, by the parts of the workers that own
+        // the partitions, except to a join that keeps every probe row.
+        match join {
+            Join::OneKeyRight => assert_eq!(scanned, PROBE_ROWS, "{join:?}:\n{stages}"),
+            _ => assert!(
+                matched <= scanned && scanned < PROBE_ROWS / 4,
+                "{join:?}: scanned {scanned} rows, {matched} match:\n{stages}"
+            ),
+        }
+    }
 }

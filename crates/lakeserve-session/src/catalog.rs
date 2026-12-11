@@ -56,6 +56,8 @@ pub struct CatalogFactoryContext<'a> {
     pub object_stores: Arc<dyn ObjectStoreRegistry>,
     /// The server's decoded Iceberg metadata.
     pub iceberg_cache: Arc<IcebergMetadataCache>,
+    /// Whether a background revalidation that finds a new snapshot warms its manifests.
+    pub prefetch_on_refresh: bool,
 }
 
 impl SharedCatalogProviders {
@@ -205,7 +207,7 @@ fn catalog_provider(
                     region: region.clone(),
                     service: sigv4_service.clone(),
                 }),
-                table_state: table_state_options(cache),
+                table_state: table_state_options(cache, ICEBERG_TABLE_LOAD_TIMEOUT),
                 metadata_files: shared.metadata_files.clone(),
                 warehouse_location: warehouse_location.clone(),
                 gzip: *gzip,
@@ -234,7 +236,7 @@ fn catalog_provider(
             })?;
             let options = IcebergLocalCatalogOptions {
                 warehouse: warehouse.clone(),
-                table_state: table_state_options(cache),
+                table_state: table_state_options(cache, ICEBERG_TABLE_LOAD_TIMEOUT),
                 files,
             };
             let provider = shared_catalog_provider(
@@ -268,6 +270,7 @@ fn catalog_provider(
                     runtime,
                     object_stores: Arc::clone(&metadata_files.object_stores),
                     iceberg_cache: Arc::clone(&metadata_files.cache),
+                    prefetch_on_refresh: metadata_files.prefetch_on_refresh,
                 };
                 shared
                     .factories
@@ -285,12 +288,22 @@ fn catalog_provider(
     }
 }
 
-/// How an Iceberg catalog holds the state of its tables.
-fn table_state_options(cache: &CatalogCacheConfig) -> TableStateOptions {
+/// The time limit of a table load in an `iceberg_rest` or `iceberg_local` catalog without
+/// `request_timeout_secs`.
+pub const ICEBERG_TABLE_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How a catalog of Iceberg tables holds the state of its tables. A table load has a time limit
+/// of `request_timeout_secs`, or `default_request_timeout` without it.
+pub fn table_state_options(
+    cache: &CatalogCacheConfig,
+    default_request_timeout: Duration,
+) -> TableStateOptions {
     TableStateOptions {
         revalidate_after: Duration::from_secs(cache.table_revalidate_secs),
         max_staleness: Duration::from_secs(cache.table_max_staleness_secs),
-        request_timeout: Duration::from_secs(cache.request_timeout_secs),
+        request_timeout: cache
+            .request_timeout_secs
+            .map_or(default_request_timeout, Duration::from_secs),
         max_tables: cache.table_max_entries,
     }
 }
@@ -419,6 +432,25 @@ mod tests {
     use lakeserve_common::config::{AppConfig, CatalogCacheConfig, CatalogType};
 
     use super::*;
+
+    #[test]
+    fn a_table_load_takes_the_catalog_types_time_limit_unless_one_is_set() {
+        let glue = Duration::from_secs(60);
+        let unset = CatalogCacheConfig::default();
+        assert_eq!(
+            table_state_options(&unset, ICEBERG_TABLE_LOAD_TIMEOUT).request_timeout,
+            Duration::from_secs(10)
+        );
+        assert_eq!(table_state_options(&unset, glue).request_timeout, glue);
+        let set = CatalogCacheConfig {
+            request_timeout_secs: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            table_state_options(&set, glue).request_timeout,
+            Duration::from_secs(5)
+        );
+    }
 
     fn iceberg_rest_config(name: &str, cache: CatalogCacheConfig) -> CatalogType {
         CatalogType::IcebergRest {

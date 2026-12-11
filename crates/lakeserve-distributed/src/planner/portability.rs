@@ -401,6 +401,11 @@ pub(crate) static OPERATORS: &[Entry] = &[
     // Shares a part of the plan between its copies, after placement, on the process that runs them.
     Entry::new(&["SharedSubplanExec"]),
     Entry::new(&["ShuffleReaderExec"]),
+    // Runs a worker's partitioned join with outputs that help each other, after placement; the
+    // two below run inside it and are never in a plan.
+    Entry::new(&["StealJoinExec"]),
+    Entry::new(&["PartitionExec"]),
+    Entry::new(&["ProbeReaderExec"]),
     Entry::new(&["StageInputExec"]),
     Entry::new(&["TracingExec"]),
 ];

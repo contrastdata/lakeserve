@@ -8,6 +8,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `glue` catalogs hold table state as `iceberg_rest` and `iceberg_local` catalogs do, with the same
+  code: state past `table_revalidate_secs` is used at once while one background request revalidates
+  it, instead of every query waiting for Glue, and `table_max_staleness_secs`, `table_max_entries`
+  and `request_timeout_secs` now apply to `glue` catalogs too. Unset, `request_timeout_secs` keeps
+  a Glue table load, also the one before a commit, at 60 s, as before; set, it limits Glue loads as
+  it does Iceberg ones, and a load past it fails with a retryable error.
+  Glue's table version and the metadata file it points at validate held state, so an unchanged table
+  costs one `GetTable` and no read of its metadata file. On TPC-DS at scale factor 10, first passes
+  took 6% less time and warm passes 12% less: about one small query in ten had waited some 30–55 ms
+  for Glue. A background revalidation that finds a new snapshot of a `glue` table now reads its
+  manifest list and manifests ahead of the next query, as it does for Iceberg catalogs
+  (`iceberg.manifest_prefetch_on_refresh`).
 - Interrupted Iceberg writes and statistics jobs clean up unpublished uploads. A merged
   deletion vector stays available to readers after its commit. Maintained tables check for
   old, unreferenced files daily (with each table's first check spread randomly across the
@@ -76,6 +88,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A `glue` catalog that cannot fetch AWS credentials to sign a request (an instance or container
+  credential endpoint, or an STS refresh, does not answer) retries it and serves held table state
+  through it, as an unreachable Glue or `iceberg_rest` catalog does, instead of failing at once as
+  if the request could never be signed. A Glue table that points at a metadata file that does not
+  exist fails with an error naming the file, instead of as a catalog briefly unavailable.
+- A `GROUP BY` over several columns could give a group another group's aggregates, or lose
+  groups when its memory ran short, where two different keys have the same hash, as
+  `(a, 1, NULL)` and `(a, NULL, 1)` do.
 - `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
@@ -184,6 +204,28 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A `GROUP BY` of fixed-width keys, such as integers, dates and timestamps, whose aggregates are
+  `count`, `sum`, `avg`, `min` or `max` of numbers runs as one operator in place of its partial
+  aggregation, exchange and final aggregation. Each partition begins in the partial aggregation and
+  stays there while that reduces its rows; past that it aggregates in a table that stays in a core's
+  cache and passes its other rows on as they are, and each output partition builds its table once.
+  It hands over to the final aggregation, which spills, when the query's memory runs out. Plans and
+  `EXPLAIN` do not change; `EXPLAIN ANALYZE` shows its `fused_*` metrics on the final aggregation.
+  On a 16-core c6a.4xlarge, ClickBench's hot run took 6% less time in total (Q33 1.15 s instead of
+  1.96 s, Q16 0.22 s instead of 0.34 s), its 10-connection test ran 8% more queries a second, and
+  the memory those queries take at their peak fell (Q33 3.3 GB instead of 10.7 GB); TPC-H and TPC-DS
+  at SF10, on one node and on two workers, did not change. Keys with a string are not fused. Turn it
+  off with `datafusion.execution.fused_aggregation = false`.
+- A fused `GROUP BY` whose exact plan has not run yet leaves the partial aggregation once its
+  table outgrows a core's cache, rather than twice that, when the last run of a plan of the same
+  shape (the same plan but for the data its scans read and the literals that choose rows) left it,
+  or when the group columns' distinct counts say the groups cannot fit. A run with a new constant,
+  or over newly ingested files, no longer starts cold.
+- A hash join that collects its build side and keeps it (`LEFT`, `FULL`, semi, anti and `EXISTS`
+  joins) emits the build rows left after probing from all of its partitions, each a share, when the
+  build side has at least 2^18 rows. The last partition to finish probing used to emit them all
+  alone, a serial step that also left one partition with most of the join's rows for the operators
+  above it. Such a build side is large mostly when its estimate was low.
 - A scan that reads its files as they are listed, as the only scan of a read-only query does
   while its table's manifests are not cached yet, is given as many streams again where a scan
   planned from its files would be read in more partitions. The added streams join while it runs,

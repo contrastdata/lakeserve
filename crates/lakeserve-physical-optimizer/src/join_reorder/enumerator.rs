@@ -456,7 +456,7 @@ impl PlanEnumerator {
                 let statistics = self.joined(&left, &right, edge_indices);
                 let cardinality = statistics.rows();
                 let (mut cost, streams, mode) =
-                    self.join_cost(&left, &right, edge_indices, cardinality);
+                    self.join_cost(&left, &right, edge_indices, &statistics);
                 if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
                     cost += cardinality * self.options.fact_anchor_penalty_multiplier;
                 }
@@ -796,7 +796,7 @@ impl PlanEnumerator {
         let statistics = self.joined(&left_plan, &right_plan, edge_indices);
         let new_cardinality = statistics.rows();
         let (swapped, (mut new_cost, streams, mode)) =
-            self.cheaper_order(&left_plan, &right_plan, edge_indices, new_cardinality);
+            self.cheaper_order(&left_plan, &right_plan, edge_indices, &statistics);
         let (physical_left, physical_right) = if swapped {
             (right, left)
         } else {
@@ -833,8 +833,8 @@ impl PlanEnumerator {
         Ok(new_cost)
     }
 
-    /// The dynamic filter that a join of `build` and `probe` by `edge_indices` into
-    /// `cardinality` rows applies to the probe side: the relation whose columns the probe keys
+    /// The dynamic filter that a join of `build` and `probe` by `edge_indices`, expected to hold
+    /// `expected` rows, applies to the probe side: the relation whose columns the probe keys
     /// all are, the fraction of the probe rows that the filter keeps, and the rows it looks up,
     /// those of the relation that the filters of the probe side keep.
     ///
@@ -848,7 +848,7 @@ impl PlanEnumerator {
         build: &DPPlan,
         probe: &DPPlan,
         edge_indices: &[usize],
-        cardinality: f64,
+        expected: f64,
     ) -> Option<ProbeFilter> {
         let (mut build_keys, mut probe_keys) = (vec![], vec![]);
         for &index in edge_indices {
@@ -883,12 +883,15 @@ impl PlanEnumerator {
             [key] => build.output_statistics().distinct(key),
             _ => None,
         };
+        let (build_rows, probe_rows) = (build.expected(), probe.expected());
         let build_keys = distinct
             .or_else(|| self.cardinality_estimator.key_distinct(&build_keys))
-            .map_or(build.cardinality, |distinct| {
-                distinct.min(build.cardinality)
-            });
-        let matched = cardinality * build_keys / (build.cardinality * probe.cardinality);
+            .map_or(build_rows, |distinct| distinct.min(build_rows));
+        let matched = if build_rows > 0.0 && probe_rows > 0.0 {
+            expected * build_keys / (build_rows * probe_rows)
+        } else {
+            0.0
+        };
         let rows = self.query_graph.get_relation(relation)?.initial_cardinality;
         Some(ProbeFilter {
             relation,
@@ -897,36 +900,44 @@ impl PlanEnumerator {
         })
     }
 
-    /// The cost of joining `build` and `probe` by `edge_indices` into `cardinality` rows, with
-    /// the dynamic filter of the build on the probe side, its streams, and the join's mode.
+    /// The cost of joining `build` and `probe` by `edge_indices` into the rows of `joined`, with
+    /// the dynamic filter of the build on the probe side, its streams, and the join's mode. The
+    /// mode follows the counts of rows, as the rules after the reorder decide it; the cost, the
+    /// rows the plans are expected to hold.
     fn join_cost(
         &self,
         build: &DPPlan,
         probe: &DPPlan,
         edge_indices: &[usize],
-        cardinality: f64,
+        joined: &SetStatistics,
     ) -> (f64, Vec<Stream>, PartitionMode) {
-        let filter = self.probe_filter(build, probe, edge_indices, cardinality);
-        let mode = self.mode(build, probe, edge_indices, cardinality);
-        let (cost, streams) = self
-            .cost_model
-            .join(build, probe, cardinality, filter, mode);
+        let expected = joined.expected();
+        let filter = self.probe_filter(build, probe, edge_indices, expected);
+        let mode = self.mode(build, probe, edge_indices, joined.rows());
+        let (cost, streams) = self.cost_model.join(
+            build,
+            probe,
+            expected,
+            filter,
+            mode,
+            self.query_graph.skips_probe_without_build(edge_indices),
+        );
         (cost, streams, mode)
     }
 
-    /// The cheaper physical order of a join of `left` and `right` by `edge_indices` into
-    /// `cardinality` rows, where the edges allow either: whether `right` builds, and the join's
-    /// cost, streams and mode.
+    /// The cheaper physical order of a join of `left` and `right` by `edge_indices` into the rows
+    /// of `joined`, where the edges allow either: whether `right` builds, and the join's cost,
+    /// streams and mode.
     fn cheaper_order(
         &self,
         left: &DPPlan,
         right: &DPPlan,
         edge_indices: &[usize],
-        cardinality: f64,
+        joined: &SetStatistics,
     ) -> (bool, (f64, Vec<Stream>, PartitionMode)) {
-        let forward = self.join_cost(left, right, edge_indices, cardinality);
+        let forward = self.join_cost(left, right, edge_indices, joined);
         if self.query_graph.can_swap_physical_order(edge_indices) {
-            let reverse = self.join_cost(right, left, edge_indices, cardinality);
+            let reverse = self.join_cost(right, left, edge_indices, joined);
             if reverse.0 < forward.0 {
                 return (true, reverse);
             }
@@ -950,16 +961,18 @@ impl PlanEnumerator {
             (right.join_set, &right.output_statistics()),
             edges,
         );
-        let corrected = self
-            .corrections
-            .as_ref()
-            .map_or(estimate.rows(), |corrections| {
-                estimate.rows() * corrections.factor(parent)
-                    / (corrections.factor(left.join_set) * corrections.factor(right.join_set))
-            });
+        let factor = self.corrections.as_ref().map_or(1.0, |corrections| {
+            corrections.factor(parent)
+                / (corrections.factor(left.join_set) * corrections.factor(right.join_set))
+        });
+        let corrected = estimate.rows() * factor;
         let rows = self.observed(parent, corrected);
         Arc::new(if rows == estimate.rows() {
             estimate
+        } else if rows == corrected {
+            // A correction scales what the estimate expects as it scales its count.
+            let expected = estimate.expected() * factor;
+            estimate.with_rows(rows).expecting(expected)
         } else {
             estimate.with_rows(rows)
         })
@@ -1064,7 +1077,7 @@ impl PlanEnumerator {
                 let statistics = self.joined(&current_plan, &next_plan, &edge_indices);
                 let new_cardinality = statistics.rows();
                 let (swapped, (new_cost, streams, mode)) =
-                    self.cheaper_order(&current_plan, &next_plan, &edge_indices, new_cardinality);
+                    self.cheaper_order(&current_plan, &next_plan, &edge_indices, &statistics);
 
                 if new_cardinality < best_cardinality
                     || (new_cardinality == best_cardinality && new_cost < best_cost)
@@ -1093,7 +1106,7 @@ impl PlanEnumerator {
                     let statistics = self.joined(&current_plan, &next_plan, &[]);
                     let new_cardinality = statistics.rows();
                     let (swapped, (new_cost, streams, mode)) =
-                        self.cheaper_order(&current_plan, &next_plan, &[], new_cardinality);
+                        self.cheaper_order(&current_plan, &next_plan, &[], &statistics);
                     let new_cost = new_cost + 1_000_000.0;
 
                     if new_cardinality < best_cardinality

@@ -101,6 +101,7 @@ pub mod r#gen {
     }
 }
 
+pub use lakeserve_catalog::table_state::TableStateOptions;
 pub use local::{IcebergLocalCatalogOptions, IcebergLocalCatalogProvider};
 pub use metadata_files::TableMetadataFiles;
 pub use provider::{
@@ -108,4 +109,3 @@ pub use provider::{
     REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE,
 };
 pub use sigv4::SigV4Options;
-pub use table_state::TableStateOptions;

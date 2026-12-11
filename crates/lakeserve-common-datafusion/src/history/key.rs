@@ -366,10 +366,11 @@ pub(crate) fn row_preserving_input(plan: &dyn ExecutionPlan) -> Option<&dyn Exec
         return exec.fetch().is_none().then(|| exec.input().as_ref());
     }
     // Operators known by name only: their types are deprecated or private, or of a crate that
-    // depends on this one, as the distributed runtime filter's build of a join's build side.
+    // depends on this one, as the distributed runtime filter's build of a join's build side and
+    // the join that runs a partitioned join with its partitions' rows shared out.
     if matches!(
         plan.name(),
-        "BufferExec" | "CoalesceBatchesExec" | "RuntimeFilterBuildExec"
+        "BufferExec" | "CoalesceBatchesExec" | "RuntimeFilterBuildExec" | "StealJoinExec"
     ) && plan.fetch().is_none()
     {
         let children = plan.children();

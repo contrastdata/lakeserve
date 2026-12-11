@@ -6,10 +6,17 @@ use std::time::Duration;
 use lakeserve_catalog::error::{CatalogError, CatalogResult};
 use lakeserve_catalog::provider::{CatalogProvider, RuntimeAwareCatalogProvider};
 use lakeserve_common::config::CatalogType;
-use lakeserve_session::catalog::{CatalogFactoryContext, CatalogProviderFactory};
+use lakeserve_session::catalog::{
+    CatalogFactoryContext, CatalogProviderFactory, table_state_options,
+};
 
 use crate::client::{DefaultGlueCredentials, GlueClient, GlueClientOptions};
 use crate::provider::{GlueCatalogOptions, GlueCatalogProvider};
+
+/// The time limit of a table load, also the one before a commit, without `request_timeout_secs`:
+/// that of the Glue client's other calls. A throttled Glue answers slowly rather than failing, so
+/// this is longer than an Iceberg catalog's 10 s.
+const GLUE_TABLE_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Creates the configured `glue` catalogs, on the server's runtime and with the credentials of
 /// the default AWS credential chain.
@@ -37,9 +44,10 @@ impl CatalogProviderFactory for GlueCatalogFactory {
         let options = GlueCatalogOptions {
             warehouse: warehouse.clone(),
             skip_archive: *skip_archive,
-            table_revalidate: Duration::from_secs(cache.table_revalidate_secs),
+            table_state: table_state_options(cache, GLUE_TABLE_LOAD_TIMEOUT),
             object_stores: Arc::clone(&context.object_stores),
             metadata_cache: Arc::clone(&context.iceberg_cache),
+            prefetch_on_refresh: context.prefetch_on_refresh,
         };
         let client_options = GlueClientOptions {
             region: region.clone(),

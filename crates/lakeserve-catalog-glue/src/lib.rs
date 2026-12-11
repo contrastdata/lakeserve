@@ -3,6 +3,7 @@
 mod client;
 mod factory;
 mod provider;
+mod state;
 mod status;
 mod table_input;
 
