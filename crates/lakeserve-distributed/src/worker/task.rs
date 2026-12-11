@@ -286,6 +286,8 @@ async fn run_plan(
             mux: coordinator,
             query: &request.query_id,
             ctx: &ctx,
+            blocks: worker.blocks.as_ref(),
+            peers: &request.peers,
         },
         &mut steering,
     )?;
@@ -348,6 +350,8 @@ async fn start_writer(
             mux: coordinator,
             query: &request.query_id,
             ctx,
+            blocks: worker.blocks.as_ref(),
+            peers: &request.peers,
         },
         &mut steering,
     )?;

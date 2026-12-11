@@ -167,6 +167,9 @@ message OwnedRange {
   string owner = 5;
   // The key that places the range, which reads of it are recorded under.
   uint64 placement = 6;
+  // Read from the owner only the blocks it holds: one it would fetch first is read from the
+  // store instead, as for a range moved from the busy worker that owns it, which has not read it.
+  bool held_only = 7;
 }
 
 // Opens a stream of bytes of a data file that the worker owns, read through its cache, for a
@@ -181,6 +184,8 @@ message BlockRead {
   string e_tag = 4;
   uint64 start = 5;
   uint64 end = 6;
+  // The reader takes only blocks the worker holds: one it would fetch first, it declines.
+  bool held_only = 7;
 }
 
 // How a query runs, wherever its operators run: the coordinator's QueryPolicy.
@@ -644,6 +649,9 @@ message WorkGrant {
   // With neither files nor `done`: none can be given now, and the worker asks again after this
   // many microseconds, or sooner if it runs out.
   uint64 retry_after = 5;
+  // The bytes of the files that other workers own, with their owners, whose caches the worker
+  // reads them from (as StartTask's owned_ranges); none unless the workers read peers' caches.
+  repeated OwnedRange owned_ranges = 6;
 }
 
 // Asks a worker to give up files of a steered scan that no stream took, for another worker

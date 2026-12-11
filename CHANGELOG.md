@@ -260,10 +260,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   (`lakeserve.distributed.weighted_shuffle_ownership`). On clusters of four 16- and 8-vCPU
   workers with a CPU hog switched on and off on one of them, long queries in concurrent mixes ran
   13-26% faster on average; steady mixes and the TPC-H and ClickBench suites stayed within 2.4%,
-  and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A moved range is
-  read from the object store by a worker that does not cache it: under mixed concurrent load the
-  cluster read up to 8% more bytes from the store. Turn `dynamic_scans` off where store reads
-  cost more than tail latency.
+  and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A worker given a
+  range that another worker owns reads it from the owner's cache when workers read their peers'
+  caches (`peer_cache_reads`): a range of its own task's plan as any range a plan places, and a
+  range moved from another task only where the owner already holds it, so that a busy owner does
+  not fetch it for another worker; without `peer_cache_reads`, from the store. Under mixed
+  concurrent load on the 8-vCPU cluster, which moves the most ranges, the cluster read 4-7% fewer
+  bytes from the store than when moved ranges were all read from the store, with mean latencies
+  from 3% lower to 1% higher, but 5% higher for short dashboard queries in one mix. Turn
+  `dynamic_scans` off where store reads cost more than tail latency.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
   their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
   `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only

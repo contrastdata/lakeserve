@@ -84,22 +84,21 @@ struct Directory {
 struct Owned {
     range: Range<u64>,
     owner: Arc<str>,
+    /// Whether the owner is asked only for blocks it holds.
+    held_only: bool,
 }
 
 impl Directory {
     /// The owner of `range` of the object of `key`: of the range that holds its start, and the
-    /// owner of the range that holds its end too.
-    fn owner(&self, key: &str, range: &Range<u64>) -> Option<Arc<str>> {
+    /// owner of the range that holds its end too; with whether it is asked only for blocks it
+    /// holds, as either range is.
+    fn owner(&self, key: &str, range: &Range<u64>) -> Option<(Arc<str>, bool)> {
         let ranges = self.current.get(key).or_else(|| self.previous.get(key))?;
-        let holding = |at: u64| {
-            ranges
-                .iter()
-                .find(|owned| owned.range.contains(&at))
-                .map(|owned| &owned.owner)
-        };
+        let holding = |at: u64| ranges.iter().find(|owned| owned.range.contains(&at));
         let first = holding(range.start)?;
         let last = holding(range.end.checked_sub(1)?)?;
-        (first == last).then(|| Arc::clone(first))
+        (first.owner == last.owner)
+            .then(|| (Arc::clone(&first.owner), first.held_only || last.held_only))
     }
 
     fn insert(&mut self, key: String, owned: Owned) {
@@ -195,6 +194,7 @@ impl PeerBlocks {
                 Owned {
                     range: range.start..range.end,
                     owner,
+                    held_only: range.held_only,
                 },
             );
         }
@@ -234,6 +234,7 @@ impl Inner {
         owner: &str,
         address: &str,
         read: PeerRead,
+        held_only: bool,
     ) -> Result<PeerAnswer, PeerReadError> {
         let request = BlockRead {
             store: read.scope.to_string(),
@@ -242,6 +243,7 @@ impl Inner {
             e_tag: read.e_tag,
             start: read.range.start,
             end: read.range.end,
+            held_only,
         };
         // Reads take the connections kept to the owner in turn. An owner sends the bytes of the
         // reads on one connection in order, so a burst of reads on one would queue each behind the
@@ -286,9 +288,9 @@ impl Inner {
 impl PeerReads for PeerBlocks {
     fn read(&self, read: PeerRead) -> Option<PeerReply> {
         let key = format!("{}/{}", read.scope, read.location);
-        let (owner, address) = {
+        let (owner, held_only, address) = {
             let directory = self.inner.directory();
-            let owner = directory.owner(&key, &read.range)?;
+            let (owner, held_only) = directory.owner(&key, &read.range)?;
             if directory
                 .backoff
                 .get(&owner)
@@ -297,12 +299,12 @@ impl PeerReads for PeerBlocks {
                 return None;
             }
             let address = Arc::clone(directory.addresses.get(&owner)?);
-            (owner, address)
+            (owner, held_only, address)
         };
         let inner = Arc::clone(&self.inner);
         Some(
             async move {
-                let answer = inner.read_from(&owner, &address, read).await;
+                let answer = inner.read_from(&owner, &address, read, held_only).await;
                 match answer {
                     Ok(PeerAnswer { held, bytes }) => {
                         // A read given up on, as when the store answered first, counts as failed:
@@ -421,6 +423,8 @@ impl BlockServer {
         let (status, serving) = store.peer_status(&location, &range);
         let byte = match (status, &serving) {
             (PeerStatus::Held, Some(_)) => HELD,
+            // A reader that takes only what this worker holds reads the rest from the store.
+            (PeerStatus::Fetching, Some(_)) if read.held_only => BUSY,
             (PeerStatus::Fetching, Some(_)) => FETCHING,
             (PeerStatus::Busy, _) => BUSY,
             // Unable to serve: the reader leaves this worker alone for a while.
@@ -430,6 +434,7 @@ impl BlockServer {
                 return;
             }
         };
+        let serving = serving.filter(|_| byte != BUSY);
         let sent = match (stream.send(Bytes::copy_from_slice(&[byte])).await, serving) {
             (Err(e), _) => Err(e),
             (Ok(()), None) => {
@@ -496,6 +501,7 @@ mod tests {
             end: range.end,
             owner: owner.into(),
             placement: 0,
+            held_only: false,
         }
     }
 
@@ -505,7 +511,7 @@ mod tests {
             .inner
             .directory()
             .owner(&key, &range)
-            .map(|owner| owner.to_string())
+            .map(|(owner, _)| owner.to_string())
     }
 
     fn blocks() -> PeerBlocks {

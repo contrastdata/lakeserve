@@ -123,35 +123,45 @@ pub(crate) fn owned_ranges(
             return Ok(TreeNodeRecursion::Continue);
         }
         for split in split_files(scan_files(config)) {
-            let location = split.file.object_meta.location.as_ref();
-            let Some(bytes) = &split.file.range else {
+            let Some((owner, range)) = owned_range(workers, store, &split) else {
                 continue;
             };
-            let (Ok(start), Ok(end)) = (u64::try_from(bytes.start), u64::try_from(bytes.end))
-            else {
-                continue;
-            };
-            let Some(owner) = owner_of(workers, location, split.range) else {
-                continue;
-            };
-            if Some(owner) == except
-                || start >= end
-                || !seen.insert((store, location.to_string(), start))
-            {
+            if Some(owner) == except || !seen.insert((store, range.location.clone(), range.start)) {
                 continue;
             }
-            owned.push(OwnedRange {
-                store: store.to_string(),
-                location: location.to_string(),
-                start,
-                end,
-                owner: workers[owner].id.clone(),
-                placement: split.range,
-            });
+            owned.push(range);
         }
         Ok(TreeNodeRecursion::Continue)
     });
     owned
+}
+
+/// The bytes that `split`, of a file of the store at `store`, reads, with the worker of `workers`
+/// that owns them and its index; none if the split reads no bytes of a range.
+pub(super) fn owned_range(
+    workers: &[WorkerInfo],
+    store: &str,
+    split: &Split,
+) -> Option<(usize, OwnedRange)> {
+    let location = split.file.object_meta.location.as_ref();
+    let bytes = split.file.range.as_ref()?;
+    let (Ok(start), Ok(end)) = (u64::try_from(bytes.start), u64::try_from(bytes.end)) else {
+        return None;
+    };
+    if start >= end {
+        return None;
+    }
+    let owner = owner_of(workers, location, split.range)?;
+    let range = OwnedRange {
+        store: store.to_string(),
+        location: location.to_string(),
+        start,
+        end,
+        owner: workers[owner].id.clone(),
+        placement: split.range,
+        held_only: false,
+    };
+    Some((owner, range))
 }
 
 /// The workers in order of preference for a range: its owner first, then its replacements.

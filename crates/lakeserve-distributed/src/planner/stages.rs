@@ -202,8 +202,12 @@ impl StagePlanner<'_> {
                 })
                 .collect::<Vec<_>>()
         );
-        // Where to reach the owners of the ranges the tasks read from their caches.
-        let peers = match tasks.iter().any(|task| !task.owned_ranges.is_empty()) {
+        // Where to reach the owners of the ranges the tasks read from their caches, those of
+        // their plans and those they are given as they run.
+        let peers = match tasks.iter().any(|task| {
+            !task.owned_ranges.is_empty()
+                || (task.steering.iter()).any(|steered| steered.broker.tells_owners())
+        }) {
             true => self.peers(),
             false => vec![],
         };
