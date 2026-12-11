@@ -258,8 +258,11 @@ impl PlanEnumerator {
         let (anchor_relations, enable_fact_anchor_heuristic) =
             Self::derive_anchor_relations(&query_graph, &options);
         let cardinality_estimator = CardinalityEstimator::new(query_graph.clone());
+        // Repeated scans have always used observations for the matching sets alone. A
+        // leaf key does not identify a unique edge to correct in other sets.
         let corrections = history
             .as_ref()
+            .filter(|lookup| !lookup.repeated_scans)
             .and_then(HistoryLookup::observed_joins)
             .map(|joins| {
                 let observed = joins

@@ -217,6 +217,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Repeated queries that scan the same table more than once can reuse a join order planned
+  with observed row counts. For example, TPC-DS q64 joins two copies of the date table on
+  different customer columns. On one node and on a cluster, the planner now uses those join
+  conditions to match earlier observations and avoid repeating the join search.
+
 - On one node, a part that a query computes twice, such as a common table expression that two of
   its subqueries read, is computed once also when one of the copies reads the runtime filter of a
   join above it: that copy reads the rows the other computes, of which the filter only prunes rows
