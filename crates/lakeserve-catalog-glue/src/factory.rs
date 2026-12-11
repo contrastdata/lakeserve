@@ -41,6 +41,7 @@ impl CatalogProviderFactory for GlueCatalogFactory {
             table_state: table_state_options(cache),
             object_stores: Arc::clone(&context.object_stores),
             metadata_cache: Arc::clone(&context.iceberg_cache),
+            prefetch_on_refresh: context.prefetch_on_refresh,
         };
         let client_options = GlueClientOptions {
             region: region.clone(),

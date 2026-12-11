@@ -13,6 +13,7 @@ use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::spec::TableMetadata;
 use lakeserve_iceberg::table::load_table_metadata;
 use lakeserve_iceberg::table::metadata_loader::metadata_location_to_object_path_string;
+use lakeserve_iceberg::utils::{file_url_from_absolute_path, parse_absolute_url};
 
 use crate::client::{GlueClient, GlueError, Table};
 use crate::provider::{qualified, table_error};
@@ -53,6 +54,38 @@ impl TableVersion for HeldTable {
     fn contains_snapshot(&self, id: i64) -> bool {
         self.metadata.snapshots.iter().any(|s| s.snapshot_id == id)
     }
+}
+
+/// Warms the manifest list, and the manifests, of `next`'s current snapshot when a background
+/// revalidation finds it changed from `previous`'s, as Iceberg catalogs do: the next query of
+/// the table then finds them read.
+pub(crate) fn prefetch_changed_snapshot(
+    object_stores: &Arc<dyn ObjectStoreRegistry>,
+    metadata_cache: &Arc<IcebergMetadataCache>,
+    previous: &HeldTable,
+    next: &HeldTable,
+) -> CatalogResult<()> {
+    let (previous, metadata) = (&previous.metadata, &next.metadata);
+    let Some(list) = metadata.current_snapshot().map(|s| s.manifest_list()) else {
+        return Ok(());
+    };
+    if previous.location == metadata.location
+        && previous.current_snapshot().map(|s| s.manifest_list()) == Some(list)
+    {
+        return Ok(());
+    }
+    let url = parse_absolute_url(&metadata.location)
+        .or_else(|| file_url_from_absolute_path(&metadata.location))
+        .ok_or_else(|| CatalogError::InvalidArgument("invalid Iceberg table location".into()))?;
+    let store = object_stores.get_store(&url)?;
+    metadata_cache.prefetch_refreshed_snapshot(
+        url,
+        store,
+        list,
+        metadata.format_version,
+        metadata.schemas.clone().into(),
+    )?;
+    Ok(())
 }
 
 /// The key of a Glue table's held state.
