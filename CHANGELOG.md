@@ -211,6 +211,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
+  to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
+  times its compressed bytes a row. The scan measures its join filters in the order the joins
+  pushed them, nearest first, and the first one goes on to filter while decoding whatever its
+  columns cost: TPC-DS q37 and q82 at SF10 tested their items before their dates, whose sorted
+  column decodes for almost nothing, and run 12-19% faster on one node and 13-18% on a
+  coordinator and two workers.
+
 - The join reorder costs the lookups of a join's dynamic filter by the key columns it reads, each
   of which a lookup decodes and hashes, so that of two filters that keep about as many rows, the
   one on fewer keys goes first. TPC-DS q25, q29 and q17 at SF10 filtered `store_sales` by a Bloom

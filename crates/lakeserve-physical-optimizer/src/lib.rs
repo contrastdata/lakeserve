@@ -49,6 +49,7 @@ mod collect_left;
 mod collect_small_builds;
 mod correlation_cast;
 mod cte_scans;
+mod dynamic_filter_order;
 mod empty_inputs;
 mod explicit_repartition;
 mod filter_pushdown;
