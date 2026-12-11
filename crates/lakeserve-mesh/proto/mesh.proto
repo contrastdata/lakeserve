@@ -167,6 +167,10 @@ message OwnedRange {
   string owner = 5;
   // The key that places the range, which reads of it are recorded under.
   uint64 placement = 6;
+  // `owner` is not the range's owner but a worker that read it, as the coordinator recorded, of a
+  // range the task's worker owns: as after the workers changed, when the range's new owner reads
+  // what its previous one holds. It is asked only for the blocks it holds.
+  bool held_only = 7;
 }
 
 // Opens a stream of bytes of a data file that the worker owns, read through its cache, for a
@@ -181,6 +185,9 @@ message BlockRead {
   string e_tag = 4;
   uint64 start = 5;
   uint64 end = 6;
+  // The worker serves the bytes only if its cache holds them, and declines otherwise: it does not
+  // own the range, and the reader fetches what it lacks itself.
+  bool held_only = 7;
 }
 
 // How a query runs, wherever its operators run: the coordinator's QueryPolicy.

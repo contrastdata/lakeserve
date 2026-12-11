@@ -15,7 +15,7 @@ use lakeserve_mesh::proto::OwnedRange;
 use twox_hash::XxHash3_64;
 
 use super::qualify::scan_files;
-use crate::locality::RangeRead;
+use crate::locality::{RangeRead, ReadLocality, worker_bit};
 
 /// The placement unit, a multiple of the block cache's blocks; coordinators sharing workers must
 /// agree on it.
@@ -125,10 +125,18 @@ pub(crate) fn reads_peers<'a>(
 /// worker of `workers` that owns it, where fanned-out stages read and cache it; those of the
 /// worker `except` left out. Files of stores that a read registered with credentials of its own
 /// have none: no cache shares them.
+///
+/// Of the ranges `except` owns, with `locality`, each that another worker read is given with that
+/// worker, to be asked only for what it holds ([`OwnedRange::held_only`]): the worker that owned
+/// it before the workers changed, or one that read it while its owner shed load or ran another
+/// query. A worker reads a range it owns from its own cache; on a miss it takes the blocks such a
+/// worker holds before it asks the store, so that a range that changed owners moves from one
+/// cache to the other rather than being fetched again.
 pub(crate) fn owned_ranges(
     plan: &Arc<dyn ExecutionPlan>,
     workers: &[WorkerInfo],
     except: Option<usize>,
+    locality: Option<&ReadLocality>,
 ) -> Vec<OwnedRange> {
     let mut seen = HashSet::new();
     let mut owned = vec![];
@@ -140,6 +148,7 @@ pub(crate) fn owned_ranges(
         if is_scoped_store_url(&config.object_store_url) || !peer_readable(store) {
             return Ok(TreeNodeRecursion::Continue);
         }
+        let columns = super::qualify::read_column_names(config);
         for split in split_files(scan_files(config)) {
             let location = split.file.object_meta.location.as_ref();
             let Some(bytes) = &split.file.range else {
@@ -152,12 +161,18 @@ pub(crate) fn owned_ranges(
             let Some(owner) = owner_of(workers, location, split.range) else {
                 continue;
             };
-            if Some(owner) == except
-                || start >= end
-                || !seen.insert((store, location.to_string(), start))
-            {
+            if start >= end || !seen.insert((store, location.to_string(), start)) {
                 continue;
             }
+            let (owner, held_only) = match Some(owner) == except {
+                false => (owner, false),
+                true => match locality.and_then(|locality| {
+                    holder(workers, locality, location, split.range, &columns, owner)
+                }) {
+                    Some(holder) => (holder, true),
+                    None => continue,
+                },
+            };
             owned.push(OwnedRange {
                 store: store.to_string(),
                 location: location.to_string(),
@@ -165,11 +180,38 @@ pub(crate) fn owned_ranges(
                 end,
                 owner: workers[owner].id.clone(),
                 placement: split.range,
+                held_only,
             });
         }
         Ok(TreeNodeRecursion::Continue)
     });
     owned
+}
+
+/// The worker other than `owner` first in the range's ranking that read every one of `columns` of
+/// range `range` of the file at `location`, as `locality` recorded; `None` if none did, or if
+/// `owner` did too: an owner that read the range keeps it, and asking another worker for what it
+/// lacks of it would only delay its own fetch. What is left is a range that changed owners, as
+/// when a worker joins, which the workers that read it before still hold.
+fn holder(
+    workers: &[WorkerInfo],
+    locality: &ReadLocality,
+    location: &str,
+    range: u64,
+    columns: &[Arc<str>],
+    owner: usize,
+) -> Option<usize> {
+    let readers = locality.readers([(location, range, columns)]);
+    let held = readers
+        .first()?
+        .iter()
+        .fold(u64::MAX, |held, read| held & read);
+    if held & worker_bit(&workers[owner].id) != 0 || held == 0 {
+        return None;
+    }
+    ranked_workers(workers, location, range)
+        .into_iter()
+        .find(|&w| w != owner && held & worker_bit(&workers[w].id) != 0)
 }
 
 /// The workers in order of preference for a range: its owner first, then its replacements.
@@ -489,6 +531,38 @@ mod tests {
 
     use super::*;
     use crate::test::worker;
+
+    #[test]
+    fn a_range_a_worker_owns_is_read_from_a_worker_that_read_every_column_of_it() {
+        let workers = [worker("a", 8), worker("b", 8), worker("c", 8)];
+        let owner = owner_of(&workers, "t/0", 0).unwrap();
+        let others: Vec<usize> = ranked_workers(&workers, "t/0", 0)
+            .into_iter()
+            .filter(|&w| w != owner)
+            .collect();
+        let locality = ReadLocality::default();
+        let columns: Arc<[Arc<str>]> = [Arc::from("x"), Arc::from("y")].into();
+        let read = |columns: &[&str]| RangeRead {
+            location: "t/0".into(),
+            range: 0,
+            columns: columns.iter().map(|&c| Arc::from(c)).collect(),
+        };
+        let held_by =
+            |locality: &ReadLocality| holder(&workers, locality, "t/0", 0, &columns, owner);
+        // No worker read it.
+        assert_eq!(held_by(&locality), None);
+        // One read a column of it: it holds part of what is read.
+        locality.record(&workers[others[1]].id, &[read(&["x"])]);
+        assert_eq!(held_by(&locality), None);
+        // One read all of it; of two, the first in the range's ranking.
+        locality.record(&workers[others[1]].id, &[read(&["y"])]);
+        assert_eq!(held_by(&locality), Some(others[1]));
+        locality.record(&workers[others[0]].id, &[read(&[])]);
+        assert_eq!(held_by(&locality), Some(others[0]));
+        // Once the owner read all of it, it holds it itself, whoever else does.
+        locality.record(&workers[owner].id, &[read(&["x", "y"])]);
+        assert_eq!(held_by(&locality), None);
+    }
 
     #[test]
     fn the_load_bound_balances_workers_that_read_each_others_caches() {

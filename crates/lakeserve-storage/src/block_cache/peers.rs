@@ -85,14 +85,30 @@ impl fmt::Debug for PeerAnswer {
     }
 }
 
-/// A read from a peer: its first answer, once the peer gives it.
-pub type PeerReply = BoxFuture<'static, Result<PeerAnswer, PeerReadError>>;
+/// A read from a peer: its first answer, once the peer gives it, and whether the reader keeps
+/// what it takes.
+pub struct PeerReply {
+    pub answer: BoxFuture<'static, Result<PeerAnswer, PeerReadError>>,
+    /// Whether the reader caches the bytes at once, as it caches its own reads of the store: they
+    /// are of a range it owns, which the peer held, as a worker that owned it before does. A
+    /// reader otherwise keeps a block only when it reads it from a peer again.
+    pub keep: bool,
+}
+
+impl fmt::Debug for PeerReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerReply")
+            .field("keep", &self.keep)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Where a cache reads the blocks of ranges that other servers own: the cluster's directory of
 /// owners and its transport.
 pub trait PeerReads: Send + Sync + fmt::Debug {
     /// The read of `read` from the server that owns its bytes, if a server other than this one is
-    /// known to; `None` if none is, for the cache to read them from the store.
+    /// known to, or that holds them, of a range this one owns; `None` if none is, for the cache to
+    /// read them from the store.
     fn read(&self, read: PeerRead) -> Option<PeerReply>;
 }
 

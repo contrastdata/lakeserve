@@ -538,6 +538,7 @@ mod block_read_tests {
                 end: meta.size,
                 owner: "b".into(),
                 placement: 0,
+                held_only: false,
             }],
         );
         let read = |e_tag: &str, range: std::ops::Range<u64>| PeerRead {
@@ -552,6 +553,7 @@ mod block_read_tests {
         let answer = blocks
             .read(read(&e_tag, range.clone()))
             .unwrap()
+            .answer
             .await
             .unwrap();
         // Nothing was cached yet: the owner fetches the bytes first.
@@ -566,14 +568,84 @@ mod block_read_tests {
         let again = blocks
             .read(read(&e_tag, range.clone()))
             .unwrap()
+            .answer
             .await
             .unwrap();
         assert!(again.held);
         assert_eq!(again.bytes.await.unwrap(), bytes);
         // Another version of the object is refused, and the owner left alone for a while.
-        let refused = blocks.read(read("other", 0..10)).unwrap().await.unwrap();
+        let refused = blocks
+            .read(read("other", 0..10))
+            .unwrap()
+            .answer
+            .await
+            .unwrap();
         assert!(refused.bytes.await.is_err());
         assert!(blocks.read(read(&e_tag, 0..10)).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_that_only_held_a_range_serves_what_it_holds_and_fetches_nothing() {
+        let objects = Arc::new(InMemory::new());
+        let data: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+        let path = Path::from("t/0.parquet");
+        objects
+            .put(&path, PutPayload::from(data.clone()))
+            .await
+            .unwrap();
+        let meta = objects.head(&path).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (address, cache) = owner(Arc::clone(&objects), Some(&dir)).await;
+        let directory = |held_only: bool| {
+            let peers = Arc::new(Peers::new(Secret::new(&[7; 32]), Handle::current()));
+            let blocks = PeerBlocks::new("a".into(), peers);
+            blocks.learn(
+                &[
+                    Peer {
+                        worker_id: "a".into(),
+                        address: "127.0.0.1:1".into(),
+                    },
+                    Peer {
+                        worker_id: "b".into(),
+                        address: address.clone(),
+                    },
+                ],
+                &[OwnedRange {
+                    store: "memory://bucket/".into(),
+                    location: path.to_string(),
+                    start: 0,
+                    end: meta.size,
+                    owner: "b".into(),
+                    placement: 0,
+                    held_only,
+                }],
+            );
+            blocks
+        };
+        let read = || PeerRead {
+            scope: Arc::from("memory://bucket"),
+            location: path.clone(),
+            size: meta.size,
+            e_tag: meta.e_tag.clone().unwrap(),
+            range: 0..(1 << 20),
+        };
+        // `a` owns the range now, and `b` held it: `a` keeps what it takes, and `b`, which holds
+        // nothing yet, declines rather than fetch.
+        let held_only = directory(true);
+        let reply = held_only.read(read()).unwrap();
+        assert!(reply.keep);
+        let declined = reply.answer.await;
+        assert!(declined.is_err_and(|e| e.is::<lakeserve_storage::PeerDeclined>()));
+        assert_eq!(cache.peer_read_stats().served_bytes, 0);
+        // Having declined, `b` is not asked again: `a` fetches the range itself.
+        assert!(held_only.read(read()).is_none());
+        // Once `b` holds the bytes, as the range's owner before, it serves them.
+        let fetched = directory(false).read(read()).unwrap().answer.await.unwrap();
+        assert!(!fetched.held);
+        fetched.bytes.await.unwrap();
+        let answer = directory(true).read(read()).unwrap().answer.await.unwrap();
+        assert!(answer.held);
+        assert_eq!(&answer.bytes.await.unwrap()[..], &data[..1 << 20]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -602,6 +674,7 @@ mod block_read_tests {
                 end: meta.size,
                 owner: "b".into(),
                 placement: 0,
+                held_only: false,
             }],
         );
         let read = || PeerRead {
@@ -611,7 +684,7 @@ mod block_read_tests {
             e_tag: meta.e_tag.clone().unwrap(),
             range: 0..(2 << 20),
         };
-        let failed = blocks.read(read()).unwrap().await;
+        let failed = blocks.read(read()).unwrap().answer.await;
         assert!(failed.is_err_and(|e| !e.is::<lakeserve_storage::PeerDeclined>()));
         assert!(blocks.read(read()).is_none());
     }

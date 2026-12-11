@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange};
@@ -235,11 +236,12 @@ impl BlockCacheObjectStore {
             .min(self.cache.fetch_concurrency * PERMITS_PER_BLOCK) as u32;
         if let Some(read) = self.peer_read(location, object, &run, bytes) {
             let start = run[0].start();
+            let keep = read.keep;
             if let Some(fetched) = self
-                .fetch_from_peer(location, object, start, bytes, permits, read)
+                .fetch_from_peer(location, object, start, bytes, permits, read.answer)
                 .await
             {
-                return self.deliver(files, object, run, fetched);
+                return self.deliver(files, object, run, fetched, keep);
             }
         }
         let _permits = match self.cache.fetches.acquire_many(permits).await {
@@ -338,7 +340,7 @@ impl BlockCacheObjectStore {
         start: u64,
         bytes: u64,
         permits: u32,
-        mut read: PeerReply,
+        mut read: BoxFuture<'static, Result<peers::PeerAnswer, PeerReadError>>,
     ) -> Option<Bytes> {
         let counters = &self.cache.peer;
         let _permits = self.cache.peer_fetches.acquire_many(permits).await.ok()?;
@@ -455,16 +457,26 @@ impl BlockCacheObjectStore {
     }
 
     /// Hands the units of `run` their parts of `fetched`, which starts where the run does and
-    /// ends where it or the object ends, caching those read from peers before: their owner keeps
-    /// the rest.
-    fn deliver(&self, files: &Arc<BlockFiles>, object: &Object, run: Vec<Claimed>, fetched: Bytes) {
-        let admitted: Vec<bool> = {
-            let mut seen = lock(&self.cache.peer_seen);
-            (run.iter())
-                .map(|claimed| {
-                    self.fill && seen.seen_again(claimed.unit.key(&object.key, claimed.n))
-                })
-                .collect()
+    /// ends where it or the object ends, caching those read from peers before, or all of them if
+    /// the reader `keep`s them as its own: otherwise their owner keeps the rest.
+    fn deliver(
+        &self,
+        files: &Arc<BlockFiles>,
+        object: &Object,
+        run: Vec<Claimed>,
+        fetched: Bytes,
+        keep: bool,
+    ) {
+        let admitted: Vec<bool> = match keep {
+            true => vec![self.fill; run.len()],
+            false => {
+                let mut seen = lock(&self.cache.peer_seen);
+                (run.iter())
+                    .map(|claimed| {
+                        self.fill && seen.seen_again(claimed.unit.key(&object.key, claimed.n))
+                    })
+                    .collect()
+            }
         };
         if admitted.contains(&true) {
             keep_meta(files, object);

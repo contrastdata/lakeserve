@@ -232,7 +232,12 @@ impl StagePlanner<'_> {
             && self.workers.len() > 1
             && super::split::serve_peers(self.workers)
         {
-            true => owned_ranges(plan, self.workers, except),
+            true => owned_ranges(
+                plan,
+                self.workers,
+                except,
+                Some(self.query.cluster.locality()),
+            ),
             false => vec![],
         }
     }
