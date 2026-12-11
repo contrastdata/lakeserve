@@ -132,20 +132,25 @@ them:
   again. That proportion counts at once when it rises and falls by half every ten seconds: it
   drops for a moment as a large query frees what it held, and queries that started in that
   moment found the slack back as they grew together, and spilled.
-- A query starts when what the budget leaves holds its need and the needs of the queries that
-  wait ahead of it. Interactive queries wait ahead of background ones, each in the order they
-  came, but a background query that waited more than 10 seconds waits ahead of all. A background
-  query that waited for memory and then for a place to run waits for memory again in the place it
-  came to. If memory is still available, it starts in the execution slot it just received. If
-  not, it releases the slot for other work, then keeps its renewed memory grant for one bounded
-  wait in the execution queue. Two waiters cannot keep passing the same free slot back and forth.
-  A query whose plan needs at most an eighth of the floor starts as soon as its need fits
-  beside what the running queries use, however long the others waited. One that needs no more
-  than a light query holds, as a plan that streams its rows, starts at once.
-- The first waiting query starts while only such small queries run, or none, so a query that
-  needs more than the memory runs alone. A background query waits for no interactive query:
-  those read little and end soon, and a stream of them would hold it back for as long as it
-  lasts.
+- A query starts when what the budget leaves holds its need and the needs of the queries that wait
+  ahead of it. Queries wait smallest first, in the order of how long they count as having waited:
+  the time they waited, plus 10 seconds for each halving of their need below the floor and 10
+  seconds for an interactive query, at most a minute in all. A query that needs an eighth of the
+  floor thus starts ahead of queries of the floor or more that waited less than 30 seconds, and one
+  that needs a quarter of the floor ahead of those that waited less than 20 seconds. How long a
+  query waits grows smoothly with its need: no need goes from waiting for none of the queue to
+  waiting for all of it a few percent higher, and none waits for ever, as a query that waited a
+  minute comes ahead of every query that comes later.
+  Queries of the same need wait in the order they came. A background query that waited for
+  memory and then for a place to run waits for memory again in the place it came to. If memory
+  is still available, it starts in the execution slot it just received. If not, it releases the
+  slot for other work, then keeps its renewed memory grant for one bounded wait in the execution
+  queue. Two waiters cannot keep passing the same free slot back and forth. A query that needs no
+  more than a light query holds, as a plan that streams its rows, starts at once.
+- The first waiting query starts while only small queries run, those that need at most an
+  eighth of the floor, or none, so a query that needs more than the memory runs alone. A
+  background query waits for no interactive query: those read little and end soon, and a stream
+  of them would hold it back for as long as it lasts.
 - The first waiting query starts once it waited 60 seconds, whatever the memory, but at most one
   query starts so every 5 seconds. A query that holds its grant without running, as one whose
   client stopped reading, delays the others a minute, not for ever.

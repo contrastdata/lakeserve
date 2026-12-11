@@ -13,21 +13,24 @@
 //!   their peaks for a small part of their runs and rarely together. A grant that a process does
 //!   not show yet, as its query has not created its memory pool there, counts against that
 //!   process's free memory here.
-//! - A query starts when, on each of its processes, what is free less the needs of the queries
-//!   that wait ahead of it holds its need. Interactive queries wait ahead of background ones,
-//!   each in the order they came, but a background query that waited longer than [`AGING`]
-//!   waits ahead of all.
+//! - A query starts when, on each of its processes, what is free less the needs of the queries that
+//!   wait ahead of it holds its need. Queries wait in the order of how long they count as having
+//!   waited: the time they waited, and [`AGING`] more for each halving of their need below a heavy
+//!   query's floor ([`head_start`]), and [`AGING`] more for an interactive query, at most
+//!   [`MAX_WAIT`] more in all. So of two queries below the floor, one that needs a quarter as much
+//!   as the other starts ahead of it unless the other waited twice [`AGING`] longer: the queue is
+//!   shortest first, as SQL Server serves its queues of cheaper queries first and the CPU slots
+//!   serve the queries that did the least, and no need waits for the whole queue while one a little
+//!   smaller waits for none of it. Queries of similar needs wait in the order they came, and a
+//!   query once ahead of another of more need for long enough waits ahead of all that come later.
 //! - A query that needs at most what a light query holds on each process, as one whose plan
 //!   streams its rows, starts at once, whatever the memory: the governor lets light queries hold
 //!   their allowance even past the budget.
-//! - A query that needs at most an eighth of a heavy query's floor is small. It starts as soon as
-//!   what is free holds it, however long others waited: short queries keep their latency beside
-//!   long ones, as SQL Server's small-query grants do. [`AGING`] orders the queries that wait; it
-//!   does not hold small ones back.
-//! - The first to wait starts while only small queries this process granted run, or none: a query
-//!   that needs more than a process's budget runs alone, and wrong needs make queries run one at
-//!   a time. A background query waits for no interactive query: those read little and end soon,
-//!   and a stream of them would hold it back for as long as it lasts.
+//! - The first to wait starts while only small queries this process granted run, those that need at
+//!   most an eighth of a heavy query's floor, or none: a query that needs more than a process's
+//!   budget runs alone, and wrong needs make queries run one at a time. A background query waits
+//!   for no interactive query: those read little and end soon, and a stream of them would hold it
+//!   back for as long as it lasts.
 //! - The first to wait starts once it waited [`MAX_WAIT`], whatever the memory, but at most one
 //!   query starts so every [`OVERDUE_GAP`]: a query that holds its grant without running, as one
 //!   whose client stopped reading, delays the others a minute, not for ever.
@@ -73,7 +76,8 @@ use self::needs::prior;
 pub(crate) use self::needs::{Need, NeedModel, NeedSource, Run, estimated_state};
 use crate::priority::QueryPriority;
 
-/// How long a background query waits before it waits ahead of every other query.
+/// How much longer than it waited a query counts as having waited for each halving of its need
+/// below a heavy query's floor, and an interactive query for being one.
 pub(crate) const AGING: Duration = Duration::from_secs(10);
 /// How long the first waiting query waits before it starts whatever the memory: a query that
 /// holds its grant without running, as one whose client stopped reading, would make it wait for
@@ -85,7 +89,8 @@ const OVERDUE_GAP: Duration = Duration::from_secs(5);
 /// How often a query that waits for memory looks again, besides when a query starts or ends: what
 /// running queries hold changes without either.
 const MEMORY_POLL: Duration = Duration::from_millis(20);
-/// A query whose plan needs at most this share of a heavy query's floor is small.
+/// A query whose plan needs at most this share of a heavy query's floor is small: it holds back
+/// no first waiter.
 const SMALL_DIVISOR: usize = 8;
 /// How long after a query ends what it held is waited for from its processes: a part of it that
 /// never created its memory pool reports nothing.
@@ -294,7 +299,9 @@ struct Waiter {
     need: Need,
     placement: PlacementKind,
     limits: Limits,
-    small: bool,
+    /// How much longer than it waited it counts as having waited: see [`head_start`], and
+    /// [`AGING`] more if it is interactive, at most [`MAX_WAIT`] in all.
+    head_start: Duration,
     /// Whether it needs at most what a light query holds on each process.
     light: bool,
 }
@@ -303,10 +310,41 @@ impl Waiter {
     fn set_need(&mut self, need: Need) {
         let Limits { floor, light, .. } = self.limits;
         self.need = need;
-        self.small =
-            need.here <= floor.here / SMALL_DIVISOR && need.worker <= floor.worker / SMALL_DIVISOR;
+        let interactive = match self.priority {
+            QueryPriority::Interactive => AGING,
+            QueryPriority::Background => Duration::ZERO,
+        };
+        self.head_start = (head_start(need, floor) + interactive).min(MAX_WAIT);
         self.light = need.here <= light.here && need.worker <= light.worker;
     }
+
+    /// Whether it needs at most an eighth of a heavy query's floor on each process.
+    fn small(&self) -> bool {
+        let Limits { floor, .. } = self.limits;
+        self.need.here <= floor.here / SMALL_DIVISOR
+            && self.need.worker <= floor.worker / SMALL_DIVISOR
+    }
+
+    /// How long it counts as having waited at `now`.
+    fn waited(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.since) + self.head_start
+    }
+}
+
+/// How much longer than it waited a query that needs `need` counts as having waited, given a
+/// heavy query's `floor`: [`AGING`] for each halving of its need below the floor, on the process
+/// where its need is the largest share of the floor, smoothly in between, and at most
+/// [`MAX_WAIT`], after which the first to wait starts anyway. A need of the floor or more counts
+/// as no more.
+fn head_start(need: Need, floor: Need) -> Duration {
+    let share = |need: usize, floor: usize| match (need, floor) {
+        (0, _) => 0.0,
+        (_, 0) => f64::INFINITY,
+        (need, floor) => need as f64 / floor as f64,
+    };
+    let share = share(need.here, floor.here).max(share(need.worker, floor.worker));
+    let most = MAX_WAIT.as_secs_f64() / AGING.as_secs_f64();
+    AGING.mul_f64((-share.log2()).clamp(0.0, most))
 }
 
 /// When a query first came to wait for memory, and its place among those that wait: a query that
@@ -541,7 +579,7 @@ impl MemoryAdmission {
         if start == Start::Overdue {
             state.last_overdue = Some(now);
         }
-        let grants = state.start(id, query, takes, waiter.small || waiter.light);
+        let grants = state.start(id, query, takes, waiter.small() || waiter.light);
         drop(state);
         self.changed.notify_waiters();
         Some((start, grants, waiter.need))
@@ -584,10 +622,6 @@ impl State {
                 free.get(site).copied().unwrap_or(0) >= reserved.saturating_add(*bytes)
             })
         };
-        // A small query starts as soon as what is free holds it, however long others waited.
-        if waiter.small && fits(&free, &HashMap::new()) {
-            return Some((Start::Fits, takes));
-        }
         let mut ahead = HashMap::new();
         for earlier in &order[..position] {
             let Some(earlier) = self.waiting.get(earlier) else {
@@ -626,23 +660,17 @@ impl State {
         overdue.then_some((Start::Overdue, takes))
     }
 
-    /// The waiting queries in the order they start: a background query that waited longer than
-    /// [`AGING`] first, then interactive queries, then background ones, each in the order they
-    /// came.
+    /// The waiting queries in the order they start: the one that counts as having waited the
+    /// longest first ([`Waiter::waited`]), and of those that count as having waited as long, the
+    /// one that came first.
     fn order(&self, now: Instant) -> Vec<u64> {
-        let background = |waiter: &Waiter| waiter.priority == QueryPriority::Background;
-        let aged = self
+        let mut order: Vec<(Duration, u64)> = self
             .waiting
             .iter()
-            .find(|(_, waiter)| background(waiter))
-            .filter(|(_, waiter)| now.duration_since(waiter.since) >= AGING)
-            .map(|(id, _)| *id);
-        let interactive = self.waiting.iter().filter(|(_, w)| !background(w));
-        let later = self.waiting.iter().filter(|(_, w)| background(w));
-        aged.into_iter()
-            .chain(interactive.map(|(id, _)| *id))
-            .chain(later.map(|(id, _)| *id).filter(|id| Some(*id) != aged))
-            .collect()
+            .map(|(id, waiter)| (waiter.waited(now), *id))
+            .collect();
+        order.sort_unstable_by(|(a, a_id), (b, b_id)| b.cmp(a).then(a_id.cmp(b_id)));
+        order.into_iter().map(|(_, id)| id).collect()
     }
 
     /// What is free of each process that shows its memory, and its room, each less what it does
@@ -903,7 +931,7 @@ impl<'a> Waiting<'a> {
             need: query.need,
             placement: query.placement,
             limits,
-            small: false,
+            head_start: Duration::ZERO,
             light: false,
         };
         waiter.set_need(query.need);
