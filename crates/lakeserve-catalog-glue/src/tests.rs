@@ -1480,3 +1480,71 @@ async fn a_revalidation_that_finds_a_new_snapshot_warms_its_manifests() {
         }
     }
 }
+
+/// Credentials whose first `failures` fetches fail, as an instance or container credential
+/// endpoint that does not answer.
+#[derive(Debug)]
+struct FlakyCredentials {
+    failures: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl GlueCredentials for FlakyCredentials {
+    async fn identity(&self) -> GlueResult<Identity> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call < self.failures {
+            return Err(crate::client::GlueError::Credentials(
+                "the credential endpoint timed out".to_string(),
+            ));
+        }
+        StaticCredentials.identity().await
+    }
+}
+
+#[tokio::test]
+async fn credentials_that_could_not_be_fetched_are_retried_as_an_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&first, "7")))
+        .mount(&server)
+        .await;
+    // A fetch that fails once is retried, as an unreachable Glue is.
+    let credentials = Arc::new(FlakyCredentials {
+        failures: 1,
+        calls: Default::default(),
+    });
+    let provider = provider_with_credentials(&server, credentials);
+    provider.get_table(&db(), "t").await.unwrap();
+    // While no credentials can be fetched, the read fails as the catalog being unavailable,
+    // which held table state outlasts, not as a request that can never be signed.
+    let credentials = Arc::new(FlakyCredentials {
+        failures: usize::MAX,
+        calls: Default::default(),
+    });
+    let error = provider_with_credentials(&server, credentials)
+        .get_table(&db(), "t")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CatalogError::Unavailable(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_glue_table_pointing_at_a_missing_metadata_file_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, first, _) = table_files(&dir);
+    let missing = first.replace("00000-a", "00009-gone");
+    let server = MockServer::start().await;
+    Mock::given(target("GetTable"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&missing, "7")))
+        .mount(&server)
+        .await;
+    // A file that does not exist lasts until the table is pointed elsewhere: it is not
+    // reported as the catalog being unavailable for a while.
+    let error = provider(&server).get_table(&db(), "t").await.unwrap_err();
+    assert!(!matches!(error, CatalogError::Unavailable(_)), "{error}");
+    assert!(error.to_string().contains("does not exist"), "{error}");
+    assert!(error.to_string().contains("00009-gone"), "{error}");
+}
