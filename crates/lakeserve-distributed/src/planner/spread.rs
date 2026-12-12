@@ -6,7 +6,8 @@
 //! results, and no two workers read one file's metadata. But the stages of other queries read each
 //! range on the worker that owns it, so one worker reading a whole query reads the ranges that
 //! other workers hold from object storage, as if they were not cached. Spread over the owners of
-//! its ranges, each range is read where it is cached, on the cores of every worker.
+//! its ranges, a partitioned scan reads each range where it is cached. A collected join reads
+//! its other side whole on each worker of its stage, even the ranges another worker holds.
 //!
 //! What each costs depends on where the ranges were read and on how busy the workers are:
 //!
@@ -39,6 +40,8 @@
 //! The rates are those of a worker reading Parquet from object storage, measured on Graviton4
 //! hosts against S3 (see the constants). The choice follows from their ratios and the query's own
 //! data, locality and load, not from a size threshold.
+
+use std::collections::BTreeMap;
 
 use datafusion::datasource::listing::PartitionedFile;
 use lakeserve_mesh::WorkerInfo;
@@ -117,6 +120,77 @@ struct Share {
     tasked: bool,
 }
 
+/// Where a range is read when the query spreads. Leaf stages split their partitioned
+/// ranges between workers and repeat the rest on just those workers. Above an exchange
+/// every worker runs a task. Work with no repeated scans is placed together as stage zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Read {
+    Partitioned(usize),
+    Repeated(usize),
+    All,
+}
+
+impl Default for Read {
+    fn default() -> Self {
+        Self::Partitioned(0)
+    }
+}
+
+/// The owner of each range for locality, and the indices read on each worker if spread.
+/// Only partitioned ranges compete for space under the stage's load bound.
+fn distribute(
+    workers: &[WorkerInfo],
+    ranges: &[(&Split, Read)],
+    bound: f64,
+) -> (Vec<usize>, Vec<Vec<usize>>) {
+    #[derive(Default)]
+    struct Leaf {
+        partitioned: Vec<usize>,
+        repeated: Vec<usize>,
+    }
+    let mut leaves = BTreeMap::<usize, Leaf>::new();
+    let mut owners = vec![0; ranges.len()];
+    let mut runs = vec![vec![]; workers.len()];
+    for (i, &(split, read)) in ranges.iter().enumerate() {
+        match read {
+            Read::Partitioned(stage) => {
+                leaves.entry(stage).or_default().partitioned.push(i);
+                continue;
+            }
+            Read::Repeated(stage) => leaves.entry(stage).or_default().repeated.push(i),
+            Read::All => {
+                for run in &mut runs {
+                    run.push(i);
+                }
+            }
+        }
+        owners[i] = owner_of(workers, location(&split.file), split.range).unwrap_or_default();
+    }
+    for Leaf {
+        partitioned,
+        repeated,
+    } in leaves.into_values()
+    {
+        let splits = partitioned.iter().map(|&i| ranges[i].0).collect::<Vec<_>>();
+        // If sampling missed the stage's partitioned ranges, assume all workers take part.
+        let mut participants = vec![partitioned.is_empty(); workers.len()];
+        for (i, owner) in partitioned
+            .into_iter()
+            .zip(spread_owners(workers, &splits, bound))
+        {
+            owners[i] = owner;
+            runs[owner].push(i);
+            participants[owner] = true;
+        }
+        for (run, participates) in runs.iter_mut().zip(participants) {
+            if participates {
+                run.extend_from_slice(&repeated);
+            }
+        }
+    }
+    (owners, runs)
+}
+
 /// Chooses whether `splits`, which decode `decoded` bytes, run whole on one of `workers` or
 /// spread over the owners of their ranges, where spreading runs `stages` tasks on each worker
 /// and places ranges within `bound` of each worker's share. `recent` gives how busy each worker
@@ -124,7 +198,7 @@ struct Share {
 /// do not own from their owners' caches.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn choose(
-    splits: &[&Split],
+    mut splits: Vec<(&Split, Read)>,
     decoded: u64,
     stages: usize,
     workers: &[WorkerInfo],
@@ -136,14 +210,13 @@ pub(super) fn choose(
 ) -> (Choice, Vec<f64>, Memory) {
     // As `by_owned_bytes` bounds the rendezvous scores of a task: past the budget, the largest
     // splits stand for the rest.
-    let mut weighed: Vec<&Split> = splits.to_vec();
     let limit = (OWNER_SCORE_BUDGET / workers.len().max(1)).max(1);
-    if weighed.len() > limit {
-        weighed.select_nth_unstable_by(limit - 1, |a, b| b.bytes.cmp(&a.bytes));
-        weighed.truncate(limit);
+    if splits.len() > limit {
+        splits.select_nth_unstable_by(limit - 1, |a, b| b.0.bytes.cmp(&a.0.bytes));
+        splits.truncate(limit);
     }
-    let total: u64 = weighed.iter().map(|split| split.bytes).sum();
-    let Some(largest) = weighed.iter().max_by_key(|split| split.bytes) else {
+    let total: u64 = splits.iter().map(|(split, _)| split.bytes).sum();
+    let Some((largest, _)) = splits.iter().max_by_key(|(split, _)| split.bytes) else {
         return (
             Choice::Whole((0..workers.len()).map(|worker| (worker, 0)).collect()),
             vec![],
@@ -163,9 +236,9 @@ pub(super) fn choose(
     // The share of each range's columns that each worker read, its columns taken as alike in size,
     // and the most that any worker read.
     let readers = locality.readers(
-        weighed
+        splits
             .iter()
-            .map(|split| (location(&split.file), split.range, &split.columns[..])),
+            .map(|(split, _)| (location(&split.file), split.range, &split.columns[..])),
     );
     let read: Vec<Vec<f64>> = readers
         .iter()
@@ -185,12 +258,11 @@ pub(super) fn choose(
         .iter()
         .map(|shares| shares.iter().copied().fold(0.0, f64::max))
         .collect();
-    // Spread, each range goes where a fanned-out stage places it.
-    let owners = spread_owners(workers, &weighed, bound);
+    let (owners, runs) = distribute(workers, &splits, bound);
     // A worker holds what it read, and is taken to hold what it owns and no worker is known to
     // have read, as owners do once a stage reads it.
     let mut held = vec![0u64; workers.len()];
-    for (i, (split, &owner)) in weighed.iter().zip(&owners).enumerate() {
+    for (i, ((split, _), &owner)) in splits.iter().zip(&owners).enumerate() {
         for (worker, held) in held.iter_mut().enumerate() {
             let unread = if worker == owner { 1.0 - most[i] } else { 0.0 };
             *held += (split.bytes as f64 * (read[i][worker] + unread)).round() as u64;
@@ -198,9 +270,9 @@ pub(super) fn choose(
     }
     let decoded_of = |split: &Split| decoded as f64 * split.bytes as f64 / total as f64;
     // With peer reads, the owner of each range, whose cache a worker reads it from.
-    let owner: Vec<Option<usize>> = weighed
+    let owner: Vec<Option<usize>> = splits
         .iter()
-        .map(|split| match peer_reads {
+        .map(|(split, _)| match peer_reads {
             true => owner_of(workers, location(&split.file), split.range),
             false => None,
         })
@@ -210,10 +282,10 @@ pub(super) fn choose(
     // elsewhere, and those that none read nowhere, the most read by one worker standing for all
     // that any read. With peer reads, a worker reads what the range's owner holds from it, and
     // the rest through it; the owner keeps what it serves, and the worker what it reads again.
-    let shares = |runner: &dyn Fn(usize) -> usize, warmed: bool| {
+    let shares = |whole: Option<usize>, warmed: bool| {
         let mut shares = vec![Share::default(); workers.len()];
-        for (i, split) in weighed.iter().enumerate() {
-            let worker = runner(i);
+        let mut charge = |i: usize, worker: usize| {
+            let split = splits[i].0;
             shares[worker].tasked = true;
             let bytes = decoded_of(split);
             let own = read[i][worker];
@@ -236,6 +308,16 @@ pub(super) fn choose(
             if let Some(owner) = owner {
                 shares[owner].served += bytes * (1.0 - warm);
             }
+        };
+        match whole {
+            Some(worker) => (0..splits.len()).for_each(|i| charge(i, worker)),
+            None => {
+                for (worker, run) in runs.iter().enumerate() {
+                    for &i in run {
+                        charge(i, worker);
+                    }
+                }
+            }
         }
         shares
     };
@@ -250,20 +332,21 @@ pub(super) fn choose(
     // order.
     let wholes: Vec<(f64, f64)> = (0..workers.len())
         .map(|worker| {
-            let (cost, idle) = cost(&shares(&|_| worker, false), 1, workers, recent);
+            let (cost, idle) = cost(&shares(Some(worker), false), 1, workers, recent);
             (cost, idle[worker])
         })
         .collect();
     let mut ranking = fallback;
     ranking.sort_by_key(|&worker| std::cmp::Reverse(held[worker]));
     ranking.sort_by(|&a, &b| wholes[a].0.total_cmp(&wholes[b].0));
-    let whole_shares = shares(&|_| ranking[0], false);
+    let whole_shares = shares(Some(ranking[0]), false);
     let whole = wholes[ranking[0]].0;
-    let (spread, spread_idle) = cost(&shares(&|i| owners[i], false), stages, workers, recent);
+    let (spread, spread_idle) = cost(&shares(None, false), stages, workers, recent);
     log::debug!(
-        "{} ranges decoding {decoded} bytes in {stages} stages, recent {:?}: whole on {} {whole:.4} s, \
+        "{} ranges decoding {decoded} bytes in {stages} stages ({} reads), recent {:?}: whole on {} {whole:.4} s, \
          spread {spread:.4} s",
-        weighed.len(),
+        splits.len(),
+        runs.iter().map(Vec::len).sum::<usize>(),
         recent
             .iter()
             .map(|r| (r.delays.len(), mean(&r.delays), r.jobs, r.running))
@@ -278,8 +361,8 @@ pub(super) fn choose(
     // snoopy caching), and a passing change of load is not worth a switch.
     let memory = memory.unwrap_or_default();
     let cheaper = spread < whole;
-    let warm_whole = || cost(&shares(&|_| ranking[0], true), 1, workers, recent).0;
-    let warm_spread = || cost(&shares(&|i| owners[i], true), stages, workers, recent).0;
+    let warm_whole = || cost(&shares(Some(ranking[0]), true), 1, workers, recent).0;
+    let warm_spread = || cost(&shares(None, true), stages, workers, recent).0;
     let (now, this_warm, other_now, other_warm) = match cheaper {
         true => (spread, warm_spread(), whole, warm_whole()),
         false => (whole, warm_whole(), spread, warm_spread()),
@@ -484,6 +567,13 @@ mod tests {
             .collect()
     }
 
+    fn partitioned<'a>(splits: &[&'a Split]) -> Vec<(&'a Split, Read)> {
+        splits
+            .iter()
+            .map(|&split| (split, Read::default()))
+            .collect()
+    }
+
     /// The choice with each worker running `jobs` lately, its small work delayed by about as many
     /// times 10 ms.
     fn pick(
@@ -497,7 +587,15 @@ mod tests {
     ) -> Choice {
         let recent: Vec<Recent> = jobs.iter().map(|&jobs| loaded(jobs)).collect();
         choose(
-            splits, decoded, stages, workers, BOUND, &recent, locality, previous, false,
+            partitioned(splits),
+            decoded,
+            stages,
+            workers,
+            BOUND,
+            &recent,
+            locality,
+            previous,
+            false,
         )
         .0
     }
@@ -539,6 +637,25 @@ mod tests {
             }
         }
         locality
+    }
+
+    #[test]
+    fn a_repeated_scan_runs_only_on_workers_of_its_own_stage() {
+        let workers = workers();
+        let splits = splits(4, 8 << 20);
+        let ranges = [
+            (&splits[0], Read::Partitioned(1)),
+            (&splits[0], Read::Repeated(1)),
+            (&splits[2], Read::All),
+            (&splits[3], Read::Partitioned(2)),
+        ];
+        let (owners, runs) = distribute(&workers, &ranges, BOUND);
+        for (i, run) in runs.iter().enumerate() {
+            assert_eq!(run.contains(&0), owners[0] == i);
+            assert_eq!(run.contains(&1), owners[0] == i);
+            assert!(run.contains(&2));
+            assert_eq!(run.contains(&3), owners[3] == i);
+        }
     }
 
     #[test]
@@ -690,7 +807,7 @@ mod tests {
         // Each worker is expected to take its own time when idle: cold where it holds nothing.
         let recent: Vec<Recent> = [6.0, 0.0, 0.0, 2.0].map(loaded).to_vec();
         let (_, idle, _) = choose(
-            &refs,
+            partitioned(&refs),
             32 << 20,
             1,
             &workers,
@@ -716,7 +833,7 @@ mod tests {
         let mut recent: Vec<Recent> = [2.0; 4].map(loaded).to_vec();
         let choice = |recent: &[Recent]| {
             let chosen = choose(
-                &refs,
+                partitioned(&refs),
                 32 << 20,
                 1,
                 &workers,
@@ -794,7 +911,7 @@ mod tests {
         let mut runs = 0;
         loop {
             let (choice, _, kept) = choose(
-                &refs,
+                partitioned(&refs),
                 768 << 20,
                 1,
                 &workers,
@@ -841,7 +958,7 @@ mod tests {
         let recent: Vec<Recent> = jobs.map(loaded).to_vec();
         let first = |peer_reads| {
             let chosen = choose(
-                &refs,
+                partitioned(&refs),
                 64 << 20,
                 1,
                 &workers,
@@ -869,7 +986,7 @@ mod tests {
         let idle = vec![Recent::default(); 4];
         let times = |peer_reads| {
             let (choice, times, _) = choose(
-                &refs,
+                partitioned(&refs),
                 64 << 20,
                 1,
                 &workers,

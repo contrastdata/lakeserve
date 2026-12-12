@@ -171,9 +171,11 @@ impl StagePlanner<'_> {
         let (ranking, idle) = match small {
             true => whole_or_spread(
                 &self.query.cluster,
-                units
-                    .iter()
-                    .flat_map(|unit| unit.splits.iter().map(|(_, split)| split)),
+                units.iter().flat_map(|unit| {
+                    unit.splits
+                        .iter()
+                        .map(|(_, split)| (split, super::Read::default()))
+                }),
                 bytes,
                 1,
                 self.workers,

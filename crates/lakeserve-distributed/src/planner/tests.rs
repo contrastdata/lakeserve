@@ -1063,6 +1063,65 @@ async fn a_small_query_spreads_over_the_owners_that_hold_its_ranges() {
     assert_eq!(placer.place_leaf(&partitioned, false).len(), 1);
 }
 
+/// The same warm ranges can be worth spreading when the stage splits them, but
+/// not when each worker would have to fetch all the ranges it does not hold.
+#[tokio::test]
+async fn a_small_join_spreads_only_when_it_can_divide_the_work() {
+    let workers = [worker("a", 4), worker("b", 4)].map(|mut worker| {
+        worker.address = format!("{}:1", worker.id);
+        worker
+    });
+    let options = DistributedOptions::default();
+    let placer = planner(&workers, &options).await;
+    let large = files_of("t", 12, 8 << 20);
+    let small = files_of("dim", 1, 1 << 20);
+    read_by_owners(&placer, &large);
+    read_by_owners(&placer, &small);
+    let join = |build, probe, join_type| -> Arc<dyn ExecutionPlan> {
+        let join = hash_join(build, probe, join_type, PartitionMode::CollectLeft)
+            .build()
+            .unwrap();
+        Arc::new(CoalescePartitionsExec::new(Arc::new(join)))
+    };
+    let check = |plan, repeated, whole| {
+        assert_eq!(
+            replicated_scans(&plan, 0),
+            HashSet::from([node_id(repeated)])
+        );
+        assert_eq!(placer.single_worker_plan(&plan).unwrap().is_some(), whole);
+    };
+    // One probe file gives the leaf stage only one reader of the large build.
+    check(
+        join(Arc::clone(&large), Arc::clone(&small), JoinType::Inner),
+        &large,
+        true,
+    );
+    // Preserving the build splits that side instead. Only the small scan repeats.
+    check(
+        join(Arc::clone(&large), Arc::clone(&small), JoinType::LeftSemi),
+        &small,
+        false,
+    );
+    // A grouped probe can also be repeated when that lets the leaf split the larger side.
+    let grouped = grouped_count_of(Arc::clone(&small), 8);
+    check(
+        join(Arc::clone(&large), Arc::clone(&grouped), JoinType::Inner),
+        &small,
+        false,
+    );
+    // With both sides grouped the join runs above an exchange. Each worker reads
+    // the large build in full, even though the probe has just one file.
+    check(
+        join(
+            grouped_count_of(Arc::clone(&large), 8),
+            grouped,
+            JoinType::Inner,
+        ),
+        &large,
+        true,
+    );
+}
+
 /// Classifying a plan, which happens several times before it is planned, only predicts where its
 /// small work runs: the choice that the next weighing continues from is recorded once, when the
 /// work is placed.
@@ -1082,11 +1141,12 @@ async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does(
     let columns = qualify::read_column_names(config);
     let splits = split::reading(split::split_files(qualify::scan_files(config)), &columns);
     let cluster = &placer.query.cluster;
-    let key = work_key(&splits.iter().collect::<Vec<_>>());
+    let ranges = splits.iter().map(|split| (split, Read::default()));
+    let key = work_key(&ranges.clone().collect::<Vec<_>>());
     let weigh = |weighing| {
         whole_or_spread(
             cluster,
-            splits.iter(),
+            ranges.clone(),
             96 << 20,
             1,
             &workers,

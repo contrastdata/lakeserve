@@ -61,21 +61,26 @@ caches it, so the one worker of a small query would read the ranges other worker
 object storage.
 
 The coordinator records which workers read each column of each file range, and times the tasks it
-runs on each worker. For a query, and for each stage, small enough for one worker, it estimates both
-ways: whole on one worker, which reads the ranges it holds and fetches the rest; or spread over the
-owners of its ranges, each reading its own. Under load a task waits before it runs, and work spread
-over several workers waits for the slowest of them, so each way is costed by the expected time of
-its slowest task, from the waits that recent tasks on each worker met, scaled by the tasks it runs
-now against those it ran on average. A task counts as having waited only as far as other tasks ran
-beside it: one that ran alone and took longer than estimated, such as a whole query's joins, waited
-for nothing. To that it adds the core time it takes from the tasks running there. On an idle cluster
-a small query whose ranges other workers hold is spread; on a busy one it stays whole, unless
-reading the ranges elsewhere costs more than the waits spreading adds. Whole, it runs on the worker
-where it is expected to finish first: one that holds its ranges, unless that worker waits longer
-than another takes to fetch them, and the least busy of several that hold them. Data that no worker
-has read is read whole by the worker that owns most of it, which then holds it. A query keeps the
-way it runs until the other, once its data is warm, would have saved as much as its first, colder
-run costs.
+runs on each worker. For a query or stage small enough for one worker it compares running it whole
+on one worker, which reads the ranges it holds and fetches the rest, with spreading it over the
+owners of its ranges. When weighing a whole query, the coordinator counts a join input that the
+stage reads in full once for each worker running the stage. A stage that splits files between
+workers repeats that input only on workers with a share of the files. A stage that reads a hash
+exchange repeats it on all workers.
+
+Work spread over several workers waits for the slowest of them. The coordinator estimates this
+wait from the waits that recent tasks on each worker met, scaled by the tasks it runs now against
+those it ran on average. A task counts as having waited only as far as other tasks ran beside it.
+A task that ran alone and took longer than estimated, such as a whole query's joins, waited for
+nothing. The coordinator also counts the core time each task takes from other tasks running there.
+
+Spreading a query can save time on an idle cluster when several workers hold different parts of
+its input. On a busy cluster the extra wait can outweigh that saving. A query that runs whole goes
+to the worker where it is expected to finish first. A worker that holds its ranges is preferred
+unless it waits longer than another takes to fetch them. Of several workers that hold them, the
+least busy is preferred. Data that no worker has read is read whole by the worker that owns most
+of it, which then holds it. A query keeps the way it runs until the other, once its data is warm,
+would have saved as much as its first, colder run costs.
 `lakeserve.distributed.spread_by_cost = false` keeps every such query whole.
 
 Workers also read one another's caches (`lakeserve.distributed.peer_cache_reads`, on by default).

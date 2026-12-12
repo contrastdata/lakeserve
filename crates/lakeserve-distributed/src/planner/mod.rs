@@ -26,7 +26,7 @@ mod write_tests;
 mod write_worker_tests;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -82,6 +82,7 @@ use self::qualify::{
 };
 pub(crate) use self::split::{RANGE_BYTES, placement_ranges, ranked_workers, run_bounds};
 use self::split::{Split, split_files};
+use self::spread::Read;
 pub(crate) use self::stages::strip_orphaned_dynamic_filters;
 use self::stages::{PlannedExchange, StagePlan, encode_stage};
 pub(crate) use self::write::small_write;
@@ -751,7 +752,7 @@ fn expected_workers(
     // After pruning, placement no longer takes the few ranges left for few.
     let ranges = match options.join_pruning_placement {
         true => usize::MAX,
-        false => scans.splits.len(),
+        false => scans.ranges(),
     };
     let single = runs_on_single_worker(
         scans.placement_bytes(options),
@@ -792,11 +793,20 @@ fn single_worker_ranking(
     // Peer reads where they happen: of files of stores the caches serve, on workers that serve.
     let stores = scans.files.iter().map(|&(store, _)| store);
     let peer_reads = split::reads_peers(options.peer_cache_reads, workers, stores);
+    let (stages, collects) = spread_stages(plan);
+    let reads = if workers.len() > 1 && options.spread_by_cost && collects {
+        spread_reads(plan, options, workers)
+    } else {
+        HashMap::new()
+    };
     let (ranking, idle) = whole_or_spread(
         cluster,
-        scans.splits.iter(),
+        scans.splits.iter().flat_map(|(node, splits)| {
+            let read = reads.get(node).copied().unwrap_or_default();
+            splits.iter().map(move |split| (split, read))
+        }),
         scans.placement_bytes(options),
-        spread_stages(plan),
+        stages,
         workers,
         options,
         weighing,
@@ -819,10 +829,14 @@ struct WholeRun {
 }
 
 /// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
-/// for each hash repartition, which becomes an exchange between stages.
-fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> usize {
+/// for each hash repartition, which becomes an exchange between stages. Also whether
+/// any join could repeat a scan on several workers, worth inspecting the stages for.
+fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> (usize, bool) {
+    let mut collects = false;
     let mut stages = 1;
     let _ = plan.apply(|node| {
+        collects =
+            collects || portability::split(node.as_ref()) == portability::Split::CollectsBuild;
         if node
             .downcast_ref::<datafusion::physical_plan::repartition::RepartitionExec>()
             .is_some_and(|repartition| {
@@ -836,7 +850,7 @@ fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> usize {
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    stages
+    (stages, collects)
 }
 
 /// Whether weighing a piece of work places it, and so records the choice that the next weighing
@@ -855,7 +869,7 @@ enum Weighing {
 /// runs whole on the worker owning the most of it.
 fn whole_or_spread<'a>(
     cluster: &Cluster,
-    splits: impl Iterator<Item = &'a split::Split> + Clone,
+    splits: impl Iterator<Item = (&'a Split, Read)> + Clone,
     decoded: u64,
     stages: usize,
     workers: &[WorkerInfo],
@@ -864,14 +878,15 @@ fn whole_or_spread<'a>(
     peer_reads: bool,
 ) -> (Option<Vec<(usize, u64)>>, Vec<f64>) {
     if workers.len() < 2 || !options.spread_by_cost {
-        return (Some(split::by_owned_bytes(workers, splits)), vec![]);
+        let ranges = splits.map(|(split, _)| split);
+        return (Some(split::by_owned_bytes(workers, ranges)), vec![]);
     }
-    let splits: Vec<&split::Split> = splits.collect();
+    let splits: Vec<_> = splits.collect();
     let recent = cluster.recent(workers);
     let work = work_key(&splits);
     let previous = cluster.previous_choice(work);
     let (choice, idle, memory) = spread::choose(
-        &splits,
+        splits,
         decoded,
         stages,
         workers,
@@ -890,11 +905,13 @@ fn whole_or_spread<'a>(
     }
 }
 
-/// What identifies a piece of work across queries: the ranges and columns it reads.
-fn work_key(splits: &[&split::Split]) -> u64 {
+/// What identifies a piece of work across queries: the ranges and columns it reads,
+/// and which it repeats when spread.
+fn work_key(splits: &[(&Split, Read)]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = twox_hash::XxHash3_64::default();
-    for split in splits {
+    for (split, read) in splits {
+        read.hash(&mut hasher);
         split.file.object_meta.location.as_ref().hash(&mut hasher);
         split.range.hash(&mut hasher);
         split.columns.hash(&mut hasher);
@@ -910,7 +927,59 @@ pub(crate) fn replicated_scans(
     plan: &Arc<dyn ExecutionPlan>,
     rows_inline_max: usize,
 ) -> HashSet<usize> {
-    fn walk(plan: &Arc<dyn ExecutionPlan>, found: &mut HashSet<usize>, rows_inline_max: usize) {
+    replicating_stages(plan, rows_inline_max)
+        .into_iter()
+        .flat_map(|stage| stage.replicated)
+        .collect()
+}
+
+/// Which scans would be read whole if the query were spread. An intermediate stage runs
+/// on every worker. A leaf stage runs only where its partitioned ranges are placed.
+fn spread_reads(
+    plan: &Arc<dyn ExecutionPlan>,
+    options: &DistributedOptions,
+    workers: &[WorkerInfo],
+) -> HashMap<usize, Read> {
+    let mut reads = HashMap::new();
+    for (i, stage) in replicating_stages(plan, options.replicated_rows_inline_max_size)
+        .into_iter()
+        .enumerate()
+    {
+        if stage.replicated_bytes > options.replicated_scan_max_size {
+            continue;
+        }
+        let read = if stage.exchanges.is_empty() {
+            if key_groups(&stage.partitioned).is_none() {
+                continue;
+            }
+            for scan in stage.partitioned {
+                reads.insert(scan.node, Read::Partitioned(i + 1));
+            }
+            Read::Repeated(i + 1)
+        } else if workers.iter().all(|w| !w.address.is_empty())
+            && co_partitioned(&stage.exchanges).unwrap_or(false)
+        {
+            Read::All
+        } else {
+            continue;
+        };
+        for node in stage.replicated {
+            reads.insert(node, read);
+        }
+    }
+    reads
+}
+
+/// Stages that could repeat scans if the planner cut this plan, without placing anything.
+fn replicating_stages(
+    plan: &Arc<dyn ExecutionPlan>,
+    rows_inline_max: usize,
+) -> Vec<StageInputs<'_>> {
+    fn walk<'a>(
+        plan: &'a Arc<dyn ExecutionPlan>,
+        found: &mut Vec<StageInputs<'a>>,
+        rows_inline_max: usize,
+    ) {
         if GatherMode::of(plan).is_some() && stage(plan.children()[0], found, rows_inline_max) {
             return;
         }
@@ -918,31 +987,35 @@ pub(crate) fn replicated_scans(
             walk(child, found, rows_inline_max);
         }
     }
-    fn stage(
-        plan: &Arc<dyn ExecutionPlan>,
-        found: &mut HashSet<usize>,
+    fn stage<'a>(
+        plan: &'a Arc<dyn ExecutionPlan>,
+        found: &mut Vec<StageInputs<'a>>,
         rows_inline_max: usize,
     ) -> bool {
         let mut leaf = StageInputs::carrying(rows_inline_max);
         if leaf_qualifies(plan, &mut leaf) && leaf.has_files() && leaf.disjoint() {
-            found.extend(leaf.replicated);
+            if !leaf.replicated.is_empty() {
+                found.push(leaf);
+            }
             return true;
         }
         let mut intermediate = StageInputs::carrying(rows_inline_max);
         if !intermediate_qualifies(plan, &mut intermediate) || intermediate.exchanges.is_empty() {
             return false;
         }
-        let mut inner = HashSet::new();
+        let before = found.len();
         for exchange in &intermediate.exchanges {
-            if !stage(exchange.input, &mut inner, rows_inline_max) {
+            if !stage(exchange.input, found, rows_inline_max) {
+                found.truncate(before);
                 return false;
             }
         }
-        found.extend(inner);
-        found.extend(intermediate.replicated);
+        if !intermediate.replicated.is_empty() {
+            found.push(intermediate);
+        }
         true
     }
-    let mut found = HashSet::new();
+    let mut found = vec![];
     // The client reads one stream, which gathers a plan of several partitions.
     if plan.properties().partitioning.partition_count() > 1
         && stage(plan, &mut found, rows_inline_max)
@@ -1453,10 +1526,10 @@ impl<'a> StagePlanner<'a> {
         else {
             return Ok(None);
         };
-        if scans.splits.is_empty() {
+        let ranges = scans.ranges();
+        if ranges == 0 {
             return Ok(None);
         }
-        let ranges = scans.splits.len();
         let whole = single_worker_ranking(
             &self.query.cluster,
             plan,
@@ -1521,7 +1594,7 @@ impl<'a> StagePlanner<'a> {
             file_tables,
             shared_builds: encoded.builds,
             routing_builds: encoded.routing_builds,
-            reads: split::reads(&scans.splits),
+            reads: split::reads(scans.splits.iter().flat_map(|(_, splits)| splits)),
             expected,
             owned_ranges: owned_ranges.into(),
             ..StageTask::new(Role::WorkerWhole, placement, encoded.plan)
@@ -1578,12 +1651,17 @@ struct SingleWorkerScans<'a> {
     bytes_before: u64,
     /// The bytes of the evaluated builds' rows the plan carries.
     build_bytes: u64,
-    splits: Vec<Split>,
+    /// The ranges of each scan, by node to distinguish different reads of the same file.
+    splits: Vec<(usize, Vec<Split>)>,
     /// The scans' files, each with the URL of the object store it is read through.
     files: Vec<(&'a str, &'a PartitionedFile)>,
 }
 
 impl<'a> SingleWorkerScans<'a> {
+    fn ranges(&self) -> usize {
+        self.splits.iter().map(|(_, splits)| splits.len()).sum()
+    }
+
     /// The bytes placement weighs these scans by: what their joins see, the scans as their own
     /// filters would have cut them and the build rows they carry, if join pruning cut them; else
     /// what they read.
@@ -1600,7 +1678,7 @@ impl<'a> SingleWorkerScans<'a> {
     fn on_single_worker(&self, workers: &[WorkerInfo], options: &DistributedOptions) -> bool {
         let ranges = match self.pruned && options.join_pruning_placement {
             true => usize::MAX,
-            false => self.splits.len(),
+            false => self.ranges(),
         };
         runs_on_single_worker(
             self.placement_bytes(options),
@@ -1664,7 +1742,7 @@ impl<'a> SingleWorkerScans<'a> {
                 let columns = qualify::read_column_names(config);
                 scans
                     .splits
-                    .extend(split::reading(split_files(files), &columns));
+                    .push((node_id(node), split::reading(split_files(files), &columns)));
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
