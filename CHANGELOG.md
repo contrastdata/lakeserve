@@ -227,6 +227,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   own share over what those filters keep, rather than counting them twice. The join reorder and
   every later rule read the same estimate, so join order, build sides and modes follow it.
 
+- Repeated queries that scan the same table more than once can reuse a join order planned
+  with observed row counts. For example, TPC-DS q64 joins two copies of the date table on
+  different customer columns. On one node and on a cluster, the planner now uses those join
+  conditions to match earlier observations and avoid repeating the join search.
+
 - When choosing which side of a join to collect into one hash table, the planner checks the
   estimated row size against the space the fixed-width columns take in memory. Compressed file
   sizes could make a wide join result look cheaper to collect than a narrow table, as in TPC-DS
