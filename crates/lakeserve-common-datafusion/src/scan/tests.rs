@@ -135,6 +135,7 @@ pub(super) fn file_with_bloom_filter(values: Range<i64>) -> Result<Bytes> {
         vec![Arc::new(Int64Array::from_iter_values(values))],
     )?;
     let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(200_000))
         .set_bloom_filter_enabled(true)
         .set_bloom_filter_max_ndv(200_000)
         .set_bloom_filter_fpp(0.01)
@@ -222,6 +223,81 @@ async fn planning_drops_files_whose_bloom_filters_rule_out_the_predicate() -> Re
     assert!(index.has_offset_indexes());
     assert!(index.has_column_indexes());
     assert!(!planned.reads.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn planning_leaves_partial_bloom_coverage_to_the_scan() -> Result<()> {
+    // The last row group holds the value. Its filter is small enough that only the scan
+    // reads it, so probing the first row group cannot rule out the file.
+    let data = file_with_bloom_filter(0..201_000)?;
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&data)?;
+    assert_eq!(metadata.num_row_groups(), 2);
+    let length = |group| metadata.row_group(group).column(0).bloom_filter_length();
+    assert!(length(0).is_some_and(|n| n > 64 * 1024));
+    assert!(length(1).is_some_and(|n| n <= 64 * 1024));
+    let store = Arc::new(InMemory::new());
+    let files = same_files(&store, &data, 1).await?;
+    let store = store as Arc<dyn ObjectStore>;
+    let reads = id_equals(200_500)?
+        .probe(&store, &files[0], &Arc::new(metadata), &Probing::default())
+        .await
+        .expect("kept file");
+    assert!(reads.is_empty());
+    // A filtered LIMIT still plans the rest of the files for scan-time filtering.
+    let count = PROBE_SAMPLE_FILES + 6;
+    assert_eq!(plan_lookup_limit(data, count).await?, (count, count));
+    Ok(())
+}
+
+#[tokio::test]
+async fn different_columns_can_rule_out_different_row_groups() -> Result<()> {
+    use datafusion::logical_expr::{col, lit};
+    use datafusion::physical_expr::planner::logical2physical;
+
+    let file_schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_max_ndv(200_000)
+        .set_bloom_filter_fpp(0.01)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&file_schema), Some(props))?;
+    let many = Arc::new(Int64Array::from_iter_values(0..200_000));
+    let one = Arc::new(Int64Array::from(vec![-1; 200_000]));
+    for (a, b) in [(&many, &one), (&one, &many)] {
+        writer.write(&RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![a.clone(), b.clone()],
+        )?)?;
+        writer.flush()?;
+    }
+    let data = Bytes::from(writer.into_inner()?);
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&data)?;
+    let filter = Sbbf::read_from_column_chunk(metadata.row_group(0).column(0), &data)?
+        .expect("a Bloom filter");
+    let wanted = (-1000_i64..0)
+        .find(|v| !filter.check(v))
+        .expect("ruled out");
+    let expr = col("a").eq(lit(wanted)).and(col("b").eq(lit(wanted)));
+    let predicate = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(&file_schema))
+        .try_build(logical2physical(&expr, &file_schema))?;
+    let pruning = BloomPruning {
+        predicate: Arc::new(predicate),
+        file_schema,
+    };
+    let store = Arc::new(InMemory::new());
+    let files = same_files(&store, &data, 1).await?;
+    let store = store as Arc<dyn ObjectStore>;
+    assert!(
+        pruning
+            .probe(&store, &files[0], &Arc::new(metadata), &Probing::default())
+            .await
+            .is_none()
+    );
     Ok(())
 }
 

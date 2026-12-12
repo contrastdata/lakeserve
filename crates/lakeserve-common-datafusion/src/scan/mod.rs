@@ -818,14 +818,12 @@ impl FilePlanner {
         };
         let mut probed = None;
         if let Some(pruning) = &self.bloom_pruning
-            && pruning.has_filters(&metadata)
-        {
-            self.probing.filtered();
-        }
-        if let Some(pruning) = &self.bloom_pruning
             && self.probing.take()
         {
-            let Some(reads) = pruning.probe(&self.store, file, &metadata).await else {
+            let Some(reads) = pruning
+                .probe(&self.store, file, &metadata, &self.probing)
+                .await
+            else {
                 self.probing.rule_out();
                 return Ok(FilePlan::RuledOut);
             };
