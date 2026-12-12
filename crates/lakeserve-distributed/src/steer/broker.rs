@@ -11,7 +11,8 @@ use bytes::Bytes;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, internal_err};
 use datafusion::datasource::listing::PartitionedFile;
 use lakeserve_mesh::proto::{
-    ErrorMessage, ScanProgress, SteeredScan, WorkGrant, WorkRelease, WorkReleased, WorkRequest,
+    ErrorMessage, OwnedRange, ScanProgress, SteeredScan, WorkGrant, WorkRelease, WorkReleased,
+    WorkRequest,
 };
 use lakeserve_mesh::{Frame, FrameKind, MeshError, RequestSink, StreamSender};
 use prost::Message;
@@ -148,9 +149,8 @@ pub(crate) struct ScanBroker {
     /// The object store of the scan's files.
     store: String,
     priors: Priors,
-    /// The file range each piece reads, as the cluster's locality knows ranges: a worker given a
-    /// piece is recorded as its reader.
-    reads: HashMap<PieceKey, RangeRead>,
+    /// The file range each piece reads, and its owner.
+    reads: HashMap<PieceKey, PieceRange>,
     state: Mutex<BrokerState>,
     /// Wakes the requests waiting for pieces when the tail or a task changes.
     changed: Arc<Notify>,
@@ -337,9 +337,22 @@ impl TaskLedger {
     }
 }
 
+/// The range of a file that a piece reads.
+#[derive(Debug, Clone)]
+pub(crate) struct PieceRange {
+    /// The range as the cluster's locality knows ranges: a worker given the piece is recorded as
+    /// its reader.
+    pub(crate) read: RangeRead,
+    /// The bytes the piece reads with the worker that owns them, from whose cache another worker
+    /// given the piece reads them; none unless the scan's workers read their peers' caches.
+    pub(crate) owned: Option<OwnedRange>,
+    pub(crate) previous: Option<String>,
+}
+
 /// The answer to a request, as far as the state tells it now.
 enum Answer {
-    Grant(Vec<PartitionedFile>),
+    /// The pieces, with the owners of those that other workers own.
+    Grant(Vec<PartitionedFile>, Vec<OwnedRange>),
     Done,
     /// Ask the task's worker to give up pieces, with what it is told of the asker.
     Release(u64, String, Box<WorkRelease>),
@@ -367,7 +380,7 @@ impl ScanBroker {
         store: String,
         priors: Priors,
         planned: Vec<PlannedTask>,
-        reads: HashMap<PieceKey, RangeRead>,
+        reads: HashMap<PieceKey, PieceRange>,
     ) -> Arc<Self> {
         let now = Instant::now();
         let mut pieces = HashMap::new();
@@ -472,19 +485,68 @@ impl ScanBroker {
             .into_iter()
             .filter_map(|key| pieces.get(key).cloned())
             .collect();
+        // The new worker started none of them.
+        let owned = self.given(worker, &added, |_| true);
         let entry = SteeredScan {
             scan: self.scan,
             task,
+            peer_reads: self.tells_owners(),
             instance: ledger.instance,
             removed: removed.into_iter().map(PieceKey::released).collect(),
             added: match added.is_empty() {
                 true => None,
-                false => Some(encode_grant(&self.store, &added)?),
+                false => Some(WorkGrant {
+                    owned_ranges: owned,
+                    ..encode_grant(&self.store, &added)?
+                }),
             },
         };
         drop(state);
         self.changed.notify_waiters();
         Ok(entry)
+    }
+
+    /// Whether the workers given pieces are told their owners.
+    pub(crate) fn tells_owners(&self) -> bool {
+        self.reads.values().any(|range| range.owned.is_some())
+    }
+
+    /// Records `worker`, given `files`, as the reader of their ranges, and returns the owners of
+    /// those that other workers own, for `worker` to read them from their caches: a piece its own
+    /// task's plan placed as any the plan places, and one that `moved` from another task only
+    /// where its owner holds it. A moved piece is one another worker did not start, which its
+    /// owner holds only if it read it before: the owner, likely busy, does not fetch it for
+    /// another worker, nor is the store asked for it twice, by the owner and by the other worker's
+    /// read that goes there too.
+    fn given(
+        &self,
+        worker: &str,
+        files: &[PartitionedFile],
+        moved: impl Fn(&PieceKey) -> bool,
+    ) -> Vec<OwnedRange> {
+        let ranges: Vec<(PieceKey, &PieceRange)> = (files.iter())
+            .map(PieceKey::of)
+            .filter_map(|key| self.reads.get(&key).map(|range| (key, range)))
+            .collect();
+        let locality = self.cluster.locality();
+        locality.record(worker, ranges.iter().map(|(_, range)| &range.read));
+        (ranges.iter())
+            .filter_map(|(key, range)| {
+                let owned = range.owned.as_ref()?;
+                if owned.owner == worker {
+                    return Some(OwnedRange {
+                        owner: range.previous.clone()?,
+                        held_only: true,
+                        keep: true,
+                        ..owned.clone()
+                    });
+                }
+                Some(OwnedRange {
+                    held_only: moved(key),
+                    ..owned.clone()
+                })
+            })
+            .collect()
     }
 
     /// Notes that the gather asked for the output of `task`, which starts once it is read.
@@ -594,15 +656,11 @@ impl ScanBroker {
         let busy = self.cluster.cpu_load(&state.tasks[asker].worker);
         let given = state.tail_for(asker, busy.unwrap_or(1.0), now, self.priors);
         if !given.is_empty() {
-            let files = state.grant(asker, &given);
+            let (files, moved) = state.grant(asker, &given);
             let worker = state.tasks[asker].worker.clone();
             drop(state);
-            // The worker given the pieces caches their ranges once it reads them.
-            let reads = files
-                .iter()
-                .filter_map(|file| self.reads.get(&PieceKey::of(file)));
-            self.cluster.locality().record(&worker, reads);
-            return Ok(Answer::Grant(files));
+            let owned = self.given(&worker, &files, |key| moved.contains(key));
+            return Ok(Answer::Grant(files, owned));
         }
         let asker_idle = state.tasks[asker]
             .reported
@@ -912,12 +970,19 @@ impl BrokerState {
     }
 
     /// Takes the tail pieces at `given` out of the tail, into the ledger of `asker`.
-    fn grant(&mut self, asker: usize, given: &[usize]) -> Vec<PartitionedFile> {
+    /// Gives `asker` the pieces of the tail at `given`: the pieces, largest first, and the keys of
+    /// those that moved from another task.
+    fn grant(
+        &mut self,
+        asker: usize,
+        given: &[usize],
+    ) -> (Vec<PartitionedFile>, HashSet<PieceKey>) {
         let mut given = given.to_vec();
         given.sort_unstable_by(|a, b| b.cmp(a));
         let mut files = vec![];
         let (mut home, mut remote, mut stolen, mut moved) = (0, 0, 0, 0u64);
         let mut bytes = 0;
+        let mut moved_keys = HashSet::new();
         for index in given {
             let piece = self.tail.swap_remove(index);
             match (piece.reserved, piece.home == asker) {
@@ -927,6 +992,7 @@ impl BrokerState {
             }
             if piece.home != asker {
                 moved += piece.bytes;
+                moved_keys.insert(piece.key.clone());
             }
             bytes += piece.bytes;
             if let Some(file) = self.pieces.get(&piece.key) {
@@ -945,7 +1011,7 @@ impl BrokerState {
         SteeringCounters::add(&STEERING.remote_pieces, remote);
         SteeringCounters::add(&STEERING.stolen_pieces, stolen);
         STEERING.moved_bytes.fetch_add(moved, Ordering::Relaxed);
-        files
+        (files, moved_keys)
     }
 
     /// Records what a task gave up: its pieces go to the tail, for the task that asked. Whether
@@ -1247,15 +1313,19 @@ async fn answer(brokers: &Weak<Brokers>, request: WorkRequest) -> Result<WorkGra
         let answer = scan.answer_now(&request, fresh, &tried)?;
         fresh = false;
         match answer {
-            Answer::Grant(files) => {
+            Answer::Grant(files, owned) => {
                 log::debug!(
-                    "steered scan {} of query {}: task {} gets {} pieces",
+                    "steered scan {} of query {}: task {} gets {} pieces, {} of others' ranges",
                     scan.scan,
                     scan.query,
                     request.task,
-                    files.len()
+                    files.len(),
+                    owned.len()
                 );
-                return encode_grant(&scan.store, &files);
+                return Ok(WorkGrant {
+                    owned_ranges: owned,
+                    ..encode_grant(&scan.store, &files)?
+                });
             }
             Answer::Done => {
                 log::debug!(
@@ -1444,7 +1514,7 @@ mod tests {
 
     fn granted(answer: Answer) -> Vec<String> {
         match answer {
-            Answer::Grant(files) => names(&files),
+            Answer::Grant(files, _) => names(&files),
             Answer::Done => vec!["done".into()],
             Answer::Release(..) => vec!["release".into()],
             Answer::Later(_) => vec!["later".into()],
@@ -1468,6 +1538,117 @@ mod tests {
         );
         assert_eq!(granted(answer(&broker, &request(0, 0, 0, 100))), ["t1"]);
         assert!(broker.ledger().once);
+    }
+
+    #[tokio::test]
+    async fn a_grant_tells_the_owners_of_the_pieces_that_other_workers_own() {
+        let planned = vec![
+            PlannedTask {
+                worker: "w0".into(),
+                streams: 1,
+                up_front: vec![piece("a0", MIB)],
+                tail: vec![piece("t1", 2 * MIB), piece("t2", MIB)],
+            },
+            PlannedTask {
+                worker: "w1".into(),
+                streams: 1,
+                up_front: vec![piece("b0", MIB)],
+                tail: vec![],
+            },
+        ];
+        let range = |name: &str, bytes: u64, owner: Option<&str>| {
+            let read = RangeRead {
+                location: name.into(),
+                range: 0,
+                columns: Arc::from([]),
+            };
+            let owned = owner.map(|owner| OwnedRange {
+                held_only: false,
+                keep: false,
+                store: "s3://b".into(),
+                location: name.into(),
+                start: 0,
+                end: MIB,
+                owner: owner.into(),
+                placement: 0,
+            });
+            (
+                PieceKey::of(&piece(name, bytes)),
+                PieceRange {
+                    read,
+                    owned,
+                    previous: None,
+                },
+            )
+        };
+        // t1 is w2's, read cold anywhere else; t2 is the asker's own.
+        let mut reads = HashMap::from([
+            range("t1", 2 * MIB, Some("w2")),
+            range("t2", MIB, Some("w0")),
+        ]);
+        reads
+            .get_mut(&PieceKey::of(&piece("t2", MIB)))
+            .unwrap()
+            .previous = Some("w2".into());
+        let cluster = cluster().await;
+        let priors = Priors {
+            rate: 100.0 * MIB as f64,
+            cold_us: 0.0,
+            cold_slowdown: 1.0,
+        };
+        let broker = ScanBroker::new(
+            &cluster,
+            Arc::from("q"),
+            7,
+            "s3://b".into(),
+            priors,
+            planned,
+            reads,
+        );
+        assert!(broker.tells_owners());
+        assert!(broker.start(0, "w0").unwrap().peer_reads);
+        broker.start(1, "w1").unwrap();
+        let Answer::Grant(files, owned) = answer(&broker, &request(0, 0, 0, 100)) else {
+            panic!("expected a grant");
+        };
+        assert_eq!(names(&files), ["t1", "t2"]);
+        // The task's own tail piece is read from its owner as the pieces its plan placed are.
+        let owners = |owned: &[OwnedRange]| -> Vec<(String, String, bool)> {
+            (owned.iter())
+                .map(|o| (o.location.clone(), o.owner.clone(), o.held_only))
+                .collect()
+        };
+        assert_eq!(
+            owners(&owned),
+            [
+                ("t1".into(), "w2".into(), false),
+                ("t2".into(), "w2".into(), true)
+            ]
+        );
+        assert!(!owned[0].keep);
+        assert!(owned[1].keep);
+        assert!(
+            broker
+                .given("w2", &[piece("t1", 2 * MIB)], |_| true)
+                .is_empty()
+        );
+        // A piece moved from another task is read from its owner only where the owner holds it.
+        let moved = broker.given("w1", &[piece("t1", 2 * MIB)], |_| true);
+        assert_eq!(owners(&moved), [("t1".into(), "w2".into(), true)]);
+        // Each worker given a piece is recorded as its reader.
+        let columns: Arc<[Arc<str>]> = Arc::from([]);
+        let held = cluster
+            .locality()
+            .holders([("t1", 0, &*columns), ("t2", 0, &*columns)]);
+        let (w0, w1) = (
+            crate::locality::worker_bit("w0"),
+            crate::locality::worker_bit("w1"),
+        );
+        assert_eq!(held, [w0 | w1 | crate::locality::worker_bit("w2"), w0]);
+        // A broker of a scan whose workers do not read one another's caches tells none.
+        let plain = self::broker(vec![(vec![piece("a0", MIB)], vec![piece("t1", MIB)])]).await;
+        assert!(!plain.tells_owners());
+        assert!(!plain.start(0, "w0").unwrap().peer_reads);
     }
 
     #[tokio::test]

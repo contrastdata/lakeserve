@@ -128,7 +128,7 @@ fn without_unused_bounds(
 }
 
 /// The id of the dynamic filter that `join` produces, if any.
-fn dynamic_filter_id(join: &HashJoinExec) -> Option<u64> {
+pub(crate) fn dynamic_filter_id(join: &HashJoinExec) -> Option<u64> {
     join.dynamic_expressions_produced()
         .iter()
         .find(|filter| filter.is::<DynamicFilterPhysicalExpr>())

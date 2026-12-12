@@ -167,9 +167,8 @@ message OwnedRange {
   string owner = 5;
   // The key that places the range, which reads of it are recorded under.
   uint64 placement = 6;
-  // `owner` is asked only for the blocks it holds, and declines the rest rather than fetch them: a
-  // range of a steered stage that the task's worker was not placed, which it reads only if a piece
-  // is moved to it, or one the task's worker owns, below.
+  // Read from the owner only the blocks it holds: one it would fetch first is read from the
+  // store instead, as for a range moved from the busy worker that owns it, which has not read it.
   bool held_only = 7;
   // `owner` is not the range's owner but a worker that read it, as the coordinator recorded, of a
   // range the task's worker owns: as after the workers changed, when the range's new owner reads
@@ -184,13 +183,12 @@ message BlockRead {
   // The URL of the object store, such as `s3://bucket`.
   string store = 1;
   string location = 2;
-  // The version of the object the reader knows: its size and entity tag.
+  // The plan may give the reader only the size. Compare tags when both workers know one.
   uint64 size = 3;
-  string e_tag = 4;
+  optional string e_tag = 4;
   uint64 start = 5;
   uint64 end = 6;
-  // The worker serves the bytes only if its cache holds them, and declines otherwise: it does not
-  // own the range, and the reader fetches what it lacks itself.
+  // The reader takes only blocks the worker holds: one it would fetch first, it declines.
   bool held_only = 7;
 }
 
@@ -585,6 +583,7 @@ message SteeredScan {
   // the rerun does not read, and the files given to the first run, which it reads.
   repeated ReleasedRange removed = 4;
   WorkGrant added = 5;
+  bool peer_reads = 6;
 }
 
 // What a worker's queue of a steered scan holds and how fast it goes, for the coordinator and
@@ -655,6 +654,9 @@ message WorkGrant {
   // With neither files nor `done`: none can be given now, and the worker asks again after this
   // many microseconds, or sooner if it runs out.
   uint64 retry_after = 5;
+  // The bytes of the files that other workers own, with their owners, whose caches the worker
+  // reads them from (as StartTask's owned_ranges); none unless the workers read peers' caches.
+  repeated OwnedRange owned_ranges = 6;
 }
 
 // Asks a worker to give up files of a steered scan that no stream took, for another worker

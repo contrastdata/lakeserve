@@ -144,10 +144,6 @@ impl StagePlanner<'_> {
             .collect();
         let (mut assignments, writers): (Vec<_>, Vec<_>) = assignments.into_iter().unzip();
         let steering = self.steer_leaf(plan, partitioned, &mut assignments)?;
-        // The pieces of a steered scan move between the workers as it runs, so each task knows
-        // the owners of every range of the stage: a piece another worker's task gave up reads
-        // from that range's owner's cache, as the task's own do, not from object storage.
-        let steered_stage = steering.marks.iter().any(|marks| !marks.is_empty());
         let steered = steering.marks.into_iter().zip(steering.tasks);
         for (((assignment, writers), sized), (marks, steering)) in
             assignments.into_iter().zip(writers).zip(sized).zip(steered)
@@ -169,10 +165,7 @@ impl StagePlanner<'_> {
             // the worker that is given them.
             let reads = assignment.reads();
             let stage = self.with_steered_splits(plan, partitioned, assignment, &marks)?;
-            let owned_ranges = match steered_stage {
-                true => self.steered_owned_ranges(plan, &stage, worker),
-                false => self.owned_ranges(&stage, Some(worker)),
-            };
+            let owned_ranges = self.owned_ranges(&stage, Some(worker));
             let stage = match writers {
                 Some(writers) => resize_leaf_writer(stage, writers)?,
                 None => stage,
@@ -209,8 +202,12 @@ impl StagePlanner<'_> {
                 })
                 .collect::<Vec<_>>()
         );
-        // Where to reach the owners of the ranges the tasks read from their caches.
-        let peers = match tasks.iter().any(|task| !task.owned_ranges.is_empty()) {
+        // Where to reach the owners of the ranges the tasks read from their caches, those of
+        // their plans and those they are given as they run.
+        let peers = match tasks.iter().any(|task| {
+            !task.owned_ranges.is_empty()
+                || (task.steering.iter()).any(|steered| steered.broker.tells_owners())
+        }) {
             true => self.peers(),
             false => vec![],
         };
@@ -223,24 +220,6 @@ impl StagePlanner<'_> {
     /// The ranges that the scans of `plan` read, with the workers that own them, those of the
     /// worker `except` left out, for the worker that runs it to read the rest from their owners'
     /// caches; none unless the session reads peers' caches.
-    /// The owners of the ranges of a steered stage `plan`, for its task `stage` on `worker`: of the
-    /// ranges placed on it, as [`Self::owned_ranges`] gives them; of the rest, which it reads only
-    /// of a piece moved to it, owners asked only for what they hold. A piece is moved off a worker
-    /// that is behind, and on a first read of the data that worker would fetch it from the store
-    /// before it served it: the worker it was moved to reads it from the store at once instead,
-    /// and from the owner's cache once the owner holds it.
-    fn steered_owned_ranges(
-        &self,
-        plan: &Arc<dyn ExecutionPlan>,
-        stage: &Arc<dyn ExecutionPlan>,
-        worker: usize,
-    ) -> Vec<OwnedRange> {
-        super::split::with_movable(
-            self.owned_ranges(stage, Some(worker)),
-            self.owned_ranges(plan, Some(worker)),
-        )
-    }
-
     pub(super) fn owned_ranges(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
@@ -250,12 +229,7 @@ impl StagePlanner<'_> {
             && self.workers.len() > 1
             && super::split::serve_peers(self.workers)
         {
-            true => owned_ranges(
-                plan,
-                self.workers,
-                except,
-                Some(self.query.cluster.locality()),
-            ),
+            true => owned_ranges(plan, self.workers, except, self.query.cluster.locality()),
             false => vec![],
         }
     }

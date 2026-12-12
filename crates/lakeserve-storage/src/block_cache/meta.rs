@@ -13,6 +13,9 @@ pub(super) struct Object {
     pub(super) location: String,
     pub(super) meta: ObjectMeta,
     pub(super) key: String,
+    /// Whether `key` names the entity tag of `meta`: not for an object first known without one,
+    /// as from a planner's metadata, whose tag the store gave later.
+    keyed: bool,
 }
 
 impl Object {
@@ -22,16 +25,52 @@ impl Object {
         let key = format!("{location}#{}#{e_tag}", meta.size);
         Self {
             location,
+            keyed: meta.e_tag.is_some(),
             meta,
             key,
         }
     }
 
+    /// This object with the entity tag of `meta`, which the store gave of it at its size, if it
+    /// knew none: its blocks keep their key. `None` if it knew one, or `meta` has none or is of
+    /// another version.
+    pub(super) fn with_e_tag_of(&self, meta: &ObjectMeta) -> Option<Self> {
+        if self.meta.e_tag.is_some() || meta.e_tag.is_none() || !self.is_version_of(meta) {
+            return None;
+        }
+        Some(Self {
+            location: self.location.clone(),
+            meta: ObjectMeta {
+                e_tag: meta.e_tag.clone(),
+                ..self.meta.clone()
+            },
+            key: self.key.clone(),
+            keyed: false,
+        })
+    }
+
+    /// The metadata to keep beside its blocks, from which a later process derives their key: its
+    /// entity tag only if the key names it.
+    pub(super) fn kept_meta(&self) -> ObjectMeta {
+        match self.keyed {
+            true => self.meta.clone(),
+            false => ObjectMeta {
+                e_tag: None,
+                ..self.meta.clone()
+            },
+        }
+    }
+
     /// Whether `meta` is of this version: of its size, and of its entity tag if both have one.
     pub(super) fn is_version_of(&self, meta: &ObjectMeta) -> bool {
-        self.meta.size == meta.size
-            && match (&self.meta.e_tag, &meta.e_tag) {
-                (Some(known), Some(e_tag)) => known == e_tag,
+        self.matches_version(meta.size, meta.e_tag.as_deref())
+    }
+
+    /// Local and peer reads require the same size and compare tags when both are known.
+    pub(super) fn matches_version(&self, size: u64, e_tag: Option<&str>) -> bool {
+        self.meta.size == size
+            && match (self.meta.e_tag.as_deref(), e_tag) {
+                (Some(known), Some(tag)) => known == tag,
                 _ => true,
             }
     }

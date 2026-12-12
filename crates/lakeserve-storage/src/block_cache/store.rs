@@ -240,15 +240,14 @@ impl BlockCacheObjectStore {
         }
     }
 
-    /// Bytes `range` of the object under `location` at the version of `size` bytes and entity tag
-    /// `e_tag`, for another server that does not own them: through the cache, fetching from the
-    /// store what it does not hold and filling it, as reads of this server's own ranges do. Fails
-    /// if the object is at another version, or the cache keeps no blocks.
+    /// Reads `range` of `location` for a peer through this server's cache, filling missing blocks
+    /// from the store. Fails if this server keeps no blocks, the size differs or the two servers
+    /// know different entity tags.
     pub async fn read_for_peer(
         &self,
         location: &Path,
         size: u64,
-        e_tag: &str,
+        e_tag: Option<&str>,
         range: Range<u64>,
         _serving: &PeerPermit,
     ) -> Result<Bytes> {
@@ -258,9 +257,8 @@ impl BlockCacheObjectStore {
             )));
         }
         let key = self.location_key(location);
-        let is_version = |object: &Object| {
-            object.meta.size == size && object.meta.e_tag.as_deref() == Some(e_tag)
-        };
+        // Either server may know only the size from the plan.
+        let is_version = |object: &Object| object.matches_version(size, e_tag);
         if self
             .cache
             .known(&key)
@@ -1392,7 +1390,7 @@ impl BlockCacheObjectStore {
     ) -> Result<Arc<Object>> {
         let key = self.location_key(location);
         match known {
-            Some(known) if known.is_version_of(meta) => Ok(Arc::clone(known)),
+            Some(known) if known.is_version_of(meta) => Ok(self.cache.with_e_tag_of(known, meta)),
             Some(known) => {
                 self.cache.forget(known);
                 self.cache.observe(&key, meta);

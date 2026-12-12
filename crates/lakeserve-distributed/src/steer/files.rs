@@ -96,6 +96,7 @@ pub(crate) fn encode_grant(store: &str, files: &[PartitionedFile]) -> Result<Wor
         file_tables,
         done: false,
         retry_after: 0,
+        owned_ranges: vec![],
     })
 }
 

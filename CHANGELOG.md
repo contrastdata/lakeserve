@@ -67,13 +67,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     seconds, and what it holds after.
     What is free for a new query leaves room for the memory the allocator keeps beside what it
     counts, in the most recent proportion, which falls by half every ten seconds.
-  - The first waiting query starts while only small queries admitted on memory run, or none; a
-    background query does not wait for interactive ones. It also starts once it waited a
+  - The first waiting query starts while only small queries admitted on memory run, those that
+    need at most an eighth of a heavy query's floor, or none; a background query does not wait
+    for interactive ones. It also starts once it waited a
     minute, whatever the memory, but at most one query starts that way every 5 seconds
     (`lakeserve_memory_admission_overdue_starts_total`), so a query whose client stopped reading
-    holds the others back a minute only. A query that needs at most an eighth of a heavy query's
-    floor is small: it starts as soon as it fits, however long others waited. One that needs no
-    more than a light query holds, as a plan that streams its rows, starts at once.
+    holds the others back a minute only. A query that needs no more than a light query holds, as
+    a plan that streams its rows, starts at once.
+  - Queries waiting for memory start smallest first: a query counts as having waited 10 seconds
+    longer for each halving of its need below a heavy query's floor, and an interactive one 10
+    seconds more, at most a minute in all. How long a query waits now grows smoothly with its
+    need. Before, one that needed at most an eighth of the floor started as soon as it fit and
+    any larger one waited for every query ahead of it: beside ClickBench on 8 connections, a
+    query needing 587 MiB took 8.9 s where one needing 559 MiB took 1.3 s.
   - Queries waiting for memory hold no `background_max_running` place, and keep their place in
     the memory queue while they wait for one. A query that runs again alone after running out of
     memory waits only for those that run, granted what its plan needs with the failed run kept.
@@ -87,6 +93,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     metrics.
 
 ### Fixed
+
+- Query history recorded the rows of an operator whose row counters another operator of the same
+  plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
+  copies the scan of a dimension's filtered keys below an aggregation that way): each counted the
+  rows of both. TPC-DS q59 at SF10 recorded its 365 dates as 730, and from its second run on chose
+  a join order that took a quarter longer than the one it planned without history. Such
+  operators are no longer recorded; the operators above them still are.
 
 - A `glue` catalog that cannot fetch AWS credentials to sign a request (an instance or container
   credential endpoint, or an STS refresh, does not answer) retries it and serves held table state
@@ -204,6 +217,52 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
+  `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its
+  equalities match it. A comparison keeps the share of the matched pairs that Trino's
+  `ComparisonStatsCalculator` gives it from the two sides' ranges and distinct counts, also of a
+  column moved or scaled by a constant; a condition no estimate can read keeps 0.9 of them, Trino's
+  coefficient for an unknown filter. The planner already filters each side by the parts of an `OR`
+  that read that side alone, so, as PostgreSQL's `consider_new_or_clause` does, the `OR` keeps its
+  own share over what those filters keep, rather than counting them twice. The join reorder and
+  every later rule read the same estimate, so join order, build sides and modes follow it.
+
+- Repeated queries that scan the same table more than once can reuse a join order planned
+  with observed row counts. For example, TPC-DS q64 joins two copies of the date table on
+  different customer columns. On one node and on a cluster, the planner now uses those join
+  conditions to match earlier observations and avoid repeating the join search.
+
+- When choosing which side of a join to collect into one hash table, the planner checks the
+  estimated row size against the space the fixed-width columns take in memory. Compressed file
+  sizes could make a wide join result look cheaper to collect than a narrow table, as in TPC-DS
+  q35. Builds with missing size estimates keep their previous costs.
+
+- On one node, a part that a query computes twice, such as a common table expression that two of
+  its subqueries read, is computed once also when one of the copies reads the runtime filter of a
+  join above it: that copy reads the rows the other computes, of which the filter only prunes rows
+  the join drops anyway. TPC-DS q1, q30 and q81 at SF10 computed their expression twice and run
+  9-20% faster.
+
+- On a cluster, the planner can copy a dimension join to filter rows before aggregation. The
+  copy now projects the inputs of inner joins down to the columns needed for the keys, join
+  conditions and filters. In TPC-DS q81 the copy reads the customer and address keys without
+  carrying customer names and street addresses through the join.
+
+- A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
+  to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
+  times its compressed bytes a row. The scan measures its join filters in the order the joins
+  pushed them, nearest first, and the first one goes on to filter while decoding whatever its
+  columns cost: TPC-DS q37 and q82 at SF10 tested their items before their dates, whose sorted
+  column decodes for almost nothing, and run 12-19% faster on one node and 13-18% on a
+  coordinator and two workers.
+
+- The join reorder costs the lookups of a join's dynamic filter by the key columns it reads, each
+  of which a lookup decodes and hashes, so that of two filters that keep about as many rows, the
+  one on fewer keys goes first. TPC-DS q25, q29 and q17 at SF10 filtered `store_sales` by a Bloom
+  filter on three keys of `store_returns` before their dates, which keep nearly the same rows, and
+  run 11-17% faster on one node and 5-8% on a coordinator and two workers. q72, whose filter on
+  two keys keeps a ten-thousandth of `inventory`, keeps its order.
+
 - A `GROUP BY` of fixed-width keys, such as integers, dates and timestamps, whose aggregates are
   `count`, `sum`, `avg`, `min` or `max` of numbers runs as one operator in place of its partial
   aggregation, exchange and final aggregation. Each partition begins in the partial aggregation and
@@ -214,8 +273,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   On a 16-core c6a.4xlarge, ClickBench's hot run took 6% less time in total (Q33 1.15 s instead of
   1.96 s, Q16 0.22 s instead of 0.34 s), its 10-connection test ran 8% more queries a second, and
   the memory those queries take at their peak fell (Q33 3.3 GB instead of 10.7 GB); TPC-H and TPC-DS
-  at SF10, on one node and on two workers, did not change. Keys with a string are not fused. Turn it
-  off with `datafusion.execution.fused_aggregation = false`.
+  at SF10, on one node and on two workers, did not change. Keys with two or more strings are not fused. Turn
+  it off with `datafusion.execution.fused_aggregation = false`.
+- A fused `GROUP BY` may also have one string among its keys. A string of up to 12 bytes is held
+  in the group's row and compared as two words; a longer one is copied once per core and compared
+  by its length and first bytes before the rest. On ClickBench (100M rows, c6a.4xlarge) the hot
+  run took 6.6% less time in total (Q34 2.30 s instead of 2.86 s, Q13 0.42 s instead of 0.50 s)
+  and the 10-connection test ran 8% more queries a second, with no spill. `min` and `max` of
+  strings are still not fused.
+- A fused `GROUP BY` may hold more than its query's share of memory while memory is free: when
+  other queries need it, the pool makes the run hand over to the final aggregation, as it takes
+  memory back from a final aggregation's table. Fused runs used to be refused at the share and
+  hand over, then spill, with memory still free.
 - A fused `GROUP BY` whose exact plan has not run yet leaves the partial aggregation once its
   table outgrows a core's cache, rather than twice that, when the last run of a plan of the same
   shape (the same plan but for the data its scans read and the literals that choose rows) left it,
@@ -260,10 +329,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   (`lakeserve.distributed.weighted_shuffle_ownership`). On clusters of four 16- and 8-vCPU
   workers with a CPU hog switched on and off on one of them, long queries in concurrent mixes ran
   13-26% faster on average; steady mixes and the TPC-H and ClickBench suites stayed within 2.4%,
-  and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A moved range is
-  read from the object store by a worker that does not cache it: under mixed concurrent load the
-  cluster read up to 8% more bytes from the store. Turn `dynamic_scans` off where store reads
-  cost more than tail latency.
+  and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A worker given a
+  range that another worker owns reads it from the owner's cache when workers read their peers'
+  caches (`peer_cache_reads`): a range of its own task's plan as any range a plan places, and a
+  range moved from another task only where the owner already holds it, so that a busy owner does
+  not fetch it for another worker; without `peer_cache_reads`, from the store. Under mixed
+  concurrent load on both clusters, together with the fix to peer reads of Iceberg files below,
+  the cluster read 7-22% fewer bytes from the store in all but one mix, which moved no ranges, with
+  mean latencies from 6% lower to 3% higher, but 3-9% higher for long ClickBench queries on the
+  8-vCPU cluster, whose workers now serve each other more reads. Turn `dynamic_scans` off where
+  store reads cost more than tail latency.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
   their build keys, now on by default (`datafusion.optimizer.hash_join_key_summary_pushdown`;
   `optimizer.hash_join_key_summary_pushdown` in the server configuration). A join keeps them only
@@ -306,11 +381,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   range that another worker owns from that worker's cache, over the mesh, rather than from object
   storage (`lakeserve.distributed.peer_cache_reads`, on by default). The owner fetches a block it
   lacks once, so the cluster fetches each range once and keeps one copy of it; a worker caches a
-  block it reads from a peer only the second time it reads it. An owner that cannot serve a read
-  at once declines it, and a read that takes longer than the store would is also sent to the
-  store. The `lakeserve_block_cache_peer_*` metrics count both sides. On four workers, first passes
-  over TPC-DS and TPC-H at SF10 made 30-42% fewer requests to the store and took 1-6% less time,
-  and warm passes at SF100 made almost none (3 instead of 583 over TPC-DS).
+  block it reads from a peer only the second time it reads it. An owner that cannot serve a read at
+  once declines it, and a read that takes longer than the store would is also sent to the store. An
+  owner also serves the files of an Iceberg table that it first learned of from a query's plan,
+  which names no entity tag: it took them for changed objects and failed every read of them by a
+  peer that knew the tag, backing that peer off it for up to 30 s, and now takes the tag from the
+  store's answer. The `lakeserve_block_cache_peer_*` metrics count both sides. On four workers,
+  first passes over TPC-DS and TPC-H at SF10 made 30-42% fewer requests to the store and took 1-6%
+  less time, and warm passes at SF100 made almost none (3 instead of 583 over TPC-DS).
 - Reads from a peer's cache wait less. A worker's mesh and I/O threads, and four new threads that
   serve other workers' reads, ask Linux 6.12 and later for a 100 µs time slice
   (`runtime.latency_slice_us`; `0` keeps the kernel's), so that each of the handoffs of a read

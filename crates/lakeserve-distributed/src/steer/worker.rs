@@ -19,7 +19,7 @@ use datafusion_datasource::file_stream::{FileFeed, SharedWorkSource, WorkObserve
 use lakeserve_common_datafusion::scan::{Steered, steered};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_mesh::proto::{
-    ScanProgress, SteeredScan, WorkGrant, WorkRelease, WorkReleased, WorkRequest,
+    OwnedRange, Peer, ScanProgress, SteeredScan, WorkGrant, WorkRelease, WorkReleased, WorkRequest,
 };
 use lakeserve_mesh::{Frame, FrameKind, MeshError, Mux};
 use prost::Message;
@@ -45,6 +45,7 @@ const REPORT_TICK: Duration = Duration::from_millis(20);
 /// one, and its key.
 type Queued = (u64, Option<(PieceKey, usize)>, PieceKey);
 use crate::error::worker_lost;
+use crate::peer_blocks::PeerBlocks;
 
 /// Which steered scan a queue is, on this worker.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -125,6 +126,24 @@ struct ScanQueue {
     /// coordinator keeps the latest of those that cross on the way.
     told: Mutex<Told>,
     sequence: AtomicU64,
+    /// Where the owners of the pieces given to the queue are learned, for the worker's cache to
+    /// read them from theirs; none unless the workers read peers' caches.
+    owners: Option<Owners>,
+}
+
+/// The worker's directory of the owners of ranges, with where to reach the task's peers.
+#[derive(Debug)]
+struct Owners {
+    blocks: Arc<PeerBlocks>,
+    peers: Arc<[Peer]>,
+}
+
+impl Owners {
+    fn learn(&self, ranges: &[OwnedRange]) {
+        if !ranges.is_empty() {
+            self.blocks.learn(&self.peers, ranges);
+        }
+    }
 }
 
 /// What a queue last told the coordinator, in microseconds from its start: the coordinator
@@ -483,9 +502,10 @@ pub(crate) struct SteerContext<'a> {
     pub(crate) mux: &'a Mux,
     pub(crate) query: &'a str,
     pub(crate) ctx: &'a Arc<TaskContext>,
-    /// Whether the task reads the ranges other workers own from their caches: it was told their
-    /// owners, and this worker reads its peers' caches.
-    pub(crate) peer_reads: bool,
+    /// The worker's directory of the owners of ranges, if it reads peers' caches.
+    pub(crate) blocks: Option<&'a Arc<PeerBlocks>>,
+    /// The workers of the task's query, with where to reach them.
+    pub(crate) peers: &'a [Peer],
 }
 
 /// `plan` with each scan of `scans` reading from a queue of its own, which this worker fills
@@ -502,13 +522,9 @@ pub(crate) fn install(
         return Ok(plan);
     }
     let options = &LakeserveOptions::of(steer.ctx.session_config().options())?.distributed;
-    let (cold_us, cold_slowdown) = super::model::cold_costs(
-        options.dynamic_scans_cold_us as f64,
-        options.dynamic_scans_cold_percent as f64 / 100.0,
-        steer.peer_reads,
-    );
     // Two queues of one scan would each read every piece the task holds.
     let mut seen = HashSet::new();
+    let peers: Arc<[Peer]> = Arc::from(steer.peers);
     let installed = plan
         .transform_up(|node| {
             let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
@@ -546,7 +562,22 @@ pub(crate) fn install(
                     .collect();
                 files.retain(|file| !removed.contains(&PieceKey::of(file)));
             }
+            let owners = match (steer.blocks, peers.is_empty()) {
+                (Some(blocks), false) => Some(Owners {
+                    blocks: Arc::clone(blocks),
+                    peers: Arc::clone(&peers),
+                }),
+                _ => None,
+            };
+            let (cold_us, cold_slowdown) = super::model::cold_costs(
+                options.dynamic_scans_cold_us as f64,
+                options.dynamic_scans_cold_percent as f64 / 100.0,
+                owners.is_some() && scan.peer_reads,
+            );
             if let Some(added) = &scan.added {
+                if let Some(owners) = &owners {
+                    owners.learn(&added.owned_ranges);
+                }
                 files.extend(decode_grant(steer.ctx, added, tag)?);
             }
             let streams = config.file_groups.len().max(1);
@@ -579,6 +610,7 @@ pub(crate) fn install(
                 prior_rate: options.dynamic_scans_prior_rate as f64,
                 told: Mutex::default(),
                 sequence: AtomicU64::new(0),
+                owners,
             });
             steer.queues.register(&queue);
             steering.loops.push(tokio::spawn(request_more(
@@ -658,6 +690,11 @@ async fn request_more(queue: Arc<ScanQueue>, mux: Mux, ctx: Arc<TaskContext>, ta
             Ok(files) => files,
             Err(e) => break e,
         };
+        // Before the streams can take them: the cache reads the blocks of those that others own
+        // from their owners.
+        if let Some(owners) = &queue.owners {
+            owners.learn(&grant.owned_ranges);
+        }
         {
             let mut feed = queue.feed();
             let Some(open) = feed.as_ref() else {

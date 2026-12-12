@@ -7,6 +7,7 @@ use datafusion::common::{ColumnStatistics, Result, ScalarValue, Statistics};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, Literal};
+use datafusion::physical_expr::intervals::utils::check_support;
 use datafusion::physical_expr::utils::split_disjunction;
 use datafusion::physical_expr::{PhysicalExpr, conjunction, split_conjunction};
 use datafusion::physical_plan::ExecutionPlan;
@@ -25,6 +26,10 @@ use super::values::{ScanFiles, boolean_selectivity, compared_distinct, value_sel
 /// The selectivity, in percent, that DataFusion's filter estimate gives a predicate it cannot
 /// analyze, as it estimates the filters of scans (`filter_statistics`).
 const DEFAULT_SELECTIVITY: u8 = 20;
+
+/// The fraction of a join's pairs that a conjunct of its filter that can't be estimated keeps,
+/// Trino's `UNKNOWN_FILTER_COEFFICIENT`.
+const UNKNOWN_JOIN_FILTER_SELECTIVITY: f64 = 0.9;
 
 /// DataFusion's estimate of a filter (`FilterExec`'s own), with the distinct count of each column
 /// thinned to the rows that pass the predicate before a fetch (see [`ndv_after_selectivity`]), as
@@ -373,6 +378,43 @@ impl Conjuncts<'_> {
             },
         )
     }
+}
+
+/// The fraction of a join's pairs of rows, of `input` and of `schema`, that its filter
+/// `predicate` keeps, as a filter of those pairs estimates it, but for the conjuncts that no
+/// estimate here or in DataFusion's interval analysis can take: as Trino's join estimate takes a
+/// filter it cannot estimate, each of those keeps [`UNKNOWN_JOIN_FILTER_SELECTIVITY`] of the
+/// pairs rather than the default of a filter of a scan.
+pub(super) fn join_filter_selectivity(
+    predicate: &Arc<dyn PhysicalExpr>,
+    schema: &SchemaRef,
+    input: &Statistics,
+) -> Result<f64> {
+    let samples = |_: &Column| Ok(None);
+    let conjuncts = Conjuncts {
+        input,
+        schema,
+        samples: &samples,
+        aggregated: None,
+        files: None,
+        default_selectivity: f64::from(DEFAULT_SELECTIVITY) / 100.0,
+    };
+    let mut selectivity = 1.0;
+    let mut known = vec![];
+    for conjunct in split_conjunction(predicate) {
+        let unknown = conjuncts.conjunct(conjunct)?.is_none()
+            && !check_support(conjunct, schema)
+            && compared_distinct([conjunct]).is_empty();
+        if unknown {
+            selectivity *= UNKNOWN_JOIN_FILTER_SELECTIVITY;
+        } else {
+            known.push(Arc::clone(conjunct));
+        }
+    }
+    if let Some(known) = conjunction_of(known) {
+        selectivity *= conjuncts.predicate(&known)?;
+    }
+    Ok(selectivity)
 }
 
 /// The conjunction of `conjuncts`, if there are any.
