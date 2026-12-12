@@ -15,7 +15,7 @@ use super::qualify::PartitionedScan;
 use super::split::{Split, divide_splits, range_read};
 use super::write::writer_partitions;
 use crate::parts::free_scans;
-use crate::steer::broker::{PlannedTask, Priors, hold_back};
+use crate::steer::broker::{PlannedRead, PlannedTask, Priors, hold_back};
 use crate::steer::files::PieceKey;
 use crate::steer::{ScanBroker, TaskSteering};
 
@@ -154,7 +154,37 @@ impl StagePlanner<'_> {
                 self.options.dynamic_scans_cold_percent as f64 / 100.0,
                 peer_reads,
             );
+            let reads: Vec<_> = reads.into_iter().collect();
+            let holders = self.query.cluster.locality().holders(
+                reads
+                    .iter()
+                    .map(|(_, read)| (read.location.as_str(), read.range, read.columns.as_ref())),
+            );
+            let reads = reads
+                .into_iter()
+                .zip(holders)
+                .map(|((key, read), holders)| {
+                    let owner_held = peer_reads
+                        && holders != 0
+                        && super::split::owner_of(self.workers, &read.location, read.range)
+                            .is_some_and(|index| {
+                                holders & crate::locality::worker_bit(&self.workers[index].id) != 0
+                            });
+                    (
+                        key,
+                        PlannedRead {
+                            read,
+                            holders,
+                            owner_held,
+                        },
+                    )
+                })
+                .collect();
             let priors = Priors {
+                store_costs: (
+                    self.options.dynamic_scans_cold_us as f64,
+                    self.options.dynamic_scans_cold_percent as f64 / 100.0,
+                ),
                 rate: self.options.dynamic_scans_prior_rate as f64,
                 cold_us,
                 cold_slowdown,
