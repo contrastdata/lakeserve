@@ -34,11 +34,16 @@ impl BloomPruning {
         store: &Arc<dyn ObjectStore>,
         file: &PartitionedFile,
         metadata: &Arc<ParquetMetaData>,
+        probing: &Probing,
     ) -> Option<Vec<(Range<u64>, Bytes)>> {
+        let filters = self.probe_filters(metadata, probing);
+        if filters.is_empty() {
+            return Some(vec![]);
+        }
         let mut reader = RecordingReader {
             store: Arc::clone(store),
             location: file.object_meta.location.clone(),
-            filters: bloom_filters(metadata),
+            filters,
             metadata: Arc::clone(metadata),
             read: vec![],
         };
@@ -47,18 +52,16 @@ impl BloomPruning {
                 .await;
         (!ruled_out).then_some(reader.read)
     }
-}
 
-/// A [`GetOptions`] extension that marks a probe: a read of a part of a file's metadata, such as
-/// a Bloom filter, that planning reads to decide what to scan, which a cache keeps apart from
-/// the data that scans read. The read is a piece of `within`, such as its whole Bloom filter,
-/// which a cache that misses the read may fetch all of, as probes of other values read its
-/// other pieces.
-impl BloomPruning {
-    /// Whether the file of `metadata` has a Bloom filter on a column whose values the predicate
-    /// names, which a scan of it tests: by the column's field ID where the file schema records
-    /// one, as Iceberg's does, else by its name.
-    pub(super) fn has_filters(&self, metadata: &ParquetMetaData) -> bool {
+    /// The filters planning may probe, in file order. A scan can use even one filter, but
+    /// planning can rule out the file only if it can probe at least one in every row group.
+    /// For remote files a partial probe still warms the cache and supplies blocks to workers,
+    /// avoiding a round trip when the scan opens the file.
+    fn probe_filters(&self, metadata: &ParquetMetaData, probing: &Probing) -> Vec<Range<u64>> {
+        // DataFusion's bloom_filters_rule_out_file leaves filters up to this size to the scan
+        // (PROBE_ABOVE_BYTES in datasource-parquet). It also needs both offset and length.
+        const PROBE_ABOVE_BYTES: i32 = 64 * 1024;
+
         let schema = metadata.file_metadata().schema_descr();
         let columns: Vec<usize> = (self.predicate.literal_guarantees().iter())
             .filter(|guarantee| guarantee.guarantee == Guarantee::In)
@@ -83,14 +86,44 @@ impl BloomPruning {
                 })
             })
             .collect();
-        metadata.row_groups().iter().any(|row_group| {
-            columns
-                .iter()
-                .any(|&index| row_group.column(index).bloom_filter_offset().is_some())
-        })
+        let mut filters = Vec::new();
+        let mut has_filter = false;
+        let mut covered = true;
+        for group in metadata.row_groups() {
+            let before = filters.len();
+            for &index in &columns {
+                let column = group.column(index);
+                let Some(offset) = column.bloom_filter_offset() else {
+                    continue;
+                };
+                has_filter = true;
+                if let Ok(start) = u64::try_from(offset)
+                    && let Some(length) = column.bloom_filter_length()
+                    && length > PROBE_ABOVE_BYTES
+                {
+                    filters.push(start..start + length as u64);
+                }
+            }
+            covered &= filters.len() > before;
+            // Even after a gap, look for the first filter a scan under LIMIT can use.
+            if probing.local_files && !covered && has_filter {
+                filters.clear();
+                break;
+            }
+        }
+        if has_filter {
+            probing.filtered();
+        }
+        filters.sort_unstable_by_key(|filter| filter.start);
+        filters
     }
 }
 
+/// A [`GetOptions`] extension that marks a probe: a read of a part of a file's metadata, such as
+/// a Bloom filter, that planning reads to decide what to scan, which a cache keeps apart from
+/// the data that scans read. The read is a piece of `within`, such as its whole Bloom filter,
+/// which a cache that misses the read may fetch all of, as probes of other values read its
+/// other pieces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeRead {
     pub within: Range<u64>,
@@ -104,20 +137,6 @@ fn probe(range: Range<u64>, within: Range<u64>) -> GetOptions {
     };
     options.extensions.insert(ProbeRead { within });
     options
-}
-
-/// The Bloom filters of the column chunks of `metadata`, in the order of the file.
-fn bloom_filters(metadata: &ParquetMetaData) -> Vec<Range<u64>> {
-    let mut filters = (metadata.row_groups().iter())
-        .flat_map(|row_group| row_group.columns())
-        .filter_map(|column| {
-            let offset = u64::try_from(column.bloom_filter_offset()?).ok()?;
-            let length = u64::try_from(column.bloom_filter_length()?).ok()?;
-            Some(offset..offset + length)
-        })
-        .collect::<Vec<_>>();
-    filters.sort_unstable_by_key(|filter| filter.start);
-    filters
 }
 
 /// A file reader that serves the metadata planning holds and keeps what it reads, as probes. It
@@ -200,14 +219,22 @@ const MAX_PROBED_FILES: usize = 16_384;
 /// would stop probing whenever more files are in flight than the sample holds.
 #[derive(Default)]
 pub(super) struct Probing {
+    local_files: bool,
     taken: AtomicUsize,
     probed: AtomicUsize,
     ruled_out: AtomicUsize,
-    /// Planned files with a Bloom filter that their scans test, probed or not.
+    /// Sampled files with a Bloom filter that their scans test, even a small one.
     filtered: AtomicUsize,
 }
 
 impl Probing {
+    pub(super) fn new(local_files: bool) -> Self {
+        Self {
+            local_files,
+            ..Self::default()
+        }
+    }
+
     /// Whether to probe one more file, counting it if so.
     pub(super) fn take(&self) -> bool {
         self.pays() && self.taken.fetch_add(1, Ordering::Relaxed) < MAX_PROBED_FILES

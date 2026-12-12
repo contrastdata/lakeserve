@@ -165,6 +165,7 @@ pub(super) async fn create_data_scan(
                 }),
         });
         let field_id_schema = Some(Arc::clone(config.file_schema()));
+        let store_url: &url::Url = config.object_store_url.as_ref();
         repeatable = pruning.is_none() && sampling.is_none() && !limited;
         config.file_groups = plan_parquet_files(
             config.file_groups,
@@ -174,6 +175,7 @@ pub(super) async fn create_data_scan(
             session.config_options().execution.meta_fetch_concurrency,
             ParquetPlanning {
                 bloom_pruning: pruning.as_ref(),
+                local_files: store_url.scheme() == "file",
                 sampling,
                 field_id_schema,
                 index_hints,
