@@ -254,6 +254,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Under sustained load the coordinator can send a whole run to a less busy worker once the
   expected savings cover the cost of warming its cache.
 
+- Planning a join estimates the selectivity of a scan's dynamic filter for ordering only
+  when its column sizes could move it ahead of another filter. On a cluster, a query that
+  reads fewer bytes than `build_once_min_bytes` skips the search for repeated parts to
+  evaluate up front.
+
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
   times its compressed bytes a row. The scan measures its join filters in the order the joins

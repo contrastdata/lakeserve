@@ -148,7 +148,10 @@ impl DistributedJobRunner {
         };
         let config = ctx.state_ref().read().config().options().clone();
         let options = LakeserveOptions::of(&config)?;
-        if !options.distributed.repeated_parts || effects(&plan)? != Effects::None {
+        if !options.distributed.repeated_parts
+            || !options.reuse.shared_subplans
+            || effects(&plan)? != Effects::None
+        {
             return Ok(unchanged(plan));
         }
         // A plan that one process runs whole shares its parts itself.
@@ -163,6 +166,11 @@ impl DistributedJobRunner {
             plan_scan_bytes: scan_bytes(&plan)?,
             max_bytes,
         };
+        // No part can save more than the whole plan reads. Skip fingerprinting
+        // and estimating the parts when even that would save too little.
+        if worth.plan_scan_bytes < worth.min_saved_bytes {
+            return Ok(unchanged(plan));
+        }
         let inline_bytes = options.distributed.replicated_rows_inline_max_size;
         let pool = Arc::clone(&ctx.runtime_env().memory_pool);
         let mut memory = PartsMemory {

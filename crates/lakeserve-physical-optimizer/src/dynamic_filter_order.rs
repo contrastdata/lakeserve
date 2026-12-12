@@ -71,19 +71,33 @@ pub(crate) fn order_dynamic_filters(
     statistics: &SessionStatistics<'_>,
     config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    // The dynamic filters, by id, of the joins whose filters keep their places.
-    let mut staying = HashSet::new();
+    // Estimating a join's inputs can mean estimating the entire tree below it. Wait
+    // until the scan would actually move its filter ahead of a more costly one.
+    let mut producers = HashMap::<_, Vec<_>>::new();
     plan.apply(|node| {
         if let Some(join) = node.downcast_ref::<HashJoinExec>()
             && let Some(id) = dynamic_filter_id(join)
-            && !lists_few_keys(join, statistics, config)
         {
-            staying.insert(id);
+            producers.entry(id).or_default().push(Arc::clone(node));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
+    // One filter can reach several scans. Check its producers only once, retaining
+    // the filter's place if any producer would keep it there.
+    let mut staying = HashSet::new();
+    let mut stays = |id| {
+        if let Some(joins) = producers.remove(&id)
+            && joins.iter().any(|node| {
+                node.downcast_ref::<HashJoinExec>()
+                    .is_some_and(|join| !lists_few_keys(join, statistics, config))
+            })
+        {
+            staying.insert(id);
+        }
+        staying.contains(&id)
+    };
     plan.transform_up(|node| {
-        Ok(match ordered(&node, &staying) {
+        Ok(match ordered(&node, &mut stays) {
             Some(scan) => Transformed::yes(scan),
             None => Transformed::no(node),
         })
@@ -96,7 +110,7 @@ pub(crate) fn order_dynamic_filters(
 /// no filter moves, or the sizes of its columns are unknown.
 fn ordered(
     node: &Arc<dyn ExecutionPlan>,
-    staying: &HashSet<u64>,
+    mut stays: impl FnMut(u64) -> bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
     let (config, source) = parquet_scan(node)?;
     let predicate = source.filter()?;
@@ -113,15 +127,13 @@ fn ordered(
     let sizes = ColumnSizes::of(config);
     let costs = dynamic
         .iter()
-        .map(|&position| {
-            let conjunct = conjuncts[position];
-            let stays = conjunct
-                .expression_id()
-                .is_some_and(|id| staying.contains(&id));
-            Some((sizes.bytes_per_row(conjunct)?, stays))
-        })
+        .map(|&position| sizes.bytes_per_row(conjuncts[position]))
         .collect::<Option<Vec<_>>>()?;
-    let order = cheap_first(&costs);
+    let order = cheap_first(&costs, |index| {
+        conjuncts[dynamic[index]]
+            .expression_id()
+            .is_some_and(&mut stays)
+    });
     if order.iter().enumerate().all(|(rank, &index)| rank == index) {
         return None;
     }
@@ -136,20 +148,21 @@ fn ordered(
     Some(DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>)
 }
 
-/// The order of filters whose columns take `costs` bytes a row, each with whether it keeps its
-/// place: each that does not moves ahead of the filters before it, nearest first, while they
-/// take at least [`MIN_BYTES_RATIO`] times its bytes. Other filters keep their order.
-fn cheap_first(costs: &[(f64, bool)]) -> Vec<usize> {
+/// Move each filter ahead of those before it that cost at least [`MIN_BYTES_RATIO`]
+/// times as much, nearest first. Ask whether it must stay only when it could move.
+fn cheap_first(costs: &[f64], mut stays: impl FnMut(usize) -> bool) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::with_capacity(costs.len());
-    for (index, &(bytes, stays)) in costs.iter().enumerate() {
+    for (index, &bytes) in costs.iter().enumerate() {
         let mut position = order.len();
-        while !stays && position > 0 {
-            let (before, _) = costs[order[position - 1]];
-            if before > 0.0 && before >= bytes * MIN_BYTES_RATIO {
-                position -= 1;
-            } else {
+        while position > 0 {
+            let before = costs[order[position - 1]];
+            if before <= 0.0 || before < bytes * MIN_BYTES_RATIO {
                 break;
             }
+            if position == order.len() && stays(index) {
+                break;
+            }
+            position -= 1;
         }
         order.insert(position, index);
     }
@@ -411,22 +424,31 @@ mod tests {
 
     #[test]
     fn filters_pass_only_those_several_times_as_costly() {
-        let lists = |costs: &[f64]| -> Vec<(f64, bool)> {
-            costs.iter().map(|&cost| (cost, false)).collect()
-        };
-        assert_eq!(cheap_first(&lists(&[2.9, 0.5, 0.2])), vec![1, 2, 0]);
-        assert_eq!(cheap_first(&lists(&[0.47, 0.56, 0.2])), vec![0, 1, 2]);
-        assert_eq!(cheap_first(&lists(&[0.011, 0.002])), vec![1, 0]);
-        assert_eq!(cheap_first(&lists(&[0.0, 0.0, 1.0, 0.0])), vec![0, 1, 3, 2]);
+        let lists = |costs: &[f64]| cheap_first(costs, |_| false);
+        assert_eq!(lists(&[2.9, 0.5, 0.2]), vec![1, 2, 0]);
+        assert_eq!(lists(&[0.47, 0.56, 0.2]), vec![0, 1, 2]);
+        assert_eq!(lists(&[0.011, 0.002]), vec![1, 0]);
+        assert_eq!(lists(&[0.0, 0.0, 1.0, 0.0]), vec![0, 1, 3, 2]);
     }
 
     #[test]
     fn only_lists_move() {
-        // A list of dates passes a lookup of three keys; a lookup of dates passes neither a list
-        // of items nor a lookup of customers.
-        assert_eq!(cheap_first(&[(2.9, true), (0.5, false)]), vec![1, 0]);
-        assert_eq!(cheap_first(&[(2.3, false), (0.5, true)]), vec![0, 1]);
-        assert_eq!(cheap_first(&[(0.87, true), (0.02, true)]), vec![0, 1]);
+        // A list of dates passes a lookup of three keys. A lookup of dates passes neither
+        // a list of items nor a lookup of customers.
+        assert_eq!(cheap_first(&[2.9, 0.5], |i| i == 0), vec![1, 0]);
+        assert_eq!(cheap_first(&[2.3, 0.5], |i| i == 1), vec![0, 1]);
+        assert_eq!(cheap_first(&[0.87, 0.02], |_| true), vec![0, 1]);
+    }
+
+    #[test]
+    fn only_estimate_filters_that_could_move() {
+        let mut estimated = vec![];
+        let order = cheap_first(&[2.0, 1.0, 0.25, 0.24], |i| {
+            estimated.push(i);
+            i == 3
+        });
+        assert_eq!(order, vec![2, 0, 1, 3]);
+        assert_eq!(estimated, vec![2, 3]);
     }
 
     #[test]
