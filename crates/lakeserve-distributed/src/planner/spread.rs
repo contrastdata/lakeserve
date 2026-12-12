@@ -6,7 +6,8 @@
 //! results, and no two workers read one file's metadata. But the stages of other queries read each
 //! range on the worker that owns it, so one worker reading a whole query reads the ranges that
 //! other workers hold from object storage, as if they were not cached. Spread over the owners of
-//! its ranges, each range is read where it is cached, on the cores of every worker.
+//! its ranges, a partitioned scan reads each range where it is cached. A collected join reads
+//! its other side whole on each worker of its stage, even the ranges another worker holds.
 //!
 //! What each costs depends on where the ranges were read and on how busy the workers are:
 //!
@@ -30,15 +31,16 @@
 //!   idle cluster spreads work wherever that is faster; a busy one keeps small work whole, where
 //!   its one task waits once. Whole work runs on the worker where it is expected to cost least:
 //!   where it is warm unless that worker waits longer than fetching it elsewhere takes.
-//! - Switching: running the work the other way may cost more only until that way's data is warm.
-//!   The choice for each piece of work keeps the way that is cheaper now until what the other
-//!   would have saved, warm, adds up to what its colder first run costs, as in the rent-or-buy
-//!   problem: at most twice what knowing the future would cost, and a passing change of load is
-//!   not worth a switch.
+//! - Switching: another placement may cost more only until it has read the data once. Keep
+//!   the cheaper placement until the time the alternative would have saved with warm data
+//!   covers that first read. For joins that repeat scans, a less busy worker running the
+//!   whole join can save more than spreading it.
 //!
 //! The rates are those of a worker reading Parquet from object storage, measured on Graviton4
 //! hosts against S3 (see the constants). The choice follows from their ratios and the query's own
 //! data, locality and load, not from a size threshold.
+
+use std::collections::BTreeMap;
 
 use datafusion::datasource::listing::PartitionedFile;
 use lakeserve_mesh::WorkerInfo;
@@ -117,6 +119,77 @@ struct Share {
     tasked: bool,
 }
 
+/// Where a range is read when the query spreads. Leaf stages split their partitioned
+/// ranges between workers and repeat the rest on just those workers. Above an exchange
+/// every worker runs a task. Work with no repeated scans is placed together as stage zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Read {
+    Partitioned(usize),
+    Repeated(usize),
+    All,
+}
+
+impl Default for Read {
+    fn default() -> Self {
+        Self::Partitioned(0)
+    }
+}
+
+/// The owner of each range for locality, and the indices read on each worker if spread.
+/// Only partitioned ranges compete for space under the stage's load bound.
+fn distribute(
+    workers: &[WorkerInfo],
+    ranges: &[(&Split, Read)],
+    bound: f64,
+) -> (Vec<usize>, Vec<Vec<usize>>) {
+    #[derive(Default)]
+    struct Leaf {
+        partitioned: Vec<usize>,
+        repeated: Vec<usize>,
+    }
+    let mut leaves = BTreeMap::<usize, Leaf>::new();
+    let mut owners = vec![0; ranges.len()];
+    let mut runs = vec![vec![]; workers.len()];
+    for (i, &(split, read)) in ranges.iter().enumerate() {
+        match read {
+            Read::Partitioned(stage) => {
+                leaves.entry(stage).or_default().partitioned.push(i);
+                continue;
+            }
+            Read::Repeated(stage) => leaves.entry(stage).or_default().repeated.push(i),
+            Read::All => {
+                for run in &mut runs {
+                    run.push(i);
+                }
+            }
+        }
+        owners[i] = owner_of(workers, location(&split.file), split.range).unwrap_or_default();
+    }
+    for Leaf {
+        partitioned,
+        repeated,
+    } in leaves.into_values()
+    {
+        let splits = partitioned.iter().map(|&i| ranges[i].0).collect::<Vec<_>>();
+        // If sampling missed the stage's partitioned ranges, assume all workers take part.
+        let mut participants = vec![partitioned.is_empty(); workers.len()];
+        for (i, owner) in partitioned
+            .into_iter()
+            .zip(spread_owners(workers, &splits, bound))
+        {
+            owners[i] = owner;
+            runs[owner].push(i);
+            participants[owner] = true;
+        }
+        for (run, participates) in runs.iter_mut().zip(participants) {
+            if participates {
+                run.extend_from_slice(&repeated);
+            }
+        }
+    }
+    (owners, runs)
+}
+
 /// Chooses whether `splits`, which decode `decoded` bytes, run whole on one of `workers` or
 /// spread over the owners of their ranges, where spreading runs `stages` tasks on each worker
 /// and places ranges within `bound` of each worker's share. `recent` gives how busy each worker
@@ -124,7 +197,7 @@ struct Share {
 /// do not own from their owners' caches.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn choose(
-    splits: &[&Split],
+    mut splits: Vec<(&Split, Read)>,
     decoded: u64,
     stages: usize,
     workers: &[WorkerInfo],
@@ -136,14 +209,13 @@ pub(super) fn choose(
 ) -> (Choice, Vec<f64>, Memory) {
     // As `by_owned_bytes` bounds the rendezvous scores of a task: past the budget, the largest
     // splits stand for the rest.
-    let mut weighed: Vec<&Split> = splits.to_vec();
     let limit = (OWNER_SCORE_BUDGET / workers.len().max(1)).max(1);
-    if weighed.len() > limit {
-        weighed.select_nth_unstable_by(limit - 1, |a, b| b.bytes.cmp(&a.bytes));
-        weighed.truncate(limit);
+    if splits.len() > limit {
+        splits.select_nth_unstable_by(limit - 1, |a, b| b.0.bytes.cmp(&a.0.bytes));
+        splits.truncate(limit);
     }
-    let total: u64 = weighed.iter().map(|split| split.bytes).sum();
-    let Some(largest) = weighed.iter().max_by_key(|split| split.bytes) else {
+    let total: u64 = splits.iter().map(|(split, _)| split.bytes).sum();
+    let Some((largest, _)) = splits.iter().max_by_key(|(split, _)| split.bytes) else {
         return (
             Choice::Whole((0..workers.len()).map(|worker| (worker, 0)).collect()),
             vec![],
@@ -163,9 +235,9 @@ pub(super) fn choose(
     // The share of each range's columns that each worker read, its columns taken as alike in size,
     // and the most that any worker read.
     let readers = locality.readers(
-        weighed
+        splits
             .iter()
-            .map(|split| (location(&split.file), split.range, &split.columns[..])),
+            .map(|(split, _)| (location(&split.file), split.range, &split.columns[..])),
     );
     let read: Vec<Vec<f64>> = readers
         .iter()
@@ -185,12 +257,11 @@ pub(super) fn choose(
         .iter()
         .map(|shares| shares.iter().copied().fold(0.0, f64::max))
         .collect();
-    // Spread, each range goes where a fanned-out stage places it.
-    let owners = spread_owners(workers, &weighed, bound);
+    let (owners, runs) = distribute(workers, &splits, bound);
     // A worker holds what it read, and is taken to hold what it owns and no worker is known to
     // have read, as owners do once a stage reads it.
     let mut held = vec![0u64; workers.len()];
-    for (i, (split, &owner)) in weighed.iter().zip(&owners).enumerate() {
+    for (i, ((split, _), &owner)) in splits.iter().zip(&owners).enumerate() {
         for (worker, held) in held.iter_mut().enumerate() {
             let unread = if worker == owner { 1.0 - most[i] } else { 0.0 };
             *held += (split.bytes as f64 * (read[i][worker] + unread)).round() as u64;
@@ -198,9 +269,9 @@ pub(super) fn choose(
     }
     let decoded_of = |split: &Split| decoded as f64 * split.bytes as f64 / total as f64;
     // With peer reads, the owner of each range, whose cache a worker reads it from.
-    let owner: Vec<Option<usize>> = weighed
+    let owner: Vec<Option<usize>> = splits
         .iter()
-        .map(|split| match peer_reads {
+        .map(|(split, _)| match peer_reads {
             true => owner_of(workers, location(&split.file), split.range),
             false => None,
         })
@@ -210,10 +281,10 @@ pub(super) fn choose(
     // elsewhere, and those that none read nowhere, the most read by one worker standing for all
     // that any read. With peer reads, a worker reads what the range's owner holds from it, and
     // the rest through it; the owner keeps what it serves, and the worker what it reads again.
-    let shares = |runner: &dyn Fn(usize) -> usize, warmed: bool| {
+    let shares = |whole: Option<usize>, warmed: bool| {
         let mut shares = vec![Share::default(); workers.len()];
-        for (i, split) in weighed.iter().enumerate() {
-            let worker = runner(i);
+        let mut charge = |i: usize, worker: usize| {
+            let split = splits[i].0;
             shares[worker].tasked = true;
             let bytes = decoded_of(split);
             let own = read[i][worker];
@@ -236,6 +307,16 @@ pub(super) fn choose(
             if let Some(owner) = owner {
                 shares[owner].served += bytes * (1.0 - warm);
             }
+        };
+        match whole {
+            Some(worker) => (0..splits.len()).for_each(|i| charge(i, worker)),
+            None => {
+                for (worker, run) in runs.iter().enumerate() {
+                    for &i in run {
+                        charge(i, worker);
+                    }
+                }
+            }
         }
         shares
     };
@@ -250,58 +331,97 @@ pub(super) fn choose(
     // order.
     let wholes: Vec<(f64, f64)> = (0..workers.len())
         .map(|worker| {
-            let (cost, idle) = cost(&shares(&|_| worker, false), 1, workers, recent);
+            let (cost, idle) = cost(&shares(Some(worker), false), 1, workers, recent);
             (cost, idle[worker])
         })
         .collect();
     let mut ranking = fallback;
     ranking.sort_by_key(|&worker| std::cmp::Reverse(held[worker]));
     ranking.sort_by(|&a, &b| wholes[a].0.total_cmp(&wholes[b].0));
-    let whole_shares = shares(&|_| ranking[0], false);
     let whole = wholes[ranking[0]].0;
-    let (spread, spread_idle) = cost(&shares(&|i| owners[i], false), stages, workers, recent);
+    let (spread, spread_idle) = cost(&shares(None, false), stages, workers, recent);
     log::debug!(
-        "{} ranges decoding {decoded} bytes in {stages} stages, recent {:?}: whole on {} {whole:.4} s, \
+        "{} ranges decoding {decoded} bytes in {stages} stages ({} reads), recent {:?}: whole on {} {whole:.4} s, \
          spread {spread:.4} s",
-        weighed.len(),
+        splits.len(),
+        runs.iter().map(Vec::len).sum::<usize>(),
         recent
             .iter()
             .map(|r| (r.delays.len(), mean(&r.delays), r.jobs, r.running))
             .collect::<Vec<_>>(),
         workers[ranking[0]].id,
     );
-    // Running the work the other way may cost more this time only because its data is not where
-    // that way reads it, and once read there it is: switching pays a cold run once to save on every
-    // later one. As in the rent-or-buy problem, keep the way that is cheaper now (rent) until what
-    // the other would have saved, warm, adds up to what its colder first run costs (buy), then
-    // switch. That pays at most twice what knowing the future would (Karlin et al., competitive
-    // snoopy caching), and a passing change of load is not worth a switch.
-    let memory = memory.unwrap_or_default();
-    let cheaper = spread < whole;
-    let warm_whole = || cost(&shares(&|_| ranking[0], true), 1, workers, recent).0;
-    let warm_spread = || cost(&shares(&|i| owners[i], true), stages, workers, recent).0;
-    let (now, this_warm, other_now, other_warm) = match cheaper {
-        true => (spread, warm_spread(), whole, warm_whole()),
-        false => (whole, warm_whole(), spread, warm_spread()),
+    // The price now and once warm, for a whole run at a given rank or for spreading.
+    #[derive(Clone, Copy)]
+    struct Estimate {
+        rank: Option<usize>,
+        now: f64,
+        warm: f64,
+    }
+    let whole_at = |rank: usize| {
+        let worker = ranking[rank];
+        Estimate {
+            rank: Some(rank),
+            now: wholes[worker].0,
+            warm: cost(&shares(Some(worker), true), 1, workers, recent).0,
+        }
     };
-    let mut regret = match memory.toward_spread == !cheaper {
-        true => memory.regret,
-        false => 0.0,
+    let fanned = Estimate {
+        rank: None,
+        now: spread,
+        warm: cost(&shares(None, true), stages, workers, recent).0,
     };
-    let mut spreads = cheaper;
-    if other_warm < this_warm {
-        regret += this_warm - other_warm;
-        let switching = (other_now - other_warm) - (now - this_warm);
+    let (mut chosen, mut other) = if spread < whole {
+        (fanned, whole_at(0))
+    } else {
+        (whole_at(0), fanned)
+    };
+    // Spreading a join that repeats scans may leave its busiest worker doing nearly
+    // all the work. If a busy worker would run it whole, also consider warming a
+    // less busy worker to take entire runs of the join.
+    let running = recent[ranking[0]].running;
+    if chosen.rank.is_some()
+        && running > 0.0
+        && splits
+            .iter()
+            .any(|(_, read)| matches!(read, Read::Repeated(_) | Read::All))
+    {
+        for (rank, &worker) in ranking.iter().enumerate().skip(1) {
+            if recent[worker].running < running {
+                let candidate = whole_at(rank);
+                if candidate.warm < chosen.warm.min(other.warm) {
+                    other = candidate;
+                }
+            }
+        }
+    }
+    // As in the rent-or-buy problem (Karlin et al., competitive snoopy caching),
+    // pay for a colder first run once the savings with its data warm cover the
+    // extra fetch. A passing change of load need not pay for a switch.
+    let toward = match other.rank {
+        None => Toward::Spread,
+        Some(0) => Toward::Whole,
+        Some(rank) => Toward::Move(twox_hash::XxHash3_64::oneshot(
+            workers[ranking[rank]].id.as_bytes(),
+        )),
+    };
+    let mut regret = memory
+        .filter(|m| m.toward == toward)
+        .map_or(0.0, |m| m.regret);
+    if other.warm < chosen.warm {
+        regret += chosen.warm - other.warm;
+        let switching = (other.now - other.warm) - (chosen.now - chosen.warm);
         if regret >= switching {
-            spreads = !cheaper;
+            chosen = other;
             regret = 0.0;
         }
     }
-    let memory = Memory {
-        toward_spread: !cheaper,
-        regret,
-    };
-    let read = whole_shares[ranking[0]];
+    let memory = Memory { toward, regret };
+    let spreads = chosen.rank.is_none();
+    if let Some(rank) = chosen.rank {
+        ranking[..=rank].rotate_right(1);
+    }
+    let read = shares(Some(ranking[0]), false)[ranking[0]];
     log::debug!(
         "{}: whole on {} would read {:.0} bytes warm, {:.0} from their owners' caches, {:.0} that \
          other workers hold, {:.0} that none read",
@@ -326,12 +446,21 @@ pub(super) fn choose(
     }
 }
 
-/// What the choices for a piece of work saved up: the seconds that running it the other way
-/// (`toward_spread` or not) would have saved, with its data warm there.
+/// A switch between running whole and spreading, or a move between workers.
+/// Savings toward a move belong to the destination worker, whose rank can change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Toward {
+    #[default]
+    Spread,
+    Whole,
+    Move(u64),
+}
+
+/// Seconds the alternative placement would have saved with its data warm.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Memory {
-    pub(crate) toward_spread: bool,
-    pub(crate) regret: f64,
+    toward: Toward,
+    regret: f64,
 }
 
 /// The mean of `samples`, if any.
@@ -484,6 +613,13 @@ mod tests {
             .collect()
     }
 
+    fn partitioned<'a>(splits: &[&'a Split]) -> Vec<(&'a Split, Read)> {
+        splits
+            .iter()
+            .map(|&split| (split, Read::default()))
+            .collect()
+    }
+
     /// The choice with each worker running `jobs` lately, its small work delayed by about as many
     /// times 10 ms.
     fn pick(
@@ -497,7 +633,15 @@ mod tests {
     ) -> Choice {
         let recent: Vec<Recent> = jobs.iter().map(|&jobs| loaded(jobs)).collect();
         choose(
-            splits, decoded, stages, workers, BOUND, &recent, locality, previous, false,
+            partitioned(splits),
+            decoded,
+            stages,
+            workers,
+            BOUND,
+            &recent,
+            locality,
+            previous,
+            false,
         )
         .0
     }
@@ -539,6 +683,25 @@ mod tests {
             }
         }
         locality
+    }
+
+    #[test]
+    fn a_repeated_scan_runs_only_on_workers_of_its_own_stage() {
+        let workers = workers();
+        let splits = splits(4, 8 << 20);
+        let ranges = [
+            (&splits[0], Read::Partitioned(1)),
+            (&splits[0], Read::Repeated(1)),
+            (&splits[2], Read::All),
+            (&splits[3], Read::Partitioned(2)),
+        ];
+        let (owners, runs) = distribute(&workers, &ranges, BOUND);
+        for (i, run) in runs.iter().enumerate() {
+            assert_eq!(run.contains(&0), owners[0] == i);
+            assert_eq!(run.contains(&1), owners[0] == i);
+            assert!(run.contains(&2));
+            assert_eq!(run.contains(&3), owners[3] == i);
+        }
     }
 
     #[test]
@@ -690,7 +853,7 @@ mod tests {
         // Each worker is expected to take its own time when idle: cold where it holds nothing.
         let recent: Vec<Recent> = [6.0, 0.0, 0.0, 2.0].map(loaded).to_vec();
         let (_, idle, _) = choose(
-            &refs,
+            partitioned(&refs),
             32 << 20,
             1,
             &workers,
@@ -716,7 +879,7 @@ mod tests {
         let mut recent: Vec<Recent> = [2.0; 4].map(loaded).to_vec();
         let choice = |recent: &[Recent]| {
             let chosen = choose(
-                &refs,
+                partitioned(&refs),
                 32 << 20,
                 1,
                 &workers,
@@ -782,6 +945,55 @@ mod tests {
     }
 
     #[test]
+    fn sustained_waits_can_warm_another_worker_without_spreading_the_join() {
+        let workers = [worker("a", 4), worker("b", 4)];
+        let splits = splits(2, 32 << 20);
+        let locality = ReadLocality::default();
+        locality.record("a", &split::reads(&splits)[..]);
+        let pick = |workers: &[WorkerInfo], jobs, memory| {
+            let (choice, _, kept) = choose(
+                vec![(&splits[0], Read::All), (&splits[1], Read::Partitioned(0))],
+                64 << 20,
+                2,
+                workers,
+                BOUND,
+                &[loaded(jobs), loaded(0.0)],
+                &locality,
+                memory,
+                false,
+            );
+            (order(&choice).first().copied(), kept)
+        };
+        // A passing delay costs less than fetching the input again.
+        let (first, mut saved) = pick(&workers, 1.0, None);
+        assert_eq!(first, Some(0));
+        assert!(matches!(saved.toward, Toward::Move(_)));
+        assert!(saved.regret > 0.0);
+        let (idle, reset) = pick(&workers, 0.0, Some(saved));
+        assert_eq!(idle, Some(0));
+        assert_eq!(reset.regret, 0.0);
+        // Savings toward warming b cannot pay for a replacement worker.
+        let replacement = [worker("a", 4), worker("c", 4)];
+        let (_, restarted) = pick(&replacement, 1.0, Some(saved));
+        assert_eq!(restarted.regret, saved.regret);
+        let mut runs = 1;
+        loop {
+            let (next, kept) = pick(&workers, 1.0, Some(saved));
+            if next == Some(1) {
+                assert_eq!(kept.regret, 0.0);
+                break;
+            }
+            assert_eq!(next, Some(0));
+            runs += 1;
+            assert!(
+                runs < 100,
+                "a sustained wait should pay for warming the idle worker"
+            );
+            saved = kept;
+        }
+    }
+
+    #[test]
     fn work_switches_ways_once_staying_has_cost_what_switching_does() {
         let workers = workers();
         let splits = splits(12, 64 << 20);
@@ -794,7 +1006,7 @@ mod tests {
         let mut runs = 0;
         loop {
             let (choice, _, kept) = choose(
-                &refs,
+                partitioned(&refs),
                 768 << 20,
                 1,
                 &workers,
@@ -841,7 +1053,7 @@ mod tests {
         let recent: Vec<Recent> = jobs.map(loaded).to_vec();
         let first = |peer_reads| {
             let chosen = choose(
-                &refs,
+                partitioned(&refs),
                 64 << 20,
                 1,
                 &workers,
@@ -869,7 +1081,7 @@ mod tests {
         let idle = vec![Recent::default(); 4];
         let times = |peer_reads| {
             let (choice, times, _) = choose(
-                &refs,
+                partitioned(&refs),
                 64 << 20,
                 1,
                 &workers,

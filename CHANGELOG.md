@@ -248,6 +248,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   conditions and filters. In TPC-DS q81 the copy reads the customer and address keys without
   carrying customer names and street addresses through the join.
 
+- When deciding whether to spread a small query across workers, the coordinator counts the
+  scans that a join would repeat on each worker. A query can stay on one worker when spreading
+  it would make several workers fetch and decode the same input, even if each holds part of it.
+  Under sustained load the coordinator can send a whole run to a less busy worker once the
+  expected savings cover the cost of warming its cache.
+
+- Planning a join estimates the selectivity of a scan's dynamic filter for ordering only
+  when its column sizes could move it ahead of another filter. On a cluster, a query that
+  reads fewer bytes than `build_once_min_bytes` skips the search for repeated parts to
+  evaluate up front.
+
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
   times its compressed bytes a row. The scan measures its join filters in the order the joins
