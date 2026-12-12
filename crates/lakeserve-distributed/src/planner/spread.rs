@@ -31,11 +31,10 @@
 //!   idle cluster spreads work wherever that is faster; a busy one keeps small work whole, where
 //!   its one task waits once. Whole work runs on the worker where it is expected to cost least:
 //!   where it is warm unless that worker waits longer than fetching it elsewhere takes.
-//! - Switching: running the work the other way may cost more only until that way's data is warm.
-//!   The choice for each piece of work keeps the way that is cheaper now until what the other
-//!   would have saved, warm, adds up to what its colder first run costs, as in the rent-or-buy
-//!   problem: at most twice what knowing the future would cost, and a passing change of load is
-//!   not worth a switch.
+//! - Switching: another placement may cost more only until it has read the data once. Keep
+//!   the cheaper placement until the time the alternative would have saved with warm data
+//!   covers that first read. For joins that repeat scans, a less busy worker running the
+//!   whole join can save more than spreading it.
 //!
 //! The rates are those of a worker reading Parquet from object storage, measured on Graviton4
 //! hosts against S3 (see the constants). The choice follows from their ratios and the query's own
@@ -339,7 +338,6 @@ pub(super) fn choose(
     let mut ranking = fallback;
     ranking.sort_by_key(|&worker| std::cmp::Reverse(held[worker]));
     ranking.sort_by(|&a, &b| wholes[a].0.total_cmp(&wholes[b].0));
-    let whole_shares = shares(Some(ranking[0]), false);
     let whole = wholes[ranking[0]].0;
     let (spread, spread_idle) = cost(&shares(None, false), stages, workers, recent);
     log::debug!(
@@ -353,38 +351,77 @@ pub(super) fn choose(
             .collect::<Vec<_>>(),
         workers[ranking[0]].id,
     );
-    // Running the work the other way may cost more this time only because its data is not where
-    // that way reads it, and once read there it is: switching pays a cold run once to save on every
-    // later one. As in the rent-or-buy problem, keep the way that is cheaper now (rent) until what
-    // the other would have saved, warm, adds up to what its colder first run costs (buy), then
-    // switch. That pays at most twice what knowing the future would (Karlin et al., competitive
-    // snoopy caching), and a passing change of load is not worth a switch.
-    let memory = memory.unwrap_or_default();
-    let cheaper = spread < whole;
-    let warm_whole = || cost(&shares(Some(ranking[0]), true), 1, workers, recent).0;
-    let warm_spread = || cost(&shares(None, true), stages, workers, recent).0;
-    let (now, this_warm, other_now, other_warm) = match cheaper {
-        true => (spread, warm_spread(), whole, warm_whole()),
-        false => (whole, warm_whole(), spread, warm_spread()),
+    // The price now and once warm, for a whole run at a given rank or for spreading.
+    #[derive(Clone, Copy)]
+    struct Estimate {
+        rank: Option<usize>,
+        now: f64,
+        warm: f64,
+    }
+    let whole_at = |rank: usize| {
+        let worker = ranking[rank];
+        Estimate {
+            rank: Some(rank),
+            now: wholes[worker].0,
+            warm: cost(&shares(Some(worker), true), 1, workers, recent).0,
+        }
     };
-    let mut regret = match memory.toward_spread == !cheaper {
-        true => memory.regret,
-        false => 0.0,
+    let fanned = Estimate {
+        rank: None,
+        now: spread,
+        warm: cost(&shares(None, true), stages, workers, recent).0,
     };
-    let mut spreads = cheaper;
-    if other_warm < this_warm {
-        regret += this_warm - other_warm;
-        let switching = (other_now - other_warm) - (now - this_warm);
+    let (mut chosen, mut other) = if spread < whole {
+        (fanned, whole_at(0))
+    } else {
+        (whole_at(0), fanned)
+    };
+    // Spreading a join that repeats scans may leave its busiest worker doing nearly
+    // all the work. If a busy worker would run it whole, also consider warming a
+    // less busy worker to take entire runs of the join.
+    let running = recent[ranking[0]].running;
+    if chosen.rank.is_some()
+        && running > 0.0
+        && splits
+            .iter()
+            .any(|(_, read)| matches!(read, Read::Repeated(_) | Read::All))
+    {
+        for (rank, &worker) in ranking.iter().enumerate().skip(1) {
+            if recent[worker].running < running {
+                let candidate = whole_at(rank);
+                if candidate.warm < chosen.warm.min(other.warm) {
+                    other = candidate;
+                }
+            }
+        }
+    }
+    // As in the rent-or-buy problem (Karlin et al., competitive snoopy caching),
+    // pay for a colder first run once the savings with its data warm cover the
+    // extra fetch. A passing change of load need not pay for a switch.
+    let toward = match other.rank {
+        None => Toward::Spread,
+        Some(0) => Toward::Whole,
+        Some(rank) => Toward::Move(twox_hash::XxHash3_64::oneshot(
+            workers[ranking[rank]].id.as_bytes(),
+        )),
+    };
+    let mut regret = memory
+        .filter(|m| m.toward == toward)
+        .map_or(0.0, |m| m.regret);
+    if other.warm < chosen.warm {
+        regret += chosen.warm - other.warm;
+        let switching = (other.now - other.warm) - (chosen.now - chosen.warm);
         if regret >= switching {
-            spreads = !cheaper;
+            chosen = other;
             regret = 0.0;
         }
     }
-    let memory = Memory {
-        toward_spread: !cheaper,
-        regret,
-    };
-    let read = whole_shares[ranking[0]];
+    let memory = Memory { toward, regret };
+    let spreads = chosen.rank.is_none();
+    if let Some(rank) = chosen.rank {
+        ranking[..=rank].rotate_right(1);
+    }
+    let read = shares(Some(ranking[0]), false)[ranking[0]];
     log::debug!(
         "{}: whole on {} would read {:.0} bytes warm, {:.0} from their owners' caches, {:.0} that \
          other workers hold, {:.0} that none read",
@@ -409,12 +446,21 @@ pub(super) fn choose(
     }
 }
 
-/// What the choices for a piece of work saved up: the seconds that running it the other way
-/// (`toward_spread` or not) would have saved, with its data warm there.
+/// A switch between running whole and spreading, or a move between workers.
+/// Savings toward a move belong to the destination worker, whose rank can change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Toward {
+    #[default]
+    Spread,
+    Whole,
+    Move(u64),
+}
+
+/// Seconds the alternative placement would have saved with its data warm.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Memory {
-    pub(crate) toward_spread: bool,
-    pub(crate) regret: f64,
+    toward: Toward,
+    regret: f64,
 }
 
 /// The mean of `samples`, if any.
@@ -896,6 +942,55 @@ mod tests {
             pick(&large, 120 << 20, 1, &workers, &busy, &locality, None),
             Choice::Spread
         );
+    }
+
+    #[test]
+    fn sustained_waits_can_warm_another_worker_without_spreading_the_join() {
+        let workers = [worker("a", 4), worker("b", 4)];
+        let splits = splits(2, 32 << 20);
+        let locality = ReadLocality::default();
+        locality.record("a", &split::reads(&splits)[..]);
+        let pick = |workers: &[WorkerInfo], jobs, memory| {
+            let (choice, _, kept) = choose(
+                vec![(&splits[0], Read::All), (&splits[1], Read::Partitioned(0))],
+                64 << 20,
+                2,
+                workers,
+                BOUND,
+                &[loaded(jobs), loaded(0.0)],
+                &locality,
+                memory,
+                false,
+            );
+            (order(&choice).first().copied(), kept)
+        };
+        // A passing delay costs less than fetching the input again.
+        let (first, mut saved) = pick(&workers, 1.0, None);
+        assert_eq!(first, Some(0));
+        assert!(matches!(saved.toward, Toward::Move(_)));
+        assert!(saved.regret > 0.0);
+        let (idle, reset) = pick(&workers, 0.0, Some(saved));
+        assert_eq!(idle, Some(0));
+        assert_eq!(reset.regret, 0.0);
+        // Savings toward warming b cannot pay for a replacement worker.
+        let replacement = [worker("a", 4), worker("c", 4)];
+        let (_, restarted) = pick(&replacement, 1.0, Some(saved));
+        assert_eq!(restarted.regret, saved.regret);
+        let mut runs = 1;
+        loop {
+            let (next, kept) = pick(&workers, 1.0, Some(saved));
+            if next == Some(1) {
+                assert_eq!(kept.regret, 0.0);
+                break;
+            }
+            assert_eq!(next, Some(0));
+            runs += 1;
+            assert!(
+                runs < 100,
+                "a sustained wait should pay for warming the idle worker"
+            );
+            saved = kept;
+        }
     }
 
     #[test]

@@ -80,7 +80,10 @@ to the worker where it is expected to finish first. A worker that holds its rang
 unless it waits longer than another takes to fetch them. Of several workers that hold them, the
 least busy is preferred. Data that no worker has read is read whole by the worker that owns most
 of it, which then holds it. A query keeps the way it runs until the other, once its data is warm,
-would have saved as much as its first, colder run costs.
+would have saved as much as its first, colder run costs. For joins that repeat scans, spreading
+the query can leave a busy worker doing most of the work. The coordinator also considers sending
+a whole run to a less busy worker. It does so once the time that worker could have saved with
+warm data covers the extra cost of fetching it.
 `lakeserve.distributed.spread_by_cost = false` keeps every such query whole.
 
 Workers also read one another's caches (`lakeserve.distributed.peer_cache_reads`, on by default).

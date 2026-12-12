@@ -251,6 +251,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - When deciding whether to spread a small query across workers, the coordinator counts the
   scans that a join would repeat on each worker. A query can stay on one worker when spreading
   it would make several workers fetch and decode the same input, even if each holds part of it.
+  Under sustained load the coordinator can send a whole run to a less busy worker once the
+  expected savings cover the cost of warming its cache.
 
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
