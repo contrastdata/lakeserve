@@ -542,17 +542,18 @@ mod block_read_tests {
                 keep: false,
             }],
         );
-        let read = |e_tag: &str, range: std::ops::Range<u64>| PeerRead {
+        let read = |e_tag: Option<&str>, range: std::ops::Range<u64>| PeerRead {
             scope: Arc::from("memory://bucket"),
             location: path.clone(),
             size: meta.size,
-            e_tag: e_tag.into(),
+            e_tag: e_tag.map(str::to_owned),
             range,
         };
-        let e_tag = meta.e_tag.clone().unwrap();
+        let e_tag = meta.e_tag.as_deref();
+        assert!(e_tag.is_some());
         let range = (1 << 20) + 3..(4 << 20) + 9;
         let answer = blocks
-            .read(read(&e_tag, range.clone()))
+            .read(read(e_tag, range.clone()))
             .unwrap()
             .answer
             .await
@@ -567,22 +568,31 @@ mod block_read_tests {
             (1, range.end - range.start)
         );
         let again = blocks
-            .read(read(&e_tag, range.clone()))
+            .read(read(e_tag, range.clone()))
             .unwrap()
             .answer
             .await
             .unwrap();
         assert!(again.held);
         assert_eq!(again.bytes.await.unwrap(), bytes);
+        // A reader that knows only the planned size can use the same cached bytes.
+        let planned = blocks
+            .read(read(None, range))
+            .unwrap()
+            .answer
+            .await
+            .unwrap();
+        assert!(planned.held);
+        assert_eq!(planned.bytes.await.unwrap(), bytes);
         // Another version of the object is refused, and the owner left alone for a while.
         let refused = blocks
-            .read(read("other", 0..10))
+            .read(read(Some("other"), 0..10))
             .unwrap()
             .answer
             .await
             .unwrap();
         assert!(refused.bytes.await.is_err());
-        assert!(blocks.read(read(&e_tag, 0..10)).is_none());
+        assert!(blocks.read(read(e_tag, 0..10)).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -624,12 +634,13 @@ mod block_read_tests {
             );
             blocks
         };
+        let range = 5..(2 << 20) + 7;
         let read = || PeerRead {
             scope: Arc::from("memory://bucket"),
             location: path.clone(),
             size: meta.size,
-            e_tag: meta.e_tag.clone().unwrap(),
-            range: 0..(1 << 20),
+            e_tag: meta.e_tag.clone(),
+            range: range.clone(),
         };
         // A piece steering may move to `a`: `b`, its owner, which holds nothing yet, declines
         // rather than fetch, and is asked again next time.
@@ -665,10 +676,11 @@ mod block_read_tests {
             .await
             .unwrap();
         assert!(answer.held);
-        assert_eq!(&answer.bytes.await.unwrap()[..], &data[..1 << 20]);
+        let expected = &data[range.start as usize..range.end as usize];
+        assert_eq!(&answer.bytes.await.unwrap()[..], expected);
         let answer = moved.read(read()).unwrap().answer.await.unwrap();
         assert!(answer.held);
-        answer.bytes.await.unwrap();
+        assert_eq!(&answer.bytes.await.unwrap()[..], expected);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -705,7 +717,7 @@ mod block_read_tests {
             scope: Arc::from("memory://bucket"),
             location: path.clone(),
             size: meta.size,
-            e_tag: meta.e_tag.clone().unwrap(),
+            e_tag: meta.e_tag.clone(),
             range: 0..(2 << 20),
         };
         let failed = blocks.read(read()).unwrap().answer.await;

@@ -96,7 +96,7 @@ use lakeserve_common::config::{deserialize_non_empty_string, deserialize_non_zer
 use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_memory::{QueryMemory, ScanGate};
 use meta::{Object, encode_meta};
-use moka::ops::compute::Op;
+use moka::ops::compute::{CompResult, Op};
 use object_store::{ObjectMeta, ObjectStore};
 pub use peers::{
     PeerAnswer, PeerDeclined, PeerRead, PeerReadError, PeerReadStats, PeerReads, PeerReply,
@@ -984,12 +984,34 @@ impl BlockCache {
     /// Then the object as reads know it.
     fn observe(&self, location: &str, meta: &ObjectMeta) -> Arc<Object> {
         match self.known(location) {
-            Some(known) if known.is_version_of(meta) => known,
+            Some(known) if known.is_version_of(meta) => self.with_e_tag_of(&known, meta),
             Some(known) => {
                 self.forget(&known);
                 self.remember(location, meta)
             }
             None => self.remember(location, meta),
+        }
+    }
+
+    /// `known`, which the cache knows, with the entity tag of `meta`, an answer of the store at
+    /// its version, if it knew none: a planner's metadata, which may name none, keys the blocks
+    /// of an object some reads learn of first, and the tag lets later reads check the version
+    /// against peers and issue conditional requests to the store.
+    fn with_e_tag_of(&self, known: &Arc<Object>, meta: &ObjectMeta) -> Arc<Object> {
+        let Some(tagged) = known.with_e_tag_of(meta) else {
+            return Arc::clone(known);
+        };
+        let tagged = Arc::new(tagged);
+        let entry = self
+            .metas
+            .entry_by_ref(&known.location)
+            .and_compute_with(|current| match current {
+                Some(current) if current.value().key == known.key => Op::Put(Arc::clone(&tagged)),
+                _ => Op::Nop,
+            });
+        match entry {
+            CompResult::ReplacedWith(entry) => entry.into_value(),
+            _ => Arc::clone(known),
         }
     }
 
@@ -1050,7 +1072,7 @@ impl BlockCache {
 fn keep_meta(files: &Arc<BlockFiles>, object: &Object) {
     let id = meta_key(&object.location);
     if !files.contains(id) {
-        files.write_meta(id, encode_meta(&object.meta));
+        files.write_meta(id, encode_meta(&object.kept_meta()));
     }
 }
 

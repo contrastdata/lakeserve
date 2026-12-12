@@ -298,8 +298,7 @@ impl BlockCacheObjectStore {
 
     /// The read of the units of `run`, `bytes` from the first, from the server that owns them, if
     /// reads through this store may take blocks from peers and another server is known to own
-    /// them: only units of data, which only their owner caches, of an object whose version its
-    /// entity tag names.
+    /// them. Only data blocks are shared. Each server caches its own slices.
     fn peer_read(
         &self,
         location: &Path,
@@ -311,7 +310,6 @@ impl BlockCacheObjectStore {
             return None;
         }
         let peers = self.cache.peers.get()?;
-        let e_tag = object.meta.e_tag.clone()?;
         let size = object.meta.size;
         let start = run.first()?.start();
         let end = (start + bytes).min(size);
@@ -322,7 +320,7 @@ impl BlockCacheObjectStore {
             scope: self.scope_arc(),
             location: location.clone(),
             size,
-            e_tag,
+            e_tag: object.meta.e_tag.clone(),
             range: start..end,
         })
     }

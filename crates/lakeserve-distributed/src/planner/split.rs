@@ -136,7 +136,7 @@ pub(crate) fn owned_ranges(
     plan: &Arc<dyn ExecutionPlan>,
     workers: &[WorkerInfo],
     except: Option<usize>,
-    locality: Option<&ReadLocality>,
+    locality: &ReadLocality,
 ) -> Vec<OwnedRange> {
     let mut seen = HashSet::new();
     let mut owned = vec![];
@@ -150,62 +150,32 @@ pub(crate) fn owned_ranges(
         }
         let columns = super::qualify::read_column_names(config);
         for split in split_files(scan_files(config)) {
-            let location = split.file.object_meta.location.as_ref();
-            let Some(bytes) = &split.file.range else {
+            let Some((owner, mut range)) = owned_range(workers, store, &split) else {
                 continue;
             };
-            let (Ok(start), Ok(end)) = (u64::try_from(bytes.start), u64::try_from(bytes.end))
-            else {
-                continue;
-            };
-            let Some(owner) = owner_of(workers, location, split.range) else {
-                continue;
-            };
-            if start >= end || !seen.insert((store, location.to_string(), start)) {
+            if !seen.insert((store, range.location.clone(), range.start)) {
                 continue;
             }
-            let (owner, held_only) = match Some(owner) == except {
-                false => (owner, false),
-                true => match locality.and_then(|locality| {
-                    holder(workers, locality, location, split.range, &columns, owner)
-                }) {
-                    Some(holder) => (holder, true),
-                    None => continue,
-                },
-            };
-            owned.push(OwnedRange {
-                store: store.to_string(),
-                location: location.to_string(),
-                start,
-                end,
-                owner: workers[owner].id.clone(),
-                placement: split.range,
-                held_only,
-                keep: held_only,
-            });
+            if Some(owner) == except {
+                let Some(previous) = holder(
+                    workers,
+                    locality,
+                    &range.location,
+                    range.placement,
+                    &columns,
+                    owner,
+                ) else {
+                    continue;
+                };
+                range.owner.clone_from(&workers[previous].id);
+                range.held_only = true;
+                range.keep = true;
+            }
+            owned.push(range);
         }
         Ok(TreeNodeRecursion::Continue)
     });
     owned
-}
-
-/// The owners of the ranges of a steered stage for one of its tasks: `placed`, those of the ranges
-/// placed on its worker, as they are, and of the rest of the stage's, `stage`, which the worker
-/// reads only of a piece moved to it, owners asked only for what they hold
-/// ([`OwnedRange::held_only`]).
-pub(crate) fn with_movable(mut placed: Vec<OwnedRange>, stage: Vec<OwnedRange>) -> Vec<OwnedRange> {
-    let known: HashSet<(String, String, u64)> = placed
-        .iter()
-        .map(|range| (range.store.clone(), range.location.clone(), range.start))
-        .collect();
-    let movable = stage.into_iter().filter(|range| {
-        !known.contains(&(range.store.clone(), range.location.clone(), range.start))
-    });
-    placed.extend(movable.map(|range| OwnedRange {
-        held_only: true,
-        ..range
-    }));
-    placed
 }
 
 /// The worker other than `owner` first in the range's ranking that read every one of `columns` of
@@ -213,7 +183,7 @@ pub(crate) fn with_movable(mut placed: Vec<OwnedRange>, stage: Vec<OwnedRange>) 
 /// `owner` did too: an owner that read the range keeps it, and asking another worker for what it
 /// lacks of it would only delay its own fetch. What is left is a range that changed owners, as
 /// when a worker joins, which the workers that read it before still hold.
-fn holder(
+pub(super) fn holder(
     workers: &[WorkerInfo],
     locality: &ReadLocality,
     location: &str,
@@ -232,6 +202,35 @@ fn holder(
     ranked_workers(workers, location, range)
         .into_iter()
         .find(|&w| w != owner && held & worker_bit(&workers[w].id) != 0)
+}
+
+/// The bytes that `split`, of a file of the store at `store`, reads, with the worker of `workers`
+/// that owns them and its index; none if the split reads no bytes of a range.
+pub(super) fn owned_range(
+    workers: &[WorkerInfo],
+    store: &str,
+    split: &Split,
+) -> Option<(usize, OwnedRange)> {
+    let location = split.file.object_meta.location.as_ref();
+    let bytes = split.file.range.as_ref()?;
+    let (Ok(start), Ok(end)) = (u64::try_from(bytes.start), u64::try_from(bytes.end)) else {
+        return None;
+    };
+    if start >= end {
+        return None;
+    }
+    let owner = owner_of(workers, location, split.range)?;
+    let range = OwnedRange {
+        store: store.to_string(),
+        location: location.to_string(),
+        start,
+        end,
+        owner: workers[owner].id.clone(),
+        placement: split.range,
+        held_only: false,
+        keep: false,
+    };
+    Some((owner, range))
 }
 
 /// The workers in order of preference for a range: its owner first, then its replacements.
@@ -582,42 +581,6 @@ mod tests {
         // Once the owner read all of it, it holds it itself, whoever else does.
         locality.record(&workers[owner].id, &[read(&["x", "y"])]);
         assert_eq!(held_by(&locality), None);
-    }
-
-    #[test]
-    fn a_steered_task_asks_the_owners_of_ranges_placed_elsewhere_only_for_what_they_hold() {
-        let range = |location: &str, owner: &str, held_only: bool, keep: bool| OwnedRange {
-            store: "s3://bucket".into(),
-            location: location.into(),
-            start: 0,
-            end: 100,
-            owner: owner.into(),
-            placement: 0,
-            held_only,
-            keep,
-        };
-        let placed = vec![
-            range("t/0", "b", false, false),
-            range("t/1", "c", true, true),
-        ];
-        let stage = vec![
-            range("t/0", "b", false, false),
-            range("t/1", "c", true, true),
-            range("t/2", "b", false, false),
-            range("t/3", "c", true, true),
-        ];
-        assert_eq!(
-            with_movable(placed, stage),
-            [
-                // Placed on the task's worker: its owner fetches what it lacks, as before.
-                range("t/0", "b", false, false),
-                range("t/1", "c", true, true),
-                // Moved to it only if the owner falls behind: the owner serves what it holds.
-                range("t/2", "b", true, false),
-                // A range the task's worker owns, held by another, stays one it keeps.
-                range("t/3", "c", true, true),
-            ]
-        );
     }
 
     #[test]

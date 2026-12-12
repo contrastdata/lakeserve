@@ -3,8 +3,10 @@ use std::sync::Arc;
 use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::config::ConfigOptions;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+use datafusion::physical_optimizer::{
+    ConfigOnlyContext, PhysicalOptimizerContext, PhysicalOptimizerRule,
+};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 
@@ -17,7 +19,15 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut config = config.clone();
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut config = context.config_options().clone();
         if plan.exists(|node| {
             Ok(node
                 .downcast_ref::<AggregateExec>()
@@ -34,8 +44,11 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
         }
         let plan = FilterPushdown::new_post_optimization().optimize(plan, &config)?;
         let plan = crate::mixed_numeric::specialize(plan, &config)?;
-        // Once the dynamic filters reach their scans: which joins' key summaries prune them.
-        crate::key_summaries::keep_pruning_summaries(plan, &config)
+        // Once the dynamic filters reach their scans: which joins' key summaries prune them, and
+        // the order in which each scan measures them.
+        let plan = crate::key_summaries::keep_pruning_summaries(plan, &config)?;
+        let statistics = crate::statistics::session_statistics(context);
+        crate::dynamic_filter_order::order_dynamic_filters(plan, &statistics, &config)
     }
 
     fn name(&self) -> &str {

@@ -3469,7 +3469,13 @@ impl PeerReads for TestPeer {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     }
                     let bytes = owner
-                        .read_for_peer(&read.location, read.size, &read.e_tag, read.range, &serving)
+                        .read_for_peer(
+                            &read.location,
+                            read.size,
+                            read.e_tag.as_deref(),
+                            read.range,
+                            &serving,
+                        )
                         .await?;
                     Ok(match answer {
                         PeerAnswer::Short => bytes.slice(..bytes.len() - 1),
@@ -3743,6 +3749,67 @@ fn footers_and_other_small_reads_stay_in_each_cache() {
     })
 }
 
+/// An object the cache learned without an entity tag, as from a planner's metadata, takes the tag
+/// of the store's answer, which a peer's read names: a peer that knows the tag reads it, before
+/// and after the cache fetches it, and a process restarted over its files finds its blocks.
+#[test]
+fn an_object_learned_without_an_entity_tag_takes_the_stores() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(&dir, 64 << 20);
+        let (store, data) = store_with(2 * BLOCK_SIZE as usize, &config, Some(dir)).await;
+        let path = Path::from("f");
+        let meta = store.objects.head(&path).await.unwrap();
+        let e_tag = meta.e_tag.clone().unwrap();
+        let size = meta.size;
+        let planned = ObjectMeta {
+            e_tag: None,
+            ..meta.clone()
+        };
+        store
+            .cache
+            .preload_tiny_reads("memory://test/", &planned, []);
+        let known = || store.cache.known(&store.location_key(&path)).unwrap();
+        let key = known().key.clone();
+        assert_eq!(known().meta.e_tag, None);
+        let (_, serving) = store.peer_status(&path, &(10..BLOCK_SIZE));
+        let serving = serving.unwrap();
+        let read = store
+            .read_for_peer(&path, size, Some(&e_tag), 10..BLOCK_SIZE, &serving)
+            .await
+            .unwrap();
+        assert_eq!(&read[..], &data[10..BLOCK_SIZE as usize]);
+        // The fetch named the tag, under the key the blocks were filed under.
+        assert_eq!(known().meta.e_tag.as_deref(), Some(e_tag.as_str()));
+        assert_eq!(known().key, key);
+        assert!(
+            store
+                .read_for_peer(&path, size, Some("other"), 10..20, &serving)
+                .await
+                .is_err()
+        );
+        let read = store
+            .read_for_peer(&path, size, Some(&e_tag), 20..30, &serving)
+            .await
+            .unwrap();
+        assert_eq!(&read[..], &data[20..30]);
+        drop(serving);
+        settled(&store).await;
+        let restarted = TestStore {
+            cached: cached(&store.counted, &config),
+            ..store
+        };
+        let requests = restarted.requests();
+        let (_, serving) = restarted.peer_status(&path, &(10..BLOCK_SIZE));
+        let read = restarted
+            .read_for_peer(&path, size, Some(&e_tag), 10..BLOCK_SIZE, &serving.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(&read[..], &data[10..BLOCK_SIZE as usize]);
+        assert_eq!(restarted.requests(), requests);
+    })
+}
+
 #[test]
 fn a_peer_serves_only_the_version_of_the_object_it_is_asked_for() {
     run(async {
@@ -3754,28 +3821,55 @@ fn a_peer_serves_only_the_version_of_the_object_it_is_asked_for() {
         let (_, serving) = store.peer_status(&path, &(10..BLOCK_SIZE));
         let serving = serving.unwrap();
         let read = store
-            .read_for_peer(&path, size, &e_tag, 10..BLOCK_SIZE, &serving)
+            .read_for_peer(&path, size, Some(&e_tag), 10..BLOCK_SIZE, &serving)
             .await
             .unwrap();
         assert_eq!(&read[..], &data[10..BLOCK_SIZE as usize]);
         assert!(
             store
-                .read_for_peer(&path, size, "other", 10..20, &serving)
+                .read_for_peer(&path, size, Some("other"), 10..20, &serving)
                 .await
                 .is_err()
         );
-        assert!(
-            store
-                .read_for_peer(&path, size + 1, &e_tag, 10..20, &serving)
-                .await
-                .is_err()
-        );
+        for tag in [Some(e_tag.as_str()), None] {
+            assert!(
+                store
+                    .read_for_peer(&path, size + 1, tag, 10..20, &serving)
+                    .await
+                    .is_err()
+            );
+        }
         // Past the object's end.
         assert!(
             store
-                .read_for_peer(&path, size, &e_tag, 10..size + 1, &serving)
+                .read_for_peer(&path, size, Some(&e_tag), 10..size + 1, &serving)
                 .await
                 .is_err()
         );
+    })
+}
+
+#[test]
+fn a_reader_can_take_its_first_block_from_a_peer_before_it_knows_the_tag() {
+    run(async {
+        let (store, data, peer, owner_requests, _dir) =
+            store_with_peer(2 * BLOCK_SIZE as usize, PeerAnswer::Serve).await;
+        let path = Path::from("f");
+        let range = 0..BLOCK_SIZE;
+        peer.owner.get_range(&path, range.clone()).await.unwrap();
+        settled(&peer.owner).await;
+        let before = gets(&owner_requests);
+
+        let mut planned = store.objects.head(&path).await.unwrap();
+        planned.e_tag = None;
+        store
+            .cache
+            .preload_tiny_reads("memory://test/", &planned, []);
+        measured_like_s3(&store);
+        let bytes = store.get_range(&path, range).await.unwrap();
+        assert_eq!(&bytes[..], &data[..BLOCK_SIZE as usize]);
+        assert_eq!(store.requests(), 0);
+        assert_eq!(gets(&owner_requests), before);
+        assert_eq!(store.cache.peer_read_stats().read_bytes, BLOCK_SIZE);
     })
 }

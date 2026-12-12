@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use datafusion::common::stats::Precision;
-use datafusion::common::{ColumnStatistics, JoinType, Result, Statistics};
+use datafusion::common::{ColumnStatistics, JoinSide, JoinType, Result, Statistics};
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
@@ -11,7 +11,8 @@ use datafusion::physical_plan::operator_statistics::{
 };
 
 pub(crate) use self::estimate::{
-    Joined, KeyLineage, SideKey, cross_statistics, join_statistics, scaled_statistics,
+    Joined, KeyLineage, ResidualFilter, SideKey, column_relation, cross_statistics,
+    join_statistics, scaled_statistics,
 };
 
 mod estimate;
@@ -29,16 +30,23 @@ impl StatisticsProvider for EquiJoinStatisticsProvider {
         plan: &dyn ExecutionPlan,
         child_stats: &[ExtendedStatistics],
     ) -> Result<StatisticsResult> {
-        let (on, join_type, null_equality, projection) =
+        let (on, join_type, null_equality, projection, filter) =
             if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
                 (
                     join.on(),
                     *join.join_type(),
                     join.null_equality(),
                     join.projection.as_deref(),
+                    join.filter(),
                 )
             } else if let Some(join) = plan.downcast_ref::<SortMergeJoinExec>() {
-                (join.on(), join.join_type(), join.null_equality(), None)
+                (
+                    join.on(),
+                    join.join_type(),
+                    join.null_equality(),
+                    None,
+                    join.filter.as_ref(),
+                )
             } else {
                 return Ok(StatisticsResult::Delegate);
             };
@@ -82,11 +90,45 @@ impl StatisticsProvider for EquiJoinStatisticsProvider {
                 )
             })
             .collect::<Vec<_>>();
+        let columns = filter.map(|filter| {
+            filter
+                .column_indices()
+                .iter()
+                .map(|column| (column.side, column.index))
+                .collect::<Vec<_>>()
+        });
+        let children = plan.children();
+        let relations = columns.as_ref().map(|columns| {
+            columns
+                .iter()
+                .map(|&(side, index)| match (side, children.as_slice()) {
+                    (JoinSide::Left, [left, _]) => column_relation(left, index),
+                    (JoinSide::Right, [_, right]) => column_relation(right, index),
+                    _ => usize::MAX,
+                })
+                .collect::<Vec<_>>()
+        });
+        let residual = filter
+            .zip(columns.as_deref())
+            .zip(relations.as_deref())
+            .map(|((filter, columns), relations)| ResidualFilter {
+                predicate: filter.expression(),
+                schema: filter.schema(),
+                columns,
+                relations,
+            });
         let Some(Joined {
             rows,
             columns: column_statistics,
             ..
-        }) = join_statistics(join_type, null_equality, left, right, &keys)
+        }) = join_statistics(
+            join_type,
+            null_equality,
+            left,
+            right,
+            &keys,
+            residual.as_ref(),
+        )
         else {
             return Ok(StatisticsResult::Delegate);
         };

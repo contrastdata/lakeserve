@@ -1,29 +1,29 @@
 ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as #1, #2@2 as #2, #3@3 as #3, #4@4 as #4, CAST(#5@5 AS LargeUtf8) as #5]
   SortPreservingMergeExec: [#0@0 ASC, #1@1 ASC], fetch=100
-    SortExec: TopK(fetch=100), expr=[#0@0 ASC, #1@1 ASC], preserve_partitioning=[true]
-      ProjectionExec: expr=[#6@0 as #0, #7@1 as #1, #8@2 as #2, #9@3 as #3, #10@4 as #4, #11@5 as #5]
-        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#12@0, #13@1)], filter=CAST(#8@0 AS Decimal128(23, 7)) <= 0.1 * #14@1, projection=[#6@0, #7@3, #8@2, #9@4, #10@5, #11@6], key_summaries=off
-          CoalescePartitionsExec
-            ProjectionExec: expr=[#15@0 as #12, avg(sa.#16)@1 as #14]
-              AggregateExec: mode=FinalPartitioned, gby=[#15@0 as #15], aggr=[avg(sa.#16)]
-                RepartitionExec: partitioning=Hash([#15@0], 64), input_partitions=64
-                  AggregateExec: mode=Partial, gby=[#15@0 as #15], aggr=[avg(sa.#16)]
-                    ProjectionExec: expr=[#17@0 as #15, sum(store_sales.#18)@2 as #16]
-                      AggregateExec: mode=FinalPartitioned, gby=[#17@0 as #17, #19@1 as #19], aggr=[sum(store_sales.#18)]
-                        RepartitionExec: partitioning=Hash([#17@0, #19@1], 64), input_partitions=64
-                          AggregateExec: mode=Partial, gby=[#17@1 as #17, #19@0 as #19], aggr=[sum(store_sales.#18)]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#20@0, #21@0)], projection=[#19@2, #17@3, #18@4]
-                              DataSourceExec: projection=[d_date_sk@0 as #20], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
-                              DataSourceExec: projection=[ss_sold_date_sk@0 as #21, ss_item_sk@2 as #19, ss_store_sk@7 as #17, ss_sales_price@13 as #18], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-          ProjectionExec: expr=[s_store_name@0 as #6, #22@5 as #13, sum(store_sales.#23)@6 as #8, i_item_desc@1 as #7, i_current_price@2 as #9, i_wholesale_cost@3 as #10, i_brand@4 as #11]
-            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, #22@4)], projection=[s_store_name@1, i_item_desc@2, i_current_price@3, i_wholesale_cost@4, i_brand@5, #22@6, sum(store_sales.#23)@7], key_summaries=off
-              DataSourceExec: projection=[s_store_sk, s_store_name], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, #24@1)], projection=[i_item_desc@1, i_current_price@2, i_wholesale_cost@3, i_brand@4, #22@5, sum(store_sales.#23)@7], key_summaries=off
-                RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
-                  DataSourceExec: projection=[i_item_sk, i_item_desc, i_current_price, i_wholesale_cost, i_brand], file_type=parquet
-                AggregateExec: mode=FinalPartitioned, gby=[#22@0 as #22, #24@1 as #24], aggr=[sum(store_sales.#23)]
-                  RepartitionExec: partitioning=Hash([#24@1], 64), input_partitions=64
-                    AggregateExec: mode=Partial, gby=[#22@1 as #22, #24@0 as #24], aggr=[sum(store_sales.#23)]
-                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#25@0, #26@0)], projection=[#24@2, #22@3, #23@4]
-                        DataSourceExec: projection=[d_date_sk@0 as #25], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
-                        DataSourceExec: projection=[ss_sold_date_sk@0 as #26, ss_item_sk@2 as #24, ss_store_sk@7 as #22, ss_sales_price@13 as #23], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+    ProjectionExec: expr=[s_store_name@0 as #0, i_item_desc@1 as #1, sum(store_sales.#6)@5 as #2, i_current_price@2 as #3, i_wholesale_cost@3 as #4, i_brand@4 as #5]
+      SortExec: TopK(fetch=100), expr=[s_store_name@0 ASC, i_item_desc@1 ASC], preserve_partitioning=[true]
+        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_store_sk@0, #7@4)], projection=[s_store_name@1, i_item_desc@2, i_current_price@3, i_wholesale_cost@4, i_brand@5, sum(store_sales.#6)@7], key_summaries=off
+          DataSourceExec: projection=[s_store_sk, s_store_name], file_type=parquet
+          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, #8@1)], projection=[i_item_desc@1, i_current_price@2, i_wholesale_cost@3, i_brand@4, #7@5, sum(store_sales.#6)@7], key_summaries=off
+            RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
+              DataSourceExec: projection=[i_item_sk, i_item_desc, i_current_price, i_wholesale_cost, i_brand], file_type=parquet
+            RepartitionExec: partitioning=Hash([#8@1], 64), input_partitions=64
+              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#9@0, #7@0)], filter=CAST(#10@0 AS Decimal128(23, 7)) <= 0.1 * #11@1, key_summaries=off
+                CoalescePartitionsExec
+                  ProjectionExec: expr=[#12@0 as #9, avg(sa.#13)@1 as #11]
+                    AggregateExec: mode=FinalPartitioned, gby=[#12@0 as #12], aggr=[avg(sa.#13)]
+                      RepartitionExec: partitioning=Hash([#12@0], 64), input_partitions=64
+                        AggregateExec: mode=Partial, gby=[#12@0 as #12], aggr=[avg(sa.#13)]
+                          ProjectionExec: expr=[#14@0 as #12, sum(store_sales.#15)@2 as #13]
+                            AggregateExec: mode=FinalPartitioned, gby=[#14@0 as #14, #16@1 as #16], aggr=[sum(store_sales.#15)]
+                              RepartitionExec: partitioning=Hash([#14@0, #16@1], 64), input_partitions=64
+                                AggregateExec: mode=Partial, gby=[#14@1 as #14, #16@0 as #16], aggr=[sum(store_sales.#15)]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#17@0, #18@0)], projection=[#16@2, #14@3, #15@4]
+                                    DataSourceExec: projection=[d_date_sk@0 as #17], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
+                                    DataSourceExec: projection=[ss_sold_date_sk@0 as #18, ss_item_sk@2 as #16, ss_store_sk@7 as #14, ss_sales_price@13 as #15], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                AggregateExec: mode=FinalPartitioned, gby=[#7@0 as #7, #8@1 as #8], aggr=[sum(store_sales.#6)]
+                  RepartitionExec: partitioning=Hash([#7@0, #8@1], 64), input_partitions=64
+                    AggregateExec: mode=Partial, gby=[#7@1 as #7, #8@0 as #8], aggr=[sum(store_sales.#6)]
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#19@0, #20@0)], projection=[#8@2, #7@3, #6@4]
+                        DataSourceExec: projection=[d_date_sk@0 as #19], file_type=parquet, predicate=d_month_seq@3 >= 1212 AND d_month_seq@3 <= 1223, pruning_predicate=d_month_seq_null_count@1 != row_count@2 AND d_month_seq_max@0 >= 1212 AND d_month_seq_null_count@1 != row_count@2 AND d_month_seq_min@3 <= 1223, required_guarantees=[]
+                        DataSourceExec: projection=[ss_sold_date_sk@0 as #20, ss_item_sk@2 as #8, ss_store_sk@7 as #7, ss_sales_price@13 as #6], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
