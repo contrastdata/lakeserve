@@ -65,8 +65,9 @@ runs on each worker. For a query or stage small enough for one worker it compare
 on one worker, which reads the ranges it holds and fetches the rest, with spreading it over the
 owners of its ranges. When weighing a whole query, the coordinator counts a join input that the
 stage reads in full once for each worker running the stage. A stage that splits files between
-workers repeats that input only on workers with a share of the files. A stage that reads a hash
-exchange repeats it on all workers.
+workers repeats that input only on workers with a share of the files. A stage with a single
+range or a single nonempty bucket group cannot add a copy, so it keeps its ordinary estimate.
+A stage that reads a hash exchange repeats the input on all workers.
 
 Work spread over several workers waits for the slowest of them. The coordinator estimates this
 wait from the waits that recent tasks on each worker met, scaled by the tasks it runs now against

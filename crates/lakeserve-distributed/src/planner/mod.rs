@@ -795,7 +795,7 @@ fn single_worker_ranking(
     let peer_reads = split::reads_peers(options.peer_cache_reads, workers, stores);
     let (stages, collects) = spread_stages(plan);
     let reads = if workers.len() > 1 && options.spread_by_cost && collects {
-        spread_reads(plan, options, workers)
+        spread_reads(plan, scans, options, workers)
     } else {
         HashMap::new()
     };
@@ -933,13 +933,42 @@ pub(crate) fn replicated_scans(
         .collect()
 }
 
+/// A leaf can add a copy of an input only if at least two of the units that
+/// `place_leaf` assigns have work. A bucket group is one unit across all its scans.
+fn can_repeat_build(partitioned: &[PartitionedScan<'_>], ranges: &HashMap<usize, usize>) -> bool {
+    match key_groups(partitioned) {
+        None => false,
+        Some(Some(groups)) => (0..groups)
+            .filter(|&i| {
+                partitioned
+                    .iter()
+                    .any(|scan| !scan.config.file_groups[i].is_empty())
+            })
+            .nth(1)
+            .is_some(),
+        Some(None) => {
+            partitioned
+                .iter()
+                .filter_map(|scan| ranges.get(&scan.node))
+                .sum::<usize>()
+                > 1
+        }
+    }
+}
+
 /// Which scans would be read whole if the query were spread. An intermediate stage runs
 /// on every worker. A leaf stage runs only where its partitioned ranges are placed.
 fn spread_reads(
     plan: &Arc<dyn ExecutionPlan>,
+    scans: &SingleWorkerScans<'_>,
     options: &DistributedOptions,
     workers: &[WorkerInfo],
 ) -> HashMap<usize, Read> {
+    let ranges: HashMap<_, _> = scans
+        .splits
+        .iter()
+        .map(|(node, splits)| (*node, splits.len()))
+        .collect();
     let mut reads = HashMap::new();
     for (i, stage) in replicating_stages(plan, options.replicated_rows_inline_max_size)
         .into_iter()
@@ -949,7 +978,7 @@ fn spread_reads(
             continue;
         }
         let read = if stage.exchanges.is_empty() {
-            if key_groups(&stage.partitioned).is_none() {
+            if !can_repeat_build(&stage.partitioned, &ranges) {
                 continue;
             }
             for scan in stage.partitioned {

@@ -1063,6 +1063,41 @@ async fn a_small_query_spreads_over_the_owners_that_hold_its_ranges() {
     assert_eq!(placer.place_leaf(&partitioned, false).len(), 1);
 }
 
+/// Two files in one bucket group always travel together. A second nonempty group
+/// lets the other worker take part and read a second copy of the build.
+#[test]
+fn only_a_leaf_with_several_units_can_repeat_its_build() {
+    let workers = [worker("a", 4), worker("b", 4)];
+    let options = DistributedOptions::default();
+    let build = files_of("dim", 3, 1 << 20);
+    let repeated = |probe| {
+        let join = hash_join(
+            Arc::clone(&build),
+            probe,
+            JoinType::Inner,
+            PartitionMode::CollectLeft,
+        )
+        .build()
+        .unwrap();
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::new(join)));
+        assert!(replicated_scans(&plan, 0).contains(&node_id(&build)));
+        let scans = SingleWorkerScans::of(&plan, 0).unwrap().unwrap();
+        spread_reads(&plan, &scans, &options, &workers)
+            .get(&node_id(&build))
+            .copied()
+    };
+    assert_eq!(repeated(bucketed_scan("t", 1)), None);
+    assert!(matches!(
+        repeated(bucketed_scan("t", 2)),
+        Some(Read::Repeated(_))
+    ));
+    assert_eq!(repeated(files_of("t", 1, 1 << 20)), None);
+    assert!(matches!(
+        repeated(files_of("t", 2, 1 << 20)),
+        Some(Read::Repeated(_))
+    ));
+}
+
 /// The same warm ranges can be worth spreading when the stage splits them, but
 /// not when each worker would have to fetch all the ranges it does not hold.
 #[tokio::test]
@@ -1090,9 +1125,17 @@ async fn a_small_join_spreads_only_when_it_can_divide_the_work() {
         );
         assert_eq!(placer.single_worker_plan(&plan).unwrap().is_some(), whole);
     };
-    // One probe file gives the leaf stage only one reader of the large build.
+    // One probe range cannot make another copy of the large build. Keep the
+    // ordinary estimate. With two probe ranges the extra copy matters.
     check(
         join(Arc::clone(&large), Arc::clone(&small), JoinType::Inner),
+        &large,
+        false,
+    );
+    let pair = files_of("pair", 2, 1 << 20);
+    read_by_owners(&placer, &pair);
+    check(
+        join(Arc::clone(&large), pair, JoinType::Inner),
         &large,
         true,
     );
