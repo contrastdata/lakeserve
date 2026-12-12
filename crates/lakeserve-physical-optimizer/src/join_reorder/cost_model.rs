@@ -16,6 +16,14 @@ pub struct ProbeFilter {
     pub keys: usize,
 }
 
+/// How the join builds its hash table.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinBuild {
+    pub mode: PartitionMode,
+    /// Minimum row width to charge for the build, in the same units as [`DPPlan::width`].
+    pub min_width: f64,
+}
+
 /// Cost model for evaluating the quality of a join plan.
 ///
 /// `HashJoinExec` builds its hash table from the left input and probes with the right input.
@@ -44,7 +52,7 @@ impl CostModel {
         }
     }
 
-    /// The cost of joining `build` and `probe` in `mode` into `cardinality` rows, and its streams
+    /// The cost of joining `build` and `probe` into `cardinality` rows, and its streams
     /// (see [`DPPlan::streams`]), where the build's dynamic filter keeps `filter`'s fraction of
     /// the rows of a relation of the probe side. The rows of the plans are those they are
     /// expected to hold (see [`DPPlan::expected`]).
@@ -68,7 +76,7 @@ impl CostModel {
         probe: &DPPlan,
         cardinality: f64,
         filter: Option<ProbeFilter>,
-        mode: PartitionMode,
+        JoinBuild { mode, min_width }: JoinBuild,
         skips_probe: bool,
     ) -> (f64, Vec<Stream>) {
         let (build_rows, probe_rows) = (build.expected(), probe.expected());
@@ -86,11 +94,14 @@ impl CostModel {
             filter.rows * filter.keys.max(1) as f64 * self.filter_lookup_weight
         });
         let output = self.size(cardinality, build.width + probe.width) * self.output_weight;
-        let build_size = self.size(build_rows, build.width);
+        let build_size = self.size(build_rows, build.width.max(min_width));
         let probe_size = self.size(probe_rows * kept, probe.width);
         // A join that collects its build moves only that side; a partitioned join moves both
         // inputs, as Trino's join reorder counts the network cost of a join.
-        let build_terms = build_size * (self.build_side_weight + self.network_weight);
+        // The fixed-width minimum is for the hash table in memory. Moving the input
+        // still costs its estimated size, as it does on the probe side.
+        let build_terms = build_size * self.build_side_weight
+            + self.size(build_rows, build.width) * self.network_weight;
         let probe_terms = probe_size
             * (self.probe_side_weight
                 + if mode == PartitionMode::CollectLeft {
@@ -154,7 +165,14 @@ impl Default for CostModel {
 mod tests {
     use super::*;
 
-    const COLLECTED: PartitionMode = PartitionMode::CollectLeft;
+    const COLLECTED: JoinBuild = JoinBuild {
+        mode: PartitionMode::CollectLeft,
+        min_width: 0.0,
+    };
+    const PARTITIONED: JoinBuild = JoinBuild {
+        mode: PartitionMode::Partitioned,
+        min_width: 0.0,
+    };
 
     impl CostModel {
         fn compute_cost(&self, build: &DPPlan, probe: &DPPlan, cardinality: f64) -> f64 {
@@ -204,6 +222,24 @@ mod tests {
         // to move, and its output 500 * (0.7 + 0.3 * 3) = 800.
         assert_eq!(model.compute_cost(&narrow, &probe, 500.0), 2850.0);
         assert_eq!(model.compute_cost(&wide, &probe, 500.0), 3600.0);
+    }
+
+    #[test]
+    fn the_minimum_width_only_affects_building_the_table() {
+        let model = CostModel::default();
+        let build = DPPlan::new_leaf(0, 1000.0).unwrap();
+        let probe = DPPlan::new_leaf(1, 2000.0).unwrap();
+        let cost = |min_width| {
+            let shape = JoinBuild {
+                min_width,
+                ..COLLECTED
+            };
+            model.join(&build, &probe, 500.0, None, shape, false).0
+        };
+        // Doubling the width adds 30% to the hash build alone. A smaller minimum
+        // leaves the estimate intact.
+        assert_eq!(cost(2.0) - cost(1.0), 300.0);
+        assert_eq!(cost(0.5), cost(1.0));
     }
 
     #[test]
@@ -335,10 +371,9 @@ mod tests {
 
         // A partitioned join's exchange reads its probe side whatever the build holds, and a build
         // expected to hold a row is taken to have one.
-        let partitioned = PartitionMode::Partitioned;
         assert_eq!(
-            cost(&tenth, partitioned, true),
-            cost(&tenth, partitioned, false)
+            cost(&tenth, PARTITIONED, true),
+            cost(&tenth, PARTITIONED, false)
         );
         let one = build(1.0);
         assert_eq!(cost(&one, COLLECTED, true), cost(&one, COLLECTED, false));
@@ -425,12 +460,9 @@ mod tests {
 
         // output 1.3 * 1,000,000 + build + probe 0.1 * 1,000,000 + moved
         let cost = |mode| model.join(&build, &probe, 1_000_000.0, None, mode, false).0;
+        assert_eq!(cost(COLLECTED), 1_300_000.0 + 1000.0 + 100_000.0 + 1000.0);
         assert_eq!(
-            cost(PartitionMode::CollectLeft),
-            1_300_000.0 + 1000.0 + 100_000.0 + 1000.0
-        );
-        assert_eq!(
-            cost(PartitionMode::Partitioned),
+            cost(PARTITIONED),
             1_300_000.0 + 1000.0 + 100_000.0 + 1_001_000.0
         );
     }

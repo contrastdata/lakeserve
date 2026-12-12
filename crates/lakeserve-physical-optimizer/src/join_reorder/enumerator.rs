@@ -49,6 +49,8 @@ pub struct PlanEnumerator {
     cost_model: CostModel,
     /// The width of each relation's rows relative to the mean, by relation id.
     widths: Vec<f64>,
+    /// Relations whose width comes from statistics, before filling gaps with the mean.
+    known_widths: JoinSet,
     /// The mean bytes of a row of the graph's relations, if their statistics tell it.
     row_width: Option<f64>,
     /// The bytes of a row of each relation in its columns of fixed width, and whether all its
@@ -283,7 +285,7 @@ impl PlanEnumerator {
                 let edges = query_graph.edges.iter().map(|edge| edge.join_set).collect();
                 Corrections::solve(edges, &observed)
             });
-        let (widths, row_width) = relative_widths(&query_graph);
+        let (widths, row_width, known_widths) = relative_widths(&query_graph);
         let cost_model = CostModel::new(&options);
         let mut fixed_widths = vec![(0, false); query_graph.relations.len()];
         for relation in &query_graph.relations {
@@ -306,6 +308,7 @@ impl PlanEnumerator {
             cardinality_estimator,
             cost_model,
             widths,
+            known_widths,
             row_width,
             fixed_widths,
             grouping: None,
@@ -922,16 +925,16 @@ impl PlanEnumerator {
     ) -> (f64, Vec<Stream>, PartitionMode) {
         let expected = joined.expected();
         let filter = self.probe_filter(build, probe, edge_indices, expected);
-        let mode = self.mode(build, probe, edge_indices, joined.rows());
+        let shape = self.join_build(build, probe, edge_indices, joined.rows());
         let (cost, streams) = self.cost_model.join(
             build,
             probe,
             expected,
             filter,
-            mode,
+            shape,
             self.query_graph.skips_probe_without_build(edge_indices),
         );
-        (cost, streams, mode)
+        (cost, streams, shape.mode)
     }
 
     /// The cheaper physical order of a join of `left` and `right` by `edge_indices` into the rows
@@ -1168,8 +1171,8 @@ impl PlanEnumerator {
 
 /// The width of each relation's rows, by relation id, relative to the mean width of those whose
 /// statistics tell it, and that mean in bytes, if any tell it. Relations without it count as of
-/// mean width.
-fn relative_widths(query_graph: &QueryGraph) -> (Vec<f64>, Option<f64>) {
+/// mean width and are left out of the returned set.
+fn relative_widths(query_graph: &QueryGraph) -> (Vec<f64>, Option<f64>, JoinSet) {
     let widths = query_graph
         .relations
         .iter()
@@ -1188,13 +1191,17 @@ fn relative_widths(query_graph: &QueryGraph) -> (Vec<f64>, Option<f64>) {
         .collect::<Vec<_>>();
     let known = widths.iter().flatten().copied().collect::<Vec<_>>();
     let mean = known.iter().sum::<f64>() / known.len().max(1) as f64;
+    let mut known_widths = JoinSet::new();
     let mut relative = vec![1.0; query_graph.relations.len()];
     for (relation, width) in query_graph.relations.iter().zip(widths) {
         if let Some(width) = width {
             relative[relation.relation_id] = width / mean;
+            if let Ok(set) = JoinSet::new_singleton(relation.relation_id) {
+                known_widths |= set;
+            }
         }
     }
-    (relative, (!known.is_empty()).then_some(mean))
+    (relative, (!known.is_empty()).then_some(mean), known_widths)
 }
 
 #[cfg(test)]

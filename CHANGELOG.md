@@ -232,6 +232,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   different customer columns. On one node and on a cluster, the planner now uses those join
   conditions to match earlier observations and avoid repeating the join search.
 
+- When choosing which side of a join to collect into one hash table, the planner checks the
+  estimated row size against the space the fixed-width columns take in memory. Compressed file
+  sizes could make a wide join result look cheaper to collect than a narrow table, as in TPC-DS
+  q35. Builds with missing size estimates keep their previous costs.
+
 - On one node, a part that a query computes twice, such as a common table expression that two of
   its subqueries read, is computed once also when one of the copies reads the runtime filter of a
   join above it: that copy reads the rows the other computes, of which the filter only prunes rows
