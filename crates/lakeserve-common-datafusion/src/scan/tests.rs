@@ -227,7 +227,7 @@ async fn planning_drops_files_whose_bloom_filters_rule_out_the_predicate() -> Re
 }
 
 #[tokio::test]
-async fn planning_leaves_partial_bloom_coverage_to_the_scan() -> Result<()> {
+async fn partial_bloom_coverage_only_prefetches_remote_filters() -> Result<()> {
     // The last row group holds the value. Its filter is small enough that only the scan
     // reads it, so probing the first row group cannot rule out the file.
     let data = file_with_bloom_filter(0..201_000)?;
@@ -239,11 +239,33 @@ async fn planning_leaves_partial_bloom_coverage_to_the_scan() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let files = same_files(&store, &data, 1).await?;
     let store = store as Arc<dyn ObjectStore>;
-    let reads = id_equals(200_500)?
-        .probe(&store, &files[0], &Arc::new(metadata), &Probing::default())
-        .await
-        .expect("kept file");
-    assert!(reads.is_empty());
+    let pruning = id_equals(200_500)?;
+    for local_files in [true, false] {
+        let cache =
+            CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+        let groups = plan_parquet_files(
+            vec![FileGroup::new(files.clone())],
+            &store,
+            &cache,
+            None,
+            ConfigNonZeroUsize::try_new(1)?,
+            ParquetPlanning {
+                bloom_pruning: Some(&pruning),
+                local_files,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let planned = groups[0]
+            .iter()
+            .next()
+            .expect("kept file")
+            .extensions
+            .get::<PlannedReads>()
+            .expect("planned footer");
+        // On object storage the worker still gets the large filter's header and block.
+        assert_eq!(planned.reads.len(), if local_files { 0 } else { 2 });
+    }
     // A filtered LIMIT still plans the rest of the files for scan-time filtering.
     let count = PROBE_SAMPLE_FILES + 6;
     assert_eq!(plan_lookup_limit(data, count).await?, (count, count));
@@ -294,7 +316,7 @@ async fn different_columns_can_rule_out_different_row_groups() -> Result<()> {
     let store = store as Arc<dyn ObjectStore>;
     assert!(
         pruning
-            .probe(&store, &files[0], &Arc::new(metadata), &Probing::default())
+            .probe(&store, &files[0], &Arc::new(metadata), &Probing::new(true))
             .await
             .is_none()
     );
@@ -840,6 +862,7 @@ async fn plan_lookup_limit(data: Bytes, count: usize) -> Result<(usize, usize)> 
         ConfigNonZeroUsize::try_new(8)?,
         ParquetPlanning {
             bloom_pruning: Some(&pruning),
+            local_files: true,
             limited: true,
             ..Default::default()
         },

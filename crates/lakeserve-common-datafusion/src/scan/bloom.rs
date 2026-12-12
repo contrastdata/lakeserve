@@ -55,6 +55,8 @@ impl BloomPruning {
 
     /// The filters planning may probe, in file order. A scan can use even one filter, but
     /// planning can rule out the file only if it can probe at least one in every row group.
+    /// For remote files a partial probe still warms the cache and supplies blocks to workers,
+    /// avoiding a round trip when the scan opens the file.
     fn probe_filters(&self, metadata: &ParquetMetaData, probing: &Probing) -> Vec<Range<u64>> {
         // DataFusion's bloom_filters_rule_out_file leaves filters up to this size to the scan
         // (PROBE_ABOVE_BYTES in datasource-parquet). It also needs both offset and length.
@@ -104,15 +106,13 @@ impl BloomPruning {
             }
             covered &= filters.len() > before;
             // Even after a gap, look for the first filter a scan under LIMIT can use.
-            if !covered && has_filter {
+            if probing.local_files && !covered && has_filter {
+                filters.clear();
                 break;
             }
         }
         if has_filter {
             probing.filtered();
-        }
-        if !covered {
-            return vec![];
         }
         filters.sort_unstable_by_key(|filter| filter.start);
         filters
@@ -219,6 +219,7 @@ const MAX_PROBED_FILES: usize = 16_384;
 /// would stop probing whenever more files are in flight than the sample holds.
 #[derive(Default)]
 pub(super) struct Probing {
+    local_files: bool,
     taken: AtomicUsize,
     probed: AtomicUsize,
     ruled_out: AtomicUsize,
@@ -227,6 +228,13 @@ pub(super) struct Probing {
 }
 
 impl Probing {
+    pub(super) fn new(local_files: bool) -> Self {
+        Self {
+            local_files,
+            ..Self::default()
+        }
+    }
+
     /// Whether to probe one more file, counting it if so.
     pub(super) fn take(&self) -> bool {
         self.pays() && self.taken.fetch_add(1, Ordering::Relaxed) < MAX_PROBED_FILES

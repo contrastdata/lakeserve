@@ -357,6 +357,8 @@ pub const MAX_PLANNED_FILES: usize = 64;
 #[derive(Default)]
 pub struct ParquetPlanning<'a> {
     pub bloom_pruning: Option<&'a BloomPruning>,
+    /// Local files need no remote prefetch of Bloom blocks when a probe cannot drop the file.
+    pub local_files: bool,
     pub sampling: Option<Sampling>,
     pub field_id_schema: Option<SchemaRef>,
     pub index_hints: IndexHints,
@@ -402,6 +404,7 @@ pub async fn plan_parquet_files(
 ) -> Result<Vec<FileGroup>> {
     let ParquetPlanning {
         bloom_pruning,
+        local_files,
         sampling,
         field_id_schema,
         index_hints,
@@ -425,7 +428,7 @@ pub async fn plan_parquet_files(
         metadata_size_hint,
         footer_hint: FooterHint::new(metadata_size_hint),
         bloom_pruning: bloom_pruning.cloned(),
-        probing: Probing::default(),
+        probing: Probing::new(local_files),
         sampling,
         schema_columns: field_id_schema.as_ref().map_or_else(
             || Arc::from(Vec::new()),
