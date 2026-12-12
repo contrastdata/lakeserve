@@ -1137,16 +1137,18 @@ mod tests {
             .map_or(0, |value| value.as_usize())
     }
 
-    /// A hot key holding most probe rows in partition 0, NULL keys on both sides, and keys of
+    /// Two hot keys in partition 0, one matching and one not, NULL keys on both sides, and keys of
     /// either side alone: every join type that steals returns the partitioned join's rows, and
     /// the other outputs take some of the hot partition's probe batches.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[tokio::test]
     async fn every_join_type_returns_the_partitioned_rows_of_a_hot_partition() {
         let mut build: Vec<(Option<i64>, i64)> = (0..200).map(|k| (Some(k), k * 10)).collect();
         build.push((Some(0), -1));
         build.push((None, -2));
         build.extend((1000..1010).map(|k| (Some(k), k)));
-        let mut probe: Vec<(Option<i64>, i64)> = (0..30_000).map(|i| (Some(0), i)).collect();
+        let mut probe: Vec<(Option<i64>, i64)> = (0..30_000)
+            .map(|i| (Some(if i % 2 == 0 { 0 } else { 8000 }), i))
+            .collect();
         probe.extend((0..2000).map(|i| (Some(100 + i % 150), i)));
         probe.extend((0..50).map(|i| (None, i)));
         probe.extend((0..50).map(|i| (Some(5000 + i), i)));
@@ -1161,26 +1163,30 @@ mod tests {
         ] {
             let left = MemorySourceConfig::try_new_exec(&build, schema("b"), None).unwrap();
             let right = MemorySourceConfig::try_new_exec(&probe, schema("p"), None).unwrap();
-            let expected =
-                sorted_rows(read(&join(left.clone(), right, join_type), Duration::ZERO).await);
-            let mut stolen_batches = 0;
-            for _ in 0..ATTEMPTS {
-                let (right, producer) = exchange(probe.clone(), 32);
-                let stealing: Arc<dyn ExecutionPlan> =
-                    Arc::new(StealJoinExec::new(join(left.clone(), right, join_type)));
-                let actual = sorted_rows(read(&stealing, Duration::from_micros(200)).await);
-                producer.await.unwrap();
-                assert_eq!(actual.len(), expected.len(), "{join_type}");
-                assert!(actual == expected, "{join_type}");
-                stolen_batches = stolen(&stealing);
-                if stolen_batches > 0 || !parallel() {
-                    break;
-                }
+            let reference = join(left.clone(), right.clone(), join_type);
+            let expected = sorted_rows(read(&reference, Duration::ZERO).await);
+            let stealing = StealJoinExec::new(join(left, right, join_type));
+            let config = datafusion::prelude::SessionConfig::new().with_batch_size(128);
+            let context = Arc::new(TaskContext::default().with_session_config(config));
+            let mut hot = stealing.execute(0, Arc::clone(&context)).unwrap();
+            let running = stealing.state.lock().unwrap().running.clone().unwrap();
+            let mut batches = Vec::new();
+            while !running.helping.worth[0].load(Ordering::Acquire) {
+                batches.push(Ok(next(&mut hot).await.unwrap()));
             }
-            assert!(
-                stolen_batches > 0 || !parallel(),
-                "{join_type}: no batch was stolen"
+            let helpers = (1..PARTITIONS)
+                .map(|partition| stealing.execute(partition, Arc::clone(&context)).unwrap());
+            let remaining = futures::stream::select_all(helpers).chain(hot);
+            batches.extend(
+                tokio::time::timeout(WAIT, remaining.collect::<Vec<_>>())
+                    .await
+                    .unwrap(),
             );
+            let actual = sorted_rows(batches);
+            assert_eq!(actual.len(), expected.len(), "{join_type}");
+            assert!(actual == expected, "{join_type}");
+            let stealing: Arc<dyn ExecutionPlan> = Arc::new(stealing);
+            assert!(stolen(&stealing) > 0, "{join_type}: no batch was stolen");
         }
     }
 

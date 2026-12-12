@@ -79,8 +79,8 @@ mod read_room;
 mod store;
 #[cfg(test)]
 mod tests;
+mod tiers;
 mod write_through;
-
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -99,14 +99,15 @@ use meta::{Object, encode_meta};
 use moka::ops::compute::{CompResult, Op};
 use object_store::{ObjectMeta, ObjectStore};
 pub use peers::{
-    PeerAnswer, PeerDeclined, PeerRead, PeerReadError, PeerReadStats, PeerReads, PeerReply,
-    PeerStatus,
+    PeerAnswer, PeerDeclined, PeerNotHeld, PeerRead, PeerReadError, PeerReadStats, PeerReads,
+    PeerReply, PeerStatus,
 };
 pub(crate) use prefetch::PrefetchScope;
 use read_room::{HeldRead, ReadRoom};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 pub use store::{BlockCacheObjectStore, CacheFill, PeerPermit};
+use tiers::Tier;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
@@ -432,7 +433,7 @@ fn deserialize_disk_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u
 }
 
 /// A block being fetched, which every reader of the block awaits.
-type Fetch = Shared<BoxFuture<'static, Result<Bytes, Arc<object_store::Error>>>>;
+type Fetch = Shared<BoxFuture<'static, Result<(Bytes, Tier), Arc<object_store::Error>>>>;
 
 /// Bytes that a reader holds of what it read, holding their part of the cache's room for reads
 /// until it lets them go.
@@ -501,6 +502,7 @@ pub struct BlockCache {
     /// queue behind the others.
     peer_serving: Arc<Semaphore>,
     peer: peers::PeerCounters,
+    lookups: tiers::Lookups,
     /// The blocks read from peers once lately, which the cache keeps when they are read again.
     peer_seen: Mutex<peers::Doorkeeper>,
 }
@@ -620,6 +622,7 @@ impl BlockCache {
             peer_fetches: Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK),
             peer_serving: Arc::new(Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK)),
             peer: peers::PeerCounters::default(),
+            lookups: tiers::Lookups::default(),
             peer_seen: Mutex::default(),
         })
     }

@@ -94,12 +94,13 @@ impl ParquetFileReaderFactory for PrefetchingReaderFactory {
         let location = partitioned_file.object_meta.location.clone();
         let file_metrics = ParquetFileMetrics::new(partition_index, location.as_ref(), metrics);
         let object_meta = partitioned_file.object_meta.clone();
-        let inner = ParquetFileReader::new(file_metrics, self.store.clone(), partitioned_file)
+        let store = Arc::new(self.store.with_metrics(metrics, partition_index));
+        let inner = ParquetFileReader::new(file_metrics, store.clone(), partitioned_file)
             .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)))
             .with_metadata_hint(metadata_size_hint);
         Ok(Box::new(ProbingReader {
             inner,
-            store: Arc::clone(&self.store),
+            store,
             gate: self.gate.clone(),
             location,
             object_meta,

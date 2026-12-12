@@ -2800,7 +2800,7 @@ async fn the_query_that_drops_prefetched_bytes_is_not_credited_with_them() {
     // In an `Arc`, as scans hold it: a scope is known by its address.
     let scope = Arc::new(PrefetchScope::default());
     for (id, bytes) in fetched {
-        scope.hold(&files, id, bytes);
+        scope.hold(&files, id, bytes, super::Tier::Store);
     }
     assert_eq!(files.held_bytes(), 3 * BLOCK as u64);
     let query = QueryMemory::new();
@@ -3430,6 +3430,8 @@ fn caches_size_their_queue_of_writes_from_their_fetch_window() {
 /// How a test's peer answers the reads of blocks its cache owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerAnswer {
+    NotHeld,
+    Busy,
     /// With the bytes its cache reads.
     Serve,
     /// With one byte fewer.
@@ -3456,6 +3458,12 @@ impl PeerReads for TestPeer {
         Some(PeerReply {
             keep: self.keep.load(Ordering::Relaxed),
             answer: async move {
+                if answer == PeerAnswer::NotHeld {
+                    return Err(Box::new(super::PeerNotHeld) as super::PeerReadError);
+                }
+                if answer == PeerAnswer::Busy {
+                    return Err(Box::new(super::PeerDeclined) as super::PeerReadError);
+                }
                 let (held, serving) = match owner.peer_status(&read.location, &read.range) {
                     (super::PeerStatus::Held, Some(serving)) => (true, serving),
                     (super::PeerStatus::Fetching, Some(serving)) => (false, serving),
@@ -3538,6 +3546,38 @@ fn gets(counters: &ObjectStoreCounters) -> u64 {
 }
 
 #[test]
+fn only_explicit_owner_misses_count_once_per_moved_reader() {
+    run(async {
+        use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+        for (answer, keep, expected) in [
+            (PeerAnswer::NotHeld, false, 1),
+            (PeerAnswer::NotHeld, true, 0),
+            (PeerAnswer::Busy, false, 0),
+        ] {
+            let (store, _, peer, _, _dir) = store_with_peer(4 * BLOCK_SIZE as usize, answer).await;
+            store.learn().await;
+            measured_like_s3(&store);
+            peer.keep.store(keep, Ordering::Relaxed);
+            let metrics = ExecutionPlanMetricsSet::new();
+            let reader = store.with_metrics(&metrics, 0);
+            let path = Path::from("f");
+            reader.get_range(&path, 0..2 * BLOCK_SIZE).await.unwrap();
+            reader
+                .get_range(&path, 2 * BLOCK_SIZE..3 * BLOCK_SIZE)
+                .await
+                .unwrap();
+            let counts = metrics.clone_inner();
+            assert_eq!(counts.sum_by_name("cache_store").unwrap().as_usize(), 3);
+            assert_eq!(
+                counts.sum_by_name("moved_owner_miss").unwrap().as_usize(),
+                expected
+            );
+            assert_eq!(store.cache.lookup_metrics()[5].2, expected as u64);
+        }
+    })
+}
+
+#[test]
 fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_when_read_again() {
     run(async {
         let size = 3 * BLOCK_SIZE as usize;
@@ -3558,6 +3598,7 @@ fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_when_read_again() {
         };
         // The owner fetches what the read takes, once; this cache keeps nothing of it.
         let (owner_gets, first_reads) = read().await;
+        assert_eq!(store.cache.lookup_metrics()[3].2, 3);
         assert!(first_reads >= 1);
         assert_eq!(store.block_file(0), None);
         let served = peer.owner.cache.peer_read_stats();
@@ -3570,6 +3611,7 @@ fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_when_read_again() {
         assert_eq!(served.served_bytes, stats.read_bytes);
         // Read from the owner again, it is kept: a third read takes nothing from the owner.
         let (again, reads) = read().await;
+        assert_eq!(store.cache.lookup_metrics()[2].2, 3);
         assert_eq!((again, reads), (owner_gets, 2 * first_reads));
         assert!(store.block_file(0).is_some() && store.block_file(1).is_some());
         assert_eq!(read().await, (owner_gets, 2 * first_reads));

@@ -264,7 +264,7 @@ impl Metrics {
                 "Queries the server cancelled, each the one that held the most beyond its grant, to stay below its hard limit.",
                 self.pool.cancelled_queries(),
             ),
-        ] {
+        ].into_iter().chain(cache.lookup_metrics()) {
             write_metric(out, "counter", name, help, value);
         }
         if let Some(slots) = lakeserve_memory::slots::stats() {

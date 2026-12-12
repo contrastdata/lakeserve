@@ -61,10 +61,11 @@ const GAP_SLICES: u32 = 4;
 /// Serves range reads of a remote store through the block cache.
 #[derive(Debug, Clone)]
 pub struct BlockCacheObjectStore {
+    pub(super) reader: Option<Arc<super::tiers::Lookups>>,
     pub(super) inner: Arc<dyn ObjectStore>,
     pub(super) cache: Arc<BlockCache>,
     /// The store's scheme and authority, so equal paths in different buckets differ.
-    scope: Arc<str>,
+    pub(super) scope: Arc<str>,
     /// Whether reads fill the cache: write the blocks they fetch, and count as uses of those
     /// they find.
     pub(super) fill: bool,
@@ -147,12 +148,27 @@ enum Source<'a> {
     Store,
 }
 
+impl Block {
+    fn tier(&self) -> super::Tier {
+        match self {
+            Self::File(_) => super::Tier::Disk,
+            Self::Fetched(_, tier) => *tier,
+        }
+    }
+}
+
 impl BlockCacheObjectStore {
+    fn record_pieces(&self, pieces: &[Piece]) {
+        for piece in pieces {
+            self.record(piece.block.tier(), 1);
+        }
+    }
     pub fn new(inner: Arc<dyn ObjectStore>, cache: Arc<BlockCache>, scope: String) -> Self {
         Self {
             inner,
             cache,
             scope: scope.into(),
+            reader: None,
             fill: true,
             peers: true,
         }
@@ -423,7 +439,11 @@ impl BlockCacheObjectStore {
                 self.read_pieces(files, location, object, &range, pieces)
                     .await
             }
-            Source::Store => self.inner.get_range(location, range).await,
+            Source::Store => {
+                let bytes = self.inner.get_range(location, range).await?;
+                self.record(super::Tier::Store, 1);
+                Ok(bytes)
+            }
         }
     }
 
@@ -438,7 +458,7 @@ impl BlockCacheObjectStore {
         let block = files.get(id, true)?;
         let generation = match block {
             Block::File(file) => Some(file.generation),
-            Block::Fetched(_) => None,
+            Block::Fetched(..) => None,
         };
         let read = files.read_whole(block).await;
         match read.and_then(|bytes| decode_meta(location, &bytes)) {
@@ -594,11 +614,10 @@ impl BlockCacheObjectStore {
                 let block = match (found, started) {
                     (Found::Pieces(pieces), _) => return Ok(Either::Right(pieces)),
                     (Found::Unit(block), _) => block,
-                    (Found::Fetching(fetch), _) => {
-                        Block::Fetched(fetch.await.map_err(fetch_error)?)
-                    }
-                    (Found::Missing, Some(Started::Fetching(fetch))) => {
-                        Block::Fetched(fetch.await.map_err(fetch_error)?)
+                    (Found::Fetching(fetch), _)
+                    | (Found::Missing, Some(Started::Fetching(fetch))) => {
+                        let (bytes, tier) = fetch.await.map_err(fetch_error)?;
+                        Block::Fetched(bytes, tier)
                     }
                     (Found::Missing, _) => (self.unit_of(files, location, object, unit, n)).await?,
                 };
@@ -904,7 +923,7 @@ impl BlockCacheObjectStore {
             let mut bytes = BytesMut::with_capacity(len as usize);
             for part in parts {
                 let slice = match part {
-                    Either::Left(fetch) => fetch.await.ok(),
+                    Either::Left(fetch) => fetch.await.ok().map(|(bytes, _)| bytes),
                     Either::Right(slice) => files.read_whole(slice).await,
                 };
                 let Some(slice) = slice else {
@@ -974,6 +993,7 @@ impl BlockCacheObjectStore {
         range: &Range<u64>,
         pieces: Vec<Piece>,
     ) -> Result<Bytes> {
+        self.record_pieces(&pieces);
         self.read_rest(files, location, object, range, PiecesRead::new(pieces))
             .await
     }
@@ -1048,7 +1068,7 @@ impl BlockCacheObjectStore {
         learned: Option<&Learned>,
     ) -> Option<Block> {
         match learned.and_then(|learned| learned.get(unit, n)) {
-            Some(bytes) => Some(Block::Fetched(bytes.clone())),
+            Some(bytes) => Some(Block::Fetched(bytes.clone(), super::Tier::Store)),
             None => self.find(files, unit.key(&object.key, n)),
         }
     }
@@ -1195,6 +1215,7 @@ impl BlockCacheObjectStore {
                 uncached.push(at);
                 continue;
             };
+            self.record_pieces(&pieces);
             match files.start_read(PiecesRead::new(pieces)) {
                 Ok(Reading::Read(bytes)) => read.push(Some(bytes)),
                 Ok(Reading::Waiting(pieces)) => {
@@ -1291,6 +1312,9 @@ impl BlockCacheObjectStore {
             },
             try_join_all(cached),
         )?;
+        if !stored.is_empty() {
+            self.record(super::Tier::Store, stored.len());
+        }
         let (mut stored, mut cached) = (stored.into_iter(), cached.into_iter());
         Ok(sources
             .iter()
@@ -1319,6 +1343,7 @@ impl BlockCacheObjectStore {
             if unit != Unit::Block
                 && let Some(block) = self.find(files, Unit::Block.key(&object.key, of))
             {
+                let tier = block.tier();
                 let slice = unit.start(n)..(unit.start(n) + unit.size()).min(object.meta.size);
                 let piece = Piece {
                     block,
@@ -1327,13 +1352,16 @@ impl BlockCacheObjectStore {
                     n: of,
                 };
                 if let Ok(bytes) = files.read(PiecesRead::new(vec![piece])).await {
-                    return Ok(Block::Fetched(bytes));
+                    return Ok(Block::Fetched(bytes, tier));
                 }
             }
             let started =
                 self.start_fetches(files, location, object, &[(unit, n)], FetchFor::Reads);
             if let Some(Started::Fetching(fetch)) = started.into_iter().next() {
-                return fetch.await.map(Block::Fetched).map_err(fetch_error);
+                return fetch
+                    .await
+                    .map(|(bytes, tier)| Block::Fetched(bytes, tier))
+                    .map_err(fetch_error);
             }
         }
     }
@@ -1387,9 +1415,11 @@ impl BlockCacheObjectStore {
         if let Some(object) = &known
             && let Some(bytes) = self.cache.tiny_reads.get(&extent(object))
         {
+            self.record(super::Tier::Memory, 1);
             return Ok(bytes);
         }
         let (object, fetched) = self.fetch_tiny(location, known.as_ref(), &range).await?;
+        self.record(super::Tier::Store, 1);
         // A copy of its own, so that the cache does not hold the response's buffer.
         let bytes = Bytes::copy_from_slice(&fetched);
         self.cache.tiny_reads.insert(extent(&object), bytes.clone());
@@ -1410,6 +1440,7 @@ impl BlockCacheObjectStore {
         };
         let start = first.start;
         let (object, fetched) = self.fetch_tiny(location, known, &(start..last.end)).await?;
+        self.record(super::Tier::Store, run.len());
         let read = run.iter().map(|range| {
             let at = (range.start - start) as usize..(range.end - start) as usize;
             // Each a copy of its own, for the cache to weigh and release on its own.
@@ -1614,7 +1645,11 @@ impl ObjectStore for BlockCacheObjectStore {
             (source, _) => source,
         };
         let payload = match source {
-            Source::Store => return self.get_passing(location, options).await,
+            Source::Store => {
+                let result = self.get_passing(location, options).await?;
+                self.record(super::Tier::Store, 1);
+                return Ok(result);
+            }
             Source::Units(files, object, unit) => {
                 let learned = learned.as_ref();
                 let pieces = self
@@ -1622,7 +1657,7 @@ impl ObjectStore for BlockCacheObjectStore {
                     .await?;
                 if pieces
                     .iter()
-                    .any(|piece| matches!(piece.block, Block::Fetched(_)))
+                    .any(|piece| matches!(piece.block, Block::Fetched(..)))
                 {
                     let bytes = self
                         .read_pieces(files, location, object, &range, pieces)
@@ -1841,11 +1876,15 @@ mod tests {
         let fetches: HashMap<u128, Fetch> = HashMap::from([
             (
                 Unit::Block.key(&object.key, 0),
-                futures::future::ready(Ok(bytes.clone())).boxed().shared(),
+                futures::future::ready(Ok((bytes.clone(), super::super::Tier::Store)))
+                    .boxed()
+                    .shared(),
             ),
             (
                 Unit::Block.key(&object.key, 1),
-                async move { Ok(wait.await.unwrap()) }.boxed().shared(),
+                async move { Ok((wait.await.unwrap(), super::super::Tier::Store)) }
+                    .boxed()
+                    .shared(),
             ),
         ]);
         let ranges = [0..8192, BLOCK_SIZE..BLOCK_SIZE + 8192, 4..12];

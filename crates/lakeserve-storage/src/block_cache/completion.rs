@@ -156,7 +156,7 @@ async fn complete(cache: Arc<BlockCache>, partial: Partial) {
         .fetching
         .fetch_add(units, Ordering::AcqRel);
     let fetched = join_all(fetches.into_values()).await;
-    let bytes = (fetched.iter().flatten()).map(|bytes| bytes.len() as u64);
+    let bytes = (fetched.iter().flatten()).map(|(bytes, _)| bytes.len() as u64);
     cache
         .completions
         .fetched
