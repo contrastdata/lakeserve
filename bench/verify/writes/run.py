@@ -397,15 +397,16 @@ class ScenarioRun:
                         self.fail("metrics", f"{key}, {copy.engine}: cannot validate Variant metrics: {error}")
         out["validated_variant_sizes"] = validated_variant_sizes - invalid_variant_sizes
         for kind, paths in samples.items():
-            columns = {}
             for path, size in sorted(paths)[: self.args.footers]:
                 try:
                     found = checks.parquet_columns(lambda r, p=path: aws.get_object(p, r), size)
                 except Exception as error:  # noqa: BLE001 - an unreadable file is a difference
-                    found = {"<file>": ("unreadable", checks.first_line(error), "", -1)}
+                    self.fail("parquet.footer", f"{key}, {copy.engine}, {kind} {path}: "
+                              f"{type(error).__name__}: {checks.first_line(error)}")
+                    continue
+                columns = out["parquet"].setdefault(kind, {})
                 for column, description in found.items():
                     columns.setdefault(column, set()).add(description)
-            out["parquet"][kind] = columns
         keep = ("partition", "spec_id", "record_count", "position_delete_record_count",
                 "equality_delete_record_count")
         out["partitions"] = checks.rows_of(tuple(r.asDict().get(k) for k in keep) for r in partitions.rows)
