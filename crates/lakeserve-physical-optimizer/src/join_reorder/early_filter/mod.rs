@@ -42,6 +42,7 @@ use crate::join_shape::{CollectThresholds, InputSize};
 const MAX_REDUCTIONS: usize = 64;
 
 mod benefit;
+mod key_copy;
 
 struct Context<'a> {
     remaining: usize,
@@ -130,16 +131,7 @@ fn visit(
         if source_keys.is_empty() {
             continue;
         }
-        let expr: Vec<_> = source_keys
-            .iter()
-            .enumerate()
-            .map(|(i, &index)| ProjectionExpr {
-                expr: column(source, index),
-                alias: format!("__early_join_key_{i}"),
-            })
-            .collect();
-        let keys: Arc<dyn ExecutionPlan> =
-            Arc::new(ProjectionExec::try_new(expr, Arc::clone(source))?);
+        let keys = key_copy::project(source, &source_keys)?;
         let key_stats = context.estimates.statistics(&keys)?;
         // The keys must be a build that join selection collects: the benefit
         // estimate does not account for hash-repartitioning the target scan.
@@ -233,26 +225,20 @@ pub fn reduce_join_groups(
     if join.on().is_empty() || *join.join_type() != JoinType::Inner || join.null_aware {
         return Ok(None);
     }
-    let mut projection = Vec::new();
+    let mut source = Vec::new();
     let mut target = Vec::new();
-    for (i, (build, probe)) in join.on().iter().enumerate() {
+    for (build, probe) in join.on() {
         let (Some(build), Some(probe)) = (
             build.downcast_ref::<Column>(),
             probe.downcast_ref::<Column>(),
         ) else {
             return Ok(None);
         };
-        projection.push(ProjectionExpr {
-            expr: column(join.left(), build.index()),
-            alias: format!("__early_join_key_{i}"),
-        });
+        source.push(build.index());
         target.push(probe.index());
     }
     let restriction = Restriction {
-        keys: Arc::new(ProjectionExec::try_new(
-            projection,
-            Arc::clone(join.left()),
-        )?),
+        keys: key_copy::project(join.left(), &source)?,
         rows,
         scan_rows,
         null_equality: join.null_equality(),

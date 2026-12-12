@@ -238,6 +238,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the join drops anyway. TPC-DS q1, q30 and q81 at SF10 computed their expression twice and run
   9-20% faster.
 
+- On a cluster, the planner can copy a dimension join to filter rows before aggregation. The
+  copy now projects the inputs of inner joins down to the columns needed for the keys, join
+  conditions and filters. In TPC-DS q81 the copy reads the customer and address keys without
+  carrying customer names and street addresses through the join.
+
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
   times its compressed bytes a row. The scan measures its join filters in the order the joins
