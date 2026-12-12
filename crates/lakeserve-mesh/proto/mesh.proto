@@ -170,6 +170,10 @@ message OwnedRange {
   // Read from the owner only the blocks it holds: one it would fetch first is read from the
   // store instead, as for a range moved from the busy worker that owns it, which has not read it.
   bool held_only = 7;
+  // `owner` is not the range's owner but a worker that read it, as the coordinator recorded, of a
+  // range the task's worker owns: as after the workers changed, when the range's new owner reads
+  // what its previous one holds. The task's worker keeps what it takes.
+  bool keep = 8;
 }
 
 // Opens a stream of bytes of a data file that the worker owns, read through its cache, for a
@@ -579,6 +583,7 @@ message SteeredScan {
   // the rerun does not read, and the files given to the first run, which it reads.
   repeated ReleasedRange removed = 4;
   WorkGrant added = 5;
+  bool peer_reads = 6;
 }
 
 // What a worker's queue of a steered scan holds and how fast it goes, for the coordinator and

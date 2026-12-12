@@ -321,6 +321,7 @@ fn peer_read_bench() {
             owner: "b".into(),
             placement: 0,
             held_only: false,
+            keep: false,
         }],
     );
     let read = {
@@ -337,7 +338,7 @@ fn peer_read_bench() {
     // it: reads take them in turn, and the first read on each also sets it up.
     reader_io.block_on(async {
         for attempt in 0.. {
-            let answer = blocks.read(read(0)).unwrap().await.unwrap();
+            let answer = blocks.read(read(0)).unwrap().answer.await.unwrap();
             let held = answer.held;
             answer.bytes.await.unwrap();
             if held {
@@ -349,7 +350,7 @@ fn peer_read_bench() {
         let mut firsts = vec![];
         for _ in 0..2 * connections {
             let begun = Instant::now();
-            let answer = blocks.read(read(0)).unwrap().await.unwrap();
+            let answer = blocks.read(read(0)).unwrap().answer.await.unwrap();
             answer.bytes.await.unwrap();
             firsts.push(begun.elapsed().as_secs_f64() * 1e3);
         }
@@ -372,7 +373,7 @@ fn peer_read_bench() {
                         // Block-aligned reads spread over the file.
                         let start = (i as u64 * 7919 % slots) * bytes;
                         let begun = Instant::now();
-                        let answer = blocks.read(read(start)).unwrap().await.unwrap();
+                        let answer = blocks.read(read(start)).unwrap().answer.await.unwrap();
                         answers.push(begun.elapsed());
                         held += usize::from(answer.held);
                         let got = answer.bytes.await.unwrap();

@@ -181,11 +181,13 @@ config_namespace! {
         pub dynamic_scans_min_bytes: u64, default = 64 << 20
         /// The fixed cost, in microseconds, of a range read by a worker other than the one that
         /// caches it, which moving it must repay: the object store's first bytes for its footer
-        /// and column chunks, a few round trips.
+        /// and column chunks, a few round trips. When the workers read one another's caches
+        /// (`peer_cache_reads`), a moved range reads from its owner's cache, at most 2 ms.
         pub dynamic_scans_cold_us: u64, default = 100_000
         /// How much slower, in percent, a range reads on a worker other than the one that caches
         /// it, which moving it must repay: queries read about one and a half times slower from
-        /// the object store than from the cache as a whole, their scans slower still.
+        /// the object store than from the cache as a whole, their scans slower still. When the
+        /// workers read one another's caches, at most 120.
         pub dynamic_scans_cold_percent: u64, default = 200
         /// What a stream is taken to read per second, in bytes, until it measures what it does.
         pub dynamic_scans_prior_rate: u64, default = 128 << 20
@@ -202,8 +204,10 @@ config_namespace! {
         /// How far over its share of a stage's split bytes a worker may be given the ranges that
         /// it caches before ranges go to the next worker of their ranking, at least 1. Higher
         /// keeps more ranges with the worker that caches them; lower balances the workers more
-        /// evenly.
-        pub fanout_load_bound: f64, default = 1.25
+        /// evenly. 0 derives it from where a range read away from its owner comes from: 1 when
+        /// the workers read one another's caches (`peer_cache_reads`), as such a range then
+        /// reads from its owner's cache, and 1.25 when it would come from object storage.
+        pub fanout_load_bound: f64, default = 0.0
         /// Whether a query that runs whole on one worker gives a worker that sheds split stages
         /// (`fanout_load_aware`) for work outside Lakeserve's counts, as another program's,
         /// fewer of such queries before they go to the next worker of its ranking: as many fewer

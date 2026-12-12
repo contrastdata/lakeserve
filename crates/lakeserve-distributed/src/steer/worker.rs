@@ -569,6 +569,11 @@ pub(crate) fn install(
                 }),
                 _ => None,
             };
+            let (cold_us, cold_slowdown) = super::model::cold_costs(
+                options.dynamic_scans_cold_us as f64,
+                options.dynamic_scans_cold_percent as f64 / 100.0,
+                owners.is_some() && scan.peer_reads,
+            );
             if let Some(added) = &scan.added {
                 if let Some(owners) = &owners {
                     owners.learn(&added.owned_ranges);
@@ -600,8 +605,8 @@ pub(crate) fn install(
                 progress,
                 streams,
                 mux: steer.mux.clone(),
-                cold_us: options.dynamic_scans_cold_us as f64,
-                cold_slowdown: options.dynamic_scans_cold_percent as f64 / 100.0,
+                cold_us,
+                cold_slowdown,
                 prior_rate: options.dynamic_scans_prior_rate as f64,
                 told: Mutex::default(),
                 sequence: AtomicU64::new(0),

@@ -346,6 +346,7 @@ pub(crate) struct PieceRange {
     /// The bytes the piece reads with the worker that owns them, from whose cache another worker
     /// given the piece reads them; none unless the scan's workers read their peers' caches.
     pub(crate) owned: Option<OwnedRange>,
+    pub(crate) previous: Option<String>,
 }
 
 /// The answer to a request, as far as the state tells it now.
@@ -489,6 +490,7 @@ impl ScanBroker {
         let entry = SteeredScan {
             scan: self.scan,
             task,
+            peer_reads: self.tells_owners(),
             instance: ledger.instance,
             removed: removed.into_iter().map(PieceKey::released).collect(),
             added: match added.is_empty() {
@@ -529,11 +531,20 @@ impl ScanBroker {
         let locality = self.cluster.locality();
         locality.record(worker, ranges.iter().map(|(_, range)| &range.read));
         (ranges.iter())
-            .filter_map(|(key, range)| Some((key, range.owned.as_ref()?)))
-            .filter(|(_, owned)| owned.owner != worker)
-            .map(|(key, owned)| OwnedRange {
-                held_only: moved(key),
-                ..owned.clone()
+            .filter_map(|(key, range)| {
+                let owned = range.owned.as_ref()?;
+                if owned.owner == worker {
+                    return Some(OwnedRange {
+                        owner: range.previous.clone()?,
+                        held_only: true,
+                        keep: true,
+                        ..owned.clone()
+                    });
+                }
+                Some(OwnedRange {
+                    held_only: moved(key),
+                    ..owned.clone()
+                })
             })
             .collect()
     }
@@ -1553,6 +1564,7 @@ mod tests {
             };
             let owned = owner.map(|owner| OwnedRange {
                 held_only: false,
+                keep: false,
                 store: "s3://b".into(),
                 location: name.into(),
                 start: 0,
@@ -1562,14 +1574,22 @@ mod tests {
             });
             (
                 PieceKey::of(&piece(name, bytes)),
-                PieceRange { read, owned },
+                PieceRange {
+                    read,
+                    owned,
+                    previous: None,
+                },
             )
         };
         // t1 is w2's, read cold anywhere else; t2 is the asker's own.
-        let reads = HashMap::from([
+        let mut reads = HashMap::from([
             range("t1", 2 * MIB, Some("w2")),
             range("t2", MIB, Some("w0")),
         ]);
+        reads
+            .get_mut(&PieceKey::of(&piece("t2", MIB)))
+            .unwrap()
+            .previous = Some("w2".into());
         let cluster = cluster().await;
         let priors = Priors {
             rate: 100.0 * MIB as f64,
@@ -1586,7 +1606,7 @@ mod tests {
             reads,
         );
         assert!(broker.tells_owners());
-        broker.start(0, "w0").unwrap();
+        assert!(broker.start(0, "w0").unwrap().peer_reads);
         broker.start(1, "w1").unwrap();
         let Answer::Grant(files, owned) = answer(&broker, &request(0, 0, 0, 100)) else {
             panic!("expected a grant");
@@ -1598,7 +1618,20 @@ mod tests {
                 .map(|o| (o.location.clone(), o.owner.clone(), o.held_only))
                 .collect()
         };
-        assert_eq!(owners(&owned), [("t1".into(), "w2".into(), false)]);
+        assert_eq!(
+            owners(&owned),
+            [
+                ("t1".into(), "w2".into(), false),
+                ("t2".into(), "w2".into(), true)
+            ]
+        );
+        assert!(!owned[0].keep);
+        assert!(owned[1].keep);
+        assert!(
+            broker
+                .given("w2", &[piece("t1", 2 * MIB)], |_| true)
+                .is_empty()
+        );
         // A piece moved from another task is read from its owner only where the owner holds it.
         let moved = broker.given("w1", &[piece("t1", 2 * MIB)], |_| true);
         assert_eq!(owners(&moved), [("t1".into(), "w2".into(), true)]);
@@ -1611,10 +1644,11 @@ mod tests {
             crate::locality::worker_bit("w0"),
             crate::locality::worker_bit("w1"),
         );
-        assert_eq!(held, [w0 | w1, w0]);
+        assert_eq!(held, [w0 | w1 | crate::locality::worker_bit("w2"), w0]);
         // A broker of a scan whose workers do not read one another's caches tells none.
         let plain = self::broker(vec![(vec![piece("a0", MIB)], vec![piece("t1", MIB)])]).await;
         assert!(!plain.tells_owners());
+        assert!(!plain.start(0, "w0").unwrap().peer_reads);
     }
 
     #[tokio::test]

@@ -197,7 +197,7 @@ impl StagePlanner<'_> {
             units,
             ranking,
             shares,
-            self.options.fanout_load_bound,
+            super::split::load_bound(self.options.fanout_load_bound, peer_reads),
         );
         for assignment in &mut assignments {
             assignment.expected = idle
@@ -409,14 +409,19 @@ fn assign(
                 place(unit, ranking[0], ranking.clone(), &mut load);
             }
         }
+        // A unit goes to the first worker of its ranking that it fits within its cap up to half
+        // its size, rounding to the nearest unit: with a bound of 1 and units of nearly a share's
+        // fraction each, one a few bytes over would otherwise move a whole unit to another
+        // worker. One that fits nowhere goes where it ends least over a cap.
         (None, None) => {
             for unit in units {
                 let (unweighted, _) = rank(&unit);
+                let bytes = unit.bytes();
                 let owner = unweighted
                     .iter()
                     .copied()
-                    .find(|&w| load[w] + unit.bytes() <= caps[w])
-                    .unwrap_or(unweighted[0]);
+                    .find(|&w| load[w] + bytes / 2 <= caps[w])
+                    .unwrap_or_else(|| least_over(&unweighted, &load, &caps, bytes));
                 place(unit, owner, unweighted, &mut load);
             }
         }
@@ -433,6 +438,8 @@ fn assign(
                 }
             }
             for (unit, unweighted, ranking) in shed {
+                // What no worker has room for stays with its owner: shedding never piles more
+                // than their bound on the others.
                 let owner = ranking
                     .iter()
                     .copied()
@@ -448,6 +455,18 @@ fn assign(
 
 /// The worker that each of `splits` goes to when a stage spreads them, each a unit of its own, as
 /// [`assign`] places them within `bound`.
+/// The worker of `ranking` that a unit of `bytes`, which none has room for, takes least far over
+/// its cap, as a share of the cap: what each worker runs ends the stage in proportion to it. The
+/// first of the ranking among equals, which caches the unit.
+fn least_over(ranking: &[usize], load: &[u64], caps: &[u64], bytes: u64) -> usize {
+    let over = |w: usize| (load[w] + bytes) as f64 / caps[w].max(1) as f64;
+    ranking
+        .iter()
+        .copied()
+        .min_by(|&a, &b| over(a).total_cmp(&over(b)))
+        .unwrap_or(0)
+}
+
 pub(super) fn spread_owners(workers: &[WorkerInfo], splits: &[&Split], bound: f64) -> Vec<usize> {
     let units = splits
         .iter()
@@ -725,6 +744,30 @@ mod tests {
         assert_eq!(tight, 16 * (64 << 20));
         assert!(tight <= loose);
         assert!(tight_other >= loose_other);
+    }
+
+    #[test]
+    fn units_of_nearly_a_shares_fraction_each_split_evenly_under_a_tight_bound() {
+        let workers = [
+            worker("a", 16),
+            worker("b", 16),
+            worker("c", 16),
+            worker("d", 16),
+        ];
+        // Eight units, two per worker's share, one a little larger than the rest: as a scan of
+        // eight files of a few row groups each.
+        let mut units = ranges(8, 120 << 20);
+        units[0].splits[0].1.bytes += 3 << 20;
+        let (assignments, _) = assign(&workers, units, None, None, 1.0);
+        let counts: Vec<usize> = (0..4)
+            .map(|w| {
+                assignments
+                    .iter()
+                    .find(|a| a.worker == w)
+                    .map_or(0, Assignment::split_count)
+            })
+            .collect();
+        assert_eq!(counts, [2, 2, 2, 2]);
     }
 
     #[test]

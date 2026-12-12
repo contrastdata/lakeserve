@@ -12,7 +12,9 @@ use lakeserve_common_datafusion::utils::plan::node_id;
 use super::StagePlanner;
 use super::placement::Assignment;
 use super::qualify::PartitionedScan;
-use super::split::{Split, divide_splits, owned_range, peer_readable, range_read, serve_peers};
+use super::split::{
+    Split, divide_splits, holder, owned_range, peer_readable, range_read, serve_peers,
+};
 use super::write::writer_partitions;
 use crate::parts::free_scans;
 use crate::steer::broker::{PieceRange, PlannedTask, Priors, hold_back};
@@ -138,13 +140,24 @@ impl StagePlanner<'_> {
                     })
                     .collect();
                 for split in kept.iter().chain(&tail) {
-                    let owned = match owners {
-                        true => owned_range(self.workers, store, split).map(|(_, owned)| owned),
-                        false => None,
-                    };
+                    let owned = owners
+                        .then(|| owned_range(self.workers, store, split))
+                        .flatten();
+                    let previous = owned.as_ref().and_then(|(owner, range)| {
+                        holder(
+                            self.workers,
+                            self.query.cluster.locality(),
+                            &range.location,
+                            range.placement,
+                            &split.columns,
+                            *owner,
+                        )
+                        .map(|index| self.workers[index].id.clone())
+                    });
                     let range = PieceRange {
                         read: range_read(split),
-                        owned,
+                        owned: owned.map(|(_, range)| range),
+                        previous,
                     };
                     reads.insert(PieceKey::of(&split.file), range);
                 }
@@ -159,10 +172,15 @@ impl StagePlanner<'_> {
                 steering.marks[index].insert(scan.node, tag);
                 tasks.push((index, task));
             }
+            let (cold_us, cold_slowdown) = crate::steer::model::cold_costs(
+                self.options.dynamic_scans_cold_us as f64,
+                self.options.dynamic_scans_cold_percent as f64 / 100.0,
+                owners,
+            );
             let priors = Priors {
                 rate: self.options.dynamic_scans_prior_rate as f64,
-                cold_us: self.options.dynamic_scans_cold_us as f64,
-                cold_slowdown: self.options.dynamic_scans_cold_percent as f64 / 100.0,
+                cold_us,
+                cold_slowdown,
             };
             let broker = ScanBroker::new(
                 &self.query.cluster,

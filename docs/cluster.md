@@ -25,7 +25,9 @@ the plan runs.
 
 A stage whose scans are split between workers is placed when its query starts: each 64 MiB file
 range goes to the worker that rendezvous hashing prefers for it, which caches it, within
-`lakeserve.distributed.fanout_load_bound` of the worker's share of the stage. Every worker reports
+`lakeserve.distributed.fanout_load_bound` of the worker's share of the stage: by default its share
+exactly when the workers read one another's caches, as a range given to another worker then reads
+from its owner's cache, and a quarter over it when such a range would come from object storage. Every worker reports
 to its coordinators, about once a second, how busy its CPU has been over the last two seconds or so,
 the host's or, under a cgroup quota, the quota's (`worker/cpu.rs`). Where the kernel counts how
 long runnable tasks wait for a CPU (`/proc/schedstat`), a worker also reports its CPU's demand: the
@@ -66,9 +68,9 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   than the work reading it cold adds (weighed as below). Only once the asker has nothing queued
   does it ask the worker expected to end last to give up unstarted pieces. That worker decides,
   with its queue and what its streams read: pieces move only if the asker, reached a round trip
-  later and reading them from the store, ends sooner with them than the giver would, net of the
-  work the move adds. A moved piece is read cold where the giver would read it warm: with
-  `peer_cache_reads`, the coordinator tells the asker the owners of the pieces it gives. A piece
+  later and reading them from the owner's cache or the store, ends sooner with them than the
+  giver would, net of the work the move adds. With `peer_cache_reads`, the coordinator tells the
+  asker the owners of the pieces it gives. A piece
   of the asker's own tail is read from its owner as any piece a plan places is. A piece moved
   from another task is one its owner, mostly the busy giver, has not started, which it holds only
   if an earlier query read it there: the asker reads from the owner only the blocks it holds,
@@ -102,8 +104,8 @@ their files in any order, outside writes and bucket groups, in stages of several
 least `dynamic_scans_min_bytes` per worker and more pieces than streams. EXPLAIN shows `steered=` on
 the gathers of steered stages, and `lakeserve_steered_*` counts what moved. A steered scan has no
 fingerprint by its files: no worker keeps or reuses its rows. Moving pieces trades object store
-reads for time: a moved piece is read where no cache holds it, from its owner's cache where the
-owner holds it and workers read peers' caches, and from the store otherwise.
+reads for time: a moved piece that its owner does not hold yet is read from the store, and both
+workers may then cache it.
 On the bench clusters under mixed concurrent load, the cluster read 10-35% more bytes from the
 store with steering on; scans that move nothing read the same.
 

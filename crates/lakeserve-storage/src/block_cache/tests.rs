@@ -3444,6 +3444,8 @@ struct TestPeer {
     owner: BlockCacheObjectStore,
     answer: PeerAnswer,
     reads: std::sync::atomic::AtomicU64,
+    /// Whether the reader keeps what it reads at once, as of ranges it owns.
+    keep: std::sync::atomic::AtomicBool,
 }
 
 impl PeerReads for TestPeer {
@@ -3451,8 +3453,9 @@ impl PeerReads for TestPeer {
         use futures::FutureExt;
         self.reads.fetch_add(1, Ordering::Relaxed);
         let (owner, answer) = (self.owner.clone(), self.answer);
-        Some(
-            async move {
+        Some(PeerReply {
+            keep: self.keep.load(Ordering::Relaxed),
+            answer: async move {
                 let (held, serving) = match owner.peer_status(&read.location, &read.range) {
                     (super::PeerStatus::Held, Some(serving)) => (true, serving),
                     (super::PeerStatus::Fetching, Some(serving)) => (false, serving),
@@ -3485,7 +3488,7 @@ impl PeerReads for TestPeer {
                 })
             }
             .boxed(),
-        )
+        })
     }
 }
 
@@ -3512,6 +3515,7 @@ async fn store_with_peer(
         owner: cached(&counted, &config(&dir, 64 << 20)),
         answer,
         reads: Default::default(),
+        keep: Default::default(),
     });
     store.cache.read_peers_through(Arc::clone(&peer) as _);
     (store, data, peer, counters, dir)
@@ -3572,6 +3576,37 @@ fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_when_read_again() {
         assert_eq!(gets(&store.counters), before);
         let stats = store.cache.peer_read_stats();
         assert_eq!(stats.admitted_bytes, stats.read_bytes / 2);
+    })
+}
+
+#[test]
+fn blocks_of_a_range_this_cache_owns_are_kept_from_their_first_read_from_a_peer() {
+    run(async {
+        let size = 3 * BLOCK_SIZE as usize;
+        let (store, data, peer, owner_requests, _dir) =
+            store_with_peer(size, PeerAnswer::Serve).await;
+        peer.keep.store(true, Ordering::Relaxed);
+        let path = Path::from("f");
+        store.learn().await;
+        measured_like_s3(&store);
+        let before = gets(&store.counters);
+        let read = || async {
+            let bytes = store
+                .get_range(&path, 100..2 * BLOCK_SIZE + 7)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], &data[100..2 * BLOCK_SIZE as usize + 7]);
+            settled(&store).await;
+            (gets(&owner_requests), peer.reads.load(Ordering::Relaxed))
+        };
+        let (owner_gets, first_reads) = read().await;
+        assert!(first_reads >= 1);
+        // Kept at once: the next read takes nothing from the peer or the store.
+        assert!(store.block_file(0).is_some() && store.block_file(1).is_some());
+        assert_eq!(read().await, (owner_gets, first_reads));
+        assert_eq!(gets(&store.counters), before);
+        let stats = store.cache.peer_read_stats();
+        assert_eq!(stats.admitted_bytes, stats.read_bytes);
     })
 }
 

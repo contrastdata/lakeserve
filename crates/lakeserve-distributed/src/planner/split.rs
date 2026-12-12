@@ -15,7 +15,7 @@ use lakeserve_mesh::proto::OwnedRange;
 use twox_hash::XxHash3_64;
 
 use super::qualify::scan_files;
-use crate::locality::RangeRead;
+use crate::locality::{RangeRead, ReadLocality, worker_bit};
 
 /// The placement unit, a multiple of the block cache's blocks; coordinators sharing workers must
 /// agree on it.
@@ -93,6 +93,24 @@ pub(crate) fn serve_peers(workers: &[WorkerInfo]) -> bool {
     (workers.iter()).all(|worker| worker.disk_cache_bytes.is_some_and(|bytes| bytes > 0))
 }
 
+/// How far over its share of a stage a worker may take the ranges it caches when ranges read away
+/// from it come from object storage: a cold read costs that worker's share several times over.
+const STORE_LOAD_BOUND: f64 = 1.25;
+
+/// How far over its share of a stage a worker may take the ranges it caches, before they go to the
+/// next worker of their ranking: `configured` if set, otherwise 1 when the stage's workers read
+/// one another's caches (`peer_reads`), as a range given to another worker then reads from its
+/// owner's cache at a small part of the cost of the stage's slowest worker running longer, and
+/// [`STORE_LOAD_BOUND`] when it would come from object storage. A bound over 1 also gives back to
+/// a loaded worker, which sheds part of its share, much of what it shed.
+pub(crate) fn load_bound(configured: f64, peer_reads: bool) -> f64 {
+    match configured > 0.0 && configured.is_finite() {
+        true => configured.max(1.0),
+        false if peer_reads => 1.0,
+        false => STORE_LOAD_BOUND,
+    }
+}
+
 /// Whether work that reads files of the stores at `stores` reads them from peers' caches, when
 /// the session reads peers' caches (`on`) and runs on `workers`.
 pub(crate) fn reads_peers<'a>(
@@ -107,10 +125,18 @@ pub(crate) fn reads_peers<'a>(
 /// worker of `workers` that owns it, where fanned-out stages read and cache it; those of the
 /// worker `except` left out. Files of stores that a read registered with credentials of its own
 /// have none: no cache shares them.
+///
+/// Of the ranges `except` owns, with `locality`, each that another worker read is given with that
+/// worker, to be asked only for what it holds and kept ([`OwnedRange::keep`]): the worker that owned
+/// it before the workers changed, or one that read it while its owner shed load or ran another
+/// query. A worker reads a range it owns from its own cache; on a miss it takes the blocks such a
+/// worker holds before it asks the store, so that a range that changed owners moves from one
+/// cache to the other rather than being fetched again.
 pub(crate) fn owned_ranges(
     plan: &Arc<dyn ExecutionPlan>,
     workers: &[WorkerInfo],
     except: Option<usize>,
+    locality: &ReadLocality,
 ) -> Vec<OwnedRange> {
     let mut seen = HashSet::new();
     let mut owned = vec![];
@@ -122,18 +148,60 @@ pub(crate) fn owned_ranges(
         if is_scoped_store_url(&config.object_store_url) || !peer_readable(store) {
             return Ok(TreeNodeRecursion::Continue);
         }
+        let columns = super::qualify::read_column_names(config);
         for split in split_files(scan_files(config)) {
-            let Some((owner, range)) = owned_range(workers, store, &split) else {
+            let Some((owner, mut range)) = owned_range(workers, store, &split) else {
                 continue;
             };
-            if Some(owner) == except || !seen.insert((store, range.location.clone(), range.start)) {
+            if !seen.insert((store, range.location.clone(), range.start)) {
                 continue;
+            }
+            if Some(owner) == except {
+                let Some(previous) = holder(
+                    workers,
+                    locality,
+                    &range.location,
+                    range.placement,
+                    &columns,
+                    owner,
+                ) else {
+                    continue;
+                };
+                range.owner.clone_from(&workers[previous].id);
+                range.held_only = true;
+                range.keep = true;
             }
             owned.push(range);
         }
         Ok(TreeNodeRecursion::Continue)
     });
     owned
+}
+
+/// The worker other than `owner` first in the range's ranking that read every one of `columns` of
+/// range `range` of the file at `location`, as `locality` recorded; `None` if none did, or if
+/// `owner` did too: an owner that read the range keeps it, and asking another worker for what it
+/// lacks of it would only delay its own fetch. What is left is a range that changed owners, as
+/// when a worker joins, which the workers that read it before still hold.
+pub(super) fn holder(
+    workers: &[WorkerInfo],
+    locality: &ReadLocality,
+    location: &str,
+    range: u64,
+    columns: &[Arc<str>],
+    owner: usize,
+) -> Option<usize> {
+    let readers = locality.readers([(location, range, columns)]);
+    let held = readers
+        .first()?
+        .iter()
+        .fold(u64::MAX, |held, read| held & read);
+    if held & worker_bit(&workers[owner].id) != 0 || held == 0 {
+        return None;
+    }
+    ranked_workers(workers, location, range)
+        .into_iter()
+        .find(|&w| w != owner && held & worker_bit(&workers[w].id) != 0)
 }
 
 /// The bytes that `split`, of a file of the store at `store`, reads, with the worker of `workers`
@@ -160,6 +228,7 @@ pub(super) fn owned_range(
         owner: workers[owner].id.clone(),
         placement: split.range,
         held_only: false,
+        keep: false,
     };
     Some((owner, range))
 }
@@ -481,6 +550,49 @@ mod tests {
 
     use super::*;
     use crate::test::worker;
+
+    #[test]
+    fn a_range_a_worker_owns_is_read_from_a_worker_that_read_every_column_of_it() {
+        let workers = [worker("a", 8), worker("b", 8), worker("c", 8)];
+        let owner = owner_of(&workers, "t/0", 0).unwrap();
+        let others: Vec<usize> = ranked_workers(&workers, "t/0", 0)
+            .into_iter()
+            .filter(|&w| w != owner)
+            .collect();
+        let locality = ReadLocality::default();
+        let columns: Arc<[Arc<str>]> = [Arc::from("x"), Arc::from("y")].into();
+        let read = |columns: &[&str]| RangeRead {
+            location: "t/0".into(),
+            range: 0,
+            columns: columns.iter().map(|&c| Arc::from(c)).collect(),
+        };
+        let held_by =
+            |locality: &ReadLocality| holder(&workers, locality, "t/0", 0, &columns, owner);
+        // No worker read it.
+        assert_eq!(held_by(&locality), None);
+        // One read a column of it: it holds part of what is read.
+        locality.record(&workers[others[1]].id, &[read(&["x"])]);
+        assert_eq!(held_by(&locality), None);
+        // One read all of it; of two, the first in the range's ranking.
+        locality.record(&workers[others[1]].id, &[read(&["y"])]);
+        assert_eq!(held_by(&locality), Some(others[1]));
+        locality.record(&workers[others[0]].id, &[read(&[])]);
+        assert_eq!(held_by(&locality), Some(others[0]));
+        // Once the owner read all of it, it holds it itself, whoever else does.
+        locality.record(&workers[owner].id, &[read(&["x", "y"])]);
+        assert_eq!(held_by(&locality), None);
+    }
+
+    #[test]
+    fn the_load_bound_balances_workers_that_read_each_others_caches() {
+        assert_eq!(load_bound(0.0, true), 1.0);
+        assert_eq!(load_bound(0.0, false), STORE_LOAD_BOUND);
+        assert_eq!(load_bound(f64::NAN, false), STORE_LOAD_BOUND);
+        // A configured bound holds either way, and never below 1.
+        assert_eq!(load_bound(1.5, true), 1.5);
+        assert_eq!(load_bound(1.1, false), 1.1);
+        assert_eq!(load_bound(0.5, true), 1.0);
+    }
 
     #[test]
     fn work_reads_peers_caches_only_of_stores_they_serve_on_workers_that_cache() {
