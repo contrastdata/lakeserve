@@ -148,9 +148,13 @@ def default_warehouse(glue_account=None):
 
 
 def local_path(uri):
-    """The local path of a file: URI, or None for an object store's."""
+    """The local path of a file: URI, or None for an object store's.
+
+    As in url_to_object_path, Iceberg's partition escapes are literal parts of the key.
+    Only %20 names a local space: partition values encode spaces as +.
+    """
     if uri.startswith("file:"):
-        return urllib.parse.unquote(urllib.parse.urlsplit(uri).path)
+        return urllib.parse.urlsplit(uri).path.replace("%20", " ")
     return None
 
 

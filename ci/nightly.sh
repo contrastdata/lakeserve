@@ -109,6 +109,7 @@ LAKESERVE_MEMORY__LIMIT=$(part 10) "$BIN" coordinator --address 127.0.0.1:15005 
 cases_server=$!
 cd bench/verify
 check "result comparison" "$PY" -m unittest test_compare test_work
+check "write verifier" "$PY" -m unittest discover -s writes
 check "tpch, one node" with_reference env OUT="$OUT/tpch-one.csv" "$PY" compare.py tpch lakeserve_tpch_sf1
 check "fuzz, seed $SEED" with_reference env OUT="$OUT/fuzz.csv" \
   "$PY" fuzz.py 300 "$SEED"

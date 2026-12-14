@@ -14,6 +14,7 @@ the other, after Spark has set both up alike. Then it compares the copies:
 | `format-version`, `schema`, `spec`, `sort-order`, `properties`, `refs`, `exists` | the tables' metadata (field ids, transforms, refs by ordinal) |
 | `summary.*` | the snapshots the statements added: count, operation, row counters; file counters as zero or not; standard keys present |
 | `files.*`, `partitions`, `metrics`, `metrics.nan` | kinds of data and delete files, sort order ids, files outside the table location, per-partition record counts, column metrics present |
+| `parquet.footer` | a sampled footer could not be read; reports the engine, file kind, path and error, and still compares the readable samples |
 | `parquet.types`, `parquet.field-ids`, `parquet.codec` | the sampled files' Parquet schemas: repetition, physical and logical types, field ids, codec |
 | `lineage` | v3 row lineage: row ids unique and kept by updates, sequence numbers |
 | `spark` | Spark did not do what the scenario expects of it: a suite bug |
