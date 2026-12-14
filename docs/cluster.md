@@ -95,6 +95,16 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   Workers consider local candidates first, then peer, then store, from the back within each tier.
   Release messages name only local ranges and exceptions to the common remote tier by a short
   hash. The full range identity still determines which pieces can move.
+- On scans that can read peers, the coordinator uses the asking worker's recent read times.
+  Once a second its existing load report can include the mean time and bytes per second of
+  reads that peers held and answered in time, and the median time to the store's first byte.
+  Each estimate needs eight reads in the last ten seconds. One held read prices the initial
+  wait. The extra time per byte is the ratio of the prior scan rate to the measured transfer
+  rate, relative to a warm read. The store wait is four first-byte times (the default 100 ms
+  at 25 ms per round trip) at most 100 ms. A peer costs no more than the store. Missing or
+  stale measurements fall back independently to the configured store cost and the peer
+  estimates of 2 ms and 20% extra time. Setting either cold cost to a non-default value
+  keeps the fixed model.
 - The coordinator checks for a possible gain at the cheapest plausible tier before it asks,
   using the worker's last report of its queue (the bytes of each piece queued and when each
   stream is free of its current one). It projects the queue forward, allowing for the worker

@@ -19,7 +19,9 @@ use prost::Message;
 use tokio::sync::Notify;
 
 use super::files::{PieceKey, bytes, encode_grant};
-use super::model::{Access, Asker, MIN_RATE, Slots, Speed, could_gain, give_away, may_release};
+use super::model::{
+    Access, Asker, MIN_RATE, Priors, Slots, Speed, could_gain, give_away, may_release,
+};
 use super::{STEERING, SteeringCounters};
 use crate::cluster::Cluster;
 use crate::locality::{RangeRead, worker_bit};
@@ -130,15 +132,6 @@ pub(crate) struct PlannedTask {
     pub(crate) up_front: Vec<PartitionedFile>,
     /// Its tail: the pieces the coordinator holds back for it.
     pub(crate) tail: Vec<PartitionedFile>,
-}
-
-/// What a steered scan's workers are thought to read at before they measure it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Priors {
-    pub(crate) rate: f64,
-    pub(crate) cold_us: f64,
-    pub(crate) cold_slowdown: f64,
-    pub(crate) store_costs: (f64, f64),
 }
 
 /// A steered scan of a query, as the coordinator sees it.
@@ -679,8 +672,16 @@ impl ScanBroker {
         // How busy the asker's worker is: the share of the work that reading pieces cold there
         // adds that its other queries lose (all of it if unknown), from its CPU demand, which a
         // saturated CPU's waiting tasks carry past 1.
-        let busy = self.cluster.cpu_load(&state.tasks[asker].worker);
-        let given = state.tail_for(asker, busy.unwrap_or(1.0), now, self.priors, &self.reads);
+        let reports = self.cluster.routing();
+        let routing = |task: &TaskLedger| reports.get(&task.worker).map(|report| &*report.routing);
+        let reader = routing(&state.tasks[asker]);
+        let busy = reader
+            .and_then(|worker| worker.cpu_demand_permille.or(worker.cpu_busy_permille))
+            .map(|load| f64::from(load.min(1000)) / 1000.0);
+        let priors = self
+            .priors
+            .observed(reader.and_then(|worker| worker.scan_timings));
+        let given = state.tail_for(asker, busy.unwrap_or(1.0), now, priors, &self.reads);
         if !given.is_empty() {
             let (files, moved) = state.grant(asker, &given);
             let worker = state.tasks[asker].worker.clone();
@@ -722,9 +723,13 @@ impl ScanBroker {
             let after = Duration::from_micros(free_in).clamp(FIRST_LOOK, LAST_LOOK);
             return Ok(Answer::Later(after));
         }
-        let Some(thief) = state.tasks[asker].progress_now(now) else {
+        let Some(mut thief) = state.tasks[asker].progress_now(now) else {
             return Ok(Answer::Wait);
         };
+        if priors.measure {
+            thief.cold_cost = priors.cold_us as u64;
+            thief.cold_slowdown = (priors.cold_slowdown * 1000.0) as u32;
+        }
         // Of the tasks whose last reports do not rule out a move to the asker, the one that would
         // end last; a task ruled out is skipped for the next, not asked.
         let worker = worker_bit(&state.tasks[asker].worker);
@@ -733,21 +738,21 @@ impl ScanBroker {
             optimistic.cold_cost = 0;
             optimistic.cold_slowdown = 1000;
         } else if !self.any_peer && !self.reads.is_empty() {
-            optimistic.cold_cost = self.priors.store_costs.0 as u64;
-            optimistic.cold_slowdown = (self.priors.store_costs.1 * 1000.0) as u32;
+            optimistic.cold_cost = priors.store_costs.0 as u64;
+            optimistic.cold_slowdown = (priors.store_costs.1 * 1000.0) as u32;
         }
         let asking = Asker {
             thief: &optimistic,
             // As the release tells it, in thousandths.
             busy: busy.map(|busy| f64::from((busy * 1000.0) as u32) / 1000.0),
             peer_rate: state.peer_rate(),
-            thief_demand: self.cluster.cpu_demand_permille(&state.tasks[asker].worker),
+            thief_demand: reader.and_then(|worker| worker.cpu_demand_permille),
             latency_us: state.latency_us,
         };
         let demands: Vec<Option<u32>> = state
             .tasks
             .iter()
-            .map(|task| self.cluster.cpu_demand_permille(&task.worker))
+            .map(|task| routing(task).and_then(|worker| worker.cpu_demand_permille))
             .collect();
         let (victim, skipped) = state.victim(asker, &asking, &demands, now, tried, self.priors);
         if skipped && fresh {
@@ -784,6 +789,7 @@ impl ScanBroker {
             peer_rate,
             victim_demand_permille: demands[victim],
             thief_demand_permille,
+            store_cost_us: priors.measure.then_some(priors.store_costs.0 as u64),
             ..Default::default()
         };
         if !self.reads.is_empty() {
@@ -1287,18 +1293,11 @@ impl BrokerState {
 
     /// How fast `task` reads, as it reported or by the priors.
     fn speed(&self, task: usize, priors: Priors) -> Speed {
-        match &self.tasks[task].reported {
-            Some((progress, _)) => Speed {
-                rate: (progress.rate as f64).max(MIN_RATE),
-                cold_us: progress.cold_cost as f64,
-                cold_slowdown: (f64::from(progress.cold_slowdown) / 1000.0).max(1.0),
-            },
-            None => Speed {
-                rate: priors.rate.max(MIN_RATE),
-                cold_us: priors.cold_us,
-                cold_slowdown: priors.cold_slowdown.max(1.0),
-            },
-        }
+        let rate = self.tasks[task]
+            .reported
+            .as_ref()
+            .map_or(priors.rate, |(progress, _)| progress.rate as f64);
+        priors.speed(rate)
     }
 
     /// When the streams of `task` are free, from now.
@@ -1559,6 +1558,7 @@ mod tests {
             cold_us: 0.0,
             cold_slowdown: 1.0,
             store_costs: (0.0, 1.0),
+            measure: false,
         };
         let broker = ScanBroker::new(
             &cluster().await,
@@ -1695,6 +1695,7 @@ mod tests {
             cold_us: 0.0,
             cold_slowdown: 1.0,
             store_costs: (0.0, 1.0),
+            measure: false,
         };
         let broker = ScanBroker::new(
             &cluster,
@@ -2263,6 +2264,7 @@ mod tests {
             cold_us: 0.0,
             cold_slowdown: 1.0,
             store_costs: (0.0, 1.0),
+            measure: false,
         };
         let broker = ScanBroker::new(
             &cluster().await,

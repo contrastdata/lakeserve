@@ -650,6 +650,10 @@ impl BlockCache {
         self.peer.stats()
     }
 
+    pub fn store_first_byte_median(&self) -> Option<std::time::Duration> {
+        self.io.quantile_after(0.5, 8)
+    }
+
     /// The runtime of the cache's own work, its fetches and writes, which query operators do not
     /// hold.
     pub fn runtime(&self) -> &Handle {
