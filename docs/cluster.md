@@ -32,7 +32,9 @@ When a worker sheds load, a large unbucketed S3 scan with peer caches and at lea
 ranges per worker uses estimated finish times. The coordinator first accounts for every
 range on its owner, or on a previous reader that holds its columns if the owner does not.
 It estimates when each worker will finish from its recent delays, available scan streams
-and the cost of reading each range. It considers the largest ranges first and moves one
+and the cost of reading each range. It weights the requested columns equally and prices
+each where the worker can read it, locally, from the owner or from storage. It considers
+the largest ranges first and moves one
 only if the earlier finish pays for the extra work and clears the same margin as a move
 during execution. Planning uses the existing worker reports and the coordinator's record
 of reads. It sends no probes.

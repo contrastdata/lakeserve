@@ -20,13 +20,18 @@ struct Queue {
 }
 
 impl Queue {
-    fn cost(&self, bytes: u64, holders: u64, owner_held: bool) -> f64 {
-        let access = Access::for_reader(holders, self.worker, || owner_held);
-        self.priors
-            .speed(self.priors.rate)
-            .for_access(access, self.priors.store_costs)
-            .cold_us(bytes)
-            / self.streams
+    fn cost(&self, bytes: u64, columns: &[u64], peer: u64) -> f64 {
+        let speed = self.priors.speed(self.priors.rate);
+        let cost = columns
+            .iter()
+            .map(|&holders| {
+                let access = Access::for_reader(holders, self.worker, || holders & peer != 0);
+                speed
+                    .for_access(access, self.priors.store_costs)
+                    .cold_us(bytes)
+            })
+            .sum::<f64>();
+        cost / (columns.len() as f64 * self.streams)
     }
 }
 
@@ -85,7 +90,7 @@ impl<'a> Schedule<'a> {
     ) -> (Vec<Assignment>, PlacedBytes) {
         sort_units(&mut units);
         let mut placement = Placement::new(workers);
-        let holders = self.locality.holders(units.iter().map(|unit| {
+        let readers = self.locality.readers(units.iter().map(|unit| {
             let split = &unit.splits[0].1;
             (
                 split.file.object_meta.location.as_ref(),
@@ -94,7 +99,7 @@ impl<'a> Schedule<'a> {
             )
         }));
         let mut reservations = Vec::with_capacity(units.len());
-        for (unit, held) in units.into_iter().zip(holders) {
+        for (unit, columns) in units.into_iter().zip(readers) {
             let split = &unit.splits[0].1;
             let owner = owner_of(
                 workers,
@@ -102,8 +107,8 @@ impl<'a> Schedule<'a> {
                 split.range,
             )
             .unwrap_or(0);
-            let owner_held = held & self.queues[owner].worker != 0;
-            let source = if owner_held || held == 0 {
+            let held = columns.iter().fold(u64::MAX, |all, column| all & column);
+            let source = if held & self.queues[owner].worker != 0 || held == 0 {
                 owner
             } else {
                 previous_holder(
@@ -116,11 +121,11 @@ impl<'a> Schedule<'a> {
                 .unwrap_or(owner)
             };
             let home = &mut self.queues[source];
-            let cost = home.cost(split.bytes, held, owner_held);
+            let cost = home.cost(split.bytes, &columns, 0);
             home.end += cost;
-            reservations.push((unit, owner, source, held, owner_held, cost));
+            reservations.push((unit, owner, source, columns, cost));
         }
-        for (unit, owner, source, held, owner_held, cost) in reservations {
+        for (unit, owner, source, columns, cost) in reservations {
             let mut destination = source;
             let mut best_gain = 0.0;
             let mut best_cost = cost;
@@ -128,8 +133,8 @@ impl<'a> Schedule<'a> {
                 if queue.end >= self.queues[source].end {
                     continue;
                 }
-                let peer = owner_held || (index == owner && source != owner);
-                let away = queue.cost(unit.splits[0].1.bytes, held, peer);
+                let peer = if index == owner { source } else { owner };
+                let away = queue.cost(unit.splits[0].1.bytes, &columns, self.queues[peer].worker);
                 let gain = move_gain(
                     self.queues[source].end,
                     queue.end + away,
@@ -239,6 +244,24 @@ mod tests {
             counts.iter().sum::<usize>() as u64 * RANGE_BYTES
         );
         result
+    }
+
+    #[test]
+    fn prices_only_the_columns_missing_from_each_cache() {
+        let queue = Queue {
+            worker: worker_bit("a"),
+            priors: Priors::new(&DistributedOptions::default(), true),
+            streams: 4.0,
+            busy: 1.0,
+            end: 0.0,
+        };
+        let peer = worker_bit("b");
+        let local = queue.cost(RANGE_BYTES, &[queue.worker], peer);
+        let remote = queue.cost(RANGE_BYTES, &[peer], peer);
+        let store = queue.cost(RANGE_BYTES, &[0], peer);
+        let mixed = queue.cost(RANGE_BYTES, &[queue.worker | peer, peer, 0], peer);
+        assert!(local < remote && remote < store);
+        assert_eq!(mixed, (local + remote + store) / 3.0);
     }
 
     #[test]
