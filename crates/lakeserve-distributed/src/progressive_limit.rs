@@ -28,8 +28,10 @@ use datafusion_datasource::file_stream::{FileFeed, SharedWorkSource, WorkObserve
 use lakeserve_common_datafusion::scan::{parquet_scan, steered};
 use tokio::sync::Notify;
 
+// Race two files so that a single slow reader does not delay the first rows.
+const INITIAL: usize = 2;
 // Spark's executeTake grows the next wave by up to four times the work so far.
-// Release successors as each file falls short so a slow file never holds up a wave.
+// Wait for the initial readers together, then grow as each file falls short.
 const GROWTH: usize = 4;
 // The same wait as DataFusion's file stream uses before planning further ahead.
 // Bound the head start over the entire scan, even if the first file stalls.
@@ -55,16 +57,20 @@ async fn supply(
     feed: FileFeed,
     mut remaining: std::vec::IntoIter<PartitionedFile>,
     streams: usize,
-    initial: usize,
 ) {
     // A stream that reaches its limit stops on its final batch. An exhausted
     // file (including one pruned whole) instead notifies us that it fell short.
     let _ = tokio::time::timeout(HEAD_START, async {
-        let mut sent = initial;
+        let mut sent = INITIAL;
         loop {
             progress.changed.notified().await;
             let done = progress.finished.load(Ordering::Relaxed);
-            let wanted = initial + GROWTH * done;
+            // A second reader can prune a file before the first even
+            // decodes its first batch. Give both a chance to fill the limit.
+            if done < INITIAL {
+                continue;
+            }
+            let wanted = INITIAL + GROWTH * done;
             if wanted - done >= streams || wanted - sent >= remaining.len() {
                 break;
             }
@@ -103,7 +109,9 @@ fn queue(
     let (scan, _) = parquet_scan(node)?;
     let streams = scan.file_groups.len();
     let options = ctx.session_config().options();
-    if streams < GROWTH
+    // Keep full parallelism on narrow scans where the second wave would
+    // already occupy every stream. Racing all of them is often faster.
+    if streams <= INITIAL * GROWTH
         || limit == 0
         || limit > options.execution.batch_size.get()
         || scan.limit != Some(limit)
@@ -119,36 +127,41 @@ fn queue(
         return None;
     }
     let files = scan.shared_file_order(options)?;
-    // If the estimate falls short, install the usual queue with the order
-    // already computed. Sorting and cloning all the files twice can itself
-    // be expensive for a lookup on a large table.
-    let estimated_rows = files.first().and_then(|file| {
-        let first = file.statistics.as_deref()?;
-        if first.column_statistics.len() != schema.fields().len() {
+    // Require both files to be promising. Even adjacent files can disagree
+    // on a skewed layout. A point lookup can round up to one row, so require
+    // more rows than the limit.
+    let columns = collect_columns(&predicate);
+    let estimated_rows = |file: &PartitionedFile| {
+        let stats = file.statistics.as_deref()?;
+        if stats.column_statistics.len() != schema.fields().len() {
             return None;
         }
-        for column in collect_columns(&predicate) {
-            let stats = first.column_statistics.get(column.index())?;
-            stats.min_value.get_value()?;
-            stats.max_value.get_value()?;
+        for column in &columns {
+            let bounds = stats.column_statistics.get(column.index())?;
+            bounds.min_value.get_value()?;
+            bounds.max_value.get_value()?;
         }
-        let matched = filter_statistics(schema, first.clone(), &predicate).ok()?;
+        let matched = filter_statistics(schema, stats.clone(), &predicate).ok()?;
         matched.num_rows.get_value().copied()
-    });
-    if files.len() < GROWTH || estimated_rows.is_none_or(|rows| rows < limit) {
+    };
+    if files.len() <= INITIAL * GROWTH
+        || files
+            .iter()
+            .take(INITIAL)
+            .any(|file| estimated_rows(file).is_none_or(|rows| rows <= limit))
+    {
+        // Reuse the ordinary queue order. Sorting and cloning all the files
+        // twice can itself be expensive for a lookup on a large table.
         return Some((SharedWorkSource::new(files, streams), None));
     }
-    // Race two files on wider scans to cover a slow first reader, while
-    // spending at most a quarter of the available parallelism up front.
-    let initial = (streams / GROWTH).min(2);
     let progress = Arc::new(Progress::default());
     let mut files = files.into_iter();
     let (source, feed) = SharedWorkSource::seeded(
-        files.by_ref().take(initial),
+        files.by_ref().take(INITIAL),
         streams,
         Some(progress.clone()),
     );
-    let task = SpawnedTask::spawn(supply(progress, feed, files, streams, initial));
+    let task = SpawnedTask::spawn(supply(progress, feed, files, streams));
     Some((source, Some(task)))
 }
 
@@ -201,18 +214,20 @@ mod tests {
             feed,
             files.collect::<Vec<_>>().into_iter(),
             16,
-            1,
         ));
         tokio::task::yield_now().await;
         assert_eq!(source.queued(), 0);
         progress.finished(1);
         tokio::task::yield_now().await;
-        assert_eq!(source.queued(), 4);
+        assert_eq!(source.queued(), 0);
+        progress.finished(1);
+        tokio::task::yield_now().await;
+        assert_eq!(source.queued(), 8);
         // Notifications can coalesce. Count both files even if the producer wakes once.
         progress.finished(1);
         progress.finished(1);
         tokio::task::yield_now().await;
-        assert_eq!(source.queued(), 12);
+        assert_eq!(source.queued(), 16);
         tokio::time::advance(HEAD_START).await;
         task.join_unwind().await.unwrap();
         assert_eq!(source.queued(), 32);
@@ -245,7 +260,11 @@ mod tests {
             let path = format!("{i}.parquet");
             let mut stats = Statistics::new_unknown(&schema);
             stats.num_rows = Precision::Exact(128);
-            stats.column_statistics[0].min_value = Precision::Inexact((-1i64).into());
+            stats.column_statistics[0].min_value = Precision::Inexact(if n == 128 {
+                0i64.into()
+            } else {
+                (-1i64).into()
+            });
             stats.column_statistics[0].max_value =
                 Precision::Inexact(((i as i64 + 1) * 128).into());
             groups[i % streams].push(
@@ -281,18 +300,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_single_file_can_satisfy_all_streams() {
-        let (ctx, plan) = scan(&[128; 32], 10, 4).await;
+    async fn the_first_two_files_can_satisfy_all_streams() {
+        let (ctx, plan) = scan(&[128; 32], 10, 16).await;
         let (plan, task) = install(&ctx, plan).unwrap();
         assert!(task.is_some());
         let batches = collect(Arc::clone(&plan), ctx).await.unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
-        assert_eq!(opened(&plan), 1);
+        assert!((1..=2).contains(&opened(&plan)));
     }
 
     #[tokio::test]
     async fn short_files_are_neither_omitted_nor_repeated() {
-        for streams in [4, 8, 16] {
+        for streams in [9, 16, 32] {
             for stride in [1, 3, 17, 64] {
                 let kept: Vec<_> = (1..=35).map(|i| usize::from(i % stride == 0)).collect();
                 let (ctx, plan) = scan(&kept, 20, streams).await;
@@ -325,7 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn keep_full_concurrency_when_the_first_file_is_unlikely_to_fill_the_limit() {
-        for (streams, limit) in [(2, 10), (8, 1000), (8, 100_000)] {
+        for (streams, limit) in [(2, 10), (8, 10), (16, 1000), (16, 100_000)] {
             let (ctx, plan) = scan(&[128; 16], limit, streams).await;
             let (installed, task) = install(&ctx, plan).unwrap();
             assert!(task.is_none());
@@ -338,8 +357,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wide_scans_need_two_promising_files() {
+        let (ctx, plan) = scan(&[128; 16], 10, 16).await;
+        let (source, task) = queue(&ctx, &plan).unwrap();
+        assert_eq!(source.queued(), 2);
+        drop(task);
+
+        let (config, _) = parquet_scan(plan.children()[0]).unwrap();
+        let mut config = config.clone();
+        let first = config
+            .shared_file_order(ctx.session_config().options())
+            .unwrap()
+            .remove(0);
+        for group in &mut config.file_groups {
+            if group[0].object_meta.location != first.object_meta.location {
+                group[0].statistics = None;
+            }
+        }
+        let scan = DataSourceExec::from_data_source(config);
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(scan).with_fetch(Some(10)));
+        let (source, task) = queue(&ctx, &plan).unwrap();
+        assert!(task.is_none());
+        assert_eq!(source.queued(), 16);
+        let (plan, _task) = install(&ctx, plan).unwrap();
+        let rows = collect(plan, ctx).await.unwrap();
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+    }
+
+    #[tokio::test]
     async fn ordered_unfiltered_or_unlimited_scans_are_unchanged() {
-        let (ctx, plan) = scan(&[128; 16], 10, 8).await;
+        let (ctx, plan) = scan(&[128; 16], 10, 16).await;
         let (config, _) = parquet_scan(plan.children()[0]).unwrap();
         for builder in [
             FileScanConfigBuilder::from(config.clone()).with_preserve_order(true),
@@ -359,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_execution_does_not_consume_files_of_the_next_one() {
-        let (ctx, plan) = scan(&[1; 32], 15, 8).await;
+        let (ctx, plan) = scan(&[1; 32], 15, 16).await;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(plan, 5, Some(10)));
         let (first, producer) = install(&ctx, Arc::clone(&plan)).unwrap();
         assert!(producer.is_some());
@@ -374,7 +422,7 @@ mod tests {
 
     #[tokio::test]
     async fn errors_in_later_files_still_reach_the_caller() {
-        let (ctx, plan) = scan(&[0; 16], 10, 8).await;
+        let (ctx, plan) = scan(&[0; 16], 10, 16).await;
         let (config, _) = parquet_scan(plan.children()[0]).unwrap();
         let files = config
             .shared_file_order(ctx.session_config().options())
