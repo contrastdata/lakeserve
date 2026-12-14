@@ -389,8 +389,12 @@ impl ScanQueue {
                 }
             };
             candidates.sort_by_cached_key(access);
+            let mut store = self.store_costs;
+            if let Some(micros) = request.store_cost_us {
+                store.0 = micros as f64;
+            }
             for candidate in &mut candidates {
-                let speed = thief_speed.for_access(access(candidate), self.store_costs);
+                let speed = thief_speed.for_access(access(candidate), store);
                 candidate.read_us = Some(speed.cold_us(candidate.bytes));
             }
         }
