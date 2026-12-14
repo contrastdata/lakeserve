@@ -19,7 +19,7 @@ use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::test::exec::StatisticsExec;
-use lakeserve_common_datafusion::scan::ColumnGroupStatistics;
+use lakeserve_common_datafusion::scan::{ColumnGroupCount, ColumnGroupStatistics};
 
 use crate::statistics::statistics_registry;
 use crate::statistics::tests::table;
@@ -200,6 +200,29 @@ fn keys_correlated_through_a_relation_hold_its_rows() -> Result<()> {
 }
 
 #[test]
+fn independent_domains_can_exceed_usize_without_ruling_out_matches() -> Result<()> {
+    let rows = 1usize << (usize::BITS / 2);
+    let side = |a, b| {
+        join(
+            table(a, rows, &[rows, rows]),
+            table(b, rows, &[rows, rows]),
+            &[(0, 0)],
+            JoinType::Inner,
+        )
+    };
+    // Each pair of columns comes from a separate table. The odds of a match are
+    // 1 / (rows * rows), and there are that many pairs of input rows.
+    let joined = join(
+        side("a", "b")?,
+        side("c", "d")?,
+        &[(1, 1), (3, 3)],
+        JoinType::Inner,
+    )?;
+    assert_eq!(estimated_rows(&joined)?, Some(1));
+    Ok(())
+}
+
+#[test]
 fn keys_sharing_a_column_count_it_once() -> Result<()> {
     // As above, with the customers' nations joined: the supplier's nation equals both the
     // customer's and the nation's, which are already equal.
@@ -332,12 +355,6 @@ fn join_output_columns_follow_the_estimated_rows() -> Result<()> {
 /// A scan of `rows` rows of table `name`, whose string columns `{name}0`, `{name}1`... have no
 /// statistics but their null count, as columns of a table without sketches of their values.
 fn uncounted(name: &str, rows: usize, columns: usize) -> Arc<dyn ExecutionPlan> {
-    let column = |index: usize| format!("{name}{index}");
-    let schema = Arc::new(Schema::new(
-        (0..columns)
-            .map(|index| Field::new(column(index), DataType::Utf8, false))
-            .collect::<Vec<_>>(),
-    ));
     let statistics = Statistics {
         num_rows: Precision::Inexact(rows),
         total_byte_size: Precision::Absent,
@@ -348,11 +365,25 @@ fn uncounted(name: &str, rows: usize, columns: usize) -> Arc<dyn ExecutionPlan> 
             })
             .collect(),
     };
+    scan(name, statistics, vec![])
+}
+
+/// A scan with a table identity and optional counts of groups of columns.
+fn scan(
+    name: &str,
+    statistics: Statistics,
+    groups: Vec<ColumnGroupCount>,
+) -> Arc<dyn ExecutionPlan> {
+    let schema = Arc::new(Schema::new(
+        (0..statistics.column_statistics.len())
+            .map(|index| Field::new(format!("{name}{index}"), DataType::Utf8, true))
+            .collect::<Vec<_>>(),
+    ));
     let mut file = PartitionedFile::new(format!("{name}.parquet"), 100);
     file.extensions
         .insert_arc(Arc::new(ColumnGroupStatistics::new(
             name.to_string(),
-            vec![],
+            groups,
             false,
         )));
     let config = FileScanConfigBuilder::new(
@@ -363,6 +394,105 @@ fn uncounted(name: &str, rows: usize, columns: usize) -> Arc<dyn ExecutionPlan> 
     .with_file(file)
     .build();
     DataSourceExec::from_data_source(config)
+}
+
+/// Two columns with a million possible pairs, the first with `nulls` null values.
+fn pairs(
+    name: &str,
+    rows: usize,
+    nulls: Option<usize>,
+    counted: Option<u64>,
+) -> Arc<dyn ExecutionPlan> {
+    let statistics = Statistics {
+        num_rows: Precision::Inexact(rows),
+        total_byte_size: Precision::Absent,
+        column_statistics: [nulls, Some(0)]
+            .map(|count| ColumnStatistics {
+                distinct_count: Precision::Inexact(1_000),
+                null_count: count.map_or(Precision::Absent, Precision::Inexact),
+                ..ColumnStatistics::new_unknown()
+            })
+            .to_vec(),
+    };
+    let groups = counted
+        .into_iter()
+        .map(|distinct| ColumnGroupCount {
+            columns: vec![format!("{name}0"), format!("{name}1")],
+            distinct,
+        })
+        .collect();
+    scan(name, statistics, groups)
+}
+
+#[test]
+fn sparse_pairs_can_share_their_single_values_without_sharing_every_pair() -> Result<()> {
+    let left = pairs("views", 10_000, Some(100), None);
+    let right = pairs("clicks", 40_000, Some(200), None);
+    let on = [(0, 0), (1, 1)];
+    for (l, r) in [(left.clone(), right.clone()), (right.clone(), left.clone())] {
+        let plan = join(l, r, &on, JoinType::Inner)?;
+        // sqrt(40,000 * 1,000,000) = 200,000. The count is symmetric.
+        assert_eq!(estimated_rows(&plan)?, Some(2_000));
+    }
+    // The same column compared twice supplies no new evidence of independent values.
+    let repeated = join(
+        left.clone(),
+        right.clone(),
+        &[(0, 0), (1, 1), (1, 1)],
+        JoinType::Inner,
+    )?;
+    assert_eq!(estimated_rows(&repeated)?, Some(40_000));
+
+    // Nulls can match in null-safe equality, so shared values can include nulls.
+    let plan = join(left, right, &on, JoinType::Inner)?;
+    let Some(hash) = plan.downcast_ref::<HashJoinExec>() else {
+        return datafusion::common::internal_err!("expected a hash join");
+    };
+    let safe = hash
+        .builder()
+        .with_null_equality(NullEquality::NullEqualsNull)
+        .build()?;
+    assert_eq!(
+        estimated_rows(&(Arc::new(safe) as Arc<dyn ExecutionPlan>))?,
+        Some(40_000)
+    );
+    Ok(())
+}
+
+#[test]
+fn evidence_for_shared_combinations_keeps_the_containment_estimate() -> Result<()> {
+    let left = pairs("views", 10_000, Some(100), None);
+    let estimate = |right| {
+        estimated_rows(&join(
+            left.clone(),
+            right,
+            &[(0, 0), (1, 1)],
+            JoinType::Inner,
+        )?)
+    };
+    // A potential primary key or missing counts on either side.
+    for nulls in [Some(0), None] {
+        assert_eq!(
+            estimate(pairs("clicks", 40_000, nulls, None))?,
+            Some(40_000)
+        );
+    }
+    // A self join, even between separate scans of the table.
+    assert_eq!(
+        estimate(pairs("views", 10_000, Some(100), None))?,
+        Some(10_000)
+    );
+    // A measured group on just one side takes precedence over the single counts.
+    assert_eq!(
+        estimate(pairs("clicks", 40_000, Some(200), Some(5_000)))?,
+        Some(80_000)
+    );
+    // The larger table can hold all possible pairs.
+    assert_eq!(
+        estimate(pairs("clicks", 2_000_000, Some(200), None))?,
+        Some(2_000_000)
+    );
+    Ok(())
 }
 
 #[test]

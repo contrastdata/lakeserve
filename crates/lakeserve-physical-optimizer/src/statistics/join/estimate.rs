@@ -395,20 +395,19 @@ fn equi_join_statistics(
             for (l, r) in &mut keys {
                 bound_uncounted_self_join(l, r);
             }
-            let inner = inner_join_rows(left_rows, right_rows, &keys);
+            let (inner, expected) = inner_join_rows(left_rows, right_rows, &keys, null_equality);
             let rows = match join_type {
                 JoinType::Left => inner.max(left_rows),
                 JoinType::Right => inner.max(right_rows),
                 JoinType::Full => inner.max(left_rows) + inner.max(right_rows) - inner,
                 _ => inner,
             };
-            let inner = inner_join_expected(left_rows, right_rows, &keys);
             let (l, r) = (left_rows as f64, right_rows as f64);
             let expected = match join_type {
-                JoinType::Left => inner.max(l),
-                JoinType::Right => inner.max(r),
-                JoinType::Full => inner.max(l) + inner.max(r) - inner,
-                _ => inner,
+                JoinType::Left => expected.max(l),
+                JoinType::Right => expected.max(r),
+                JoinType::Full => expected.max(l) + expected.max(r) - expected,
+                _ => expected,
             };
             let left_padded = matches!(join_type, JoinType::Right | JoinType::Full);
             let right_padded = matches!(join_type, JoinType::Left | JoinType::Full);
@@ -743,32 +742,29 @@ fn bound_uncounted_self_join(left: &mut JoinKey, right: &mut JoinKey) {
     }
 }
 
-fn inner_join_rows(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKey)]) -> usize {
+/// The estimated row count and the unrounded expectation, both from the same key domain.
+fn inner_join_rows(
+    left_rows: usize,
+    right_rows: usize,
+    keys: &[(JoinKey, JoinKey)],
+    null_equality: NullEquality,
+) -> (usize, f64) {
     if left_rows == 0 || right_rows == 0 {
-        return 0;
+        return (0, 0.0);
     }
-    let Some(domain) = inner_join_domain(keys) else {
-        return 0;
+    let Some(domain) = inner_join_domain(keys, null_equality) else {
+        return (0, 0.0);
     };
-    // Keys that can match keep at least a row, as PostgreSQL clamps an estimate of rows to one: an
-    // estimate rounded down to none would make every join above it free to plan.
-    let rows = left_rows as u128 * right_rows as u128 / domain as u128;
-    usize::try_from(rows).unwrap_or(usize::MAX).max(1)
-}
-
-/// The rows that [`inner_join_rows`] counts, as expected: neither rounded down nor clamped.
-fn inner_join_expected(left_rows: usize, right_rows: usize, keys: &[(JoinKey, JoinKey)]) -> f64 {
-    if left_rows == 0 || right_rows == 0 {
-        return 0.0;
-    }
-    inner_join_domain(keys).map_or(0.0, |domain| {
-        left_rows as f64 * right_rows as f64 / domain as f64
-    })
+    // Keys that can match keep at least a row, as PostgreSQL clamps an estimate of rows to one.
+    // The expectation used to cost the join keeps fractions of a row.
+    let rows = left_rows as u128 * right_rows as u128 / domain;
+    let count = usize::try_from(rows).unwrap_or(usize::MAX).max(1);
+    (count, left_rows as f64 * right_rows as f64 / domain as f64)
 }
 
 /// The domain that an inner join on `keys` divides the product of its sides' rows by, at least
 /// one; `None` where the keys' values cannot meet.
-fn inner_join_domain(keys: &[(JoinKey, JoinKey)]) -> Option<usize> {
+fn inner_join_domain(keys: &[(JoinKey, JoinKey)], null_equality: NullEquality) -> Option<u128> {
     if keys.iter().any(|(l, r)| l.is_disjoint(r)) {
         return None;
     }
@@ -787,15 +783,20 @@ fn inner_join_domain(keys: &[(JoinKey, JoinKey)]) -> Option<usize> {
         others.push(group);
         groups = others;
     }
-    let domain = groups.iter().fold(1usize, |domain, group| {
-        let group_domain = match group.as_slice() {
+    // Match the width of the product of the input row counts. A large product of sparse
+    // domains can exceed usize even when the keys can meet. Only a disjoint range rules
+    // out all matches.
+    groups.iter().try_fold(1u128, |domain, group| {
+        let range = match group.as_slice() {
             [(l, r)] => range_domain(l, r),
             _ => None,
         };
-        domain.saturating_mul(group_domain.unwrap_or_else(|| correlated_domain(group)))
-    });
-    // Keys whose sampled values cannot meet match no row.
-    (domain != usize::MAX).then_some(domain.max(1))
+        if range == Some(usize::MAX) {
+            return None;
+        }
+        let values = range.unwrap_or_else(|| correlated_domain(group, null_equality));
+        Some(domain.saturating_mul(values as u128))
+    })
 }
 
 /// Whether the values of two keys come from a shared relation on both sides, or the keys share a
@@ -843,12 +844,10 @@ fn range_domain(a: &JoinKey, b: &JoinKey) -> Option<usize> {
     })
 }
 
-/// The domain of correlated keys. As DataFusion does, take the most selective key, and as many
-/// values as the keys can hold together on the side that holds the other's (see
-/// [`composite_domain`]): those of the combinations of a table's columns that its statistics
-/// count, or bound, if the side's keys are columns of one table, and else the product of the
-/// keys' domains.
-fn correlated_domain(keys: &[&(JoinKey, JoinKey)]) -> usize {
+/// The domain of correlated keys is at least that of the most selective key. For several
+/// keys, estimate how many combinations each side holds, then how they overlap (see
+/// [`composite_domain`]).
+fn correlated_domain(keys: &[&(JoinKey, JoinKey)], null_equality: NullEquality) -> usize {
     let mut domain = keys
         .iter()
         .map(|(l, r)| l.domain().max(r.domain()))
@@ -869,49 +868,103 @@ fn correlated_domain(keys: &[&(JoinKey, JoinKey)]) -> usize {
                 )
             });
             let rows = rows.max(shared_rows(side));
-            group_domain(side, rows).unwrap_or_else(|| product.min(rows))
+            // Only extrapolate beyond the row count when the single counts imply more
+            // combinations than the table can hold and no group statistics bound them.
+            match group_domain(side, rows) {
+                Some(count) => (count, false),
+                None => (product.min(rows), product > rows),
+            }
         };
-        let left = composite(&keys.iter().map(|(l, _)| l).collect::<Vec<_>>());
-        let right = composite(&keys.iter().map(|(_, r)| r).collect::<Vec<_>>());
-        let distinct = keys.iter().map(|(l, r)| {
-            (
-                l.domain.map(|domain| domain.distinct),
-                r.domain.map(|domain| domain.distinct),
-            )
-        });
-        domain = domain.max(composite_domain(left, right, distinct));
+        let (left, left_sparse) = composite(&keys.iter().map(|(l, _)| l).collect::<Vec<_>>());
+        let (right, right_sparse) = composite(&keys.iter().map(|(_, r)| r).collect::<Vec<_>>());
+        let sparse =
+            left_sparse && right_sparse && null_equality == NullEquality::NullEqualsNothing;
+        domain = domain.max(composite_domain(left, right, keys, sparse));
     }
     domain.max(1)
 }
 
 /// The combinations of several keys that a join matches, of the `left` and `right` its two
-/// sides' keys can take, by how many distinct values each side's table holds of each key,
-/// `distinct`, if known. As System R takes the values of the side with fewer distinct values of
+/// sides' keys can take. As System R takes the values of the side with fewer distinct values of
 /// a key to lie among the other's (Selinger et al., "Access path selection in a relational
 /// database management system", SIGMOD 1979), a side whose tables hold no fewer values of any key
 /// can hold the other's combinations, and the join matches its own: the returns of a sale hold
 /// fewer of its tickets than the sales do, and match the sales' combinations of ticket, item and
-/// customer. Where both sides can, as the referenced table of a foreign key and the referencing
-/// table hold the same values of each key, the side with fewer combinations holds them, and where
-/// neither can, the side with more.
+/// customer. Where both sides can, assume the one with fewer combinations is the referenced
+/// table, unless neither side can be the primary key (see [`sparse_domain`]).
 fn composite_domain(
     left: usize,
     right: usize,
-    distinct: impl IntoIterator<Item = (Option<usize>, Option<usize>)>,
+    keys: &[&(JoinKey, JoinKey)],
+    sparse: bool,
 ) -> usize {
     let (mut left_holds, mut right_holds) = (true, true);
-    for (l, r) in distinct {
-        if let (Some(l), Some(r)) = (l, r) {
-            left_holds &= holds_as_many(l, r);
-            right_holds &= holds_as_many(r, l);
+    for (l, r) in keys {
+        if let (Some(l), Some(r)) = (l.domain, r.domain) {
+            left_holds &= holds_as_many(l.distinct, r.distinct);
+            right_holds &= holds_as_many(r.distinct, l.distinct);
         }
     }
     match (left_holds, right_holds) {
+        (true, true) if sparse => {
+            sparse_domain(keys, left.max(right)).unwrap_or_else(|| left.min(right))
+        }
         (true, true) => left.min(right),
         (true, false) => left,
         (false, true) => right,
         (false, false) => left.max(right),
     }
+}
+
+/// Two tables may have the same customers and items but few of the same (customer, item)
+/// pairs. When both tables have nulls in their keys, neither is a primary key. If neither
+/// table fills the space of possible combinations, the rows in either table bound how many
+/// combinations it holds, but tell little about how many it shares with the other table.
+///
+/// With no group statistics, take the geometric mean of the domains for full overlap (the
+/// larger set of combinations) and independent draws (the product of the single domains).
+/// This puts the estimate equally far from either model in multiplicative error. Require
+/// distinct columns of two different tables and evidence from the base tables themselves.
+/// A join can introduce nulls, an aggregation can make a key unique and a self join can
+/// match each row to itself.
+fn sparse_domain(keys: &[&(JoinKey, JoinKey)], larger: usize) -> Option<usize> {
+    // A projection can repeat the same base column at different indices.
+    fn name(key: &JoinKey) -> Option<&str> {
+        key.table.as_ref().map(|t| t.column.as_str())
+    }
+
+    let (first_left, first_right) = keys.first()?;
+    let left = first_left.table.as_ref()?;
+    let right = first_right.table.as_ref()?;
+    if left.statistics.table.is_empty()
+        || right.statistics.table.is_empty()
+        || left.statistics.table == right.statistics.table
+    {
+        return None;
+    }
+    let column = |key: &JoinKey, first: &KeyTable| {
+        let table = key.table.as_ref()?;
+        if key.grouped || key.origins.len() != 1 || !Arc::ptr_eq(&first.leaf, &table.leaf) {
+            return None;
+        }
+        key.domain
+    };
+    let (mut left_nulls, mut right_nulls) = (false, false);
+    let mut product = 1usize;
+    for (i, (l, r)) in keys.iter().enumerate() {
+        let a = column(l, left)?;
+        let b = column(r, right)?;
+        if keys[..i]
+            .iter()
+            .any(|(x, y)| name(x) == name(l) || name(y) == name(r))
+        {
+            return None;
+        }
+        left_nulls |= a.has_nulls;
+        right_nulls |= b.has_nulls;
+        product = product.checked_mul(a.distinct.max(b.distinct))?;
+    }
+    (left_nulls && right_nulls).then(|| (larger as u128 * product as u128).isqrt() as usize)
 }
 
 /// Whether a table that counts `a` distinct values of a key holds as many as one that counts `b`,

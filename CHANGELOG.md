@@ -217,6 +217,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- When two tables have many of the same customers and items, they may still have few
+  customer and item pairs in common. For joins on several columns, the planner now
+  estimates that overlap when the combinations are sparse and both tables have nulls in
+  their keys. Measured column-group statistics still take precedence. This lets TPC-DS
+  q17, q25 and q29 filter store sales by a small set of matching tickets.
+
 - Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
   `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its
   equalities match it. A comparison keeps the share of the matched pairs that Trino's
