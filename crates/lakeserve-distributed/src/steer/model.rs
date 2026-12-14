@@ -124,6 +124,18 @@ pub(crate) enum Access {
     Store,
 }
 
+impl Access {
+    pub(crate) fn for_reader(holders: u64, reader: u64, owner_held: impl FnOnce() -> bool) -> Self {
+        if holders & reader != 0 {
+            Self::Local
+        } else if owner_held() {
+            Self::Peer
+        } else {
+            Self::Store
+        }
+    }
+}
+
 impl Speed {
     pub(crate) fn for_access(self, access: Access, store: (f64, f64)) -> Self {
         let (cold_us, cold_slowdown) = match access {
@@ -563,8 +575,12 @@ pub(crate) fn give_away(
     let warm = home.warm_us(bytes);
     let here = asker.first_free() + cold;
     let there = home_free_in + warm;
-    let added = asker_busy.clamp(0.0, 1.0) * (cold - warm).max(0.0);
-    there - here - added > (there * MIN_GAIN_SHARE).max(MIN_GAIN_US)
+    move_gain(there, here, cold - warm, asker_busy) > 0.0
+}
+
+pub(crate) fn move_gain(home_end: f64, away_end: f64, extra: f64, busy: f64) -> f64 {
+    let added = busy.clamp(0.0, 1.0) * extra.max(0.0);
+    home_end - away_end - added - (home_end * MIN_GAIN_SHARE).max(MIN_GAIN_US)
 }
 
 /// A worker's estimate of how fast its streams read, from the pieces they took and finished:

@@ -356,13 +356,7 @@ impl PieceRange {
     }
 
     fn access(&self, worker: u64) -> Access {
-        if self.holders & worker != 0 {
-            Access::Local
-        } else if self.owner_held() {
-            Access::Peer
-        } else {
-            Access::Store
-        }
+        Access::for_reader(self.holders, worker, || self.owner_held())
     }
 }
 
