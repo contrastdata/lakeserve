@@ -28,8 +28,13 @@ owner. When no worker is shedding load, the coordinator keeps the same assignmen
 queries. Each worker takes up to its share of the stage's bytes with peer reads and up to
 1.25 times its share without them.
 
-When a worker sheds load, a large unbucketed S3 scan with peer caches and at least four
-ranges per worker uses estimated finish times. The coordinator first accounts for every
+When a worker sheds load and other processes are using at least a quarter of its CPU,
+large unbucketed S3 scans with peer caches and at least four ranges per worker use
+estimated finish times. A burst from Lakeserve's own queries can shift from one worker
+to another while a placement is running. Without evidence of outside load, placement
+keeps its stable byte bounds to avoid moving cached data back and forth.
+
+The coordinator first accounts for every
 range on its owner, or on a previous reader that holds its columns if the owner does not.
 It estimates when each worker will finish from its recent delays, available scan streams
 and the cost of reading each range. It weights the requested columns equally and prices
@@ -57,8 +62,9 @@ one, and of the busy share otherwise. With
 `lakeserve.distributed.fanout_load_aware`, a worker whose CPU has stayed much busier than the
 workers' median sheds (`shedding.rs`): whatever keeps it busy, it takes three quarters, half or a
 quarter of its share, until its lead has stayed well below that for 10 seconds, longer if it sheds
-again soon after. For placement by finish time the coordinator scales the worker's streams
-by that share, counting at least the CPU the worker is already getting plus any idle CPU.
+again soon after. For placement by finish time the coordinator scales the streams of
+workers under outside load by that share, counting at least the CPU the worker is already
+getting plus any idle CPU.
 With a byte bound, weighted rendezvous hashing gives up the same ranges across queries, each
 to the next worker with room for it. Stages too small to shed a few ranges of, and
 stages that write, are placed by cores. Single-worker queries go by counts of running work,

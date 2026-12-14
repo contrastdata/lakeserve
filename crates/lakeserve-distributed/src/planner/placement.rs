@@ -205,8 +205,9 @@ impl StagePlanner<'_> {
             && partitioned
                 .iter()
                 .all(|scan| !is_scoped_store_url(&scan.config.object_store_url))
+            && let Some(schedule) = timing::Schedule::for_load(self, capacity)
         {
-            timing::Schedule::new(self, capacity).assign(self.workers, units)
+            schedule.assign(self.workers, units)
         } else {
             assign(
                 self.workers,

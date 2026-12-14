@@ -39,16 +39,30 @@ fn capacity(share: f64, report: Option<&WorkerRouting>) -> f64 {
     let Some((busy, own)) =
         report.and_then(|worker| worker.cpu_busy_permille.zip(worker.process_busy_permille))
     else {
-        return share;
+        return 1.0;
     };
     let external = f64::from(busy.saturating_sub(own)) / 1000.0;
-    share.max(1.0 - external)
+    if external >= crate::shedding::MIN_LEAD {
+        share.max(1.0 - external)
+    } else {
+        1.0
+    }
 }
 
 impl<'a> Schedule<'a> {
-    pub(super) fn new(planner: &'a StagePlanner<'_>, shares: &[f64]) -> Self {
+    pub(super) fn for_load(planner: &'a StagePlanner<'_>, shares: &[f64]) -> Option<Self> {
         let cluster = &planner.query.cluster;
         let reports = cluster.routing();
+        let report_for =
+            |worker: &WorkerInfo| reports.get(&worker.id).map(|report| &*report.routing);
+        if !planner
+            .workers
+            .iter()
+            .zip(shares)
+            .any(|(worker, &share)| share < 1.0 && capacity(share, report_for(worker)) < 1.0)
+        {
+            return None;
+        }
         let priors = Priors::new(planner.options, true);
         let queues = planner
             .workers
@@ -56,7 +70,7 @@ impl<'a> Schedule<'a> {
             .enumerate()
             .zip(cluster.recent(planner.workers))
             .map(|((index, worker), recent)| {
-                let report = reports.get(&worker.id).map(|report| &*report.routing);
+                let report = report_for(worker);
                 let busy = report
                     .and_then(|worker| worker.cpu_demand_permille.or(worker.cpu_busy_permille))
                     .map_or(1.0, |load| f64::from(load.min(1000)) / 1000.0);
@@ -77,10 +91,10 @@ impl<'a> Schedule<'a> {
                 }
             })
             .collect();
-        Self {
+        Some(Self {
             locality: cluster.locality(),
             queues,
-        }
+        })
     }
 
     pub(super) fn assign(
@@ -273,7 +287,21 @@ mod tests {
         };
         assert_eq!(capacity(0.25, Some(&report)), 0.5);
         assert_eq!(capacity(0.75, Some(&report)), 0.75);
-        assert_eq!(capacity(0.25, None), 0.25);
+        assert_eq!(capacity(1.0, Some(&report)), 1.0);
+    }
+
+    #[test]
+    fn the_workers_own_queries_and_missing_reports_do_not_trigger_replacement() {
+        let mut report = WorkerRouting {
+            cpu_busy_permille: Some(870),
+            process_busy_permille: Some(865),
+            cpu_demand_permille: Some(1500),
+            ..Default::default()
+        };
+        assert_eq!(capacity(0.25, Some(&report)), 1.0);
+        report.process_busy_permille = None;
+        assert_eq!(capacity(0.25, Some(&report)), 1.0);
+        assert_eq!(capacity(0.25, None), 1.0);
     }
 
     #[test]
