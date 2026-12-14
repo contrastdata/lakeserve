@@ -217,11 +217,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- Small filtered `LIMIT` queries on Parquet can open fewer files on one node or a worker.
-  An unordered scan with more than eight streams starts with two files when their statistics
-  suggest each can fill the limit. It opens more as files fall short, giving the first readers
-  a single 2 ms head start before all streams can read. Ordered reads and scans without
-  usable bounds keep their usual parallelism.
+- Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
+  Scans with at least eight streams can start with two files or row groups when statistics
+  suggest each could fill the limit. The scan opens more as readers fall short. If the
+  first reads stall, two more can start after 6 ms and all can read after 12 ms.
+  Ordered scans and scans without usable estimates keep their usual parallelism.
 
 - Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
   `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its

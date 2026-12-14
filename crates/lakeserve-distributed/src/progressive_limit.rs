@@ -1,4 +1,4 @@
-//! Across the streams of an unordered filtered LIMIT, start with the files likely to
+//! Across the streams of an unordered Parquet LIMIT, start with the files likely to
 //! fill it. DataFusion already does this *within* each stream, but otherwise every
 //! stream opens a file even when the first returns enough rows.
 //!
@@ -10,43 +10,51 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use datafusion::common::Result;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Result, Statistics};
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::intervals::utils::check_support;
 use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::filter_statistics;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_datasource::file_stream::{FileFeed, SharedWorkSource, WorkObserver};
-use lakeserve_common_datafusion::scan::{parquet_scan, steered};
+use lakeserve_common_datafusion::scan::{RowGroupStatistics, parquet_scan, steered};
 use tokio::sync::Notify;
+use tokio::time::{Instant, timeout_at};
 
 // Race two files so that a single slow reader does not delay the first rows.
 const INITIAL: usize = 2;
 // Spark's executeTake grows the next wave by up to four times the work so far.
 // Wait for the initial readers together, then grow as each file falls short.
 const GROWTH: usize = 4;
-// The same wait as DataFusion's file stream uses before planning further ahead.
-// Bound the head start over the entire scan, even if the first file stalls.
-const HEAD_START: Duration = Duration::from_millis(2);
+// Give the first readers time to decode a compressed page. Hedge once
+// with a second pair, then release all work after twice this interval.
+const HEAD_START: Duration = Duration::from_millis(6);
 
 #[derive(Debug, Default)]
 struct Progress {
+    started: Notify,
     finished: AtomicUsize,
     changed: Notify,
 }
 
 impl WorkObserver for Progress {
-    fn taken(&self, _: &PartitionedFile, _: usize) {}
+    fn taken(&self, _: &PartitionedFile, queued: usize) {
+        if queued == INITIAL - 1 {
+            self.started.notify_one();
+        }
+    }
 
     fn finished(&self, _: u64) {
         self.finished.fetch_add(1, Ordering::Relaxed);
@@ -60,37 +68,55 @@ async fn supply(
     mut remaining: std::vec::IntoIter<PartitionedFile>,
     streams: usize,
 ) {
-    // A stream that reaches its limit stops on its final batch. An exhausted
-    // file (including one pruned whole) instead notifies us that it fell short.
-    let _ = tokio::time::timeout(HEAD_START, async {
-        let mut sent = INITIAL;
-        loop {
-            progress.changed.notified().await;
-            let done = progress.finished.load(Ordering::Relaxed);
-            // A second reader can prune a file before the first even
-            // decodes its first batch. Give both a chance to fill the limit.
-            if done < INITIAL {
-                continue;
-            }
-            let wanted = INITIAL + GROWTH * done;
-            if wanted - done >= streams || wanted - sent >= remaining.len() {
+    // Starting the task or preparing the plan can precede the first read.
+    progress.started.notified().await;
+    let hedge = Instant::now() + HEAD_START;
+    let deadline = hedge + HEAD_START;
+    let mut sent = INITIAL;
+    loop {
+        let until = if sent == INITIAL { hedge } else { deadline };
+        let elapsed = timeout_at(until, progress.changed.notified())
+            .await
+            .is_err();
+        let done = progress.finished.load(Ordering::Relaxed);
+        // A reader reaching its limit stops on its final batch. A finished
+        // file (even one pruned whole) instead tells us it fell short.
+        // Let both initial readers try before growing on that evidence.
+        let wanted = if elapsed {
+            if sent != INITIAL {
                 break;
             }
-            feed.push(remaining.by_ref().take(wanted - sent));
-            sent = wanted;
+            INITIAL * 2
+        } else if done >= INITIAL {
+            INITIAL + GROWTH * done
+        } else {
+            continue;
+        };
+        if wanted - done >= streams || wanted - sent >= remaining.len() {
+            break;
         }
-    })
-    .await;
+        feed.push(remaining.by_ref().take(wanted - sent));
+        sent = wanted;
+    }
     feed.push(remaining);
     feed.finish();
 }
 
-/// Only the final, unordered merge of the rows a scan filters and limits
-/// itself. In particular, do not pass a residual filter, sort or exchange.
-fn queue(
-    ctx: &TaskContext,
-    plan: &Arc<dyn ExecutionPlan>,
-) -> Option<(SharedWorkSource, Option<SpawnedTask<()>>)> {
+// Planning splits Parquet files into row-group ranges. For an ordinary
+// Parquet scan the range's estimates are deliberately kept separate from
+// the statistics the reader uses to prune it.
+fn unit_statistics(file: &PartitionedFile) -> Option<&Statistics> {
+    file.statistics.as_deref().or_else(|| {
+        file.extensions
+            .get::<RowGroupStatistics>()
+            .map(|stats| stats.0.as_ref())
+    })
+}
+
+/// Find a fetch at the merge and the same fetch in Parquet. A round-robin
+/// repartition above the merge can parallelize a final projection (such
+/// as a string cast). Never cross a repartition between merge and scan.
+fn limited_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, usize)> {
     let mut node = plan;
     let mut fetch = None;
     loop {
@@ -103,73 +129,99 @@ fn queue(
             node = coop.input();
         } else if let Some(limit) = node.downcast_ref::<GlobalLimitExec>() {
             node = limit.input();
+        } else if fetch.is_none()
+            && let Some(repartition) = node.downcast_ref::<RepartitionExec>()
+            && matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
+        {
+            node = repartition.input();
         } else {
             break;
         }
     }
     let limit = fetch?;
     let (scan, _) = parquet_scan(node)?;
+    (scan.limit == Some(limit)).then_some((scan, limit))
+}
+
+/// A simple range that misses the leading file of a sampled group can
+/// rule out starting small before we sort the files or estimate counts.
+fn misses(
+    file: &PartitionedFile,
+    column: &Column,
+    op: &Operator,
+    literal: &Literal,
+) -> Option<bool> {
+    let bounds = unit_statistics(file)?
+        .column_statistics
+        .get(column.index())?;
+    let lo = bounds.min_value.get_value()?;
+    let hi = bounds.max_value.get_value()?;
+    let value = literal.value();
+    Some(match op {
+        Operator::Lt => lo >= value,
+        Operator::LtEq => lo > value,
+        Operator::Gt => hi <= value,
+        Operator::GtEq => hi < value,
+        Operator::Eq => value < lo || value > hi,
+        _ => false,
+    })
+}
+
+fn queue(
+    ctx: &TaskContext,
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<(SharedWorkSource, Option<SpawnedTask<()>>)> {
+    let (scan, limit) = limited_scan(plan)?;
     let streams = scan.file_groups.len();
     let options = ctx.session_config().options();
-    // Keep full parallelism on narrow scans where the second wave would
-    // already occupy every stream. Racing all of them is often faster.
-    if streams <= INITIAL * GROWTH
-        || limit == 0
-        || limit > options.execution.batch_size.get()
-        || scan.limit != Some(limit)
-    {
+    // On narrow scans racing all readers is often faster. Require room
+    // for at least one full wave beyond the initial readers.
+    if streams < INITIAL * GROWTH || limit == 0 || limit > options.execution.batch_size.get() {
         return None;
     }
-    // A generic fallback selectivity (e.g. for a regex) says nothing about
-    // where the first match is. Require a filter that interval analysis can
-    // estimate, and bounds on its inputs in the first files in cost order.
-    let predicate = scan.file_source.exact_filter()?;
-    // If a simple range misses the first file of a sampled group, let DataFusion
-    // start all readers directly. Avoid sorting, estimating and rebuilding
-    // the plan on the critical path of selective lookups. This only opts
-    // out. The actual first files in cost order are still checked below.
-    if let Some(binary) = predicate.downcast_ref::<BinaryExpr>()
+    let schema = scan.file_source.table_schema().table_schema();
+    // The optimizer may already have proved the predicate true. Otherwise
+    // require a pushed filter we can estimate, never a generic selectivity.
+    let predicate = if scan.file_source.filter().is_some() {
+        let predicate = scan.file_source.exact_filter()?;
+        if !check_support(&predicate, schema) {
+            return None;
+        }
+        Some(predicate)
+    } else {
+        None
+    };
+    let sample = scan
+        .file_groups
+        .iter()
+        .filter_map(|g| g.iter().next())
+        .take(INITIAL);
+    // The row-group extension is local to planning. A worker may receive
+    // only the unprojected statistics of the whole scan for these ranges.
+    let ranges = sample
+        .clone()
+        .all(|file| file.range.is_some() && unit_statistics(file).is_none());
+    if let Some(predicate) = &predicate
+        && let Some(binary) = predicate.downcast_ref::<BinaryExpr>()
         && let Some(column) = binary.left().downcast_ref::<Column>()
         && let Some(literal) = binary.right().downcast_ref::<Literal>()
     {
-        let value = literal.value();
-        for file in scan
-            .file_groups
-            .iter()
-            .filter_map(|g| g.iter().next())
-            .take(INITIAL)
-        {
-            let bounds = file
-                .statistics
-                .as_ref()?
-                .column_statistics
-                .get(column.index())?;
-            let lo = bounds.min_value.get_value()?;
-            let hi = bounds.max_value.get_value()?;
-            let misses = match binary.op() {
-                Operator::Lt => lo >= value,
-                Operator::LtEq => lo > value,
-                Operator::Gt => hi <= value,
-                Operator::GtEq => hi < value,
-                Operator::Eq => value < lo || value > hi,
-                _ => false,
-            };
-            if misses {
-                return None;
+        if ranges && binary.op() == &Operator::Eq {
+            return None;
+        }
+        if !ranges {
+            for file in sample {
+                if misses(file, column, binary.op(), literal)? {
+                    return None;
+                }
             }
         }
     }
-    let schema = scan.file_source.table_schema().table_schema();
-    if !check_support(&predicate, schema) || steered(scan).is_some() {
-        return None;
-    }
-    let files = scan.shared_file_order(options)?;
-    // Require both files to be promising. Even adjacent files can disagree
-    // on a skewed layout. A point lookup can round up to one row, so require
-    // more rows than the limit.
-    let columns = collect_columns(&predicate);
-    let estimated_rows = |file: &PartitionedFile| {
-        let stats = file.statistics.as_deref()?;
+    let columns = predicate.as_ref().map(collect_columns).unwrap_or_default();
+    let estimate = |stats: &Statistics| {
+        let Some(predicate) = &predicate else {
+            return stats.num_rows.get_value().copied();
+        };
         if stats.column_statistics.len() != schema.fields().len() {
             return None;
         }
@@ -178,15 +230,46 @@ fn queue(
             bounds.min_value.get_value()?;
             bounds.max_value.get_value()?;
         }
-        let matched = filter_statistics(schema, stats.clone(), &predicate).ok()?;
+        let matched = filter_statistics(schema, stats.clone(), predicate).ok()?;
         matched.num_rows.get_value().copied()
     };
-    if files.len() <= INITIAL * GROWTH
-        || files
-            .iter()
-            .take(INITIAL)
-            .any(|file| estimated_rows(file).is_none_or(|rows| rows <= limit))
-    {
+    if ranges {
+        // Be conservative without individual bounds. Even charging all
+        // estimated misses to a single average range should leave enough
+        // rows there to fill the limit. This never prunes a range.
+        let stats = scan.statistics();
+        let rows = *stats.num_rows.get_value()?;
+        let units: usize = scan.file_groups.iter().map(|g| g.len()).sum();
+        let misses = rows.saturating_sub(estimate(&stats)?);
+        if rows.checked_div(units)?.saturating_sub(misses) <= limit {
+            return None;
+        }
+    }
+    // Checking for steering walks all the files. Keep it off the fast
+    // path for lookups that the sample or the scan estimate ruled out.
+    if steered(scan).is_some() {
+        return None;
+    }
+    let files = scan.shared_file_order(options)?;
+    // Both leaders in cost order must look able to fill the limit.
+    // Min/max alone can make a rare value in every file look common.
+    // Require one leader whose estimated misses, even across a full
+    // wave of readers, amount to less than one file. Without individual
+    // bounds the scan-wide check above already required this of all units.
+    let promising = || {
+        let mut covered = false;
+        for file in files.iter().take(INITIAL) {
+            let stats = unit_statistics(file)?;
+            let rows = *stats.num_rows.get_value()?;
+            let matched = estimate(stats)?;
+            if matched <= limit {
+                return Some(false);
+            }
+            covered |= rows.saturating_sub(matched).saturating_mul(streams) < rows;
+        }
+        Some(covered)
+    };
+    if files.len() < INITIAL * GROWTH || (!ranges && promising() != Some(true)) {
         // Reuse the ordinary queue order. Sorting and cloning all the files
         // twice can itself be expensive for a lookup on a large table.
         return Some((SharedWorkSource::new(files, streams), None));
@@ -227,7 +310,6 @@ pub(crate) fn install(ctx: &TaskContext, plan: Arc<dyn ExecutionPlan>) -> Result
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::arrow::array::{Int64Array, RecordBatch};
-    use datafusion::common::Statistics;
     use datafusion::common::stats::Precision;
     use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
     use datafusion::execution::object_store::ObjectStoreUrl;
@@ -242,7 +324,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn files_are_released_on_progress_or_one_deadline() {
+    async fn short_files_grow_the_wave_without_resetting_the_deadline() {
         let files = (0..32).map(|i| PartitionedFile::new(format!("{i}"), 1));
         let progress = Arc::new(Progress::default());
         let (source, feed) = SharedWorkSource::seeded([], 16, Some(progress.clone()));
@@ -253,7 +335,10 @@ mod tests {
             16,
         ));
         tokio::task::yield_now().await;
+        tokio::time::advance(HEAD_START).await;
         assert_eq!(source.queued(), 0);
+        progress.taken(&PartitionedFile::new("first", 1), INITIAL - 1);
+        tokio::task::yield_now().await;
         progress.finished(1);
         tokio::task::yield_now().await;
         assert_eq!(source.queued(), 0);
@@ -265,6 +350,27 @@ mod tests {
         progress.finished(1);
         tokio::task::yield_now().await;
         assert_eq!(source.queued(), 16);
+        tokio::time::advance(HEAD_START * 2).await;
+        task.join_unwind().await.unwrap();
+        assert_eq!(source.queued(), 32);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_read_gets_one_extra_pair_before_full_parallelism() {
+        let progress = Arc::new(Progress::default());
+        let (source, feed) = SharedWorkSource::seeded([], 16, Some(progress.clone()));
+        let files = (0..32).map(|i| PartitionedFile::new(format!("{i}"), 1));
+        let task = SpawnedTask::spawn(supply(
+            Arc::clone(&progress),
+            feed,
+            files.collect::<Vec<_>>().into_iter(),
+            16,
+        ));
+        progress.taken(&PartitionedFile::new("first", 1), INITIAL - 1);
+        tokio::task::yield_now().await;
+        tokio::time::advance(HEAD_START + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.queued(), INITIAL);
         tokio::time::advance(HEAD_START).await;
         task.join_unwind().await.unwrap();
         assert_eq!(source.queued(), 32);
@@ -346,6 +452,56 @@ mod tests {
         assert!((1..=2).contains(&opened(&plan)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn row_group_ranges_start_small_locally_and_after_worker_encoding() {
+        use crate::codec::StageCodec;
+        use crate::proto::{decode_remote_physical_plan, encode_remote_physical_plan};
+
+        let (ctx, plan) = scan(&[128; 16], 10, 16).await;
+        let (config, _) = parquet_scan(plan.children()[0]).unwrap();
+        let mut config = config.clone();
+        let mut stats = config.file_groups[0][0]
+            .statistics
+            .as_deref()
+            .unwrap()
+            .clone();
+        stats.num_rows = Precision::Exact(16 * 128);
+        stats.column_statistics[0].max_value = Precision::Exact(2047i64.into());
+        for group in &mut config.file_groups {
+            let file = &mut group[0];
+            let stats = file.statistics.take().unwrap();
+            *file = file.clone().with_range(0, file.object_meta.size as i64);
+            file.extensions.insert(RowGroupStatistics(stats));
+        }
+        let ranged = |stats| -> Arc<dyn ExecutionPlan> {
+            let scan = FileScanConfigBuilder::from(config.clone())
+                .with_statistics(stats)
+                .build();
+            Arc::new(
+                CoalescePartitionsExec::new(DataSourceExec::from_data_source(scan))
+                    .with_fetch(Some(10)),
+            )
+        };
+        let on_worker = |plan| {
+            let bytes = encode_remote_physical_plan(&StageCodec, plan).unwrap();
+            decode_remote_physical_plan(&ctx, &StageCodec, &bytes).unwrap()
+        };
+        // Losing the local extension in transit must not disable a dense scan.
+        // Without it, estimates for the whole table need to be much stronger.
+        let local = ranged(Statistics::new_unknown(&plan.schema()));
+        let worker = on_worker(ranged(stats.clone()));
+        stats.column_statistics[0].min_value = Precision::Exact((-2048i64).into());
+        assert!(queue(&ctx, &on_worker(ranged(stats))).is_none());
+        assert!(queue(&ctx, &on_worker(Arc::clone(&local))).is_none());
+        for plan in [local, worker] {
+            let (plan, task) = install(&ctx, plan).unwrap();
+            assert!(task.is_some());
+            let batches = collect(Arc::clone(&plan), Arc::clone(&ctx)).await.unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+            assert!((1..=2).contains(&opened(&plan)));
+        }
+    }
+
     #[tokio::test]
     async fn short_files_are_neither_omitted_nor_repeated() {
         for streams in [9, 16, 32] {
@@ -381,7 +537,7 @@ mod tests {
 
     #[tokio::test]
     async fn keep_full_concurrency_when_the_first_file_is_unlikely_to_fill_the_limit() {
-        for (streams, limit) in [(2, 10), (8, 10), (16, 1000), (16, 100_000)] {
+        for (streams, limit) in [(2, 10), (7, 10), (16, 1000), (16, 100_000)] {
             let (ctx, plan) = scan(&[128; 16], limit, streams).await;
             let (installed, task) = install(&ctx, plan).unwrap();
             assert!(task.is_none());
@@ -421,6 +577,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn broad_bounds_can_hide_a_rare_value_in_every_file() {
+        let (ctx, plan) = scan(&[1; 16], 10, 16).await;
+        let (config, _) = parquet_scan(plan.children()[0]).unwrap();
+        let mut config = config.clone();
+        for group in &mut config.file_groups {
+            // k >= 0 looks likely to match most of this interval,
+            // but a file can have just one nonnegative key.
+            let stats = Arc::make_mut(group[0].statistics.as_mut().unwrap());
+            stats.column_statistics[0].min_value = Precision::Inexact((-1024i64).into());
+            stats.column_statistics[0].max_value = Precision::Inexact(2047i64.into());
+        }
+        let scan = DataSourceExec::from_data_source(config);
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(scan).with_fetch(Some(10)));
+        let (source, task) = queue(&ctx, &plan).unwrap();
+        assert!(task.is_none());
+        assert_eq!(source.queued(), 16);
+    }
+
+    #[tokio::test]
     async fn selective_ranges_bypass_queue_construction() {
         let (ctx, plan) = scan(&[128; 16], 10, 16).await;
         let (config, _) = parquet_scan(plan.children()[0]).unwrap();
@@ -440,16 +616,48 @@ mod tests {
         assert!(Arc::ptr_eq(&installed, &plan));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn round_robin_is_safe_only_above_the_merge() {
+        let (ctx, plan) = scan(&[128; 16], 10, 8).await;
+        let round_robin = |input| -> Arc<dyn ExecutionPlan> {
+            Arc::new(RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(8)).unwrap())
+        };
+        let below: Arc<dyn ExecutionPlan> = Arc::new(
+            CoalescePartitionsExec::new(round_robin(Arc::clone(plan.children()[0])))
+                .with_fetch(Some(10)),
+        );
+        assert!(queue(&ctx, &below).is_none());
+
+        // Even if planning proved the predicate true, the remaining
+        // Parquet row counts tell us how much work to start.
+        let (config, _) = parquet_scan(plan.children()[0]).unwrap();
+        let config = FileScanConfigBuilder::from(config.clone())
+            .with_source(Arc::new(ParquetSource::new(plan.schema())))
+            .build();
+        let unfiltered: Arc<dyn ExecutionPlan> = Arc::new(
+            CoalescePartitionsExec::new(DataSourceExec::from_data_source(config))
+                .with_fetch(Some(10)),
+        );
+        for input in [plan, unfiltered] {
+            let (plan, task) = install(&ctx, round_robin(input)).unwrap();
+            assert!(task.is_some());
+            let batches = collect(Arc::clone(&plan), Arc::clone(&ctx)).await.unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+            assert!((1..=2).contains(&opened(plan.children()[0])));
+        }
+    }
+
     #[tokio::test]
-    async fn ordered_unfiltered_or_unlimited_scans_are_unchanged() {
+    async fn ordered_unlimited_and_pruning_only_scans_are_unchanged() {
         let (ctx, plan) = scan(&[128; 16], 10, 16).await;
         let (config, _) = parquet_scan(plan.children()[0]).unwrap();
+        let pruning_only = ParquetSource::new(plan.schema())
+            .with_predicate(config.file_source.filter().unwrap())
+            .with_pushdown_filters(false);
         for builder in [
+            FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(pruning_only)),
             FileScanConfigBuilder::from(config.clone()).with_preserve_order(true),
             FileScanConfigBuilder::from(config.clone()).with_limit(None),
-            FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(ParquetSource::new(
-                crate::test::batch(vec![]).schema(),
-            ))),
         ] {
             let scan = DataSourceExec::from_data_source(builder.build());
             let plan: Arc<dyn ExecutionPlan> =
