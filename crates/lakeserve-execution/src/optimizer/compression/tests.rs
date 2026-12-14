@@ -15,7 +15,7 @@ use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_expr::expressions::{binary, col, lit};
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter::FilterExecBuilder;
 use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -263,8 +263,9 @@ async fn aliases_share_one_code_and_value_uses_veto_only_the_column_they_read() 
             let input = joined(false, 1024)?;
             let s = input.schema();
             let filter =
-                FilterExec::try_new(binary(col("b", &s)?, Operator::NotEq, lit(""), &s)?, input)?
-                    .with_projection(Some(vec![2, 3, 1]))?;
+                FilterExecBuilder::new(binary(col("b", &s)?, Operator::NotEq, lit(""), &s)?, input)
+                    .apply_projection(Some(vec![2, 3, 1]))?
+                    .build()?;
             let input = Arc::new(ProjectionExec::try_new(
                 ["a", "c", "b", "a"]
                     .into_iter()
@@ -361,4 +362,69 @@ async fn hashing_a_label_on_the_way_to_the_group_needs_its_string_value() -> Res
         "DictionaryEncodeExec: [b]",
     )
     .await
+}
+
+#[tokio::test]
+async fn single_aggregate_filter_keeps_its_argument_as_text() -> Result<()> {
+    compare(
+        || {
+            let input: Plan = Arc::new(CoalescePartitionsExec::new(joined(false, 1024)?));
+            let schema = input.schema();
+            let group = PhysicalGroupBy::new_single(vec![
+                (col("b", &schema)?, "filtered".into()),
+                (col("c", &schema)?, "label".into()),
+            ]);
+            let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("total")
+                .build()?;
+            let condition = binary(col("b", &schema)?, Operator::NotEq, lit(""), &schema)?;
+            Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::Single,
+                group,
+                vec![Arc::new(sum)],
+                vec![Some(condition)],
+                input,
+                schema,
+            )?))
+        },
+        config(),
+        "DictionaryEncodeExec: [c]",
+    )
+    .await
+}
+
+#[test]
+fn a_parent_join_cannot_pair_partitions_by_independently_assigned_ids() -> Result<()> {
+    let make = || {
+        grouped(
+            joined(true, 1024)?,
+            &["a"],
+            vec![vec![false], vec![true]],
+            None,
+        )
+    };
+    let left = make()?;
+    let right = make()?;
+    let on = (0..2)
+        .map(|i| {
+            let name = left.schema().field(i).name().to_owned();
+            Ok((col(&name, &left.schema())?, col(&name, &right.schema())?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let plan: Plan = Arc::new(
+        HashJoinExecBuilder::new(left, right, on, JoinType::Inner)
+            .with_partition_mode(PartitionMode::Partitioned)
+            .with_null_equality(NullEquality::NullEqualsNothing)
+            .build()?,
+    );
+    let cfg = config();
+    check_plan_tree_sanity(&plan, &cfg.options().optimizer)?;
+    let after = compress(Arc::clone(&plan), &cfg, &site())?;
+    assert!(
+        Arc::ptr_eq(&plan, &after),
+        "{}",
+        displayable(after.as_ref()).indent(true)
+    );
+    Ok(())
 }
