@@ -98,8 +98,11 @@ partitioned inner join when that is cheaper and the build fits a per-worker budg
 By default a cluster can skip probe files before assigning work to workers when
 `build_once` or `adaptive_join_distribution` already computed and kept the build rows.
 For scans of at least two units and 8 MiB, the coordinator checks the keys against
-bounds and buckets in the plan. Unknown bounds cannot exclude a file. To limit hashing,
-it skips hashing the build for a bucket layout with fewer buckets than build rows.
+bounds and buckets in the plan. Unknown bounds cannot exclude a file. For a layout
+with N buckets, the coordinator hashes at most N values. When the build has more than
+N rows, an exact summary of at most N distinct non-null integer-backed keys lets
+it hash each key once. Repeated values, hash collisions and row order do not affect
+the result. Otherwise it skips the bucket test for that layout.
 It changes the scan only when it can skip at least half the estimated work, using each
 unit's scan cost or its byte size. To compare with the same build decisions and runtime
 filters alone, set `lakeserve.distributed.prune_evaluated_builds=false`.

@@ -989,7 +989,9 @@ struct KeyTest {
     column: usize,
     name: String,
     set: Arc<KeySet>,
-    /// Rows to hash for a bucket layout. Zero when there is no limit on hashing.
+    /// Number of retained build rows for automatic pruning. If this exceeds a layout's
+    /// bucket count, hash only a complete, bounded set of distinct keys. Explicit
+    /// pruning uses zero here to keep hashing all available rows.
     bucket_rows: usize,
 }
 
@@ -1122,28 +1124,87 @@ impl<'a> RowGroupBounds<'a> {
     }
 }
 
-/// `config` with only the units that may hold a key of every test, or `None` if all may; all
-/// are dropped if a join reaching the scan has an empty build.
-fn prune_scan(
-    config: &FileScanConfig,
-    tests: &[KeyTest],
-    empty: bool,
-    mut row_groups: Option<&mut RowGroupBounds<'_>>,
-    automatic: bool,
-) -> (Option<FileScanConfig>, ScanPruning) {
-    let mut counts = ScanPruning::default();
-    let mut buckets: HashMap<(usize, String, u32), Option<Vec<bool>>> = HashMap::new();
-    let mut verdict = |unit: &PartitionedFile| -> Verdict {
-        if empty {
-            return Verdict::Bounds;
-        }
-        for test in tests {
-            if let Some((lo, hi)) = unit_bounds(unit, test.column)
-                && !test.set.may_contain(lo, hi)
+/// Test a bounded batch so a scan that keeps most of its cost can still stop early.
+/// One bit per unit in scan order. Missing bounds never exclude a unit.
+const BOUNDS_BATCH: usize = u64::BITS as usize;
+
+fn excluded_by_bounds(units: &[&PartitionedFile], tests: &[KeyTest]) -> u64 {
+    debug_assert!(units.len() <= BOUNDS_BATCH);
+    let mut excluded = 0;
+    let mut bounds = Vec::new();
+    for test in tests {
+        bounds.clear();
+        for (i, unit) in units.iter().enumerate() {
+            let bit = 1u64 << i;
+            if excluded & bit == 0
+                && let Some((lo, hi)) = unit_bounds(unit, test.column)
             {
-                return Verdict::Bounds;
+                bounds.push((bit, lo, hi));
             }
         }
+        let Some(&(_, first_lo, first_hi)) = bounds.first() else {
+            continue;
+        };
+        // Scalar comparisons build two single-element Arrow arrays per unit.
+        // Check repeated ranges once (e.g. splits of one file), otherwise share
+        // the conversions across the batch. Don't coerce mixed statistics to
+        // the first file's type, especially decimals of different scales.
+        if bounds
+            .iter()
+            .all(|&(_, lo, hi)| lo == first_lo && hi == first_hi)
+        {
+            if !test.set.may_contain(first_lo, first_hi) {
+                for &(bit, _, _) in &bounds {
+                    excluded |= bit;
+                }
+            }
+            continue;
+        }
+        let data_type = first_lo.data_type();
+        if (data_type.is_primitive()
+            || matches!(
+                data_type,
+                DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+            ))
+            && bounds
+                .iter()
+                .all(|&(_, lo, hi)| lo.data_type() == data_type && hi.data_type() == data_type)
+            && let Ok(low) = ScalarValue::iter_to_array(bounds.iter().map(|&(_, lo, _)| lo.clone()))
+            && let Ok(high) =
+                ScalarValue::iter_to_array(bounds.iter().map(|&(_, _, hi)| hi.clone()))
+        {
+            let hits = test.set.summary().may_contain(&low, &high);
+            for (i, &(bit, _, _)) in bounds.iter().enumerate() {
+                if !hits.value(i) {
+                    excluded |= bit;
+                }
+            }
+        } else {
+            for &(bit, lo, hi) in &bounds {
+                if !test.set.may_contain(lo, hi) {
+                    excluded |= bit;
+                }
+            }
+        }
+    }
+    excluded
+}
+
+/// Bucket and optional row group checks for units not excluded by file bounds.
+/// Cache each layout only for this scan. The same column may use different specs.
+fn metadata_tests<'a>(
+    config: &'a FileScanConfig,
+    tests: &'a [KeyTest],
+    mut row_groups: Option<&'a mut RowGroupBounds<'_>>,
+) -> impl FnMut(&'a PartitionedFile) -> Verdict {
+    let mut buckets: HashMap<(usize, &str, u32), Option<Vec<bool>>> = HashMap::new();
+    let mut unavailable = None;
+    move |unit: &'a PartitionedFile| -> Verdict {
         for (index, test) in tests.iter().enumerate() {
             let Some(bucket) = unit_bucket(unit, &test.name) else {
                 continue;
@@ -1152,19 +1213,24 @@ fn prune_scan(
             let Some(number) = bucket.bucket else {
                 return Verdict::Buckets;
             };
-            // With more rows than buckets, even uniformly distributed distinct
-            // keys would typically hit most buckets. Avoid rehashing a potentially
-            // large build for each spec. Bounds above can still rule the unit out.
-            if test.bucket_rows > bucket.count as usize {
+            // Most units share a layout. Remember an unavailable result so a
+            // dense build can skip even the next layout lookup.
+            let layout = (index, bucket.function.as_str(), bucket.count);
+            if unavailable == Some(layout) {
                 continue;
             }
-            let bits = buckets
-                .entry((index, bucket.function.clone(), bucket.count))
-                .or_insert_with(|| test.set.buckets(&bucket.function, bucket.count));
-            if let Some(bits) = bits
-                && !bits.get(number as usize).copied().unwrap_or(true)
-            {
-                return Verdict::Buckets;
+            let bits = buckets.entry(layout).or_insert_with(|| {
+                if test.bucket_rows > bucket.count as usize {
+                    test.set
+                        .buckets_from_summary(&bucket.function, bucket.count)
+                } else {
+                    test.set.buckets(&bucket.function, bucket.count)
+                }
+            });
+            match bits {
+                None => unavailable = Some(layout),
+                Some(bits) if bits.get(number as usize) == Some(&false) => return Verdict::Buckets,
+                _ => {}
             }
         }
         if let Some(row_groups) = row_groups.as_deref_mut()
@@ -1175,50 +1241,121 @@ fn prune_scan(
             return Verdict::RowGroups;
         }
         Verdict::Keep
-    };
-    // Make the decision on borrowed metadata. In particular, a dense build should
-    // never copy the whole scan just to discover that it cannot remove anything.
+    }
+}
+
+/// `config` with only the units that may hold a key of every test, or `None` if all may; all
+/// are dropped if a join reaching the scan has an empty build.
+fn prune_scan(
+    config: &FileScanConfig,
+    tests: &[KeyTest],
+    empty: bool,
+    row_groups: Option<&mut RowGroupBounds<'_>>,
+    automatic: bool,
+) -> (Option<FileScanConfig>, ScanPruning) {
+    let mut counts = ScanPruning::default();
+    let mut remaining_tests = metadata_tests(config, tests, row_groups);
     let units = || config.file_groups.iter().flat_map(FileGroup::iter);
     let mut cost = 0;
+    let mut largest = None;
+    let mut largest_cost = 0;
     for unit in units() {
         counts.units += 1;
         counts.bytes += unit_bytes(unit);
-        cost += unit_cost(unit);
+        let work = unit_cost(unit);
+        cost += work;
+        if work > largest_cost {
+            largest = Some(unit);
+            largest_cost = work;
+        }
+    }
+    let unchanged = (
+        None,
+        ScanPruning {
+            units: counts.units,
+            bytes: counts.bytes,
+            kept_units: counts.units,
+            kept_bytes: counts.bytes,
+            ..ScanPruning::default()
+        },
+    );
+    // A single surviving unit can make it impossible to save half the cost.
+    // Check it before materializing any batch, regardless of its scan order.
+    if automatic
+        && !empty
+        && largest_cost > cost / 2
+        && let Some(unit) = largest
+        && tests.iter().all(|test| {
+            unit_bounds(unit, test.column).is_none_or(|(lo, hi)| test.set.may_contain(lo, hi))
+        })
+        && remaining_tests(unit) == Verdict::Keep
+    {
+        return unchanged;
+    }
+    let mut kept_cost = 0;
+    // Skip an initial run of units with no bounds and no bucket exclusion.
+    // When that alone accounts for most of the cost, allocate no buffers.
+    let mut units = units().peekable();
+    if automatic && !empty {
+        while let Some(&unit) = units.peek() {
+            if tests
+                .iter()
+                .any(|test| unit_bounds(unit, test.column).is_some())
+                || remaining_tests(unit) != Verdict::Keep
+            {
+                break;
+            }
+            kept_cost += unit_cost(unit);
+            if cost == 0 || kept_cost > cost / 2 {
+                return unchanged;
+            }
+            counts.kept_units += 1;
+            counts.kept_bytes += unit_bytes(unit);
+            units.next();
+        }
     }
     let mut keep = Vec::with_capacity(counts.units);
-    let mut kept_cost = 0;
-    for unit in units() {
-        let decision = verdict(unit);
-        keep.push(decision == Verdict::Keep);
-        match decision {
-            Verdict::Keep => {
-                counts.kept_units += 1;
-                counts.kept_bytes += unit_bytes(unit);
-                kept_cost += unit_cost(unit);
-                // Runtime filters can still skip units. Stop once even dropping
-                // every remaining unit cannot save half the estimated scan work.
-                if automatic && (cost == 0 || kept_cost > cost / 2) {
-                    return (
-                        None,
-                        ScanPruning {
-                            units: counts.units,
-                            bytes: counts.bytes,
-                            kept_units: counts.units,
-                            kept_bytes: counts.bytes,
-                            ..ScanPruning::default()
-                        },
-                    );
+    keep.resize(counts.kept_units, true);
+    let mut batch = Vec::with_capacity(BOUNDS_BATCH.min(counts.units));
+    while keep.len() < counts.units {
+        batch.clear();
+        batch.extend(units.by_ref().take(BOUNDS_BATCH));
+        let excluded = if empty {
+            u64::MAX
+        } else {
+            excluded_by_bounds(&batch, tests)
+        };
+        for (i, &unit) in batch.iter().enumerate() {
+            let decision = if excluded & (1 << i) != 0 {
+                Verdict::Bounds
+            } else {
+                remaining_tests(unit)
+            };
+            keep.push(decision == Verdict::Keep);
+            match decision {
+                Verdict::Keep => {
+                    counts.kept_units += 1;
+                    counts.kept_bytes += unit_bytes(unit);
+                    kept_cost += unit_cost(unit);
+                    if automatic && (cost == 0 || kept_cost > cost / 2) {
+                        return unchanged;
+                    }
                 }
+                Verdict::Bounds => counts.by_bounds += 1,
+                Verdict::Buckets => counts.by_buckets += 1,
+                Verdict::RowGroups => counts.by_row_groups += 1,
             }
-            Verdict::Bounds => counts.by_bounds += 1,
-            Verdict::Buckets => counts.by_buckets += 1,
-            Verdict::RowGroups => counts.by_row_groups += 1,
         }
     }
     if counts.kept_units == counts.units {
         return (None, counts);
     }
-    let bytes_before = scan_bytes_of(config);
+    // Only surviving units carry the cost before pruning.
+    let bytes_before = if counts.kept_units == 0 {
+        0
+    } else {
+        scan_bytes_of(config)
+    };
     let mut keep = keep.into_iter();
     let groups: Vec<Vec<PartitionedFile>> = config
         .file_groups
@@ -1864,14 +2001,17 @@ impl DistributedJobRunner {
             .flat_map(|c| c.scans.iter().map(|scan| scan.node))
             .collect();
         let mut scan_configs: HashMap<usize, FileScanConfig> = HashMap::new();
-        plan.apply(|node| {
-            if reached.contains(&node_id(node))
-                && let Some((config, _)) = parquet_scan(node)
-            {
-                scan_configs.insert(node_id(node), config.clone());
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        // Only speculative builds need a pre-build pass over scan configurations.
+        if !reached.is_empty() {
+            plan.apply(|node| {
+                if reached.contains(&node_id(node))
+                    && let Some((config, _)) = parquet_scan(node)
+                {
+                    scan_configs.insert(node_id(node), config.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
         let metadata = ctx.runtime_env().cache_manager.get_file_metadata_cache();
         let row_group_tests = options.join_pruning_row_groups;
         let rules_out = |candidate: &Candidate, sets: &[Option<Arc<KeySet>>]| -> bool {
