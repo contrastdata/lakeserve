@@ -183,7 +183,7 @@ pub(crate) fn owned_ranges(
 /// `owner` did too: an owner that read the range keeps it, and asking another worker for what it
 /// lacks of it would only delay its own fetch. What is left is a range that changed owners, as
 /// when a worker joins, which the workers that read it before still hold.
-pub(super) fn holder(
+fn holder(
     workers: &[WorkerInfo],
     locality: &ReadLocality,
     location: &str,
@@ -191,11 +191,17 @@ pub(super) fn holder(
     columns: &[Arc<str>],
     owner: usize,
 ) -> Option<usize> {
-    let readers = locality.readers([(location, range, columns)]);
-    let held = readers
-        .first()?
-        .iter()
-        .fold(u64::MAX, |held, read| held & read);
+    let held = locality.holders([(location, range, columns)]);
+    previous_holder(workers, location, range, owner, *held.first()?)
+}
+
+pub(super) fn previous_holder(
+    workers: &[WorkerInfo],
+    location: &str,
+    range: u64,
+    owner: usize,
+    held: u64,
+) -> Option<usize> {
     if held & worker_bit(&workers[owner].id) != 0 || held == 0 {
         return None;
     }

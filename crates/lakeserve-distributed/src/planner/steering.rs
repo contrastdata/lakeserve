@@ -1,7 +1,7 @@
 //! Which scans of a leaf stage are steered as they run (see [`crate::steer`]), and the pieces
 //! each task's plan holds of them, the coordinator the rest.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::common::Result;
@@ -13,7 +13,7 @@ use super::StagePlanner;
 use super::placement::Assignment;
 use super::qualify::PartitionedScan;
 use super::split::{
-    Split, divide_splits, holder, owned_range, peer_readable, range_read, serve_peers,
+    Split, divide_splits, owned_range, peer_readable, previous_holder, range_read, serve_peers,
 };
 use super::write::writer_partitions;
 use crate::parts::free_scans;
@@ -112,7 +112,7 @@ impl StagePlanner<'_> {
                 && peer_readable(store);
             // The range each piece reads, for the locality of the workers it goes to, and its
             // owner, for them to read it from.
-            let mut reads = HashMap::new();
+            let mut reads = Vec::new();
             let mut planned = vec![];
             let mut tasks = vec![];
             for (index, (divided, streams)) in pieces.into_iter().enumerate() {
@@ -143,23 +143,7 @@ impl StagePlanner<'_> {
                     let owned = owners
                         .then(|| owned_range(self.workers, store, split))
                         .flatten();
-                    let previous = owned.as_ref().and_then(|(owner, range)| {
-                        holder(
-                            self.workers,
-                            self.query.cluster.locality(),
-                            &range.location,
-                            range.placement,
-                            &split.columns,
-                            *owner,
-                        )
-                        .map(|index| self.workers[index].id.clone())
-                    });
-                    let range = PieceRange {
-                        read: range_read(split),
-                        owned: owned.map(|(_, range)| range),
-                        previous,
-                    };
-                    reads.insert(PieceKey::of(&split.file), range);
+                    reads.push((PieceKey::of(&split.file), range_read(split), owned));
                 }
                 let tail = tail.into_iter().map(|split| split.file).collect();
                 planned.push(PlannedTask {
@@ -172,12 +156,44 @@ impl StagePlanner<'_> {
                 steering.marks[index].insert(scan.node, tag);
                 tasks.push((index, task));
             }
-            let (cold_us, cold_slowdown) = crate::steer::model::cold_costs(
+            let store_costs = (
                 self.options.dynamic_scans_cold_us as f64,
                 self.options.dynamic_scans_cold_percent as f64 / 100.0,
-                owners,
             );
+            let (cold_us, cold_slowdown) =
+                crate::steer::model::cold_costs(store_costs.0, store_costs.1, owners);
+            let locality = self.query.cluster.locality();
+            let holders =
+                locality.holders(reads.iter().map(|(_, read, _)| {
+                    (read.location.as_str(), read.range, read.columns.as_ref())
+                }));
+            let reads = reads
+                .into_iter()
+                .zip(holders)
+                .map(|((key, read, owned), holders)| {
+                    let previous = owned.as_ref().and_then(|(owner, range)| {
+                        previous_holder(
+                            self.workers,
+                            &range.location,
+                            range.placement,
+                            *owner,
+                            holders,
+                        )
+                        .map(|index| self.workers[index].id.clone())
+                    });
+                    (
+                        key,
+                        PieceRange {
+                            read,
+                            owned: owned.map(|(_, range)| range),
+                            previous,
+                            holders,
+                        },
+                    )
+                })
+                .collect();
             let priors = Priors {
+                store_costs,
                 rate: self.options.dynamic_scans_prior_rate as f64,
                 cold_us,
                 cold_slowdown,

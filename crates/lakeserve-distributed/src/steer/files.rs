@@ -35,6 +35,11 @@ impl PieceKey {
         }
     }
 
+    pub(crate) fn fingerprint(&self) -> u64 {
+        let path = twox_hash::XxHash3_64::oneshot(self.location.as_bytes());
+        path ^ self.start.rotate_left(29) ^ self.end
+    }
+
     pub(crate) fn released(self) -> ReleasedRange {
         ReleasedRange {
             location: self.location,

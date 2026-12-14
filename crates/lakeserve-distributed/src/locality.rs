@@ -85,7 +85,6 @@ impl ReadLocality {
 
     /// The workers that hold each of `reads`, as [`worker_bit`]s: those that read every one of its
     /// columns, or every column of its range.
-    #[cfg(test)]
     pub(crate) fn holders<'a>(
         &self,
         reads: impl IntoIterator<Item = (&'a str, u64, &'a [Arc<str>])>,
