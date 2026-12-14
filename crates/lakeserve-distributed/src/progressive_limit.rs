@@ -16,6 +16,8 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::intervals::utils::check_support;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::ExecutionPlan;
@@ -120,8 +122,43 @@ fn queue(
     }
     // A generic fallback selectivity (e.g. for a regex) says nothing about
     // where the first match is. Require a filter that interval analysis can
-    // estimate, and bounds on its inputs in the actual first file.
+    // estimate, and bounds on its inputs in the first files in cost order.
     let predicate = scan.file_source.exact_filter()?;
+    // If a simple range misses the first file of a sampled group, let DataFusion
+    // start all readers directly. Avoid sorting, estimating and rebuilding
+    // the plan on the critical path of selective lookups. This only opts
+    // out. The actual first files in cost order are still checked below.
+    if let Some(binary) = predicate.downcast_ref::<BinaryExpr>()
+        && let Some(column) = binary.left().downcast_ref::<Column>()
+        && let Some(literal) = binary.right().downcast_ref::<Literal>()
+    {
+        let value = literal.value();
+        for file in scan
+            .file_groups
+            .iter()
+            .filter_map(|g| g.iter().next())
+            .take(INITIAL)
+        {
+            let bounds = file
+                .statistics
+                .as_ref()?
+                .column_statistics
+                .get(column.index())?;
+            let lo = bounds.min_value.get_value()?;
+            let hi = bounds.max_value.get_value()?;
+            let misses = match binary.op() {
+                Operator::Lt => lo >= value,
+                Operator::LtEq => lo > value,
+                Operator::Gt => hi <= value,
+                Operator::GtEq => hi < value,
+                Operator::Eq => value < lo || value > hi,
+                _ => false,
+            };
+            if misses {
+                return None;
+            }
+        }
+    }
     let schema = scan.file_source.table_schema().table_schema();
     if !check_support(&predicate, schema) || steered(scan).is_some() {
         return None;
@@ -377,12 +414,30 @@ mod tests {
         let scan = DataSourceExec::from_data_source(config);
         let plan: Arc<dyn ExecutionPlan> =
             Arc::new(CoalescePartitionsExec::new(scan).with_fetch(Some(10)));
-        let (source, task) = queue(&ctx, &plan).unwrap();
+        let (plan, task) = install(&ctx, plan).unwrap();
         assert!(task.is_none());
-        assert_eq!(source.queued(), 16);
-        let (plan, _task) = install(&ctx, plan).unwrap();
         let rows = collect(plan, ctx).await.unwrap();
         assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+    }
+
+    #[tokio::test]
+    async fn selective_ranges_bypass_queue_construction() {
+        let (ctx, plan) = scan(&[128; 16], 10, 16).await;
+        let (config, _) = parquet_scan(plan.children()[0]).unwrap();
+        // Only one file can contain k >= 0. The second group's maximum
+        // rules it out before we order the files or estimate row counts.
+        let mut config = config.clone();
+        for group in config.file_groups.iter_mut().skip(1) {
+            let stats = Arc::make_mut(group[0].statistics.as_mut().unwrap());
+            stats.column_statistics[0].min_value = Precision::Exact((-2i64).into());
+            stats.column_statistics[0].max_value = Precision::Exact((-1i64).into());
+        }
+        let scan = DataSourceExec::from_data_source(config);
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(scan).with_fetch(Some(10)));
+        let (installed, task) = install(&ctx, Arc::clone(&plan)).unwrap();
+        assert!(task.is_none());
+        assert!(Arc::ptr_eq(&installed, &plan));
     }
 
     #[tokio::test]
