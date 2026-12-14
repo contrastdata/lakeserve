@@ -215,8 +215,17 @@ async fn compare(
     assert_eq!(plan.schema(), original.schema());
     assert_eq!(
         sorted(original, cfg.clone()).await?,
-        sorted(plan, cfg).await?
+        sorted(Arc::clone(&plan), cfg).await?
     );
+    let metrics = plan.metrics().unwrap_or_default();
+    for name in ["output_rows", "output_batches", "output_bytes"] {
+        assert!(
+            metrics
+                .iter()
+                .any(|metric| metric.value().name() == name && metric.value().as_usize() > 0),
+            "{name} missing from {metrics:?}"
+        );
+    }
     Ok(())
 }
 

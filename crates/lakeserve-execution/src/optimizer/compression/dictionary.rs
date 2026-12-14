@@ -17,7 +17,9 @@ use datafusion::logical_expr::GroupSelection;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
 use datafusion::physical_plan::aggregates::order::GroupClustering;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::StreamExt;
@@ -296,8 +298,7 @@ impl ExecutionPlan for DictionaryExec {
                     }
                 };
             }
-            metrics.record_output(batch.num_rows());
-            Ok(RecordBatch::try_new(Arc::clone(&schema), arrays)?)
+            Ok(RecordBatch::try_new(Arc::clone(&schema), arrays)?.record_output(&metrics))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
