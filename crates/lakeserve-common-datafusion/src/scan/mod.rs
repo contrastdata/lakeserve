@@ -363,8 +363,8 @@ pub struct ParquetPlanning<'a> {
     pub field_id_schema: Option<SchemaRef>,
     pub index_hints: IndexHints,
     /// Whether the scan answers a filtered limit, whose streams stop once they find its rows:
-    /// planning reads the footers of a first wave of files only, and of the rest only if Bloom
-    /// probing rules out enough of the wave to pay for reading them all.
+    /// planning reads the footers of a first wave of files only, and of the rest only if
+    /// the wave has Bloom filters the scan can use.
     pub limited: bool,
 }
 
@@ -738,7 +738,7 @@ impl FilePlanner {
         let first = Arc::new(files[..wave].to_vec());
         let mut plans = self.plan_files(&first, concurrency).await?;
         let rest = Arc::new(files[wave..].to_vec());
-        if self.bloom_pruning.is_some() && (self.probing.any_filtered() || self.probing.pays()) {
+        if self.probing.any_filtered() {
             plans.extend(self.plan_files(&rest, concurrency).await?);
         } else {
             plans.extend(rest.iter().map(|_| FilePlan::Unplanned));
@@ -827,10 +827,8 @@ impl FilePlanner {
                 .probe(&self.store, file, &metadata, &self.probing)
                 .await
             else {
-                self.probing.rule_out();
                 return Ok(FilePlan::RuledOut);
             };
-            self.probing.keep();
             probed = Some(reads);
         }
         let size = file.object_meta.size;

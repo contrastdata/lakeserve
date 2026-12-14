@@ -101,6 +101,16 @@ impl ObjectStore for ControlledStore {
         result
     }
 
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.gates[location].notified().await;
+        self.inner.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
@@ -223,6 +233,82 @@ async fn planning_drops_files_whose_bloom_filters_rule_out_the_predicate() -> Re
     assert!(index.has_offset_indexes());
     assert!(index.has_column_indexes());
     assert!(!planned.reads.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_probe_reads_the_file_once_and_keeps_it_on_error() -> Result<()> {
+    let data = file_with_bloom_filter(0..400_000)?;
+    let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
+    let path = Path::from("two-groups.parquet");
+    let controlled = Arc::new(
+        ControlledStore::with_files(std::slice::from_ref(&path), PutPayload::from(data)).await?,
+    );
+    let file = PartitionedFile::from(controlled.inner.head(&path).await?);
+    let store = controlled.clone() as Arc<dyn ObjectStore>;
+    let pruning = id_equals(345_678)?;
+    let probing = Probing::new(true);
+    // Release only one request. Both groups' headers and blocks must arrive together.
+    controlled.gates[&path].notify_one();
+    let read = pruning.probe(&store, &file, &metadata, &probing);
+    futures::pin_mut!(read);
+    let Poll::Ready(Some(reads)) = futures::poll!(&mut read) else {
+        return datafusion_common::internal_err!("expected a single batch and a retained file");
+    };
+    assert_eq!(controlled.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.len(), 4);
+    for (range, bytes) in reads {
+        assert_eq!(bytes, controlled.inner.get_range(&path, range).await?);
+    }
+    controlled.inner.delete(&path).await?;
+    controlled.gates[&path].notify_one();
+    assert_eq!(
+        pruning.probe(&store, &file, &metadata, &probing).await,
+        Some(vec![])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn small_filters_do_not_dilute_selective_local_probes() -> Result<()> {
+    let small = file_with_bloom_filter(0..1_000)?;
+    let absent = file_with_bloom_filter(1_000_000..1_200_000)?;
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&absent)?;
+    let filter = Sbbf::read_from_column_chunk(metadata.row_group(0).column(0), &absent)?
+        .expect("a Bloom filter");
+    let wanted = (0..1_000_i64).find(|v| !filter.check(v)).expect("a miss");
+    let pruning = id_equals(wanted)?;
+    let store = Arc::new(InMemory::new());
+    let mut files = same_files(&store, &small, MAX_PLANNED_FILES).await?;
+    // By the time the last small file is kept, only one file has been ruled out.
+    // It is also the only file that cost planning any Bloom reads.
+    for path in ["first.parquet", "last.parquet"] {
+        let path = Path::from(path);
+        store.put(&path, PutPayload::from(absent.clone())).await?;
+        files.push(PartitionedFile::from(store.head(&path).await?));
+    }
+    files.swap(0, MAX_PLANNED_FILES);
+    let store = store as Arc<dyn ObjectStore>;
+    let cache = CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+    let groups = plan_parquet_files(
+        vec![FileGroup::new(files)],
+        &store,
+        &cache,
+        None,
+        ConfigNonZeroUsize::try_new(1)?,
+        ParquetPlanning {
+            bloom_pruning: Some(&pruning),
+            local_files: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(groups[0].len(), MAX_PLANNED_FILES);
+    assert!(
+        groups[0]
+            .iter()
+            .all(|file| file.extensions.contains::<PlannedReads>())
+    );
     Ok(())
 }
 

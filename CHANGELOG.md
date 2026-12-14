@@ -217,6 +217,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- For Iceberg lookups on local files, planning reads a Parquet file's Bloom filter headers
+  and blocks in one batch. It weighs the ranges read to rule files out against those read
+  for files it keeps. Small or missing filters no longer count against useful reads on other
+  files. Remote files keep their existing prefetch behaviour.
+
 - Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
   `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its
   equalities match it. A comparison keeps the share of the matched pairs that Trino's
