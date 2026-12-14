@@ -457,6 +457,8 @@ config_namespace! {
         /// that side once, as a semi join, and the filtering side of a semi or anti join loses
         /// its duplicate keys in each partition before it is shuffled or broadcast.
         pub duplicate_insensitive_joins: bool, default = true
+        /// Whether repeated string labels can travel through joins and grouping as integer IDs.
+        pub dictionary_encoding: bool, default = true
         /// The most rows of a top-N, or of a page of one past an offset, for which the Parquet
         /// scans under it, through filters, projections, hash joins and exchanges, read only the
         /// columns that the plan reads, and the other columns of the rows it returns after it,

@@ -1,0 +1,364 @@
+use datafusion::arrow::array::{
+    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+};
+use datafusion::arrow::compute::{
+    SortColumn, concat_batches, lexsort_to_indices, take_record_batch,
+};
+use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::common::{JoinType, NullEquality};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::execution::TaskContext;
+use datafusion::functions_aggregate::count::count_udaf;
+use datafusion::functions_aggregate::sum::sum_udaf;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+use datafusion::physical_expr::expressions::{binary, col, lit};
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::{Partitioning, collect, displayable};
+use lakeserve_common_datafusion::session::topology::{ProcessResources, Role};
+
+use super::*;
+use crate::options::default_session_options;
+
+fn site() -> Site {
+    Site {
+        role: Role::Local,
+        process: ProcessResources::with_cores(3),
+        processes: 1,
+        concurrent: 1,
+    }
+}
+
+fn config() -> SessionConfig {
+    SessionConfig::from(default_session_options())
+        .with_target_partitions(3)
+        .with_batch_size(128)
+}
+
+// Each build partition sees the labels in a different order. Include real NULLs,
+// missing dimension rows, duplicate labels and keys longer than an inline view.
+fn joined(partitioned: bool, probes: usize) -> Result<Plan> {
+    let labels = [
+        Some(""),
+        None,
+        Some("é\0♫"),
+        Some("the same prefix, a"),
+        Some("the same prefix, b"),
+    ];
+    let build = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int32, false),
+        Field::new("a", DataType::Utf8View, true),
+        Field::new("b", DataType::Utf8, true),
+        Field::new("c", DataType::LargeUtf8, true),
+    ]));
+    let probe = Arc::new(Schema::new(vec![
+        Field::new("fk", DataType::Int32, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let mut dimensions = vec![];
+    let mut facts = vec![];
+    for p in 0..3 {
+        let column = |stride: usize| {
+            (0..32)
+                .map(|i| labels[(i / stride + p) % labels.len()])
+                .collect::<Vec<_>>()
+        };
+        dimensions.push(vec![RecordBatch::try_new(
+            Arc::clone(&build),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    (0..32).map(|i| (p * 32 + i) as i32),
+                )),
+                Arc::new(StringViewArray::from(column(1))),
+                Arc::new(StringArray::from(column(3))),
+                Arc::new(LargeStringArray::from(column(5))),
+            ],
+        )?]);
+        facts.push(vec![RecordBatch::try_new(
+            Arc::clone(&probe),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    (0..probes).map(|i| ((i + p) % 101) as i32),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    (0..probes).map(|i| (i * p) as i64 - 7),
+                )),
+            ],
+        )?]);
+    }
+    let mut left: Plan = MemorySourceConfig::try_new_exec(&dimensions, build, None)?;
+    let mut right: Plan = MemorySourceConfig::try_new_exec(&facts, probe, None)?;
+    let l = col("key", &left.schema())?;
+    let r = col("fk", &right.schema())?;
+    let mode = if partitioned {
+        left = Arc::new(RepartitionExec::try_new(
+            left,
+            Partitioning::Hash(vec![l.clone()], 3),
+        )?);
+        right = Arc::new(RepartitionExec::try_new(
+            right,
+            Partitioning::Hash(vec![r.clone()], 3),
+        )?);
+        PartitionMode::Partitioned
+    } else {
+        left = Arc::new(CoalescePartitionsExec::new(left));
+        PartitionMode::CollectLeft
+    };
+    Ok(Arc::new(
+        HashJoinExecBuilder::new(left, right, vec![(l, r)], JoinType::Right)
+            .with_partition_mode(mode)
+            .with_projection(Some(vec![5, 2, 1, 3]))
+            .with_null_equality(NullEquality::NullEqualsNothing)
+            .build()?,
+    ))
+}
+
+fn grouped(
+    input: Plan,
+    names: &[&str],
+    masks: Vec<Vec<bool>>,
+    count: Option<&str>,
+) -> Result<Plan> {
+    let schema = input.schema();
+    let mut keys = vec![];
+    let mut nulls = vec![];
+    for &name in names {
+        let key = col(name, &schema)?;
+        nulls.push((
+            lit(ScalarValue::try_from(&key.data_type(&schema)?)?),
+            name.to_owned(),
+        ));
+        keys.push((key, name.to_owned()));
+    }
+    let groups = if masks.is_empty() {
+        PhysicalGroupBy::new_single(keys)
+    } else {
+        PhysicalGroupBy::new(keys, nulls, masks, true)
+    };
+    let (function, arg) = match count {
+        Some(arg) => (count_udaf(), arg),
+        None => (sum_udaf(), "value"),
+    };
+    let aggs = vec![Arc::new(
+        AggregateExprBuilder::new(function, vec![col(arg, &schema)?])
+            .schema(Arc::clone(&schema))
+            .alias("s")
+            .build()?,
+    )];
+    let partial = AggregateExec::try_new(
+        AggregateMode::Partial,
+        groups.clone(),
+        aggs.clone(),
+        vec![None],
+        input,
+        Arc::clone(&schema),
+    )?;
+    let (mode, input): (_, Plan) = if groups.has_grouping_set() {
+        let hash = Partitioning::Hash(groups.output_exprs(), 3);
+        (
+            AggregateMode::FinalPartitioned,
+            Arc::new(RepartitionExec::try_new(Arc::new(partial), hash)?),
+        )
+    } else {
+        (
+            AggregateMode::Final,
+            Arc::new(CoalescePartitionsExec::new(Arc::new(partial))),
+        )
+    };
+    Ok(Arc::new(AggregateExec::try_new(
+        mode,
+        groups.as_final(),
+        aggs,
+        vec![None],
+        input,
+        schema,
+    )?))
+}
+
+async fn sorted(plan: Plan, cfg: SessionConfig) -> Result<RecordBatch> {
+    check_plan_tree_sanity(&plan, &cfg.options().optimizer)?;
+    let schema = plan.schema();
+    let batches = collect(
+        plan,
+        Arc::new(TaskContext::default().with_session_config(cfg)),
+    )
+    .await?;
+    let batch = concat_batches(&schema, &batches)?;
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|c| SortColumn {
+            values: Arc::clone(c),
+            options: None,
+        })
+        .collect::<Vec<_>>();
+    let order = lexsort_to_indices(&columns, None)?;
+    Ok(take_record_batch(&batch, &order)?)
+}
+
+async fn compare(
+    make: impl Fn() -> Result<Plan>,
+    cfg: SessionConfig,
+    expected: &str,
+) -> Result<()> {
+    let original = make()?;
+    let plan = compress(make()?, &cfg, &site())?;
+    let text = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(text.contains(expected), "{text}");
+    assert_eq!(text.matches("DictionaryDecodeExec").count(), 1, "{text}");
+    assert_eq!(plan.name(), "DictionaryDecodeExec", "{text}");
+    assert_eq!(plan.schema(), original.schema());
+    assert_eq!(
+        sorted(original, cfg.clone()).await?,
+        sorted(plan, cfg).await?
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn multiple_key_types_across_partitions_and_outer_join() -> Result<()> {
+    for partitioned in [false, true] {
+        compare(
+            || grouped(joined(partitioned, 1024)?, &["a", "b", "c"], vec![], None),
+            config(),
+            "DictionaryEncodeExec: [a, b, c]",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rollup_and_repeated_sets_preserve_nulls_and_grouping_ids() -> Result<()> {
+    for cascade in [false, true] {
+        for masks in [
+            vec![vec![false, false], vec![false, true], vec![true, true]],
+            vec![
+                vec![true, false],
+                vec![false, true],
+                vec![true, false],
+                vec![true, true],
+            ],
+        ] {
+            compare(
+                || grouped(joined(true, 1024)?, &["b", "a"], masks.clone(), None),
+                config().set_bool("datafusion.execution.enable_grouping_set_cascade", cascade),
+                "DictionaryEncodeExec: [a, b]",
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aliases_share_one_code_and_value_uses_veto_only_the_column_they_read() -> Result<()> {
+    compare(
+        || {
+            let input = joined(false, 1024)?;
+            let s = input.schema();
+            let filter =
+                FilterExec::try_new(binary(col("b", &s)?, Operator::NotEq, lit(""), &s)?, input)?
+                    .with_projection(Some(vec![2, 3, 1]))?;
+            let input = Arc::new(ProjectionExec::try_new(
+                ["a", "c", "b", "a"]
+                    .into_iter()
+                    .zip(["x", "y", "z", "again"])
+                    .map(|(from, to)| Ok((col(from, &filter.schema())?, to.to_owned())))
+                    .collect::<Result<Vec<_>>>()?,
+                Arc::new(filter),
+            )?);
+            grouped(input, &["x", "again", "y", "z"], vec![], Some("y"))
+        },
+        config(),
+        "DictionaryEncodeExec: [a]",
+    )
+    .await
+}
+
+#[test]
+fn costs_memory_retry_and_value_uses_leave_the_plan_alone() -> Result<()> {
+    let plain = |plan: Plan, config: SessionConfig, site: Site| -> Result<()> {
+        assert!(Arc::ptr_eq(
+            &plan,
+            &compress(Arc::clone(&plan), &config, &site)?
+        ));
+        Ok(())
+    };
+    let group = |n| grouped(joined(false, n)?, &["a", "b"], vec![], None);
+    plain(group(128)?, config(), site())?;
+    plain(
+        grouped(joined(false, 1024)?, &["b"], vec![], Some("b"))?,
+        config(),
+        site(),
+    )?;
+    let mut small = site();
+    small.process.query_memory = Some(2048);
+    plain(group(1024)?, config(), small)?;
+    let mut retry = config();
+    QueryPolicy {
+        memory_retry: true,
+        ..Default::default()
+    }
+    .install(&mut retry);
+    plain(group(1024)?, retry, site())?;
+    plain(
+        group(1024)?,
+        config().set_bool("lakeserve.optimizer.dictionary_encoding", false),
+        site(),
+    )
+}
+
+#[tokio::test]
+async fn a_stage_restores_values_before_the_exchange_and_never_changes_its_output_hash()
+-> Result<()> {
+    let make = || {
+        grouped(
+            joined(true, 1024)?,
+            &["a", "c"],
+            vec![vec![false, false], vec![false, true]],
+            None,
+        )
+    };
+    let cfg = config();
+    let expected = sorted(make()?, cfg.clone()).await?;
+    for role in Role::ALL {
+        let plan = compress(make()?, &cfg, &Site { role, ..site() })?;
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(text.contains("DictionaryEncodeExec"), "{text}");
+        match role {
+            Role::WorkerStage | Role::CoordinatorRemainder => {
+                assert_eq!(plan.name(), "AggregateExec", "{text}");
+                assert!(
+                    text.find("RepartitionExec") < text.find("DictionaryDecodeExec"),
+                    "{text}"
+                );
+            }
+            Role::Local | Role::WorkerWhole => {
+                assert_eq!(plan.name(), "DictionaryDecodeExec", "{text}")
+            }
+        }
+        assert_eq!(expected, sorted(plan, cfg.clone()).await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hashing_a_label_on_the_way_to_the_group_needs_its_string_value() -> Result<()> {
+    compare(
+        || {
+            let input = joined(false, 1024)?;
+            let key = col("a", &input.schema())?;
+            let exchange = RepartitionExec::try_new(input, Partitioning::Hash(vec![key], 3))?;
+            grouped(Arc::new(exchange), &["a", "b"], vec![], None)
+        },
+        config(),
+        "DictionaryEncodeExec: [b]",
+    )
+    .await
+}

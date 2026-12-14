@@ -63,6 +63,7 @@ pub(crate) enum Step {
     AttachFilterBuilds,
     StealJoins,
     ReuseStage,
+    CompressColumns,
     SpillingJoins,
     RestoreOrderings,
 }
@@ -81,7 +82,9 @@ impl Step {
     ///   sides;
     /// - a stage is reused before its joins spill; orderings are restored last, right after the
     ///   joins that may spill, as a join that spills does not keep its order.
-    pub(crate) const ORDER: [Step; 12] = [
+    /// - compression changes only local representations, after reuse and before
+    ///   deciding which joins spill.
+    pub(crate) const ORDER: [Step; 13] = [
         Step::BindSharedBuilds,
         Step::AttachFileTables,
         Step::LargeScansApart,
@@ -92,6 +95,7 @@ impl Step {
         Step::AttachFilterBuilds,
         Step::StealJoins,
         Step::ReuseStage,
+        Step::CompressColumns,
         Step::SpillingJoins,
         Step::RestoreOrderings,
     ];
@@ -108,6 +112,7 @@ impl Step {
             Step::AttachFilterBuilds => "attach_filter_builds",
             Step::StealJoins => "steal_joins",
             Step::ReuseStage => "reuse_stage",
+            Step::CompressColumns => "compress_columns",
             Step::SpillingJoins => "spilling_joins",
             Step::RestoreOrderings => "restore_orderings",
         }
@@ -161,7 +166,7 @@ impl Step {
                 No("its partitions are not hashed by an exchange")
             }
             (
-                Step::SpillingJoins | Step::RestoreOrderings,
+                Step::CompressColumns | Step::SpillingJoins | Step::RestoreOrderings,
                 Local | WorkerWhole | WorkerStage | CoordinatorRemainder,
             ) => Yes,
         }
@@ -333,6 +338,9 @@ async fn run(
                 false => Ok(plan),
             }
         }
+        Step::CompressColumns => {
+            lakeserve_execution::optimizer::compression::compress(plan, env.config, &env.site)
+        }
         Step::SpillingJoins => spilling_joins(
             plan,
             ordered_join_budget(
@@ -357,6 +365,7 @@ mod tests {
                 "ranked_distinct",
                 "scans_in_parts",
                 "overlap_remote_reads",
+                "compress_columns",
                 "spilling_joins",
                 "restore_orderings"
             ]
@@ -370,6 +379,7 @@ mod tests {
             "attach_filter_builds",
             "steal_joins",
             "reuse_stage",
+            "compress_columns",
             "spilling_joins",
             "restore_orderings",
         ];
@@ -380,6 +390,7 @@ mod tests {
             [
                 "large_scans_apart",
                 "scans_in_parts",
+                "compress_columns",
                 "spilling_joins",
                 "restore_orderings"
             ]
