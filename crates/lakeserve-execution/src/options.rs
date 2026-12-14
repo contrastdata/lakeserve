@@ -300,6 +300,9 @@ config_namespace! {
         /// drops the files and row groups of the scans each join's filter reaches whose key bounds
         /// or buckets hold none of the build's keys before its other scans are placed.
         pub join_pruning: bool, default = false
+        /// When join_pruning is off, use the keys of builds already kept by build_once or
+        /// adaptive_join_distribution to skip substantial probe work before worker placement.
+        pub prune_evaluated_builds: bool, default = true
         /// On a coordinator with workers, whether a partitioned hash join whose probe side is
         /// exchanged for at least `adaptive_join_min_probe_bytes` evaluates its build side first,
         /// as join pruning does, and collects it in place of exchanging both sides when its rows

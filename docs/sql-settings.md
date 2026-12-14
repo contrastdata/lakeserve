@@ -95,11 +95,19 @@ partitioned inner join when that is cheaper and the build fits a per-worker budg
 
 ## Joins: pruning
 
-Join pruning runs the small build sides of collected hash joins first. It then skips files and
-row groups whose key bounds or buckets hold none of the build's keys. It is off by default.
+By default a cluster can skip probe files before assigning work to workers when
+`build_once` or `adaptive_join_distribution` already computed and kept the build rows.
+For scans of at least two units and 8 MiB, the coordinator checks the keys against
+bounds and buckets in the plan. Unknown bounds cannot exclude a file. To limit hashing,
+it skips hashing the build for a bucket layout with fewer buckets than build rows.
+It changes the scan only when it can skip at least half the estimated work, using each
+unit's scan cost or its byte size. To compare with the same build decisions and runtime
+filters alone, set `lakeserve.distributed.prune_evaluated_builds=false`.
 
-It helps when a filter selects few keys and the large table keeps those keys together. It can add
-latency when most files must still be read. To try it, compare a query with it off and on:
+The broader `join_pruning` option takes precedence. It also runs small builds specifically
+to prune, can use cached row group statistics and drops even a single excluded file.
+This can help when the large table groups the selected keys together, but waiting for a
+build can add latency when most files still have to be read. To try it:
 
 ```sql
 SET lakeserve.distributed.join_pruning=true;
@@ -122,6 +130,7 @@ With join pruning off, `build_once` and `adaptive_join_distribution` still use
 
 | Property | Default | Applies to | Meaning | Status |
 |---|---|---|---|---|
+| `lakeserve.distributed.prune_evaluated_builds` | `true` | Cluster | When `join_pruning` is off, prune scans from builds already kept for sharing or adaptive join distribution. | Experimental |
 | `lakeserve.distributed.join_pruning` | `false` | Both | Whether queries run the small build sides of their collected hash joins first and prune the scans their filters reach. `EXPLAIN ANALYZE` shows the builds run and scan units kept under "Join pruning". | Experimental |
 | `lakeserve.distributed.join_pruning_partitioned` | `false` | Both | With `join_pruning`, whether partitioned inner and right semi hash joins are pruned too, collecting their build instead of partitioning it. | Experimental |
 | `lakeserve.distributed.join_pruning_writes` | `false` | Both | With `join_pruning`, whether joins in statements that write rows (such as `INSERT ... SELECT`) are pruned too. | Experimental |

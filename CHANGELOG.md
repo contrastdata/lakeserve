@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a cluster, the coordinator can skip probe files before worker placement using join
+  keys it already computed for build sharing or adaptive join distribution. Set
+  `lakeserve.distributed.prune_evaluated_builds=false` to disable this. Evaluating builds
+  solely for pruning still requires `lakeserve.distributed.join_pruning=true`.
 - `glue` catalogs hold table state as `iceberg_rest` and `iceberg_local` catalogs do, with the same
   code: state past `table_revalidate_secs` is used at once while one background request revalidates
   it, instead of every query waiting for Glue, and `table_max_staleness_secs`, `table_max_entries`

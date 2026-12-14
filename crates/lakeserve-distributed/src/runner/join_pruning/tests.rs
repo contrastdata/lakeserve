@@ -22,7 +22,12 @@ use crate::runner::{Background, BackgroundOptions};
 
 /// The pruning joins of `plan`, estimated by each operator's own statistics.
 fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Candidate>> {
-    super::select(plan, selection, &Estimates::unregistered())
+    super::select(
+        plan,
+        selection,
+        &Estimates::unregistered(),
+        &node_uses(plan)?,
+    )
 }
 
 /// The selection of every join, chains as given.
@@ -432,6 +437,7 @@ fn test_of(set: KeySet) -> Vec<KeyTest> {
         column: 0,
         name: "k".to_string(),
         set: Arc::new(set),
+        bucket_rows: 0,
     }]
 }
 
@@ -449,6 +455,7 @@ fn units_without_a_key_in_their_bounds_are_dropped_and_groups_kept() {
         &test_of(int_set(&[Some(150), Some(250)])),
         false,
         None,
+        false,
     );
     let pruned = pruned.unwrap();
     // `a` holds no key; `d` has no bounds and is kept. Survivors spread over both groups.
@@ -470,10 +477,11 @@ fn units_without_a_key_in_their_bounds_are_dropped_and_groups_kept() {
         &test_of(int_set(&[Some(50), Some(150), Some(250)])),
         false,
         None,
+        false,
     );
     assert!(unchanged.is_none());
     // An empty build drops every unit, and the groups stay.
-    let (none, counts) = prune_scan(&config, &[], true, None);
+    let (none, counts) = prune_scan(&config, &[], true, None, false);
     assert_eq!(none.unwrap().file_groups.len(), 2);
     assert_eq!(counts.kept_units, 0);
 }
@@ -487,7 +495,7 @@ fn units_whose_bucket_holds_no_key_are_dropped() {
         .chain([bucketed("null", None)])
         .collect();
     let config = scan_config(vec![files]);
-    let (pruned, counts) = prune_scan(&config, &test_of(int_set(&keys)), false, None);
+    let (pruned, counts) = prune_scan(&config, &test_of(int_set(&keys)), false, None, false);
     let kept: Vec<String> = names(&pruned.unwrap()).concat();
     let expected: Vec<String> = (0..16)
         .filter(|b| held.contains(b))
@@ -495,6 +503,14 @@ fn units_whose_bucket_holds_no_key_are_dropped() {
         .collect();
     assert_eq!(kept, expected);
     assert_eq!(counts.by_buckets, 17 - expected.len());
+    let mut tests = test_of(int_set(&keys));
+    tests[0].bucket_rows = keys.len();
+    let (pruned, _) = prune_scan(&config, &tests, false, None, true);
+    assert_eq!(names(&pruned.unwrap()).concat(), expected);
+    // Hashing the same two distinct keys repeated across many build rows would
+    // cost us a pass over the build. Leave the filtering to the join.
+    tests[0].bucket_rows = 100_000;
+    assert!(prune_scan(&config, &tests, false, None, true).0.is_none());
 }
 
 #[test]
@@ -513,6 +529,7 @@ fn groups_that_are_buckets_or_ordered_keep_their_units() {
         &test_of(int_set(&[Some(150), Some(250)])),
         false,
         None,
+        false,
     );
     assert_eq!(
         names(&pruned.unwrap()),
@@ -1976,10 +1993,11 @@ async fn row_groups_of_keys_stored_narrower_are_dropped_by_their_bounds() {
         column: 0,
         name: "o_orderkey".to_string(),
         set: Arc::new(set),
+        bucket_rows: 0,
     }];
     let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
     let mut levels = RowGroupBounds::new(cache.as_ref());
-    let (pruned, counts) = prune_scan(&config, &tests, false, Some(&mut levels));
+    let (pruned, counts) = prune_scan(&config, &tests, false, Some(&mut levels), false);
     let mut ranges: Vec<i64> = pruned
         .unwrap()
         .file_groups
@@ -2007,6 +2025,7 @@ async fn row_groups_whose_footer_bounds_hold_no_key_are_dropped() {
         &test_of(int_set(&[Some(150), Some(160), Some(399)])),
         false,
         Some(&mut levels),
+        false,
     );
     let ranges: Vec<i64> = pruned
         .unwrap()
@@ -2036,8 +2055,142 @@ async fn row_groups_whose_footer_bounds_hold_no_key_are_dropped() {
         &test_of(int_set(&[Some(150)])),
         false,
         Some(&mut levels),
+        false,
     );
     assert!(pruned.is_none());
-    let (pruned, _) = prune_scan(&config, &test_of(int_set(&[Some(150)])), false, None);
+    let (pruned, _) = prune_scan(&config, &test_of(int_set(&[Some(150)])), false, None, false);
     assert!(pruned.is_none());
+}
+
+#[test]
+fn automatic_pruning_prices_scan_work_and_keeps_unknown_files() {
+    let file = |name, cost, bounds| {
+        let mut file = unit(name, 100, bounds);
+        file.extensions.insert(ScanCost(cost));
+        file
+    };
+    let config = scan_config(vec![vec![
+        file("large", 700, Some((1, 10))),
+        file("small", 200, Some((11, 20))),
+        file("unknown", 100, None),
+    ]]);
+    let keys = test_of(int_set(&[Some(15)]));
+    let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
+    assert_eq!(names(&pruned.unwrap()), [vec!["small", "unknown"]]);
+    assert_eq!(counts.by_bounds, 1);
+
+    // Same file count eliminated, but only a fifth of the work. No false savings
+    // in EXPLAIN or the pruning counters. Explicit pruning still drops the file.
+    let keys = test_of(int_set(&[Some(5)]));
+    let (unchanged, counts) = prune_scan(&config, &keys, false, None, true);
+    assert!(unchanged.is_none());
+    assert_eq!(
+        (counts.kept_units, counts.kept_bytes, counts.by_bounds),
+        (3, 300, 0)
+    );
+    assert!(prune_scan(&config, &keys, false, None, false).0.is_some());
+    assert_eq!(prune_scan(&config, &[], true, None, true).1.kept_units, 0);
+}
+
+#[test]
+fn evaluated_keys_can_exclude_even_identical_file_ranges() {
+    let config = scan_config(vec![vec![
+        unit("a", 10 << 20, Some((0, 1000))),
+        unit("b", 10 << 20, Some((0, 1000))),
+    ]]);
+    let columns = [(0, 0, "k".to_string())];
+    assert!(!worth_pruning(
+        &config,
+        &columns,
+        ScanSelection::BeforeBuild {
+            skip_unprunable: true
+        }
+    ));
+    assert!(worth_pruning(&config, &columns, ScanSelection::AfterBuild));
+    let keys = test_of(int_set(&[Some(1001)]));
+    let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
+    assert!(pruned.is_some());
+    assert_eq!(counts.by_bounds, 2);
+}
+
+/// Compare the early exit and redistribution with an exhaustive check of the keys
+/// against each unit. Costs vary independently of bytes and of the order of files.
+#[test]
+fn automatic_pruning_agrees_with_exhaustive_file_checks() {
+    let mut numbers = Numbers(29);
+    for case in 0..512 {
+        let keys: Vec<_> = (0..numbers.next(40))
+            .map(|_| (numbers.next(5) != 0).then(|| numbers.next(128) - 64))
+            .collect();
+        let mut tests = test_of(int_set(&keys));
+        tests[0].bucket_rows = keys.len();
+        let mut groups = vec![vec![]; 1 + numbers.next(6) as usize];
+        let mut expected = vec![];
+        let mut total = 0;
+        let mut needed = 0;
+        let mut bytes = 0;
+        let mut kept = 0;
+        let n = 2 + numbers.next(36) as usize;
+        for i in 0..n {
+            let name = format!("f{i}");
+            let lo = numbers.next(180) - 90;
+            let hi = lo + numbers.next(32);
+            let size = 1 + numbers.next(5000) as u64;
+            let mut file = unit(&name, size, None);
+            let may_match = match numbers.next(4) {
+                0 => true, // No metadata.
+                1 => {
+                    let bucket = numbers.next(16) as u32;
+                    file = bucketed(&name, Some(bucket));
+                    keys.len() > 16
+                        || keys
+                            .iter()
+                            .flatten()
+                            .any(|&k| bucket_long(k, 16) == bucket as i32)
+                }
+                _ => {
+                    file = unit(&name, size, Some((lo, hi)));
+                    keys.iter().flatten().any(|k| (lo..=hi).contains(k))
+                }
+            };
+            let size = file.object_meta.size;
+            let cost = if case % 7 == 0 {
+                size
+            } else {
+                let cost = if case % 13 == 0 {
+                    0
+                } else {
+                    numbers.next(100) as u64
+                };
+                file.extensions.insert(ScanCost(cost));
+                cost
+            };
+            total += cost;
+            bytes += size;
+            if !keys.is_empty() && may_match {
+                expected.push(name);
+                needed += cost;
+                kept += size;
+            }
+            let group = numbers.next(groups.len() as i64) as usize;
+            groups[group].push(file);
+        }
+        let config = scan_config(groups);
+        let (pruned, counts) = prune_scan(&config, &tests, keys.is_empty(), None, true);
+        assert_eq!((counts.units, counts.bytes), (n, bytes));
+        if expected.is_empty() || (total > 0 && needed * 2 <= total) {
+            let mut actual = names(&pruned.unwrap()).concat();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "case {case}");
+            assert_eq!(
+                (counts.kept_units, counts.kept_bytes),
+                (expected.len(), kept)
+            );
+        } else {
+            assert!(pruned.is_none(), "case {case}");
+            assert_eq!((counts.kept_units, counts.kept_bytes), (n, bytes));
+        }
+        assert_eq!(counts.by_bounds + counts.by_buckets, n - counts.kept_units);
+    }
 }
