@@ -20,6 +20,7 @@
 //! its producer, which another may have filled. An operator that applies one of those makes every
 //! operator over it a lower bound.
 
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 
@@ -591,6 +593,7 @@ fn observe_with(
 ) -> Vec<Observation> {
     let mut observations = vec![];
     let filters = AppliedFilters::of(plan.as_ref(), context);
+    let shared = SharedCounts::of(plan.as_ref());
     // A filled dynamic filter that no producer in `plan` accounts for, such as one that a join of
     // another stage filled, reduces every operator over the operator that applies it.
     let reductions = Reductions {
@@ -601,10 +604,61 @@ fn observe_with(
         plan.as_ref(),
         &reductions,
         &filters,
+        &shared,
         context,
         &mut observations,
     );
     observations
+}
+
+/// The operators of a plan whose output row counters another operator of the plan holds too, by
+/// address. A copy of a subplan made to run apart from it, as the join reorder copies the scan of a
+/// dimension's keys below an aggregation, or a node that two parents share, may keep the counters
+/// of the scan it was copied from: each then counts the rows of both, which are not what its key
+/// names. Such operators are not observed; the operators over them count their own rows.
+#[derive(Debug, Default)]
+struct SharedCounts(HashSet<*const ()>);
+
+impl SharedCounts {
+    fn of(plan: &dyn ExecutionPlan) -> Self {
+        let mut holders = HashMap::<*const (), Vec<*const ()>>::new();
+        let mut pending = vec![(unwrapped(plan), vec![])];
+        while let Some((node, above)) = pending.pop() {
+            let counters = row_counters(node);
+            // An operator that reports its input's counters as its own, as a wrapper may, is the
+            // same position as its input.
+            if counters != above {
+                for counter in &counters {
+                    holders.entry(*counter).or_default().push(address(node));
+                }
+            }
+            for child in node.children() {
+                pending.push((unwrapped(child.as_ref()), counters.clone()));
+            }
+        }
+        Self(
+            holders
+                .into_values()
+                .filter(|nodes| nodes.len() > 1)
+                .flatten()
+                .collect(),
+        )
+    }
+
+    fn holds(&self, plan: &dyn ExecutionPlan) -> bool {
+        !self.0.is_empty() && self.0.contains(&address(unwrapped(plan)))
+    }
+}
+
+/// The output row counters of `plan`, by address.
+fn row_counters(plan: &dyn ExecutionPlan) -> Vec<*const ()> {
+    plan.metrics().map_or_else(Vec::new, |metrics| {
+        metrics
+            .iter()
+            .filter(|metric| matches!(metric.value(), MetricValue::OutputRows(_)))
+            .map(|metric| Arc::as_ptr(metric) as *const ())
+            .collect()
+    })
 }
 
 /// The filled dynamic filters that the operators of a plan apply, and which of them the operators
@@ -845,6 +899,7 @@ fn walk(
     plan: &dyn ExecutionPlan,
     reductions: &Reductions,
     filters: &AppliedFilters,
+    shared: &SharedCounts,
     context: Option<&dyn KeyContext>,
     observations: &mut Vec<Observation>,
 ) {
@@ -854,7 +909,7 @@ fn walk(
         return;
     }
     if let Some(scan) = describe_scan_in(plan, context) {
-        if let Some(rows) = chain_output_rows(plan) {
+        if let Some(rows) = chain_output_rows(plan, Some(shared)) {
             observations.push(Observation {
                 key: scan.key,
                 leaves: vec![scan.key],
@@ -869,7 +924,7 @@ fn walk(
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
         let exact = !reductions.reach(plan);
         if let Some(description) = describe_in(plan, context)
-            && let Some(rows) = output_rows(plan)
+            && let Some(rows) = output_rows(plan, Some(shared))
         {
             observations.push(Observation {
                 key: description.key(),
@@ -885,9 +940,9 @@ fn walk(
         // dropped the rows the join would not keep.
         if exact
             && matches!(join.join_type(), JoinType::LeftSemi | JoinType::LeftAnti)
-            && let Some(input) = chain_output_rows(join.left().as_ref())
+            && let Some(input) = chain_output_rows(join.left().as_ref(), Some(shared))
             && input > 0
-            && let Some(output) = output_rows(plan)
+            && let Some(output) = output_rows(plan, Some(shared))
             && let Some(fraction) = semi_fraction(join, context)
         {
             let files = files_read(plan, context);
@@ -907,11 +962,18 @@ fn walk(
             early: false,
             ..reductions.clone()
         };
-        walk(join.left().as_ref(), &build, filters, context, observations);
+        walk(
+            join.left().as_ref(),
+            &build,
+            filters,
+            shared,
+            context,
+            observations,
+        );
         // The probe side's scans that its keys come from get the build side's dynamic filters;
         // and none of it is read if the build side is empty.
         let mut probe = reductions.clone();
-        probe.all |= chain_output_rows(join.left().as_ref()).is_none_or(|rows| rows == 0);
+        probe.all |= chain_output_rows(join.left().as_ref(), None).is_none_or(|rows| rows == 0);
         for (_, key) in join.on() {
             let index = key.downcast_ref::<Column>().map(Column::index);
             probe.filter_on(join.right().as_ref(), index);
@@ -921,6 +983,7 @@ fn walk(
             join.right().as_ref(),
             &probe,
             filters,
+            shared,
             context,
             observations,
         );
@@ -933,7 +996,7 @@ fn walk(
         || plan.is::<FilterExec>();
     if leaf
         && let Some(description) = describe_in(plan, context)
-        && let Some(rows) = output_rows(plan)
+        && let Some(rows) = output_rows(plan, Some(shared))
     {
         observations.push(Observation {
             key: description.key(),
@@ -981,7 +1044,14 @@ fn walk(
     // pushed.
     inputs.nodes.extend(filters.covered_by(plan));
     for child in plan.children() {
-        walk(child.as_ref(), &inputs, filters, context, observations);
+        walk(
+            child.as_ref(),
+            &inputs,
+            filters,
+            shared,
+            context,
+            observations,
+        );
     }
 }
 
@@ -1170,7 +1240,11 @@ fn reading(plan: &dyn ExecutionPlan) -> Reading {
     }
 }
 
-fn output_rows(plan: &dyn ExecutionPlan) -> Option<u64> {
+/// The rows `plan` output; none if its counters are `shared` with another operator's.
+fn output_rows(plan: &dyn ExecutionPlan, shared: Option<&SharedCounts>) -> Option<u64> {
+    if shared.is_some_and(|shared| shared.holds(plan)) {
+        return None;
+    }
     unwrapped(plan)
         .metrics()?
         .output_rows()
@@ -1179,10 +1253,13 @@ fn output_rows(plan: &dyn ExecutionPlan) -> Option<u64> {
 
 /// The output rows of the first operator from `plan` down its single inputs that counts them:
 /// some of the operators that keep rows count none.
-fn chain_output_rows(plan: &dyn ExecutionPlan) -> Option<u64> {
+fn chain_output_rows(plan: &dyn ExecutionPlan, shared: Option<&SharedCounts>) -> Option<u64> {
     let mut node = unwrapped(plan);
     loop {
-        if let Some(rows) = output_rows(node) {
+        if shared.is_some_and(|shared| shared.holds(node)) {
+            return None;
+        }
+        if let Some(rows) = output_rows(node, None) {
             return Some(rows);
         }
         let children = unwrapped(node).children();

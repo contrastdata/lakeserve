@@ -64,27 +64,29 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   queue; once that holds no more than one piece per stream, or a stream waits, the worker asks
   the coordinator for more, while its streams still read.
 - The coordinator gives the worker its own tail first. Otherwise it gives a piece of another
-  worker's tail if the asker would finish it before that worker would, by more
-  than the work the move adds (weighed as below). Only once the asker has nothing queued
+  worker's tail if the asker would finish it before that worker would, by more than the work
+  the move adds (weighed as below). Only once the asker has nothing queued
   does it ask the worker expected to end last to give up unstarted pieces. That worker decides,
   with its queue and what its streams read: pieces move only if the asker, reached a round trip
-  later and reading them from the giver's cache or the store, ends sooner with them than the giver
-  would, net of the work the move adds. Every task of a steered stage learns the owners of all of
-  the stage's ranges (`peer_cache_reads`): those placed on it as any task does, and those that may
-  be moved to it with their owners to be asked only for the blocks they hold. A moved piece is read
-  from its owner's cache if the owner holds it, and from the object store at once if not, rather
-  than waiting for an owner that is behind to fetch it first. What that adds on the asker is
-  taken from its other queries in the share its CPU is busy (its CPU demand as it last reported,
-  up to a saturated CPU). The giver's rate counts only once its streams finished a piece and ran 50 ms:
-  a scan that has not read yet, as one whose streams wait for another input, shows no slowness
-  and gives up nothing. The asker is taken to read the giver's
-  pieces no faster than the median of the scan's measured rates, or than the giver would without
-  the CPU demand it has beyond the asker's (a stream gets the share of a CPU that its demand
-  leaves), whichever is higher, as its own rate was measured on its own pieces, which may be
-  smaller or prune more. So a worker slowed by load, or by ranges slower than their bytes, gives
-  pieces up whatever the load, as the asker reads them in less time than it would; streams that
-  end a little apart, as in any balanced scan, keep theirs while the cluster is busy. A piece a
-  stream took stays.
+  later and reading them locally, from the owner's cache or from the store, ends sooner
+  with them than the giver would, net of the work the move adds. With `peer_cache_reads`, the
+  coordinator tells the asker who owns each piece it grants. A piece of the asker's own tail
+  is read from its owner as any piece a plan places is. A piece moved
+  from another task is one its owner, mostly the busy giver, has not started, which it holds only
+  if an earlier query read it there: the asker reads from the owner only the blocks it holds,
+  and the rest from the object store, so the owner fetches nothing for it and no block is fetched
+  twice. Without `peer_cache_reads`, cache misses go to the object store. What that
+  adds on the asker is taken from its other queries in the share its CPU is busy (its CPU demand
+  as it last reported, up to a saturated CPU). The giver's rate counts
+  only once its streams finished a piece and ran 50 ms: a scan that has not read yet, as one
+  whose streams wait for another input, shows no slowness and gives up nothing. The asker is
+  taken to read the giver's pieces no faster than the median of the scan's measured rates, or
+  than the giver would without the CPU demand it has beyond the asker's (a stream gets the share
+  of a CPU that its demand leaves), whichever is higher, as its own rate was measured on its own
+  pieces, which may be smaller or prune more. So a worker slowed by load, or by ranges slower
+  than their bytes, gives pieces up whatever the load, as the asker reads them in less time than
+  it would; streams that end a little apart, as in any balanced scan, keep theirs while the
+  cluster is busy. A piece a stream took stays.
 - Before recording the new placements, the coordinator looks up which workers previously read
   all the requested columns of each range. It prices each move as local if the asker did, as a
   peer read if the owner did and peer reads are enabled, and otherwise at the configured store
@@ -93,11 +95,12 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   Workers consider local candidates first, then peer, then store, from the back within each tier.
   Release messages name only local ranges and exceptions to the common remote tier by a short
   hash. The full range identity still determines which pieces can move.
-- The coordinator checks for a possible gain at the cheapest plausible tier before it asks, on what the worker last reported of its
-  queue (the bytes of each piece queued and when each stream is free of its current one), as the
-  queue would stand now had it read on, allowing 10% for it to have read slower, and for half the
-  gain the worker requires: it asks only a worker that could give pieces up, and otherwise the
-  next. A worker tells its progress unasked once its rate is measured, after it is given pieces,
+- The coordinator checks for a possible gain at the cheapest plausible tier before it asks,
+  using the worker's last report of its queue (the bytes of each piece queued and when each
+  stream is free of its current one). It projects the queue forward, allowing for the worker
+  to have read 10% slower. If the estimated gain is less than half what the worker requires,
+  the coordinator skips to the next worker. A worker reports progress once its rate is measured,
+  after it is given pieces,
   and whenever its queue would end more than 10% later than it last told, so the coordinator holds
   to a report until it hears otherwise (for 500 ms at most).
 - A worker's request waits at the coordinator while pieces may still move to it. The coordinator

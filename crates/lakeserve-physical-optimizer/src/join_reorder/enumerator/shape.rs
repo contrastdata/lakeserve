@@ -11,6 +11,7 @@ use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::physical_plan::joins::PartitionMode;
 
 use crate::join_reorder::JoinReorderOptions;
+use crate::join_reorder::cost_model::JoinBuild;
 use crate::join_reorder::dp_plan::{DPPlan, PlanType};
 use crate::join_reorder::enumerator::PlanEnumerator;
 use crate::join_reorder::graph::StableColumn;
@@ -64,13 +65,13 @@ impl PlanEnumerator {
     /// `cardinality` rows: collected where join selection collects the build by the session's
     /// thresholds or for a parallel probe, or where [`SharedBuilds`] shares it and partitioning
     /// clusters no aggregation above; partitioned otherwise.
-    pub(super) fn mode(
+    pub(super) fn join_build(
         &self,
         build: &DPPlan,
         probe: &DPPlan,
         edge_indices: &[usize],
         cardinality: f64,
-    ) -> PartitionMode {
+    ) -> JoinBuild {
         let rules = self.collect_rules;
         let size = self.input_size(build);
         let collected = size.below(&rules.thresholds)
@@ -79,10 +80,24 @@ impl PlanEnumerator {
                 shared.shares(&size, rows(probe.cardinality))
                     && !self.clusters_groups(build, edge_indices, cardinality, shared)
             });
+        // A collected build gathers its rows into one table. The bytes in the statistics
+        // can be a compressed file size, even for columns carried through a join below.
+        // As in InputSize::table_bytes, charge at least the fixed-width columns in memory.
+        // Only compare an actual estimate: a width filled in with the region mean says
+        // nothing about compression.
         if collected {
-            PartitionMode::CollectLeft
+            JoinBuild {
+                mode: PartitionMode::CollectLeft,
+                min_width: self
+                    .row_width
+                    .filter(|_| build.join_set.is_subset(&self.known_widths))
+                    .map_or(0.0, |mean| size.fixed_width as f64 / mean),
+            }
         } else {
-            PartitionMode::Partitioned
+            JoinBuild {
+                mode: PartitionMode::Partitioned,
+                min_width: 0.0,
+            }
         }
     }
 
@@ -338,7 +353,65 @@ mod tests {
             )
         };
         let (build, probe) = (leaf(dimension), leaf(0));
-        enumerator.mode(&build, &probe, &[dimension - 1], probe.cardinality)
+        enumerator
+            .join_build(&build, &probe, &[dimension - 1], probe.cardinality)
+            .mode
+    }
+
+    #[test]
+    fn a_collected_build_costs_the_columns_carried_through_a_join() {
+        use crate::join_reorder::cardinality_estimator::SetStatistics;
+
+        // The facts and both dimensions have two Int64 columns each. The second
+        // dimension takes only two bytes a row on disk, but sixteen in the join.
+        let mut graph = star(1000.0, &[1200.0, 10_000.0], 100);
+        for (relation, bytes) in graph.relations.iter_mut().zip([16_000, 19_200, 20_000]) {
+            relation.statistics.total_byte_size = Precision::Inexact(bytes);
+        }
+        let enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
+        let dimension = DPPlan::new_leaf(1, 1200.0)
+            .unwrap()
+            .with_width(enumerator.widths[1]);
+        let dimension_builds = |rows| {
+            let joined = DPPlan::new_join(
+                JoinSet::new_singleton(0).unwrap(),
+                JoinSet::new_singleton(2).unwrap(),
+                vec![1],
+                0.0,
+                rows,
+            )
+            .with_width(enumerator.widths[0] + enumerator.widths[2])
+            .with_mode(PartitionMode::CollectLeft);
+            let (swap, (_, _, mode)) =
+                enumerator.cheaper_order(&joined, &dimension, &[0], &SetStatistics::of_rows(rows));
+            assert_eq!(mode, PartitionMode::CollectLeft);
+            swap
+        };
+        // The 1,200 narrow rows beat 1,000 wide ones. A selective join still builds.
+        assert!(dimension_builds(1000.0));
+        assert!(!dimension_builds(500.0));
+    }
+
+    #[test]
+    fn a_missing_width_is_not_evidence_of_compression() {
+        let mut graph = star(1000.0, &[100.0], 10);
+        graph.relations[0].statistics.total_byte_size = Precision::Inexact(4000);
+        let enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
+        let facts = DPPlan::new_leaf(0, 1000.0).unwrap();
+        let dimension = DPPlan::new_leaf(1, 100.0).unwrap();
+        // Both count as mean width. Only the facts have a byte estimate to correct.
+        assert_eq!(
+            enumerator
+                .join_build(&facts, &dimension, &[0], 100.0)
+                .min_width,
+            4.0
+        );
+        assert_eq!(
+            enumerator
+                .join_build(&dimension, &facts, &[0], 100.0)
+                .min_width,
+            0.0
+        );
     }
 
     #[test]

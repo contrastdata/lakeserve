@@ -53,8 +53,9 @@ pub struct JoinReorderOptions {
     pub fact_anchor_penalty_multiplier: f64,
     pub build_side_weight: f64,
     pub probe_side_weight: f64,
-    /// The weight of the rows a dynamic filter looks up in a scan: a hash of their keys and a
-    /// membership test, without the probe's output or a move of the rows.
+    /// The weight of the rows a dynamic filter looks up in a scan, for each of its key columns:
+    /// a decode and a hash of their keys and a membership test, without the probe's output or a
+    /// move of the rows.
     pub filter_lookup_weight: f64,
     pub output_weight: f64,
     /// The weight of rows against bytes in the size of a join's inputs and output, as Spark's

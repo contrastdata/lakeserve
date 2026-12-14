@@ -20,6 +20,13 @@
 //! filter that a node above it fills, nor to one whose functions return other values on each
 //! call: two copies with the same fingerprint return the same rows, as the same plan run twice on
 //! the same data would.
+//!
+//! A copy that a dynamic filter filled above it prunes returns some of the rows of a copy that
+//! reads no such filter, and computes them again: the copy of a common table expression that
+//! probes a join is pruned by the join's keys, where another copy is aggregated whole. Such a
+//! copy replays the rows of the other (see [`key_filtered_copies`]): a dynamic filter only prunes
+//! rows that the node that fills it drops anyway, and the rows of the other copy are computed
+//! once for both.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{Debug, Formatter};
@@ -27,14 +34,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::runtime::SpawnedTask;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::execution_plan::{
     CardinalityEffect, ChildrenPropertiesMode, ReplaceChildrenOptions,
@@ -53,6 +65,7 @@ use datafusion::physical_plan::{
 };
 use futures::{StreamExt, stream};
 use lakeserve_common_datafusion::fingerprint::plan_in_query_fingerprints;
+use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use tokio::sync::watch;
 
@@ -77,6 +90,7 @@ pub fn share_subplans(
     let mut keys = HashMap::new();
     let mut counts = HashMap::<Fingerprint, usize>::new();
     collect_keys(&plan, &fingerprints, remote, &mut keys, &mut counts)?;
+    let filtered = key_filtered_copies(&plan, &fingerprints, options, &mut keys, &mut counts)?;
     if log::log_enabled!(log::Level::Debug) {
         explain_unshared(&plan, &fingerprints, &keys);
     }
@@ -92,7 +106,7 @@ pub fn share_subplans(
     let max_bytes = usize::try_from(reuse.shared_subplans_max_size).unwrap_or(usize::MAX);
     let mut shared = HashMap::<Fingerprint, Arc<SharedRows>>::new();
     let chosen = choose_shared(&plan, &keys, &counts);
-    let plan = place_shared(plan, &chosen, &mut shared, max_bytes)?;
+    let plan = place_shared(plan, &chosen, &filtered, &mut shared, max_bytes)?;
     log::debug!("shared subplans: {} parts shared", shared.len());
     if log::log_enabled!(log::Level::Trace) {
         log::trace!(
@@ -222,19 +236,22 @@ fn choose_shared(
 }
 
 /// `node` with each node under it that `chosen` names placed under a [`SharedSubplanExec`]. The
-/// copies under a copy that another computes do not run.
+/// copies under a copy that another computes do not run. The copies that `filtered` names, which
+/// dynamic filters filled above them prune, replay the rows of a copy that is not.
 fn place_shared(
     node: Arc<dyn ExecutionPlan>,
     chosen: &HashMap<usize, Fingerprint>,
+    filtered: &HashSet<usize>,
     shared: &mut HashMap<Fingerprint, Arc<SharedRows>>,
     max_bytes: usize,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let key = chosen.get(&node_id(&node)).copied();
+    let computes = !filtered.contains(&node_id(&node));
     let children = node.children();
     let mut changed = false;
     let mut placed = Vec::with_capacity(children.len());
     for child in children {
-        let child_placed = place_shared(Arc::clone(child), chosen, shared, max_bytes)?;
+        let child_placed = place_shared(Arc::clone(child), chosen, filtered, shared, max_bytes)?;
         changed |= !Arc::ptr_eq(&child_placed, child);
         placed.push(child_placed);
     }
@@ -253,7 +270,7 @@ fn place_shared(
                     .entry(key)
                     .or_insert_with(|| Arc::new(SharedRows::new(key, max_bytes))),
             );
-            Ok(Arc::new(SharedSubplanExec::new(node, rows)))
+            Ok(Arc::new(SharedSubplanExec::new(node, rows, computes)))
         }
         _ => Ok(node),
     }
@@ -282,6 +299,22 @@ fn collect_keys(
     let Ok((digest, filters)) = &fingerprint.key else {
         return Ok(has_remote);
     };
+    let Some(key) = part_key(plan, digest, filters) else {
+        return Ok(has_remote);
+    };
+    keys.insert(node_id(plan), key);
+    *counts.entry(key).or_default() += 1;
+    Ok(has_remote)
+}
+
+/// The key of the part `plan`, whose digest is `digest` and which reads the dynamic filters
+/// `filters` that nodes above it fill: its fingerprint with its schema and the layout of its
+/// rows; `None` for a layout that cannot be told.
+fn part_key(
+    plan: &Arc<dyn ExecutionPlan>,
+    digest: &Fingerprint,
+    filters: &[u64],
+) -> Option<Fingerprint> {
     let mut state = Fingerprinter::part();
     state.write_str("shared subplan");
     state.write_fingerprint(digest);
@@ -290,13 +323,172 @@ fn collect_keys(
         state.write_u64(*id);
     }
     state.write_schema(&plan.schema());
-    if write_layout(&mut state, plan.as_ref()).is_err() {
-        return Ok(has_remote);
+    write_layout(&mut state, plan.as_ref()).ok()?;
+    Some(state.finish())
+}
+
+/// Gives each keyed copy in `keys` of a part that reads dynamic filters that nodes above it fill
+/// the key of a copy of the same part that reads none, where `plan` has one, and returns those
+/// copies, by [`node_id`]: they replay the rows of the other copy, which holds theirs.
+///
+/// Two such copies are the same part where they are once neither reads dynamic filters, and every
+/// scan of either reads its filters as a predicate (see [`unfiltered`]). Only the copies that have
+/// the shape of one on the other side, by their nodes' names and schema, are keyed again, and
+/// only where some are.
+fn key_filtered_copies(
+    plan: &Arc<dyn ExecutionPlan>,
+    fingerprint: &InQueryFingerprint,
+    options: &ConfigOptions,
+    keys: &mut HashMap<usize, Fingerprint>,
+    counts: &mut HashMap<Fingerprint, usize>,
+) -> Result<HashSet<usize>> {
+    /// Each keyed node, and whether it reads filters that nodes above it fill.
+    fn gather<'a>(
+        node: &'a Arc<dyn ExecutionPlan>,
+        fingerprint: &InQueryFingerprint,
+        keys: &HashMap<usize, Fingerprint>,
+        out: &mut Vec<(&'a Arc<dyn ExecutionPlan>, bool)>,
+    ) {
+        for (child, input) in node.children().into_iter().zip(&fingerprint.inputs) {
+            gather(child, input, keys, out);
+        }
+        if let (true, Ok((_, filters))) = (keys.contains_key(&node_id(node)), &fingerprint.key) {
+            out.push((node, !filters.is_empty()));
+        }
     }
-    let key = state.finish();
-    keys.insert(node_id(plan), key);
-    *counts.entry(key).or_default() += 1;
-    Ok(has_remote)
+    /// The names of the nodes of `node`, in the order of a walk from it.
+    fn shape(node: &Arc<dyn ExecutionPlan>) -> Vec<&str> {
+        let mut names = vec![node.name()];
+        for child in node.children() {
+            names.extend(shape(child));
+        }
+        names
+    }
+    let mut nodes = vec![];
+    gather(plan, fingerprint, keys, &mut nodes);
+    let nodes: Vec<_> = nodes
+        .into_iter()
+        .map(|(node, reads)| (node, reads, shape(node), node.schema()))
+        .collect();
+    // Only a copy with the shape of a copy on the other side may be one of them.
+    let alike = |names: &[&str], schema: &SchemaRef, reads: bool| {
+        nodes
+            .iter()
+            .any(|(_, other_reads, other_names, other_schema)| {
+                *other_reads != reads && other_names == names && other_schema == schema
+            })
+    };
+    let nodes: Vec<_> = nodes
+        .iter()
+        .filter(|(_, reads, names, schema)| alike(names, schema, *reads))
+        .map(|(node, reads, _, _)| (*node, *reads))
+        .collect();
+    let mut filtered = HashSet::new();
+    if nodes.is_empty() {
+        return Ok(filtered);
+    }
+    // The key of each copy that reads no such filter, by the key of its unfiltered plan.
+    let unfiltered_keys = unfiltered_keys(
+        plan,
+        options,
+        &nodes.iter().map(|(node, _)| node_id(node)).collect(),
+    )?;
+    let mut whole = HashMap::new();
+    let mut copies = vec![];
+    for (node, reads) in nodes {
+        let Some(&unfiltered_key) = unfiltered_keys.get(&node_id(node)) else {
+            continue;
+        };
+        if reads {
+            copies.push((node, unfiltered_key));
+        } else if let Some(key) = keys.get(&node_id(node)) {
+            whole.entry(unfiltered_key).or_insert(*key);
+        }
+    }
+    for (node, unfiltered_key) in copies {
+        let Some(key) = whole.get(&unfiltered_key) else {
+            continue;
+        };
+        if let Some(old) = keys.insert(node_id(node), *key)
+            && let Some(count) = counts.get_mut(&old)
+        {
+            *count = count.saturating_sub(1);
+        }
+        *counts.entry(*key).or_default() += 1;
+        filtered.insert(node_id(node));
+    }
+    Ok(filtered)
+}
+
+/// The keys of the nodes of `plan` that `wanted` names, by [`node_id`], as [`unfiltered`] plans
+/// them, for those that have one. One plan without dynamic filters, fingerprinted once, keys them
+/// all: keying each node's own plan apart would plan and fingerprint the nodes under it as many
+/// times as it has nodes above it, as a large part read by one filter more than its other copy has.
+fn unfiltered_keys(
+    plan: &Arc<dyn ExecutionPlan>,
+    options: &ConfigOptions,
+    wanted: &HashSet<usize>,
+) -> Result<HashMap<usize, Fingerprint>> {
+    fn walk(
+        node: &Arc<dyn ExecutionPlan>,
+        bare: &Arc<dyn ExecutionPlan>,
+        fingerprint: &InQueryFingerprint,
+        wanted: &HashSet<usize>,
+        out: &mut HashMap<usize, Fingerprint>,
+    ) {
+        if wanted.contains(&node_id(node))
+            && let Ok((digest, filters)) = &fingerprint.key
+            && filters.is_empty()
+            && let Some(key) = part_key(bare, digest, filters)
+        {
+            out.insert(node_id(node), key);
+        }
+        let inputs = node.children().into_iter().zip(bare.children());
+        for ((input, bare), fingerprint) in inputs.zip(&fingerprint.inputs) {
+            walk(input, bare, fingerprint, wanted, out);
+        }
+    }
+    let bare = unfiltered(Arc::clone(plan))?;
+    let fingerprint = plan_in_query_fingerprints(bare.as_ref(), options);
+    let mut keys = HashMap::new();
+    walk(plan, &bare, &fingerprint, wanted, &mut keys);
+    Ok(keys)
+}
+
+/// `plan` without the dynamic filters that its scans read, and with every scan's filters, or none,
+/// as a predicate that it applies: the plan of the copies of a part whose rows hold those of every
+/// copy, however the nodes above each prune it. A dynamic filter prunes only rows that the node
+/// that fills it drops anyway, so a part returns the same rows without those that nodes of it
+/// fill as well.
+fn unfiltered(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        let Some((config, source)) = parquet_scan(&node) else {
+            return Ok(Transformed::no(node));
+        };
+        let kept = source.filter().map_or_else(Vec::new, |predicate| {
+            split_conjunction(&predicate)
+                .into_iter()
+                .filter(|expr| !expr.is::<DynamicFilterPhysicalExpr>())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        // A scan with no filter of its own reads the same rows whether it would apply one or
+        // prune by it only, and any scan whether or not it skips files by their inexact bounds
+        // before it opens them: planning sets both by the filters that the scan was given.
+        let source = if kept.is_empty() {
+            source.with_predicate(lit(true)).with_pushdown_filters(true)
+        } else {
+            source.with_predicate(conjunction(kept))
+        }
+        .with_statistics_bounds(false);
+        let config = FileScanConfigBuilder::from(config.clone())
+            .with_source(Arc::new(source))
+            .build();
+        Ok(Transformed::yes(
+            DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
+        ))
+    })
+    .map(|transformed| transformed.data)
 }
 
 /// Whether `plan` may hold two copies of a part: some node of it has two inputs that both
@@ -396,6 +588,9 @@ pub struct SharedRows {
     max_bytes: usize,
     /// The rows, once a copy started to compute them.
     production: OnceLock<Production>,
+    /// The input of the last copy placed that computes the rows: a copy that replays them only,
+    /// one that dynamic filters prune, starts this one if it asks first.
+    computing: Mutex<Option<Arc<dyn ExecutionPlan>>>,
 }
 
 impl SharedRows {
@@ -404,6 +599,7 @@ impl SharedRows {
             key,
             max_bytes,
             production: OnceLock::new(),
+            computing: Mutex::new(None),
         }
     }
 }
@@ -647,16 +843,24 @@ pub struct SharedSubplanExec {
     /// This copy's number among the readers of the shared rows, or `None` if it runs its input
     /// itself, which the first partition of it to start settles for all of them.
     reader: OnceLock<Option<usize>>,
+    /// Whether this copy's input may compute the rows for all copies; a copy that dynamic filters
+    /// filled above it prune returns some of them only, and computes its own only once they
+    /// overflowed.
+    computes: bool,
     metrics: ExecutionPlanMetricsSet,
     replayed: OnceLock<Count>,
 }
 
 impl SharedSubplanExec {
-    fn new(input: Arc<dyn ExecutionPlan>, rows: Arc<SharedRows>) -> Self {
+    fn new(input: Arc<dyn ExecutionPlan>, rows: Arc<SharedRows>, computes: bool) -> Self {
+        if computes {
+            *lock(&rows.computing) = Some(Arc::clone(&input));
+        }
         Self {
             input,
             rows,
             reader: OnceLock::new(),
+            computes,
             metrics: ExecutionPlanMetricsSet::new(),
             replayed: OnceLock::new(),
         }
@@ -670,7 +874,15 @@ impl SharedSubplanExec {
     }
 
     fn start(&self, context: &Arc<TaskContext>) -> Production {
-        let partitions = self.input.output_partitioning().partition_count();
+        let computing = if self.computes {
+            None
+        } else {
+            lock(&self.rows.computing).clone()
+        };
+        // A copy that replays only and asks first starts a copy that computes the rows, or, with
+        // none placed, its own input, which then returns its own rows to each copy.
+        let input = computing.unwrap_or_else(|| Arc::clone(&self.input));
+        let partitions = input.output_partitioning().partition_count();
         let holding = Arc::new(Holding::new(context.memory_pool()));
         let shared: Vec<_> = (0..partitions)
             .map(|_| Arc::new(SharedPartition::new(Arc::clone(&holding))))
@@ -680,11 +892,11 @@ impl SharedSubplanExec {
         log::debug!(
             "shared part {:?}: computed by copy {:x}, {partitions} partitions",
             self.rows.key,
-            node_id(&self.input)
+            node_id(&input)
         );
         let mut tasks = Vec::with_capacity(partitions);
         for (partition, rows) in shared.iter().enumerate() {
-            let input = Arc::clone(&self.input);
+            let input = Arc::clone(&input);
             let context = Arc::clone(context);
             let rows = Arc::clone(rows);
             let holding = Arc::clone(&holding);
@@ -713,7 +925,7 @@ impl SharedSubplanExec {
             }));
         }
         Production {
-            producer: node_id(&self.input),
+            producer: node_id(&input),
             partitions: shared,
             holding,
             _tasks: tasks,
@@ -851,6 +1063,7 @@ impl ExecutionPlan for SharedSubplanExec {
         Ok(Arc::new(SharedSubplanExec::new(
             Arc::clone(input),
             Arc::clone(&self.rows),
+            self.computes,
         )))
     }
 
@@ -1453,5 +1666,136 @@ mod tests {
                 .iter()
                 .all(|source| source.ran.load(Ordering::Relaxed) > 0)
         );
+    }
+
+    /// The rows of `plan`, run one partition after the other, as sorted lines.
+    async fn rows(plan: &Arc<dyn ExecutionPlan>, context: &Arc<TaskContext>) -> Vec<String> {
+        use datafusion::arrow::util::pretty::pretty_format_batches;
+        let mut batches = vec![];
+        for partition in 0..plan.output_partitioning().partition_count() {
+            batches.extend(
+                collect(plan.execute(partition, Arc::clone(context)).unwrap())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let text = pretty_format_batches(&batches).unwrap().to_string();
+        let mut rows: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with('|'))
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_a_join_above_prunes_replays_the_rows_of_one_that_none_does() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::common::JoinType;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::functions_aggregate::expr_fn::sum;
+        use datafusion::logical_expr::col;
+        use datafusion::object_store::memory::InMemory;
+        use datafusion::object_store::path::Path;
+        use datafusion::object_store::{ObjectStore, ObjectStoreExt};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::prelude::{ParquetReadOptions, SessionContext};
+
+        let mut config = options(&[]);
+        config.optimizer.join_reordering = false;
+        config.execution.target_partitions = 2;
+        // Lakeserve's scans apply their filters: one that prunes with them only has no
+        // fingerprint.
+        config.execution.parquet.pushdown_filters = true;
+        let ctx = SessionContext::new_with_config(SessionConfig::from(config.clone()));
+        let store = Arc::new(InMemory::new());
+        let url = ObjectStoreUrl::parse("memory://").unwrap();
+        ctx.register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let t = RecordBatch::try_from_iter([
+            (
+                "k",
+                Arc::new(Int64Array::from_iter_values((0..1000).map(|i| i % 100))) as _,
+            ),
+            ("v", Arc::new(Int64Array::from_iter_values(0..1000)) as _),
+        ])
+        .unwrap();
+        let u = RecordBatch::try_from_iter([(
+            "uk",
+            Arc::new(Int64Array::from_iter_values([3, 5, 7])) as _,
+        )])
+        .unwrap();
+        for (name, batch) in [("t", t), ("u", u)] {
+            let mut bytes = vec![];
+            let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            store
+                .put(&Path::from(format!("{name}/0.parquet")), bytes.into())
+                .await
+                .unwrap();
+        }
+        // The copy of `c` that probes the join reads the join's dynamic filter; the other copy
+        // reads none. Either may start first.
+        let plan = |joined_first: bool| {
+            let ctx = ctx.clone();
+            async move {
+                let c = ctx
+                    .read_parquet("memory:///t/", ParquetReadOptions::default())
+                    .await
+                    .unwrap()
+                    .aggregate(vec![col("k")], vec![sum(col("v")).alias("s")])
+                    .unwrap();
+                let joined = ctx
+                    .read_parquet("memory:///u/", ParquetReadOptions::default())
+                    .await
+                    .unwrap()
+                    .join(c.clone(), JoinType::Inner, &["uk"], &["k"], None)
+                    .unwrap()
+                    .select(vec![col("uk"), col("s")])
+                    .unwrap();
+                let whole = c.select(vec![col("k"), col("s")]).unwrap();
+                let (first, second) = if joined_first {
+                    (joined, whole)
+                } else {
+                    (whole, joined)
+                };
+                first
+                    .union(second)
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap()
+            }
+        };
+        for joined_first in [true, false] {
+            let unshared = plan(joined_first).await;
+            let text = displayable(unshared.as_ref()).indent(true).to_string();
+            assert!(text.contains("DynamicFilter"), "{text}");
+            let expected = rows(&unshared, &ctx.task_ctx()).await;
+            let plan = plan(joined_first).await;
+            let shared = share_subplans(plan, &config, &none_remote).unwrap();
+            let text = displayable(shared.as_ref()).indent(true).to_string();
+            assert_eq!(shared_nodes(&shared), 2, "{text}");
+            assert_eq!(rows(&shared, &ctx.task_ctx()).await, expected, "{text}");
+            // `t` is read once, by the copy that no filter prunes, and `u` once.
+            let mut scans = 0;
+            shared
+                .apply(|node| {
+                    if node.children().is_empty()
+                        && node
+                            .metrics()
+                            .and_then(|metrics| metrics.output_rows())
+                            .is_some_and(|rows| rows > 0)
+                    {
+                        scans += 1;
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            assert_eq!(scans, 2, "{text}");
+            assert_eq!(expected.len(), 103);
+        }
     }
 }

@@ -209,25 +209,91 @@ async fn interactive_queries_start_ahead_of_background_ones_that_waited_less_tha
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_small_query_starts_ahead_of_those_that_wait_however_long_they_waited() {
+async fn a_query_of_less_need_counts_as_having_waited_longer() {
     let admission = Arc::new(MemoryAdmission::default());
     let memory = Memory::with_free(1000);
     let running = start(&admission, &memory, background(800)).await;
     memory.show(running.grant());
-    memory.set_free(200);
-    let mut heavy = wait(&admission, &memory, background(500));
+    memory.set_free(300);
+    let mut heavy = wait(&admission, &memory, background(FLOOR));
     assert!(waits(&mut heavy));
-    // A small query fits beside what runs, without the need of the query ahead of it.
-    let small = start(&admission, &memory, background(FLOOR / SMALL_DIVISOR)).await;
-    // One a little larger waits behind the first.
-    let mut medium = wait(&admission, &memory, background(FLOOR / SMALL_DIVISOR + 1));
+    // A query of an eighth of the floor counts as having waited three agings longer: once the
+    // heavy query waited two, it still starts ahead of it, beside what runs.
+    tokio::time::advance(AGING * 2).await;
+    let small = start(&admission, &memory, background(FLOOR / 8)).await;
+    memory.show(small.grant());
+    // One of a quarter counts as having waited two agings longer, as long as the heavy query,
+    // which came first: it waits behind it, though it would fit.
+    let mut medium = wait(&admission, &memory, background(FLOOR / 4));
+    tokio::time::advance(MEMORY_POLL).await;
     assert!(waits(&mut medium));
-    // However long the first waited, small queries start as they fit.
+    // Once the heavy query waited three agings, one of an eighth that comes waits behind it too.
     tokio::time::advance(AGING).await;
-    let late = start(&admission, &memory, interactive(1)).await;
-    drop((small, late, medium));
-    drop(running);
-    assert!(poll(&mut heavy).is_some());
+    let mut late = wait(&admission, &memory, background(FLOOR / 8));
+    tokio::time::advance(MEMORY_POLL).await;
+    assert!(waits(&mut late));
+    drop((running, small));
+    memory.set_free(1000);
+    let heavy = heavy.await;
+    drop((heavy, medium, late));
+}
+
+#[test]
+fn a_query_counts_as_having_waited_an_aging_longer_for_each_halving_of_its_need() {
+    let floor = Need::both(FLOOR);
+    let head_start = |here: usize| head_start(Need { here, worker: 0 }, floor);
+    assert_eq!(head_start(FLOOR), Duration::ZERO);
+    assert_eq!(head_start(FLOOR * 4), Duration::ZERO);
+    assert_eq!(head_start(FLOOR / 2), AGING);
+    assert_eq!(head_start(FLOOR / 8), AGING * 3);
+    // No step: a need a little above an eighth counts about as long.
+    let above = head_start(FLOOR / 8 + 1);
+    assert!(above < AGING * 3 && above > AGING * 3 - Duration::from_millis(200));
+    // At most a minute, and a need of nothing too.
+    assert_eq!(head_start(1), MAX_WAIT);
+    assert_eq!(head_start(0), MAX_WAIT);
+    // The process where the need is the largest share of the floor counts.
+    let need = Need {
+        here: FLOOR / 8,
+        worker: FLOOR / 2,
+    };
+    assert_eq!(super::head_start(need, floor), AGING);
+}
+
+#[test]
+fn a_query_counts_as_having_waited_at_most_a_minute_longer_than_it_did() {
+    let limits = Limits {
+        budget: Need::both(1000),
+        floor: Need::both(FLOOR),
+        light: Need::both(10),
+    };
+    let since = Instant::now();
+    let later = since + MAX_WAIT + Duration::from_millis(1);
+    let mut state = State::default();
+    // A heavy background query that waited a minute, and an interactive one of little more than
+    // a light query's need that comes then: the heavy one stays ahead.
+    let waiters = [
+        (1, FLOOR, QueryPriority::Background, since),
+        (2, 11, QueryPriority::Interactive, later),
+    ];
+    for (id, need, priority, since) in waiters {
+        let mut waiter = super::Waiter {
+            priority,
+            since,
+            keys: keys(id),
+            need: Need::default(),
+            placement: PlacementKind::Local,
+            limits,
+            head_start: Duration::ZERO,
+            light: false,
+        };
+        waiter.set_need(Need {
+            here: need,
+            worker: 0,
+        });
+        state.waiting.insert(id, waiter);
+    }
+    assert_eq!(state.order(later), vec![1, 2]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -293,7 +359,7 @@ fn waiting_alone(id: u64, need: usize) -> State {
                 floor: Need::both(0),
                 light: Need::both(0),
             },
-            small: false,
+            head_start: Duration::ZERO,
             light: false,
         },
     );
@@ -348,8 +414,10 @@ async fn queries_that_wait_reserve_their_needs_for_those_behind_them() {
     memory.show(running.grant());
     memory.set_free(300);
     let mut first = wait(&admission, &memory, background(400));
-    let mut second = wait(&admission, &memory, background(300));
     assert!(waits(&mut first));
+    // The second needs less, but comes once the first waited longer than its head start.
+    tokio::time::advance(AGING).await;
+    let mut second = wait(&admission, &memory, background(300));
     // It would fit, but not beside the need of the one ahead.
     assert!(waits(&mut second));
     memory.set_free(600);
@@ -373,8 +441,10 @@ async fn a_cancelled_waiter_gives_up_its_place_and_wakes_those_behind_it() {
     memory.show(running.grant());
     memory.set_free(500);
     let mut first = wait(&admission, &memory, background(800));
-    let mut second = wait(&admission, &memory, background(400));
     assert!(waits(&mut first));
+    // The second needs half as much, and comes once the first waited longer than an aging.
+    tokio::time::advance(AGING + MEMORY_POLL).await;
+    let mut second = wait(&admission, &memory, background(400));
     assert!(waits(&mut second));
     assert_eq!(admission.waiting(), 2);
     drop(first);

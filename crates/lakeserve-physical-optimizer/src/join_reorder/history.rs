@@ -12,7 +12,7 @@ use lakeserve_common_datafusion::history::{
 use lakeserve_common_datafusion::scan::ScanTable;
 
 use crate::join_reorder::graph::{JoinEdge, QueryGraph};
-use crate::join_reorder::join_set::{JoinSet, JoinSetMap};
+use crate::join_reorder::join_set::{JoinSet, JoinSetMap, JoinSetSet};
 
 /// The keys of a query graph's relations and edges, and what the history knows of its sets.
 pub(crate) struct HistoryLookup {
@@ -27,6 +27,8 @@ pub(crate) struct HistoryLookup {
     /// Whether `feedback` holds every set of two or more relations the history knows, found
     /// before planning from the joins it holds of the graph's leaves.
     complete: bool,
+    /// The same leaf key names several relations in the graph.
+    pub(super) repeated_scans: bool,
 }
 
 impl HistoryLookup {
@@ -47,6 +49,7 @@ impl HistoryLookup {
             edges,
             feedback: JoinSetMap::default(),
             complete: false,
+            repeated_scans: false,
         };
         lookup.find_joins(graph);
         lookup
@@ -55,40 +58,34 @@ impl HistoryLookup {
     /// Finds the sets of the graph whose joins the history holds, from the joins it holds of
     /// the graph's leaves, so that planning looks up no other set. A join is a set's if it
     /// joins the set's leaves on the conditions the graph joins them on, as its key tells.
-    /// Leaves of the same key (a table scanned twice alike) leave which relations a join is
-    /// of open: then every set is looked up as planning reaches it.
+    /// If several relations read the same leaf, try every matching set. The join conditions
+    /// distinguish, for example, a date joined on the sale date from one joined on the ship date.
     fn find_joins(&mut self, graph: &QueryGraph) {
-        let mut relations = HashMap::new();
+        let mut relations = HashMap::<JoinKey, JoinSet>::new();
         for (relation, scan) in self.scans.iter().enumerate() {
-            if let Some(leaf) = scan.as_ref().and_then(|scan| scan.leaf())
-                && let Some(other) = relations.insert(leaf.key, relation)
-            {
-                log::debug!(
-                    "history: relations {other} and {relation} have the same key {:?}: {}",
-                    leaf.key,
-                    datafusion::physical_plan::displayable(graph.relations[relation].plan.as_ref())
-                        .one_line()
-                );
-                return;
+            if let Some(leaf) = scan.as_ref().and_then(|scan| scan.leaf()) {
+                let Ok(singleton) = JoinSet::new_singleton(relation) else {
+                    return;
+                };
+                let scans = relations.entry(leaf.key).or_default();
+                self.repeated_scans |= !scans.is_empty();
+                *scans |= singleton;
             }
         }
         let leaves = relations.keys().copied().collect::<Vec<_>>();
         for (key, joined) in self.history.joins_of(&leaves) {
-            let Ok(set) = JoinSet::from_iter(
-                joined
-                    .iter()
-                    .filter_map(|leaf| relations.get(leaf).copied()),
-            ) else {
-                continue;
+            let Some(sets) = matching_sets(&joined, &relations) else {
+                // Too many possible matches. Keep looking up sets during enumeration and
+                // never memoize a join order from a partial list of observations.
+                return;
             };
-            if set.cardinality() < 2 || set.cardinality() as usize != joined.len() {
-                continue;
-            }
-            if let Some((set_key, tables)) = self.key(set, graph)
-                && set_key == key
-            {
-                let feedback = self.history.lookup(key, &tables);
-                self.feedback.insert(set, feedback);
+            for set in sets {
+                if let Some((set_key, tables)) = self.key(set, graph)
+                    && set_key == key
+                {
+                    let feedback = self.history.lookup(key, &tables);
+                    self.feedback.insert(set, feedback);
+                }
             }
         }
         self.complete = true;
@@ -165,6 +162,45 @@ impl HistoryLookup {
     }
 }
 
+/// The sets with exactly the sorted leaf keys of an observed join. A leaf used as often
+/// as it occurs in the graph fixes all its relations. Only a subset needs a choice.
+fn matching_sets(
+    joined: &[JoinKey],
+    relations: &HashMap<JoinKey, JoinSet>,
+) -> Option<Vec<JoinSet>> {
+    // Choosing k of n identical scans can cost more than planning the region itself.
+    const MAX_CHOICES: usize = 64;
+    let mut fixed = JoinSet::new();
+    let mut choices = vec![JoinSet::new()];
+    for group in joined.chunk_by(|a, b| a == b) {
+        let scans = *relations.get(&group[0])?;
+        let count = scans.cardinality() as usize;
+        if group.len() > count {
+            return Some(vec![]);
+        }
+        if group.len() == count {
+            fixed |= scans;
+            continue;
+        }
+        for _ in group {
+            let mut next = JoinSetSet::default();
+            for set in choices {
+                for relation in scans - set {
+                    next.insert(set | JoinSet::new_singleton(relation).ok()?);
+                    if next.len() > MAX_CHOICES {
+                        return None;
+                    }
+                }
+            }
+            choices = next.into_iter().collect();
+        }
+    }
+    for set in &mut choices {
+        *set |= fixed;
+    }
+    Some(choices)
+}
+
 /// The conditions of `edge` over the columns of the scans `scans`, which its condition names
 /// `R{relation}.C{column}`.
 fn edge_conditions(edge: &JoinEdge, scans: &[Option<Description>]) -> Option<Conditions> {
@@ -199,6 +235,7 @@ mod tests {
     use datafusion::object_store::{ObjectStore, ObjectStoreExt};
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_plan::execution_plan::reset_plan_states;
     use datafusion::physical_plan::filter::FilterExec;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
@@ -430,7 +467,93 @@ mod tests {
         history.record(observe(&plan));
         let mut builder = GraphBuilder::new(JoinReorderOptions::default());
         let (graph, _) = builder.build(Arc::clone(&plan)).unwrap().unwrap();
-        let lookup = HistoryLookup::new(Arc::clone(&history), &graph);
+        check_observed_joins(&history, &graph, 2);
+    }
+
+    #[tokio::test]
+    async fn repeated_scans_are_matched_by_their_join_conditions_and_memoized() {
+        let tables = Tables::new();
+        let fact = tables
+            .scan("fact", 1, 100, &[("sale", |i| i), ("ship", |i| i % 10)])
+            .await;
+        let dates = || async { tables.scan("dates", 1, 10, &[("day", |i| i)]).await };
+        let lower = join(dates().await, fact, ("day", "sale"));
+        let plan = join(dates().await, lower, ("day", "ship"));
+        let history = history();
+        let options = JoinReorderOptions {
+            history: Some(Arc::clone(&history)),
+            ..JoinReorderOptions::default()
+        };
+        let mut builder = GraphBuilder::new(options.clone());
+        let (graph, _) = builder.build(Arc::clone(&plan)).unwrap().unwrap();
+        let memo_key = || PlanEnumerator::new(graph.clone(), options.clone()).memo_key(&options);
+        let cold = memo_key().unwrap();
+        let output = collect(Arc::clone(&plan), Arc::clone(&tables.context))
+            .await
+            .unwrap();
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+        history.record(observe(&plan));
+
+        // The join on sale and the full join were observed. The pair on ship was not.
+        check_observed_joins(&history, &graph, 2);
+        let warm = memo_key().unwrap();
+        assert_ne!(warm, cold);
+        assert_eq!(memo_key(), Some(warm));
+        history.clear();
+        assert_eq!(memo_key(), Some(cold));
+    }
+
+    #[test]
+    fn repeated_leaves_choose_distinct_relations() {
+        let key = JoinKey(1);
+        let other = JoinKey(2);
+        let relations = HashMap::from([
+            (key, JoinSet::from_iter(0..3).unwrap()),
+            (other, JoinSet::from_iter(3..5).unwrap()),
+        ]);
+        let sets = matching_sets(&[key, key, other], &relations).unwrap();
+        assert_eq!(sets.len(), 6);
+        assert!(sets.iter().all(|set| set.cardinality() == 3));
+        assert!(matching_sets(&[key; 4], &relations).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn too_many_matches_keep_on_demand_lookup_and_skip_the_memo() {
+        let tables = Tables::new();
+        let copies = async |n| {
+            let scan = || async { tables.scan("d", 1, 10, &[("day", |i| i)]).await };
+            let mut plan = scan().await;
+            for _ in 1..n {
+                plan = join(scan().await, plan, ("day", "day"));
+            }
+            plan
+        };
+        let plan = copies(3).await;
+        collect(Arc::clone(&plan), Arc::clone(&tables.context))
+            .await
+            .unwrap();
+        let history = history();
+        history.record(observe(&plan));
+        // The observed triple matches 120 sets in the larger graph.
+        let mut builder = GraphBuilder::new(JoinReorderOptions::default());
+        let (graph, _) = builder.build(copies(10).await).unwrap().unwrap();
+        let mut lookup = HistoryLookup::new(Arc::clone(&history), &graph);
+        assert!(lookup.observed_joins().is_none());
+        let triple = JoinSet::from_iter(0..3).unwrap();
+        assert_eq!(lookup.feedback(triple, &graph), Some(Feedback::Exact(10.0)));
+        let options = JoinReorderOptions {
+            history: Some(history),
+            ..JoinReorderOptions::default()
+        };
+        assert!(
+            PlanEnumerator::new(graph, options.clone())
+                .memo_key(&options)
+                .is_none()
+        );
+    }
+
+    fn check_observed_joins(history: &Arc<CardinalityHistory>, graph: &QueryGraph, count: usize) {
+        let lookup = HistoryLookup::new(Arc::clone(history), graph);
         let mut found = lookup.observed_joins().unwrap();
         found.sort_by_key(|(set, _)| set.bits());
         // Every set of two or more relations, looked up one by one.
@@ -443,12 +566,12 @@ mod tests {
                 if set.cardinality() < 2 {
                     return None;
                 }
-                let (key, tables) = lookup.key(set, &graph)?;
+                let (key, tables) = lookup.key(set, graph)?;
                 history.lookup(key, &tables).map(|feedback| (set, feedback))
             })
             .collect::<Vec<_>>();
         looked_up.sort_by_key(|(set, _)| set.bits());
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), count);
         assert_eq!(found, looked_up);
     }
 
@@ -516,6 +639,46 @@ mod tests {
         let plan = star(&tables, 1, FACT_ROWS).await;
         // Not run: no operator counted rows.
         assert!(observe(&plan).is_empty());
+    }
+
+    /// The rows observed of the scans of `copy` joined to `d`, each a scan of the same 100 rows,
+    /// once the join has run; and of all the plan's operators.
+    async fn observed_scans(
+        tables: &Tables,
+        d: Arc<dyn ExecutionPlan>,
+        copy: Arc<dyn ExecutionPlan>,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let plan = join(copy, d, ("a", "a"));
+        collect(Arc::clone(&plan), Arc::clone(&tables.context))
+            .await
+            .unwrap();
+        let observations = observe(&plan);
+        let rows = |leaf: bool| {
+            observations
+                .iter()
+                .filter(|observation| !leaf || observation.leaves.len() == 1)
+                .map(|observation| observation.rows)
+                .collect::<Vec<_>>()
+        };
+        (rows(true), rows(false))
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_counts_with_its_scan_is_not_observed() {
+        let tables = Tables::new();
+        // Two scans of their own count 100 rows each.
+        let d = tables.scan("d", 1, 100, &[("a", |i| i)]).await;
+        let other = tables.scan("d", 1, 100, &[("a", |i| i)]).await;
+        let (scans, _) = observed_scans(&tables, d, other).await;
+        assert_eq!(scans, vec![100, 100]);
+        // A copy with state of its own, as the join reorder copies the scan of a dimension's
+        // keys, keeps the scan's counters: each counts the 200 rows of both, which neither
+        // output. Neither is observed; the join over them counts its own.
+        let d = tables.scan("d", 1, 100, &[("a", |i| i)]).await;
+        let copy = reset_plan_states(Arc::clone(&d)).unwrap();
+        let (scans, all) = observed_scans(&tables, d, copy).await;
+        assert!(scans.is_empty(), "{scans:?}");
+        assert!(!all.contains(&200), "{all:?}");
     }
 }
 

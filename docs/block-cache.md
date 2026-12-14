@@ -83,9 +83,13 @@ reads it, and fetches the block again on a mismatch.
 
 ## Changed objects
 
-Blocks are keyed by an object's location, size and entity tag. A listing or HEAD that shows an
-object changed, or a write through the server, drops its cached blocks. A read of an object that
-changes while it is read fails rather than mix versions.
+The cache keys blocks by location, size and the entity tag if known. A worker that learns only
+the size from the plan can read a block from a peer on its first request. Local and peer reads
+require the same size and compare entity tags when both are known. Size alone cannot distinguish
+two versions of the same length.
+
+A listing or HEAD that reveals a change, or a write through the server, drops the object's cached
+blocks. A read that detects a change fails to avoid mixing versions.
 
 ## Writes and prefetch
 

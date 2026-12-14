@@ -566,5 +566,33 @@ fn a_dynamic_filter_keeps_the_probe_rows_its_join_matches() -> Result<()> {
     // The sales filter no dates, as they hold all of them.
     let sold = filter(&sales, &dates, 10_000.0)?;
     assert_eq!((sold.relation, sold.kept, sold.rows), (1, 1.0, 10.0));
+    assert_eq!((dated.keys, sold.keys), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn a_dynamic_filter_reads_each_probe_key_column_once() -> Result<()> {
+    // Returns that join customers and their demographics on one column of the returns, and
+    // the edge between the two that the equalities imply.
+    let mut graph = create_graph_with_custom_distinct_stats(
+        &[1_000_000.0, 1000.0, 100.0],
+        &[Some(1000), Some(1000), Some(100)],
+    )?;
+    let customers = add_equi_join_edge(&mut graph, 1, 0)?;
+    let demographics = add_equi_join_edge(&mut graph, 2, 0)?;
+    let implied = add_equi_join_edge(&mut graph, 1, 2)?;
+    let enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
+    let returns = DPPlan::new_leaf(0, 1_000_000.0)?;
+    let build = DPPlan::new_join(
+        JoinSet::new_singleton(1)?,
+        JoinSet::new_singleton(2)?,
+        vec![implied],
+        0.0,
+        100.0,
+    );
+    let filter = enumerator
+        .probe_filter(&build, &returns, &[customers, demographics], 100_000.0)
+        .ok_or_else(|| DataFusionError::Internal("expected a filter".to_string()))?;
+    assert_eq!((filter.relation, filter.keys), (0, 1));
     Ok(())
 }

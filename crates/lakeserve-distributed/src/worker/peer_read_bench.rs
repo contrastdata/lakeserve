@@ -330,7 +330,7 @@ fn peer_read_bench() {
             scope: Arc::from("memory://bucket"),
             location: path.clone(),
             size: file_bytes,
-            e_tag: e_tag.clone(),
+            e_tag: Some(e_tag.clone()),
             range: start..start + bytes,
         }
     };

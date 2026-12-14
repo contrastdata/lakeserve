@@ -492,7 +492,7 @@ impl BlockServer {
             (Ok(()), Some(serving)) if byte == FETCHING => {
                 self.runtime.spawn(async move {
                     let fetched = store
-                        .read_for_peer(&location, read.size, &read.e_tag, range, &serving)
+                        .read_for_peer(&location, read.size, read.e_tag.as_deref(), range, &serving)
                         .await;
                     if let Err(e) = send_bytes(fetched, stream).await {
                         log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
@@ -501,7 +501,13 @@ impl BlockServer {
                 return;
             }
             (Ok(()), Some(serving)) => {
-                let held = store.read_for_peer(&location, read.size, &read.e_tag, range, &serving);
+                let held = store.read_for_peer(
+                    &location,
+                    read.size,
+                    read.e_tag.as_deref(),
+                    range,
+                    &serving,
+                );
                 send_bytes(held.await, stream).await
             }
         };
@@ -633,7 +639,7 @@ mod tests {
             scope: Arc::from("s3://bucket"),
             location: Path::from("t/0"),
             size: 100,
-            e_tag: "e".into(),
+            e_tag: Some("e".into()),
             range: 0..50,
         };
         assert!(blocks.read(read()).is_some());

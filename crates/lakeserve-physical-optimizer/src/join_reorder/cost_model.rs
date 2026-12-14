@@ -12,6 +12,16 @@ pub struct ProbeFilter {
     pub kept: f64,
     /// The rows of the relation that reach the filter, which it looks up.
     pub rows: f64,
+    /// The distinct key columns of the relation that the filter reads.
+    pub keys: usize,
+}
+
+/// How the join builds its hash table.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinBuild {
+    pub mode: PartitionMode,
+    /// Minimum row width to charge for the build, in the same units as [`DPPlan::width`].
+    pub min_width: f64,
 }
 
 /// Cost model for evaluating the quality of a join plan.
@@ -42,7 +52,7 @@ impl CostModel {
         }
     }
 
-    /// The cost of joining `build` and `probe` in `mode` into `cardinality` rows, and its streams
+    /// The cost of joining `build` and `probe` into `cardinality` rows, and its streams
     /// (see [`DPPlan::streams`]), where the build's dynamic filter keeps `filter`'s fraction of
     /// the rows of a relation of the probe side. The rows of the plans are those they are
     /// expected to hold (see [`DPPlan::expected`]).
@@ -66,7 +76,7 @@ impl CostModel {
         probe: &DPPlan,
         cardinality: f64,
         filter: Option<ProbeFilter>,
-        mode: PartitionMode,
+        JoinBuild { mode, min_width }: JoinBuild,
         skips_probe: bool,
     ) -> (f64, Vec<Stream>) {
         let (build_rows, probe_rows) = (build.expected(), probe.expected());
@@ -77,13 +87,21 @@ impl CostModel {
         // does not pay there, in its join: the rows that the filters of the joins below keep.
         // The more selective filters thus go below, as predicates of equal cost are ordered by
         // their selectivity (Hellerstein and Stonebraker, "Predicate migration", SIGMOD 1993).
-        let lookups = filter.map_or(0.0, |filter| filter.rows * self.filter_lookup_weight);
+        // A lookup decodes and hashes each of its key columns, so a filter on several keys costs
+        // as many times more a row: of two filters that keep about as many rows, the one on
+        // fewer keys goes below, and the other checks only the rows that one keeps.
+        let lookups = filter.map_or(0.0, |filter| {
+            filter.rows * filter.keys.max(1) as f64 * self.filter_lookup_weight
+        });
         let output = self.size(cardinality, build.width + probe.width) * self.output_weight;
-        let build_size = self.size(build_rows, build.width);
+        let build_size = self.size(build_rows, build.width.max(min_width));
         let probe_size = self.size(probe_rows * kept, probe.width);
         // A join that collects its build moves only that side; a partitioned join moves both
         // inputs, as Trino's join reorder counts the network cost of a join.
-        let build_terms = build_size * (self.build_side_weight + self.network_weight);
+        // The fixed-width minimum is for the hash table in memory. Moving the input
+        // still costs its estimated size, as it does on the probe side.
+        let build_terms = build_size * self.build_side_weight
+            + self.size(build_rows, build.width) * self.network_weight;
         let probe_terms = probe_size
             * (self.probe_side_weight
                 + if mode == PartitionMode::CollectLeft {
@@ -147,7 +165,14 @@ impl Default for CostModel {
 mod tests {
     use super::*;
 
-    const COLLECTED: PartitionMode = PartitionMode::CollectLeft;
+    const COLLECTED: JoinBuild = JoinBuild {
+        mode: PartitionMode::CollectLeft,
+        min_width: 0.0,
+    };
+    const PARTITIONED: JoinBuild = JoinBuild {
+        mode: PartitionMode::Partitioned,
+        min_width: 0.0,
+    };
 
     impl CostModel {
         fn compute_cost(&self, build: &DPPlan, probe: &DPPlan, cardinality: f64) -> f64 {
@@ -200,6 +225,24 @@ mod tests {
     }
 
     #[test]
+    fn the_minimum_width_only_affects_building_the_table() {
+        let model = CostModel::default();
+        let build = DPPlan::new_leaf(0, 1000.0).unwrap();
+        let probe = DPPlan::new_leaf(1, 2000.0).unwrap();
+        let cost = |min_width| {
+            let shape = JoinBuild {
+                min_width,
+                ..COLLECTED
+            };
+            model.join(&build, &probe, 500.0, None, shape, false).0
+        };
+        // Doubling the width adds 30% to the hash build alone. A smaller minimum
+        // leaves the estimate intact.
+        assert_eq!(cost(2.0) - cost(1.0), 300.0);
+        assert_eq!(cost(0.5), cost(1.0));
+    }
+
+    #[test]
     fn dynamic_filters_shrink_the_rows_their_probe_side_streams() {
         let model = CostModel::default();
         let dates = DPPlan::new_leaf(0, 100.0).unwrap();
@@ -210,6 +253,7 @@ mod tests {
                 relation,
                 kept,
                 rows: 0.0,
+                keys: 1,
             })
         };
 
@@ -268,6 +312,7 @@ mod tests {
                     relation: 0,
                     kept,
                     rows: 1_000_000.0 * plan.kept(0),
+                    keys: 1,
                 })
             };
             let rows = 1_000_000.0 * first_kept;
@@ -326,10 +371,9 @@ mod tests {
 
         // A partitioned join's exchange reads its probe side whatever the build holds, and a build
         // expected to hold a row is taken to have one.
-        let partitioned = PartitionMode::Partitioned;
         assert_eq!(
-            cost(&tenth, partitioned, true),
-            cost(&tenth, partitioned, false)
+            cost(&tenth, PARTITIONED, true),
+            cost(&tenth, PARTITIONED, false)
         );
         let one = build(1.0);
         assert_eq!(cost(&one, COLLECTED, true), cost(&one, COLLECTED, false));
@@ -341,6 +385,74 @@ mod tests {
     }
 
     #[test]
+    fn a_dynamic_filter_on_fewer_keys_runs_first() {
+        let model = CostModel::default();
+        let sales = DPPlan::new_leaf(0, 1_000_000.0).unwrap();
+        let dates = DPPlan::new_leaf(1, 10.0).unwrap();
+        let returns = DPPlan::new_leaf(2, 10.0).unwrap();
+
+        // The dates keep 2% of the sales by one key, the returns 1% by three: the returns'
+        // filter is the more selective, but each lookup of it costs three of the dates'.
+        let cost = |first: (&DPPlan, f64, usize), second: (&DPPlan, f64, usize)| {
+            let filter = |plan: &DPPlan, kept, keys| {
+                Some(ProbeFilter {
+                    relation: 0,
+                    kept,
+                    rows: 1_000_000.0 * plan.kept(0),
+                    keys,
+                })
+            };
+            let rows = 1_000_000.0 * first.1;
+            let (cost, streams) = model.join(
+                first.0,
+                &sales,
+                rows,
+                filter(&sales, first.1, first.2),
+                COLLECTED,
+                false,
+            );
+            let below = DPPlan::new_join(first.0.join_set, sales.join_set, vec![0], cost, rows)
+                .with_width(2.0)
+                .with_streams(streams);
+            let rows = rows * second.1;
+            model
+                .join(
+                    second.0,
+                    &below,
+                    rows,
+                    filter(&below, second.1, second.2),
+                    COLLECTED,
+                    false,
+                )
+                .0
+        };
+        let (dated, returned) = ((&dates, 0.02, 1), (&returns, 0.01, 3));
+        assert!(cost(dated, returned) < cost(returned, dated));
+
+        // On as many keys, the more selective one runs first.
+        let returned = (&returns, 0.01, 1);
+        assert!(cost(returned, dated) < cost(dated, returned));
+
+        // A filter's lookups cost by its keys.
+        let lookups = |keys| {
+            let filter = Some(ProbeFilter {
+                relation: 0,
+                kept: 1.0,
+                rows: 1_000_000.0,
+                keys,
+            });
+            model
+                .join(&dates, &sales, 1_000_000.0, filter, COLLECTED, false)
+                .0
+                - model
+                    .join(&dates, &sales, 1_000_000.0, None, COLLECTED, false)
+                    .0
+        };
+        assert!((lookups(1) - 20_000.0).abs() < 1e-6);
+        assert!((lookups(3) - 60_000.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn test_partitioned_joins_move_both_inputs() {
         let model = CostModel::default();
         let probe = DPPlan::new_leaf(0, 1_000_000.0).unwrap();
@@ -348,12 +460,9 @@ mod tests {
 
         // output 1.3 * 1,000,000 + build + probe 0.1 * 1,000,000 + moved
         let cost = |mode| model.join(&build, &probe, 1_000_000.0, None, mode, false).0;
+        assert_eq!(cost(COLLECTED), 1_300_000.0 + 1000.0 + 100_000.0 + 1000.0);
         assert_eq!(
-            cost(PartitionMode::CollectLeft),
-            1_300_000.0 + 1000.0 + 100_000.0 + 1000.0
-        );
-        assert_eq!(
-            cost(PartitionMode::Partitioned),
+            cost(PARTITIONED),
             1_300_000.0 + 1000.0 + 100_000.0 + 1_001_000.0
         );
     }

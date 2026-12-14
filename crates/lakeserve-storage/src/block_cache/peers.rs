@@ -9,7 +9,7 @@
 //! distributed mmap, Alluxio's worker reads).
 //!
 //! The store stays the source of truth: a server reads only the version of the object it knows,
-//! named by its size and entity tag, from a peer that holds that version, and reads from the store
+//! checking size and, when both know it, entity tag as for local reads. It reads from the store
 //! when no peer is known to own the block, the owner fails or answers with other bytes than
 //! asked, or answers later than the store would. A slow owner then costs a request to the store,
 //! made alongside the one to the owner (a hedged request; Dean and Barroso, "The Tail at Scale",
@@ -38,10 +38,10 @@ pub struct PeerRead {
     /// The scheme and authority of the object's store, such as `s3://bucket`.
     pub scope: Arc<str>,
     pub location: Path,
-    /// The version of the object that the reader knows, which the peer must hold: its size and
-    /// entity tag.
+    /// The size the peer must match.
     pub size: u64,
-    pub e_tag: String,
+    /// The reader may know only the size from the plan.
+    pub e_tag: Option<String>,
     /// The bytes to read, within the object.
     pub range: Range<u64>,
 }

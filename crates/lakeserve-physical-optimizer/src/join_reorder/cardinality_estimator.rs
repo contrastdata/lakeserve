@@ -16,6 +16,7 @@ use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, JoinType, NullEquality, Statistics};
 use log::trace;
 
+use self::residuals::{Residual, join_residual, residuals};
 use crate::join_reorder::graph::{QueryGraph, RelationNode, StableColumn};
 use crate::join_reorder::join_set::JoinSet;
 use crate::statistics::column_groups::relation_group_domain;
@@ -23,11 +24,13 @@ use crate::statistics::{
     Joined, KeyLineage, SideKey, cross_statistics, join_statistics, scaled_statistics,
 };
 
+mod residuals;
+
 /// A column of a relation of a graph: the relation's id and the column's index in it.
 type RelationKey = (usize, usize);
 
 /// The statistics of a set of relations joined: its rows, and the statistics and lineage of the
-/// columns of its relations that the graph's equalities join on.
+/// columns of its relations that the graph's equalities join on and its other conditions read.
 #[derive(Debug, Clone)]
 pub struct SetStatistics {
     /// The key columns, in the order of the columns of `statistics`.
@@ -150,17 +153,26 @@ pub struct CardinalityEstimator {
     initial_distinct_counts: HashMap<StableColumn, f64>,
     /// The statistics of each relation, by its id.
     leaves: HashMap<usize, Arc<SetStatistics>>,
+    /// The conditions of the edges besides their equalities.
+    residuals: Vec<Residual>,
 }
 
 impl CardinalityEstimator {
     pub fn new(graph: QueryGraph) -> Self {
+        let residuals = residuals(&graph);
         let mut keys: HashMap<usize, Vec<usize>> = HashMap::new();
-        for edge in &graph.edges {
-            for column in edge.equi_pairs.iter().flat_map(|(a, b)| [a, b]) {
-                let columns = keys.entry(column.relation_id).or_default();
-                if !columns.contains(&column.column_index) {
-                    columns.push(column.column_index);
-                }
+        let equalities = graph
+            .edges
+            .iter()
+            .flat_map(|edge| edge.equi_pairs.iter().flat_map(|(a, b)| [a, b]))
+            .map(|column| (column.relation_id, column.column_index));
+        let read = residuals
+            .iter()
+            .flat_map(|residual| residual.columns.iter().copied());
+        for (relation, index) in equalities.chain(read) {
+            let columns = keys.entry(relation).or_default();
+            if !columns.contains(&index) {
+                columns.push(index);
             }
         }
         let leaves = graph
@@ -180,6 +192,7 @@ impl CardinalityEstimator {
             graph,
             initial_distinct_counts: HashMap::new(),
             leaves,
+            residuals,
         };
         estimator.populate_initial_distinct_counts();
         estimator
@@ -199,7 +212,8 @@ impl CardinalityEstimator {
     /// The statistics of sets `left` and `right` joined by `edges`, as the session estimates the
     /// join that the reorder builds of them: on the equalities of the edges between them, less
     /// those that each side already holds equal to another (see
-    /// `Reconstructor::build_join_conditions`), of the join type and null equality of the edges.
+    /// `Reconstructor::build_join_conditions`), and the other conditions that it is the first join
+    /// to hold the relations of, of the join type and null equality of the edges.
     /// Above an inner join, each key holds the leaves of the key it is equated with, as
     /// `column_origins` finds them through the join.
     pub fn join(
@@ -222,6 +236,13 @@ impl CardinalityEstimator {
             .iter()
             .map(|&(l, r)| (left.side(l, &unknown), right.side(r, &unknown)))
             .collect::<Vec<_>>();
+        let residual = join_residual(
+            &self.graph,
+            &self.residuals,
+            (left_set, left),
+            (right_set, right),
+        );
+        let filter = residual.as_ref().map(|residual| residual.filter());
         let Joined {
             rows,
             expected,
@@ -232,6 +253,7 @@ impl CardinalityEstimator {
             &left.statistics,
             &right.statistics,
             &keys,
+            filter.as_ref(),
         )
         .unwrap_or_else(|| {
             let (rows, columns) = cross_statistics(join_type, &left.statistics, &right.statistics);

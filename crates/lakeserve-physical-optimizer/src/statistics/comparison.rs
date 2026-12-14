@@ -17,18 +17,15 @@ const OVERLAPPING_RANGE_INEQUALITY_SELECTIVITY: f64 = 0.5;
 const DENSITY_THRESHOLD: f64 = 1e-3;
 
 /// The fraction of rows `expr` keeps if it compares two columns of `input` (`a < b`, `a = b`),
-/// from the columns' ranges and distinct counts as Trino's `ComparisonStatsCalculator` estimates
-/// it. DataFusion's interval analysis keeps almost every row when the two ranges overlap.
+/// or a column with a constant multiple or offset of another (`a > 1.2 * b`, `a > b + 5`), from
+/// the columns' ranges and distinct counts as Trino's `ComparisonStatsCalculator` estimates it,
+/// with the range of an expression as Trino's `ScalarStatsCalculator` derives it. DataFusion's
+/// interval analysis keeps almost every row when the two ranges overlap.
 pub(super) fn comparison_selectivity(expr: &dyn PhysicalExpr, input: &Statistics) -> Option<f64> {
     let binary = expr.downcast_ref::<BinaryExpr>()?;
-    let column = |expr: &Arc<dyn PhysicalExpr>| {
-        let column = expr.downcast_ref::<Column>()?;
-        Some(ColumnEstimate::new(
-            input.column_statistics.get(column.index())?,
-            *input.num_rows.get_value()?,
-        ))
-    };
-    let (left, right) = (column(binary.left())?, column(binary.right())?);
+    let rows = *input.num_rows.get_value()?;
+    let operand = |expr| ColumnEstimate::of(expr, input, rows);
+    let (left, right) = (operand(binary.left())?, operand(binary.right())?);
     match binary.op() {
         Operator::Eq => equality_selectivity(&left, &right),
         Operator::NotEq => {
@@ -218,6 +215,52 @@ struct ColumnEstimate {
 }
 
 impl ColumnEstimate {
+    /// The estimate of `expr` over `rows` rows of `input`: of a column, a cast of one that keeps
+    /// its order, or a column times a positive constant or plus or minus a constant, whose range
+    /// the constant scales or shifts and whose distinct values and nulls it keeps.
+    fn of(expr: &Arc<dyn PhysicalExpr>, input: &Statistics, rows: usize) -> Option<Self> {
+        if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+            return Self::of(cast.expr(), input, rows);
+        }
+        if let Some(cast) = expr.downcast_ref::<TryCastExpr>() {
+            return Self::of(cast.expr(), input, rows);
+        }
+        if let Some(column) = expr.downcast_ref::<Column>() {
+            return Some(Self::new(
+                input.column_statistics.get(column.index())?,
+                rows,
+            ));
+        }
+        let binary = expr.downcast_ref::<BinaryExpr>()?;
+        let constant =
+            |expr: &Arc<dyn PhysicalExpr>| to_f64(expr.downcast_ref::<Literal>()?.value());
+        let (operand, k, op) = match (constant(binary.left()), constant(binary.right())) {
+            (None, Some(k)) => (Self::of(binary.left(), input, rows)?, k, *binary.op()),
+            (Some(k), None) if matches!(binary.op(), Operator::Multiply | Operator::Plus) => {
+                (Self::of(binary.right(), input, rows)?, k, *binary.op())
+            }
+            _ => return None,
+        };
+        let map = |value: f64| match op {
+            Operator::Multiply if k > 0.0 => Some(value * k),
+            Operator::Plus => Some(value + k),
+            Operator::Minus => Some(value - k),
+            _ => None,
+        };
+        let range = match operand.range {
+            Some(range) => Some(Range {
+                low: map(range.low)?,
+                high: map(range.high)?,
+                distinct: range.distinct,
+            }),
+            None => {
+                map(0.0)?;
+                None
+            }
+        };
+        Some(Self { range, ..operand })
+    }
+
     fn new(statistics: &ColumnStatistics, rows: usize) -> Self {
         let distinct = statistics.distinct_count.get_value().map(|&d| d as f64);
         let range = match (
@@ -458,6 +501,43 @@ mod tests {
         let plan = dates((28, 2490), (0, 2551));
         let rows = filtered_rows(Arc::clone(&plan), compare(&plan, 1, Operator::Gt, 0))?;
         assert!((500..=510).contains(&rows), "{rows}");
+        Ok(())
+    }
+
+    #[test]
+    fn constant_multiples_and_offsets_move_the_range() -> Result<()> {
+        // Both columns run from 1 to 100.
+        let plan = table("t", 1000, &[100, 100]);
+        let shifted = |op: Operator, by: Operator, k: i64| -> Arc<dyn PhysicalExpr> {
+            let column = |index: usize| -> Arc<dyn PhysicalExpr> {
+                Arc::new(Column::new(plan.schema().field(index).name(), index))
+            };
+            Arc::new(BinaryExpr::new(
+                column(0),
+                op,
+                Arc::new(BinaryExpr::new(column(1), by, lit(k))),
+            ))
+        };
+        assert_eq!(
+            filtered_rows(
+                Arc::clone(&plan),
+                shifted(Operator::Lt, Operator::Plus, 200)
+            )?,
+            1000
+        );
+        assert_eq!(
+            filtered_rows(
+                Arc::clone(&plan),
+                shifted(Operator::Gt, Operator::Plus, 200)
+            )?,
+            0
+        );
+        let doubled = filtered_rows(
+            Arc::clone(&plan),
+            shifted(Operator::Gt, Operator::Multiply, 2),
+        )?;
+        let plain = filtered_rows(Arc::clone(&plan), compare(&plan, 0, Operator::Gt, 1))?;
+        assert!(0 < doubled && doubled < plain, "{doubled} {plain}");
         Ok(())
     }
 
