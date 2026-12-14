@@ -75,6 +75,14 @@ those it ran on average. A task counts as having waited only as far as other tas
 A task that ran alone and took longer than estimated, such as a whole query's joins, waited for
 nothing. The coordinator also counts the core time each task takes from other tasks running there.
 
+Two queries that read the same columns can take very different amounts of CPU. For example,
+hashing strings can cost more than counting them. For a single scan with several ranges and no
+exchange, the coordinator can raise its estimate using recent executions of the same work.
+A worker reports CPU and elapsed time on the final message of a successful whole run if no other
+task ran alongside it. Two runs must support the increase. The estimate expires after two minutes
+and applies only to the same operators, expressions, columns and ranges. The coordinator weighs
+the extra CPU against the cost of starting more tasks, their queues and fetching their data.
+
 Spreading a query can save time on an idle cluster when several workers hold different parts of
 its input. On a busy cluster the extra wait can outweigh that saving. A query that runs whole goes
 to the worker where it is expected to finish first. A worker that holds its ranges is preferred

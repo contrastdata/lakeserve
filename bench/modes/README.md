@@ -60,6 +60,12 @@ fails (non-zero exit) when:
 commands, point lookups, small joins and previews. Run it with many passes (`--passes 10`) and
 `compare.py --p90`. A change that helps large queries must not cost these.
 
+`repeated-scans.json` compares aggregates on the same TPC-DS SF10 columns with different CPU
+costs. Use `--passes 7` and inspect the individual runs as well as the median. On a cluster, the
+first executions can teach the coordinator to spread later ones. The first spread may need
+file metadata on several workers. Run with reuse off and at defaults, and check the cheaper
+queries that read the same columns. The files must span several ranges for placement to matter.
+
 `values.json` joins TPC-H tables to `VALUES` lists: as a join's build side (inner, semi, cross, a
 mapping, a few thousand keys), as the side a left join keeps, and as a `UNION ALL` branch. It
 measures what a stage that carries rows held in memory changes.

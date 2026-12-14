@@ -11,7 +11,7 @@ pub(crate) mod join_distribution;
 mod join_pruning_worker_tests;
 mod partition_collected_joins;
 mod placement;
-pub(crate) use spread::Memory;
+pub(crate) use spread::{History, Memory};
 pub(crate) mod portability;
 mod qualify;
 mod runtime_filters;
@@ -769,7 +769,11 @@ fn expected_workers(
         options,
         Weighing::Predict,
     );
-    Ok(if whole.is_some() { 1 } else { workers.len() })
+    Ok(if whole.ranking.is_some() {
+        1
+    } else {
+        workers.len()
+    })
 }
 
 /// The workers ranked for running `plan`, which reads `scans`, whole on one of them, if it runs
@@ -786,20 +790,37 @@ fn single_worker_ranking(
     workers: &[WorkerInfo],
     options: &DistributedOptions,
     weighing: Weighing,
-) -> Option<WholeRun> {
+) -> Weighed {
     if !small {
-        return None;
+        return Weighed::default();
     }
     // Peer reads where they happen: of files of stores the caches serve, on workers that serve.
     let stores = scans.files.iter().map(|&(store, _)| store);
     let peer_reads = split::reads_peers(options.peer_cache_reads, workers, stores);
-    let (stages, collects) = spread_stages(plan);
+    let learn = workers.len() > 1
+        && options.spread_by_cost
+        && !scans.pruned
+        && scans.build_bytes == 0
+        && scans.splits.len() == 1
+        && scans.ranges() > 1;
+    let (stages, collects, shape) = spread_stages(plan, learn);
+    let shape = shape.map(|operators| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = twox_hash::XxHash3_64::default();
+        operators.hash(&mut hasher);
+        for (store, file) in &scans.files {
+            store.hash(&mut hasher);
+            file.object_meta.e_tag.hash(&mut hasher);
+            file.object_meta.version.hash(&mut hasher);
+        }
+        hasher.finish()
+    });
     let reads = if workers.len() > 1 && options.spread_by_cost && collects {
         spread_reads(plan, scans, options, workers)
     } else {
         HashMap::new()
     };
-    let (ranking, idle) = whole_or_spread(
+    whole_or_spread(
         cluster,
         scans.splits.iter().flat_map(|(node, splits)| {
             let read = reads.get(node).copied().unwrap_or_default();
@@ -811,30 +832,48 @@ fn single_worker_ranking(
         options,
         weighing,
         peer_reads,
-    );
-    ranking.map(|ranking| {
-        let expected = ranking
-            .first()
-            .and_then(|&(worker, _)| idle.get(worker).copied());
-        WholeRun { ranking, expected }
-    })
+        shape,
+    )
 }
 
-/// A query that runs whole on one worker.
-struct WholeRun {
-    /// The workers it may run on, the best first, with the bytes each holds of what it reads.
-    ranking: Vec<(usize, u64)>,
-    /// The seconds it is estimated to take on the first of them when idle, if estimated.
-    expected: Option<f64>,
+/// The idle costs of the chosen placement and, for a whole run, its worker ranking.
+#[derive(Default)]
+struct Weighed {
+    ranking: Option<Vec<(usize, u64)>>,
+    idle: Vec<f64>,
+    work: Option<u64>,
+    measured: bool,
 }
 
 /// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
 /// for each hash repartition, which becomes an exchange between stages. Also whether
 /// any join could repeat a scan on several workers, worth inspecting the stages for.
-fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> (usize, bool) {
+fn spread_stages(plan: &Arc<dyn ExecutionPlan>, learn: bool) -> (usize, bool, Option<u64>) {
+    use std::hash::{Hash, Hasher};
     let mut collects = false;
     let mut stages = 1;
+    let mut shape = learn.then(twox_hash::XxHash3_64::default);
     let _ = plan.apply(|node| {
+        if let Some(hash) = &mut shape {
+            node.name().hash(hash);
+            if let Some(aggregate) =
+                node.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>()
+            {
+                for expression in aggregate.aggr_expr() {
+                    expression.fun().name().hash(hash);
+                    expression.is_distinct().hash(hash);
+                }
+            }
+            if node
+                .apply_expressions(&mut |expression| {
+                    expression.hash(hash);
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .is_err()
+            {
+                shape = None;
+            }
+        }
         collects =
             collects || portability::split(node.as_ref()) == portability::Split::CollectsBuild;
         if node
@@ -850,7 +889,13 @@ fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> (usize, bool) {
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    (stages, collects)
+    (
+        stages,
+        collects,
+        shape
+            .filter(|_| stages == 1 && !collects)
+            .map(|hash| hash.finish()),
+    )
 }
 
 /// Whether weighing a piece of work places it, and so records the choice that the next weighing
@@ -867,6 +912,7 @@ enum Weighing {
 /// its ranges instead, in `stages` stages, as [`spread::choose`] weighs it by where its ranges
 /// were read and how busy the workers are. Without `spread_by_cost`, or with one worker, it
 /// runs whole on the worker owning the most of it.
+#[expect(clippy::too_many_arguments)]
 fn whole_or_spread<'a>(
     cluster: &Cluster,
     splits: impl Iterator<Item = (&'a Split, Read)> + Clone,
@@ -876,15 +922,27 @@ fn whole_or_spread<'a>(
     options: &DistributedOptions,
     weighing: Weighing,
     peer_reads: bool,
-) -> (Option<Vec<(usize, u64)>>, Vec<f64>) {
+    shape: Option<u64>,
+) -> Weighed {
     if workers.len() < 2 || !options.spread_by_cost {
         let ranges = splits.map(|(split, _)| split);
-        return (Some(split::by_owned_bytes(workers, ranges)), vec![]);
+        return Weighed {
+            ranking: Some(split::by_owned_bytes(workers, ranges)),
+            ..Weighed::default()
+        };
     }
     let splits: Vec<_> = splits.collect();
     let recent = cluster.recent(workers);
-    let work = work_key(&splits);
-    let previous = cluster.previous_choice(work);
+    let ranges = work_key(&splits);
+    let work = shape.map(|shape| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = twox_hash::XxHash3_64::default();
+        (ranges, shape, decoded).hash(&mut hasher);
+        hasher.finish()
+    });
+    let (previous, history) = cluster.previous_choice(ranges, work);
+    let measured =
+        history.and_then(|history| history.price(cluster, decoded, workers, options, peer_reads));
     let (choice, idle, memory) = spread::choose(
         splits,
         decoded,
@@ -895,13 +953,20 @@ fn whole_or_spread<'a>(
         cluster.locality(),
         previous,
         peer_reads,
+        measured,
     );
     if weighing == Weighing::Place {
-        cluster.remember_choice(work, memory);
+        cluster.remember_choice(ranges, memory);
     }
-    match choice {
-        spread::Choice::Whole(ranking) => (Some(ranking), idle),
-        spread::Choice::Spread => (None, idle),
+    let ranking = match choice {
+        spread::Choice::Whole(ranking) => Some(ranking),
+        spread::Choice::Spread => None,
+    };
+    Weighed {
+        work,
+        measured: measured.is_some(),
+        ranking,
+        idle,
     }
 }
 
@@ -1124,6 +1189,8 @@ struct StagePlanner<'a> {
     shares: Option<Vec<f64>>,
     /// What placing split stages did since it was last taken: one cut's worth.
     fanout_stats: RefCell<FanoutStats>,
+    /// The single scan already priced as a complete query, including its expressions.
+    single_scan: RefCell<Option<Weighed>>,
     /// The session's options, by which a scan's streams share its files or not; scans are
     /// steered only with them (see [`crate::steer`]).
     config: Option<&'a ConfigOptions>,
@@ -1174,6 +1241,7 @@ impl<'a> StagePlanner<'a> {
             estimates: Estimates::unregistered(),
             shares,
             fanout_stats: RefCell::default(),
+            single_scan: RefCell::default(),
             config: None,
         }
     }
@@ -1568,7 +1636,7 @@ impl<'a> StagePlanner<'a> {
             self.options,
             Weighing::Place,
         );
-        let single = whole.is_some();
+        let single = whole.ranking.is_some();
         if scans.pruned {
             let counter = match single {
                 true => &JOIN_PRUNING.single_worker,
@@ -1589,7 +1657,11 @@ impl<'a> StagePlanner<'a> {
                 scans.build_bytes
             );
         }
-        let Some(whole) = whole else {
+        let work = whole.work;
+        let Some(ranking) = whole.ranking else {
+            if work.is_some() {
+                *self.single_scan.borrow_mut() = Some(whole);
+            }
             log::debug!(
                 "query {}: scans read about {} bytes in {ranges} ranges; fanning out",
                 self.query.id,
@@ -1597,11 +1669,10 @@ impl<'a> StagePlanner<'a> {
             );
             return Ok(None);
         };
-        let WholeRun {
-            ranking: whole,
-            expected,
-        } = whole;
-        let ranking = whole
+        let expected = ranking
+            .first()
+            .and_then(|&(worker, _)| whole.idle.get(worker).copied());
+        let ranking = ranking
             .into_iter()
             .map(|(w, bytes)| (self.workers[w].id.clone(), bytes))
             .collect();
@@ -1625,6 +1696,7 @@ impl<'a> StagePlanner<'a> {
             routing_builds: encoded.routing_builds,
             reads: split::reads(scans.splits.iter().flat_map(|(_, splits)| splits)),
             expected,
+            work,
             owned_ranges: owned_ranges.into(),
             ..StageTask::new(Role::WorkerWhole, placement, encoded.plan)
         };

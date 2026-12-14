@@ -49,7 +49,7 @@ struct State {
     /// How long the tasks of this coordinator took on each worker lately.
     task_times: Arc<TaskTimes>,
     /// Whether each piece of work small enough for one worker was last spread.
-    choices: std::sync::Mutex<HashMap<u64, crate::planner::Memory>>,
+    choices: std::sync::Mutex<Choices>,
     /// What the workers' stages observe, for the coordinator's history, if it keeps one.
     reports: Option<Arc<Reports>>,
     /// What the stages of queries that run for EXPLAIN ANALYZE measured.
@@ -89,6 +89,16 @@ impl std::fmt::Debug for Cluster {
             .finish()
     }
 }
+
+/// Placement history is shared by queries that read the same data. Their CPU costs
+/// can differ, so keep them separately by the operations on that data.
+#[derive(Default, Debug)]
+struct Choices {
+    placements: HashMap<u64, crate::planner::Memory>,
+    executions: HashMap<u64, crate::planner::History>,
+}
+
+const MAX_CHOICES: usize = 1 << 16;
 
 impl Cluster {
     /// The cluster of `coordinator`'s workers.
@@ -259,27 +269,44 @@ impl Cluster {
             .collect()
     }
 
-    /// Whether the work of `key` was last spread, if it was weighed before.
-    pub(crate) fn previous_choice(&self, key: u64) -> Option<crate::planner::Memory> {
+    fn choices(&self) -> std::sync::MutexGuard<'_, Choices> {
         self.0
             .choices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .copied()
     }
 
-    /// Remembers whether the work of `key` was spread; a bounded memory, forgotten when full.
+    pub(crate) fn previous_choice(
+        &self,
+        key: u64,
+        work: Option<u64>,
+    ) -> (
+        Option<crate::planner::Memory>,
+        Option<crate::planner::History>,
+    ) {
+        let choices = self.choices();
+        (
+            choices.placements.get(&key).copied(),
+            work.and_then(|work| choices.executions.get(&work).copied()),
+        )
+    }
+
     pub(crate) fn remember_choice(&self, key: u64, memory: crate::planner::Memory) {
-        let mut choices = self
-            .0
-            .choices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if choices.len() >= 1 << 16 {
-            choices.clear();
+        let placements = &mut self.choices().placements;
+        if placements.len() >= MAX_CHOICES {
+            placements.clear();
         }
-        choices.insert(key, memory);
+        placements.insert(key, memory);
+    }
+
+    pub(crate) fn observe_work(&self, key: u64, sample: lakeserve_mesh::proto::TaskCost) {
+        let executions = &mut self.choices().executions;
+        if executions.len() >= MAX_CHOICES {
+            executions.clear();
+        }
+        let history =
+            crate::planner::History::observe(executions.get(&key).copied(), sample, Instant::now());
+        executions.insert(key, history);
     }
 
     pub(crate) fn routing(&self) -> HashMap<String, lakeserve_mesh::RoutingReport> {

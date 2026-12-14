@@ -1063,6 +1063,84 @@ async fn a_small_query_spreads_over_the_owners_that_hold_its_ranges() {
     assert_eq!(placer.place_leaf(&partitioned, false).len(), 1);
 }
 
+#[tokio::test]
+async fn learning_must_cover_the_cost_of_opening_a_scan_on_new_workers() {
+    let workers = [worker("a", 4), worker("b", 4)];
+    let options = DistributedOptions::default();
+    let placer = planner(&workers, &options).await;
+    let cluster = &placer.query.cluster;
+    let now = std::time::Instant::now();
+    let sample = lakeserve_mesh::proto::TaskCost {
+        cpu_us: 200_000,
+        elapsed_us: 60_000,
+    };
+    let first = History::observe(None, sample, now);
+    let history = History::observe(Some(first), sample, now);
+    assert_eq!(
+        history.price(cluster, 1 << 20, &workers, &options, true),
+        None
+    );
+    let cheaper = DistributedOptions {
+        dynamic_scans_cold_us: 10_000,
+        ..options.clone()
+    };
+    assert_eq!(
+        history.price(cluster, 1 << 20, &workers, &cheaper, true),
+        Some(0.2)
+    );
+    assert_eq!(
+        history.price(cluster, 300 << 20, &workers, &cheaper, true),
+        None
+    );
+}
+
+#[tokio::test]
+async fn only_the_measured_query_spreads_its_small_scan() {
+    let workers = [
+        worker("a", 4),
+        worker("b", 4),
+        worker("c", 4),
+        worker("d", 4),
+    ];
+    let options = DistributedOptions::default();
+    let scan = files_of("t", 16, 256 << 10);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::clone(&scan)));
+    let mut placer = planner(&workers, &options).await;
+    let cluster = placer.query.cluster.clone();
+    let scans = SingleWorkerScans::of(&plan, options.replicated_rows_inline_max_size)
+        .unwrap()
+        .unwrap();
+    let reads = split::reads(&scans.splits[0].1);
+    for worker in &workers {
+        cluster.locality().record(&worker.id, &reads[..]);
+    }
+    let weigh = |plan: &Arc<dyn ExecutionPlan>, weighing| {
+        let scans = SingleWorkerScans::of(plan, options.replicated_rows_inline_max_size)
+            .unwrap()
+            .unwrap();
+        single_worker_ranking(&cluster, plan, &scans, true, &workers, &options, weighing)
+    };
+    let first = weigh(&plan, Weighing::Place);
+    assert!(first.ranking.is_some());
+    let key = first.work.unwrap();
+    let sample = lakeserve_mesh::proto::TaskCost {
+        cpu_us: 400_000,
+        elapsed_us: 120_000,
+    };
+    cluster.observe_work(key, sample);
+    assert!(weigh(&plan, Weighing::Predict).ranking.is_some());
+    cluster.observe_work(key, sample);
+    assert!(weigh(&plan, Weighing::Predict).ranking.is_none());
+    let different = weigh(&count_of(Arc::clone(&scan)), Weighing::Predict);
+    assert_ne!(different.work, Some(key));
+    assert!(different.ranking.is_some());
+    assert!(placer.single_worker_plan(&plan).unwrap().is_none());
+    let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
+        panic!("a scan is a leaf stage");
+    };
+    assert!(placer.place_leaf(&partitioned, false).len() > 1);
+}
+
 /// Two files in one bucket group always travel together. A second nonempty group
 /// lets the other worker take part and read a second copy of the build.
 #[test]
@@ -1196,15 +1274,16 @@ async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does(
             &options,
             weighing,
             false,
+            None,
         )
-        .0
+        .ranking
     };
     for _ in 0..3 {
         assert!(weigh(Weighing::Predict).is_none(), "spread over the owners");
     }
-    assert!(cluster.previous_choice(key).is_none());
+    assert!(cluster.previous_choice(key, None).0.is_none());
     assert!(weigh(Weighing::Place).is_none());
-    assert!(cluster.previous_choice(key).is_some());
+    assert!(cluster.previous_choice(key, None).0.is_some());
 }
 
 /// A join that keeps its build side's rows has no other placement in a stage than splitting its

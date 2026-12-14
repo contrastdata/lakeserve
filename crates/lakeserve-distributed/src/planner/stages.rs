@@ -121,6 +121,14 @@ impl StagePlanner<'_> {
         let mut tasks = vec![];
         let writers = writer_partitions(plan)?;
         let assignments = self.place_leaf(partitioned, writers.is_some());
+        let work = if writers.is_none() && assignments.len() == 1 {
+            self.single_scan
+                .borrow()
+                .as_ref()
+                .and_then(|scan| scan.work)
+        } else {
+            None
+        };
         let assignments = match writers {
             Some(writers) => size_writer_assignments(assignments, writers)
                 .into_iter()
@@ -186,6 +194,7 @@ impl StagePlanner<'_> {
                 routing_builds: encoded.routing_builds,
                 reads,
                 expected,
+                work,
                 owned_ranges: owned_ranges.into(),
                 steering,
                 ..StageTask::new(Role::WorkerStage, placement, encoded.plan)

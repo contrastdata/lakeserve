@@ -103,9 +103,14 @@ impl StreamSender {
     }
 
     /// Ends the stream.
-    pub async fn finish(mut self) -> MeshResult<()> {
+    pub async fn finish(self) -> MeshResult<()> {
+        self.finish_with(Bytes::new()).await
+    }
+
+    /// Ends the stream with a small trailer on the end frame, outside the data window.
+    pub async fn finish_with(mut self, trailer: Bytes) -> MeshResult<()> {
         self.finished = true;
-        self.close(FrameKind::End, Bytes::new()).await
+        self.close(FrameKind::End, trailer).await
     }
 
     /// Fails the stream with `error`.

@@ -172,7 +172,18 @@ impl StagePlanner<'_> {
             .map(|scan| scan.config.object_store_url.as_str());
         let peer_reads =
             super::split::reads_peers(self.options.peer_cache_reads, self.workers, stores);
-        let (ranking, idle) = match small {
+        let super::Weighed { ranking, idle, .. } = match small {
+            true if let Some(scan) = self
+                .single_scan
+                .borrow()
+                .as_ref()
+                .filter(|scan| scan.measured) =>
+            {
+                super::Weighed {
+                    idle: scan.idle.clone(),
+                    ..super::Weighed::default()
+                }
+            }
             true => whole_or_spread(
                 &self.query.cluster,
                 units.iter().flat_map(|unit| {
@@ -186,8 +197,9 @@ impl StagePlanner<'_> {
                 self.options,
                 Weighing::Place,
                 peer_reads,
+                None,
             ),
-            false => (None, vec![]),
+            false => super::Weighed::default(),
         };
         let ranking: Option<Vec<usize>> =
             ranking.map(|ranking| ranking.into_iter().map(|(worker, _)| worker).collect());
