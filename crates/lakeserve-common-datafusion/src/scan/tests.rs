@@ -107,6 +107,8 @@ impl ObjectStore for ControlledStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        // Exercise a batch that yields before returning its bytes.
+        tokio::task::yield_now().await;
         self.gates[location].notified().await;
         self.inner.get_ranges(location, ranges).await
     }
@@ -248,13 +250,13 @@ async fn local_probe_reads_the_file_once_and_keeps_it_on_error() -> Result<()> {
     let store = controlled.clone() as Arc<dyn ObjectStore>;
     let pruning = id_equals(345_678)?;
     let probing = Probing::new(true);
-    // Release only one request. Both groups' headers and blocks must arrive together.
+    // Both groups' headers and blocks must arrive together, with the file kept
+    // for the second group's hit.
     controlled.gates[&path].notify_one();
-    let read = pruning.probe(&store, &file, &metadata, &probing);
-    futures::pin_mut!(read);
-    let Poll::Ready(Some(reads)) = futures::poll!(&mut read) else {
-        return datafusion_common::internal_err!("expected a single batch and a retained file");
-    };
+    let reads = pruning
+        .probe(&store, &file, &metadata, &probing)
+        .await
+        .expect("a retained file");
     assert_eq!(controlled.requests.load(Ordering::SeqCst), 1);
     assert_eq!(reads.len(), 4);
     for (range, bytes) in reads {
