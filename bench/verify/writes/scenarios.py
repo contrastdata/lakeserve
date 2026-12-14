@@ -20,7 +20,7 @@ DEFAULT_PROPERTIES = {"write.parquet.compression-codec": "zstd"}
 
 BRANCH = "writes to branches and WAP are rejected (W3)"
 PROCEDURE = "procedure not implemented (W4)"
-MAINTENANCE = "table maintenance, which Lakeserve leaves to Spark or the catalog's table optimizers"
+MAINTENANCE = "maintenance procedure left to Spark or the catalog's table optimizers"
 
 
 @dataclasses.dataclass
@@ -890,19 +890,17 @@ add(
              steps=[Step("CALL bench.system.ancestors_of('{t}')", result=lambda rows: [(len(rows),)], write=False)]),
     Scenario("procedure/rewrite-data-files", setup=MANY_FILES,
              steps=[Step("CALL bench.system.rewrite_data_files(table => '{t}', options => map('min-input-files', '2'))",
-                         result=counts(0, 1, 3))], xfail=MAINTENANCE),
+                         result=counts(0, 1, 3))]),
     Scenario("procedure/rewrite-data-files-v3", setup=MANY_FILES[:1] + [
         "ALTER TABLE {t} SET TBLPROPERTIES ('format-version' = '3')"] + MANY_FILES[1:],
         steps=[Step("CALL bench.system.rewrite_data_files(table => '{t}', options => map('min-input-files', '2'))",
-                    result=counts(0, 1, 3))], lineage=True,
-        xfail=MAINTENANCE),
+                    result=counts(0, 1, 3))], lineage=True),
     Scenario("procedure/rewrite-data-files-sort", setup=MANY_FILES,
              steps=[Step("CALL bench.system.rewrite_data_files(table => '{t}', strategy => 'sort', "
-                         "sort_order => 'id DESC', options => map('min-input-files', '2'))", result=counts(0, 1, 3))],
-             xfail=MAINTENANCE),
+                         "sort_order => 'id DESC', options => map('min-input-files', '2'))", result=counts(0, 1, 3))]),
     Scenario("procedure/expire-snapshots", setup=MANY_FILES,
              steps=[Step("CALL bench.system.expire_snapshots(table => '{t}', older_than => TIMESTAMP '2999-01-01', "
-                         "retain_last => 1)", result=counts(0, 3))], xfail=MAINTENANCE),
+                         "retain_last => 1)", result=counts(0, 3))]),
     Scenario("procedure/rewrite-manifests", setup=MANY_FILES,
              steps=[Step("CALL bench.system.rewrite_manifests('{t}')", result=counts(0, 1))], xfail=MAINTENANCE),
     Scenario("procedure/rewrite-position-delete-files", setup=base("cat", 2, MOR) + [

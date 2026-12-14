@@ -96,6 +96,12 @@ class Server:
             raise AssertionError(f"{sql!r} failed with {status}: {result.get('error')}")
         return result
 
+    def one_row(self, sql):
+        result = self.ok(sql)
+        if len(result["rows"]) != 1:
+            raise AssertionError(f"{sql!r} did not return one row: {result}")
+        return dict(zip((column["name"] for column in result["columns"]), result["rows"][0]))
+
 
 failures = []
 
@@ -181,8 +187,10 @@ def checks(server):
 def table_checks(binary, data):
     os.makedirs(data, exist_ok=True)
     server = Server(binary, data)
-    files = "SELECT count(*) FROM local.db.events.files WHERE content = 0"
-    rows = "SELECT count(*), sum(id) FROM db.events"
+    files = "SELECT file_path FROM local.db.events.files WHERE content = 0"
+    snapshots = "SELECT snapshot_id, operation FROM local.db.events.snapshots"
+    rows = "SELECT id, s FROM db.events ORDER BY id"
+    expected = [[str(event_id), f"event {event_id}"] for event_id in range(1, 13)]
     try:
         server.start()
         server.ok("CREATE TABLE plain (x INT) USING iceberg")
@@ -190,20 +198,40 @@ def table_checks(binary, data):
         check("tables are created in the default database",
               server.ok("SELECT sum(x) FROM default.plain")["rows"] == [["3"]])
         server.ok("CREATE NAMESPACE db")
-        server.ok("CREATE TABLE db.events (id BIGINT, s STRING) USING iceberg")
-        for i in range(1, 13):
-            server.ok(f"INSERT INTO db.events VALUES ({i}, 'event {i}')")
-        check("each insert writes a data file", server.ok(files)["rows"] == [["12"]], server.ok(files))
-        check("the rows are written", server.ok(rows)["rows"] == [["12", "78"]])
-        for procedure in ("rewrite_data_files", "expire_snapshots"):
-            status, result = server.query(f"CALL local.system.{procedure}(table => 'db.events')")
-            check(f"{procedure} is left to Spark or the catalog",
-                  status == 400 and "table maintenance" in result.get("error", ""), (status, result))
+        server.ok("CREATE TABLE db.events (id BIGINT, s STRING) USING iceberg "
+                  "TBLPROPERTIES ('lakeserve.maintenance.enabled' = 'false')")
+        for event_id, label in expected:
+            server.ok(f"INSERT INTO db.events VALUES ({event_id}, '{label}')")
+        before = {row[0] for row in server.ok(files)["rows"]}
+        check("each insert writes a data file", len(before) == len(expected), before)
+        check("the rows are written", server.ok(rows)["rows"] == expected)
+        original = server.ok(snapshots)["rows"]
+
+        rewrite = server.one_row("CALL local.system.rewrite_data_files(table => 'db.events', "
+                                 "options => map('rewrite-all', 'true'))")
+        after = {row[0] for row in server.ok(files)["rows"]}
+        check("rewrite_data_files compacts the data files",
+              0 < len(after) < len(before) and after.isdisjoint(before)
+              and rewrite["rewritten_data_files_count"] == str(len(before))
+              and rewrite["added_data_files_count"] == str(len(after)) and rewrite["failed_data_files_count"] == "0",
+              (before, after, rewrite))
+        history = server.ok(snapshots)["rows"]
+        replacement = [row for row in history if row[1] == "replace"]
+        check("rewrite_data_files adds one replace snapshot",
+              original and len(replacement) == 1 and sorted(history) == sorted(original + replacement), history)
+        check("rewrite_data_files preserves the rows", server.ok(rows)["rows"] == expected)
+
+        expiry = server.one_row("CALL local.system.expire_snapshots(table => 'db.events', "
+                                "older_than => TIMESTAMP '2999-01-01', retain_last => 1)")
+        remaining = server.ok(snapshots)["rows"]
+        check("expire_snapshots keeps only the replacement snapshot", remaining == replacement, remaining)
+        check("expire_snapshots deletes the replaced files", expiry["deleted_data_files_count"] == str(len(before)), expiry)
+        check("expire_snapshots preserves the rows", server.ok(rows)["rows"] == expected)
         check("new files are not orphan candidates",
               server.ok("CALL local.system.remove_orphan_files(table => 'db.events', dry_run => true)")["rows"] == [])
         server.stop()
         server.start()
-        check("tables and rows survive a restart", server.ok(rows)["rows"] == [["12", "78"]])
+        check("tables and rows survive a restart", server.ok(rows)["rows"] == expected)
         tables = {row[1] for row in server.ok("SHOW TABLES IN db")["rows"]}
         check("the catalog survives a restart", tables == {"events"}, tables)
         table = os.path.join(data, "warehouse", "db", "events")
