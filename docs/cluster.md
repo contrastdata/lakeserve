@@ -101,7 +101,7 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   Each estimate needs eight reads in the last ten seconds. One held read prices the initial
   wait. The extra time per byte is the ratio of the prior scan rate to the measured transfer
   rate, relative to a warm read. The store wait is four first-byte times (the default 100 ms
-  at 25 ms per round trip) at most 100 ms. A peer costs no more than the store. Missing or
+  at 25 ms per round trip). A peer costs no more than the store. Missing or
   stale measurements fall back independently to the configured store cost and the peer
   estimates of 2 ms and 20% extra time. Setting either cold cost to a non-default value
   keeps the fixed model.

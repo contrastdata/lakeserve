@@ -86,8 +86,7 @@ impl Priors {
             return self;
         };
         if sample.store_first_byte_us > 0 {
-            self.store_costs.0 =
-                (STORE_ROUND_TRIPS * sample.store_first_byte_us as f64).min(self.store_costs.0);
+            self.store_costs.0 = STORE_ROUND_TRIPS * sample.store_first_byte_us as f64;
         }
         if sample.held_read_us > 0 && sample.held_bytes_per_second > 0 {
             self.cold_us = sample.held_read_us as f64;
@@ -733,6 +732,12 @@ mod tests {
         });
         let measured = fallback.observed(timings);
         assert_eq!(measured.store_costs.0, 72_000.0);
+        let slow = fallback.observed(Some(ScanTimings {
+            store_first_byte_us: 32_000,
+            ..Default::default()
+        }));
+        assert_eq!(slow.store_costs.0, 128_000.0);
+        assert_eq!(slow.cold_us, fallback.cold_us);
         assert_eq!(measured.cold_us, 4_000.0);
         assert_eq!(measured.cold_slowdown, 1.25);
         let local = measured
