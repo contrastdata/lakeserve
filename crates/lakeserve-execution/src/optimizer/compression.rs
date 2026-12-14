@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
@@ -32,6 +32,7 @@ use self::dictionary::{Columns, Dictionary, DictionaryExec};
 use super::columns::{Demand, Inputs, address, inputs, read, rebuilt, visits};
 use crate::options::LakeserveOptions;
 use crate::reuse_rows::recompute;
+use crate::shared_subplans::SharedSubplanExec;
 
 type Plan = Arc<dyn ExecutionPlan>;
 
@@ -46,41 +47,61 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
     {
         return Ok(plan);
     }
-    let estimates = Estimates::of_session(config);
+    let estimates = std::cell::LazyCell::new(|| Estimates::of_session(config));
     // Leave most of the pool for the hash tables and anything above them.
     let mut room =
         site.process.query_memory.unwrap_or(u64::MAX) / site.concurrent.max(1) as u64 / 8;
-    let rewritten = Arc::clone(&plan).transform_up(|node| {
-        let Some(agg) = node.downcast_ref::<AggregateExec>() else {
-            return Ok(Transformed::no(node));
-        };
-        if matches!(
-            agg.mode(),
-            AggregateMode::Final | AggregateMode::FinalPartitioned
-        ) {
-            // Only a complete local plan exposes all users of its partitioning.
-            if matches!(site.role, Role::Local | Role::WorkerWhole)
-                && let Some(plan) = through_final(agg)?
+    // A shared producer may feed readers with different plans. Neither its
+    // partitioning nor its IDs can depend on which copy happens to run first.
+    let rewritten = Arc::clone(&plan).transform_down_up(
+        |node| {
+            if node.is::<SharedSubplanExec>() {
+                Ok(Transformed::new(node, false, TreeNodeRecursion::Jump))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        },
+        |node| {
+            let Some(agg) = node.downcast_ref::<AggregateExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            if matches!(
+                agg.mode(),
+                AggregateMode::Final | AggregateMode::FinalPartitioned
+            ) {
+                // Only a complete local plan exposes all users of its partitioning.
+                if matches!(site.role, Role::Local | Role::WorkerWhole)
+                    && let Some(plan) = through_final(agg)?
+                {
+                    return Ok(Transformed::yes(plan));
+                }
+                return Ok(Transformed::no(node));
+            }
+            if !agg
+                .schema()
+                .fields()
+                .iter()
+                .take(agg.group_expr().expr().len())
+                .any(|f| string(f.data_type()))
             {
-                return Ok(Transformed::yes(plan));
+                return Ok(Transformed::no(node));
             }
-            return Ok(Transformed::no(node));
-        }
-        let mut region = Region {
-            estimates: &estimates,
-            batch_size: config.batch_size(),
-            room,
-            replacements: HashMap::new(),
-            decode: vec![],
-        };
-        match region.aggregate(agg)? {
-            Some(new) => {
-                room = region.room;
-                Ok(Transformed::yes(new))
+            let mut region = Region {
+                estimates: &estimates,
+                batch_size: config.batch_size(),
+                room,
+                replacements: HashMap::new(),
+                decode: vec![],
+            };
+            match region.aggregate(agg)? {
+                Some(new) => {
+                    room = region.room;
+                    Ok(Transformed::yes(new))
+                }
+                None => Ok(Transformed::no(node)),
             }
-            None => Ok(Transformed::no(node)),
-        }
-    });
+        },
+    );
     match rewritten {
         Ok(new) if !new.transformed || input_requirements_hold(&new.data) => Ok(new.data),
         // In particular, a parent may still need the original string hash.
@@ -161,7 +182,6 @@ impl Region<'_> {
             agg.mode(),
             AggregateMode::Partial | AggregateMode::Single | AggregateMode::SinglePartitioned
         ) || !unordered(agg)
-            || !(0..group.expr().len()).any(|i| string(agg.schema().field(i).data_type()))
         {
             return Ok(None);
         }

@@ -19,11 +19,15 @@ use datafusion::physical_plan::filter::FilterExecBuilder;
 use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{Partitioning, collect, displayable};
 use lakeserve_common_datafusion::session::topology::{ProcessResources, Role};
 
 use super::*;
 use crate::options::default_session_options;
+use crate::reuse_rows::none_remote;
+use crate::shared_subplans::share_subplans;
+use crate::test_source::Source;
 
 fn site() -> Site {
     Site {
@@ -91,8 +95,14 @@ fn joined(partitioned: bool, probes: usize) -> Result<Plan> {
             ],
         )?]);
     }
-    let mut left: Plan = MemorySourceConfig::try_new_exec(&dimensions, build, None)?;
-    let mut right: Plan = MemorySourceConfig::try_new_exec(&facts, probe, None)?;
+    let mut left: Plan = Arc::new(Source::over(
+        Some(0),
+        MemorySourceConfig::try_new_exec(&dimensions, build, None)?,
+    ));
+    let mut right: Plan = Arc::new(Source::over(
+        Some(probes as u64),
+        MemorySourceConfig::try_new_exec(&facts, probe, None)?,
+    ));
     let l = col("key", &left.schema())?;
     let r = col("fk", &right.schema())?;
     let mode = if partitioned {
@@ -434,6 +444,23 @@ fn a_parent_join_cannot_pair_partitions_by_independently_assigned_ids() -> Resul
         Arc::ptr_eq(&plan, &after),
         "{}",
         displayable(after.as_ref()).indent(true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_repeated_groups_once_and_still_encode_independent_work() -> Result<()> {
+    let branch = |n| grouped(joined(false, n)?, &["a", "b"], vec![], None);
+    let make = || UnionExec::try_new(vec![branch(1024)?, branch(1024)?, branch(2048)?]);
+    let cfg = config();
+    let shared = share_subplans(make()?, cfg.options(), &none_remote)?;
+    let compressed = compress(shared, &cfg, &site())?;
+    let text = displayable(compressed.as_ref()).indent(true).to_string();
+    assert_eq!(text.matches("SharedSubplanExec").count(), 2, "{text}");
+    assert_eq!(text.matches("DictionaryEncodeExec").count(), 1, "{text}");
+    assert_eq!(
+        sorted(make()?, cfg.clone()).await?,
+        sorted(compressed, cfg).await?
     );
     Ok(())
 }
