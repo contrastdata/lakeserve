@@ -217,6 +217,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Small filtered `LIMIT` queries on Parquet can open fewer files on one node or a worker.
+  When the first file's statistics suggest it can fill the limit, an unordered scan starts
+  with one or two files. It opens more as files fall short, with a single 2 ms head start
+  before all streams can read. Ordered reads and scans without usable bounds are unchanged.
+
 - Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
   `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its
   equalities match it. A comparison keeps the share of the matched pairs that Trino's
