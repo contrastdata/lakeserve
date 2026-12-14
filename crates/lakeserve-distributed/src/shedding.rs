@@ -45,6 +45,8 @@ use lakeserve_mesh::{RoutingReport, WorkerInfo};
 /// out.
 const STEPS: [(f64, f64); 3] = [(0.75, 0.25), (0.5, 0.45), (0.25, 0.65)];
 
+pub(crate) const MIN_LEAD: f64 = STEPS[0].1;
+
 /// How far below its entry a worker's lead must fall for it to take a larger share again.
 const RELEASE_MARGIN: f64 = 0.10;
 

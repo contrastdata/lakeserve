@@ -23,12 +23,33 @@ the plan runs.
 
 ## Placement under load
 
-A stage whose scans are split between workers is placed when its query starts: each 64 MiB file
-range goes to the worker that rendezvous hashing prefers for it, which caches it, within
-`lakeserve.distributed.fanout_load_bound` of the worker's share of the stage: by default its share
-exactly when the workers read one another's caches, as a range given to another worker then reads
-from its owner's cache, and a quarter over it when such a range would come from object storage. Every worker reports
-to its coordinators, about once a second, how busy its CPU has been over the last two seconds or so,
+For a split stage, rendezvous hashing gives each 64 MiB file range a preferred worker, its
+owner. When no worker is shedding load, the coordinator keeps the same assignment across
+queries. Each worker takes up to its share of the stage's bytes with peer reads and up to
+1.25 times its share without them.
+
+When a worker sheds load and other processes are using at least a quarter of its CPU,
+large unbucketed S3 scans with peer caches and at least four ranges per worker use
+estimated finish times. A burst from Lakeserve's own queries can shift from one worker
+to another while a placement is running. Without evidence of outside load, placement
+keeps its stable byte bounds to avoid moving cached data back and forth.
+
+The coordinator first accounts for every
+range on its owner, or on a previous reader that holds its columns if the owner does not.
+It estimates when each worker will finish from its recent delays, available scan streams
+and the cost of reading each range. It weights the requested columns equally and prices
+each where the worker can read it, locally, from the owner or from storage. It considers
+the largest ranges first and moves one
+only if the earlier finish pays for the extra work and clears the same margin as a move
+during execution. Planning uses the existing worker reports and the coordinator's record
+of reads. It sends no probes.
+
+A positive `lakeserve.distributed.fanout_load_bound` always limits each worker to that
+multiple of its share of the stage's bytes. Stages that write, use scoped credentials, keep
+bucket groups together or have too few ranges also keep placement by bytes.
+
+Every worker reports to its coordinators about once a second how busy its CPU has been
+over the last two seconds or so,
 the host's or, under a cgroup quota, the quota's (`worker/cpu.rs`). Where the kernel counts how
 long runnable tasks wait for a CPU (`/proc/schedstat`), a worker also reports its CPU's demand: the
 busy share plus the tasks that waited, per core, as the load average counts them (under a quota,
@@ -41,10 +62,11 @@ one, and of the busy share otherwise. With
 `lakeserve.distributed.fanout_load_aware`, a worker whose CPU has stayed much busier than the
 workers' median sheds (`shedding.rs`): whatever keeps it busy, it takes three quarters, half or a
 quarter of its share, until its lead has stayed well below that for 10 seconds, longer if it sheds
-again soon after. Weighted rendezvous hashing makes it give up the same ranges whatever the query,
-each to the worker next in that range's ranking, so its cache moves to one other worker per range
-and comes back when it recovers. The other workers take shed ranges only within their own bound;
-what they have no room for stays with its owner. Stages too small to shed a few ranges of, and
+again soon after. For placement by finish time the coordinator scales the streams of
+workers under outside load by that share, counting at least the CPU the worker is already
+getting plus any idle CPU.
+With a byte bound, weighted rendezvous hashing gives up the same ranges across queries, each
+to the next worker with room for it. Stages too small to shed a few ranges of, and
 stages that write, are placed by cores. Single-worker queries go by counts of running work,
 which already hold Lakeserve's own work on a worker; with `lakeserve.distributed.single_load_aware`
 they count a shedding worker as its share of its cores only when its own process would not lead the
