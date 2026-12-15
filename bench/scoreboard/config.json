@@ -19,10 +19,7 @@
   },
   "plans": {
     "nightly": [
-      {"suite": "small", "modes": ["local", "cluster"], "rounds": 8, "passes": 12, "drop_caches": true},
-      {"suite": "tpch", "modes": ["local", "cluster"], "rounds": 5, "passes": 4, "drop_caches": true},
-      {"suite": "tpcds", "modes": ["local", "cluster"], "rounds": 3, "passes": 3, "drop_caches": true},
-      {"suite": "clickbench", "modes": ["local", "cluster"], "rounds": 3, "passes": 3, "drop_caches": true}
+      {"suite": "clickbench", "modes": ["local", "cluster"], "rounds": 4, "passes": 4, "drop_caches": true}
     ],
     "smoke": [
       {"suite": "small", "modes": ["local", "cluster"], "rounds": 6, "passes": 8, "drop_caches": true},

@@ -19,6 +19,8 @@ otherwise return its kept rows, and the time would say nothing of how it runs.
 import argparse, contextlib, hashlib, http.client, json, os, pathlib, re, socket, subprocess, sys
 import tempfile, time
 
+from diagnose import metrics, changes
+
 HERE = pathlib.Path(__file__).resolve().parent
 SECRET = 'c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA==\n'
 FLOAT = re.compile(r'-?\d+\.\d+(?:[eE][-+]?\d+)?')
@@ -258,6 +260,9 @@ def main():
                                    config['memory_mib'], env, out / 'scratch') as server:
                             for p in range(step['passes']):
                                 for name, sql in queries:
+                                    observe = mode == 'cluster' and name in ('q20', 'q21', 'q23')
+                                    if observe:
+                                        before = metrics(server)
                                     c0, host0, t = server.cpu(), busy_seconds(), time.monotonic()
                                     ok, text, count = server.query(sql, a.timeout)
                                     wall = time.monotonic() - t
@@ -268,6 +273,7 @@ def main():
                                            error=None if ok else text,
                                            # CPU that other processes spent meanwhile.
                                            foreign_cpu=round(busy_seconds() - host0 - sum(cpu), 3),
+                                           metrics=changes(server, before) if observe else None,
                                            **{'pass': p})
                                     if not ok and not server.alive():
                                         raise RuntimeError(f'server died on {name}')
