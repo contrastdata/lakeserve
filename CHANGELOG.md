@@ -94,6 +94,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Shared Arrow allocations count once per buffered statement. Large Arrow IPC requests
+  could hit the insert memory limit even when the retained rows fit in the buffer.
+- Buffered inserts that exhaust the Iceberg metadata retries now report a serialization
+  failure (PostgreSQL `40001`, HTTP `503` with `Retry-After`) when publication definitely
+  failed. An unknown outcome still requires checking the table before retrying.
 - A coordinator stopping on SIGTERM or SIGINT lets buffered inserts compete for a place
   to commit. Closing admission used to refuse the final flush along with new requests.
 - Query history recorded the rows of an operator whose row counters another operator of the same

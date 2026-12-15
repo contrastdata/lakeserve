@@ -1,7 +1,8 @@
 """Exercise concurrent buffered inserts against a temporary warehouse, locally or with two workers.
 
 python bench/writes/buffered.py /path/to/lakeserve --mode cluster --clients 32 --wait-ms 100
-For bulk inserts prebuild the payloads with PyArrow (budget about 38 client bytes per row).
+Payloads are prebuilt. Budget about 38 bytes per row for Arrow, 112 for --wide or 56 for NDJSON.
+For bulk inserts install PyArrow. Add --wide for a seeded 96-byte random string per row.
 python bench/writes/buffered.py /path/to/lakeserve --format arrow --clients 16 --requests 10 \
     --rows 100000 --wait-ms 500 --batch-statements 16 --no-reader --verify-iceberg
 Use the same arguments for a base binary that ignores the new table properties. For an independent
@@ -45,16 +46,32 @@ def arrow_payload(index, args):
 
     first = index * args.rows
     ids = np.arange(first, first + args.rows, dtype=np.int64)
-    part = (ids % args.partitions).astype(np.int32)
-    digits = pc.utf8_lpad(pc.cast(pa.array(ids), pa.string()), width=16, padding='0')
-    batch = pa.record_batch({'id': ids, 'part': part,
-                             'body': pc.binary_join_element_wise('event ', digits, '')})
+    if args.wide:
+        rng = np.random.default_rng(index)
+        alphabet = np.frombuffer(b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-', dtype='uint8')
+        data = alphabet[rng.integers(0, len(alphabet), size=args.rows * 96, dtype=np.uint8)]
+        offsets = np.arange(args.rows + 1, dtype=np.int32) * 96
+        body = pa.Array.from_buffers(pa.string(), args.rows, [None, pa.py_buffer(offsets), pa.py_buffer(data)])
+        keys = args.partitions if args.partitions > 1 else 100
+        part = rng.integers(0, keys, size=args.rows, dtype=np.int32)
+    else:
+        part = (ids % args.partitions).astype(np.int32)
+        digits = pc.utf8_lpad(pc.cast(pa.array(ids), pa.string()), width=16, padding='0')
+        body = pc.binary_join_element_wise('event ', digits, '')
+    batch = pa.record_batch({'id': ids, 'part': part, 'body': body})
     dst = pa.BufferOutputStream()
     with pa.ipc.new_stream(dst, batch.schema) as stream:
         step = args.ipc_batch_rows or args.rows
         for offset in range(0, args.rows, step):
             stream.write_batch(batch.slice(offset, step))
     return dst.getvalue().to_pybytes()
+
+
+def ndjson_payload(index, args):
+    first = index * args.rows
+    return ''.join(
+        f'{{"id":{row},"part":{row % args.partitions},"body":"event {row:016d}"}}\n'
+        for row in range(first, first + args.rows)).encode()
 
 
 def counters(server):
@@ -93,12 +110,11 @@ def measure(server, warehouse, args):
     sql('SET lakeserve.max_staleness_secs = 0')
     sql('CREATE TABLE events (id BIGINT, part INT, body STRING) USING iceberg' +
         partition + (f' TBLPROPERTIES ({settings})' if settings else ''))
-    # A single IPC batch per request and a sliced stream carry the same logical rows.
-    # Keep client-side Arrow generation out of both CPU and wall-time measurements.
-    payloads = None
-    if args.format == 'arrow':
-        payloads = [arrow_payload(i, args) for i in range(args.clients * args.requests)]
-    headers = {'Content-Type': 'application/vnd.apache.arrow.stream' if payloads else 'application/x-ndjson'}
+    # Keep client-side generation out of the measurements for both formats.
+    arrow = args.format == 'arrow'
+    encode = arrow_payload if arrow else ndjson_payload
+    payloads = [encode(i, args) for i in range(args.clients * args.requests)]
+    headers = {'Content-Type': 'application/vnd.apache.arrow.stream' if arrow else 'application/x-ndjson'}
     start = threading.Barrier(args.clients + 1, timeout=120)
     done = threading.Event()
 
@@ -114,19 +130,14 @@ def measure(server, warehouse, args):
                     delay = started + index / args.rate - time.monotonic()
                     if delay > 0:
                         time.sleep(delay)
-                if payloads:
-                    payload = payloads[index]
-                else:
-                    first = index * args.rows
-                    payload = ''.join(
-                        f'{{"id":{row},"part":{row % args.partitions},"body":"event {row:016x}"}}\n'
-                        for row in range(first, first + args.rows)).encode()
+                payload = payloads[index]
                 t = time.monotonic()
                 result = json.loads(request(server.http, '/v1/ingest?table=events', payload,
                                             conn=conn, headers=headers))
                 if result['rows'] != args.rows or result['snapshot_id'] is None:
                     raise RuntimeError(result)
-                samples.append((time.monotonic() - t, result['snapshot_id']))
+                finished = time.monotonic()
+                samples.append((finished - t, result['snapshot_id'], finished - started))
         finally:
             conn.close()
         return samples
@@ -168,7 +179,7 @@ def measure(server, warehouse, args):
     metadata = max((table / 'metadata').glob('v*.metadata.json'),
                    key=lambda path: int(path.name[1:].split('.')[0]))
     snapshots = {s['snapshot-id'] for s in json.loads(metadata.read_text())['snapshots']}
-    if snapshots != {s for _, s in samples}:
+    if snapshots != {s for _, s, _ in samples}:
         raise RuntimeError('acknowledged snapshot IDs differ from the snapshots in Iceberg')
     if args.verify_iceberg:
         import numpy as np
@@ -177,7 +188,7 @@ def measure(server, warehouse, args):
         tab = StaticTable.from_metadata(metadata.as_uri())
         seen = np.zeros(expected, dtype=np.bool_)
         row_count = 0
-        acknowledgements = np.array([snapshot for _, snapshot in samples], dtype=np.int64)
+        acknowledgements = np.array([snapshot for _, snapshot, _ in samples], dtype=np.int64)
         # Check each row against the snapshot reported to that particular caller.
         # The warehouse is append-only and no compactor runs during this test.
         for manifest in tab.current_snapshot().manifests(tab.io):
@@ -193,9 +204,14 @@ def measure(server, warehouse, args):
                         row_count += len(ids)
         if row_count != expected or not seen.all():
             raise RuntimeError('independent reader found missing or duplicate rows')
+    # Under overload a client can fall behind its intended send time. Count that
+    # delay as part of paced latency even when requests have to wait at the client.
+    scheduled = times([end - i / args.rate for i, (_, _, end) in enumerate(samples)]) if args.rate else None
+    files = list(table.rglob('*.parquet'))
     return dict(rows=expected, seconds=round(duration, 3), rows_per_s=round(expected / duration),
-                commits=len(snapshots), files=len(list(table.rglob('*.parquet'))),
-                inserts=times([t for t, _ in samples]), scans=times(scans), cpu_s=cpu,
+                input_bytes=sum(map(len, payloads)), latest_metadata_bytes=metadata.stat().st_size,
+                commits=len(snapshots), files=len(files), parquet_bytes=sum(f.stat().st_size for f in files),
+                inserts=times([t for t, _, _ in samples]), scheduled=scheduled, scans=times(scans), cpu_s=cpu,
                 peak_mib=server.peaks(), metrics=metrics)
 
 
@@ -207,6 +223,7 @@ def main():
     ap.add_argument('--requests', type=int, default=20, help='per client')
     ap.add_argument('--rows', type=int, default=128, help='per request')
     ap.add_argument('--format', choices=['ndjson', 'arrow'], default='ndjson')
+    ap.add_argument('--wide', action='store_true', help='Arrow with random 96-byte strings and random keys')
     ap.add_argument('--ipc-batch-rows', type=int, help='rows per Arrow batch, default one batch per request')
     ap.add_argument('--no-reader', action='store_true', help='isolate writes, still check the final table')
     ap.add_argument('--rate', type=int, help='pace arrivals at this many requests/s across clients')
@@ -218,6 +235,8 @@ def main():
     ap.add_argument('--buffer-bytes', type=int)
     ap.add_argument('--verify-iceberg', action='store_true')
     args = ap.parse_args()
+    if args.wide and args.format != 'arrow':
+        ap.error('--wide requires --format arrow')
     if args.ipc_batch_rows is not None and (args.ipc_batch_rows <= 0 or args.format != 'arrow'):
         ap.error('--ipc-batch-rows requires --format arrow and a positive number of rows')
     if min(args.clients, args.requests, args.rows, args.partitions) <= 0 or (args.rate is not None and args.rate <= 0):

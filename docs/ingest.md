@@ -125,8 +125,31 @@ Each coordinator has its own memory limit, queue and commit schedule. With multi
 coordinators, routing a table's small inserts to one of them can reduce snapshots and
 small files. Correctness does not depend on affinity. Other coordinators and direct appends
 can commit concurrently. There is no global order across clients or automatic replay on
-failover. For a workload check on one node or two workers, see the
-[buffered insert benchmark](../bench/writes/buffered.py).
+failover.
+
+### Measuring a workload
+
+The [buffered insert benchmark](../bench/writes/buffered.py) starts a temporary warehouse.
+For example, to run a coordinator with two workers and a concurrent reader, install
+`pyiceberg[pyarrow]` and run the following from the checkout.
+
+```sh
+python bench/writes/buffered.py /path/to/lakeserve --mode cluster \
+  --format arrow --wide --rows 10000 --clients 16 --requests 18 \
+  --wait-ms 500 --batch-statements 16 --verify-iceberg
+```
+
+The benchmark prebuilds the requests and times the writes through the last reply.
+`--wide` uses a random 96-byte string and a random integer key. Omit it for a short
+string derived from the row ID. Pass `--no-reader` to isolate inserts. With
+`--rate`, compare the latency from each scheduled arrival (`scheduled`) with that from
+the actual send (`inserts`). A growing gap means the clients are falling behind.
+
+Check commits, file sizes and the size of the latest metadata file alongside throughput.
+A high rate of small commits creates snapshot history even on a table that fits in memory.
+Repeat with a longer run and the table's intended [maintenance](maintenance.md) policy.
+The benchmark runs all processes on one host and `--maintained` applies file pressure
+without running a compactor.
 
 ## When an insert is refused
 
