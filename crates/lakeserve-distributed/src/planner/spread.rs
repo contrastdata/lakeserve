@@ -347,9 +347,18 @@ pub(super) fn choose(
         .collect();
     let mut ranking = fallback;
     ranking.sort_by_key(|&worker| std::cmp::Reverse(held[worker]));
-    // Keep locality order for costs tied to clock precision. Summing
-    // identical outcomes can differ by rounding as sample counts vary.
-    let rank_cost = |worker: usize| (wholes[worker].0 * 1e9).round();
+    // For a first read or a learned price, sample counts must not break
+    // locality ties by rounding. Keep the existing full-precision ranking
+    // for cached work priced by bytes, including the inputs of joins.
+    let stabilize = measured.is_some() || most.iter().all(|&held| held == 0.0);
+    let rank_cost = |worker: usize| {
+        let seconds = wholes[worker].0;
+        if stabilize {
+            (seconds * 1e9).round()
+        } else {
+            seconds
+        }
+    };
     ranking.sort_by(|&a, &b| rank_cost(a).total_cmp(&rank_cost(b)));
     let whole = wholes[ranking[0]].0;
     let (spread, spread_idle) = cost(&shares(None, false), stages);
@@ -865,12 +874,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_sample_counts_do_not_break_locality_ties() {
+    fn idle_sample_counts_do_not_break_ties_for_cold_or_measured_scans() {
         let workers = workers();
         let splits = splits(12, 8 << 20);
         let refs: Vec<_> = splits.iter().collect();
         let locality = ReadLocality::default();
-        let rank = |recent: &[Recent]| {
+        let rank = |recent: &[Recent], measured| {
             let (choice, _, _) = choose(
                 partitioned(&refs),
                 60 << 20,
@@ -881,22 +890,22 @@ mod tests {
                 &locality,
                 None,
                 true,
-                None,
+                measured,
             );
             order(&choice)
         };
-        for cached in [0, 1] {
+        for (cached, measured) in [(0, None), (1, Some(0.1))] {
             for worker in &workers {
                 locality.record(&worker.id, &split::reads(&splits[..cached])[..]);
             }
             let mut recent = vec![Recent::default(); workers.len()];
-            let idle = rank(&recent);
+            let idle = rank(&recent, measured);
             for count in 1..=64 {
                 recent[idle[0]].delays = vec![0.0; count];
-                assert_eq!(rank(&recent), idle);
+                assert_eq!(rank(&recent, measured), idle);
             }
             recent[idle[0]] = loaded(3.0);
-            assert_ne!(rank(&recent)[0], idle[0]);
+            assert_ne!(rank(&recent, measured)[0], idle[0]);
         }
     }
 
