@@ -660,3 +660,35 @@ async fn a_row_group_holds_what_it_allocates_before_its_first_row() {
         }
     }
 }
+
+#[test]
+fn encoder_payload_counts_only_the_values_in_a_slice() -> datafusion::common::Result<()> {
+    use datafusion::arrow::array::{
+        ArrayRef, BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, StringArray,
+        StringViewArray,
+    };
+    let large = "w".repeat(2 << 20);
+    let text = vec![large.as_str(), "kept", "a longer string", "end"];
+    let binary: Vec<_> = text.iter().map(|value| value.as_bytes()).collect();
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(text.clone())),
+        Arc::new(LargeStringArray::from(text.clone())),
+        Arc::new(StringViewArray::from(text)),
+        Arc::new(BinaryArray::from(binary.clone())),
+        Arc::new(LargeBinaryArray::from(binary.clone())),
+        Arc::new(BinaryViewArray::from(binary)),
+    ];
+    let batch = RecordBatch::try_from_iter(
+        columns
+            .into_iter()
+            .enumerate()
+            .map(|(i, column)| (i.to_string(), column)),
+    )?;
+    assert!(payload_bytes(&batch) > PAYLOAD_PER_ENCODER_TASK);
+    assert_eq!(
+        payload_bytes(&batch.slice(1, 2)),
+        6 * ("kept".len() + "a longer string".len())
+    );
+    assert_eq!(payload_bytes(&batch.slice(4, 0)), 0);
+    Ok(())
+}
