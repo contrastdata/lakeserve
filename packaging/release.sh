@@ -36,3 +36,24 @@ else
   shasum -a 256 "$archive" | cut -d ' ' -f 1 > "$archive.sha256"
 fi
 echo "built $archive ($version)"
+
+# This temporary benchmark branch compares b4062c7d with the proposed Bloom
+# delta on the same base. Both builds use the same checkout and release settings.
+test "$target" = linux-aarch64
+test "$(git write-tree --prefix=crates/)" = 49b0103fc775d3a64a1921581c5c57982f8b3445
+base="$out/baseline-lakeserve-$target.tar.gz"
+mv "$archive" "$base"
+mv "$archive.sha256" "$base.sha256"
+git apply --index bench/scoreboard/remote-bloom.patch
+test "$(git write-tree --prefix=crates/)" = 7485788600d8f5d2794357fbb6081b3afa465ec3
+cargo build --profile "$profile" -p lakeserve
+binary="${CARGO_TARGET_DIR:-target}/$profile/lakeserve"
+if cmp -s "$stage/lakeserve" "$binary"; then
+  echo 'Expected distinct executables' >&2
+  exit 1
+fi
+echo 'Binary hashes, main then main with the Bloom change'
+sha256sum "$stage/lakeserve" "$binary"
+cp "$binary" "$stage/lakeserve"
+tar -czf "$archive" -C "$stage" lakeserve LICENSE NOTICE THIRD-PARTY-LICENSES.txt
+sha256sum "$archive" | cut -d ' ' -f 1 > "$archive.sha256"

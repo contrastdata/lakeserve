@@ -1,0 +1,817 @@
+diff --git a/crates/lakeserve-common-datafusion/src/scan/bloom.rs b/crates/lakeserve-common-datafusion/src/scan/bloom.rs
+index 10b405e7..14058f7d 100644
+--- a/crates/lakeserve-common-datafusion/src/scan/bloom.rs
++++ b/crates/lakeserve-common-datafusion/src/scan/bloom.rs
+@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+ use bytes::Bytes;
+ use datafusion::arrow::datatypes::SchemaRef;
+ use datafusion::datasource::listing::PartitionedFile;
+-use datafusion::datasource::physical_plan::parquet::bloom_filters_rule_out_file;
+-use datafusion::object_store::path::Path;
+-use datafusion::object_store::{GetOptions, GetRange, ObjectStore};
++use datafusion::datasource::physical_plan::parquet::{
++    BloomFilterStatistics, bloom_filters_rule_out_file,
++};
++use datafusion::object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
+ use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+ use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
+ use datafusion::parquet::arrow::async_reader::AsyncFileReader;
++use datafusion::parquet::bloom_filter::Sbbf;
+ use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
+ use datafusion::parquet::file::metadata::ParquetMetaData;
+ use datafusion::physical_expr::utils::Guarantee;
+@@ -18,7 +20,30 @@ use datafusion_pruning::PruningPredicate;
+ use futures::FutureExt;
+ use futures::future::BoxFuture;
+
+-use super::MAX_PLANNED_FILES;
++use super::{CachedProbe, MAX_PLANNED_FILES};
++
++// DataFusion's bloom_filters_rule_out_file leaves filters up to this size to the scan
++// (PROBE_ABOVE_BYTES in datasource-parquet). It also needs both offset and length.
++const PROBE_ABOVE_BYTES: i32 = 64 * 1024;
++
++/// Whole filters cost more CPU than a block. Give them a short trial, extending
++/// it by one kept file for every file they save. A cache miss counts as a keep.
++const SMALL_FILTER_TRIAL: isize = 8;
++
++/// A row group without a large filter. Planning can still rule it out if the cache
++/// already holds a small filter, often in the slice it fetched for the footer.
++struct SmallFilter<'a> {
++    group: usize,
++    column: usize,
++    name: &'a str,
++    range: Range<u64>,
++}
++
++#[derive(Default)]
++struct Filters<'a> {
++    large: Vec<Range<u64>>,
++    small: Vec<SmallFilter<'a>>,
++}
+
+ /// A predicate a scan applies, over its files' schema, that planning checks against the files'
+ /// Bloom filters: a file they rule out is not scanned at all.
+@@ -38,38 +63,95 @@ impl BloomPruning {
+         metadata: &Arc<ParquetMetaData>,
+         probing: &Probing,
+     ) -> Option<Vec<(Range<u64>, Bytes)>> {
+-        let filters = self.probe_filters(metadata, probing);
+-        if filters.is_empty() {
++        let Filters { large, small } = self.probe_filters(metadata, probing);
++        if large.is_empty() && small.is_empty() {
+             probing.finish(false, 0);
+             return Some(vec![]);
+         }
+         let mut reader = RecordingReader {
+             store: Arc::clone(store),
+-            location: file.object_meta.location.clone(),
++            meta: &file.object_meta,
++            cached: probing.cached_probe.as_deref(),
+             local: probing.local_files,
+-            filters,
++            filters: large,
+             metadata: Arc::clone(metadata),
+             requested: 0,
+             read: vec![],
+         };
+-        let ruled_out =
++        // Keep the large probes (and their prefetch for workers) even if a
++        // short final group may match. Only decode whole filters if the large
++        // filters ruled out all the other groups.
++        let large_absent = if reader.filters.is_empty() {
++            true
++        } else if small.is_empty() {
+             bloom_filters_rule_out_file(&mut reader, metadata, &self.predicate, &self.file_schema)
+-                .await;
++                .await
++        } else {
++            let groups = metadata
++                .row_groups()
++                .iter()
++                .enumerate()
++                .filter(|(i, _)| small.binary_search_by_key(i, |f| f.group).is_err())
++                .map(|(_, group)| group.clone())
++                .collect();
++            // DataFusion checks every group in the supplied metadata. The
++            // small filters must prove absence for each group omitted here.
++            let large = ParquetMetaData::new(metadata.file_metadata().clone(), groups);
++            bloom_filters_rule_out_file(&mut reader, &large, &self.predicate, &self.file_schema)
++                .await
++        };
++        let ruled_out = large_absent
++            && (small.is_empty() || self.small_absent(file, metadata, probing, &small));
+         probing.finish(ruled_out, reader.requested);
+         (!ruled_out).then_some(reader.read)
+     }
+
+-    /// The filters planning may probe, in file order. A scan can use even one filter, but
+-    /// planning can rule out the file only if it can probe at least one in every row group.
+-    /// For remote files a partial probe still warms the cache and supplies blocks to workers,
+-    /// avoiding a round trip when the scan opens the file.
+-    fn probe_filters(&self, metadata: &ParquetMetaData, probing: &Probing) -> Vec<Range<u64>> {
+-        // DataFusion's bloom_filters_rule_out_file leaves filters up to this size to the scan
+-        // (PROBE_ABOVE_BYTES in datasource-parquet). It also needs both offset and length.
+-        const PROBE_ABOVE_BYTES: i32 = 64 * 1024;
++    /// A cache miss, malformed filter or uncertain result leaves the file to the scan.
++    fn small_absent(
++        &self,
++        file: &PartitionedFile,
++        metadata: &ParquetMetaData,
++        probing: &Probing,
++        small: &[SmallFilter<'_>],
++    ) -> bool {
++        // Other probes may have finished while the large filters were in flight.
++        let Some(cached) = probing.small_probe() else {
++            return false;
++        };
++        let schema = metadata.file_metadata().schema_descr();
++        let absent = small.iter().all(|f| {
++            let Some(bytes) = cached(&file.object_meta, &f.range) else {
++                return false;
++            };
++            if bytes.len() as u64 != f.range.end - f.range.start {
++                return false;
++            }
++            let Ok(filter) = Sbbf::from_bytes(&bytes) else {
++                return false;
++            };
++            // Sbbf discards a partial final block. Accept only complete filters, in
++            // the format the reader understands, before using one to drop a file.
++            let mut encoded = Vec::with_capacity(bytes.len());
++            if filter.num_blocks() == 0 || filter.write(&mut encoded).is_err() || encoded != bytes {
++                return false;
++            }
++            let mut stats = BloomFilterStatistics::new();
++            stats.insert(f.name, filter, schema.column(f.column));
++            self.predicate
++                .prune(&stats)
++                .is_ok_and(|keep| keep.first() == Some(&false))
++        });
++        probing
++            .small_kept
++            .fetch_add(if absent { -1 } else { 1 }, Ordering::Relaxed);
++        absent
++    }
+
++    /// Planning can rule out a file only by ruling out every row group. Partial
++    /// probes still warm the remote cache and supply blocks to workers.
++    fn probe_filters<'a>(&'a self, metadata: &ParquetMetaData, probing: &Probing) -> Filters<'a> {
+         let schema = metadata.file_metadata().schema_descr();
+-        let columns: Vec<usize> = (self.predicate.literal_guarantees().iter())
++        let columns: Vec<_> = (self.predicate.literal_guarantees().iter())
+             .filter(|guarantee| guarantee.guarantee == Guarantee::In)
+             .filter_map(|guarantee| {
+                 self.file_schema
+@@ -80,24 +162,36 @@ impl BloomPruning {
+                 let id = field
+                     .metadata()
+                     .get(PARQUET_FIELD_ID_META_KEY)
+-                    .and_then(|id| id.parse::<i32>().ok());
+-                (0..schema.num_columns()).find(|&index| {
+-                    let column = schema.column(index);
+-                    let info = column.self_type().get_basic_info();
+-                    column.path().parts().len() == 1
+-                        && match id {
+-                            Some(id) => info.has_id() && info.id() == id,
+-                            None => column.name() == field.name(),
+-                        }
+-                })
++                    .map(|id| id.parse::<i32>())
++                    .transpose()
++                    .ok()?;
++                (0..schema.num_columns())
++                    .find(|&index| {
++                        let column = schema.column(index);
++                        let info = column.self_type().get_basic_info();
++                        column.path().parts().len() == 1
++                            && match id {
++                                Some(id) => info.has_id() && info.id() == id,
++                                None => column.name() == field.name(),
++                            }
++                    })
++                    .map(|index| (index, field.name().as_str()))
+             })
+             .collect();
+-        let mut filters = Vec::new();
++        let mut filters = Filters::default();
+         let mut has_filter = false;
+         let mut covered = true;
+-        for group in metadata.row_groups() {
+-            let before = filters.len();
+-            for &index in &columns {
++        // At most one whole small filter's worth of bytes per file. If even
++        // one group has no candidate there is no point checking any small ones.
++        let mut room = if probing.small_probe().is_some() {
++            PROBE_ABOVE_BYTES as u64
++        } else {
++            0
++        };
++        for (group_index, group) in metadata.row_groups().iter().enumerate() {
++            let before = filters.large.len();
++            let mut small = None;
++            for &(index, name) in &columns {
+                 let column = group.column(index);
+                 let Some(offset) = column.bloom_filter_offset() else {
+                     continue;
+@@ -105,22 +199,48 @@ impl BloomPruning {
+                 has_filter = true;
+                 if let Ok(start) = u64::try_from(offset)
+                     && let Some(length) = column.bloom_filter_length()
+-                    && length > PROBE_ABOVE_BYTES
++                    && length > 0
+                 {
+-                    filters.push(start..start + length as u64);
++                    let range = start..start + length as u64;
++                    if length > PROBE_ABOVE_BYTES {
++                        filters.large.push(range);
++                    } else if covered && length as u64 <= room && small.is_none() {
++                        small = Some(SmallFilter {
++                            group: group_index,
++                            column: index,
++                            name,
++                            range,
++                        });
++                    }
++                }
++            }
++            if filters.large.len() == before {
++                if let Some(f) = small {
++                    room -= f.range.end - f.range.start;
++                    filters.small.push(f);
++                } else {
++                    covered = false;
++                    filters.small.clear();
+                 }
+             }
+-            covered &= filters.len() > before;
+             // Even after a gap, look for the first filter a scan under LIMIT can use.
+             if probing.local_files && !covered && has_filter {
+-                filters.clear();
++                filters.large.clear();
+                 break;
+             }
+         }
+         if has_filter {
+             probing.filtered();
+         }
+-        filters.sort_unstable_by_key(|filter| filter.start);
++        // A mixed file needs a copy of the large groups for DataFusion. Bound
++        // that allocation too, as many files can wait for reads at once.
++        if !filters.small.is_empty()
++            && !filters.large.is_empty()
++            && metadata.memory_size() > PROBE_ABOVE_BYTES as usize
++        {
++            filters.small.clear();
++        }
++        filters.large.sort_unstable_by_key(|filter| filter.start);
+         filters
+     }
+ }
+@@ -148,9 +268,10 @@ fn probe(range: Range<u64>, within: Range<u64>) -> GetOptions {
+ /// A file reader that serves the metadata planning holds and keeps what it reads, as probes. It
+ /// reads the store directly: the scan's readers read ahead, which would fetch row groups of
+ /// files that probing rules out.
+-struct RecordingReader {
++struct RecordingReader<'a> {
+     store: Arc<dyn ObjectStore>,
+-    location: Path,
++    meta: &'a ObjectMeta,
++    cached: Option<&'a CachedProbe>,
+     local: bool,
+     metadata: Arc<ParquetMetaData>,
+     /// The file's Bloom filters, in the order of the file.
+@@ -160,13 +281,13 @@ struct RecordingReader {
+     read: Vec<(Range<u64>, Bytes)>,
+ }
+
+-impl RecordingReader {
++impl RecordingReader<'_> {
+     /// LocalFiles reads a small batch in place. A cold page should wait for disk on a
+     /// blocking thread so other files can be probed meanwhile. If the store itself
+     /// yields (including a retry on the blocking pool), resume it on the async runtime.
+     async fn read_local(&self, ranges: &[Range<u64>]) -> ParquetResult<Vec<Bytes>> {
+         let store = Arc::clone(&self.store);
+-        let location = self.location.clone();
++        let location = self.meta.location.clone();
+         let ranges = ranges.to_vec();
+         let mut read = async move { store.get_ranges(&location, &ranges).await }.boxed();
+         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+@@ -183,6 +304,9 @@ impl RecordingReader {
+
+     /// `range` of the file, read as a probe of the Bloom filter it is a piece of, if any.
+     async fn read(&self, range: Range<u64>) -> ParquetResult<Bytes> {
++        if let Some(bytes) = self.cached.and_then(|cached| cached(self.meta, &range)) {
++            return Ok(bytes);
++        }
+         let at = self
+             .filters
+             .partition_point(|filter| filter.start <= range.start);
+@@ -192,7 +316,7 @@ impl RecordingReader {
+         let read = async {
+             let result = self
+                 .store
+-                .get_opts(&self.location, probe(range, within))
++                .get_opts(&self.meta.location, probe(range, within))
+                 .await?;
+             result.bytes().await
+         };
+@@ -200,7 +324,7 @@ impl RecordingReader {
+     }
+ }
+
+-impl AsyncFileReader for RecordingReader {
++impl AsyncFileReader for RecordingReader<'_> {
+     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+         async move {
+             self.requested += 1;
+@@ -257,6 +381,9 @@ const MAX_PROBED_FILES: usize = 16_384;
+ #[derive(Default)]
+ pub(super) struct Probing {
+     local_files: bool,
++    cached_probe: Option<Arc<CachedProbe>>,
++    /// Kept files checked with whole cached filters, less those dropped.
++    small_kept: AtomicIsize,
+     taken: AtomicUsize,
+     probed: AtomicUsize,
+     ruled_out: AtomicUsize,
+@@ -267,13 +394,20 @@ pub(super) struct Probing {
+ }
+
+ impl Probing {
+-    pub(super) fn new(local_files: bool) -> Self {
++    pub(super) fn new(local_files: bool, cached_probe: Option<Arc<CachedProbe>>) -> Self {
+         Self {
+             local_files,
++            cached_probe: if local_files { None } else { cached_probe },
+             ..Self::default()
+         }
+     }
+
++    fn small_probe(&self) -> Option<&CachedProbe> {
++        self.cached_probe
++            .as_deref()
++            .filter(|_| self.small_kept.load(Ordering::Relaxed) < SMALL_FILTER_TRIAL)
++    }
++
+     /// Whether to probe one more file, counting it if so.
+     pub(super) fn take(&self) -> bool {
+         self.pays() && self.taken.fetch_add(1, Ordering::Relaxed) < MAX_PROBED_FILES
+@@ -342,7 +476,7 @@ mod tests {
+     #[test]
+     fn local_coverage_gaps_do_not_decide_for_pending_reads() {
+         for pending in [false, true] {
+-            let probing = Probing::new(true);
++            let probing = Probing::new(true, None);
+             if pending {
+                 assert!(probing.take());
+             }
+@@ -359,7 +493,7 @@ mod tests {
+         // One in three files is pruned. Only the first lookup saves more range reads
+         // than it repeats. All three can still pass the first few survivors to workers.
+         for (saved, repeated, pays) in [(6, 2, true), (2, 2, false), (2, 6, false)] {
+-            let probing = Probing::new(true);
++            let probing = Probing::new(true, None);
+             for i in 0..MAX_PLANNED_FILES {
+                 if i % 2 == 0 {
+                     assert!(probing.take());
+@@ -372,7 +506,7 @@ mod tests {
+         }
+         // When the survivors have more row groups, do not give up on eliminating
+         // half the files just because probing the survivors costs more reads.
+-        let probing = Probing::new(true);
++        let probing = Probing::new(true, None);
+         for _ in 0..2 * MAX_PLANNED_FILES {
+             assert!(probing.take());
+             probing.finish(true, 2);
+diff --git a/crates/lakeserve-common-datafusion/src/scan/mod.rs b/crates/lakeserve-common-datafusion/src/scan/mod.rs
+index 28f4aeaf..b25197aa 100644
+--- a/crates/lakeserve-common-datafusion/src/scan/mod.rs
++++ b/crates/lakeserve-common-datafusion/src/scan/mod.rs
+@@ -53,9 +53,10 @@ pub use metadata_reads::{MetadataReads, page_index_range};
+ pub(crate) use metadata_reads::{footer_suffix, metadata_suffix};
+ pub use planned_reads::PlannedReads;
+ pub use reader::{
+-    CachedBytes, CreateParquetReaderFactory, ParquetReaderFactoryProvider, ScanBytes,
+-    file_metadata_cache_for, is_scoped_store_url, large_scan_reader_factory,
+-    parquet_reader_factory, planning_files_ahead, uncached_parquet_reader_factory,
++    CachedBytes, CachedProbe, CreateCachedProbe, CreateParquetReaderFactory,
++    ParquetReaderFactoryProvider, ScanBytes, file_metadata_cache_for, is_scoped_store_url,
++    large_scan_reader_factory, parquet_reader_factory, planning_files_ahead,
++    uncached_parquet_reader_factory,
+ };
+ pub use samples::{ColumnSamples, Sampling, sampled_column, sampled_columns};
+ pub use table::{ScanTable, scan_table};
+@@ -359,6 +360,8 @@ pub struct ParquetPlanning<'a> {
+     pub bloom_pruning: Option<&'a BloomPruning>,
+     /// Local files need no remote prefetch of Bloom blocks when a probe cannot drop the file.
+     pub local_files: bool,
++    /// Reads of this store that planning can make without a disk or network wait.
++    pub cached_probe: Option<Arc<CachedProbe>>,
+     pub sampling: Option<Sampling>,
+     pub field_id_schema: Option<SchemaRef>,
+     pub index_hints: IndexHints,
+@@ -405,6 +408,7 @@ pub async fn plan_parquet_files(
+     let ParquetPlanning {
+         bloom_pruning,
+         local_files,
++        cached_probe,
+         sampling,
+         field_id_schema,
+         index_hints,
+@@ -428,7 +432,7 @@ pub async fn plan_parquet_files(
+         metadata_size_hint,
+         footer_hint: FooterHint::new(metadata_size_hint),
+         bloom_pruning: bloom_pruning.cloned(),
+-        probing: Probing::new(local_files),
++        probing: Probing::new(local_files, cached_probe),
+         sampling,
+         schema_columns: field_id_schema.as_ref().map_or_else(
+             || Arc::from(Vec::new()),
+diff --git a/crates/lakeserve-common-datafusion/src/scan/reader.rs b/crates/lakeserve-common-datafusion/src/scan/reader.rs
+index f5898c06..b6b5c4e8 100644
+--- a/crates/lakeserve-common-datafusion/src/scan/reader.rs
++++ b/crates/lakeserve-common-datafusion/src/scan/reader.rs
+@@ -18,8 +18,8 @@ use datafusion::execution::cache::condition_cache::ConditionCache;
+ use datafusion::execution::cache::default_cache::DefaultCache;
+ use datafusion::execution::cache::{Cache, CacheEntryInfo};
+ use datafusion::execution::object_store::ObjectStoreUrl;
+-use datafusion::object_store::ObjectStore;
+ use datafusion::object_store::path::{Path, PathPart};
++use datafusion::object_store::{ObjectMeta, ObjectStore};
+ use datafusion::parquet;
+ use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
+ use datafusion::parquet::arrow::async_reader::AsyncFileReader;
+@@ -59,8 +59,17 @@ pub struct ParquetReaderFactoryProvider {
+     /// The bytes of ranges of an object of a store that the cache serving these factories holds,
+     /// if one does: what a scan reads from local disk rather than from the store.
+     pub cached_bytes: Option<Arc<CachedBytes>>,
++    /// For a store served by this cache, how planning can read a probe without waiting.
++    pub cached_probe: Option<Arc<CreateCachedProbe>>,
+ }
+
++/// A read served entirely by memory or the page cache. A miss never starts a fetch.
++pub type CachedProbe = dyn Fn(&ObjectMeta, &Range<u64>) -> Option<Bytes> + Send + Sync;
++
++/// The probes a cache can serve for a particular store.
++pub type CreateCachedProbe =
++    dyn Fn(&Arc<dyn ObjectStore>) -> Option<Arc<CachedProbe>> + Send + Sync;
++
+ /// The bytes of `ranges` of the object at a path of a store that a cache holds.
+ pub type CachedBytes = dyn Fn(&Arc<dyn ObjectStore>, &Path, &[Range<u64>]) -> u64 + Send + Sync;
+
+diff --git a/crates/lakeserve-common-datafusion/src/scan/tests.rs b/crates/lakeserve-common-datafusion/src/scan/tests.rs
+index 86c41e52..214d6dd4 100644
+--- a/crates/lakeserve-common-datafusion/src/scan/tests.rs
++++ b/crates/lakeserve-common-datafusion/src/scan/tests.rs
+@@ -138,8 +138,7 @@ impl ObjectStore for ControlledStore {
+     }
+ }
+
+-/// A Parquet file of one Int64 column `id` holding `values`, with a Bloom filter large enough
+-/// to be probed.
++/// A Parquet file of one Int64 column `id` holding `values`, with a Bloom filter per group.
+ pub(super) fn file_with_bloom_filter(values: Range<i64>) -> Result<Bytes> {
+     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+     let batch = RecordBatch::try_new(
+@@ -249,7 +248,7 @@ async fn local_probe_reads_the_file_once_and_keeps_it_on_error() -> Result<()> {
+     let file = PartitionedFile::from(controlled.inner.head(&path).await?);
+     let store = controlled.clone() as Arc<dyn ObjectStore>;
+     let pruning = id_equals(345_678)?;
+-    let probing = Probing::new(true);
++    let probing = Probing::new(true, None);
+     // Both groups' headers and blocks must arrive together, with the file kept
+     // for the second group's hit.
+     controlled.gates[&path].notify_one();
+@@ -314,6 +313,134 @@ async fn small_filters_do_not_dilute_selective_local_probes() -> Result<()> {
+     Ok(())
+ }
+
++#[tokio::test]
++async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() -> Result<()> {
++    for rows in [1_000, 201_000] {
++        let data = file_with_bloom_filter(0..rows)?;
++        let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
++        let filters = metadata
++            .row_groups()
++            .iter()
++            .map(|g| Sbbf::read_from_column_chunk(g.column(0), &data).map(|f| f.expect("filter")))
++            .collect::<std::result::Result<Vec<_>, _>>()?;
++        let absent = (-1_000_i64..0)
++            .find(|v| filters.iter().all(|f| !f.check(v)))
++            .expect("miss");
++        let store = Arc::new(InMemory::new());
++        let file = same_files(&store, &data, 1).await?.remove(0);
++        let store = store as Arc<dyn ObjectStore>;
++        let tail = metadata.row_group(metadata.num_row_groups() - 1).column(0);
++        let offset = tail.bloom_filter_offset().expect("tail filter") as u64;
++        let range = offset..offset + tail.bloom_filter_length().expect("length") as u64;
++        assert!(range.end - range.start <= 64 * 1024);
++        let tail_range = range.clone();
++        let cached: Arc<CachedProbe> = Arc::new(move |_, wanted| {
++            (wanted == &tail_range).then(|| data.slice(wanted.start as usize..wanted.end as usize))
++        });
++        let probing = Probing::new(false, Some(cached));
++        // An Iceberg id must match by id. A bad one cannot fall back to a column
++        // by name, even if that would rule the file out.
++        let mut bad_id = id_equals(absent)?;
++        let field = Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
++            datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY.into(),
++            "bad".into(),
++        )]));
++        bad_id.file_schema = Arc::new(Schema::new(vec![field]));
++        assert!(
++            bad_id
++                .probe(&store, &file, &metadata, &probing)
++                .await
++                .is_some()
++        );
++        for wanted in [0, rows - 1, absent] {
++            let kept = id_equals(wanted)?
++                .probe(&store, &file, &metadata, &probing)
++                .await;
++            assert_eq!(kept.is_none(), wanted == absent);
++            if let Some(reads) = kept {
++                assert_eq!(reads.len(), if rows > 1_000 { 2 } else { 0 });
++            }
++        }
++        // Missing, incomplete and invalid bytes cannot prove absence.
++        for bytes in [
++            None,
++            Some(Bytes::from_static(b"cut short")),
++            Some(Bytes::from(vec![0; (range.end - range.start) as usize])),
++        ] {
++            let tail_range = range.clone();
++            let probing = Probing::new(
++                false,
++                Some(Arc::new(move |_, wanted| {
++                    if wanted == &tail_range {
++                        bytes.clone()
++                    } else {
++                        None
++                    }
++                })),
++            );
++            let reads = id_equals(absent)?
++                .probe(&store, &file, &metadata, &probing)
++                .await
++                .expect("kept");
++            assert_eq!(reads.len(), if rows > 1_000 { 2 } else { 0 });
++        }
++    }
++    Ok(())
++}
++
++#[tokio::test]
++async fn unproductive_cached_filters_stop_early() -> Result<()> {
++    let data = file_with_bloom_filter(0..1_000)?;
++    let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
++    let store = Arc::new(InMemory::new());
++    let file = same_files(&store, &data, 1).await?.remove(0);
++    let store = store as Arc<dyn ObjectStore>;
++    let pruning = id_equals(42)?;
++    let calls = Arc::new(AtomicUsize::new(0));
++    let count = Arc::clone(&calls);
++    let cached: Arc<CachedProbe> = Arc::new(move |_, range| {
++        count.fetch_add(1, Ordering::Relaxed);
++        Some(data.slice(range.start as usize..range.end as usize))
++    });
++    let probing = Probing::new(false, Some(cached));
++    for _ in 0..PROBE_SAMPLE_FILES {
++        assert!(probing.take());
++        assert!(
++            pruning
++                .probe(&store, &file, &metadata, &probing)
++                .await
++                .is_some()
++        );
++    }
++    assert_eq!(calls.load(Ordering::Relaxed), 8);
++    Ok(())
++}
++
++#[tokio::test]
++async fn cached_remote_blocks_still_reach_workers_without_a_store_read() -> Result<()> {
++    let data = file_with_bloom_filter(0..200_000)?;
++    let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
++    let file = same_files(&InMemory::new(), &data, 1).await?.remove(0);
++    // An empty store cannot supply the header or the block.
++    let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
++    let held = data.clone();
++    let probing = Probing::new(
++        false,
++        Some(Arc::new(move |_, range| {
++            Some(held.slice(range.start as usize..range.end as usize))
++        })),
++    );
++    let reads = id_equals(12)?
++        .probe(&store, &file, &metadata, &probing)
++        .await
++        .expect("kept");
++    assert_eq!(reads.len(), 2);
++    for (range, bytes) in reads {
++        assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
++    }
++    Ok(())
++}
++
+ #[tokio::test]
+ async fn partial_bloom_coverage_only_prefetches_remote_filters() -> Result<()> {
+     // The last row group holds the value. Its filter is small enough that only the scan
+@@ -404,7 +531,12 @@ async fn different_columns_can_rule_out_different_row_groups() -> Result<()> {
+     let store = store as Arc<dyn ObjectStore>;
+     assert!(
+         pruning
+-            .probe(&store, &files[0], &Arc::new(metadata), &Probing::new(true))
++            .probe(
++                &store,
++                &files[0],
++                &Arc::new(metadata),
++                &Probing::new(true, None)
++            )
+             .await
+             .is_none()
+     );
+diff --git a/crates/lakeserve-distributed/src/large_scans.rs b/crates/lakeserve-distributed/src/large_scans.rs
+index 049bf706..3da5d0cc 100644
+--- a/crates/lakeserve-distributed/src/large_scans.rs
++++ b/crates/lakeserve-distributed/src/large_scans.rs
+@@ -304,6 +304,7 @@ mod tests {
+             bytes_in_flight: None,
+             read_room: None,
+             cached_bytes: None,
++            cached_probe: None,
+         };
+         let config = SessionConfig::new().with_extension(Arc::new(provider));
+         let runtime = SessionContext::new().runtime_env();
+diff --git a/crates/lakeserve-distributed/src/runner/local.rs b/crates/lakeserve-distributed/src/runner/local.rs
+index 0149160c..a8ee5237 100644
+--- a/crates/lakeserve-distributed/src/runner/local.rs
++++ b/crates/lakeserve-distributed/src/runner/local.rs
+@@ -197,6 +197,7 @@ mod tests {
+             bytes_in_flight: None,
+             read_room: None,
+             cached_bytes: None,
++            cached_probe: None,
+         };
+         let config = SessionConfig::from(default_session_options())
+             .with_target_partitions(4)
+diff --git a/crates/lakeserve-iceberg/src/datasource/partition_defaults.rs b/crates/lakeserve-iceberg/src/datasource/partition_defaults.rs
+index 7861fa32..de560946 100644
+--- a/crates/lakeserve-iceberg/src/datasource/partition_defaults.rs
++++ b/crates/lakeserve-iceberg/src/datasource/partition_defaults.rs
+@@ -23,8 +23,8 @@ use datafusion_datasource::file::FileSource;
+ use datafusion_pruning::PruningPredicateBuilder;
+ use lakeserve_common_datafusion::scan::{
+     BloomPruning, ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds,
+-    IndexHints, ParquetPlanning, ParquetScanMetadata, PlannedReads, Sampling, ScanTable,
+-    ValueFrequencies, plan_parquet_files,
++    IndexHints, ParquetPlanning, ParquetReaderFactoryProvider, ParquetScanMetadata, PlannedReads,
++    Sampling, ScanTable, ValueFrequencies, is_scoped_store_url, plan_parquet_files,
+ };
+ use lakeserve_common_datafusion::schema_evolution::{
+     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
+@@ -166,6 +166,18 @@ pub(super) async fn create_data_scan(
+         });
+         let field_id_schema = Some(Arc::clone(config.file_schema()));
+         let store_url: &url::Url = config.object_store_url.as_ref();
++        let local_files = store_url.scheme() == "file";
++        let cached_probe = if pruning.is_some()
++            && !local_files
++            && !is_scoped_store_url(&config.object_store_url)
++        {
++            session
++                .config()
++                .get_extension::<ParquetReaderFactoryProvider>()
++                .and_then(|provider| provider.cached_probe.as_ref()?(&store))
++        } else {
++            None
++        };
+         repeatable = pruning.is_none() && sampling.is_none() && !limited;
+         config.file_groups = plan_parquet_files(
+             config.file_groups,
+@@ -175,7 +187,8 @@ pub(super) async fn create_data_scan(
+             session.config_options().execution.meta_fetch_concurrency,
+             ParquetPlanning {
+                 bloom_pruning: pruning.as_ref(),
+-                local_files: store_url.scheme() == "file",
++                local_files,
++                cached_probe,
+                 sampling,
+                 field_id_schema,
+                 index_hints,
+diff --git a/crates/lakeserve-storage/src/block_cache/store.rs b/crates/lakeserve-storage/src/block_cache/store.rs
+index fea233ed..456e72d7 100644
+--- a/crates/lakeserve-storage/src/block_cache/store.rs
++++ b/crates/lakeserve-storage/src/block_cache/store.rs
+@@ -300,6 +300,24 @@ impl BlockCacheObjectStore {
+         files.get(id, self.fill)
+     }
+
++    /// A probe that can be answered now. Use the usual checked pieces, but leave a
++    /// missing slice or a page that would need disk I/O to the scan. In particular,
++    /// eviction cannot turn this read into a request to the store.
++    pub fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes> {
++        let files = self.cache.files.as_ref()?;
++        let key = self.location_key(&meta.location);
++        let object = self.cache.known(&key)?;
++        if !object.is_version_of(meta) || range.is_empty() || range.end > meta.size {
++            return None;
++        }
++        let pieces = self.cached_pieces(files, &object, range, Unit::Slice, None)?;
++        self.record_pieces(&pieces);
++        match files.start_read(PiecesRead::new(pieces)).ok()? {
++            Reading::Read(bytes) => Some(bytes),
++            Reading::Waiting(_) => None,
++        }
++    }
++
+     /// The bytes of `ranges` of the object at `location` that the cache holds, as reads know
+     /// the object: in its blocks, or in the slices of the blocks it holds in part. None of an
+     /// object that reads have not learned.
+diff --git a/crates/lakeserve-storage/src/block_cache/tests.rs b/crates/lakeserve-storage/src/block_cache/tests.rs
+index 770d00bb..f347d6d1 100644
+--- a/crates/lakeserve-storage/src/block_cache/tests.rs
++++ b/crates/lakeserve-storage/src/block_cache/tests.rs
+@@ -1324,6 +1324,61 @@ fn probe_within(range: std::ops::Range<u64>, within: std::ops::Range<u64>) -> Ge
+     options
+ }
+
++#[cfg(target_os = "linux")]
++#[test]
++fn cached_probes_neither_fetch_nor_wait_for_disk() {
++    run(async {
++        let Some((store, data)) = store_of_open_files(0..BLOCK_SIZE).await else {
++            return;
++        };
++        let mut meta = store.objects.head(&Path::from("f")).await.unwrap();
++        let requests = store.requests();
++        let blocking = store.cache.disk_blocking_read_bytes();
++        let range = SLICE_SIZE - 20..SLICE_SIZE + 12;
++        let bytes = store.cached_probe(&meta, &range).unwrap();
++        assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
++        assert!(
++            store
++                .cached_probe(&meta, &(BLOCK_SIZE..BLOCK_SIZE + 32))
++                .is_none()
++        );
++        assert!(
++            store
++                .cached_probe(&meta, &(meta.size..meta.size + 1))
++                .is_none()
++        );
++        let tag = meta.e_tag.replace("other-version".into());
++        assert!(store.cached_probe(&meta, &range).is_none());
++        meta.e_tag = tag;
++        drop_pages(&store.block_file(0).unwrap());
++        assert!(store.cached_probe(&meta, &range).is_none());
++        assert_eq!(store.cache.disk_blocking_read_bytes(), blocking);
++        assert_eq!(store.requests(), requests);
++
++        // Fetch two metadata slices. A read crossing their boundary must
++        // succeed, but one extending into a missing slice must return nothing.
++        let start = 2 * BLOCK_SIZE;
++        store
++            .get_opts(&meta.location, probe(start..start + 2 * SLICE_SIZE))
++            .await
++            .unwrap()
++            .bytes()
++            .await
++            .unwrap();
++        settled(&store).await;
++        let requests = store.requests();
++        let across = start + range.start..start + range.end;
++        let bytes = store.cached_probe(&meta, &across).unwrap();
++        assert_eq!(
++            &bytes[..],
++            &data[across.start as usize..across.end as usize]
++        );
++        let end = start + 2 * SLICE_SIZE;
++        assert!(store.cached_probe(&meta, &(end - 1..end + 1)).is_none());
++        assert_eq!(store.requests(), requests);
++    })
++}
++
+ #[test]
+ fn a_probe_that_misses_fetches_its_whole_filter_for_probes_of_other_values() {
+     run(async {
+diff --git a/crates/lakeserve/src/node.rs b/crates/lakeserve/src/node.rs
+index cbb75c65..7a83db06 100644
+--- a/crates/lakeserve/src/node.rs
++++ b/crates/lakeserve/src/node.rs
+@@ -390,6 +390,15 @@ impl Node {
+                             let cache = Arc::clone(&cache);
+                             Arc::new(move || cache.read_room())
+                         }),
++                        cached_probe: Some({
++                            let cache = Arc::clone(&cache);
++                            Arc::new(move |store| {
++                                let served = cache.served(store)?;
++                                Some(Arc::new(move |meta, range| {
++                                    served.cached_probe(meta, range)
++                                }))
++                            })
++                        }),
+                         cached_bytes: Some({
+                             let cache = Arc::clone(&cache);
+                             Arc::new(move |store, path, ranges| {
