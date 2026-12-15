@@ -4,15 +4,20 @@
 
 use std::sync::{Arc, Weak};
 
-use datafusion::common::JoinType;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{JoinType, NullEquality};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::functions_aggregate::average::Avg;
+use datafusion::functions_aggregate::count::Count;
+use datafusion::functions_aggregate::min_max::{Max, Min};
+use datafusion::functions_aggregate::sum::Sum;
 use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::expressions::{CastExpr, TryCastExpr};
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -29,6 +34,8 @@ use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::parallelism::Parallelism;
 use lakeserve_common_datafusion::session::topology::{Deployment, PlacementClass};
+use lakeserve_function::aggregate::avg::SparkAvg;
+use lakeserve_function::aggregate::checked_sum::CheckedSum;
 
 /// The session's explicit setting and a view of the local query load.
 /// An optimizer retained by a plan must not keep the runner alive.
@@ -64,16 +71,21 @@ impl LocalParallelism {
     }
 }
 
-/// A hash exchange can open P² input/output pairs. A few batches of input
-/// per pair amortize their cost. Leave headroom for skew and costly
-/// expressions on smaller inputs and keep the defaults of small hosts.
-const MIN_PARTITIONS: usize = 32;
+// Below 64 idle inputs, decoding and aggregating wide rows lost more
+// time than we saved on exchange overhead. Even 96 -> 64 cost latency
+// on one socket. Only intervene on hosts with room for twice this width.
+const MIN_IDLE_PARTITIONS: usize = 64;
+// When queries compete for the same cores, leave some slack for skew.
+const MIN_BUSY_PARTITIONS: usize = 32;
 const BATCHES_PER_PAIR: usize = 3;
 
+/// An ordinary exchange can open P² input/output pairs. Use that as a
+/// budget for fan-out, not a prediction of tasks (a fused aggregate can
+/// subdivide its partitions).
 fn target(rows: usize, batch_size: usize) -> usize {
     // ceil(sqrt(rows / (batch_size * BATCHES_PER_PAIR))) without overflow.
     let pairs = rows.saturating_sub(1) / batch_size / BATCHES_PER_PAIR;
-    (pairs.isqrt() + 1).max(MIN_PARTITIONS)
+    (pairs.isqrt() + 1).max(MIN_IDLE_PARTITIONS)
 }
 
 /// Look at the work read, before estimated filter selectivity. Only use
@@ -110,6 +122,26 @@ fn local_rows(source: &DataSourceExec, use_estimates: bool) -> Option<usize> {
         .try_fold(0usize, |n, batch| n.checked_add(batch.num_rows()))
 }
 
+/// A smaller fan-out can make sketches dense or require sorting much
+/// larger runs. Only resize aggregates with known update and merge work.
+/// Match implementations so a user-defined function with the same name
+/// cannot accidentally opt in.
+fn simple_aggregate(aggregate: &AggregateExec) -> bool {
+    aggregate.group_expr().is_single()
+        && aggregate.aggr_expr().iter().all(|expr| {
+            let f = expr.fun().inner();
+            expr.order_bys().is_empty()
+                && (f.is::<Count>()
+                    || (!expr.is_distinct()
+                        && (f.is::<Sum>()
+                            || f.is::<CheckedSum>()
+                            || f.is::<Avg>()
+                            || f.is::<SparkAvg>()
+                            || f.is::<Min>()
+                            || f.is::<Max>())))
+        })
+}
+
 /// Accept only reductions over bounded inputs. A semi or anti join cannot
 /// multiply its probe rows. Both sides must qualify and receive the same
 /// target. A general join, a full sort, an explicit repartition, a writer
@@ -120,7 +152,7 @@ fn scan_target(
     prepared: bool,
 ) -> Option<usize> {
     let maximum = config.execution.target_partitions;
-    if maximum <= MIN_PARTITIONS || !config.optimizer.repartition_file_scans {
+    if maximum < 2 * MIN_IDLE_PARTITIONS || !config.optimizer.repartition_file_scans {
         return None;
     }
     let mut reduces = false;
@@ -139,7 +171,7 @@ fn scan_target(
                 };
                 rows = rows.saturating_add(count);
             } else if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
-                if !aggregate.group_expr().is_single() {
+                if !simple_aggregate(aggregate) {
                     return Ok(TreeNodeRecursion::Stop);
                 }
                 // A scalar final merge has no all-to-all cost. It may follow a
@@ -160,7 +192,11 @@ fn scan_target(
                 }
                 reduces = true;
             } else if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                // Residual conditions and matching nulls can require many
+                // comparisons for each probe, even with bounded output.
                 if *join.partition_mode() != PartitionMode::Partitioned
+                    || join.filter().is_some()
+                    || join.null_equality() != NullEquality::NullEqualsNothing
                     || !matches!(
                         join.join_type(),
                         JoinType::LeftSemi
@@ -187,13 +223,19 @@ fn scan_target(
             {
                 return Ok(TreeNodeRecursion::Stop);
             }
-            // A scalar function can spend far more time per input row than
-            // the exchange saves. There is no general cost bound for a UDF.
+            // A scalar function, formatting or a time conversion can spend
+            // far more time per input row than the exchange saves.
             // Look below the reduction, including its keys and arguments.
             // A function in the final projection can run on just a few rows.
             if reduces {
                 return node.apply_expressions(&mut |expr| {
-                    if expr.exists(|part| Ok(part.is::<ScalarFunctionExpr>()))? {
+                    if expr.exists(|part| {
+                        Ok(part.is::<ScalarFunctionExpr>()
+                            || part.is::<TryCastExpr>()
+                            || part
+                                .downcast_ref::<CastExpr>()
+                                .is_some_and(|cast| !cast.cast_type().is_numeric()))
+                    })? {
                         Ok(TreeNodeRecursion::Stop)
                     } else {
                         Ok(TreeNodeRecursion::Continue)
@@ -217,7 +259,7 @@ pub fn local_scan_cores(
     config: &SessionConfig,
     cores: usize,
 ) -> usize {
-    if cores <= MIN_PARTITIONS
+    if cores <= MIN_BUSY_PARTITIONS
         || local_parallelism(config).is_none_or(|scope| scope.setting.is_set())
     {
         return cores;
@@ -240,7 +282,7 @@ pub(super) fn requirements_config(
     let width = scan_target(plan, config, false)?;
     let maximum = config.execution.target_partitions;
     let share = scope.share(maximum);
-    let width = width.min(share.max(MIN_PARTITIONS));
+    let width = width.min(share.max(MIN_BUSY_PARTITIONS));
     log::debug!(
         "Local reduction planned in {width} partitions (target {maximum}, available share {share})"
     );
@@ -409,7 +451,7 @@ mod tests {
             }
             assert_eq!(
                 plan.output_partitioning().partition_count(),
-                if fixed { 192 } else { 32 }
+                if fixed { 192 } else { 64 }
             );
             let batches = collect(plan, Arc::clone(&context)).await?;
             let mut actual: Vec<_> = batches
@@ -469,8 +511,13 @@ mod tests {
         )?);
         assert_eq!(scan_target(&explicit, &config, false), None);
         let mut small = config;
-        small.execution.target_partitions = 16;
-        assert_eq!(scan_target(&plan, &small, false), None);
+        for maximum in [1, 16, 32, 64, 96, 127] {
+            small.execution.target_partitions = maximum;
+            assert_eq!(scan_target(&plan, &small, false), None);
+            assert_eq!(scan_target(&plan, &small, true), None);
+        }
+        small.execution.target_partitions = 128;
+        assert_eq!(scan_target(&plan, &small, false), Some(64));
         assert_eq!(target(usize::MAX, 1), (usize::MAX / 3).isqrt() + 1);
         Ok(())
     }
@@ -492,9 +539,9 @@ mod tests {
         cfg.execution
             .use_row_number_estimates_to_optimize_partitioning = true;
         assert_eq!(scan_target(&estimate, &cfg, false), Some(64));
-        assert_eq!(target(32 * 32 * 3 * 8192, 8192), 32);
-        assert_eq!(target(32 * 32 * 3 * 8192 + 1, 8192), 33);
-        assert_eq!(target(usize::MAX, usize::MAX), 32);
+        assert_eq!(target(64 * 64 * 3 * 8192, 8192), 64);
+        assert_eq!(target(64 * 64 * 3 * 8192 + 1, 8192), 65);
+        assert_eq!(target(usize::MAX, usize::MAX), 64);
         Ok(())
     }
 
@@ -518,6 +565,65 @@ mod tests {
             schema,
         )?);
         assert_eq!(scan_target(&plan, &config(), false), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sketch_can_become_dense_in_fewer_partitions() -> Result<()> {
+        use datafusion::functions_aggregate::approx_distinct::approx_distinct_udaf;
+        use datafusion::functions_aggregate::count::count_udaf;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+
+        let input =
+            DataSourceExec::from_data_source(scan(Precision::Exact(40_000_000), 40).build());
+        let schema = input.schema();
+        let by = PhysicalGroupBy::new_single(vec![(col("id", &schema)?, "id".into())]);
+        for (function, eligible) in [(approx_distinct_udaf(), false), (count_udaf(), true)] {
+            let expr = AggregateExprBuilder::new(function, vec![col("id", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("n")
+                .build()?;
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+                AggregateMode::SinglePartitioned,
+                by.clone(),
+                vec![Arc::new(expr)],
+                vec![None],
+                input.clone(),
+                Arc::clone(&schema),
+            )?);
+            assert_eq!(scan_target(&plan, &config(), false).is_some(), eligible);
+            assert_eq!(scan_target(&plan, &config(), true).is_some(), eligible);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn formatting_and_time_conversions_keep_the_input_width() -> Result<()> {
+        use datafusion::physical_expr::PhysicalExpr;
+
+        let input =
+            DataSourceExec::from_data_source(scan(Precision::Exact(100_000_000), 100).build());
+        let id = col("id", &input.schema())?;
+        let expressions: [(Arc<dyn PhysicalExpr>, bool); 4] = [
+            (
+                Arc::new(CastExpr::new(id.clone(), DataType::Utf8, None)),
+                false,
+            ),
+            (
+                Arc::new(TryCastExpr::new(id.clone(), DataType::LargeUtf8)),
+                false,
+            ),
+            (
+                Arc::new(CastExpr::new(id.clone(), DataType::Date64, None)),
+                false,
+            ),
+            (Arc::new(CastExpr::new(id, DataType::Float64, None)), true),
+        ];
+        for (expr, eligible) in expressions {
+            let project = ProjectionExec::try_new([(expr, "id".to_string())], input.clone())?;
+            let plan = grouped_input(Arc::new(project))?;
+            assert_eq!(scan_target(&plan, &config(), false).is_some(), eligible);
+        }
         Ok(())
     }
 
@@ -559,14 +665,14 @@ mod tests {
             MemorySourceConfig::try_new_exec(&[vec![batch.clone(); 80]], batch.schema(), None)?;
         let mut plan = grouped_input(input)?;
         let cfg = config();
-        assert_eq!(scan_target(&plan, &cfg, false), Some(32));
+        assert_eq!(scan_target(&plan, &cfg, false), Some(64));
         for rule in get_physical_optimizers(PhysicalOptimizerOptions {
             local_parallelism: Some(idle(Arc::new(Parallelism::new(false)))),
             ..Default::default()
         }) {
             plan = rule.optimize(plan, &cfg)?;
         }
-        assert_eq!(plan.output_partitioning().partition_count(), 32);
+        assert_eq!(plan.output_partitioning().partition_count(), 64);
         Ok(())
     }
 
@@ -602,6 +708,15 @@ mod tests {
         for kind in [JoinType::LeftSemi, JoinType::RightAnti] {
             let plan = join(kind, right.clone())?;
             assert_eq!(scan_target(&plan, &cfg, false), Some(64));
+            let join = plan.downcast_ref::<HashJoinExec>().ok_or_else(|| {
+                datafusion::common::internal_datafusion_err!("expected a hash join")
+            })?;
+            let null_safe: Arc<dyn ExecutionPlan> = Arc::new(
+                join.builder()
+                    .with_null_equality(NullEquality::NullEqualsNull)
+                    .build()?,
+            );
+            assert_eq!(scan_target(&null_safe, &cfg, false), None);
             let plan = rule.optimize(plan, &cfg)?;
             let mut widths = vec![];
             plan.apply(|node| {

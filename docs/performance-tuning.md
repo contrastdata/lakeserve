@@ -14,22 +14,27 @@ Planning starts with one partition per core of the processes that run a query.
   scans its share in `lakeserve.distributed.scan_partitions_per_core` (default 4) partitions per
   core.
 
-On a server without a mesh, the planner can lower the target for a partitioned
-grouping, a top-K of at most one batch, or a partitioned semi or anti join. It
+On a server without a mesh and with at least 128 cores, the planner can lower
+the target for a partitioned grouping, a top-K of at most one batch, or a
+partitioned semi or anti equijoin. It
 uses row counts already available for unordered local file scans and in-memory
 tables. It adds the inputs before estimating filter selectivity. A scan with a
 pushed predicate can still supply its original row count. Other estimates require
 `execution.use_row_number_estimates_to_optimize_partitioning`.
 
-A hash exchange with P inputs and P outputs can have P² pairs. To amortize
-the cost of splitting work, the planner budgets about three batches of input
-per pair and rounds the square root up. A small top-K uses the same budget to
-limit the number of streams it has to merge. These are heuristics. At the
-default batch size of 8,192, an idle 192-core server targets 64 partitions
-for 100 million rows, 128 for 400 million and 192 for a billion. When lowering
-the target it also considers the cores shared with other running queries.
-It keeps at least 32 partitions on hosts that large and never raises the
-configured target.
+An exchange with P inputs and P outputs can have P² pairs. To amortize
+the cost of splitting work, the planner budgets about three batches of
+input per pair. It rounds up the square root of the input rows divided by
+three batch sizes. A small top-K uses the same budget to limit the number
+of streams it merges. The budget is a heuristic. A fused aggregate can
+subdivide its partitions internally.
+
+The planner keeps at least 64 partitions when idle. Narrower plans can
+slow down decoding and processing wide rows, even on small inputs. With
+the default batch size of 8,192, an idle 192-core server targets 64 partitions
+for 100 million rows, 128 for 400 million and 192 for a billion. When it
+lowers the target, it also limits it to the query's share of cores at
+planning time, keeping at least 32 partitions under load.
 
 The planner sizes the scan and both sides of each exchange together. It
 does not change an exchange while it runs. The actual number of scan streams
@@ -37,11 +42,17 @@ also depends on file ranges, available row groups, page splitting and load.
 Use `EXPLAIN` to check file groups and exchanges. The session setting continues
 to show the original target.
 
-A scalar function on incoming rows can dominate the cost of a reduction.
-Those plans keep the original target, as do scalar-only aggregates, full
-sorts, general joins, explicit repartitions, ordered or limited sources,
-unknown input sizes, remote reads and plans that declare their own scan
-partitioning. A function applied only to the final output does not block sizing. Disabling
+The planner considers ordinary counts (including distinct counts), sums,
+averages, minima, maxima and grouping without aggregates. Sketches can
+grow much larger in fewer partitions. They and other aggregates keep the
+original target, as do aggregates with an ordering, null-safe joins and
+joins with residual conditions. A scalar function, a nonnumeric cast or
+`TRY_CAST` on incoming rows also keeps the original target. A function
+applied only to the final output does not block sizing.
+
+Scalar-only aggregates, full sorts, general joins, explicit repartitions,
+ordered or limited sources, unknown input sizes, remote reads and plans that
+declare their own scan partitioning keep the original target. Disabling
 `datafusion.optimizer.repartition_file_scans` also skips automatic reduction.
 The cluster planner still chooses the width of every plan on a mesh.
 

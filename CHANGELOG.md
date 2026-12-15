@@ -8,6 +8,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a single server with at least 128 cores, [automatic parallelism](docs/performance-tuning.md#parallelism)
+  can use fewer partitions for local reductions. It considers the input size and
+  other queries running on the server. Explicit partition settings still take precedence.
 - On a cluster, the coordinator can skip probe files before worker placement using join
   keys it already computed for build sharing or adaptive join distribution. When one
   exact bucket test covers the scan, skipping a quarter of the estimated work can
