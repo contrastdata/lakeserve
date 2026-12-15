@@ -226,7 +226,7 @@ section overrides it.
 
 | Property | DataFusion default | Lakeserve default | Meaning | Status |
 |---|---|---|---|---|
-| `datafusion.execution.target_partitions` | the cores of the process | the cores of the processes that run the query | Unset, a query uses the cores of the process running it: a worker's on a cluster, the coordinator's for a query it runs whole. Set by `SET`, the `session` section or `execution.default_parallelism` above 0, every query uses exactly that many, on workers too, until `RESET`. | Stable |
+| `datafusion.execution.target_partitions` | the cores of the process | the cores of the processes that run the query | Automatic [parallelism](performance-tuning.md#parallelism) follows the executing process's cores and can use fewer partitions for local grouping, small top-K, and partitioned semi or anti joins. A session `SET`, a `session` entry or a positive `execution.default_parallelism` fixes the target on all processes. `RESET` restores the server default. | Stable |
 | `datafusion.optimizer.hash_join_single_partition_threshold` | `1 MiB` (1048576) | `128 MiB` (134217728) on a cluster, else `1 MiB` | Estimated build-side bytes below which a hash join collects its build. On a cluster it proposes joins for pricing; `0` turns pricing off. | Stable |
 | `datafusion.optimizer.hash_join_single_partition_threshold_rows` | `131072` | `2000000` on a cluster, else `131072` | The same in rows, used when the byte estimate is missing. | Stable |
 | `datafusion.optimizer.enable_single_distinct_to_group_by` | `true` | automatic | With `optimizer.enable_single_distinct_to_group_by = "auto"`, Lakeserve decides per query whether to rewrite a distinct aggregate into a grouping. A session value applies to every query until `RESET`. | Stable |

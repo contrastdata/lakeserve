@@ -27,6 +27,7 @@ use lakeserve_common_datafusion::session::topology::{Role, Site};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::reuse_rows::reuse_stage;
 use lakeserve_mesh::proto::FileTable;
+use lakeserve_physical_optimizer::parallelism::local_scan_cores;
 
 use crate::large_scans::{files_ahead_by_size, large_scans_apart};
 use crate::orderings::restore_orderings;
@@ -257,14 +258,11 @@ async fn run(
                 .get_extension::<lakeserve_common_datafusion::scan::ParquetReaderFactoryProvider>()
                 .and_then(|provider| provider.read_room.as_ref().map(|room| room()))
                 .map(|room| largest_part(room, env.site.process.cores));
-            scans_in_parts(
-                env.runtime,
-                plan,
-                env.site.cores_for_query(),
-                top_n_parts,
-                largest_part,
-            )
-            .await
+            let mut cores = env.site.cores_for_query();
+            if env.site.role == Role::Local {
+                cores = local_scan_cores(&plan, env.config, cores);
+            }
+            scans_in_parts(env.runtime, plan, cores, top_n_parts, largest_part).await
         }
         Step::OverlapRemoteReads => {
             // A custom reader owns its I/O pipeline, unless it reads through a cache that tells

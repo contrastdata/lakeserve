@@ -90,6 +90,8 @@
     The default parallelism used when generating physical plans, which determines the number of partitions a plan node is split into.
     If the value is `0`, the parallelism follows the cores of the processes that run the query: a coordinator without workers
     plans in its own cores, and a coordinator with workers plans in a worker's cores, and in its own for a query it runs whole.
+    Without a mesh, the planner can lower this target for grouping, small top-K and partitioned semi or anti joins
+    over local files or memory with known row counts.
     A value above `0`, like `SET datafusion.execution.target_partitions` in a session, plans every query in exactly that many,
     and workers run them in that many.
   experimental: false
