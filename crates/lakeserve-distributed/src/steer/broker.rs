@@ -324,18 +324,6 @@ impl TaskLedger {
             && now.saturating_duration_since(self.moved) > STALLED
     }
 
-    /// A task reports once it has a measured rate. Until then, a large queue valued
-    /// at the prior can look seconds behind even when most of it will be skipped.
-    /// Give both the tail and the queue the same time to hear that first report.
-    fn awaiting_rate(&self, now: Instant) -> bool {
-        let since = match &self.reported {
-            Some((progress, _)) if progress.measured => return false,
-            Some((_, at)) => Some(*at),
-            None => self.started,
-        };
-        since.is_none_or(|at| now.saturating_duration_since(at) < REPORT_TRUSTED)
-    }
-
     /// Whether it may be asked to give up pieces now.
     fn may_give(&self, now: Instant) -> bool {
         self.started.is_some()
@@ -1023,11 +1011,7 @@ impl BrokerState {
             });
             // A home that reads no more, or that is stalled, leaves its pieces to whoever asks;
             // one that reads gets them unless the asker would finish them first, cache-cold.
-            let give = if !home.asks() || home.stalled(now, asker_idle) {
-                true
-            } else if home.awaiting_rate(now) {
-                false
-            } else {
+            let give = !home.asks() || home.stalled(now, asker_idle) || {
                 let (finish, speed) = *homes[piece.home].get_or_insert_with(|| {
                     (
                         self.finish_in(piece.home, now, priors),
@@ -1201,16 +1185,19 @@ impl BrokerState {
         if ledger.done {
             return true;
         }
-        if ledger.awaiting_rate(now) {
-            return false;
-        }
         let Some((progress, at)) = &ledger.reported else {
-            // Silent for long enough to ask for a fresh report.
-            return true;
+            // A task tells once its rate is measured; one silent for long is asked, so that its
+            // answer tells where it stands, as whether it is stalled.
+            return ledger
+                .started
+                .is_some_and(|at| now.saturating_duration_since(at) >= REPORT_TRUSTED);
         };
         let age = now.saturating_duration_since(*at);
         if age >= REPORT_TRUSTED {
             return true;
+        }
+        if !progress.measured {
+            return false;
         }
         if progress.queued_pieces.len() != progress.queued as usize
             || progress.inflight_free_in.is_empty()
@@ -1762,68 +1749,6 @@ mod tests {
         let plain = self::broker(vec![(vec![piece("a0", MIB)], vec![piece("t1", MIB)])]).await;
         assert!(!plain.tells_owners());
         assert!(!plain.start(0, "w0").unwrap().peer_reads);
-    }
-
-    #[tokio::test]
-    async fn another_tasks_tail_waits_for_its_first_measurement() {
-        let broker = broker(vec![
-            (vec![piece("a", MIB)], vec![]),
-            (vec![piece("b", 500 * MIB)], vec![piece("tail", MIB)]),
-        ])
-        .await;
-        let ask = request(0, 0, 0, 100);
-        // The prior puts the other task five seconds behind. It may be just as fast
-        // once its streams start, especially when the scan can skip most rows.
-        assert_eq!(granted(answer(&broker, &ask)), ["wait"]);
-        let mut progress = request(1, 1, 5_000_000, 100).progress.unwrap();
-        progress.measured = false;
-        broker.state().tasks[1].note(&progress, Instant::now());
-        assert_eq!(granted(answer(&broker, &ask)), ["wait"]);
-        // Once measured, a genuinely late task still gets help.
-        progress.measured = true;
-        broker.state().tasks[1].note(&progress, Instant::now());
-        assert_eq!(granted(answer(&broker, &ask)), ["tail"]);
-        assert!(broker.ledger().once);
-    }
-
-    #[tokio::test]
-    async fn a_silent_task_cannot_hold_its_tail_indefinitely() {
-        for reported in [false, true] {
-            let broker = broker(vec![
-                (vec![piece("a", MIB)], vec![]),
-                (vec![piece("b", 500 * MIB)], vec![piece("tail", MIB)]),
-            ])
-            .await;
-            let then = Instant::now() - REPORT_TRUSTED;
-            broker.state().tasks[1].started = Some(then);
-            if reported {
-                let mut progress = request(1, 1, 5_000_000, 100).progress.unwrap();
-                progress.measured = false;
-                broker.state().tasks[1].note(&progress, then);
-            }
-            assert_eq!(granted(answer(&broker, &request(0, 0, 0, 100))), ["tail"]);
-            assert!(broker.ledger().once);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_task_keeps_its_own_tail_while_it_starts_and_leaves_it_when_it_ends() {
-        let broker = broker(vec![
-            (vec![piece("a", MIB)], vec![]),
-            (
-                vec![piece("b", 500 * MIB)],
-                vec![piece("u", 2 * MIB), piece("v", MIB)],
-            ),
-        ])
-        .await;
-        let mut home = request(1, 1, 5_000_000, 100);
-        home.progress.as_mut().unwrap().measured = false;
-        assert_eq!(granted(answer(&broker, &home)), ["u"]);
-        let ask = request(0, 0, 0, 100);
-        assert_eq!(granted(answer(&broker, &ask)), ["wait"]);
-        broker.ended(1, 0);
-        assert_eq!(granted(answer(&broker, &ask)), ["v"]);
-        assert!(broker.ledger().once);
     }
 
     #[tokio::test]

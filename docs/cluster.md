@@ -65,10 +65,7 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   the coordinator for more, while its streams still read.
 - The coordinator gives the worker its own tail first. Otherwise it gives a piece of another
   worker's tail if the asker would finish it before that worker would, by more than the work
-  the move adds (weighed as below). As with queued work, the coordinator waits for that worker's
-  first measured rate. A scan that skips most rows can finish well before the initial rate
-  predicts. If the worker goes silent for 500 ms, the coordinator can use its last estimate.
-  Only once the asker has nothing queued
+  the move adds (weighed as below). Only once the asker has nothing queued
   does it ask the worker expected to end last to give up unstarted pieces. That worker decides,
   with its queue and what its streams read: pieces move only if the asker, reached a round trip
   later and reading them locally, from the owner's cache or from the store, ends sooner
