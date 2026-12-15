@@ -1,0 +1,103 @@
+diff --git a/crates/lakeserve-distributed/src/steer/broker.rs b/crates/lakeserve-distributed/src/steer/broker.rs
+index 7869a3f..353b2d1 100644
+--- a/crates/lakeserve-distributed/src/steer/broker.rs
++++ b/crates/lakeserve-distributed/src/steer/broker.rs
+@@ -326,0 +327,12 @@ impl TaskLedger {
++    /// A task reports once it has a measured rate. Until then, a large queue valued
++    /// at the prior can look seconds behind even when most of it will be skipped.
++    /// Give both the tail and the queue the same time to hear that first report.
++    fn awaiting_rate(&self, now: Instant) -> bool {
++        let since = match &self.reported {
++            Some((progress, _)) if progress.measured => return false,
++            Some((_, at)) => Some(*at),
++            None => self.started,
++        };
++        since.is_none_or(|at| now.saturating_duration_since(at) < REPORT_TRUSTED)
++    }
++
+@@ -1014 +1026,5 @@ impl BrokerState {
+-            let give = !home.asks() || home.stalled(now, asker_idle) || {
++            let give = if !home.asks() || home.stalled(now, asker_idle) {
++                true
++            } else if home.awaiting_rate(now) {
++                false
++            } else {
+@@ -1187,0 +1204,3 @@ impl BrokerState {
++        if ledger.awaiting_rate(now) {
++            return false;
++        }
+@@ -1189,5 +1208,2 @@ impl BrokerState {
+-            // A task tells once its rate is measured; one silent for long is asked, so that its
+-            // answer tells where it stands, as whether it is stalled.
+-            return ledger
+-                .started
+-                .is_some_and(|at| now.saturating_duration_since(at) >= REPORT_TRUSTED);
++            // Silent for long enough to ask for a fresh report.
++            return true;
+@@ -1199,3 +1214,0 @@ impl BrokerState {
+-        if !progress.measured {
+-            return false;
+-        }
+@@ -1753,0 +1767,62 @@ mod tests {
++    #[tokio::test]
++    async fn another_tasks_tail_waits_for_its_first_measurement() {
++        let broker = broker(vec![
++            (vec![piece("a", MIB)], vec![]),
++            (vec![piece("b", 500 * MIB)], vec![piece("tail", MIB)]),
++        ])
++        .await;
++        let ask = request(0, 0, 0, 100);
++        // The prior puts the other task five seconds behind. It may be just as fast
++        // once its streams start, especially when the scan can skip most rows.
++        assert_eq!(granted(answer(&broker, &ask)), ["wait"]);
++        let mut progress = request(1, 1, 5_000_000, 100).progress.unwrap();
++        progress.measured = false;
++        broker.state().tasks[1].note(&progress, Instant::now());
++        assert_eq!(granted(answer(&broker, &ask)), ["wait"]);
++        // Once measured, a genuinely late task still gets help.
++        progress.measured = true;
++        broker.state().tasks[1].note(&progress, Instant::now());
++        assert_eq!(granted(answer(&broker, &ask)), ["tail"]);
++        assert!(broker.ledger().once);
++    }
++
++    #[tokio::test]
++    async fn a_silent_task_cannot_hold_its_tail_indefinitely() {
++        for reported in [false, true] {
++            let broker = broker(vec![
++                (vec![piece("a", MIB)], vec![]),
++                (vec![piece("b", 500 * MIB)], vec![piece("tail", MIB)]),
++            ])
++            .await;
++            let then = Instant::now() - REPORT_TRUSTED;
++            broker.state().tasks[1].started = Some(then);
++            if reported {
++                let mut progress = request(1, 1, 5_000_000, 100).progress.unwrap();
++                progress.measured = false;
++                broker.state().tasks[1].note(&progress, then);
++            }
++            assert_eq!(granted(answer(&broker, &request(0, 0, 0, 100))), ["tail"]);
++            assert!(broker.ledger().once);
++        }
++    }
++
++    #[tokio::test]
++    async fn a_task_keeps_its_own_tail_while_it_starts_and_leaves_it_when_it_ends() {
++        let broker = broker(vec![
++            (vec![piece("a", MIB)], vec![]),
++            (
++                vec![piece("b", 500 * MIB)],
++                vec![piece("u", 2 * MIB), piece("v", MIB)],
++            ),
++        ])
++        .await;
++        let mut home = request(1, 1, 5_000_000, 100);
++        home.progress.as_mut().unwrap().measured = false;
++        assert_eq!(granted(answer(&broker, &home)), ["u"]);
++        let ask = request(0, 0, 0, 100);
++        assert_eq!(granted(answer(&broker, &ask)), ["wait"]);
++        broker.ended(1, 0);
++        assert_eq!(granted(answer(&broker, &ask)), ["v"]);
++        assert!(broker.ledger().once);
++    }
++
