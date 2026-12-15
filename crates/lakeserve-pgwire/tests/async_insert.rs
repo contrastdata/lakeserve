@@ -2057,7 +2057,56 @@ fn prepared_files_are_invisible_and_one_snapshot_answers_all_clients() {
 }
 
 #[test]
-fn prepared_files_cannot_cross_a_schema_change() {
+fn enabling_write_audit_publish_after_the_last_writer_blocks_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 16 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(
+                    "CREATE TABLE events (id BIGINT) USING iceberg TBLPROPERTIES (\
+                     'lakeserve.ingest.write-bytes'='1',\
+                     'lakeserve.ingest.batch-wait-ms'='60000')",
+                )
+                .await
+                .unwrap();
+            let mut waiting = Vec::new();
+            for id in [1, 2] {
+                waiting.push(tokio::spawn(async move {
+                    let body = format!("{{\"id\":{id}}}\n");
+                    ingest(at.http, "events", &[NDJSON], body.as_bytes()).await
+                }));
+                while inserts.stats().writer_jobs < id {
+                    assert!(waiting.iter().all(|request| !request.is_finished()));
+                    tokio::task::yield_now().await;
+                }
+            }
+            let data = path.join("warehouse/default/events/data");
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 2);
+            client
+                .batch_execute("ALTER TABLE events SET TBLPROPERTIES ('write.wap.enabled'='true')")
+                .await
+                .unwrap();
+            inserts.close().await;
+            for request in waiting {
+                let (status, response) = request.await.unwrap();
+                assert!(status >= 400, "{response}");
+                assert!(
+                    response.to_string().contains("write.wap.enabled"),
+                    "{response}"
+                );
+            }
+            assert!(snapshots(&path, "events").is_empty());
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+            assert_eq!(inserts.stats().buffered_bytes, 0);
+        })
+    });
+}
+
+#[test]
+fn prepared_files_survive_orphan_cleanup_but_cannot_cross_a_schema_change() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::ZERO, 16 << 20);
     let path = dir.path().to_path_buf();
@@ -2083,14 +2132,34 @@ fn prepared_files_cannot_cross_a_schema_change() {
                 );
                 tokio::task::yield_now().await;
             }
+            let data = path.join("warehouse/default/events/data");
             let files = || {
-                std::fs::read_dir(path.join("warehouse/default/events/data"))
+                std::fs::read_dir(&data)
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
                     .filter(|file| file.extension().is_some_and(|ext| ext == "parquet"))
-                    .count()
+                    .collect::<Vec<_>>()
             };
-            assert_eq!(files(), 1);
+            let [prepared]: [_; 1] = files().try_into().unwrap();
+            // Make both files old enough to sweep. Only the prepared file
+            // belongs to an in-flight statement while its writer is idle.
+            let orphan = data.join("abandoned.parquet");
+            std::fs::write(&orphan, b"abandoned").unwrap();
+            let old = std::time::SystemTime::now() - Duration::from_secs(5 * 86400);
+            for file in [&orphan, &prepared] {
+                std::fs::File::options()
+                    .write(true)
+                    .open(file)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+            client
+                .batch_execute("CALL local.system.remove_orphan_files(table => 'default.events')")
+                .await
+                .unwrap();
+            assert_eq!(files(), vec![prepared]);
+            assert!(!waiting.is_finished());
             client
                 .batch_execute("ALTER TABLE events DROP COLUMN x")
                 .await
@@ -2103,7 +2172,7 @@ fn prepared_files_cannot_cross_a_schema_change() {
             assert!(waiting.await.unwrap().is_err());
             assert_eq!(value(&client, "SELECT count(x) FROM events").await, "0");
             assert!(snapshots(&path, "events").is_empty());
-            assert_eq!(files(), 0);
+            assert!(files().is_empty());
             assert_eq!(inserts.stats().buffered_bytes, 0);
         })
     });

@@ -102,6 +102,9 @@ struct Group<A: Append> {
     key: TableKey,
     policy: BatchPolicy,
     first: Instant,
+    last: Instant,
+    /// When the publisher will next check for a stalled second writer.
+    quiet_check: Option<Instant>,
     bytes: usize,
     statements: Vec<Statement<A>>,
 }
@@ -111,14 +114,61 @@ impl<A: Append> Group<A> {
         self.bytes >= self.policy.write_threshold()
             || self.statements.len() >= self.policy.statements
     }
-    /// Only a full writer group can start a separate publication window.
-    /// Explicit publication triggers win even when a writer is ready.
-    fn publication_deadline(
+
+    fn publishable(&self) -> bool {
+        self.bytes >= self.policy.bytes.min(self.policy.buffer_bytes)
+            || self.statements.len() >= self.policy.statements
+    }
+
+    fn ready_at(
         &self,
         cadence: &Cadence,
-        last_commit: Option<Instant>,
-        interval: Duration,
+        extra: Duration,
+        boundary: bool,
+        server_has_room: bool,
     ) -> Option<Instant> {
+        // Under pressure we produce one larger job. A low writer threshold
+        // must not turn into an early publication trigger.
+        let ready = boundary
+            || if extra.is_zero() {
+                self.full()
+            } else {
+                self.publishable()
+            };
+        let automatic = self.policy.write_bytes.is_none() && !boundary && extra.is_zero();
+        if automatic
+            && ready
+            && self.statements.len() > 1
+            && server_has_room
+            && self.bytes < self.policy.buffer_bytes / 2
+        {
+            return cadence.burst_end(self.last);
+        }
+        // A partial group might be the start of the next burst. Keep the
+        // usual spacing even if the previous group filled very quickly.
+        self.policy.deadline(
+            self.first,
+            cadence.last_commit,
+            cadence.interval,
+            extra,
+            ready,
+        )
+    }
+
+    fn gap(&self) -> Option<Duration> {
+        (self.last - self.first).checked_div((self.statements.len() - 1) as u32)
+    }
+
+    /// Stay with a partial second writer only while rows keep arriving.
+    /// A lone outstanding statement cannot establish an arrival rate.
+    fn quiet_at(&self) -> Instant {
+        let gap = self.gap().unwrap_or_default();
+        self.last + (gap * 3).min(Cadence::MIN_WINDOW)
+    }
+
+    /// Only a full writer group can start a separate publication window.
+    /// Explicit publication triggers win even when a writer is ready.
+    fn publication_deadline(&self, cadence: &Cadence) -> Option<Instant> {
         if self.bytes < self.policy.write_threshold()
             || self.statements.len() >= self.policy.statements
         {
@@ -127,10 +177,10 @@ impl<A: Append> Group<A> {
         match self.policy.write_bytes {
             Some(0) => None,
             Some(_) if self.bytes >= self.policy.bytes => None,
-            Some(_) => Some(self.first + self.policy.wait.unwrap_or(interval)),
-            // Independent producers can feed another job before we acknowledge this one.
-            None if last_commit.is_some_and(|end| self.first <= end) => {
-                Some(cadence.deadline(self.first))
+            Some(_) => Some(self.first + self.policy.wait.unwrap_or(cadence.interval)),
+            // A backlog of two full groups already amortizes the catalog swap.
+            None if self.bytes < self.policy.write_threshold().saturating_mul(2) => {
+                cadence.publication_deadline(self.first)
             }
             None => None,
         }
@@ -156,17 +206,29 @@ impl<A: Append> Table<A> {
         let wake = match pending.back_mut() {
             Some(group) if group.key == *key && group.policy == policy => {
                 let full = group.full();
+                let publishable = group.publishable();
+                let half = policy.buffer_bytes / 2;
+                let under_half = group.bytes < half;
+                group.last = Instant::now();
                 group.bytes += statement.reservation.bytes;
                 group.statements.push(statement);
                 // With an explicit writer threshold, earlier jobs may already
                 // count towards the limits on the *whole* publication.
-                !full && (group.full() || policy.write_bytes.is_some_and(|n| n > 0))
+                (!full && (group.full() || policy.write_bytes.is_some_and(|n| n > 0)))
+                    || (!publishable && group.publishable())
+                    // A burst can shorten the mean gap. Later deadlines
+                    // are rechecked when the existing timer fires.
+                    || group.quiet_check.is_some_and(|due| group.quiet_at() < due)
+                    || (policy.write_bytes.is_none() && under_half && group.bytes >= half)
             }
             _ => {
+                let first = Instant::now();
                 pending.push_back(Group {
                     key: key.clone(),
                     policy,
-                    first: Instant::now(),
+                    first,
+                    last: first,
+                    quiet_check: None,
                     bytes: statement.reservation.bytes,
                     statements: vec![statement],
                 });
@@ -294,8 +356,10 @@ struct Counters {
     failed_commits: AtomicU64,
     writer_jobs: AtomicU64,
     staged_files: AtomicU64,
+    staged_commits: AtomicU64,
     combined_commits: AtomicU64,
     writer_micros: AtomicU64,
+    collection_micros: AtomicU64,
     publish_micros: AtomicU64,
     refused: AtomicU64,
     table_full: AtomicU64,
@@ -318,8 +382,12 @@ pub struct BufferStats {
     /// Jobs that prepared files separately from publishing the snapshot.
     pub writer_jobs: u64,
     pub staged_files: u64,
+    /// Successful publications of staged files, and the subset combining jobs.
+    pub staged_commits: u64,
     pub combined_commits: u64,
     pub writer_time: Duration,
+    /// Time waiting for additional rows after a writer has finished.
+    pub collection_time: Duration,
     pub publish_time: Duration,
     /// Statements refused for want of room or for the backlog of their table.
     pub refused: u64,
@@ -502,8 +570,10 @@ impl<A: Append> Buffer<A> {
             failed_commits: load(&counters.failed_commits),
             writer_jobs: load(&counters.writer_jobs),
             staged_files: load(&counters.staged_files),
+            staged_commits: load(&counters.staged_commits),
             combined_commits: load(&counters.combined_commits),
             writer_time: Duration::from_micros(load(&counters.writer_micros)),
+            collection_time: Duration::from_micros(load(&counters.collection_micros)),
             publish_time: Duration::from_micros(load(&counters.publish_micros)),
             refused: load(&counters.refused),
             table_full: load(&counters.table_full),
@@ -603,13 +673,12 @@ impl<A: Append> Inner<A> {
             table: &table,
             committing: false,
         };
-        let mut last_commit: Option<Instant> = None;
         let mut cadence = Cadence::new(self.options.interval);
         loop {
-            let Some((key, policy, first)) = self.wait_for_rows(&table).await else {
+            let Some(key) = self.wait_for_rows(&table).await else {
                 return;
             };
-            let extra = if last_commit.is_some() && self.pressure.current(&key).is_some() {
+            let extra = if cadence.last_commit.is_some() && self.pressure.current(&key).is_some() {
                 match self.refresh(&key).await {
                     Some(InsertPressure::Slow { extra_interval }) => extra_interval,
                     Some(InsertPressure::Reject { retry_after }) => retry_after,
@@ -620,20 +689,22 @@ impl<A: Append> Inner<A> {
                 std::time::Duration::ZERO
             };
             while !self.closing.is_cancelled() {
-                let ready = {
+                let due = {
                     let pending = lock(&table.pending);
-                    pending.len() > 1 || pending.front().is_some_and(Group::full)
+                    pending.front().and_then(|group| {
+                        let server_has_room =
+                            self.buffered.load(Ordering::Relaxed) < self.options.max_size / 2;
+                        group.ready_at(&cadence, extra, pending.len() > 1, server_has_room)
+                    })
                 };
-                let Some(due) =
-                    policy.deadline(first, last_commit, self.options.interval, extra, ready)
-                else {
+                let Some(due) = due else {
                     break;
                 };
                 if due <= Instant::now() {
                     break;
                 }
                 tokio::select! {
-                    () = sleep_until(due) => break,
+                    () = sleep_until(due) => continue,
                     () = table.arrived.notified() => {}
                     () = self.closing.cancelled() => break,
                 }
@@ -643,6 +714,7 @@ impl<A: Append> Inner<A> {
                 (pending.pop_front(), !pending.is_empty())
             };
             if let Some(group) = group {
+                let first = group.first;
                 let started = Instant::now();
                 self.counters.queue_micros.fetch_add(
                     started.duration_since(first).as_micros() as u64,
@@ -652,29 +724,27 @@ impl<A: Append> Inner<A> {
                 let window = if boundary || !extra.is_zero() || self.closing.is_cancelled() {
                     None
                 } else {
-                    group.publication_deadline(&cadence, last_commit, self.options.interval)
+                    group.publication_deadline(&cadence)
                 };
+                let gap = group.gap();
                 self.commit(&table, group, window.filter(|deadline| *deadline > started))
                     .await;
-                cadence.observe(!lock(&table.pending).is_empty());
+                let end = Instant::now();
+                cadence.observe(first, started, end, gap);
                 task.committing = false;
                 self.counters
                     .commit_micros
-                    .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                last_commit = Some(Instant::now());
+                    .fetch_add((end - started).as_micros() as u64, Ordering::Relaxed);
             }
         }
     }
 
     /// Waits until `table` has rows: `None` once it is to stop, having been idle or with the
     /// buffer closed, and the buffer no longer keeps it.
-    async fn wait_for_rows(
-        &self,
-        table: &Arc<Table<A>>,
-    ) -> Option<(TableKey, BatchPolicy, Instant)> {
+    async fn wait_for_rows(&self, table: &Arc<Table<A>>) -> Option<TableKey> {
         loop {
             if let Some(first) = lock(&table.pending).front() {
-                return Some((first.key.clone(), first.policy, first.first));
+                return Some(first.key.clone());
             }
             let idle = self.closing.is_cancelled()
                 || timeout(self.options.idle, async {
@@ -714,9 +784,13 @@ impl<A: Append> Inner<A> {
                     .await
             }
             None => {
-                self.append
-                    .append(&key, &table.work, take_rows(&mut statements))
-                    .await
+                async {
+                    let _admitted = self.append.admit().await?;
+                    self.append
+                        .append(&key, &table.work, take_rows(&mut statements))
+                        .await
+                }
+                .await
             }
         }
         .map_err(Arc::new);
@@ -761,21 +835,25 @@ impl<A: Append> Inner<A> {
         let mut start = 0;
         let mut jobs = 0;
         let mut last = false;
-        let files = loop {
+        let (files, admitted) = loop {
             let now = Instant::now();
-            let stage = self
-                .append
-                .write(
-                    key,
-                    &table.work,
-                    take_rows(&mut statements[start..]),
-                    previous,
-                )
-                .await;
+            let job = async {
+                let permit = self.append.admit().await?;
+                self.append
+                    .write(
+                        key,
+                        &table.work,
+                        take_rows(&mut statements[start..]),
+                        previous,
+                    )
+                    .await
+                    .map(|stage| (stage, permit))
+            }
+            .await;
             self.counters
                 .writer_micros
                 .fetch_add(now.elapsed().as_micros() as u64, Ordering::Relaxed);
-            let stage = stage?;
+            let (stage, permit) = job?;
             jobs += 1;
             self.counters.writer_jobs.fetch_add(1, Ordering::Relaxed);
             self.counters.staged_files.fetch_add(
@@ -796,14 +874,22 @@ impl<A: Append> Inner<A> {
                 || statements.len() >= MAX_STATEMENTS
                 || self.closing.is_cancelled()
                 || Instant::now() >= until
+                || (policy.write_bytes.is_none() && lock(&table.pending).is_empty())
             {
-                break stage.files;
+                // In particular, never queue for a second admission with
+                // more output than the buffer could reserve.
+                break (stage.files, Some(permit));
             }
-            let Some((mut next, publish)) = self
+            drop(permit);
+            let waiting = Instant::now();
+            let next = self
                 .next_writer(table, key, policy, until, bytes, statements.len())
-                .await
-            else {
-                break stage.files;
+                .await;
+            self.counters
+                .collection_micros
+                .fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let Some((mut next, publish)) = next else {
+                break (stage.files, None);
             };
             last = publish;
             start = statements.len();
@@ -812,17 +898,28 @@ impl<A: Append> Inner<A> {
             previous = Some(stage.files);
         };
         let now = Instant::now();
-        let result = self.append.publish(key, &table.work, files).await;
+        let result = async {
+            let _admitted = match admitted {
+                Some(permit) => permit,
+                None => self.append.admit().await?,
+            };
+            self.append.publish(key, &table.work, files).await
+        }
+        .await;
         self.counters
             .publish_micros
             .fetch_add(now.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if result.is_ok() && jobs > 1 {
-            self.counters
-                .combined_commits
-                .fetch_add(1, Ordering::Relaxed);
+        if result.is_ok() {
+            self.counters.staged_commits.fetch_add(1, Ordering::Relaxed);
+            if jobs > 1 {
+                self.counters
+                    .combined_commits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         result
     }
+
     /// The boolean says whether this is the final writer. A different key or
     /// policy always stays at the head of the queue for the next publication.
     async fn next_writer(
@@ -836,24 +933,39 @@ impl<A: Append> Inner<A> {
     ) -> Option<(Group<A>, bool)> {
         let automatic = policy.write_bytes.is_none();
         loop {
-            let expired = Instant::now() >= until || self.closing.is_cancelled();
+            let mut check = until;
             {
                 let mut pending = lock(&table.pending);
-                if let Some(front) = pending.front() {
-                    if &front.key != key || front.policy != policy {
+                let expired = Instant::now() >= until || self.closing.is_cancelled();
+                let boundary = pending.len() > 1;
+                if let Some(front) = pending.front_mut() {
+                    front.quiet_check = None;
+                    if &front.key != key || front.policy != policy || front.first > until {
                         return None;
                     }
-                    // The automatic policy only combines full writers. Keep
-                    // the tail for the next snapshot if it didn't fill in time.
-                    if automatic && expired {
-                        return None;
-                    }
-                    let publish = expired
-                        || pending.len() > 1
-                        || statements.saturating_add(front.statements.len()) >= policy.statements
-                        || (!automatic && bytes.saturating_add(front.bytes) >= policy.bytes);
-                    if front.full() || publish {
-                        return pending.pop_front().map(|group| (group, publish));
+                    if automatic {
+                        if expired {
+                            return None;
+                        }
+                        // One extra full job amortizes the catalog swap while
+                        // limiting how long the oldest producer waits.
+                        if front.full() {
+                            return pending.pop_front().map(|group| (group, true));
+                        }
+                        check = until.min(front.quiet_at());
+                        if boundary || Instant::now() >= check {
+                            return None;
+                        }
+                        front.quiet_check = Some(check);
+                    } else {
+                        let publish = expired
+                            || boundary
+                            || statements.saturating_add(front.statements.len())
+                                >= policy.statements
+                            || bytes.saturating_add(front.bytes) >= policy.bytes;
+                        if front.full() || publish {
+                            return pending.pop_front().map(|group| (group, publish));
+                        }
                     }
                 } else if automatic || expired {
                     return None;
@@ -861,7 +973,7 @@ impl<A: Append> Inner<A> {
             }
             tokio::select! {
                 () = table.arrived.notified() => {}
-                () = sleep_until(until) => {}
+                () = sleep_until(check) => {}
                 () = self.closing.cancelled() => {}
             }
         }

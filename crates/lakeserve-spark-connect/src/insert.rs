@@ -65,6 +65,7 @@ pub const SMALL_WORK: usize = 64 << 10;
 pub fn buffer_options(config: &InsertConfig) -> BufferOptions {
     let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
     BufferOptions {
+        adaptive: config.adaptive,
         interval: Duration::from_millis(config.interval_ms),
         commit_size: size(config.commit_size),
         max_size: size(config.buffer_size),
@@ -542,6 +543,10 @@ impl Append for SessionAppend {
     type Error = DataFusionError;
     type Files = StagedAppend;
 
+    async fn admit(&self) -> Result<Box<dyn Send + Sync>> {
+        (self.admission)(None).await
+    }
+
     async fn write(
         &self,
         table: &TableKey,
@@ -549,7 +554,6 @@ impl Append for SessionAppend {
         batches: Vec<RecordBatch>,
         previous: Option<Self::Files>,
     ) -> Result<Staged<Self::Files>> {
-        let _admitted = (self.admission)(None).await?;
         let ctx = with_work(&self.session().await?, work);
         let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
         let plan = append_plan(&ctx, table, batches).await?;
@@ -570,7 +574,6 @@ impl Append for SessionAppend {
         work: &Arc<Work>,
         files: Self::Files,
     ) -> Result<i64> {
-        let _admitted = (self.admission)(None).await?;
         let ctx = with_work(&self.session().await?, work);
         let stream = ctx
             .extension::<JobService>()?
@@ -586,7 +589,6 @@ impl Append for SessionAppend {
         work: &Arc<Work>,
         batches: Vec<RecordBatch>,
     ) -> Result<i64> {
-        let _admitted = (self.admission)(None).await?;
         let ctx = with_work(&self.session().await?, work);
         commit_rows(&ctx, table, batches).await
     }

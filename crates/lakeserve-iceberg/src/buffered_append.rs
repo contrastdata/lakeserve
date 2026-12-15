@@ -10,7 +10,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::{MemTable, source_as_provider};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion_expr::Extension;
-use lakeserve_common_datafusion::catalog::LakehouseFormat;
+use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, LakehouseFormat};
 use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::datasource::{OptionLayer, SinkMode};
@@ -50,6 +50,14 @@ pub struct BufferableAppend<'a> {
     pub output: CommandOutput,
 }
 
+/// The buffer runs in a server session and cannot carry a caller's storage
+/// credentials from one job to another.
+pub(crate) fn has_session_credentials(table: &LakehouseExecutionContext) -> bool {
+    table.rest_session.as_ref().is_some_and(|session| {
+        session.storage_credential_count > 0 || session.vended_credentials.get().is_some()
+    })
+}
+
 /// The append that `plan` makes, if a server may buffer it.
 pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend<'_>> {
     let node = iceberg_write(plan)?;
@@ -59,12 +67,7 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend<'_>> {
     let eligible = matches!(options.mode, SinkMode::Append)
         && matches!(options.output, CommandOutput::Empty | CommandOutput::Count)
         && lakehouse_table.format == LakehouseFormat::Iceberg
-        && !lakehouse_table
-            .rest_session
-            .as_ref()
-            .is_some_and(|session| {
-                session.storage_credential_count > 0 || session.vended_credentials.get().is_some()
-            })
+        && !has_session_credentials(lakehouse_table)
         && !options.defer_commit
         && options.planned_metadata_location.is_none()
         && options.target_file_size.is_none()

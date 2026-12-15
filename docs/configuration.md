@@ -263,9 +263,10 @@ How a server buffers small inserts and commits them together. See [inserting row
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `insert.interval_ms` | `500` | Spacing for small buffered inserts and maximum automatic window for combining full writers per table. The first group after idle commits at once. | Experimental |
-| `insert.commit_size` | `67108864` (64 MiB) | Bytes of waiting rows at which a table starts writing early. [Busy tables](ingest.md#writing-files-before-publishing) can publish several writer jobs together. | Experimental |
-| `insert.buffer_size` | `268435456` (256 MiB) | Most bytes reserved for buffered rows and prepared writer output across tables. More are refused with a retryable error; one statement's rows larger than this commit on their own. Also the largest `POST /v1/ingest` body. | Experimental |
+| `insert.adaptive` | `true` | Adapt buffering to each table's traffic. Set to `false` to restore single-job commits. [Explicit table settings](ingest.md#writing-files-before-publishing) take precedence. | Experimental |
+| `insert.interval_ms` | `500` | Spacing for small buffered inserts and maximum automatic collection window per table. The first group after idle commits at once. | Experimental |
+| `insert.commit_size` | `67108864` (64 MiB) | Fitted Arrow bytes that trigger early file production. A busy table can publish two full jobs together. | Experimental |
+| `insert.buffer_size` | `268435456` (256 MiB) | Maximum bytes reserved for buffered rows and prepared writer output across tables. A full buffer returns a retryable error. A single statement too large to buffer commits on its own. This also limits the size of a `POST /v1/ingest` body. | Experimental |
 
 ## Iceberg
 

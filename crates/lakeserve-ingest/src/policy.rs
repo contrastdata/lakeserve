@@ -28,7 +28,7 @@ impl BufferOptions {
             wait: None,
             bytes: self.commit_size,
             statements: usize::MAX,
-            write_bytes: None,
+            write_bytes: (!self.adaptive || self.commit_size == 0).then_some(0),
             buffer_bytes: self.max_size,
         }
     }
@@ -78,10 +78,17 @@ impl BufferOptions {
             None if explicit_bytes || policy.statements != usize::MAX || policy.wait.is_some() => {
                 policy.write_bytes = Some(0);
             }
-            Some(n) if n > 0 && !explicit_bytes => policy.bytes = usize::MAX,
+            Some(n) if n > 0 => {
+                policy.wait.get_or_insert(self.interval);
+                if !explicit_bytes {
+                    policy.bytes = usize::MAX;
+                }
+            }
             _ => {}
         }
-        if policy.buffer_bytes < self.max_size && policy.bytes != usize::MAX {
+        // A staged snapshot can span more than one buffer's worth of input.
+        // Only the physical writer has to fit.
+        if policy.buffer_bytes < self.max_size && matches!(policy.write_bytes, None | Some(0)) {
             policy.bytes = policy.bytes.min(policy.buffer_bytes);
         }
         Ok(policy)
@@ -118,33 +125,94 @@ impl BatchPolicy {
     }
 }
 
-/// A clock for successive full writer jobs on one table. An idle or
-/// acknowledgement-limited client never waits for another job. Overlap lets
-/// us amortize the catalog swap, within the server's existing interval.
+/// One clock per table. Following ClickHouse's adaptive async insert timeout,
+/// the window grows on frequent arrivals and shrinks when both arrivals and
+/// flushes are far apart. Each update applies to the next publication.
 pub(crate) struct Cadence {
+    pub(crate) last_commit: Option<Instant>,
+    pub(crate) interval: Duration,
     window: Duration,
-    limit: Duration,
+    burst: Duration,
 }
 
 impl Cadence {
+    pub(crate) const MIN_WINDOW: Duration = Duration::from_millis(50);
+
     pub(crate) fn new(interval: Duration) -> Self {
         Self {
-            window: interval / 2,
-            limit: interval,
+            last_commit: None,
+            interval,
+            window: (interval / 2).max(Self::MIN_WINDOW.min(interval)),
+            burst: Duration::ZERO,
         }
     }
 
-    pub(crate) fn deadline(&self, first: Instant) -> Instant {
-        first + self.window
+    /// Require evidence of independent producers and time for a second
+    /// writer to fill at the rate of the first.
+    pub(crate) fn publication_deadline(&self, first: Instant) -> Option<Instant> {
+        (first < self.last_commit? && first.elapsed() < self.window / 2)
+            .then(|| first + self.window)
     }
 
-    pub(crate) fn observe(&mut self, overlap: bool) {
-        let minimum = Duration::from_millis(50).min(self.limit);
-        self.window = if overlap {
-            self.window.saturating_add(self.window / 2).min(self.limit)
-        } else {
-            self.window / 2
+    /// When clients wake up together after a reply, give their requests a
+    /// chance to form one file. Stop at the first quiet gap or a fixed cap
+    /// measured from the previous commit. Never spend more than that commit cost.
+    pub(crate) fn burst_end(&self, latest: Instant) -> Option<Instant> {
+        let last = self.last_commit?;
+        Some((latest.max(last) + Duration::from_millis(2)).min(last + self.burst))
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        first: Instant,
+        started: Instant,
+        end: Instant,
+        gap: Option<Duration>,
+    ) {
+        let minimum = Self::MIN_WINDOW.min(self.interval);
+        if let Some(last) = self.last_commit {
+            let gap = gap.unwrap_or_else(|| first.saturating_duration_since(last));
+            let reduced = (self.window / 2).max(minimum);
+            if gap < minimum {
+                self.window = self
+                    .window
+                    .saturating_add(self.window / 2)
+                    .min(self.interval);
+            } else if gap >= reduced && end - last >= reduced {
+                self.window = reduced;
+            }
         }
-        .max(minimum);
+        self.last_commit = Some(end);
+        self.burst = (end - started)
+            .min(Duration::from_millis(20))
+            .min(self.interval);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_automatic_window_grows_and_shrinks_within_the_configured_interval() {
+        for millis in [0, 10, 500] {
+            let limit = Duration::from_millis(millis);
+            let mut cadence = Cadence::new(limit);
+            let mut now = Instant::now();
+            let min = Cadence::MIN_WINDOW.min(limit);
+            assert_eq!(cadence.window, (limit / 2).max(min));
+            for _ in 0..10 {
+                cadence.observe(now, now, now, Some(Duration::ZERO));
+            }
+            assert_eq!(cadence.window, limit);
+            // A gap between arrivals alone cannot lower the window.
+            cadence.observe(now, now, now, Some(limit));
+            assert_eq!(cadence.window, limit);
+            for _ in 0..10 {
+                now += limit;
+                cadence.observe(now, now, now, None);
+            }
+            assert_eq!(cadence.window, min);
+        }
     }
 }

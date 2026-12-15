@@ -8,12 +8,18 @@ use std::sync::{Mutex, PoisonError};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::prelude::SessionContext;
+use lakeserve_common_datafusion::catalog::LakehouseTableBinding;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::*;
+use crate::buffered_append::has_session_credentials;
 use crate::physical_plan::IcebergWriterExec;
 use crate::physical_plan::action_schema::iceberg_action_schema;
 use crate::physical_plan::writer_completion::WriterCompletions;
+use crate::properties::is_reserved_iceberg_table_property;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 pub(super) struct WriterOutput {
@@ -26,7 +32,7 @@ pub(super) struct WriterOutput {
 }
 
 impl WriterOutput {
-    pub(super) async fn collect(
+    pub(super) async fn collect<const STAGING: bool>(
         &mut self,
         mut stream: SendableRecordBatchStream,
         completions: &mut WriterCompletions,
@@ -41,7 +47,9 @@ impl WriterOutput {
             let (adds, deletes, meta) = decode_actions_and_meta_from_batch(&batch)?;
             statement.wrote(store, &adds);
             statement.wrote(store, &deletes);
-            self.bytes = self.bytes.saturating_add(batch.get_array_memory_size());
+            if STAGING {
+                self.bytes = self.bytes.saturating_add(batch.get_array_memory_size());
+            }
             self.data.extend(adds);
             self.deletes.extend(deletes);
             for entry in meta {
@@ -51,6 +59,59 @@ impl WriterOutput {
         }
         completions.finish()
     }
+
+    /// Partitions of a single job must agree exactly. Separate jobs can be
+    /// planned on opposite sides of another writer's commit. Use the latest
+    /// job's catalog pointer and access session, keeping all the requirements
+    /// on the files, including the earliest publication deadline.
+    fn append_job(&mut self, meta: CommitMeta) -> Result<()> {
+        if let Some(previous) = &mut self.meta {
+            match (&previous.lakehouse_table, &meta.lakehouse_table) {
+                (Some(a), Some(b)) if same_target(a, b) => {}
+                (None, None) => {}
+                _ => return plan_err!("Iceberg catalog changed while buffering files"),
+            }
+            if previous.table_properties != meta.table_properties
+                && write_properties(previous) != write_properties(&meta)
+            {
+                return plan_err!("Iceberg write properties changed while buffering files");
+            }
+            previous.table_properties.clone_from(&meta.table_properties);
+            previous.lakehouse_table.clone_from(&meta.lakehouse_table);
+        }
+        IcebergCommitExec::merge_writer_commit_meta(&mut self.meta, meta)
+    }
+}
+
+fn write_properties(meta: &CommitMeta) -> Vec<&(String, String)> {
+    // The catalog's display properties include the current snapshot and
+    // metadata location. Their order is unspecified.
+    let mut properties: Vec<_> = meta
+        .table_properties
+        .iter()
+        .filter(|(key, _)| !is_reserved_iceberg_table_property(key))
+        .collect();
+    properties.sort_unstable();
+    properties
+}
+
+fn same_target(before: &LakehouseExecutionContext, after: &LakehouseExecutionContext) -> bool {
+    if has_session_credentials(before) || has_session_credentials(after) {
+        return false;
+    }
+    if before == after {
+        return true;
+    }
+    // A REST access fingerprint includes the metadata location. Each plan
+    // independently acquired access without session storage credentials.
+    let (Some(a), Some(b)) = (&before.rest_session, &after.rest_session) else {
+        return false;
+    };
+    a.remote_signing_enabled == b.remote_signing_enabled
+        && a.scan_planning_mode == b.scan_planning_mode
+        && before.scan == after.scan
+        && before.iceberg_schema_version == after.iceberg_schema_version
+        && LakehouseTableBinding::from_execution(before).matches_access_context(after)
 }
 
 /// One unpublished snapshot. No input plan, client session, or Arrow input rows
@@ -99,6 +160,7 @@ impl StagedAppend {
             return internal_err!("buffered append has no catalog table identity");
         };
         if commit.output != CommandOutput::Appended
+            || has_session_credentials(table)
             || commit.snapshot_update_kind != SnapshotUpdateKind::FastAppend
             || commit.staged_table.is_some()
             || commit.expected_snapshot_id.is_some()
@@ -129,12 +191,13 @@ impl StagedAppend {
         let task = ctx.task_ctx();
         let cache = IcebergMetadataCache::of(task.session_config()).ok();
         let mut files = match previous {
-            Some(files)
+            Some(mut files)
                 if files.uuid == uuid
                     && files.table_url == commit.table_url
                     && files.layout == layout
-                    && &files.table == table =>
+                    && same_target(&files.table, table) =>
             {
+                files.table.clone_from(table);
                 files
             }
             Some(_) => return plan_err!("Iceberg table changed while buffering files"),
@@ -154,27 +217,25 @@ impl StagedAppend {
         )?
         .with_metadata_cache(cache);
         let mut completions = WriterCompletions::for_plan(&commit.input)?;
-        let rows = files.writers.meta.as_ref().map_or(0, |m| m.row_count);
-        let count = files.file_count();
         let stream = ctx
             .extension::<JobService>()?
             .runner()
             .execute(ctx, Arc::clone(&commit.input))
             .await?;
-        files
-            .writers
-            .collect(stream, &mut completions, &mut files.statement, &store)
+        let mut job = WriterOutput::default();
+        job.collect::<true>(stream, &mut completions, &mut files.statement, &store)
             .await?;
-        let Some(meta) = &files.writers.meta else {
+        let Some(meta) = job.meta else {
             return internal_err!("buffered append returned no writer metadata");
         };
-        let written = files.writers.data[count..]
+        let written = job
+            .data
             .iter()
             .try_fold(0_u64, |n, file| n.checked_add(file.record_count()));
         if written != Some(expected_rows)
-            || meta.row_count.checked_sub(rows) != Some(expected_rows)
-            || files.file_count() == count
-            || !files.writers.deletes.is_empty()
+            || meta.row_count != expected_rows
+            || job.data.is_empty()
+            || !job.deletes.is_empty()
             || !meta.removed_data_file_paths.is_empty()
             || !meta.replaced_delete_file_paths.is_empty()
             || meta.schema.is_some()
@@ -182,6 +243,19 @@ impl StagedAppend {
         {
             return internal_err!("incomplete or non-append output from buffered writer");
         }
+        // A subsequent job can refresh the REST session and catalog pointer.
+        // Preserve the earliest deadline even when replacing that context.
+        files
+            .statement
+            .inherit_publish_deadline(table.publish_deadline);
+        if let Some(context) = &meta.lakehouse_table {
+            files
+                .statement
+                .inherit_publish_deadline(context.publish_deadline);
+        }
+        files.writers.append_job(meta)?;
+        files.writers.data.extend(job.data);
+        files.writers.bytes = files.writers.bytes.saturating_add(job.bytes);
         Ok(files)
     }
 

@@ -809,6 +809,7 @@ impl CatalogType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InsertConfig {
+    pub adaptive: bool,
     pub interval_ms: u64,
     pub commit_size: u64,
     pub buffer_size: u64,

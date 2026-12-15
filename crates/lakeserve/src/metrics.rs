@@ -1020,6 +1020,11 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
             stats.staged_files,
         ),
         (
+            "lakeserve_insert_staged_commits_total",
+            "Snapshots published separately from their writer jobs.",
+            stats.staged_commits,
+        ),
+        (
             "lakeserve_insert_combined_commits_total",
             "Snapshots published with files from multiple writer jobs.",
             stats.combined_commits,
@@ -1033,6 +1038,13 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
         "lakeserve_insert_writer_seconds_total",
         "Time in jobs preparing files for separate publication.",
         stats.writer_time.as_secs_f64(),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_collection_seconds_total",
+        "Time waiting for more rows between file production and publication.",
+        stats.collection_time.as_secs_f64(),
     );
     write_metric(
         out,

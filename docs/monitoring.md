@@ -104,8 +104,10 @@ Present on a server that buffers inserts (see [inserting rows](ingest.md)).
 | `lakeserve_insert_backlog_total` | counter | | Refusals due to a table's small files, included in refused inserts. | Experimental |
 | `lakeserve_insert_writer_jobs_total` | counter | | Successful writer jobs that prepared files ahead of publication. | Experimental |
 | `lakeserve_insert_staged_files_total` | counter | | Data files prepared by those jobs, including files whose publication later fails. | Experimental |
+| `lakeserve_insert_staged_commits_total` | counter | | Snapshots published separately from their writer jobs. | Experimental |
 | `lakeserve_insert_combined_commits_total` | counter | | Successful snapshots that combined at least two writer jobs. | Experimental |
 | `lakeserve_insert_writer_seconds_total` | counter | | Time in separate writer jobs, including admission and failures. | Experimental |
+| `lakeserve_insert_collection_seconds_total` | counter | | Time waiting for more rows between file production and publication. | Experimental |
 | `lakeserve_insert_publish_seconds_total` | counter | | Time publishing prepared files, including admission, retries and failures. | Experimental |
 | `lakeserve_insert_queue_seconds_total` | counter | | Time from the first waiting statement of each group to the start of its commit, summed over groups. | Experimental |
 | `lakeserve_insert_commit_seconds_total` | counter | | Time from the first writer through publication, including admission, collection between jobs and failures. | Experimental |
@@ -114,9 +116,15 @@ Present on a server that buffers inserts (see [inserting rows](ingest.md)).
 
 On a steady workload, divide the rate of buffered statements by the rate of commits
 across both outcomes to estimate statements per group. Divide the queue and commit time
-rates by the same commit rate to see how long the oldest statement of a group waits
-and how long publication takes. Use an interval spanning several complete groups.
+rates by the same commit rate to see how long the oldest statement waits before
+work starts and how long the whole commit takes. Use an interval spanning several complete groups.
 These group measurements cover all tables on this coordinator and exclude direct commits.
+
+For tables that write files early, compare the rates of combined and staged commits.
+If few staged commits combine jobs but collection time is high, producers may be
+waiting for replies. Compare a shorter window or more concurrent requests. On a
+run without failures, divide the publication time rate by the staged commit rate
+to measure the average cost of publishing prepared files.
 
 ### Object storage and block cache
 

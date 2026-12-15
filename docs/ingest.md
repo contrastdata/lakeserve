@@ -44,9 +44,10 @@ wait for a planning slot.
    in the server's memory.
 3. By default the first rows into a table commit at once. After that the server starts the next
    group after `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB)
-   of fitted rows wait. On a busy table, several groups can share a snapshot.
-   This spacing also applies to a single client that sends its next insert as soon as the last one
-   is acknowledged. Set `lakeserve.async_insert = false` for a client that wants to commit each
+   of fitted rows wait. On a busy table, two full groups can share a snapshot.
+   The ordinary spacing applies to a single client sending small inserts as soon as the
+   last one is acknowledged.
+   Set `lakeserve.async_insert = false` for a client that wants to commit each
    statement immediately instead of batching.
    The server uses its own session to write files and publish the snapshot. Each job takes an
    admission place and gives it back before waiting for more rows. Sorting and encoding compete
@@ -78,10 +79,10 @@ TBLPROPERTIES (
 | Iceberg table property | When unset | Meaning |
 |---|---|---|
 | `lakeserve.ingest.batch-wait-ms` | Server spacing | Wait from the oldest waiting statement, including the first after idle. Zero allows an immediate commit. |
-| `lakeserve.ingest.write-bytes` | Automatic | Start writing files at this many fitted Arrow bytes. Zero keeps writing and publishing in one job. |
+| `lakeserve.ingest.write-bytes` | Server policy | Start writing files at this many fitted Arrow bytes. Zero keeps writing and publishing in one job. |
 | `lakeserve.ingest.batch-bytes` | See below | Publish early at this many fitted Arrow bytes across the snapshot. |
 | `lakeserve.ingest.batch-statements` | No count trigger | Commit early at this many statements, including HTTP requests. |
-| `lakeserve.ingest.buffer-bytes` | `insert.buffer_size` | Limit this table's buffered Arrow bytes, including checks and commits in progress. The server limit still applies across all tables. This reserves no space in advance. |
+| `lakeserve.ingest.buffer-bytes` | `insert.buffer_size` | Limit this table's reservations, including checks, rows being written and retained writer output. The server limit still applies across all tables. This reserves no space in advance. |
 
 Values are decimal integers. Only the wait and `write-bytes` may be zero. An invalid value fails a buffered
 insert before it enters the queue. The server reads these properties when it resolves the
@@ -92,7 +93,8 @@ keeps its policy.
 
 The byte and statement counts trigger a commit as soon as one can start. A burst that arrives
 during a commit can exceed either trigger. The server keeps each statement whole. A smaller
-table buffer lowers the byte trigger to fit. The limits count the Arrow arrays retained after
+table buffer lowers the writer threshold to fit. With early writing, a snapshot can span
+more input than the table buffer holds at once. The limits count the Arrow arrays retained after
 the statement fits the table. Columns and batches in a statement often share buffers,
 especially with Arrow IPC. Each shared allocation counts once at its full capacity, even
 when only a slice is retained. Compression, partitioning and writer parallelism determine
@@ -109,12 +111,36 @@ catalog remains the authority. Readers see none of the new files through Iceberg
 publication succeeds. Each caller then receives the same snapshot ID and its own row
 count. A failed writer fails every insert in this publication.
 
-By default, the first group after idle and full inserts from a single client waiting
-for each reply keep the single-job path. When inserts overlap, the window for combining
-full jobs grows with demand and shrinks again when the queue empties. It starts at half
-the server interval, grows by half or halves after a commit, and stays between 50 ms
-and the server interval (or less if the interval is shorter). The oldest waiting insert
-starts the clock. An empty queue at the end of a writer job triggers publication immediately.
+Prepared files must still match the table UUID, schema, default partition spec
+and sort order when published. A compatible concurrent append can commit in
+the meantime. The coordinator rechecks write restrictions on each current
+metadata version it uses to commit. Iceberg REST has no atomic requirement on
+arbitrary table properties. When enabling write-audit-publish, drain writers
+first to avoid racing a submission already in progress.
+
+With `insert.adaptive = true` (the default), each table has its own clock.
+
+- The first group after idle and full inserts from a single client waiting for each
+  reply keep the single-job path. When several clients send their next requests
+  together, a full group can collect the rest of the burst until a 2 ms quiet gap.
+  That extra wait ends within 20 ms of the previous commit, sooner if that commit
+  took less time. At each scheduling decision the server skips this wait if the
+  group fills half the table buffer or all tables together use half the server buffer.
+- If rows arrived during the previous commit and another full job could fit in the
+  remaining time at that rate, the server can publish two writer jobs together.
+  It publishes immediately if the queue is empty after the first writer. It stops
+  waiting for a partially filled second job after three average arrival gaps, at
+  most 50 ms of silence. A single pending request gets no extra wait. Partial rows
+  stay in the queue for the next snapshot, with the usual time and size triggers.
+- The oldest waiting insert starts the publication clock. The window starts at half
+  the server interval. Frequent arrivals grow the next window by half. Long gaps
+  between both arrivals and commits halve it. It stays between 50 ms and the
+  server interval, or at the interval if shorter. A backlog that has already
+  reached twice the writer threshold uses a single job.
+
+This trades some acknowledgement latency on a sustained feed for fewer snapshots.
+Set `insert.adaptive = false` to restore the original server policy. A table can
+still opt into early writing explicitly.
 
 To choose a cadence for a continuous feed, set a positive `write-bytes` and a wait.
 For example, this table starts a writer at 32 MiB of input, publishes after up to two
@@ -129,7 +155,8 @@ ALTER TABLE events SET TBLPROPERTIES (
 ```
 
 With a positive `write-bytes`, a snapshot has no byte trigger unless `batch-bytes` is
-set. Without an explicit wait, the server interval bounds the window. A configured
+set. Without an explicit wait, the server interval bounds the window from the
+oldest statement, including the first statement after idle. A configured
 window can wait for more work even if the queue empties. For a client that waits for
 each answer, this can add a full window per request. A timer bounds collection time.
 Admission, writing the final group, publication, conflicts and maintenance pressure can
@@ -143,7 +170,8 @@ remains `insert.commit_size`. To disable combining jobs on any table, set
 The coordinator publishes early on shutdown, a change of group, or a lack of memory
 for more writer output. It stops accumulating after a writer brings a snapshot to
 eight jobs, 1,024 files or 8,192 statements. A job can cross a threshold. In particular,
-a partitioned write can create many files. A longer window can save catalog requests
+a partitioned write can create many files. Under file pressure the coordinator waits
+for the publication triggers and produces a single larger job. A longer window can save catalog requests
 without reducing file count. Choose a large enough writer threshold for the table's
 partitioning and monitor [insert and maintenance metrics](monitoring.md).
 
@@ -173,6 +201,28 @@ small files. Correctness does not depend on affinity. Other coordinators and dir
 can commit concurrently. There is no global order across clients or automatic replay on
 failover.
 
+### Choosing a publication window
+
+Start with the default and measure both replies and Iceberg maintenance. A longer
+window helps when there are enough independent requests to form multiple writer
+jobs and the catalog or retained snapshot history is costly. Writers for one
+buffered snapshot run in order. A writer can encode and upload several files in
+parallel. While a publication is in progress the coordinator can accept more
+rows within the buffer limit.
+
+For example, 256 MiB/s of fitted input at one coordinator fills a 64 MiB writer
+about four times per second. A one-second window could publish four such groups,
+a two-second window eight. At 64 requests/s, the two-second case alone needs
+about 128 requests in flight, plus room for the last write and the catalog commit.
+Even one snapshot every two seconds produces 43,200 snapshots per day. Plan for
+[snapshot expiration](maintenance.md) and check file counts separately.
+
+Compare the rate of successful commits, files per commit, refusals and p95 reply
+time under the same offered load. If latency exceeds the client's budget, shorten
+the window or set `lakeserve.ingest.write-bytes` to zero and unset any explicit wait.
+A server rollback with `insert.adaptive = false` leaves explicit table policies in
+effect. Already published snapshots need no conversion.
+
 ### Measuring a workload
 
 The [buffered insert benchmark](../bench/writes/buffered.py) starts a temporary warehouse.
@@ -187,9 +237,34 @@ python bench/writes/buffered.py /path/to/lakeserve --mode cluster \
 
 The benchmark prebuilds the requests and times the writes through the last reply.
 `--wide` uses a random 96-byte string and a random integer key. Omit it for a short
-string derived from the row ID. Pass `--no-reader` to isolate inserts. With
-`--rate`, compare the latency from each scheduled arrival (`scheduled`) with that from
-the actual send (`inserts`). A growing gap means the clients are falling behind.
+string derived from the row ID. `--body-bytes` chooses the length of the Arrow string,
+using 64 log templates with a unique suffix or random text with `--wide`. Pass
+`--no-reader` to isolate inserts.
+
+For a paced load, this example schedules 64 requests per second. Each has 4 MiB
+of uncompressed column values and string offsets. Allow about 2.25 GiB of client
+memory for the payloads alone.
+
+```sh
+python bench/writes/buffered.py /path/to/lakeserve --format arrow \
+  --clients 192 --requests 3 --rows 4096 --body-bytes 1008 --rate 64 \
+  --write-bytes 67108864 --wait-ms 2000 --verify-iceberg
+```
+
+The schedule runs independently of replies. Any free connection can take the next
+request. Check `peak_in_flight` against the client count and `send_lag` for time
+spent waiting to send. Compare latency from scheduled arrival (`scheduled`) with
+latency from actual send (`inserts`). If the clients fall behind, increase their
+number or report the lower achieved rate. `last_send_s` excludes the final drain.
+`files_per_snapshot` counts snapshots by number of data files. Pass
+`--window-commits 1` to see each snapshot's row and file counts, last reply
+time and latency percentiles. Reply times include the work to publish.
+
+To replay changing rates and bursts, pass `--schedule arrivals.json` in place of
+`--rate` and `--requests`. The file is a JSON array of arrival times in seconds
+from the start. For example, `[0, 0, 0.1, 1.5]` schedules two requests together,
+one at 100 ms and one at 1.5 seconds. Replaying the same file with different
+`--clients` changes the number of available connections and keeps the input fixed.
 
 Check commits, file sizes and the size of the latest metadata file alongside throughput.
 A high rate of small commits creates snapshot history even on a table that fits in memory.
@@ -282,8 +357,10 @@ the statement may already have committed, or may still commit. Retrying can dupl
   without waiting for their timers. Commits still need an admission slot and can fail. The
   server gives requests up to `spark.shutdown_grace_secs` to finish. A lost response leaves
   the outcome uncertain.
-- **A server that crashes** loses uncommitted rows. A statement whose snapshot was published
-  remains in the table, whether or not the client received its answer.
+- **A server that crashes** loses waiting rows. Files uploaded before a crash can
+  become [orphans](maintenance.md) if the catalog never commits them. A statement
+  whose snapshot was published remains in the table, whether or not the client
+  received its answer.
 - **A table writer that exits unexpectedly** leaves the active group's commit state unknown.
   The server refuses groups that were still queued for that writer. The next insert can
   start a new writer. The server never replays the old groups.
@@ -336,6 +413,7 @@ password checks.
 
 | Key | Default | Meaning |
 |---|---|---|
+| `insert.adaptive` | `true` | Adapt to bursts and combine full jobs on busy tables without explicit batching settings. |
 | `insert.interval_ms` | `500` | Spacing for small groups and maximum automatic collection window. |
 | `insert.commit_size` | `64 MiB` | Input bytes that start a writer before the interval ends. |
 | `insert.buffer_size` | `256 MiB` | Budget for buffered input and prepared file descriptions across all tables. |

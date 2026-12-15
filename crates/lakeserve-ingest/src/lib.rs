@@ -70,9 +70,14 @@ pub trait Append: Send + Sync + 'static {
 
     type Files: Send;
 
-    /// Add a writer job to one unpublished snapshot. Releasing admission and
-    /// all input rows before returning is essential: other jobs must be able
-    /// to run while this table waits for more rows.
+    /// Admit work for this buffer. A writer may publish immediately on its
+    /// own permit. The buffer drops the permit before waiting for more input.
+    async fn admit(&self) -> Result<Box<dyn Send + Sync>, Self::Error> {
+        Ok(Box::new(()))
+    }
+
+    /// Add a writer job to one unpublished snapshot. Release all input rows
+    /// before returning so that the next writer can use their memory.
     async fn write(
         &self,
         table: &TableKey,
@@ -151,6 +156,8 @@ impl Reserve for Unreserved {
 /// How a buffer commits.
 #[derive(Debug, Clone, Copy)]
 pub struct BufferOptions {
+    /// Allow automatic batching on tables without explicit flush triggers.
+    pub adaptive: bool,
     /// Spacing of small groups and upper bound on automatic collection of full jobs.
     pub interval: Duration,
     /// The bytes of rows waiting for a table at which its next writer starts without waiting for
@@ -167,6 +174,7 @@ pub struct BufferOptions {
 impl Default for BufferOptions {
     fn default() -> Self {
         Self {
+            adaptive: true,
             interval: Duration::from_millis(500),
             commit_size: 64 << 20,
             max_size: 256 << 20,

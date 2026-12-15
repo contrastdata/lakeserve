@@ -905,6 +905,15 @@
     stop before it kills it.
   experimental: true
 
+- key: insert.adaptive
+  type: boolean
+  default: "true"
+  description: |
+    Adapt batching to each table's arrival rate and let full writer jobs share an
+    Iceberg snapshot. Disable to restore a single writer job per snapshot. Explicit
+    table settings for batching and early writing take precedence.
+  experimental: false
+
 - key: insert.interval_ms
   type: number
   default: "500"

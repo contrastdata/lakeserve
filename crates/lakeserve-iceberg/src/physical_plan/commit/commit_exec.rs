@@ -1034,6 +1034,11 @@ impl ExecutionPlan for IcebergCommitExec {
         if children.len() != 1 {
             return internal_err!("IcebergCommitExec requires exactly one child");
         }
+        if self.has_prepared_files()
+            && !children[0].is::<datafusion::physical_plan::empty::EmptyExec>()
+        {
+            return internal_err!("a prepared Iceberg commit cannot accept another writer");
+        }
         let mut commit = Self::new(
             Arc::clone(&children[0]),
             self.table_url.clone(),
@@ -1139,7 +1144,7 @@ impl ExecutionPlan for IcebergCommitExec {
             let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
                 .with_metadata_cache(statement.metadata_cache().cloned());
 
-            writers.collect(input_stream, &mut completions, &mut statement, &store_ctx).await?;
+            writers.collect::<false>(input_stream, &mut completions, &mut statement, &store_ctx).await?;
             let WriterOutput { data: added_data_files, deletes: added_delete_files, meta: commit_meta, .. } = writers;
             if permit.as_ref().is_some_and(|permit| !permit.claim()) {
                 return Err(DataFusionError::Execution("write superseded before commit".into()));
@@ -1226,9 +1231,18 @@ impl ExecutionPlan for IcebergCommitExec {
                 &catalog_table_info,
                 &commit_info.table_properties,
             )?;
-            let catalog_recorded_metadata_location =
-                metadata_location_from_properties(&commit_info.table_properties)
-                    .or_else(|| catalog_table_info.metadata_location.clone());
+            // A buffered append binds the table UUID and the writer's
+            // requirements, but its last upload can precede publication by
+            // a whole collection window. Start it from the pointer we just
+            // checked. Other writes may need their planned base for validation.
+            let buffered_append = expected_table_uuid.is_some()
+                && snapshot_update_kind == SnapshotUpdateKind::FastAppend;
+            let planned_location = metadata_location_from_properties(&commit_info.table_properties);
+            let catalog_recorded_metadata_location = if buffered_append {
+                catalog_table_info.metadata_location.clone().or(planned_location)
+            } else {
+                planned_location.or_else(|| catalog_table_info.metadata_location.clone())
+            };
             // A catalog entry can precede the first metadata commit for a write planned without
             // a base table. Only that plan may initialize the catalog pointer with a CAS update.
             let initializes_catalog_metadata_pointer = initializes_catalog_metadata_pointer(
@@ -1500,6 +1514,11 @@ impl ExecutionPlan for IcebergCommitExec {
                     ),
                 };
                 check_requirements(Some(&table_meta), &commit_info.requirements)?;
+                if buffered_append {
+                    // Recheck restrictions such as write-audit-publish on
+                    // each new base, after resolving a possibly lost reply.
+                    crate::properties::validate_write_properties(&table_meta.properties)?;
+                }
                 crate::catalog_tables::check_base(&context, &table_meta, None)?;
                 if dynamic_partition_overwrite {
                     let default_spec = table_meta.default_partition_spec().ok_or_else(|| {
