@@ -225,8 +225,10 @@ Present on coordinators that run [background table maintenance](maintenance.md).
 
 ### Join pruning
 
-Present on every node. The counters move only when `lakeserve.distributed.join_pruning` (off by
-default) evaluates a join's build side first to prune the probe side.
+Present on every node. These counters cover builds evaluated before placement for sharing,
+adaptive join distribution or explicit join pruning. A cluster can prune files from builds
+it already kept even when `lakeserve.distributed.join_pruning` is off. The pruned counts
+exclude files the coordinator decided to leave to runtime filters.
 
 | Metric | Type | Labels | Meaning | Status |
 |---|---|---|---|---|

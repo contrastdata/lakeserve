@@ -25,6 +25,7 @@ mod placements;
 mod planner;
 mod prepare;
 mod priority;
+mod progressive_limit;
 mod proto;
 mod query;
 mod repeated_reads;
