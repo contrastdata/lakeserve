@@ -302,6 +302,37 @@ async fn aliases_share_one_code_and_value_uses_veto_only_the_column_they_read() 
 }
 
 #[test]
+fn many_probes_cannot_pay_for_encoding_if_the_join_returns_few_rows() -> Result<()> {
+    let cfg = config();
+    let input = joined(false, 1024)?;
+    let Some(join) = input.downcast_ref::<HashJoinExec>() else {
+        return datafusion::common::internal_err!("expected a hash join");
+    };
+    // The same build and probe qualify for the right join. A left semi join
+    // returns at most one row per build row, however many probes match.
+    let many = grouped(Arc::clone(&input), &["a"], vec![], None)?;
+    assert!(!Arc::ptr_eq(
+        &many,
+        &compress(Arc::clone(&many), &cfg, &site())?
+    ));
+    let semi = HashJoinExecBuilder::new(
+        Arc::clone(join.left()),
+        Arc::clone(join.right()),
+        join.on().to_vec(),
+        JoinType::LeftSemi,
+    )
+    .with_partition_mode(PartitionMode::CollectLeft)
+    .with_null_equality(NullEquality::NullEqualsNothing)
+    .build()?;
+    let few = grouped(Arc::new(semi), &["a"], vec![], Some("key"))?;
+    assert!(Arc::ptr_eq(
+        &few,
+        &compress(Arc::clone(&few), &cfg, &site())?
+    ));
+    Ok(())
+}
+
+#[test]
 fn costs_memory_retry_and_value_uses_leave_the_plan_alone() -> Result<()> {
     let plain = |plan: Plan, config: SessionConfig, site: Site| -> Result<()> {
         assert!(Arc::ptr_eq(

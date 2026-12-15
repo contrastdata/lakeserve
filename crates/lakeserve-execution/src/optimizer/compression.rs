@@ -279,7 +279,7 @@ impl Region<'_> {
         match inputs(node, demand) {
             Some(Inputs::One(child, demand)) => self.find(child, demand)?,
             Some(Inputs::Join(join, [left, right])) => {
-                if !self.encode_build(join, &left)? {
+                if !self.encode_build(node, join, &left)? {
                     self.find(join.left(), left)?;
                 }
                 self.find(join.right(), right)?;
@@ -291,7 +291,12 @@ impl Region<'_> {
 
     /// Charge at least a batch of work for setup. Each build string must
     /// avoid several copies and hashes to pay for interning and recovery.
-    fn encode_build(&mut self, join: &HashJoinExec, demand: &[Demand]) -> Result<bool> {
+    fn encode_build(
+        &mut self,
+        output: &Plan,
+        join: &HashJoinExec,
+        demand: &[Demand],
+    ) -> Result<bool> {
         let build = join.left();
         let schema = build.schema();
         let candidates = demand
@@ -313,7 +318,14 @@ impl Region<'_> {
         let Some(probes) = self.estimates.rows(join.right()) else {
             return Ok(false);
         };
-        if rows == 0 || rows > u32::MAX as usize || probes < self.batch_size || rows > probes / 8 {
+        // Only rows that survive the join carry a label. A selective join
+        // can examine millions of probes and return very few build rows.
+        let enough = |n: usize| n >= self.batch_size && rows <= n / 8;
+        if rows == 0
+            || rows > u32::MAX as usize
+            || !enough(probes)
+            || self.estimates.rows(output).is_some_and(|n| !enough(n))
+        {
             return Ok(false);
         }
         // Allow a hash entry, a view and a reverse lookup per build row,

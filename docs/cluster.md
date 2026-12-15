@@ -161,10 +161,11 @@ the step applies, and why not when it does not. Add a new step there, not to one
 
 The coordinator identifies repeated subplans before encoding so each shared producer still
 runs once. Encoding leaves shared producers alone and runs after placement so a dictionary
-belongs to one process and one attempt. The column
-walk in `lakeserve-execution/src/optimizer/columns.rs` also drives late materialization. It
-tracks aliases and marks columns whose values an operator reads. Unknown operators end the walk.
-A hash join can carry integer IDs for build labels used only as grouping keys. Each stage
+belongs to one process and one attempt. The column walk in
+`lakeserve-execution/src/optimizer/columns.rs` also drives late materialization. It tracks aliases
+and marks columns whose values an operator reads. Unknown operators end the walk.
+A hash join can carry integer IDs for build labels used only as grouping keys. The build
+must be small relative to the probe input and, when known, the estimated join output. Each stage
 restores strings before its groups leave the process. A whole plan can also keep IDs through
 the local exchange and final grouping when no parent needs the original hash partitioning.
 `EXPLAIN ANALYZE` shows both endpoints and the affected columns.
