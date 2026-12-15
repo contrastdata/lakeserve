@@ -65,20 +65,19 @@ def main():
     clickbench = dict(run.queries_of('clickbench', run.HERE.parent, None)[0])
     tpcds = dict(run.queries_of('tpcds', run.HERE.parent, pathlib.Path('/data/input/tpc-ds'))[0])
     out = args.out
-    rng = random.Random(136)
-    modes = [('cluster', ['q21'], 12), ('constrained', ['q5', 'q21'], 12)]
+    rng = random.Random(86753)
+    modes = [('cluster', ['q21'], 18), ('constrained', ['q5', 'q21'], 18)]
     with (out / 'probes.jsonl').open('w') as f:
         for mode, cases, starts in modes:
-            variants = [(v, {}, {'TRIAL_POLICY': v}) for v in ['candidate','baseline','measured','idle']]
+            variants = [(v, {}, {'TRIAL_POLICY': v}) for v in ['candidate', 'baseline', 'guard']]
             sql = clickbench
-            orders = list(itertools.permutations(variants))
-            block = list(variants)
-            orders=[]
+            # Repeat every ordering, one fresh process per policy in each block.
+            orders = []
             for _ in range(3):
+                block = list(itertools.permutations(variants))
                 rng.shuffle(block)
-                rotations = [block[i:] + block[:i] for i in range(4)]
-                rng.shuffle(rotations)
-                orders.extend(rotations)
+                orders.extend(block)
+            assert len(orders) == starts
             for rnd in range(starts):
                 for variant, session, overrides in orders[rnd % len(orders)]:
                     tag = f'{mode}-{variant}-{rnd}'

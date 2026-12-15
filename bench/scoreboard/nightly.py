@@ -104,7 +104,7 @@ def prepare(a):
         (arms / label).mkdir(parents=True, exist_ok=True)
         (arms / label / ARCHIVE).write_bytes(data)
         print(label, checksum)
-    treatment = 'measured home, same binary'
+    treatment = 'wait up to one sampling window when idle, same binary'
     control = 'as before guard, same binary'
     meta_arms = {
         'candidate': dict(role='main', name=treatment, binary='candidate'),

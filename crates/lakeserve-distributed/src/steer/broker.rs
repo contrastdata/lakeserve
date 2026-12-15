@@ -49,6 +49,9 @@ const STALLED: Duration = Duration::from_secs(2);
 /// report would cost.
 const REPORT_TRUSTED: Duration = Duration::from_millis(500);
 
+/// Give both readers the same window that a worker uses to measure its rate.
+const RATE_WINDOW: Duration = Duration::from_micros(super::model::MIN_MEASURED_US);
+
 /// The round trip of a release, until one is measured.
 const PRIOR_LATENCY_US: f64 = 1_000.0;
 
@@ -319,14 +322,31 @@ impl TaskLedger {
 
     /// A task reports once it has a measured rate. Until then, a large queue valued
     /// at the prior can look seconds behind even when most of it will be skipped.
-    /// Give both the tail and the queue the same time to hear that first report.
-    fn awaiting_rate(&self, now: Instant) -> bool {
+    fn awaiting_rate(&self, now: Instant, grace: Duration) -> bool {
         let since = match &self.reported {
             Some((progress, _)) if progress.measured => return false,
             Some((_, at)) => Some(*at),
             None => self.started,
         };
-        since.is_none_or(|at| now.saturating_duration_since(at) < REPORT_TRUSTED)
+        since.is_none_or(|at| now.saturating_duration_since(at) < grace)
+    }
+
+    /// How long to protect another task's tail while this task asks for work.
+    /// A low queue can simply mean this task reported first. A measured reader
+    /// with streams waiting for a full sampling window is losing capacity.
+    /// Let it compete for pieces still at the coordinator once the home has
+    /// also had a sampling window. Its worker's own queue stays protected.
+    fn tail_grace(&self, now: Instant) -> Duration {
+        if let Some((progress, at)) = &self.reported
+            && progress.measured
+            && progress.queued == 0
+            && progress.waiting > 0
+            && now.saturating_duration_since(*at) >= RATE_WINDOW
+        {
+            RATE_WINDOW
+        } else {
+            REPORT_TRUSTED
+        }
     }
 
     /// Whether it may be asked to give up pieces now.
@@ -1010,7 +1030,7 @@ impl BrokerState {
         static POLICY: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
             std::env::var("TRIAL_POLICY").unwrap());
         let progress = task.reported.as_ref().map(|(p,_)|p);
-        let measured = progress.is_some_and(|p|p.measured);
+        let grace = task.tail_grace(now);
         let mut denied = 0u64;
         let mut old = 0u64;
         let mut unmeasured = 0u64;
@@ -1049,16 +1069,15 @@ impl BrokerState {
                     &speed,
                 )
             };
-            let waiting = home.asks() && !home.stalled(now,asker_idle) && home.awaiting_rate(now);
+            let waiting = home.asks() && !home.stalled(now,asker_idle) && home.awaiting_rate(now, REPORT_TRUSTED);
             if waiting {
                 unmeasured += piece.bytes;
                 age = home.started.unwrap().elapsed().as_micros();
             }
             let allow = !waiting || match POLICY.as_str() {
                 "baseline" => true,
-                "candidate" => false,
-                "measured" => measured,
-                "idle" => measured && asker_idle,
+                "guard" => false,
+                "candidate" => !home.awaiting_rate(now, grace),
                 _ => unreachable!(),
             };
             if give && waiting {
@@ -1227,7 +1246,7 @@ impl BrokerState {
         if ledger.done {
             return true;
         }
-        if ledger.awaiting_rate(now) {
+        if ledger.awaiting_rate(now, REPORT_TRUSTED) {
             return false;
         }
         let Some((progress, at)) = &ledger.reported else {

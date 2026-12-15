@@ -611,7 +611,7 @@ struct Inflight {
 }
 
 /// The least time a scan runs before its own measure replaces the prior.
-const MIN_MEASURED_US: u64 = 50_000;
+pub(super) const MIN_MEASURED_US: u64 = 50_000;
 
 impl RateEstimate {
     /// A stream took a piece of `bytes` at `now`, which its queue costs at `key`.
