@@ -842,7 +842,8 @@ struct Weighed {
     ranking: Option<Vec<(usize, u64)>>,
     idle: Vec<f64>,
     work: Option<u64>,
-    measured: bool,
+    /// Confirmed core seconds of the complete scan, when used instead of the decode rate.
+    measured: Option<f64>,
 }
 
 /// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
@@ -964,7 +965,7 @@ fn whole_or_spread<'a>(
     };
     Weighed {
         work,
-        measured: measured.is_some(),
+        measured,
         ranking,
         idle,
     }

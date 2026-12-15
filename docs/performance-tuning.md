@@ -78,10 +78,15 @@ nothing. The coordinator also counts the core time each task takes from other ta
 Two queries that read the same columns can take very different amounts of CPU. For example,
 hashing strings can cost more than counting them. For a single scan with several ranges and no
 exchange, the coordinator can raise its estimate using recent executions of the same work.
-A worker reports CPU and elapsed time on the final message of a successful whole run if no other
-task ran alongside it. Two runs must support the increase. The estimate expires after two minutes
-and applies only to the same operators, expressions, columns and ranges. The coordinator weighs
-the extra CPU against the cost of starting more tasks, their queues and fetching their data.
+A worker reports CPU and elapsed time on the final message of a successful whole run. It skips
+the sample if it ran any other task or served blocks to a peer during the run. The coordinator
+takes the lower CPU time of two such runs. Both must average at least one busy core. The
+estimate expires after two minutes and applies only to the same operators, expressions,
+columns and ranges. With peer reads,
+the extra CPU must also justify opening the scan on another worker. The coordinator weighs
+the CPU time against the cost of starting more tasks, their queues and fetching their data.
+Workers with equally idle queues keep their locality order even when they have reported
+different numbers of samples.
 
 Spreading a query can save time on an idle cluster when several workers hold different parts of
 its input. On a busy cluster the extra wait can outweigh that saving. A query that runs whole goes

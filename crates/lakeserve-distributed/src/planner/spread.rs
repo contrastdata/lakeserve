@@ -559,10 +559,12 @@ impl TaskTime {
     }
 
     /// What it may take on a worker, given how its recent tasks fared: its idle time, delayed
-    /// as one of them was, scaled to the tasks the worker runs now.
+    /// as one of them was, scaled to the tasks the worker runs now. Collapse waits below
+    /// clock resolution to one outcome. Summing identical outcomes otherwise breaks
+    /// locality ties by rounding differently for different numbers of samples.
     fn outcomes(&self, recent: &Recent) -> Vec<f64> {
         let scale = recent.wait_scale();
-        match recent.delays.is_empty() {
+        match recent.delays.iter().all(|&delay| delay < 1e-9) {
             true => vec![self.idle()],
             false => recent
                 .delays
@@ -767,6 +769,25 @@ mod tests {
         assert_eq!(
             History::observe(Some(blocked), sample, later).seconds(later),
             None
+        );
+    }
+
+    #[test]
+    fn uncontented_tasks_tie_regardless_of_sample_count() {
+        let time = TaskTime {
+            cpu: 0.012,
+            ..Default::default()
+        };
+        let mut recent = Recent::default();
+        for count in 0..32 {
+            recent.delays = vec![f64::EPSILON; count];
+            assert_eq!(time.outcomes(&recent), [time.idle()]);
+        }
+        recent.delays.push(0.001);
+        assert!(
+            time.outcomes(&recent)
+                .iter()
+                .any(|&cost| cost > time.idle())
         );
     }
 

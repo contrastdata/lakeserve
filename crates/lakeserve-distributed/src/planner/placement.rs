@@ -172,13 +172,10 @@ impl StagePlanner<'_> {
             .map(|scan| scan.config.object_store_url.as_str());
         let peer_reads =
             super::split::reads_peers(self.options.peer_cache_reads, self.workers, stores);
+        let scan = self.single_scan.borrow();
+        let measured = scan.as_ref().and_then(|scan| scan.measured);
         let super::Weighed { ranking, idle, .. } = match small {
-            true if let Some(scan) = self
-                .single_scan
-                .borrow()
-                .as_ref()
-                .filter(|scan| scan.measured) =>
-            {
+            true if let Some(scan) = scan.as_ref().filter(|_| measured.is_some()) => {
                 super::Weighed {
                     idle: scan.idle.clone(),
                     ..super::Weighed::default()
@@ -205,20 +202,32 @@ impl StagePlanner<'_> {
             ranking.map(|ranking| ranking.into_iter().map(|(worker, _)| worker).collect());
         let single = ranking.is_some();
         // A loaded worker sheds whole units: too few, and one unit is too large a part of the stage.
-        // Work small enough for one worker is placed by cores alone, as its spread is costed.
-        let shares = match writes || small || count < MIN_UNITS_PER_WORKER * self.workers.len() {
+        // A small scan is eligible for finish-time placement only with measured CPU work.
+        let shares = match writes
+            || (small && measured.is_none())
+            || count < MIN_UNITS_PER_WORKER * self.workers.len()
+        {
             true => None,
             false => self.shares.as_deref(),
         };
-        let (mut assignments, placed) = if let Some(capacity) = shares
+        let schedule = if let Some(capacity) = shares
             && peer_reads
             && self.options.fanout_load_bound == 0.0
             && units.first().is_some_and(|unit| unit.group.is_none())
             && partitioned
                 .iter()
                 .all(|scan| !is_scoped_store_url(&scan.config.object_store_url))
-            && let Some(schedule) = timing::Schedule::for_load(self, capacity)
         {
+            timing::Schedule::for_load(
+                self,
+                capacity,
+                measured.map(|cpu| (units.iter().map(Unit::bytes).sum(), cpu)),
+            )
+        } else {
+            None
+        };
+        let shares = shares.filter(|_| !small || schedule.is_some());
+        let (mut assignments, placed) = if let Some(schedule) = schedule {
             schedule.assign(self.workers, units)
         } else {
             assign(
