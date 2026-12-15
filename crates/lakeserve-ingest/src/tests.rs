@@ -1029,3 +1029,38 @@ async fn closing_races_with_enqueues_without_stranding_a_statement_or_reservatio
     .await
     .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn full_groups_still_back_off_without_a_table_timer() {
+    let fake = Fake::new();
+    let pressure = Set::default();
+    *pressure.0.lock().unwrap() = Some(InsertPressure::Slow {
+        extra_interval: Duration::from_secs(2),
+    });
+    let buffer = Buffer::new(
+        fake.clone(),
+        Box::new(pressure),
+        Box::new(Unreserved),
+        options(),
+    );
+    let table = key("t");
+    for (bytes, statements) in [(1, usize::MAX), (usize::MAX, 1)] {
+        let policy = crate::BatchPolicy {
+            bytes,
+            statements,
+            ..options().default_policy()
+        };
+        for _ in 0..2 {
+            buffer
+                .insert_with_policy(&table, policy, FittedRows::new(rows(1)), 1)
+                .await
+                .unwrap();
+        }
+    }
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 4);
+    for pair in seen.windows(2) {
+        assert_eq!(pair[1].started - pair[0].ended, Duration::from_secs(2));
+    }
+    buffer.close().await;
+}

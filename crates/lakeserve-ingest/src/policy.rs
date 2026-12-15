@@ -76,9 +76,9 @@ impl BatchPolicy {
         ready: bool,
     ) -> Option<Instant> {
         if ready {
-            // A full group need not wait for more rows. With a table window it still
-            // respects the minimum spacing imposed by maintenance, even under saturation.
-            return self.wait.and(last_commit).map(|last| last + extra);
+            // A full group can skip the batching delay. It must still respect
+            // maintenance pressure even when the table has no explicit wait.
+            return last_commit.map(|last| last + extra);
         }
         match self.wait {
             Some(wait) => Some((first + wait).max(last_commit.unwrap_or(first)) + extra),

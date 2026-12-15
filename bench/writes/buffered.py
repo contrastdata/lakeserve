@@ -89,6 +89,26 @@ def times(latencies):
             for p in (50, 95, 99)} if ordered else {}
 
 
+def commit_windows(samples, rows, size):
+    """Disjoint intervals. Attribute a whole snapshot to the time of its last reply."""
+    by_snapshot = {}
+    for latency, snapshot, end in samples:
+        by_snapshot.setdefault(snapshot, []).append((latency, end))
+    completed = sorted((max(end for _, end in group), group) for group in by_snapshot.values())
+    windows, start = [], 0
+    for offset in range(0, len(completed), size):
+        window = completed[offset:offset + size]
+        end = window[-1][0]
+        latencies = [latency for _, group in window for latency, _ in group]
+        count = len(latencies) * rows
+        windows.append(dict(commits_before=offset, commits=len(window), rows=count,
+                            seconds=round(end - start, 6),
+                            rows_per_s=round(count / (end - start)) if end > start else None,
+                            inserts=times(latencies)))
+        start = end
+    return windows
+
+
 def measure(server, warehouse, args):
     session = None
 
@@ -110,6 +130,9 @@ def measure(server, warehouse, args):
     sql('SET lakeserve.max_staleness_secs = 0')
     sql('CREATE TABLE events (id BIGINT, part INT, body STRING) USING iceberg' +
         partition + (f' TBLPROPERTIES ({settings})' if settings else ''))
+    table = warehouse / 'default' / 'events'
+    for i in range(args.extra_metadata_files):
+        (table / 'metadata' / f'unreferenced-{i}.tmp').touch()
     # Keep client-side generation out of the measurements for both formats.
     arrow = args.format == 'arrow'
     encode = arrow_payload if arrow else ndjson_payload
@@ -175,7 +198,6 @@ def measure(server, warehouse, args):
     actual = sql('SELECT count(*), count(DISTINCT id), min(id), max(id) FROM events')
     if list(map(int, actual[0])) != [expected, expected, 0, expected - 1]:
         raise RuntimeError(f'missing or duplicate rows: {actual}')
-    table = warehouse / 'default' / 'events'
     metadata = max((table / 'metadata').glob('v*.metadata.json'),
                    key=lambda path: int(path.name[1:].split('.')[0]))
     snapshots = {s['snapshot-id'] for s in json.loads(metadata.read_text())['snapshots']}
@@ -208,7 +230,8 @@ def measure(server, warehouse, args):
     # delay as part of paced latency even when requests have to wait at the client.
     scheduled = times([end - i / args.rate for i, (_, _, end) in enumerate(samples)]) if args.rate else None
     files = list(table.rglob('*.parquet'))
-    return dict(rows=expected, seconds=round(duration, 3), rows_per_s=round(expected / duration),
+    windows = commit_windows(samples, args.rows, args.window_commits) if args.window_commits else None
+    return dict(rows=expected, windows=windows, seconds=round(duration, 3), rows_per_s=round(expected / duration),
                 input_bytes=sum(map(len, payloads)), latest_metadata_bytes=metadata.stat().st_size,
                 commits=len(snapshots), files=len(files), parquet_bytes=sum(f.stat().st_size for f in files),
                 inserts=times([t for t, _, _ in samples]), scheduled=scheduled, scans=times(scans), cpu_s=cpu,
@@ -233,8 +256,15 @@ def main():
     ap.add_argument('--batch-bytes', type=int)
     ap.add_argument('--batch-statements', type=int)
     ap.add_argument('--buffer-bytes', type=int)
+    ap.add_argument('--window-commits', type=int, help='report disjoint windows of N completed snapshots')
+    ap.add_argument('--extra-metadata-files', type=int, default=0,
+                    help='put N unrelated entries in the temporary metadata directory before timing')
     ap.add_argument('--verify-iceberg', action='store_true')
     args = ap.parse_args()
+    if args.window_commits is not None and args.window_commits <= 0:
+        ap.error('window-commits must be positive')
+    if args.extra_metadata_files < 0:
+        ap.error('extra-metadata-files cannot be negative')
     if args.wide and args.format != 'arrow':
         ap.error('--wide requires --format arrow')
     if args.ipc_batch_rows is not None and (args.ipc_batch_rows <= 0 or args.format != 'arrow'):

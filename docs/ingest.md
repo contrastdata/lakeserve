@@ -151,6 +151,22 @@ Repeat with a longer run and the table's intended [maintenance](maintenance.md) 
 The benchmark runs all processes on one host and `--maintained` applies file pressure
 without running a compactor.
 
+To see how throughput changes as the table accumulates snapshots, run a longer test on
+one table. This example keeps one request outstanding per client, with enough clients to
+trigger the batch by count. It checks every row ID against its acknowledged snapshot.
+
+```sh
+python bench/writes/buffered.py /path/to/lakeserve --mode cluster \
+  --rows 64 --clients 16 --requests 400 --batch-statements 16 \
+  --wait-ms 500 --window-commits 100 --no-reader --verify-iceberg
+```
+
+The `windows` intervals start at the beginning of the run and then at the end of the previous
+window. A snapshot counts when its last client receives a reply. The last window can be
+shorter. To isolate directory listing costs, repeat with `--extra-metadata-files 3000`.
+This adds unrelated empty files to the temporary metadata directory before the timer starts.
+It leaves snapshot history and the live data layout alone.
+
 ## When an insert is refused
 
 An insert that the server cannot take now fails with a retryable error, and the client should retry
@@ -166,8 +182,8 @@ after the delay it is given:
 
 Before a maintained table reaches that point, from `lakeserve.maintenance.slow-inserts-files`
 small files in a partition, its commits are spaced further apart, by up to
-`lakeserve.maintenance.slow-inserts-max-delay-ms`, so that more rows go into each file. With
-a table wait this extra spacing still applies when a size or count trigger fires. Only tables
+`lakeserve.maintenance.slow-inserts-max-delay-ms`, so that more rows go into each file. This
+extra spacing still applies when a size or count trigger fires, even with no table wait. Only tables
 that set `lakeserve.maintenance.enabled = true` incur file pressure. `lakeserve start` sets it
 on tables it creates. On a cluster, enable [maintenance](maintenance.md) or arrange for
 compaction elsewhere before relying on these thresholds.
