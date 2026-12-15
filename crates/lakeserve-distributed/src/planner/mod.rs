@@ -798,15 +798,15 @@ fn single_worker_ranking(
     let stores = scans.files.iter().map(|&(store, _)| store);
     let peer_reads = split::reads_peers(options.peer_cache_reads, workers, stores);
     let (stages, collects) = spread_stages(plan);
-    let shape = if workers.len() > 1
+    let single_scan = workers.len() > 1
         && options.spread_by_cost
         && !scans.pruned
         && scans.build_bytes == 0
         && scans.splits.len() == 1
         && scans.ranges() > 1
         && stages == 1
-        && !collects
-    {
+        && !collects;
+    let shape = if single_scan {
         execution_shape(plan, scans)
     } else {
         None
@@ -816,7 +816,7 @@ fn single_worker_ranking(
     } else {
         HashMap::new()
     };
-    whole_or_spread(
+    let mut choice = whole_or_spread(
         cluster,
         scans.splits.iter().flat_map(|(node, splits)| {
             let read = reads.get(node).copied().unwrap_or_default();
@@ -829,7 +829,12 @@ fn single_worker_ranking(
         weighing,
         peer_reads,
         shape,
-    )
+    );
+    // A limit can rule out learning without changing the input to placement.
+    if single_scan {
+        choice.scan_node = Some(scans.splits[0].0);
+    }
+    choice
 }
 
 /// The idle costs of the chosen placement and, for a whole run, its worker ranking.
@@ -837,6 +842,8 @@ fn single_worker_ranking(
 struct Weighed {
     ranking: Option<Vec<(usize, u64)>>,
     idle: Vec<f64>,
+    /// Reuse the choice only at the very same independently partitioned leaf.
+    scan_node: Option<usize>,
     work: Option<u64>,
     /// Confirmed core seconds of the complete scan, when used instead of the decode rate.
     measured: Option<f64>,
@@ -1001,6 +1008,7 @@ fn whole_or_spread<'a>(
         measured,
         ranking,
         idle,
+        scan_node: None,
     }
 }
 
@@ -1695,7 +1703,7 @@ impl<'a> StagePlanner<'a> {
         let Some(ranking) = whole.ranking else {
             // A single splittable scan has one decision. Charging it again
             // at the leaf could spend or erase its switching savings twice.
-            if work.is_some() {
+            if whole.scan_node.is_some() {
                 *self.single_scan.borrow_mut() = Some(whole);
             }
             log::debug!(

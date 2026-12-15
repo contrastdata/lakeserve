@@ -347,18 +347,9 @@ pub(super) fn choose(
         .collect();
     let mut ranking = fallback;
     ranking.sort_by_key(|&worker| std::cmp::Reverse(held[worker]));
-    // With no known reader, preserve the owner order for costs tied to
-    // clock precision. Even zero waits can sum differently on workers
-    // with different numbers of samples.
-    let cold = most.iter().all(|&held| held == 0.0);
-    let rank_cost = |worker: usize| {
-        let seconds = wholes[worker].0;
-        if cold {
-            (seconds * 1e9).round()
-        } else {
-            seconds
-        }
-    };
+    // Keep locality order for costs tied to clock precision. Summing
+    // identical outcomes can differ by rounding as sample counts vary.
+    let rank_cost = |worker: usize| (wholes[worker].0 * 1e9).round();
     ranking.sort_by(|&a, &b| rank_cost(a).total_cmp(&rank_cost(b)));
     let whole = wholes[ranking[0]].0;
     let (spread, spread_idle) = cost(&shares(None, false), stages);
@@ -874,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_scan_keeps_the_owner_order_when_idle_sample_counts_differ() {
+    fn idle_sample_counts_do_not_break_locality_ties() {
         let workers = workers();
         let splits = splits(12, 8 << 20);
         let refs: Vec<_> = splits.iter().collect();
@@ -894,14 +885,19 @@ mod tests {
             );
             order(&choice)
         };
-        let mut recent = vec![Recent::default(); workers.len()];
-        let idle = rank(&recent);
-        for count in 1..=64 {
-            recent[idle[0]].delays = vec![0.0; count];
-            assert_eq!(rank(&recent), idle);
+        for cached in [0, 1] {
+            for worker in &workers {
+                locality.record(&worker.id, &split::reads(&splits[..cached])[..]);
+            }
+            let mut recent = vec![Recent::default(); workers.len()];
+            let idle = rank(&recent);
+            for count in 1..=64 {
+                recent[idle[0]].delays = vec![0.0; count];
+                assert_eq!(rank(&recent), idle);
+            }
+            recent[idle[0]] = loaded(3.0);
+            assert_ne!(rank(&recent)[0], idle[0]);
         }
-        recent[idle[0]] = loaded(3.0);
-        assert_ne!(rank(&recent)[0], idle[0]);
     }
 
     #[test]

@@ -110,7 +110,8 @@ impl StagePlanner<'_> {
         partitioned: &[PartitionedScan<'_>],
         writes: bool,
     ) -> Vec<Assignment> {
-        let units: Vec<Unit> = match key_groups(partitioned).flatten() {
+        let groups = key_groups(partitioned).flatten();
+        let units: Vec<Unit> = match groups {
             Some(count) => (0..count)
                 .map(|group| Unit {
                     group: Some(group),
@@ -172,10 +173,16 @@ impl StagePlanner<'_> {
             .map(|scan| scan.config.object_store_url.as_str());
         let peer_reads =
             super::split::reads_peers(self.options.peer_cache_reads, self.workers, stores);
-        let scan = self.single_scan.borrow();
-        let measured = scan.as_ref().and_then(|scan| scan.measured);
+        let saved = self.single_scan.borrow();
+        let scan = match partitioned {
+            [leaf] if groups.is_none() && !writes => saved
+                .as_ref()
+                .filter(|scan| scan.scan_node == Some(leaf.node)),
+            _ => None,
+        };
+        let measured = scan.and_then(|scan| scan.measured);
         let super::Weighed { ranking, idle, .. } = match small {
-            true if let Some(scan) = scan.as_ref() => super::Weighed {
+            true if let Some(scan) = scan => super::Weighed {
                 idle: scan.idle.clone(),
                 ..super::Weighed::default()
             },

@@ -1148,10 +1148,31 @@ async fn only_the_measured_query_spreads_its_small_scan() {
         panic!("a scan is a leaf stage");
     };
     assert!(placer.place_leaf(&partitioned, false).len() > 1);
-    // A decision made by the generic model must survive the cut too. A
-    // second weighing here could undo a switch the first just paid for.
-    placer.single_scan.borrow_mut().as_mut().unwrap().measured = None;
-    assert!(placer.place_leaf(&partitioned, false).len() > 1);
+}
+
+#[tokio::test]
+async fn a_limit_skips_learning_but_does_not_spend_switching_savings_twice() {
+    let workers = [worker("a", 4), worker("b", 4)];
+    let options = DistributedOptions::default();
+    let scan = files_of("t", 2, 32 << 20);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(
+        Arc::new(CoalescePartitionsExec::new(Arc::clone(&scan))),
+        0,
+        Some(1),
+    ));
+    let mut placer = planner(&workers, &options).await;
+    let scans = SingleWorkerScans::of(&plan, 0).unwrap().unwrap();
+    let reads = split::reads(&scans.splits[0].1);
+    placer.query.cluster.locality().record("a", &reads[..]);
+    // Moving the second range is initially expensive. Once the savings
+    // cover the move, another weighing at the leaf would undo it.
+    assert!(placer.single_worker_plan(&plan).unwrap().is_some());
+    assert!((0..100).any(|_| placer.single_worker_plan(&plan).unwrap().is_none()));
+    assert!(placer.single_scan.borrow().as_ref().unwrap().work.is_none());
+    let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
+        panic!("a scan is a leaf stage");
+    };
+    assert_eq!(placer.place_leaf(&partitioned, false).len(), 2);
 }
 
 /// Two files in one bucket group always travel together. A second nonempty group
