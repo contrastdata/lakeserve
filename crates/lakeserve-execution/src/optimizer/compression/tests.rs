@@ -342,6 +342,13 @@ fn costs_memory_retry_and_value_uses_leave_the_plan_alone() -> Result<()> {
         Ok(())
     };
     let group = |n| grouped(joined(false, n)?, &["a", "b"], vec![], None);
+    // Group the same string labels directly on the dimension scan, without a join.
+    let scan = Arc::clone(joined(false, 1024)?.children()[0]);
+    plain(
+        grouped(scan, &["a", "b"], vec![], Some("key"))?,
+        config(),
+        site(),
+    )?;
     plain(group(128)?, config(), site())?;
     plain(
         grouped(joined(false, 1024)?, &["b"], vec![], Some("b"))?,

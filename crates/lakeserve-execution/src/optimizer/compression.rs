@@ -40,10 +40,13 @@ type Plan = Arc<dyn ExecutionPlan>;
 /// Estimates guide admission only. Actual storage is charged to the query's
 /// memory pool, and a retry under memory pressure keeps the original plan.
 pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan> {
+    // Only a hash join build can introduce codes. Skip the statistics context
+    // and column demand analysis even for string groups on a single scan.
     if !LakeserveOptions::of(config.options())?
         .optimizer
         .dictionary_encoding
         || QueryPolicy::of(config).memory_retry
+        || !plan.exists(|node| Ok(node.is::<HashJoinExec>()))?
     {
         return Ok(plan);
     }
