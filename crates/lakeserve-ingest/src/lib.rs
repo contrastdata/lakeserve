@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
-pub use buffer::{Buffer, BufferStats};
+pub use buffer::{Buffer, BufferStats, FittedRows};
 pub use lakeserve_maintenance::InsertPressure;
 pub use lakeserve_memory::Work;
 pub use policy::BatchPolicy;

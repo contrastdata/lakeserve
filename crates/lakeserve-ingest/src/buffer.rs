@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
@@ -14,6 +15,37 @@ use crate::{
     Append, BatchPolicy, BufferOptions, Busy, Committed, InsertError, InsertPressure, Pressure,
     Reserve, TableKey, Work,
 };
+
+/// One statement's fitted batches, measured once before deciding whether to buffer them.
+/// An IPC batch can share a single allocation across columns and many execution batches.
+/// Count its full capacity even for a tiny slice, but only once per statement. Statements
+/// can leave the queue independently, so they must never share a reservation.
+pub struct FittedRows {
+    batches: Vec<RecordBatch>,
+    bytes: usize,
+}
+
+impl FittedRows {
+    pub fn new(batches: Vec<RecordBatch>) -> Self {
+        let mut counter = RecordBatchMemoryCounter::new();
+        for batch in &batches {
+            counter.count_batch_with_array_overhead(batch);
+        }
+        Self {
+            batches,
+            // Even a zero-column batch must pin its place through a pressure refresh.
+            bytes: counter.memory_usage().max(1),
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn into_batches(self) -> Vec<RecordBatch> {
+        self.batches
+    }
+}
 
 /// The rows of inserts, buffered by table and committed together: see the crate's documentation.
 pub struct Buffer<A: Append> {
@@ -244,8 +276,13 @@ impl<A: Append> Buffer<A> {
         batches: Vec<RecordBatch>,
         rows: u64,
     ) -> Result<Committed, InsertError<A::Error>> {
-        self.insert_with_policy(table, self.options().default_policy(), batches, rows)
-            .await
+        self.insert_with_policy(
+            table,
+            self.options().default_policy(),
+            FittedRows::new(batches),
+            rows,
+        )
+        .await
     }
 
     /// Like [insert](Self::insert), with the policy bound when the table was resolved.
@@ -253,16 +290,11 @@ impl<A: Append> Buffer<A> {
         &self,
         table: &TableKey,
         policy: BatchPolicy,
-        batches: Vec<RecordBatch>,
+        fitted: FittedRows,
         rows: u64,
     ) -> Result<Committed, InsertError<A::Error>> {
         let inner = &self.inner;
-        // Even a zero-column batch must pin its place through a pressure refresh.
-        let bytes = batches
-            .iter()
-            .map(RecordBatch::get_array_memory_size)
-            .sum::<usize>()
-            .max(1);
+        let FittedRows { batches, bytes } = fitted;
         let buffer = {
             let mut tables = lock(&inner.tables);
             let buffer = inner.table(&mut tables, table).ok_or(InsertError::Closed)?;

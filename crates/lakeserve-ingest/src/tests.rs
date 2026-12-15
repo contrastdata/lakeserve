@@ -12,8 +12,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::{
-    Append, Buffer, BufferOptions, Busy, InsertError, InsertPressure, NoPressure, Pressure,
-    TableKey, Unreserved, Work,
+    Append, Buffer, BufferOptions, Busy, FittedRows, InsertError, InsertPressure, NoPressure,
+    Pressure, TableKey, Unreserved, Work,
 };
 
 #[derive(Debug)]
@@ -124,6 +124,37 @@ fn rows(n: usize) -> Vec<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
     let values = Int64Array::from((0..n as i64).collect::<Vec<_>>());
     vec![RecordBatch::try_new(schema, vec![Arc::new(values)]).unwrap()]
+}
+
+#[test]
+fn fitted_rows_charge_shared_allocations_once_but_keep_the_whole_allocation() {
+    use arrow::array::{Array, ArrayRef, StringViewArray, StructArray};
+
+    let strings: ArrayRef =
+        Arc::new(StringViewArray::from_iter((0..32_768).map(|i| {
+            (i % 3 != 0).then(|| format!("long string number {i}"))
+        })));
+    let nested: ArrayRef = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("s", DataType::Utf8View, true)),
+        Arc::clone(&strings),
+    )]));
+    let batch = RecordBatch::try_from_iter([("s", strings), ("nested", nested)]).unwrap();
+    let retained = batch.column(0).get_buffer_memory_size();
+    let slices = (0..32).map(|i| batch.slice(i * 1024, 1024)).collect();
+    let bytes = FittedRows::new(slices).bytes();
+    assert!(bytes >= retained);
+    assert!(
+        bytes < 2 * retained,
+        "{bytes} for {retained} bytes of shared buffers"
+    );
+    // Keeping even one row still pins the entire input. The counter must be per statement.
+    assert!(FittedRows::new(vec![batch.slice(0, 1)]).bytes() >= retained);
+    let first = rows(32_768);
+    let size = FittedRows::new(first.clone()).bytes();
+    assert_eq!(
+        FittedRows::new([first, rows(32_768)].concat()).bytes(),
+        2 * size
+    );
 }
 
 fn options() -> BufferOptions {
@@ -704,7 +735,7 @@ fn queue(
     let (buffer, table) = (buffer.clone(), table.clone());
     tokio::spawn(async move {
         buffer
-            .insert_with_policy(&table, policy, rows(n), n as u64)
+            .insert_with_policy(&table, policy, FittedRows::new(rows(n)), n as u64)
             .await
     })
 }
@@ -842,7 +873,7 @@ async fn the_table_limit_holds_through_commit_and_leaves_space_for_other_tables(
     settle().await;
     assert!(matches!(
         buffer
-            .insert_with_policy(&table, policy, rows(10), 10)
+            .insert_with_policy(&table, policy, FittedRows::new(rows(10)), 10)
             .await,
         Err(InsertError::Busy {
             reason: Busy::TableMemory,
@@ -866,7 +897,7 @@ async fn the_table_limit_holds_through_commit_and_leaves_space_for_other_tables(
     }
     assert_eq!(buffer.stats().buffered_bytes, 0);
     buffer
-        .insert_with_policy(&table, policy, rows(10), 10)
+        .insert_with_policy(&table, policy, FittedRows::new(rows(10)), 10)
         .await
         .unwrap();
     buffer.close().await;
@@ -892,7 +923,7 @@ async fn pressure_extends_a_tables_wait_but_shutdown_still_drains_it() {
     };
     for _ in 0..2 {
         buffer
-            .insert_with_policy(&table, policy, rows(1), 1)
+            .insert_with_policy(&table, policy, FittedRows::new(rows(1)), 1)
             .await
             .unwrap();
     }
@@ -901,7 +932,7 @@ async fn pressure_extends_a_tables_wait_but_shutdown_still_drains_it() {
     // A busy table that always hits its size threshold still backs off.
     let full = crate::BatchPolicy { bytes: 1, ..policy };
     buffer
-        .insert_with_policy(&table, full, rows(1), 1)
+        .insert_with_policy(&table, full, FittedRows::new(rows(1)), 1)
         .await
         .unwrap();
     assert_eq!(

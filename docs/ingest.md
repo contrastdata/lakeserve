@@ -36,7 +36,10 @@ wait for a planning slot.
 
 1. The statement's rows are computed, cast and fitted to the table in the statement's own session,
    as for any insert. A row that fails (a cast, a `NOT NULL` column, a `CHECK` constraint, a
-   function's error) fails that statement alone.
+   function's error) fails that statement alone. For `POST /v1/ingest`, the server can reuse
+   the decoded columns when the resolved plan only renames them, widens nullability or
+   changes the Arrow representation of strings or binary values. The grouped append still
+   validates its target and publishes through the normal Iceberg writer.
 2. The statement gives back its place among the [admitted requests](capacity.md) and its rows wait
    in the server's memory.
 3. By default the first rows into a table commit at once. After that the server commits a table at most once
@@ -87,8 +90,12 @@ keeps its policy.
 
 The byte and statement counts trigger a commit as soon as one can start. A burst that arrives
 during a commit can exceed either trigger. The server keeps each statement whole. A smaller
-table buffer lowers the byte trigger to fit. Bytes here measure memory. Compression,
-partitioning and writer parallelism determine the sizes and number of Parquet files.
+table buffer lowers the byte trigger to fit. The limits count the Arrow arrays retained after
+the statement fits the table. Columns and batches in a statement often share buffers,
+especially with Arrow IPC. Each shared allocation counts once at its full capacity, even
+when only a slice is retained. Each statement holds its own reservation through commit.
+Compression, partitioning and writer parallelism determine the sizes and number of
+Parquet files.
 
 Only one buffered append per table runs at a time on a coordinator. With a table wait, time
 spent behind another append counts towards the wait. New arrivals do not restart it.

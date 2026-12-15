@@ -4894,6 +4894,7 @@ version = "0.2.1"
 dependencies = [
  "arrow",
  "async-trait",
+ "datafusion-common",
  "lakeserve-maintenance",
  "lakeserve-memory",
  "log",

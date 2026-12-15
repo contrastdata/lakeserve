@@ -1664,6 +1664,118 @@ fn ingest_survives_the_idle_session_timeout() {
     });
 }
 
+fn ipc_payload(batch: RecordBatch) -> Vec<u8> {
+    use datafusion::arrow::ipc::writer::StreamWriter;
+
+    let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+    writer.write(&batch).unwrap();
+    writer.into_inner().unwrap()
+}
+
+#[test]
+fn http_fitting_preserves_column_order_and_rejects_bad_rows_before_batching() {
+    use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 1 << 20);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(
+                    "CREATE TABLE events (id INT NOT NULL, part INT) TBLPROPERTIES (\
+                     'lakeserve.ingest.batch-wait-ms'='5000', \
+                     'lakeserve.ingest.batch-statements'='2')",
+                )
+                .await
+                .unwrap();
+            let headers = [("content-type", "application/vnd.apache.arrow.stream")];
+            let part: ArrayRef = Arc::new(Int32Array::from(vec![7]));
+            let overflow: ArrayRef = Arc::new(Int64Array::from(vec![i64::MAX]));
+            let bad = ipc_payload(
+                RecordBatch::try_from_iter([("id", overflow), ("part", Arc::clone(&part))])
+                    .unwrap(),
+            );
+            let id: ArrayRef = Arc::new(Int32Array::from(vec![3]));
+            let reversed =
+                ipc_payload(RecordBatch::try_from_iter([("part", part), ("id", id)]).unwrap());
+            let ((status, answer), (null_status, null_answer)) = tokio::join!(
+                ingest(at.http, "events", &headers, &bad),
+                ingest(at.http, "events", &[NDJSON], br#"{"id":null,"part":1}"#),
+            );
+            assert_eq!(status, 400, "{answer}");
+            assert_eq!(null_status, 400, "{null_answer}");
+            assert_eq!(inserts.stats().statements, 0);
+
+            let ((s1, first), (s2, second)) = tokio::join!(
+                ingest(at.http, "events", &headers, &reversed),
+                ingest(at.http, "events", &[NDJSON], br#"{"id":4,"part":8}"#),
+            );
+            assert_eq!((s1, s2), (200, 200), "{first} / {second}");
+            assert_eq!(first["snapshot_id"], second["snapshot_id"]);
+            assert_eq!(
+                value(&client, "SELECT sum(id * 100 + part) FROM events").await,
+                "715"
+            );
+        })
+    });
+}
+
+#[test]
+fn large_ipc_batches_share_a_commit_under_the_table_memory_limit() {
+    use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 16 << 20);
+    let path = dir.path().to_path_buf();
+    let payload = |start: i64| {
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(start..start + 100_000));
+        let parts: ArrayRef = Arc::new(Int32Array::from(vec![0; 100_000]));
+        let body: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (start..start + 100_000).map(|id| format!("event {id:016}")),
+        ));
+        let batch =
+            RecordBatch::try_from_iter([("id", ids), ("part", parts), ("body", body)]).unwrap();
+        ipc_payload(batch)
+    };
+    let (a, b) = (payload(0), payload(100_000));
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(
+                    "CREATE TABLE events (id BIGINT, part INT, body STRING) TBLPROPERTIES (\
+                     'lakeserve.ingest.batch-wait-ms'='5000', \
+                     'lakeserve.ingest.batch-statements'='2', \
+                     'lakeserve.ingest.buffer-bytes'='8388608')",
+                )
+                .await
+                .unwrap();
+            // Both 3.8 MB statements must fit. Counting each execution
+            // slice separately would either reject the second or bypass the queue.
+            let headers = [("content-type", "application/vnd.apache.arrow.stream")];
+            let ((s1, first), (s2, second)) = tokio::join!(
+                ingest(at.http, "events", &headers, &a),
+                ingest(at.http, "events", &headers, &b),
+            );
+            assert_eq!((s1, s2), (200, 200), "{first} / {second}");
+            assert_eq!(first["rows"], 100_000);
+            assert_eq!(second["rows"], 100_000);
+            assert_eq!(first["snapshot_id"], second["snapshot_id"]);
+            assert_eq!(
+                snapshots(&path, "events"),
+                vec![first["snapshot_id"].as_i64().unwrap()]
+            );
+            assert_eq!(inserts.stats().statements, 2);
+            assert_eq!(inserts.stats().buffered_bytes, 0);
+            assert_eq!(
+                value(&client, "SELECT count(DISTINCT id) FROM events").await,
+                "200000"
+            );
+        })
+    });
+}
+
 #[test]
 fn table_windows_cross_protocols_but_never_tables_or_a_policy_change() {
     let dir = tempfile::tempdir().unwrap();

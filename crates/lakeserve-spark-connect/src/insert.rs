@@ -17,15 +17,16 @@ use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
-use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_plan::common::collect;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::SessionContext;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::config::InsertConfig;
+use lakeserve_common_datafusion::catalog::IcebergSchemaVersion;
 use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_common_datafusion::error::UnavailableError;
 use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
@@ -35,8 +36,8 @@ use lakeserve_iceberg::buffered_append::{bufferable_append, buffered_append};
 use lakeserve_iceberg::file_counts::FileCounts;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
-    Append, BatchPolicy, Buffer, BufferOptions, Committed, InsertError, InsertPressure, Pressure,
-    Reserve, TableKey, Work,
+    Append, BatchPolicy, Buffer, BufferOptions, Committed, FittedRows, InsertError, InsertPressure,
+    Pressure, Reserve, TableKey, Work,
 };
 use lakeserve_maintenance::{Policy, insert_pressure};
 use lakeserve_maintenance_service::Sessions;
@@ -46,6 +47,7 @@ use lakeserve_plan::{NamedPlan, plan_replannable};
 use lakeserve_session::session_manager::SessionManager;
 
 use crate::entrypoint::AdmissionControl;
+use crate::error::SparkResult;
 use crate::maintenance::ServerSessions;
 use crate::query_events::Execution;
 use crate::session::SparkSession;
@@ -164,7 +166,7 @@ pub(crate) async fn buffered(
     if !enabled {
         return Ok(None);
     }
-    let Some(prepared) = prepare(ctx, plan).await? else {
+    let Some(prepared) = prepare(ctx, plan)? else {
         return Ok(None);
     };
     let output = prepared.output;
@@ -172,7 +174,7 @@ pub(crate) async fn buffered(
     let ctx = ctx.clone();
     let table_query = lakeserve_memory::current().map(|_| prepared.work.query());
     let answer = async move {
-        let fit = prepared.run(&ctx, execution);
+        let fit = prepared.run(&ctx, execution, None);
         let (rows, _) = match table_query {
             Some(query) => Tracked::gated(fit, query).await?,
             None => fit.await?,
@@ -189,26 +191,147 @@ pub(crate) async fn buffered(
     ))))
 }
 
-/// Runs `plan` as a buffered append, as [`buffered`] does whatever the session's setting, and
-/// answers the rows it committed and the snapshot it committed them in; `None` if it is not an
-/// append that may be buffered.
+/// Run the append resolved against the HTTP request's decoded batches. Drop the plan
+/// before waiting for publication so it cannot keep the original IPC buffers alive
+/// after a cast has replaced them.
 pub(crate) async fn buffered_rows(
     ctx: &SessionContext,
-    plan: &LogicalPlan,
+    resolver: PlanResolver<'_>,
+    table: &[String],
+    schema: SchemaRef,
+    decoded: Vec<RecordBatch>,
     execution: Weak<Execution>,
-) -> Result<Option<(u64, Option<Committed>)>> {
-    match prepare(ctx, plan).await? {
-        Some(prepared) => Ok(Some(prepared.run(ctx, execution).await?)),
-        None => Ok(None),
-    }
+) -> SparkResult<Option<(u64, Option<Committed>)>> {
+    let plan = resolver
+        .resolve_append(table, schema, decoded.clone())
+        .await?;
+    let Some(prepared) = prepare(ctx, &plan)? else {
+        return Ok(None);
+    };
+    drop(plan);
+    let ready = projected_rows(&prepared.input, decoded);
+    Ok(Some(prepared.run(ctx, execution, ready).await?))
 }
 
-/// The identity under which the work of `plan`, an append that may be buffered, is ranked.
-pub(crate) async fn table_work(
+/// A matching HTTP payload usually needs only column aliases. Prove that the resolved
+/// input is the original scan with every column in place. The only other operations
+/// allowed are widening nullability and changing the Arrow representation of the same
+/// string or binary values. As in `one_schema`, the grouped append accepts either
+/// representation. All other plans (including checks and casts) run in full.
+fn projected_rows(input: &LogicalPlan, decoded: Vec<RecordBatch>) -> Option<Vec<RecordBatch>> {
+    let view_cast = |source: &DataType, target: &DataType| {
+        matches!(
+            (source, target),
+            (DataType::Utf8, DataType::Utf8View) | (DataType::Binary, DataType::BinaryView)
+        )
+    };
+    let output = input.schema().as_arrow();
+    // Nested fields can require element-level assignment and validation.
+    if output
+        .fields()
+        .iter()
+        .any(|field| field.data_type().is_nested())
+    {
+        return None;
+    }
+    let mut plan = input;
+    while let LogicalPlan::Projection(projection) = plan {
+        let source = projection.input.schema();
+        if projection.expr.len() != source.fields().len() {
+            return None;
+        }
+        for (i, expr) in projection.expr.iter().enumerate() {
+            let mut expr = expr;
+            if let Expr::Alias(alias) = expr {
+                expr = &alias.expr;
+            }
+            // PlanResolver::make_nullable_if_needed emits CASE WHEN true THEN col ELSE NULL.
+            if let Expr::Case(case) = expr {
+                let [(when, then)] = case.when_then_expr.as_slice() else {
+                    return None;
+                };
+                if case.expr.is_some()
+                    || !matches!(
+                        when.as_ref(),
+                        Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+                    )
+                    || !matches!(case.else_expr.as_deref(), Some(Expr::Literal(value, _)) if value.is_null())
+                {
+                    return None;
+                }
+                expr = then;
+            }
+            if let Expr::Cast(cast) = expr {
+                if !view_cast(source.field(i).data_type(), cast.field.data_type()) {
+                    return None;
+                }
+                expr = &cast.expr;
+            }
+            let Expr::Column(column) = expr else {
+                return None;
+            };
+            if source.index_of_column(column).ok()? != i {
+                return None;
+            }
+        }
+        plan = &projection.input;
+    }
+    let LogicalPlan::TableScan(scan) = plan else {
+        return None;
+    };
+    if scan.projection.is_some() || !scan.filters.is_empty() || scan.fetch.is_some() {
+        return None;
+    }
+    // Use table field names, nullability and metadata, retaining only the input's
+    // storage types. No allocation for the values and no split into execution batches.
+    let fields = output
+        .fields()
+        .iter()
+        .zip(plan.schema().fields())
+        .map(|(target, source)| {
+            if target.data_type() == source.data_type() {
+                Some(Arc::clone(target))
+            } else if view_cast(source.data_type(), target.data_type()) {
+                Some(Arc::new(
+                    target
+                        .as_ref()
+                        .clone()
+                        .with_data_type(source.data_type().clone()),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let schema = Arc::new(Schema::new_with_metadata(fields, output.metadata().clone()));
+    decoded
+        .into_iter()
+        .map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()).ok())
+        .collect()
+}
+
+/// Work is assigned before reading the HTTP body. The schema lookup already identified
+/// the table, so assigning its work needs no extra catalog read or empty insert plan.
+pub(crate) fn table_work(
     ctx: &SessionContext,
-    plan: &LogicalPlan,
-) -> Result<Option<Arc<Work>>> {
-    Ok(prepare(ctx, plan).await?.map(|prepared| prepared.work))
+    inserts: &AsyncInserts,
+    table: &[String],
+    version: IcebergSchemaVersion,
+) -> Result<(TableKey, Arc<Work>)> {
+    let name = ctx
+        .extension::<CatalogManager>()?
+        .resolve_fully_qualified_object_name(table)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let (uuid, schema_id) = version;
+    let key = TableKey {
+        uuid,
+        schema_id,
+        name,
+    };
+    let work = inserts
+        .work(&key)
+        .ok_or_else(|| insert_error(InsertError::Closed))?;
+    Ok((key, work))
 }
 
 /// An append that the buffer of the session takes, with what it needs to run.
@@ -221,7 +344,7 @@ struct Prepared {
     output: CommandOutput,
 }
 
-async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prepared>> {
+fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prepared>> {
     let Ok(inserts) = ctx.extension::<AsyncInserts>() else {
         return Ok(None);
     };
@@ -233,19 +356,7 @@ async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prep
         .options()
         .for_table(append.properties)
         .map_err(DataFusionError::Plan)?;
-    let (uuid, schema_id) = append.version;
-    let name = ctx
-        .extension::<CatalogManager>()?
-        .resolve_fully_qualified_object_name(&append.table)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let key = TableKey {
-        uuid,
-        schema_id,
-        name,
-    };
-    let Some(work) = inserts.work(&key) else {
-        return Err(insert_error(InsertError::Closed));
-    };
+    let (key, work) = table_work(ctx, &inserts, &append.table, append.version)?;
     Ok(Some(Prepared {
         inserts,
         key,
@@ -264,6 +375,7 @@ impl Prepared {
         self,
         ctx: &SessionContext,
         execution: Weak<Execution>,
+        ready: Option<Vec<RecordBatch>>,
     ) -> Result<(u64, Option<Committed>)> {
         let Self {
             inserts,
@@ -273,20 +385,27 @@ impl Prepared {
             input,
             output: _,
         } = self;
-        let batches = run_plan(&with_work(ctx, &work), input).await?;
+        let batches = match ready {
+            Some(batches) => {
+                drop(input);
+                batches
+            }
+            None => run_plan(&with_work(ctx, &work), input).await?,
+        };
         let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
         if rows == 0 {
             return Ok((0, None));
         }
-        let bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-        if bytes > policy.buffer_bytes {
+        let fitted = FittedRows::new(batches);
+        if fitted.bytes() > policy.buffer_bytes {
             inserts
                 .buffer
                 .check_direct_insert(&key)
                 .await
                 .map_err(insert_error)?;
-            let snapshot_id = commit_rows(&with_work(ctx, &work), &key, batches).await?;
+            let snapshot_id =
+                commit_rows(&with_work(ctx, &work), &key, fitted.into_batches()).await?;
             return Ok((rows, Some(Committed { snapshot_id })));
         }
         if let Some(execution) = execution.upgrade() {
@@ -294,7 +413,7 @@ impl Prepared {
         }
         let committed = inserts
             .buffer
-            .insert_with_policy(&key, policy, batches, rows)
+            .insert_with_policy(&key, policy, fitted, rows)
             .await;
         if let Ok(catalogs) = ctx.extension::<CatalogManager>() {
             let _ = catalogs.table_written(&key.name);
