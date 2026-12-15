@@ -215,6 +215,9 @@ the statement may already have committed, or may still commit. Retrying can dupl
   the outcome uncertain.
 - **A server that crashes** loses uncommitted rows. A statement whose snapshot was published
   remains in the table, whether or not the client received its answer.
+- **A table writer that exits unexpectedly** leaves the active group's commit state unknown.
+  The server refuses groups that were still queued for that writer. The next insert can
+  start a new writer. The server never replays the old groups.
 
 ## `POST /v1/ingest`
 

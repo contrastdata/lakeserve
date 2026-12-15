@@ -90,6 +90,8 @@ struct Table<A: Append> {
     arrived: Notify,
     /// Whether a background pressure refresh is already running for this table.
     refreshing: AtomicBool,
+    /// Wakes statements still checking pressure if this table's writer exits unexpectedly.
+    stopped: CancellationToken,
 }
 
 /// One contiguous run. Only the tail grows and only the commit task removes the head.
@@ -122,6 +124,9 @@ impl<A: Append> Table<A> {
         if closing.is_cancelled() {
             return Err(InsertError::Closed);
         }
+        if self.stopped.is_cancelled() {
+            return Err(InsertError::WriterStopped);
+        }
         let wake = match pending.back_mut() {
             Some(group) if group.key == *key && group.policy == policy => {
                 let full = group.full();
@@ -152,7 +157,55 @@ impl<A: Append> Table<A> {
 struct Statement<A: Append> {
     batches: Vec<RecordBatch>,
     reservation: Reservation<A>,
-    answer: oneshot::Sender<Result<i64, Arc<A::Error>>>,
+    answer: oneshot::Sender<Result<i64, InsertError<A::Error>>>,
+}
+
+/// A panic in the writer must not leave a queue without a consumer. Only
+/// statements still on the queue are known to have missed publication. The
+/// in-flight group's senders drop with the append future, with an unknown result.
+struct CommitTask<'a, A: Append> {
+    inner: &'a Inner<A>,
+    table: &'a Arc<Table<A>>,
+    committing: bool,
+}
+
+impl<A: Append> Drop for CommitTask<'_, A> {
+    fn drop(&mut self) {
+        let pending = {
+            let mut tables = lock(&self.inner.tables);
+            // Normal idle eviction and shutdown already removed this entry.
+            // A replacement writer can be running for the same UUID by now.
+            if !tables
+                .by_uuid
+                .get(&self.table.uuid)
+                .is_some_and(|t| Arc::ptr_eq(t, self.table))
+            {
+                return;
+            }
+            let mut pending = lock(&self.table.pending);
+            self.table.stopped.cancel();
+            tables.by_uuid.remove(&self.table.uuid);
+            self.inner
+                .counters
+                .tables
+                .store(tables.by_uuid.len(), Ordering::Relaxed);
+            std::mem::take(&mut *pending)
+        };
+        if self.committing {
+            self.inner
+                .counters
+                .failed_commits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        log::error!(
+            "the insert writer for {} exited unexpectedly",
+            self.table.uuid
+        );
+        for statement in pending.into_iter().flat_map(|group| group.statements) {
+            drop(statement.reservation);
+            let _ = statement.answer.send(Err(InsertError::WriterStopped));
+        }
+    }
 }
 
 struct Reservation<A: Append> {
@@ -326,7 +379,11 @@ impl<A: Append> Buffer<A> {
             inner.pressure.current(table),
             Some(InsertPressure::Reject { .. })
         ) {
-            self.check_direct_insert(table).await?;
+            buffer
+                .stopped
+                .run_until_cancelled(self.check_direct_insert(table))
+                .await
+                .ok_or(InsertError::WriterStopped)??;
         }
         let (answer, answered) = oneshot::channel();
         buffer.enqueue(
@@ -341,11 +398,10 @@ impl<A: Append> Buffer<A> {
         )?;
         inner.counters.statements.fetch_add(1, Ordering::Relaxed);
         inner.counters.rows.fetch_add(rows, Ordering::Relaxed);
-        match answered.await {
-            Ok(Ok(snapshot_id)) => Ok(Committed { snapshot_id }),
-            Ok(Err(e)) => Err(InsertError::Commit(e)),
-            Err(_) => Err(InsertError::Closed),
-        }
+        let snapshot_id = answered
+            .await
+            .map_err(|_| InsertError::CommitStateUnknown)??;
+        Ok(Committed { snapshot_id })
     }
 
     /// Stops taking rows, commits what is buffered and returns once every statement is answered.
@@ -437,6 +493,7 @@ impl<A: Append> Inner<A> {
             buffered: Arc::default(),
             arrived: Notify::new(),
             refreshing: AtomicBool::new(false),
+            stopped: CancellationToken::new(),
         });
         tables.by_uuid.insert(key.uuid, Arc::clone(&table));
         self.counters
@@ -463,6 +520,11 @@ impl<A: Append> Inner<A> {
     /// Commits the rows of `table` as they arrive, one commit at a time, until the table has
     /// been idle for [`BufferOptions::idle`] or the buffer closes with nothing left for it.
     async fn commit_loop(self: Arc<Self>, table: Arc<Table<A>>) {
+        let mut task = CommitTask {
+            inner: &self,
+            table: &table,
+            committing: false,
+        };
         let mut last_commit: Option<Instant> = None;
         loop {
             let Some((key, policy, first)) = self.wait_for_rows(&table).await else {
@@ -504,7 +566,9 @@ impl<A: Append> Inner<A> {
                     started.duration_since(first).as_micros() as u64,
                     Ordering::Relaxed,
                 );
+                task.committing = true;
                 self.commit(&key, &table.work, group.statements).await;
+                task.committing = false;
                 self.counters
                     .commit_micros
                     .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -570,7 +634,9 @@ impl<A: Append> Inner<A> {
         };
         for statement in statements {
             drop(statement.reservation);
-            let _ = statement.answer.send(result.clone());
+            let _ = statement
+                .answer
+                .send(result.clone().map_err(InsertError::Commit));
         }
     }
 }

@@ -28,7 +28,9 @@ use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::config::InsertConfig;
 use lakeserve_common_datafusion::catalog::IcebergSchemaVersion;
 use lakeserve_common_datafusion::command::CommandOutput;
-use lakeserve_common_datafusion::error::{CommonErrorCause, UnavailableError};
+use lakeserve_common_datafusion::error::{
+    CommitStateUnknownError, CommonErrorCause, UnavailableError,
+};
 use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_execution::options::LakeserveOptions;
@@ -443,12 +445,15 @@ fn report_conflict(error: DataFusionError, retry_after: Duration) -> DataFusionE
     error
 }
 
-/// The error a statement fails with when its rows were not committed.
+/// Keep a lost writer's unknown outcome distinct from a safe refusal.
 fn insert_error(error: InsertError<DataFusionError>) -> DataFusionError {
     let retry_after = match error {
         InsertError::Commit(e) => return DataFusionError::Shared(e),
+        InsertError::CommitStateUnknown => {
+            return DataFusionError::External(Box::new(CommitStateUnknownError(error.to_string())));
+        }
         InsertError::Busy { retry_after, .. } => Some(retry_after),
-        InsertError::Closed => None,
+        InsertError::Closed | InsertError::WriterStopped => None,
     };
     DataFusionError::External(Box::new(UnavailableError {
         message: error.to_string(),
@@ -753,7 +758,14 @@ mod tests {
 
     #[test]
     fn an_unknown_outcome_never_gets_the_shared_conflicts_retry_hint() {
-        use lakeserve_common_datafusion::error::CommitStateUnknownError;
+        let stopped = insert_error(InsertError::WriterStopped);
+        assert!(UnavailableError::caused(&stopped));
+        let lost = insert_error(InsertError::CommitStateUnknown);
+        assert!(!UnavailableError::caused(&lost));
+        assert!(matches!(
+            CommonErrorCause::new(&lost),
+            CommonErrorCause::CommitStateUnknown(_)
+        ));
 
         let conflict = || {
             DataFusionError::Shared(Arc::new(DataFusionError::External(Box::new(

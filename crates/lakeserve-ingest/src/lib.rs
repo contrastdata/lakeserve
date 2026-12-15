@@ -160,6 +160,10 @@ pub struct Committed {
 pub enum InsertError<E> {
     /// The commit that held the rows failed: every statement in it fails with the same error.
     Commit(Arc<E>),
+    /// The writer exited without reporting whether it published this group.
+    CommitStateUnknown,
+    /// The table's task exited while these rows were still waiting to be written.
+    WriterStopped,
     /// The buffer is full, or the table's backlog is: the client may retry after the delay.
     Busy { retry_after: Duration, reason: Busy },
     /// The buffer is closed, as the server stops.
@@ -181,6 +185,10 @@ impl<E: fmt::Display> fmt::Display for InsertError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Commit(e) => e.fmt(f),
+            Self::CommitStateUnknown => f.write_str(
+                "the insert writer exited during publication. Check the table state before retrying",
+            ),
+            Self::WriterStopped => f.write_str("the insert writer stopped before taking these rows"),
             Self::Busy {
                 reason: Busy::Memory,
                 ..

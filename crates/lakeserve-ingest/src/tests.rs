@@ -726,8 +726,8 @@ fn table_properties_cannot_raise_server_limits_or_silently_disable_a_limit() {
     }
 }
 
-fn queue(
-    buffer: &Buffer<Fake>,
+fn queue<A: Append<Error = Failed>>(
+    buffer: &Buffer<A>,
     table: &TableKey,
     policy: crate::BatchPolicy,
     n: usize,
@@ -738,6 +738,105 @@ fn queue(
             .insert_with_policy(&table, policy, FittedRows::new(rows(n)), n as u64)
             .await
     })
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_a_writer_after_publication_never_strands_or_replays_rows() {
+    struct LoseReply(Fake);
+
+    #[async_trait]
+    impl Append for LoseReply {
+        type Error = Failed;
+
+        async fn append(
+            &self,
+            table: &TableKey,
+            work: &Arc<Work>,
+            batches: Vec<RecordBatch>,
+        ) -> Result<i64, Failed> {
+            let id = self.0.append(table, work, batches).await?;
+            if id == 1 {
+                panic!("lost the first reply after publishing the snapshot");
+            }
+            Ok(id)
+        }
+    }
+
+    // A statement can also have pinned the old queue without enqueuing yet.
+    #[derive(Clone, Default)]
+    struct Stalled(Arc<std::sync::atomic::AtomicBool>);
+
+    #[async_trait]
+    impl Pressure for Stalled {
+        fn current(&self, _: &TableKey) -> Option<InsertPressure> {
+            self.0
+                .load(Ordering::Relaxed)
+                .then_some(InsertPressure::Reject {
+                    retry_after: Duration::from_secs(1),
+                })
+        }
+
+        async fn refresh(&self, table: &TableKey) -> InsertPressure {
+            if self.current(table).is_some() {
+                std::future::pending().await
+            } else {
+                InsertPressure::None
+            }
+        }
+    }
+
+    let fake = Fake::held();
+    let stalled = Stalled::default();
+    let buffer = Buffer::new(
+        LoseReply(fake.clone()),
+        Box::new(stalled.clone()),
+        Box::new(Unreserved),
+        options(),
+    );
+    let table = key("t");
+    let policy = crate::BatchPolicy {
+        wait: Some(Duration::from_secs(30)),
+        statements: 2,
+        ..options().default_policy()
+    };
+    let a = queue(&buffer, &table, policy, 1);
+    settle().await;
+    let b = queue(&buffer, &table, policy, 2);
+    settle().await;
+    let waiting = queue(&buffer, &table, policy, 3);
+    settle().await;
+    stalled.0.store(true, Ordering::Relaxed);
+    let checking = queue(&buffer, &table, policy, 4);
+    settle().await;
+    assert_eq!(buffer.stats().statements, 3);
+    fake.gate.add_permits(1);
+    for active in [a, b] {
+        assert!(matches!(
+            active.await.unwrap(),
+            Err(InsertError::CommitStateUnknown)
+        ));
+    }
+    for unsubmitted in [waiting, checking] {
+        assert!(matches!(
+            unsubmitted.await.unwrap(),
+            Err(InsertError::WriterStopped)
+        ));
+    }
+    let stats = buffer.stats();
+    assert_eq!(stats.failed_commits, 1);
+    assert_eq!(stats.tables, 0);
+    assert_eq!(stats.buffered_bytes, 0);
+    stalled.0.store(false, Ordering::Relaxed);
+    fake.gate.add_permits(1);
+    assert_eq!(
+        buffer.insert(&table, rows(5), 5).await.unwrap().snapshot_id,
+        2
+    );
+    buffer.close().await;
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].rows, [1, 2]);
+    assert_eq!(seen[1].rows, [5]);
 }
 
 #[tokio::test(start_paused = true)]
