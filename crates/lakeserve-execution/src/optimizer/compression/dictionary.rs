@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, RecordBatch, UInt32Array, new_null_array,
 };
-use datafusion::arrow::compute::{TakeOptions, take};
-use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use datafusion::arrow::compute::{TakeOptions, max, take};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, UInt32Type};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -40,7 +40,7 @@ fn failed_build() -> DataFusionError {
 
 struct State {
     groups: Box<dyn GroupValues>,
-    values: Option<Arc<Snapshot>>,
+    snapshot: Option<Arc<Snapshot>>,
     reservation: Option<MemoryReservation>,
 }
 
@@ -61,11 +61,12 @@ impl Dictionary {
         // Planning has no execution pool yet. Don't retain the string maps'
         // initial table and buffer allocations until the first batch arrives.
         groups.clear_shrink(0);
-        Ok(Self(Arc::new(Mutex::new(Some(State {
+        let state = State {
             groups,
-            values: None,
+            snapshot: None,
             reservation: None,
-        })))))
+        };
+        Ok(Self(Arc::new(Mutex::new(Some(state)))))
     }
 
     fn encode(&self, array: &ArrayRef, context: &TaskContext) -> Result<ArrayRef> {
@@ -86,18 +87,13 @@ impl Dictionary {
             // On failure drop the map and its reservation together, even if the
             // plan lives on. No other partition can restart the numbering.
             let mut state = slot.take().ok_or_else(failed_build)?;
-            let State {
-                groups,
-                values,
-                reservation,
-            } = &mut state;
-            let reservation = reservation.get_or_insert_with(|| {
+            let groups = &mut state.groups;
+            let reservation = state.reservation.get_or_insert_with(|| {
                 MemoryConsumer::new("DictionaryEncode").register(context.memory_pool())
             });
             // An underestimate must lead to a memory retry, never a truncated
             // key or an overflow in the 32-bit offsets of a Utf8 value buffer.
-            let previous = groups.len();
-            if previous.saturating_add(array.len()) > u32::MAX as usize
+            if groups.len().saturating_add(array.len()) > u32::MAX as usize
                 || (*array.data_type() == DataType::Utf8
                     && groups.size().saturating_add(bytes) > i32::MAX as usize)
             {
@@ -114,9 +110,6 @@ impl Dictionary {
             let mut ids = Vec::with_capacity(array.len());
             groups.intern(std::slice::from_ref(array), &mut ids)?;
             reservation.backed(growth);
-            if previous != groups.len() {
-                *values = None;
-            }
             reservation.try_resize(groups.size())?;
             *slot = Some(state);
             ids
@@ -133,18 +126,24 @@ impl Dictionary {
         if array.null_count() == array.len() {
             return Ok(new_null_array(data_type, array.len()));
         }
-        // Snapshot once, not once per batch. An earlier snapshot stays valid if
-        // another build partition subsequently adds labels. Do the gather outside
-        // the lock so all output partitions can decode concurrently.
+        // Do the gather outside the lock so all partitions can decode concurrently.
         let snapshot = {
             let mut state = self
                 .0
                 .lock()
                 .map_err(|_| internal_datafusion_err!("poisoned dictionary"))?;
             let state = state.as_mut().ok_or_else(failed_build)?;
-            if let Some(values) = &state.values {
-                Arc::clone(values)
+            // An earlier build partition may still be decoding its own labels
+            // while another appends more. Only a new ID requires a new copy.
+            if let Some(snapshot) = &state.snapshot
+                && (snapshot.values.len() == state.groups.len()
+                    || max(array.as_primitive::<UInt32Type>())
+                        .is_none_or(|id| (id as usize) < snapshot.values.len()))
+            {
+                Arc::clone(snapshot)
             } else {
+                // Release our old charge before reserving the new one.
+                state.snapshot = None;
                 let reservation = state
                     .reservation
                     .as_ref()
@@ -165,7 +164,7 @@ impl Dictionary {
                     values,
                     _reservation: reservation,
                 });
-                state.values = Some(Arc::clone(&snapshot));
+                state.snapshot = Some(Arc::clone(&snapshot));
                 snapshot
             }
         };
@@ -387,6 +386,13 @@ mod tests {
             None,
         ]));
         let second = d.encode(&more, &ctx)?;
+        // A partition still using the first IDs needs no new snapshot.
+        let held = ctx.memory_pool().reserved();
+        assert_eq!(
+            d.decode(&first, values.data_type())?.as_ref(),
+            values.as_ref()
+        );
+        assert_eq!(ctx.memory_pool().reserved(), held);
         assert_eq!(first.slice(2, 1).as_ref(), second.slice(1, 1).as_ref());
         assert_eq!(d.decode(&second, more.data_type())?.as_ref(), more.as_ref());
         assert_eq!(
