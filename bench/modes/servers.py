@@ -33,10 +33,11 @@ def peak_mib(pid):
 
 
 class Server:
-    def __init__(self, binary, procs, http, logs, spark_connect=None):
+    def __init__(self, binary, procs, http, logs, spark_connect=None, metrics=None):
         self.binary, self.procs, self.http, self.logs = binary, procs, http, logs
         # The coordinator's Spark Connect endpoint, as `sc://host:port`.
         self.spark_connect = spark_connect
+        self.metrics = metrics
 
     def client(self, sql, timeout):
         cmd = [self.binary, 'client', '--host', f'127.0.0.1:{self.http}', '--query', sql]
@@ -78,9 +79,10 @@ def start(binary, mode, config, logdir, label, memory_mib=(6144, 3072, 4096), wo
             procs.append(subprocess.Popen(cmd, env=e, stdout=log, stderr=log))
 
         http, mesh, spark_connect = free_port(), free_port(), free_port()
+        metrics = free_port()
         coordinator = ['coordinator', '--http-address', f'127.0.0.1:{http}',
                        '--address', f'127.0.0.1:{spark_connect}', '--mesh-address', f'127.0.0.1:{mesh}',
-                       '--metrics-address', f'127.0.0.1:{free_port()}']
+                       '--metrics-address', f'127.0.0.1:{metrics}']
         try:
             if mode == 'local':
                 spawn(coordinator, 'local', memory_mib[0])
@@ -107,7 +109,7 @@ def start(binary, mode, config, logdir, label, memory_mib=(6144, 3072, 4096), wo
                     time.sleep(.1)
                 else:
                     raise RuntimeError('workers did not register')
-            server = Server(binary, procs, http, logs, f'sc://127.0.0.1:{spark_connect}')
+            server = Server(binary, procs, http, logs, f'sc://127.0.0.1:{spark_connect}', metrics)
             for _ in range(600):
                 if server.client('SELECT 1', 10)[0]:
                     break

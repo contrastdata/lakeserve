@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use tokio::sync::{Notify, oneshot};
@@ -10,8 +11,8 @@ use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::{
-    Append, BufferOptions, Busy, Committed, InsertError, InsertPressure, Pressure, Reserve,
-    TableKey, Work,
+    Append, BatchPolicy, BufferOptions, Busy, Committed, InsertError, InsertPressure, Pressure,
+    Reserve, TableKey, Work,
 };
 
 /// The rows of inserts, buffered by table and committed together: see the crate's documentation.
@@ -50,15 +51,73 @@ struct Table<A: Append> {
     uuid: Uuid,
     /// What the table's inserts are ranked by among the work of the server's queries.
     work: Arc<Work>,
-    pending: Mutex<Vec<Statement<A>>>,
+    pending: Mutex<VecDeque<Group<A>>>,
+    /// Also counts reservations in a pressure check or a running commit.
+    buffered: Arc<AtomicUsize>,
     /// Told when a statement's rows arrive.
     arrived: Notify,
     /// Whether a background pressure refresh is already running for this table.
     refreshing: AtomicBool,
 }
 
-struct Statement<A: Append> {
+/// One contiguous run. Only the tail grows and only the commit task removes the head.
+/// A size or count is a flush trigger, not a reason to split a statement or to break up
+/// a burst that arrived during the previous commit.
+struct Group<A: Append> {
     key: TableKey,
+    policy: BatchPolicy,
+    first: Instant,
+    bytes: usize,
+    statements: Vec<Statement<A>>,
+}
+
+impl<A: Append> Group<A> {
+    fn full(&self) -> bool {
+        self.bytes >= self.policy.bytes || self.statements.len() >= self.policy.statements
+    }
+}
+
+impl<A: Append> Table<A> {
+    fn enqueue(
+        &self,
+        key: &TableKey,
+        policy: BatchPolicy,
+        statement: Statement<A>,
+        closing: &CancellationToken,
+    ) -> Result<(), InsertError<A::Error>> {
+        let mut pending = lock(&self.pending);
+        // A closing commit task checks the queue under this lock before retiring.
+        if closing.is_cancelled() {
+            return Err(InsertError::Closed);
+        }
+        let wake = match pending.back_mut() {
+            Some(group) if group.key == *key && group.policy == policy => {
+                let full = group.full();
+                group.bytes += statement.reservation.bytes;
+                group.statements.push(statement);
+                !full && group.full()
+            }
+            _ => {
+                pending.push_back(Group {
+                    key: key.clone(),
+                    policy,
+                    first: Instant::now(),
+                    bytes: statement.reservation.bytes,
+                    statements: vec![statement],
+                });
+                // Start the first group's timer or drain the group before this boundary.
+                true
+            }
+        };
+        drop(pending);
+        if wake {
+            self.arrived.notify_one();
+        }
+        Ok(())
+    }
+}
+
+struct Statement<A: Append> {
     batches: Vec<RecordBatch>,
     reservation: Reservation<A>,
     answer: oneshot::Sender<Result<i64, Arc<A::Error>>>,
@@ -66,11 +125,13 @@ struct Statement<A: Append> {
 
 struct Reservation<A: Append> {
     inner: Weak<Inner<A>>,
+    table: Arc<AtomicUsize>,
     bytes: usize,
 }
 
 impl<A: Append> Drop for Reservation<A> {
     fn drop(&mut self) {
+        self.table.fetch_sub(self.bytes, Ordering::AcqRel);
         if let Some(inner) = self.inner.upgrade() {
             inner.memory.shrink(self.bytes);
             inner.buffered.fetch_sub(self.bytes, Ordering::AcqRel);
@@ -85,6 +146,10 @@ struct Counters {
     commits: AtomicU64,
     failed_commits: AtomicU64,
     refused: AtomicU64,
+    table_full: AtomicU64,
+    backlog: AtomicU64,
+    queue_micros: AtomicU64,
+    commit_micros: AtomicU64,
     tables: AtomicUsize,
 }
 
@@ -100,6 +165,13 @@ pub struct BufferStats {
     pub failed_commits: u64,
     /// Statements refused for want of room or for the backlog of their table.
     pub refused: u64,
+    /// Of the refusals, how many were for one table's buffer or file backlog.
+    pub table_full: u64,
+    pub backlog: u64,
+    /// Total time of the oldest statement of each group before starting a commit, and
+    /// time in append (including admission), for successful and failed commits together.
+    pub queue_time: Duration,
+    pub commit_time: Duration,
     /// The bytes of rows buffered now, those of commits in progress included.
     pub buffered_bytes: usize,
     /// The tables the buffer keeps now.
@@ -155,6 +227,7 @@ impl<A: Append> Buffer<A> {
             inner.refresh(table).await.ok_or(InsertError::Closed)?
         {
             inner.counters.refused.fetch_add(1, Ordering::Relaxed);
+            inner.counters.backlog.fetch_add(1, Ordering::Relaxed);
             return Err(InsertError::Busy {
                 retry_after,
                 reason: Busy::Backlog,
@@ -171,12 +244,46 @@ impl<A: Append> Buffer<A> {
         batches: Vec<RecordBatch>,
         rows: u64,
     ) -> Result<Committed, InsertError<A::Error>> {
+        self.insert_with_policy(table, self.options().default_policy(), batches, rows)
+            .await
+    }
+
+    /// Like [insert](Self::insert), with the policy bound when the table was resolved.
+    pub async fn insert_with_policy(
+        &self,
+        table: &TableKey,
+        policy: BatchPolicy,
+        batches: Vec<RecordBatch>,
+        rows: u64,
+    ) -> Result<Committed, InsertError<A::Error>> {
         let inner = &self.inner;
-        if inner.closing.is_cancelled() {
-            return Err(InsertError::Closed);
-        }
-        let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-        let Some(reservation) = inner.reserve(bytes) else {
+        // Even a zero-column batch must pin its place through a pressure refresh.
+        let bytes = batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum::<usize>()
+            .max(1);
+        let buffer = {
+            let mut tables = lock(&inner.tables);
+            let buffer = inner.table(&mut tables, table).ok_or(InsertError::Closed)?;
+            // Pin this queue through the pressure check. Idle eviction uses the same lock.
+            if !reserve(&buffer.buffered, bytes, policy.buffer_bytes) {
+                inner.counters.refused.fetch_add(1, Ordering::Relaxed);
+                let reason = if policy.buffer_bytes < inner.options.max_size {
+                    inner.counters.table_full.fetch_add(1, Ordering::Relaxed);
+                    Busy::TableMemory
+                } else {
+                    Busy::Memory
+                };
+                return Err(InsertError::Busy {
+                    retry_after: inner.options.retry_after,
+                    reason,
+                });
+            }
+            buffer
+        };
+        let Some(reservation) = inner.reserve(&buffer, bytes) else {
+            buffer.buffered.fetch_sub(bytes, Ordering::AcqRel);
             inner.counters.refused.fetch_add(1, Ordering::Relaxed);
             return Err(InsertError::Busy {
                 retry_after: inner.options.retry_after,
@@ -190,19 +297,16 @@ impl<A: Append> Buffer<A> {
             self.check_direct_insert(table).await?;
         }
         let (answer, answered) = oneshot::channel();
-        {
-            let mut tables = lock(&inner.tables);
-            let Some(buffer) = inner.table(&mut tables, table) else {
-                return Err(InsertError::Closed);
-            };
-            lock(&buffer.pending).push(Statement {
-                key: table.clone(),
+        buffer.enqueue(
+            table,
+            policy,
+            Statement {
                 batches,
                 reservation,
                 answer,
-            });
-            buffer.arrived.notify_one();
-        }
+            },
+            &inner.closing,
+        )?;
         inner.counters.statements.fetch_add(1, Ordering::Relaxed);
         inner.counters.rows.fetch_add(rows, Ordering::Relaxed);
         match answered.await {
@@ -236,10 +340,22 @@ impl<A: Append> Buffer<A> {
             commits: load(&counters.commits),
             failed_commits: load(&counters.failed_commits),
             refused: load(&counters.refused),
+            table_full: load(&counters.table_full),
+            backlog: load(&counters.backlog),
+            queue_time: Duration::from_micros(load(&counters.queue_micros)),
+            commit_time: Duration::from_micros(load(&counters.commit_micros)),
             buffered_bytes: self.inner.buffered.load(Ordering::Relaxed),
             tables: counters.tables.load(Ordering::Relaxed),
         }
     }
+}
+
+fn reserve(counter: &AtomicUsize, bytes: usize, max: usize) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            held.checked_add(bytes).filter(|total| *total <= max)
+        })
+        .is_ok()
 }
 
 impl<A: Append> Inner<A> {
@@ -285,7 +401,8 @@ impl<A: Append> Inner<A> {
         let table = Arc::new(Table {
             uuid: key.uuid,
             work: Work::new(),
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::default(),
+            buffered: Arc::default(),
             arrived: Notify::new(),
             refreshing: AtomicBool::new(false),
         });
@@ -298,20 +415,15 @@ impl<A: Append> Inner<A> {
         Some(table)
     }
 
-    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<Reservation<A>> {
-        let max = self.options.max_size;
-        let fits = self
-            .buffered
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                held.checked_add(bytes).filter(|total| *total <= max)
-            })
-            .is_ok();
+    fn reserve(self: &Arc<Self>, table: &Table<A>, bytes: usize) -> Option<Reservation<A>> {
+        let fits = reserve(&self.buffered, bytes, self.options.max_size);
         if fits && !self.memory.try_grow(bytes) {
             self.buffered.fetch_sub(bytes, Ordering::AcqRel);
             return None;
         }
         fits.then(|| Reservation {
             inner: Arc::downgrade(self),
+            table: Arc::clone(&table.buffered),
             bytes,
         })
     }
@@ -321,7 +433,7 @@ impl<A: Append> Inner<A> {
     async fn commit_loop(self: Arc<Self>, table: Arc<Table<A>>) {
         let mut last_commit: Option<Instant> = None;
         loop {
-            let Some(key) = self.wait_for_rows(&table).await else {
+            let Some((key, policy, first)) = self.wait_for_rows(&table).await else {
                 return;
             };
             let extra = if last_commit.is_some() && self.pressure.current(&key).is_some() {
@@ -334,44 +446,50 @@ impl<A: Append> Inner<A> {
                 self.spawn_refresh(&table, key.clone());
                 std::time::Duration::ZERO
             };
-            if let Some(last) = last_commit {
-                let due = last + self.options.interval + extra;
-                while Instant::now() < due
-                    && !self.closing.is_cancelled()
-                    && self.waiting_bytes(&table) < self.options.commit_size
-                {
-                    tokio::select! {
-                        () = sleep_until(due) => {}
-                        () = table.arrived.notified() => {}
-                        () = self.closing.cancelled() => {}
-                    }
+            while !self.closing.is_cancelled() {
+                let ready = {
+                    let pending = lock(&table.pending);
+                    pending.len() > 1 || pending.front().is_some_and(Group::full)
+                };
+                let Some(due) =
+                    policy.deadline(first, last_commit, self.options.interval, extra, ready)
+                else {
+                    break;
+                };
+                if due <= Instant::now() {
+                    break;
+                }
+                tokio::select! {
+                    () = sleep_until(due) => break,
+                    () = table.arrived.notified() => {}
+                    () = self.closing.cancelled() => break,
                 }
             }
-            let statements = {
-                let mut pending = lock(&table.pending);
-                match pending.iter().position(|s| s.key != key) {
-                    Some(n) => pending.drain(..n).collect(),
-                    None => std::mem::take(&mut *pending),
-                }
-            };
-            self.commit(&key, &table.work, statements).await;
-            last_commit = Some(Instant::now());
+            let group = lock(&table.pending).pop_front();
+            if let Some(group) = group {
+                let started = Instant::now();
+                self.counters.queue_micros.fetch_add(
+                    started.duration_since(first).as_micros() as u64,
+                    Ordering::Relaxed,
+                );
+                self.commit(&key, &table.work, group.statements).await;
+                self.counters
+                    .commit_micros
+                    .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                last_commit = Some(Instant::now());
+            }
         }
-    }
-
-    fn waiting_bytes(&self, table: &Table<A>) -> usize {
-        lock(&table.pending)
-            .iter()
-            .map(|s| s.reservation.bytes)
-            .sum()
     }
 
     /// Waits until `table` has rows: `None` once it is to stop, having been idle or with the
     /// buffer closed, and the buffer no longer keeps it.
-    async fn wait_for_rows(&self, table: &Arc<Table<A>>) -> Option<TableKey> {
+    async fn wait_for_rows(
+        &self,
+        table: &Arc<Table<A>>,
+    ) -> Option<(TableKey, BatchPolicy, Instant)> {
         loop {
-            if let Some(first) = lock(&table.pending).first() {
-                return Some(first.key.clone());
+            if let Some(first) = lock(&table.pending).front() {
+                return Some((first.key.clone(), first.policy, first.first));
             }
             let idle = self.closing.is_cancelled()
                 || timeout(self.options.idle, async {
@@ -384,7 +502,9 @@ impl<A: Append> Inner<A> {
                 .is_err();
             if idle {
                 let mut tables = lock(&self.tables);
-                if lock(&table.pending).is_empty() {
+                if (self.closing.is_cancelled() || table.buffered.load(Ordering::Acquire) == 0)
+                    && lock(&table.pending).is_empty()
+                {
                     tables.by_uuid.remove(&table.uuid);
                     self.counters
                         .tables
@@ -396,9 +516,9 @@ impl<A: Append> Inner<A> {
     }
 
     async fn commit(&self, key: &TableKey, work: &Arc<Work>, mut statements: Vec<Statement<A>>) {
-        let mut batches = Vec::new();
+        let mut batches = Vec::with_capacity(statements.len());
         for statement in &mut statements {
-            batches.append(&mut statement.batches);
+            batches.extend(std::mem::take(&mut statement.batches));
         }
         let result = self
             .append

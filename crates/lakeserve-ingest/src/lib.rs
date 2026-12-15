@@ -12,6 +12,10 @@
 //! one commit, never two, and the statement is answered once that commit has ended: with the
 //! snapshot it added, or with its error, which every statement in it shares.
 //!
+//! A table may instead set a [batch policy](BatchPolicy) that waits from the arrival of its
+//! oldest pending statement, and set its own size, statement count and memory thresholds.
+//! A policy change, like a schema change, starts a new group in the same queue.
+//!
 //! Buffered rows are held against [`BufferOptions::max_size`], one bound over all tables, and
 //! reserved from the server's memory through [`Reserve`]: a statement whose rows do not fit is
 //! refused at once with a delay after which to retry, as is a statement into a table whose
@@ -22,6 +26,7 @@
 //! every table has.
 
 mod buffer;
+mod policy;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +39,7 @@ use async_trait::async_trait;
 pub use buffer::{Buffer, BufferStats};
 pub use lakeserve_maintenance::InsertPressure;
 pub use lakeserve_memory::Work;
+pub use policy::BatchPolicy;
 use uuid::Uuid;
 
 /// A table that rows are buffered for: its UUID, which tells it from a table of the same name
@@ -165,6 +171,8 @@ pub enum InsertError<E> {
 pub enum Busy {
     /// The rows buffered over all tables, or the server's memory, have no room for the rows.
     Memory,
+    /// The table already holds its share of the buffer.
+    TableMemory,
     /// The table has more small files than its maintenance keeps up with.
     Backlog,
 }
@@ -179,6 +187,10 @@ impl<E: fmt::Display> fmt::Display for InsertError<E> {
             } => f.write_str(
                 "the server buffers as many inserted rows as it may hold: retry the insert later",
             ),
+            Self::Busy {
+                reason: Busy::TableMemory,
+                ..
+            } => f.write_str("the table's insert buffer is full: retry the insert later"),
             Self::Busy {
                 reason: Busy::Backlog,
                 ..

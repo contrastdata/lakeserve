@@ -112,6 +112,7 @@ impl LocalInserts {
             refused: 0,
             buffered_bytes: self.counters.buffered_bytes.load(Ordering::Relaxed),
             tables: pending_tables,
+            ..Default::default()
         }
     }
 

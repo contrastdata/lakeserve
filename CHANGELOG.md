@@ -94,6 +94,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A coordinator stopping on SIGTERM or SIGINT lets buffered inserts compete for a place
+  to commit. Closing admission used to refuse the final flush along with new requests.
 - Query history recorded the rows of an operator whose row counters another operator of the same
   plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
   copies the scan of a dimension's filtered keys below an aggregation that way): each counted the
@@ -173,6 +175,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
+  window, byte and statement triggers and share of a coordinator's buffer. The server
+  reports time waiting and committing, and refusals due to table limits and small files.
 - The server warns when other files on the block cache's disks leave it less than half its size,
   and logs when it has its space again. The cache keeps a fifth of each disk free, so on a disk
   that other files fill it shrinks to 1 GiB, and queries found little of what they read cached

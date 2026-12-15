@@ -100,8 +100,18 @@ Present on a server that buffers inserts (see [inserting rows](ingest.md)).
 | `lakeserve_insert_rows_total` | counter | | Rows of those inserts. | Experimental |
 | `lakeserve_insert_commits_total` | counter | `outcome`: `committed`, `failed` | Commits of buffered inserts. | Experimental |
 | `lakeserve_insert_refused_total` | counter | | Inserts refused with a retryable error, as the buffer or the table's backlog of small files was full. | Experimental |
-| `lakeserve_insert_buffered_bytes` | gauge | | Bytes of inserted rows waiting for their commit. | Experimental |
+| `lakeserve_insert_table_full_total` | counter | | Refusals due to a table's buffer limit, included in refused inserts. | Experimental |
+| `lakeserve_insert_backlog_total` | counter | | Refusals due to a table's small files, included in refused inserts. | Experimental |
+| `lakeserve_insert_queue_seconds_total` | counter | | Time from the first waiting statement of each group to the start of its commit, summed over groups. | Experimental |
+| `lakeserve_insert_commit_seconds_total` | counter | | Time spent committing groups, including admission and failed commits. | Experimental |
+| `lakeserve_insert_buffered_bytes` | gauge | | Arrow bytes reserved for inserts, including pressure checks and running commits. | Experimental |
 | `lakeserve_insert_tables` | gauge | | Tables whose inserts the server buffers. | Experimental |
+
+On a steady workload, divide the rate of buffered statements by the rate of commits
+across both outcomes to estimate statements per group. Divide the queue and commit time
+rates by the same commit rate to see how long the oldest statement of a group waits
+and how long publication takes. Use an interval spanning several complete groups.
+These group measurements cover all tables on this coordinator and exclude direct commits.
 
 ### Object storage and block cache
 

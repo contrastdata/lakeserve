@@ -956,6 +956,18 @@ fn a_bad_row_fails_its_statement_alone() {
 
 #[test]
 fn two_servers_append_to_one_table() {
+    concurrent_appends("");
+}
+
+#[test]
+fn two_coordinators_each_collect_their_own_group_before_committing() {
+    concurrent_appends(
+        "TBLPROPERTIES ('lakeserve.ingest.batch-wait-ms'='60000', \
+                        'lakeserve.ingest.batch-statements'='2')",
+    );
+}
+
+fn concurrent_appends(properties: &str) {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_millis(200), 256 << 20);
     let other = Arc::clone(&config);
@@ -964,7 +976,9 @@ fn two_servers_append_to_one_table() {
             with_server(other, |two| async move {
                 connect(one.pg)
                     .await
-                    .batch_execute("CREATE TABLE t (id BIGINT, src TEXT)")
+                    .batch_execute(&format!(
+                        "CREATE TABLE t (id BIGINT, src TEXT) {properties}"
+                    ))
                     .await
                     .unwrap();
                 let insert = |at: Addresses, from: usize| async move {
@@ -992,6 +1006,10 @@ fn two_servers_append_to_one_table() {
             .await;
         })
     });
+    if !properties.is_empty() {
+        // Two clients per server, each waiting for its commit before sending again.
+        assert_eq!(snapshots(dir.path(), "t").len(), 2 * 10);
+    }
 }
 
 #[test]
@@ -1642,6 +1660,181 @@ fn ingest_survives_the_idle_session_timeout() {
                 assert_eq!(status, 200, "{answer}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
+        })
+    });
+}
+
+#[test]
+fn table_windows_cross_protocols_but_never_tables_or_a_policy_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 16 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, counts, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(
+                    "CREATE TABLE events (id BIGINT) TBLPROPERTIES (\
+                 'lakeserve.ingest.batch-wait-ms'='60000', \
+                 'lakeserve.ingest.batch-statements'='3')",
+                )
+                .await
+                .unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE fast (id BIGINT) TBLPROPERTIES (\
+                 'lakeserve.ingest.batch-wait-ms'='60000', \
+                 'lakeserve.ingest.batch-bytes'='1')",
+                )
+                .await
+                .unwrap();
+
+            let first = tokio::spawn(ingest(at.http, "events", &[NDJSON], b"{\"id\":1}\n"));
+            while inserts.stats().statements == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                affected(&client, "INSERT INTO fast VALUES (1)")
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(value(&client, "SELECT count(*) FROM fast").await, "1");
+            assert_eq!(value(&client, "SELECT count(*) FROM events").await, "0");
+            assert!(!first.is_finished());
+
+            let (pg, spark) = tokio::join!(
+                affected(&client, "INSERT INTO events VALUES (2)"),
+                spark_sql(
+                    at.spark,
+                    "73f50a47-1789-40e0-8da0-f2e91bf1ff9c",
+                    "INSERT INTO events VALUES (3)"
+                ),
+            );
+            assert_eq!(pg.unwrap(), 1);
+            spark.unwrap();
+            let (status, answer) = first.await.unwrap();
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(
+                snapshots(&path, "events"),
+                vec![answer["snapshot_id"].as_i64().unwrap()]
+            );
+            assert_eq!(value(&client, "SELECT sum(id) FROM events").await, "6");
+
+            // The ALTER has no data to commit. Its next insert must wake the old group
+            // and start a separate one with the new policy, in order.
+            let waiting = tokio::spawn(ingest(at.http, "events", &[NDJSON], b"{\"id\":4}\n"));
+            while inserts.stats().statements < 5 {
+                tokio::task::yield_now().await;
+            }
+            client
+                .batch_execute(
+                    "ALTER TABLE events SET TBLPROPERTIES (\
+                'lakeserve.ingest.batch-wait-ms'='0')",
+                )
+                .await
+                .unwrap();
+            let (status, after) = ingest(at.http, "events", &[NDJSON], b"{\"id\":5}\n").await;
+            assert_eq!(status, 200, "{after}");
+            let (status, before) = waiting.await.unwrap();
+            assert_eq!(status, 200, "{before}");
+            let ids = snapshots(&path, "events");
+            assert_eq!(ids.len(), 3, "{ids:?}");
+            assert_eq!(before["snapshot_id"].as_i64(), Some(ids[1]));
+            assert_eq!(after["snapshot_id"].as_i64(), Some(ids[2]));
+            assert_eq!(value(&client, "SELECT count(*) FROM events").await, "5");
+            assert_eq!(inserts.stats().buffered_bytes, 0);
+            assert!(
+                counts.all().is_empty(),
+                "unmanaged tables need no manifest counts"
+            );
+        })
+    });
+}
+
+#[test]
+fn a_table_can_fill_its_own_buffer_without_filling_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 4 << 20);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(
+                    "CREATE TABLE hot (id BIGINT, padding TEXT) TBLPROPERTIES (\
+                 'lakeserve.ingest.batch-wait-ms'='60000', \
+                 'lakeserve.ingest.buffer-bytes'='262144')",
+                )
+                .await
+                .unwrap();
+            let sender = connect(at.pg).await;
+            let held = format!("INSERT INTO hot VALUES {}", values(0, 2500));
+            let held = tokio::spawn(async move { affected(&sender, &held).await });
+            while inserts.stats().statements == 0 {
+                tokio::task::yield_now().await;
+            }
+            let refused = affected(
+                &client,
+                &format!("INSERT INTO hot VALUES {}", values(2500, 2500)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(code(&refused), SqlState::TOO_MANY_CONNECTIONS);
+            assert!(refused.as_db_error().unwrap().hint().is_some());
+            assert_eq!(inserts.stats().table_full, 1);
+            client
+                .batch_execute("CREATE TABLE cold (id BIGINT)")
+                .await
+                .unwrap();
+            assert_eq!(
+                affected(&client, "INSERT INTO cold VALUES (1)")
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // One statement that cannot ever fit is admitted as a direct write.
+            assert_eq!(
+                affected(
+                    &client,
+                    &format!("INSERT INTO hot VALUES {}", values(5000, 6000))
+                )
+                .await
+                .unwrap(),
+                6000
+            );
+            assert!(!held.is_finished());
+            assert_eq!(inserts.stats().statements, 2);
+            inserts.close().await;
+            assert_eq!(held.await.unwrap().unwrap(), 2500);
+            assert_eq!(value(&client, "SELECT count(*) FROM hot").await, "8500");
+        })
+    });
+}
+
+#[test]
+fn invalid_batch_settings_fail_before_any_rows_enter_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 4 << 20);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client.batch_execute(
+                "CREATE TABLE t (id BIGINT) TBLPROPERTIES ('lakeserve.ingest.batch-statements'='0')"
+            ).await.unwrap();
+            let err = affected(&client, "INSERT INTO t VALUES (1)")
+                .await
+                .unwrap_err();
+            assert!(
+                err.as_db_error()
+                    .unwrap()
+                    .message()
+                    .contains("lakeserve.ingest.batch-statements")
+            );
+            let (status, _) = ingest(at.http, "t", &[NDJSON], b"{\"id\":2}\n").await;
+            assert_eq!(status, 400);
+            assert_eq!(inserts.stats().statements, 0);
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
         })
     });
 }

@@ -11,7 +11,7 @@
 //! [`buffered`], and `POST /v1/ingest` through [`buffered_rows`].
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
@@ -35,8 +35,8 @@ use lakeserve_iceberg::buffered_append::{bufferable_append, buffered_append};
 use lakeserve_iceberg::file_counts::FileCounts;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
-    Append, Buffer, BufferOptions, Committed, InsertError, InsertPressure, Pressure, Reserve,
-    TableKey, Work,
+    Append, BatchPolicy, Buffer, BufferOptions, Committed, InsertError, InsertPressure, Pressure,
+    Reserve, TableKey, Work,
 };
 use lakeserve_maintenance::{Policy, insert_pressure};
 use lakeserve_maintenance_service::Sessions;
@@ -44,7 +44,6 @@ use lakeserve_memory::Tracked;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::{NamedPlan, plan_replannable};
 use lakeserve_session::session_manager::SessionManager;
-use uuid::Uuid;
 
 use crate::entrypoint::AdmissionControl;
 use crate::maintenance::ServerSessions;
@@ -216,6 +215,7 @@ pub(crate) async fn table_work(
 struct Prepared {
     inserts: Arc<AsyncInserts>,
     key: TableKey,
+    policy: BatchPolicy,
     work: Arc<Work>,
     input: LogicalPlan,
     output: CommandOutput,
@@ -228,6 +228,11 @@ async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prep
     let Some(append) = bufferable_append(plan) else {
         return Ok(None);
     };
+    let policy = inserts
+        .buffer
+        .options()
+        .for_table(append.properties)
+        .map_err(DataFusionError::Plan)?;
     let (uuid, schema_id) = append.version;
     let name = ctx
         .extension::<CatalogManager>()?
@@ -244,6 +249,7 @@ async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prep
     Ok(Some(Prepared {
         inserts,
         key,
+        policy,
         work,
         input: append.input.as_ref().clone(),
         output: append.output,
@@ -253,7 +259,7 @@ async fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prep
 impl Prepared {
     /// Runs the statement's rows in its session, as work of the table, and hands them to the
     /// buffer once they fit the table, giving back the execution's place meanwhile. Rows that
-    /// take more memory than the whole buffer may hold commit on their own, in the session.
+    /// exceed this table's buffer limit commit on their own, in the session.
     async fn run(
         self,
         ctx: &SessionContext,
@@ -262,6 +268,7 @@ impl Prepared {
         let Self {
             inserts,
             key,
+            policy,
             work,
             input,
             output: _,
@@ -273,7 +280,7 @@ impl Prepared {
             return Ok((0, None));
         }
         let bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-        if bytes > inserts.max_size() {
+        if bytes > policy.buffer_bytes {
             inserts
                 .buffer
                 .check_direct_insert(&key)
@@ -285,7 +292,10 @@ impl Prepared {
         if let Some(execution) = execution.upgrade() {
             execution.release_admission();
         }
-        let committed = inserts.buffer.insert(&key, batches, rows).await;
+        let committed = inserts
+            .buffer
+            .insert_with_policy(&key, policy, batches, rows)
+            .await;
         if let Ok(catalogs) = ctx.extension::<CatalogManager>() {
             let _ = catalogs.table_written(&key.name);
         }
@@ -507,28 +517,55 @@ impl Reserve for PoolReserve {
 /// Insert pressure from the file counts of each table, read again before each commit to it.
 struct FilePressure {
     sessions: Arc<Mutex<Option<Started>>>,
-    /// The pressure of each table as last read.
-    known: moka::sync::Cache<Uuid, InsertPressure>,
+    known: moka::sync::Cache<TableKey, Arc<PressureEntry>>,
+}
+
+/// A refusal can be followed by hundreds of concurrent retries. Share a catalog read
+/// across overlapping checks, while still checking again after an external compaction.
+/// Keep the previous result readable during the refresh, including a previous Reject.
+#[derive(Default)]
+struct PressureEntry {
+    known: Mutex<Option<InsertPressure>>,
+    refreshed: tokio::sync::Mutex<Option<Instant>>,
+}
+
+impl PressureEntry {
+    fn current(&self) -> Option<InsertPressure> {
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn refresh(&self, read: impl Future<Output = Option<InsertPressure>>) -> InsertPressure {
+        let started = Instant::now();
+        let mut refreshed = self.refreshed.lock().await;
+        if refreshed.is_some_and(|at| at >= started) {
+            return self.current().unwrap_or(InsertPressure::None);
+        }
+        let pressure = read.await;
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = pressure;
+        *refreshed = Some(Instant::now());
+        pressure.unwrap_or(InsertPressure::None)
+    }
 }
 
 #[async_trait]
 impl Pressure for FilePressure {
     fn current(&self, table: &TableKey) -> Option<InsertPressure> {
-        self.known.get(&table.uuid)
+        self.known.get(table)?.current()
     }
 
     async fn refresh(&self, table: &TableKey) -> InsertPressure {
-        match self.read(table).await {
-            Ok(pressure) => {
-                self.known.insert(table.uuid, pressure);
-                pressure
-            }
-            Err(e) => {
-                log::debug!("the file counts of {table} could not be read: {e}");
-                self.known.invalidate(&table.uuid);
-                InsertPressure::None
-            }
-        }
+        let entry = self.known.get_with_by_ref(table, Arc::default);
+        entry
+            .refresh(async {
+                match self.read(table).await {
+                    Ok(pressure) => Some(pressure),
+                    Err(e) => {
+                        log::debug!("the file counts of {table} could not be read: {e}");
+                        None
+                    }
+                }
+            })
+            .await
     }
 }
 
@@ -557,12 +594,12 @@ impl FilePressure {
             return Ok(InsertPressure::None);
         };
         let ctx = sessions.session().await?;
-        let Some(counts) = file_counts.refresh(&ctx, &table.name).await? else {
+        let Some(counts) = file_counts
+            .refresh_for_inserts(&ctx, &table.name, table.uuid)
+            .await?
+        else {
             return Ok(InsertPressure::None);
         };
-        if !counts.maintained {
-            return Ok(InsertPressure::None);
-        }
         Ok(insert_pressure(
             &counts,
             &Policy::for_table(&counts.properties),
@@ -573,8 +610,48 @@ impl FilePressure {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array};
+    use uuid::Uuid;
 
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_retries_share_a_read_and_a_cancelled_check_can_be_retried() {
+        use futures::FutureExt;
+
+        let entry = PressureEntry::default();
+        let reject = InsertPressure::Reject {
+            retry_after: Duration::from_secs(1),
+        };
+        let (resume, pause) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(entry.refresh(async {
+            let _ = pause.await;
+            Some(reject)
+        }));
+        assert!((&mut first).now_or_never().is_none());
+        let mut others: Vec<_> = (0..100)
+            .map(|_| Box::pin(entry.refresh(async { None })))
+            .collect();
+        for other in &mut others {
+            assert!(other.now_or_never().is_none());
+        }
+        let _ = resume.send(());
+        assert_eq!(first.await, reject);
+        for other in others {
+            assert_eq!(other.await, reject);
+        }
+        assert!(
+            entry
+                .refresh(std::future::pending())
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(entry.current(), Some(reject));
+        assert_eq!(
+            entry.refresh(async { Some(InsertPressure::None) }).await,
+            InsertPressure::None
+        );
+        assert_eq!(entry.current(), Some(InsertPressure::None));
+    }
 
     #[test]
     fn dropped_pressured_tables_do_not_accumulate() {
@@ -590,10 +667,11 @@ mod tests {
             .collect();
         for key in &keys {
             pressure.known.insert(
-                key.uuid,
-                InsertPressure::Reject {
-                    retry_after: std::time::Duration::from_secs(1),
-                },
+                key.clone(),
+                Arc::new(PressureEntry {
+                    known: Mutex::new(Some(InsertPressure::None)),
+                    ..Default::default()
+                }),
             );
         }
         pressure.known.run_pending_tasks();

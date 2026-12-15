@@ -39,7 +39,7 @@ wait for a planning slot.
    function's error) fails that statement alone.
 2. The statement gives back its place among the [admitted requests](capacity.md) and its rows wait
    in the server's memory.
-3. The first rows into a table commit at once. After that the server commits a table at most once
+3. By default the first rows into a table commit at once. After that the server commits a table at most once
    every `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB) of rows wait.
    This spacing also applies to a single client that sends its next insert as soon as the last one
    is acknowledged. Set `lakeserve.async_insert = false` for a client that wants to commit each
@@ -51,8 +51,75 @@ wait for a planning slot.
    with the commit's error when it failed. A session reads its inserted rows as soon as it is
    answered.
 
-Rows of a single statement that take more memory than the whole buffer (`insert.buffer_size`)
-are not buffered: they commit on their own, in the statement's session.
+A statement larger than the entire server or table buffer commits on its own in the
+statement's session under ordinary admission and the same check for file backlog.
+
+## Batching by table
+
+For a table with many clients, choose how long to collect rows, how much to collect, or both.
+For example, the following table waits up to two seconds for more rows, with an earlier commit
+when 16 MiB or 200 statements have arrived. Its buffered rows use at most 48 MiB per coordinator.
+
+```sql
+CREATE TABLE events (ts TIMESTAMP, service STRING, body STRING) USING iceberg
+PARTITIONED BY (days(ts))
+TBLPROPERTIES (
+  'lakeserve.ingest.batch-wait-ms' = '2000',
+  'lakeserve.ingest.batch-bytes' = '16777216',
+  'lakeserve.ingest.batch-statements' = '200',
+  'lakeserve.ingest.buffer-bytes' = '50331648'
+);
+```
+
+| Iceberg table property | When unset | Meaning |
+|---|---|---|
+| `lakeserve.ingest.batch-wait-ms` | Server spacing | Wait from the oldest waiting statement, including the first after idle. Zero allows an immediate commit. |
+| `lakeserve.ingest.batch-bytes` | `insert.commit_size` | Commit early at this many bytes of fitted Arrow rows. |
+| `lakeserve.ingest.batch-statements` | No count trigger | Commit early at this many statements, including HTTP requests. |
+| `lakeserve.ingest.buffer-bytes` | `insert.buffer_size` | Limit this table's buffered Arrow bytes, including checks and commits in progress. The server limit still applies across all tables. This reserves no space in advance. |
+
+Values are decimal integers. Only the wait may be zero. An invalid value fails a buffered
+insert before it enters the queue. The server reads these properties when it resolves the
+table for an insert. Changes made with `ALTER TABLE ... SET TBLPROPERTIES` apply as soon as
+the new properties are seen. A change to the effective policy, qualified name or schema
+starts a separate group and lets the older group drain first. A batch already waiting
+keeps its policy.
+
+The byte and statement counts trigger a commit as soon as one can start. A burst that arrives
+during a commit can exceed either trigger. The server keeps each statement whole. A smaller
+table buffer lowers the byte trigger to fit. Bytes here measure memory. Compression,
+partitioning and writer parallelism determine the sizes and number of Parquet files.
+
+Only one buffered append per table runs at a time on a coordinator. With a table wait, time
+spent behind another append counts towards the wait. New arrivals do not restart it.
+Admission, compaction pressure and the write itself can add time. A client waiting for each
+response before sending its next small insert cannot batch with itself. Use concurrent
+requests or send many rows together. For sparse writes where the first response matters,
+leave the wait unset. These properties apply to servers, including `lakeserve start`.
+The single-session `lakeserve local` script buffer keeps its own timing and acknowledgement
+rules.
+
+To size a window, start with the rate at one coordinator. At 200 requests per second, a
+250 ms wait can collect about 50 requests. That requires at least 50 concurrent requests
+if each client waits for its response. Leave enough space above the byte trigger for the
+largest expected statement and a group still committing. Leave time in the client deadline
+for admission and publication. Watch the [insert counters](monitoring.md#inserts) while
+adjusting the window.
+
+### Where a cluster buffers
+
+The coordinator that accepts the request already has the rows after validating them. It
+collects them by table UUID across protocols. It runs the grouped append through the same
+job runner as other writes. In-memory writes stay on that coordinator under the cluster's
+[small write rule](cluster.md). Worker churn cannot strand part of a waiting group. Queries
+and file-based writes still use the ordinary placement rules.
+
+Each coordinator has its own memory limit, queue and commit schedule. With multiple
+coordinators, routing a table's small inserts to one of them can reduce snapshots and
+small files. Correctness does not depend on affinity. Other coordinators and direct appends
+can commit concurrently. There is no global order across clients or automatic replay on
+failover. For a workload check on one node or two workers, see the
+[buffered insert benchmark](../bench/writes/buffered.py).
 
 ## When an insert is refused
 
@@ -62,16 +129,22 @@ after the delay it is given:
 | Cause | Spark Connect | PostgreSQL | HTTP |
 |---|---|---|---|
 | The rows waiting over all tables would exceed `insert.buffer_size` (256 MiB) | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
+| This table's buffered rows would exceed `lakeserve.ingest.buffer-bytes` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | The table is [maintained](maintenance.md) and a partition's mergeable file count reaches `lakeserve.maintenance.reject-inserts-files` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | The server is stopping | `UNAVAILABLE` | `53300` | `503` |
 
 Before a maintained table reaches that point, from `lakeserve.maintenance.slow-inserts-files`
 small files in a partition, its commits are spaced further apart, by up to
-`lakeserve.maintenance.slow-inserts-max-delay-ms`, so that more rows go into each file. Tables
-without `lakeserve.maintenance.enabled = true` are never pushed back on; `lakeserve start` sets it
-on the tables it creates. The counts come from the table's metadata, which the server reads
-before each commit to the table, and are the same counts that
-[background maintenance](maintenance.md) plans from.
+`lakeserve.maintenance.slow-inserts-max-delay-ms`, so that more rows go into each file. With
+a table wait this extra spacing still applies when a size or count trigger fires. Only tables
+that set `lakeserve.maintenance.enabled = true` incur file pressure. `lakeserve start` sets it
+on tables it creates. On a cluster, enable [maintenance](maintenance.md) or arrange for
+compaction elsewhere before relying on these thresholds.
+
+Pressure uses the same manifest counts as maintenance. It is advisory. A cold or failed
+lookup permits an insert while the server refreshes its counts in the background. The
+server rechecks a known backlog, sharing a read across overlapping checks. Groups already
+accepted can still commit. Memory limits apply independently of maintenance.
 
 ## Failures and restarts
 
@@ -84,13 +157,12 @@ the statement may already have committed, or may still commit. Retrying can dupl
 - **A table dropped or replaced** while rows wait for it fails those statements as if the table
   did not exist (`TABLE_OR_VIEW_NOT_FOUND`, PostgreSQL `42P01`, HTTP `404`): rows are committed
   only to the table, by its UUID, that the statement saw.
-- **A server that stops** (SIGINT or SIGTERM) first stops taking inserts, then commits every row
-  it holds and answers those statements before it exits.
+- **A server that stops** (SIGINT or SIGTERM) stops taking inserts and flushes waiting groups
+  without waiting for their timers. Commits still need an admission slot and can fail. The
+  server gives requests up to `spark.shutdown_grace_secs` to finish. A lost response leaves
+  the outcome uncertain.
 - **A server that crashes** loses uncommitted rows. A statement whose snapshot was published
   remains in the table, whether or not the client received its answer.
-
-Several servers can insert into one table: each buffers its own clients' rows, and their commits
-retry against each other as any concurrent appends do.
 
 ## `POST /v1/ingest`
 
@@ -145,7 +217,5 @@ password checks.
 | `insert.buffer_size` | `256 MiB` | Most bytes of rows the server holds over all tables, counted against its memory. |
 | `lakeserve.async_insert` (session) | `true` | Whether the session's inserts are buffered. |
 
-The [metrics endpoint](monitoring.md#inserts) reports `lakeserve_insert_statements_total`,
-`lakeserve_insert_rows_total`, `lakeserve_insert_commits_total{outcome}`,
-`lakeserve_insert_refused_total`, `lakeserve_insert_buffered_bytes` and
-`lakeserve_insert_tables`.
+Use the [insert metrics](monitoring.md#inserts) to distinguish time waiting for a batch
+from time spent committing it, and refusals due to a table's limits from server pressure.

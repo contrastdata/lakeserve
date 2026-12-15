@@ -20,10 +20,12 @@ use crate::lake_source::IcebergWriteNode;
 
 /// An append that a server may buffer.
 #[derive(Debug, Clone)]
-pub struct BufferableAppend {
+pub struct BufferableAppend<'a> {
     /// The table, as the statement named it.
     pub table: Vec<String>,
     pub version: (Uuid, i32),
+    /// Properties of this table as resolved for the write, excluding client write options.
+    pub properties: &'a [(String, String)],
     /// The statement's rows, cast and fitted to the table.
     pub input: Arc<LogicalPlan>,
     /// What the statement answers.
@@ -31,7 +33,7 @@ pub struct BufferableAppend {
 }
 
 /// The append that `plan` makes, if a server may buffer it.
-pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
+pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend<'_>> {
     let node = iceberg_write(plan)?;
     let options = node.options();
     let lakehouse_table = options.lakehouse_table.as_ref()?;
@@ -60,6 +62,14 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
     (eligible && rows_come_with_the_statement(&input)).then(|| BufferableAppend {
         table: lakehouse_table.catalog_table().to_vec(),
         version,
+        properties: options
+            .options
+            .iter()
+            .find_map(|layer| match layer {
+                OptionLayer::TablePropertyList { items } => Some(items.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default(),
         input,
         output: options.output,
     })

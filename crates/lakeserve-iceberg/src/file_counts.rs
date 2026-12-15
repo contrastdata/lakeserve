@@ -85,6 +85,22 @@ impl FileCounts {
             .await
     }
 
+    /// Pressure needs no manifests for an unmanaged table. Check ownership on the same
+    /// metadata used to count files, including when a name has since been reused.
+    pub async fn refresh_for_inserts(
+        &self,
+        ctx: &SessionContext,
+        table: &[String],
+        uuid: Uuid,
+    ) -> Result<Option<Arc<TableFileCounts>>> {
+        self.refresh_with(table, || async {
+            Ok(load_iceberg_table(ctx, table).await?.filter(|head| {
+                table_uuid(head) == uuid && is_maintained(&head.metadata().properties)
+            }))
+        })
+        .await
+    }
+
     async fn refresh_with<F: Future<Output = Result<Option<Table>>>>(
         &self,
         table: &[String],

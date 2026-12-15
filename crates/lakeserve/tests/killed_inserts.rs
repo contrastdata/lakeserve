@@ -7,10 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 /// How long a server may take to start answering.
@@ -24,7 +26,7 @@ fn free_address() -> SocketAddr {
         .unwrap()
 }
 
-/// A running `lakeserve start` over the data directory.
+/// A running coordinator with PostgreSQL and HTTP endpoints.
 struct Server {
     child: Child,
     pg: SocketAddr,
@@ -33,16 +35,19 @@ struct Server {
 
 impl Server {
     async fn start(data: &Path, log: &Path) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lakeserve"));
+        command.arg("start").arg("--data-dir").arg(data);
+        Self::spawn(command, log).await
+    }
+
+    async fn spawn(mut command: Command, log: &Path) -> Self {
         let (spark, pg, http) = (free_address(), free_address(), free_address());
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(log)
             .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_lakeserve"))
-            .arg("start")
-            .arg("--data-dir")
-            .arg(data)
+        let child = command
             .arg("--address")
             .arg(spark.to_string())
             .arg("--http-address")
@@ -78,6 +83,16 @@ impl Server {
     }
 }
 
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Reap the child even if the test panics while waiting for it.
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 async fn try_connect(address: SocketAddr) -> Result<Client, tokio_postgres::Error> {
     let (client, connection) = tokio_postgres::connect(
         &format!(
@@ -109,7 +124,7 @@ fn rows_of(statement: i64, rows: i64, client: &str) -> Vec<(i64, i64, String)> {
 }
 
 /// Inserts over PostgreSQL until the server goes away, from statement number `first` on.
-async fn pg_client(address: SocketAddr, first: i64) -> Vec<Sent> {
+async fn pg_client(address: SocketAddr, first: i64, answered: Arc<Semaphore>) -> Vec<Sent> {
     let mut sent = Vec::new();
     let Ok(client) = try_connect(address).await else {
         return sent;
@@ -130,6 +145,9 @@ async fn pg_client(address: SocketAddr, first: i64) -> Vec<Sent> {
             rows,
             answered: result.is_ok(),
         });
+        if result.is_ok() {
+            answered.add_permits(1);
+        }
         if let Err(e) = result
             && (e.is_closed() || e.code().is_none())
         {
@@ -140,7 +158,7 @@ async fn pg_client(address: SocketAddr, first: i64) -> Vec<Sent> {
 }
 
 /// Inserts over `POST /v1/ingest` until the server goes away, from statement number `first` on.
-async fn http_client(address: SocketAddr, first: i64) -> Vec<Sent> {
+async fn http_client(address: SocketAddr, first: i64, answered: Arc<Semaphore>) -> Vec<Sent> {
     let mut sent = Vec::new();
     for n in 0.. {
         let statement = first + n;
@@ -155,6 +173,9 @@ async fn http_client(address: SocketAddr, first: i64) -> Vec<Sent> {
             rows,
             answered: status == Some(200),
         });
+        if status == Some(200) {
+            answered.add_permits(1);
+        }
         if status.is_none() {
             return sent;
         }
@@ -218,11 +239,36 @@ async fn a_killed_server_loses_no_answered_insert_and_commits_none_in_part() {
         let running = server
             .take()
             .unwrap_or_else(|| panic!("no server for round {round}"));
+        // Crash the server with both scheduling policies, including after reloading the
+        // per-table settings on restart.
+        if round == 2 {
+            try_connect(running.pg)
+                .await
+                .unwrap()
+                .batch_execute(
+                    "ALTER TABLE t SET TBLPROPERTIES (\
+                    'lakeserve.ingest.batch-wait-ms'='150', \
+                    'lakeserve.ingest.batch-statements'='6')",
+                )
+                .await
+                .unwrap();
+        }
         let first = |client: i64| (round as i64 * 10 + client) * 1_000_000;
-        let clients = (0..4)
-            .map(|c| tokio::spawn(pg_client(running.pg, first(c))))
-            .chain((4..6).map(|c| tokio::spawn(http_client(running.http, first(c)))))
-            .collect::<Vec<_>>();
+        let answered = Arc::new(Semaphore::new(0));
+        let clients =
+            (0..4)
+                .map(|c| tokio::spawn(pg_client(running.pg, first(c), Arc::clone(&answered))))
+                .chain((4..6).map(|c| {
+                    tokio::spawn(http_client(running.http, first(c), Arc::clone(&answered)))
+                }))
+                .collect::<Vec<_>>();
+        // Exercise multiple commits even on a busy test host. Keep the staggered
+        // kill points so that the server can die at different stages of a write.
+        tokio::time::timeout(Duration::from_secs(60), answered.acquire_many(13))
+            .await
+            .expect("too few successful inserts before the kill")
+            .unwrap()
+            .forget();
         tokio::time::sleep(Duration::from_millis(kill_after)).await;
         running.kill();
         for client in clients {
@@ -293,4 +339,96 @@ async fn a_killed_server_loses_no_answered_insert_and_commits_none_in_part() {
         Some(format!("{total},{}", in_table.len()).as_str()),
         "{csv}"
     );
+}
+
+/// Exercise the real signal handler. Closing request admission used to also reject
+/// the final commit even though the server was still within its grace period.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_flushes_a_waiting_group_and_answers_its_clients() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    std::fs::create_dir_all(warehouse.join("default")).unwrap();
+    let config = dir.path().join("config.toml");
+    let settings = format!(
+        "[catalog]\ndefault_catalog = 'local'\n\
+         list = [{{name='local', type='iceberg_local', warehouse='file://{}'}}]\n",
+        warehouse.display()
+    );
+    std::fs::write(&config, settings).unwrap();
+    let metrics = free_address();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lakeserve"));
+    command
+        .arg("--config")
+        .arg(config)
+        .arg("coordinator")
+        .arg("--metrics-address")
+        .arg(metrics.to_string());
+    let mut server = Server::spawn(command, &dir.path().join("server.log")).await;
+    let client = try_connect(server.pg).await.unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE t (stmt BIGINT, row BIGINT, src STRING) USING iceberg \
+             TBLPROPERTIES ('lakeserve.ingest.batch-wait-ms'='120000')",
+        )
+        .await
+        .unwrap();
+    let http = server.http;
+    let inserts = [1, 2].map(|stmt| {
+        tokio::spawn(async move {
+            let body = format!(r#"{{"stmt":{stmt},"row":1,"src":"http"}}"#);
+            ingest(http, &body).await
+        })
+    });
+    // Wait for the buffer to accept these rows. A fixed sleep can race startup.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            assert!(
+                inserts.iter().all(|i| !i.is_finished()),
+                "the request did not wait for the flush"
+            );
+            let mut stream = TcpStream::connect(metrics).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET /metrics HTTP/1.1\r\nhost: {metrics}\r\nconnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            if response
+                .lines()
+                .any(|line| line == "lakeserve_insert_statements_total 2")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the insert was never buffered");
+    kill_process(Pid::from_child(&server.child), Signal::TERM).unwrap();
+    for insert in inserts {
+        let answer = tokio::time::timeout(Duration::from_secs(30), insert)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, Some(200));
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the server did not exit");
 }
