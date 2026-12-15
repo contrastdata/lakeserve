@@ -14,6 +14,10 @@ forks=()
 step format
 cargo +nightly fmt --all --check
 
+if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]; then
+  bash ci/isolated.sh
+fi
+
 step lint
 cargo clippy ${forks[@]+"${forks[@]}"} --workspace --all-targets -- -D warnings
 
