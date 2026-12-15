@@ -87,7 +87,10 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   the coordinator for more, while its streams still read.
 - The coordinator gives the worker its own tail first. Otherwise it gives a piece of another
   worker's tail if the asker would finish it before that worker would, by more than the work
-  the move adds (weighed as below). Only once the asker has nothing queued
+  the move adds (weighed as below). As with queued work, the coordinator waits for that worker's
+  first measured rate. A scan that skips most rows can finish well before the initial rate
+  predicts. If the worker goes silent for 500 ms, the coordinator can use its last estimate.
+  Only once the asker has nothing queued
   does it ask the worker expected to end last to give up unstarted pieces. That worker decides,
   with its queue and what its streams read: pieces move only if the asker, reached a round trip
   later and reading them locally, from the owner's cache or from the store, ends sooner
@@ -190,6 +193,18 @@ subtree that every worker of a stage runs whole must be repeatable.
 `lakeserve-distributed/src/prepare.rs` lists, in order, the steps a piece of a plan goes through
 before it runs (scans in parts, spilling joins, ...). For each step and `Role` it records whether
 the step applies, and why not when it does not. Add a new step there, not to one role's code path.
+
+The coordinator identifies repeated subplans before encoding so each shared producer still
+runs once. Encoding leaves shared producers alone and runs after placement so a dictionary
+belongs to one process and one attempt. The column walk in
+`lakeserve-execution/src/optimizer/columns.rs` also drives late materialization. It tracks aliases
+and marks columns whose values an operator reads. Unknown operators end the walk.
+A hash join can carry integer IDs for build labels used only as grouping keys. The build
+must be small relative to the probe input and, when known, the estimated join output. Each stage
+restores strings before its groups leave the process. A whole plan can also keep IDs through
+the local exchange and final grouping when no parent needs the original hash partitioning.
+The history of scan and join row counts follows the original column identities through both
+endpoints. `EXPLAIN ANALYZE` shows the endpoints and the affected columns.
 
 ## Query policy
 

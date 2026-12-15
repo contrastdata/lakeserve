@@ -19,6 +19,8 @@ otherwise return its kept rows, and the time would say nothing of how it runs.
 import argparse, contextlib, hashlib, http.client, json, os, pathlib, re, socket, subprocess, sys
 import tempfile, time
 
+from diagnose import metrics, changes, explain, decisions, position
+
 HERE = pathlib.Path(__file__).resolve().parent
 SECRET = 'c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA==\n'
 FLOAT = re.compile(r'-?\d+\.\d+(?:[eE][-+]?\d+)?')
@@ -242,6 +244,12 @@ def main():
     for step in config['plans'][a.plan]:
         suite = step['suite']
         queries, database = queries_of(suite, bench, a.tpcds_queries)
+        # Restricted follow-up, kept separate from the eight-cell comparison.
+        focus = {'tpcds': {'q29', 'q37', 'q38', 'q89', 'q91'},
+                 'clickbench': {'q5', 'q21', 'q28', 'q33', 'q34'}}
+        if suite in focus:
+            queries = [(q, sql) for q, sql in queries if q in focus[suite]]
+            assert len(queries) == len(focus[suite])
         server_config = out / f'{suite}.toml'
         server_config.write_text(config_text(a.warehouse, database))
         for mode in step['modes']:
@@ -255,9 +263,13 @@ def main():
                     began = time.monotonic()
                     try:
                         with start(binary, mode, server_config, out / 'logs', tag,
-                                   config['memory_mib'], env, out / 'scratch') as server:
+                                   config['memory_mib'], {**env, 'TRIAL_POLICY':label.split('_')[0]}, out / 'scratch') as server:
                             for p in range(step['passes']):
                                 for name, sql in queries:
+                                    observe = mode == 'cluster'
+                                    if observe:
+                                        before = metrics(server)
+                                        offset = position(out,tag)
                                     c0, host0, t = server.cpu(), busy_seconds(), time.monotonic()
                                     ok, text, count = server.query(sql, a.timeout)
                                     wall = time.monotonic() - t
@@ -268,11 +280,17 @@ def main():
                                            error=None if ok else text,
                                            # CPU that other processes spent meanwhile.
                                            foreign_cpu=round(busy_seconds() - host0 - sum(cpu), 3),
+                                           metrics=changes(server, before) if observe else None,
+                                           decisions=decisions(out,tag,offset),
                                            **{'pass': p})
                                     if not ok and not server.alive():
                                         raise RuntimeError(f'server died on {name}')
                             record(arm=label, mode=mode, suite=suite, round=rnd, query='__peak__',
                                    peak_mib=server.peak_mib())
+                            if rnd < 2:
+                                for name, sql in queries:
+                                    plan = explain(server, sql)
+                                    (out / f'{tag}-{name}.plan').write_text(json.dumps(plan))
                         print(tag, 'done', round(time.monotonic() - began, 1), 's', flush=True)
                     except RuntimeError as e:
                         print(tag, 'FAILED', e, flush=True)
