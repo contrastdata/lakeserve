@@ -174,7 +174,7 @@ fn coerce_string_temporal_values(
                     .zip(data_types)
                     .map(|(arg, data_type)| {
                         if is_temporal_type(&data_type) {
-                            ScalarUDF::from(SparkToUtf8::new()).call(vec![arg])
+                            SparkToUtf8::udf(None).call(vec![arg])
                         } else {
                             arg
                         }
