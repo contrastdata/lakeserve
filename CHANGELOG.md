@@ -229,6 +229,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A Parquet scan under `ORDER BY ... LIMIT` can now fetch columns after the limit even
+  when the scan also computes a value, such as a cast in a view. The scan still evaluates
+  the expression and reads all its inputs. When the selected rows come from one file,
+  readers can fetch different row groups in parallel.
+
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.
