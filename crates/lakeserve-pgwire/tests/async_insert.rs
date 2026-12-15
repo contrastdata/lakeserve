@@ -1206,6 +1206,25 @@ fn a_stopped_buffer_does_not_fall_back_to_a_direct_insert() {
 }
 
 #[test]
+fn immediate_shutdown_releases_the_insert_buffer_even_if_already_drained() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_secs(60), 4 << 20);
+    run(&config, || async {
+        // With no clients to wait for, endpoint shutdown can finish before a
+        // spawned drain gets a turn. The server helper checks the last strong
+        // reference synchronously on return, without polling for cleanup.
+        for drained in [false, true].into_iter().cycle().take(8) {
+            with_server_counting(Arc::clone(&config), move |_, _, inserts| async move {
+                if drained {
+                    inserts.close().await;
+                }
+            })
+            .await;
+        }
+    });
+}
+
+#[test]
 fn stopping_commits_what_is_buffered() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_secs(60), 256 << 20);
