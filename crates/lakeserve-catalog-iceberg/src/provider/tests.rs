@@ -2052,7 +2052,11 @@ fn commit_options_omit_statistics_history_but_describe_keeps_it() {
         "statistics-path": "s3://bucket/table/metadata/partitions-2.parquet",
         "file-size-in-bytes": 100,
     }]);
-    metadata["properties"] = serde_json::json!({"lakeserve.ingest.batch-statements": "16"});
+    metadata["properties"] = serde_json::json!({
+        "lakeserve.ingest.batch-statements": "16",
+        "metadata.statistics": "shadow",
+        "metadata.partition-statistics": "shadow"
+    });
     let location = "s3://bucket/table/metadata/v2.metadata.json";
     let result: crate::r#gen::LoadTableResult = serde_json::from_value(serde_json::json!({
         "metadata-location": location,

@@ -111,6 +111,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `(a, 1, NULL)` and `(a, NULL, 1)` do.
 - Shared Arrow allocations count once per buffered statement. Large Arrow IPC requests
   could hit the insert memory limit even when the retained rows fit in the buffer.
+- A full insert group now observes the maintenance delay even when the table has no
+  explicit batch timer. If a table writer exits unexpectedly, its active group reports
+  an unknown commit state and waiting groups are refused instead of hanging.
+- Local Iceberg publication checks the other encodings of the new metadata version
+  directly. It used to list the entire metadata directory after every write. Concurrent
+  writers can share a catalog validation that starts after they arrive.
 - Buffered inserts that exhaust the Iceberg metadata retries now report a serialization
   failure (PostgreSQL `40001`, HTTP `503` with `Retry-After`) when publication definitely
   failed. An unknown outcome still requires checking the table before retrying.

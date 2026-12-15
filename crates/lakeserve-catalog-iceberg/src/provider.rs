@@ -1000,17 +1000,23 @@ impl IcebergRestCatalogProvider {
         }
         // Statistics are display properties. Writes read them from the versioned
         // metadata and must not carry every historical file through the plan.
-        if !for_commit && let Some(v) = statistics {
-            properties.insert(
-                "metadata.statistics".to_string(),
-                serde_json::to_string(&v).unwrap_or_default(),
-            );
-        }
-        if !for_commit && let Some(v) = partition_statistics {
-            properties.insert(
-                "metadata.partition-statistics".to_string(),
-                serde_json::to_string(&v).unwrap_or_default(),
-            );
+        if for_commit {
+            // A table can also have a stored property with one of these names.
+            properties.remove("metadata.statistics");
+            properties.remove("metadata.partition-statistics");
+        } else {
+            if let Some(v) = statistics {
+                properties.insert(
+                    "metadata.statistics".to_string(),
+                    serde_json::to_string(&v).unwrap_or_default(),
+                );
+            }
+            if let Some(v) = partition_statistics {
+                properties.insert(
+                    "metadata.partition-statistics".to_string(),
+                    serde_json::to_string(&v).unwrap_or_default(),
+                );
+            }
         }
 
         let properties: Vec<_> = properties.into_iter().collect();
