@@ -111,6 +111,30 @@ impl<A: Append> Group<A> {
         self.bytes >= self.policy.write_threshold()
             || self.statements.len() >= self.policy.statements
     }
+    /// Only a full writer group can start a separate publication window.
+    /// Explicit publication triggers win even when a writer is ready.
+    fn publication_deadline(
+        &self,
+        cadence: &Cadence,
+        last_commit: Option<Instant>,
+        interval: Duration,
+    ) -> Option<Instant> {
+        if self.bytes < self.policy.write_threshold()
+            || self.statements.len() >= self.policy.statements
+        {
+            return None;
+        }
+        match self.policy.write_bytes {
+            Some(0) => None,
+            Some(_) if self.bytes >= self.policy.bytes => None,
+            Some(_) => Some(self.first + self.policy.wait.unwrap_or(interval)),
+            // Independent producers can feed another job before we acknowledge this one.
+            None if last_commit.is_some_and(|end| self.first <= end) => {
+                Some(cadence.deadline(self.first))
+            }
+            None => None,
+        }
+    }
 }
 
 impl<A: Append> Table<A> {
@@ -625,25 +649,10 @@ impl<A: Append> Inner<A> {
                     Ordering::Relaxed,
                 );
                 task.committing = true;
-                let window = if boundary
-                    || !extra.is_zero()
-                    || self.closing.is_cancelled()
-                    || group.bytes < policy.write_threshold()
-                    || group.statements.len() >= policy.statements
-                {
+                let window = if boundary || !extra.is_zero() || self.closing.is_cancelled() {
                     None
                 } else {
-                    match policy.write_bytes {
-                        Some(0) => None,
-                        Some(_) if group.bytes >= policy.bytes => None,
-                        Some(_) => Some(first + policy.wait.unwrap_or(self.options.interval)),
-                        // Evidence of independent producers: rows arrived before
-                        // the previous snapshot could have been acknowledged.
-                        None if last_commit.is_some_and(|end| first <= end) => {
-                            Some(cadence.deadline(first))
-                        }
-                        None => None,
-                    }
+                    group.publication_deadline(&cadence, last_commit, self.options.interval)
                 };
                 self.commit(&table, group, window.filter(|deadline| *deadline > started))
                     .await;
@@ -752,7 +761,6 @@ impl<A: Append> Inner<A> {
         let mut start = 0;
         let mut jobs = 0;
         let mut last = false;
-        let automatic = policy.write_bytes.is_none();
         let files = loop {
             let now = Instant::now();
             let stage = self
@@ -775,20 +783,14 @@ impl<A: Append> Inner<A> {
                 Ordering::Relaxed,
             );
             prior_count = stage.count;
-            // Replace the reservation for the input with the cost of the
-            // writer actions and the replies we must still deliver.
-            let mut remaining = stage.bytes.saturating_sub(prior_bytes);
-            for stmt in &mut statements[start..] {
-                let keep = stmt
-                    .reservation
-                    .bytes
-                    .min(remaining.saturating_add(size_of::<Statement<A>>()));
-                remaining =
-                    remaining.saturating_sub(keep.saturating_sub(size_of::<Statement<A>>()));
-                stmt.reservation.shrink_to(keep);
-            }
+            let reserved = retain_output(
+                &mut statements[start..],
+                stage.bytes.saturating_sub(prior_bytes),
+                policy.buffer_bytes,
+            );
             prior_bytes = stage.bytes;
             if last
+                || !reserved
                 || jobs >= MAX_JOBS
                 || stage.count >= MAX_FILES
                 || statements.len() >= MAX_STATEMENTS
@@ -797,50 +799,13 @@ impl<A: Append> Inner<A> {
             {
                 break stage.files;
             }
-            if remaining != 0
-                && !statements[start]
-                    .reservation
-                    .grow_by(remaining, policy.buffer_bytes)
-            {
-                break stage.files;
-            }
-            let next = loop {
-                let now = Instant::now();
-                let expired = now >= until || self.closing.is_cancelled();
-                {
-                    let mut pending = lock(&table.pending);
-                    let boundary = pending.len() > 1;
-                    if let Some(front) = pending.front() {
-                        if &front.key != key || front.policy != policy {
-                            break None;
-                        }
-                        last = expired
-                            || boundary
-                            || statements.len().saturating_add(front.statements.len())
-                                >= policy.statements
-                            || (!automatic && bytes.saturating_add(front.bytes) >= policy.bytes);
-                        // Under automatic batching, preserve an undersized tail for
-                        // the next snapshot instead of making an extra small file.
-                        if automatic && expired {
-                            break None;
-                        }
-                        if front.full() || last {
-                            break pending.pop_front();
-                        }
-                    } else if automatic || expired {
-                        // A producer waiting for its reply cannot feed this batch.
-                        break None;
-                    }
-                }
-                tokio::select! {
-                    () = table.arrived.notified() => {}
-                    () = sleep_until(until) => {}
-                    () = self.closing.cancelled() => {}
-                }
-            };
-            let Some(mut next) = next else {
+            let Some((mut next, publish)) = self
+                .next_writer(table, key, policy, until, bytes, statements.len())
+                .await
+            else {
                 break stage.files;
             };
+            last = publish;
             start = statements.len();
             bytes = bytes.saturating_add(next.bytes);
             statements.append(&mut next.statements);
@@ -858,12 +823,72 @@ impl<A: Append> Inner<A> {
         }
         result
     }
+    /// The boolean says whether this is the final writer. A different key or
+    /// policy always stays at the head of the queue for the next publication.
+    async fn next_writer(
+        &self,
+        table: &Table<A>,
+        key: &TableKey,
+        policy: BatchPolicy,
+        until: Instant,
+        bytes: usize,
+        statements: usize,
+    ) -> Option<(Group<A>, bool)> {
+        let automatic = policy.write_bytes.is_none();
+        loop {
+            let expired = Instant::now() >= until || self.closing.is_cancelled();
+            {
+                let mut pending = lock(&table.pending);
+                if let Some(front) = pending.front() {
+                    if &front.key != key || front.policy != policy {
+                        return None;
+                    }
+                    // The automatic policy only combines full writers. Keep
+                    // the tail for the next snapshot if it didn't fill in time.
+                    if automatic && expired {
+                        return None;
+                    }
+                    let publish = expired
+                        || pending.len() > 1
+                        || statements.saturating_add(front.statements.len()) >= policy.statements
+                        || (!automatic && bytes.saturating_add(front.bytes) >= policy.bytes);
+                    if front.full() || publish {
+                        return pending.pop_front().map(|group| (group, publish));
+                    }
+                } else if automatic || expired {
+                    return None;
+                }
+            }
+            tokio::select! {
+                () = table.arrived.notified() => {}
+                () = sleep_until(until) => {}
+                () = self.closing.cancelled() => {}
+            }
+        }
+    }
+}
+
+/// Trade input reservations for the descriptors added by this job and
+/// outstanding replies. Never wait for input if the extra charge was refused.
+fn retain_output<A: Append>(statements: &mut [Statement<A>], bytes: usize, limit: usize) -> bool {
+    let mut needed = bytes.saturating_add(std::mem::size_of_val(statements));
+    for statement in &mut *statements {
+        let keep = needed.min(statement.reservation.bytes);
+        needed -= keep;
+        statement.reservation.shrink_to(keep);
+    }
+    needed == 0 || statements[0].reservation.grow_by(needed, limit)
 }
 
 fn take_rows<A: Append>(statements: &mut [Statement<A>]) -> Vec<RecordBatch> {
-    let mut batches = Vec::with_capacity(statements.len());
+    if let [only] = statements {
+        return std::mem::take(&mut only.batches);
+    }
+    // Dropping the vectors also releases their backing allocations. A single
+    // request can contain thousands of small IPC batches.
+    let mut batches = Vec::with_capacity(statements.iter().map(|s| s.batches.len()).sum());
     for statement in statements {
-        batches.append(&mut statement.batches);
+        batches.extend(std::mem::take(&mut statement.batches));
     }
     batches
 }

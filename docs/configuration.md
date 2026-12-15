@@ -263,9 +263,9 @@ How a server buffers small inserts and commits them together. See [inserting row
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `insert.interval_ms` | `500` | Least milliseconds between two commits of buffered inserts into one table; the first rows into a table commit at once. | Experimental |
-| `insert.commit_size` | `67108864` (64 MiB) | Bytes of waiting rows at which a table commits before its interval ends. | Experimental |
-| `insert.buffer_size` | `268435456` (256 MiB) | Most bytes of inserted rows a server holds over all tables, counted against its memory. More are refused with a retryable error; one statement's rows larger than this commit on their own. Also the largest `POST /v1/ingest` body. | Experimental |
+| `insert.interval_ms` | `500` | Spacing for small buffered inserts and maximum automatic window for combining full writers per table. The first group after idle commits at once. | Experimental |
+| `insert.commit_size` | `67108864` (64 MiB) | Bytes of waiting rows at which a table starts writing early. [Busy tables](ingest.md#writing-files-before-publishing) can publish several writer jobs together. | Experimental |
+| `insert.buffer_size` | `268435456` (256 MiB) | Most bytes reserved for buffered rows and prepared writer output across tables. More are refused with a retryable error; one statement's rows larger than this commit on their own. Also the largest `POST /v1/ingest` body. | Experimental |
 
 ## Iceberg
 

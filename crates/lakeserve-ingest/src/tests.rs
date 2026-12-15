@@ -44,6 +44,8 @@ struct Fake {
     gate: Arc<Semaphore>,
     fail: Arc<Mutex<Option<String>>>,
     took: Duration,
+    write_delay: Duration,
+    fail_writer: Option<usize>,
     next: Arc<AtomicI64>,
 }
 
@@ -54,6 +56,8 @@ impl Fake {
             gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             fail: Arc::default(),
             took: Duration::from_millis(10),
+            write_delay: Duration::ZERO,
+            fail_writer: None,
             next: Arc::new(AtomicI64::new(1)),
         }
     }
@@ -82,7 +86,13 @@ impl Append for Fake {
         batches: Vec<RecordBatch>,
         previous: Option<Self::Files>,
     ) -> Result<crate::Staged<Self::Files>, Failed> {
+        if !self.write_delay.is_zero() {
+            tokio::time::sleep(self.write_delay).await;
+        }
         let mut files = previous.unwrap_or_default();
+        if self.fail_writer == Some(files.len() + 1) {
+            return Err(Failed("writer failed".into()));
+        }
         files.extend(batches);
         Ok(crate::Staged {
             count: files.len(),
@@ -777,18 +787,12 @@ async fn losing_a_writer_after_publication_never_strands_or_replays_rows() {
 
         async fn write(
             &self,
-            _: &TableKey,
-            _: &Arc<Work>,
+            table: &TableKey,
+            work: &Arc<Work>,
             batches: Vec<RecordBatch>,
             previous: Option<Self::Files>,
         ) -> Result<crate::Staged<Self::Files>, Failed> {
-            let mut files = previous.unwrap_or_default();
-            files.extend(batches);
-            Ok(crate::Staged {
-                count: files.len(),
-                bytes: files.len(),
-                files,
-            })
+            self.0.write(table, work, batches, previous).await
         }
 
         async fn publish(
@@ -1371,4 +1375,95 @@ fn explicit_batch_controls_preserve_their_existing_flush_behavior() {
         opts.for_table(&[("lakeserve.ingest.write-bytes".into(), "-1".into())])
             .is_err()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_staging_combines_overlapping_writes_but_never_waits_for_an_empty_queue() {
+    let fake = Fake {
+        write_delay: Duration::from_millis(25),
+        ..Fake::new()
+    };
+    let mut opts = options();
+    opts.commit_size = 1024;
+    let policy = opts.default_policy();
+    let buffer = buffer(&fake, opts);
+    let table = key("events");
+    let first = queue(&buffer, &table, policy, 1024);
+    settle().await;
+    let a = queue(&buffer, &table, policy, 500);
+    assert_eq!(first.await.unwrap().unwrap().snapshot_id, 1);
+    settle().await;
+    let start = Instant::now();
+    let b = queue(&buffer, &table, policy, 600);
+    assert_eq!(a.await.unwrap().unwrap().snapshot_id, 2);
+    assert_eq!(b.await.unwrap().unwrap().snapshot_id, 2);
+    assert_eq!(start.elapsed(), fake.write_delay * 2 + fake.took);
+    assert_eq!(fake.seen()[1].rows, vec![500, 600]);
+    assert_eq!(buffer.stats().writer_jobs, 2);
+    assert_eq!(buffer.stats().combined_commits, 1);
+    // No independent work arrived during the publication. The next full
+    // insert can commit immediately without even a second admission.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let start = Instant::now();
+    let c = queue(&buffer, &table, policy, 512);
+    assert_eq!(c.await.unwrap().unwrap().snapshot_id, 3);
+    assert_eq!(start.elapsed(), fake.took);
+    assert_eq!(buffer.stats().writer_jobs, 2);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_second_writer_aborts_its_predecessor_but_leaves_the_table_usable() {
+    let fake = Fake {
+        fail_writer: Some(2),
+        ..Fake::new()
+    };
+    let buffer = buffer(&fake, options());
+    let table = key("events");
+    let mut policy = early_writer(500);
+    let a = queue(&buffer, &table, policy, 512);
+    settle().await;
+    let b = queue(&buffer, &table, policy, 128);
+    for handle in [a, b] {
+        assert!(
+            matches!(handle.await.unwrap(), Err(InsertError::Commit(e)) if e.0=="writer failed")
+        );
+    }
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    assert_eq!(buffer.stats().failed_commits, 1);
+    assert_eq!(buffer.stats().writer_jobs, 1);
+    assert!(fake.seen().is_empty());
+    policy.statements = 1;
+    assert_eq!(
+        queue(&buffer, &table, policy, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_id,
+        1
+    );
+    assert_eq!(fake.seen()[0].rows, vec![10]);
+    buffer.close().await;
+}
+
+#[test]
+fn the_automatic_window_grows_and_shrinks_within_the_configured_interval() {
+    for millis in [0, 10, 500] {
+        let limit = Duration::from_millis(millis);
+        let mut cadence = crate::policy::Cadence::new(limit);
+        let first = Instant::now();
+        assert_eq!(cadence.deadline(first), first + limit / 2);
+        for _ in 0..10 {
+            cadence.observe(true);
+        }
+        assert_eq!(cadence.deadline(first), first + limit);
+        for _ in 0..10 {
+            cadence.observe(false);
+        }
+        assert_eq!(
+            cadence.deadline(first),
+            first + Duration::from_millis(50).min(limit)
+        );
+    }
 }

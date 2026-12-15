@@ -346,6 +346,17 @@ async fn a_killed_server_loses_no_answered_insert_and_commits_none_in_part() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_flushes_a_waiting_group_and_answers_its_clients() {
+    check_shutdown(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_publishes_prepared_files_and_answers_their_clients() {
+    check_shutdown(true).await;
+}
+
+#[cfg(unix)]
+async fn check_shutdown(staged: bool) {
     use rustix::process::{Pid, Signal, kill_process};
 
     let dir = tempfile::tempdir().unwrap();
@@ -368,11 +379,16 @@ async fn sigterm_flushes_a_waiting_group_and_answers_its_clients() {
         .arg(metrics.to_string());
     let mut server = Server::spawn(command, &dir.path().join("server.log")).await;
     let client = try_connect(server.pg).await.unwrap();
+    let write = if staged {
+        ", 'lakeserve.ingest.write-bytes'='1'"
+    } else {
+        ""
+    };
     client
-        .batch_execute(
+        .batch_execute(&format!(
             "CREATE TABLE t (stmt BIGINT, row BIGINT, src STRING) USING iceberg \
-             TBLPROPERTIES ('lakeserve.ingest.batch-wait-ms'='120000')",
-        )
+             TBLPROPERTIES ('lakeserve.ingest.batch-wait-ms'='120000'{write})",
+        ))
         .await
         .unwrap();
     let http = server.http;
@@ -404,6 +420,11 @@ async fn sigterm_flushes_a_waiting_group_and_answers_its_clients() {
             if response
                 .lines()
                 .any(|line| line == "lakeserve_insert_statements_total 2")
+                && (!staged
+                    || response.lines().any(|line| {
+                        line.strip_prefix("lakeserve_insert_writer_jobs_total ")
+                            .is_some_and(|value| value != "0")
+                    }))
             {
                 break;
             }

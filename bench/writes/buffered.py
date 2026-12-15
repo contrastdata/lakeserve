@@ -121,6 +121,7 @@ def measure(server, warehouse, args):
 
     props = {'lakeserve.ingest.batch-wait-ms': args.wait_ms,
              'lakeserve.ingest.batch-bytes': args.batch_bytes,
+             'lakeserve.ingest.write-bytes': args.write_bytes,
              'lakeserve.ingest.batch-statements': args.batch_statements,
              'lakeserve.ingest.buffer-bytes': args.buffer_bytes,
              'write.parquet.bytes-per-encoder': args.bytes_per_encoder}
@@ -202,6 +203,10 @@ def measure(server, warehouse, args):
     metadata = max((table / 'metadata').glob('v*.metadata.json'),
                    key=lambda path: int(path.name[1:].split('.')[0]))
     snapshots = {s['snapshot-id'] for s in json.loads(metadata.read_text())['snapshots']}
+    # The driver never expires versions. Include the cumulative metadata cost,
+    # since each update can carry the history of the table.
+    versions = sum(p.stat().st_size for p in metadata.parent.glob('v*.metadata.json'))
+    avro = sum(p.stat().st_size for p in metadata.parent.glob('*.avro'))
     if snapshots != {s for _, s, _ in samples}:
         raise RuntimeError('acknowledged snapshot IDs differ from the snapshots in Iceberg')
     row_groups = None
@@ -235,11 +240,13 @@ def measure(server, warehouse, args):
     # delay as part of paced latency even when requests have to wait at the client.
     scheduled = times([end - i / args.rate for i, (_, _, end) in enumerate(samples)]) if args.rate else None
     files = list(table.rglob('*.parquet'))
+    file_sizes = sorted(f.stat().st_size for f in files)
     windows = commit_windows(samples, args.rows, args.window_commits) if args.window_commits else None
     return dict(rows=expected, windows=windows, seconds=round(duration, 3), rows_per_s=round(expected / duration),
                 input_bytes=sum(map(len, payloads)), latest_metadata_bytes=metadata.stat().st_size,
                 commits=len(snapshots), files=len(files), row_groups=row_groups,
-                parquet_bytes=sum(f.stat().st_size for f in files),
+                metadata_json_bytes=versions, metadata_avro_bytes=avro,
+                parquet_bytes=sum(file_sizes), median_file_bytes=file_sizes[len(file_sizes) // 2],
                 inserts=times([t for t, _, _ in samples]), scheduled=scheduled, scans=times(scans), cpu_s=cpu,
                 peak_mib=server.peaks(), metrics=metrics)
 
@@ -260,6 +267,9 @@ def main():
     ap.add_argument('--maintained', action='store_true', help='apply file pressure without a compactor')
     ap.add_argument('--wait-ms', type=int)
     ap.add_argument('--batch-bytes', type=int)
+    ap.add_argument('--write-bytes', type=int, help='table writer threshold, 0 disables staging')
+    ap.add_argument('--commit-size', type=int, help='server threshold in bytes, useful for smaller load tests')
+    ap.add_argument('--interval-ms', type=int, help='server interval in milliseconds')
     ap.add_argument('--batch-statements', type=int)
     ap.add_argument('--buffer-bytes', type=int)
     ap.add_argument('--bytes-per-encoder', type=int, help='opt in to the extra Parquet encoder trigger')
@@ -268,6 +278,12 @@ def main():
                     help='put N unrelated entries in the temporary metadata directory before timing')
     ap.add_argument('--verify-iceberg', action='store_true')
     args = ap.parse_args()
+    if args.write_bytes is not None and args.write_bytes < 0:
+        ap.error('write-bytes cannot be negative')
+    if args.commit_size is not None and args.commit_size <= 0:
+        ap.error('commit-size must be positive')
+    if args.interval_ms is not None and args.interval_ms < 0:
+        ap.error('interval-ms cannot be negative')
     if args.bytes_per_encoder is not None and args.bytes_per_encoder <= 0:
         ap.error('bytes-per-encoder must be positive')
     if args.window_commits is not None and args.window_commits <= 0:
@@ -287,6 +303,11 @@ def main():
         config = root / 'config.toml'
         config.write_text('[catalog]\ndefault_catalog = "local"\n'
                           f'list = [{{name="local", type="iceberg_local", warehouse="{warehouse.as_uri()}"}}]\n')
+        with config.open('a') as f:
+            f.write('[insert]\n')
+            for key in ('commit_size', 'interval_ms'):
+                if (value := getattr(args, key)) is not None:
+                    f.write(f'{key} = {value}\n')
         with servers.start(args.binary, args.mode, config, root, 'ingest') as server:
             print(json.dumps(dict(args=vars(args), **measure(server, warehouse, args))))
 

@@ -1123,6 +1123,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     vec![count("added-data-files")?, count("removed-delete-files")?],
                 )?)
             };
+            let one_shot = prepared.is_some();
             let (mut statement, mut writers) = match prepared {
                 Some(files) => (files.statement, files.writers),
                 None => (
@@ -1209,7 +1210,13 @@ impl ExecutionPlan for IcebergCommitExec {
                 .lakehouse_table
                 .as_ref()
                 .map(|context| context.catalog_table().to_vec());
-            statement.publication_started();
+            // Ordinary plans may have run before. Keep their files until
+            // we know this snapshot wasn't committed on a previous run.
+            // A prepared append has a single consumer and has never submitted
+            // a swap. A failed first read still owns all its uploads.
+            if !one_shot {
+                statement.publication_started();
+            }
             let catalog_table_info = match catalog_table.as_ref() {
                 Some(table) => Self::load_catalog_table_info(&context, table).await?,
                 None => CatalogTableInfo::default(),

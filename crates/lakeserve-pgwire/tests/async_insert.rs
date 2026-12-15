@@ -2055,3 +2055,56 @@ fn prepared_files_are_invisible_and_one_snapshot_answers_all_clients() {
         })
     });
 }
+
+#[test]
+fn prepared_files_cannot_cross_a_schema_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 16 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(
+                    "CREATE TABLE events (id BIGINT, x BIGINT) USING iceberg TBLPROPERTIES (\
+                 'lakeserve.ingest.write-bytes'='1',\
+                 'lakeserve.ingest.batch-wait-ms'='60000')",
+                )
+                .await
+                .unwrap();
+            let writer = connect(at.pg).await;
+            let waiting = tokio::spawn(async move {
+                affected(&writer, "INSERT INTO events VALUES (1, 42)").await
+            });
+            while inserts.stats().writer_jobs == 0 {
+                assert!(
+                    !waiting.is_finished(),
+                    "insert ended before the schema change"
+                );
+                tokio::task::yield_now().await;
+            }
+            let files = || {
+                std::fs::read_dir(path.join("warehouse/default/events/data"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|file| file.extension().is_some_and(|ext| ext == "parquet"))
+                    .count()
+            };
+            assert_eq!(files(), 1);
+            client
+                .batch_execute("ALTER TABLE events DROP COLUMN x")
+                .await
+                .unwrap();
+            client
+                .batch_execute("ALTER TABLE events ADD COLUMN x BIGINT")
+                .await
+                .unwrap();
+            inserts.close().await;
+            assert!(waiting.await.unwrap().is_err());
+            assert_eq!(value(&client, "SELECT count(x) FROM events").await, "0");
+            assert!(snapshots(&path, "events").is_empty());
+            assert_eq!(files(), 0);
+            assert_eq!(inserts.stats().buffered_bytes, 0);
+        })
+    });
+}

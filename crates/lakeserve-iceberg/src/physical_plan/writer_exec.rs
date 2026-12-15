@@ -80,6 +80,8 @@ use crate::utils::get_object_store_from_context;
 
 #[derive(Debug)]
 pub struct IcebergWriterExec {
+    /// Stable across physical rewrites. A consumer running the writer
+    /// separately has already registered the planned completion set.
     pub(crate) writer_id: String,
     input: Arc<dyn ExecutionPlan>,
     table_url: Url,
@@ -351,21 +353,13 @@ impl IcebergWriterExec {
     /// The writer requiring `distribution` instead of the planned one.
     pub(crate) fn with_distribution(mut self, distribution: WriteDistribution) -> Result<Self> {
         self.options.requirements.distribution = distribution;
-        Self::try_new(
-            self.input,
-            self.table_url,
-            self.partition_columns,
-            self.sink_mode,
-            self.table_exists,
-            self.options,
-            self.write_context,
-            self.row_level_mode,
-        )
+        let input = Arc::clone(&self.input);
+        self.with_input(input)
     }
 
     /// The writer over `input`.
     pub(crate) fn with_input(self, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
-        Self::try_new(
+        let mut writer = Self::try_new(
             input,
             self.table_url,
             self.partition_columns,
@@ -374,7 +368,9 @@ impl IcebergWriterExec {
             self.options,
             self.write_context,
             self.row_level_mode,
-        )
+        )?;
+        writer.writer_id = self.writer_id;
+        Ok(writer)
     }
 
     /// The codec of the data files.
@@ -474,7 +470,7 @@ impl ExecutionPlan for IcebergWriterExec {
         if children.len() != 1 {
             return internal_err!("IcebergWriterExec requires exactly one child");
         }
-        Ok(Arc::new(Self::try_new(
+        let mut writer = Self::try_new(
             Arc::clone(&children[0]),
             self.table_url.clone(),
             self.partition_columns.clone(),
@@ -483,7 +479,9 @@ impl ExecutionPlan for IcebergWriterExec {
             self.options.clone(),
             self.write_context.clone(),
             self.row_level_mode,
-        )?))
+        )?;
+        writer.writer_id.clone_from(&self.writer_id);
+        Ok(Arc::new(writer))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

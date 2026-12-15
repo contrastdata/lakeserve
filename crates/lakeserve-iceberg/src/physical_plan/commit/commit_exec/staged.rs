@@ -168,7 +168,11 @@ impl StagedAppend {
         let Some(meta) = &files.writers.meta else {
             return internal_err!("buffered append returned no writer metadata");
         };
-        if meta.row_count.checked_sub(rows) != Some(expected_rows)
+        let written = files.writers.data[count..]
+            .iter()
+            .try_fold(0_u64, |n, file| n.checked_add(file.record_count()));
+        if written != Some(expected_rows)
+            || meta.row_count.checked_sub(rows) != Some(expected_rows)
             || files.file_count() == count
             || !files.writers.deletes.is_empty()
             || !meta.removed_data_file_paths.is_empty()

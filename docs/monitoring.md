@@ -102,9 +102,14 @@ Present on a server that buffers inserts (see [inserting rows](ingest.md)).
 | `lakeserve_insert_refused_total` | counter | | Inserts refused with a retryable error, as the buffer or the table's backlog of small files was full. | Experimental |
 | `lakeserve_insert_table_full_total` | counter | | Refusals due to a table's buffer limit, included in refused inserts. | Experimental |
 | `lakeserve_insert_backlog_total` | counter | | Refusals due to a table's small files, included in refused inserts. | Experimental |
+| `lakeserve_insert_writer_jobs_total` | counter | | Successful writer jobs that prepared files ahead of publication. | Experimental |
+| `lakeserve_insert_staged_files_total` | counter | | Data files prepared by those jobs, including files whose publication later fails. | Experimental |
+| `lakeserve_insert_combined_commits_total` | counter | | Successful snapshots that combined at least two writer jobs. | Experimental |
+| `lakeserve_insert_writer_seconds_total` | counter | | Time in separate writer jobs, including admission and failures. | Experimental |
+| `lakeserve_insert_publish_seconds_total` | counter | | Time publishing prepared files, including admission, retries and failures. | Experimental |
 | `lakeserve_insert_queue_seconds_total` | counter | | Time from the first waiting statement of each group to the start of its commit, summed over groups. | Experimental |
-| `lakeserve_insert_commit_seconds_total` | counter | | Time spent committing groups, including admission and failed commits. | Experimental |
-| `lakeserve_insert_buffered_bytes` | gauge | | Arrow bytes reserved for inserts, including pressure checks and running commits. | Experimental |
+| `lakeserve_insert_commit_seconds_total` | counter | | Time from the first writer through publication, including admission, collection between jobs and failures. | Experimental |
+| `lakeserve_insert_buffered_bytes` | gauge | | Bytes reserved for inserts, including pressure checks, running writes and retained writer output. | Experimental |
 | `lakeserve_insert_tables` | gauge | | Tables whose inserts the server buffers. | Experimental |
 
 On a steady workload, divide the rate of buffered statements by the rate of commits

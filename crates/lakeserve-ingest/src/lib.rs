@@ -5,12 +5,10 @@
 //! It knows nothing of plans, sessions or catalogs: the statements' rows arrive cast and fitted
 //! to their table, and their commit is whatever [`Append`] does.
 //!
-//! For each table, one commit is in progress at a time. A table with no commit in progress and
-//! none for [`BufferOptions::interval`] commits at once; rows that arrive during a commit, or
-//! within the interval after it, go into the next, which starts once the interval has passed, or
-//! at once when the rows waiting reach [`BufferOptions::commit_size`]. A statement's rows go into
-//! one commit, never two, and the statement is answered once that commit has ended: with the
-//! snapshot it added, or with its error, which every statement in it shares.
+//! A table publishes one snapshot at a time. After idle it commits the first group immediately.
+//! Small groups observe [the server interval](BufferOptions::interval). Full groups start writing
+//! as soon as possible and can share a publication when producers overlap. Each statement stays
+//! whole. All statements in one publication receive its snapshot ID or its error.
 //!
 //! A table may instead set a [batch policy](BatchPolicy) that waits from the arrival of its
 //! oldest pending statement, and set its own size, statement count and memory thresholds.
@@ -153,12 +151,12 @@ impl Reserve for Unreserved {
 /// How a buffer commits.
 #[derive(Debug, Clone, Copy)]
 pub struct BufferOptions {
-    /// The least time from the end of a commit to a table to the start of the next.
+    /// Spacing of small groups and upper bound on automatic collection of full jobs.
     pub interval: Duration,
-    /// The bytes of rows waiting for a table at which its next commit starts without waiting for
+    /// The bytes of rows waiting for a table at which its next writer starts without waiting for
     /// the interval.
     pub commit_size: usize,
-    /// The most bytes of rows buffered over all tables.
+    /// The most bytes reserved for rows and prepared files across all tables.
     pub max_size: usize,
     /// How long a table with no rows keeps its place, and the identity its work is ranked by.
     pub idle: Duration,

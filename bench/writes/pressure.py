@@ -63,7 +63,7 @@ def verify(metadata, acknowledgements):
     return dict(checked=count, append_snapshots=len(appends), snapshots=len(table.snapshots()))
 
 
-def exercise(server, rounds):
+def exercise(server, rounds, staged):
     session = None
 
     def sql(statement):
@@ -74,7 +74,11 @@ def exercise(server, rounds):
         return result['rows']
 
     # Create after startup to cover the interval before the next catalog listing.
-    sql(CREATE)
+    if staged:
+        sql(CREATE.replace("'lakeserve.ingest.batch-statements'='8',",
+                           "'lakeserve.ingest.batch-wait-ms'='200', 'lakeserve.ingest.write-bytes'='1',"))
+    else:
+        sql(CREATE)
     shape = argparse.Namespace(rows=ROWS, partitions=1, wide=False, ipc_batch_rows=None)
     data = [arrow_payload(i, shape) for i in range(CLIENTS * rounds)]
     start = threading.Barrier(CLIENTS + 1, timeout=60)
@@ -100,6 +104,8 @@ def exercise(server, rounds):
             conn.connect()
             start.wait()
             for i in range(client, len(data), CLIENTS):
+                if staged and client >= CLIENTS // 2:
+                    time.sleep(.07)
                 first = time.monotonic()
                 while True:
                     conn.request('POST', '/v1/ingest?table=events', data[i],
@@ -143,10 +149,13 @@ def exercise(server, rounds):
             or metrics['lakeserve_maintenance_failures_total'] or not metrics['lakeserve_maintenance_compactions_total']
             or not reads):
         raise RuntimeError(f'incomplete maintenance exercise {metrics}')
+    combined = int(metrics.get('lakeserve_insert_combined_commits_total', 0))
+    if staged and not combined:
+        raise RuntimeError('no snapshot combined multiple writer jobs')
     replies = [reply for group, _ in results for reply in group]
     return ({i: sid for i, sid, _ in replies},
             dict(clients=CLIENTS, requests=len(data), rows_per_request=ROWS, seconds=round(elapsed, 3),
-                 reads=len(reads), refused=refused, compactions=int(metrics['lakeserve_maintenance_compactions_total']),
+                 combined_commits=combined, reads=len(reads), refused=refused, compactions=int(metrics['lakeserve_maintenance_compactions_total']),
                  conflicts=int(metrics['lakeserve_maintenance_conflicts_total']),
                  insert_with_retries=times([t for _, _, t in replies]), read_latency=times(reads)))
 
@@ -154,6 +163,7 @@ def exercise(server, rounds):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('binary')
+    ap.add_argument('--staged', action='store_true', help='exercise multi-job snapshots during compaction')
     ap.add_argument('--requests', type=int, default=45, help='requests per client')
     args = ap.parse_args()
     if args.requests <= 0:
@@ -167,7 +177,7 @@ def main():
                           f'list = [{{name="local", type="iceberg_local", warehouse="{warehouse.as_uri()}"}}]\n'
                           '[maintenance]\nenabled = true\n')
         with servers.start(args.binary, 'cluster', config, root, 'pressure') as server:
-            answers, results = exercise(server, args.requests)
+            answers, results = exercise(server, args.requests, args.staged)
         metadata = max((warehouse / 'default' / 'events' / 'metadata').glob('v*.metadata.json'),
                        key=lambda p: int(p.name[1:].split('.')[0]))
         print(json.dumps(dict(**results, **verify(metadata, answers))))

@@ -42,14 +42,15 @@ wait for a planning slot.
    validates its target and publishes through the normal Iceberg writer.
 2. The statement gives back its place among the [admitted requests](capacity.md) and its rows wait
    in the server's memory.
-3. By default the first rows into a table commit at once. After that the server commits a table at most once
-   every `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB) of rows wait.
+3. By default the first rows into a table commit at once. After that the server starts the next
+   group after `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB)
+   of fitted rows wait. On a busy table, several groups can share a snapshot.
    This spacing also applies to a single client that sends its next insert as soon as the last one
    is acknowledged. Set `lakeserve.async_insert = false` for a client that wants to commit each
    statement immediately instead of batching.
-   A commit is an ordinary insert of all the rows that wait, run in a session the server owns, which
-   takes an admission place as any request does. Its CPU work (sorting, Parquet encoding) is ranked
-   as the work of one query per table, so many tables receiving inserts do not crowd out queries.
+   The server uses its own session to write files and publish the snapshot. Each job takes an
+   admission place and gives it back before waiting for more rows. Sorting and encoding compete
+   for CPU as one query per table, so many tables receiving inserts do not crowd out queries.
 4. Every statement in the commit is answered: with its row count when the commit succeeded, or
    with the commit's error when it failed. A session reads its inserted rows as soon as it is
    answered.
@@ -77,11 +78,12 @@ TBLPROPERTIES (
 | Iceberg table property | When unset | Meaning |
 |---|---|---|
 | `lakeserve.ingest.batch-wait-ms` | Server spacing | Wait from the oldest waiting statement, including the first after idle. Zero allows an immediate commit. |
-| `lakeserve.ingest.batch-bytes` | `insert.commit_size` | Commit early at this many bytes of fitted Arrow rows. |
+| `lakeserve.ingest.write-bytes` | Automatic | Start writing files at this many fitted Arrow bytes. Zero keeps writing and publishing in one job. |
+| `lakeserve.ingest.batch-bytes` | See below | Publish early at this many fitted Arrow bytes across the snapshot. |
 | `lakeserve.ingest.batch-statements` | No count trigger | Commit early at this many statements, including HTTP requests. |
 | `lakeserve.ingest.buffer-bytes` | `insert.buffer_size` | Limit this table's buffered Arrow bytes, including checks and commits in progress. The server limit still applies across all tables. This reserves no space in advance. |
 
-Values are decimal integers. Only the wait may be zero. An invalid value fails a buffered
+Values are decimal integers. Only the wait and `write-bytes` may be zero. An invalid value fails a buffered
 insert before it enters the queue. The server reads these properties when it resolves the
 table for an insert. Changes made with `ALTER TABLE ... SET TBLPROPERTIES` apply as soon as
 the new properties are seen. A change to the effective policy, qualified name or schema
@@ -93,16 +95,60 @@ during a commit can exceed either trigger. The server keeps each statement whole
 table buffer lowers the byte trigger to fit. The limits count the Arrow arrays retained after
 the statement fits the table. Columns and batches in a statement often share buffers,
 especially with Arrow IPC. Each shared allocation counts once at its full capacity, even
-when only a slice is retained. Each statement holds its own reservation through commit.
-Compression, partitioning and writer parallelism determine the sizes and number of
-Parquet files.
+when only a slice is retained. Compression, partitioning and writer parallelism determine
+the sizes and number of Parquet files.
 
-Only one buffered append per table runs at a time on a coordinator. With a table wait, time
-spent behind another append counts towards the wait. New arrivals do not restart it.
-Admission, compaction pressure and the write itself can add time. A client waiting for each
-response before sending its next small insert cannot batch with itself. Use concurrent
-requests or send many rows together. For sparse writes where the first response matters,
-leave the wait unset. These properties apply to servers, including `lakeserve start`.
+### Writing files before publishing
+
+Each coordinator collects compatible inserts for a table in order. When producers keep
+sending full groups during earlier writes, the server can write several groups of Parquet
+files for one snapshot. Each writer returns file descriptions, statistics and a count of
+the rows written. The server releases the input rows, keeps credit for the writer output
+and replies, and publishes through the same Iceberg commit as an ordinary insert. The
+catalog remains the authority. Readers see none of the new files through Iceberg until
+publication succeeds. Each caller then receives the same snapshot ID and its own row
+count. A failed writer fails every insert in this publication.
+
+By default, the first group after idle and full inserts from a single client waiting
+for each reply keep the single-job path. When inserts overlap, the window for combining
+full jobs grows with demand and shrinks again when the queue empties. It starts at half
+the server interval, grows by half or halves after a commit, and stays between 50 ms
+and the server interval (or less if the interval is shorter). The oldest waiting insert
+starts the clock. An empty queue at the end of a writer job triggers publication immediately.
+
+To choose a cadence for a continuous feed, set a positive `write-bytes` and a wait.
+For example, this table starts a writer at 32 MiB of input, publishes after up to two
+seconds of collection, and can take a snapshot sooner at 128 MiB total.
+
+```sql
+ALTER TABLE events SET TBLPROPERTIES (
+  'lakeserve.ingest.write-bytes' = '33554432',
+  'lakeserve.ingest.batch-wait-ms' = '2000',
+  'lakeserve.ingest.batch-bytes' = '134217728'
+);
+```
+
+With a positive `write-bytes`, a snapshot has no byte trigger unless `batch-bytes` is
+set. Without an explicit wait, the server interval bounds the window. A configured
+window can wait for more work even if the queue empties. For a client that waits for
+each answer, this can add a full window per request. A timer bounds collection time.
+Admission, writing the final group, publication, conflicts and maintenance pressure can
+add time. The clock never restarts as new rows arrive.
+
+Existing tables with an explicit wait, byte or statement trigger keep their single-job
+behavior unless they also set a positive `write-bytes`. Their default byte trigger
+remains `insert.commit_size`. To disable combining jobs on any table, set
+`lakeserve.ingest.write-bytes` to `0`.
+
+The coordinator publishes early on shutdown, a change of group, or a lack of memory
+for more writer output. It stops accumulating after a writer brings a snapshot to
+eight jobs, 1,024 files or 8,192 statements. A job can cross a threshold. In particular,
+a partitioned write can create many files. A longer window can save catalog requests
+without reducing file count. Choose a large enough writer threshold for the table's
+partitioning and monitor [insert and maintenance metrics](monitoring.md).
+
+Use concurrent requests or send many rows together. For sparse writes where the first
+response matters, leave the wait unset. These properties apply to servers, including `lakeserve start`.
 The single-session `lakeserve local` script buffer keeps its own timing and acknowledgement
 rules.
 
@@ -148,6 +194,12 @@ the actual send (`inserts`). A growing gap means the clients are falling behind.
 Check commits, file sizes and the size of the latest metadata file alongside throughput.
 A high rate of small commits creates snapshot history even on a table that fits in memory.
 Repeat with a longer run and the table's intended [maintenance](maintenance.md) policy.
+Compare the automatic policy against `--write-bytes 0` on the same binary, including
+sparse traffic and full batches. Use `--commit-size` and `--interval-ms` for a different
+server threshold or interval on both runs. For an explicit table cadence, use
+`--write-bytes 33554432 --wait-ms 2000`. The output includes median file size and
+the cumulative times of separate writers and publication.
+
 The benchmark runs all processes on one host and `--maintained` applies file pressure
 without running a compactor.
 
@@ -165,7 +217,8 @@ with NumPy and `pyiceberg[pyarrow]` installed. It starts a coordinator and two w
 creates a table with deliberately low file thresholds and keeps eight clients writing
 while another reads. It times inserts including retries of explicit backlog refusals.
 It checks each row in the snapshot that acknowledged it and in the final table after
-compaction. The file thresholds in this test are for triggering pressure quickly.
+compaction. Pass `--staged` to force multi-job snapshots during compactions. The file
+thresholds in this test are for triggering pressure quickly.
 
 To see how throughput changes as the table accumulates snapshots, run a longer test on
 one table. This example keeps one request outstanding per client, with enough clients to
@@ -283,9 +336,9 @@ password checks.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `insert.interval_ms` | `500` | Least time between two commits of buffered inserts into one table. |
-| `insert.commit_size` | `64 MiB` | Bytes of waiting rows that commit a table before its interval ends. |
-| `insert.buffer_size` | `256 MiB` | Most bytes of rows the server holds over all tables, counted against its memory. |
+| `insert.interval_ms` | `500` | Spacing for small groups and maximum automatic collection window. |
+| `insert.commit_size` | `64 MiB` | Input bytes that start a writer before the interval ends. |
+| `insert.buffer_size` | `256 MiB` | Budget for buffered input and prepared file descriptions across all tables. |
 | `lakeserve.async_insert` (session) | `true` | Whether the session's inserts are buffered. |
 
 Use the [insert metrics](monitoring.md#inserts) to distinguish time waiting for a batch
