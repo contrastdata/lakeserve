@@ -332,9 +332,17 @@ impl PlanEnumerator {
         self
     }
 
-    /// What the nearest aggregation above the region groups its rows by.
-    pub fn grouping(&self) -> Option<&RegionGrouping> {
-        self.grouping.as_ref()
+    /// The same enumeration, with the same estimates of the leaves (including observed scan
+    /// counts) but no feedback on joins.
+    pub fn without_observed_joins(&self) -> Self {
+        Self::new(
+            self.query_graph.clone(),
+            JoinReorderOptions {
+                history: None,
+                ..self.options.clone()
+            },
+        )
+        .with_grouping(self.grouping.clone())
     }
 
     /// This enumerator, with `twin` costing every pair it emits as well; `twin` enumerates the
@@ -357,7 +365,8 @@ impl PlanEnumerator {
 
     /// The key of this enumeration in the memo of join orders (see [`memo`]), if it is one the
     /// memo may keep: one that found all it may know of the graph's joins before planning.
-    pub fn memo_key(&self, options: &JoinReorderOptions) -> Option<u64> {
+    pub fn memo_key(&self) -> Option<memo::Key> {
+        let options = &self.options;
         let grouping = self.grouping.as_ref();
         match &self.history {
             None => Some(memo::key(&self.query_graph, options, grouping, None)),
@@ -367,16 +376,23 @@ impl PlanEnumerator {
         }
     }
 
-    /// The plans of `plan` and of each set it joins, from `table`.
-    pub fn plans_of(
-        plan: &Arc<DPPlan>,
-        table: &JoinSetMap<Arc<DPPlan>>,
-    ) -> Vec<(JoinSet, Arc<DPPlan>)> {
+    /// Restore only the winning order, for reconstruction or for costing it by another
+    /// enumerator. The plans in the memo have no statistics to enumerate further joins with.
+    pub fn recall(&mut self, key: memo::Key) -> Option<Arc<DPPlan>> {
+        let order = memo::get(key)?;
+        let table: JoinSetMap<_> = order.iter().cloned().collect();
+        let best = Arc::clone(table.get(&self.create_all_relations_set().ok()?)?);
+        self.dp_table = table;
+        Some(best)
+    }
+
+    /// Keep the winning order alone. A partial table cannot reconstruct the join.
+    pub fn remember(&self, key: memo::Key, best: &DPPlan) {
         let mut plans = vec![];
-        let mut pending = vec![plan.join_set];
+        let mut pending = vec![best.join_set];
         while let Some(set) = pending.pop() {
-            let Some(plan) = table.get(&set) else {
-                continue;
+            let Some(plan) = self.dp_table.get(&set) else {
+                return;
             };
             if let PlanType::Join {
                 left_set,
@@ -389,7 +405,7 @@ impl PlanEnumerator {
             }
             plans.push((set, Arc::clone(plan)));
         }
-        plans
+        memo::put(key, plans);
     }
 
     /// Whether planning found what earlier queries observed of the relations.

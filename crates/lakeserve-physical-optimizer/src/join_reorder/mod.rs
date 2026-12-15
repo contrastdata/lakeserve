@@ -22,8 +22,8 @@ use crate::join_reorder::dp_plan::DPPlan;
 use crate::join_reorder::enumerator::{
     JoinReorderFallbackReason, JoinReorderStatus, PlanEnumerator, RegionGrouping,
 };
-use crate::join_reorder::graph::{QueryGraph, StableColumn};
-use crate::join_reorder::join_set::{JoinSet, JoinSetMap, JoinSetSet};
+use crate::join_reorder::graph::StableColumn;
+use crate::join_reorder::join_set::JoinSetSet;
 use crate::join_reorder::reconstructor::PlanReconstructor;
 use crate::join_shape::Grouping;
 use crate::statistics::{SessionStatistics, session_statistics};
@@ -375,34 +375,29 @@ impl JoinReorder {
             query_graph.edges.len()
         );
 
-        let baseline_graph = options.history.is_some().then(|| query_graph.clone());
         let region_grouping = grouping
             .map(|grouping| region_grouping(grouping, &target_column_map, statistics))
             .transpose()?
             .flatten();
         let mut enumerator =
             PlanEnumerator::new(query_graph, options.clone()).with_grouping(region_grouping);
-        // A region planned before from the same inputs takes the join order found then.
-        let key = enumerator.memo_key(options);
+        // Unit tests that count enumeration steps need a fresh search. Tests of the memo
+        // pass a key to solve_region explicitly.
+        let key = if cfg!(test) {
+            None
+        } else {
+            enumerator.memo_key()
+        };
         debug!(
             "JoinReorder: region of {} relations, memo key {key:?}",
             enumerator.query_graph.relation_count()
         );
-        let remembered = key.and_then(memo::get).and_then(|order| {
-            let table: JoinSetMap<Arc<DPPlan>> = order.iter().cloned().collect();
-            let all = JoinSet::from_iter(0..enumerator.query_graph.relation_count()).ok()?;
-            let best = table.get(&all).cloned()?;
-            Some((table, best))
-        });
-        let (enumerator, best_plan) = match remembered {
-            Some((table, best)) => {
-                enumerator.dp_table = table;
-                (enumerator, best)
-            }
+        let (enumerator, best_plan) = match key.and_then(|key| enumerator.recall(key)) {
+            Some(best) => (enumerator, best),
             None => {
-                let (enumerator, best) = self.solve_region(enumerator, baseline_graph, options)?;
+                let (enumerator, best) = self.solve_region(enumerator, key, options)?;
                 if let Some(key) = key {
-                    memo::put(key, PlanEnumerator::plans_of(&best, &enumerator.dp_table));
+                    enumerator.remember(key, &best);
                 }
                 (enumerator, best)
             }
@@ -473,30 +468,56 @@ impl JoinReorder {
     fn solve_region(
         &self,
         mut enumerator: PlanEnumerator,
-        baseline_graph: Option<QueryGraph>,
+        key: Option<memo::Key>,
         options: &JoinReorderOptions,
     ) -> Result<(PlanEnumerator, Arc<DPPlan>)> {
-        // The join order planned without observed joins is found in the same enumeration, by a
-        // twin that costs each pair with the estimates of joins alone.
-        if let Some(graph) = baseline_graph.clone()
-            && enumerator.uses_history()
-        {
-            let grouping = enumerator.grouping().cloned();
-            enumerator = enumerator.with_twin(
-                PlanEnumerator::new(
-                    graph,
-                    JoinReorderOptions {
-                        history: None,
-                        ..options.clone()
-                    },
-                )
-                .with_grouping(grouping),
-            );
+        // A query planned without observed joins asks for the very order we compare against.
+        // Reuse it when the graph and scan estimates match. On a miss a twin costs each pair
+        // in the same enumeration with the estimates of joins alone.
+        let baseline_key = key.map(memo::Key::without_observed_joins);
+        let mut baseline = None;
+        if enumerator.uses_history() {
+            let mut twin = enumerator.without_observed_joins();
+            if let Some(plan) = baseline_key.and_then(|key| twin.recall(key)) {
+                baseline = Some((twin, plan));
+            } else {
+                enumerator = enumerator.with_twin(twin);
+            }
         }
+        let best_plan = self.enumerate_region(&mut enumerator)?;
+        if let Some(twin) = enumerator.take_twin() {
+            // Only a complete order can be reused. If enumeration stopped early, plan the
+            // baseline independently, with the same greedy fallback as a standalone search.
+            let (twin, plan) = match twin.full_plan() {
+                Some(plan) => (twin, plan),
+                None => {
+                    let mut fresh = enumerator.without_observed_joins();
+                    let plan = match fresh.solve_with_status()?.plan {
+                        Some(plan) => plan,
+                        None => fresh.solve_greedy()?,
+                    };
+                    (fresh, plan)
+                }
+            };
+            if let Some(key) = baseline_key {
+                twin.remember(key, &plan);
+            }
+            baseline = Some((twin, plan));
+        }
+        match baseline {
+            None => Ok((enumerator, best_plan)),
+            Some((baseline, plan)) => {
+                Self::keep_baseline_order(enumerator, best_plan, baseline, plan, options)
+            }
+        }
+    }
+
+    /// Search a region, recording whether the search had to fall back to greedy planning.
+    fn enumerate_region(&self, enumerator: &mut PlanEnumerator) -> Result<Arc<DPPlan>> {
         let solve_result = enumerator.solve_with_status()?;
         let relation_count = enumerator.query_graph.relation_count();
         let emit_count = solve_result.emit_count;
-        let best_plan = match solve_result.plan {
+        Ok(match solve_result.plan {
             Some(plan) => {
                 trace!(
                     "JoinReorder: DP optimization completed successfully (status={:?}, emits={})",
@@ -534,17 +555,9 @@ impl JoinReorder {
                 });
                 enumerator.solve_greedy()?
             }
-        };
-
-        // Observed joins change the join order planned without them only on what they ground.
-        Self::keep_baseline_order(enumerator, best_plan, baseline_graph, options)
+        })
     }
 
-    /// `best`, the best plan of `enumerator`, which estimates joins with what the history
-    /// observed of them, unless the join order planning picks without observed joins must be
-    /// kept: then that join order, and the enumerator of `graph` without the history, to
-    /// reconstruct it from.
-    ///
     /// Observed joins change a join order freely where the joins of the change are observed or
     /// estimated from their keys. A change may not join on no key what no query observed: such
     /// a join's estimate is a constant, not a model, so the change rests on nothing. With a
@@ -552,34 +565,10 @@ impl JoinReorder {
     fn keep_baseline_order(
         mut enumerator: PlanEnumerator,
         best: Arc<DPPlan>,
-        graph: Option<QueryGraph>,
+        baseline: PlanEnumerator,
+        baseline_plan: Arc<DPPlan>,
         options: &JoinReorderOptions,
     ) -> Result<(PlanEnumerator, Arc<DPPlan>)> {
-        let Some(graph) = graph.filter(|_| enumerator.uses_history()) else {
-            return Ok((enumerator, best));
-        };
-        // The twin's join order if the enumeration completed, else one planned anew.
-        let grouping = enumerator.grouping().cloned();
-        let twin = enumerator.take_twin();
-        let (baseline, baseline_plan) =
-            match twin.and_then(|twin| twin.full_plan().map(|plan| (twin, plan))) {
-                Some(found) => found,
-                None => {
-                    let mut baseline = PlanEnumerator::new(
-                        graph,
-                        JoinReorderOptions {
-                            history: None,
-                            ..options.clone()
-                        },
-                    )
-                    .with_grouping(grouping);
-                    let plan = match baseline.solve_with_status()?.plan {
-                        Some(plan) => plan,
-                        None => baseline.solve_greedy()?,
-                    };
-                    (baseline, plan)
-                }
-            };
         let kept: JoinSetSet = PlanEnumerator::joins_of(&baseline_plan, &baseline.dp_table)
             .into_iter()
             .map(|(set, _)| set)
