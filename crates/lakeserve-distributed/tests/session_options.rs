@@ -28,6 +28,8 @@ use lakeserve_distributed::{
 };
 use lakeserve_execution::options::default_session_options;
 use lakeserve_mesh::{Coordinator, MeshCompression, Secret};
+use lakeserve_physical_optimizer::parallelism::{local_parallelism, local_scan_cores};
+use lakeserve_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use tokio::runtime::Handle;
 
@@ -156,6 +158,81 @@ fn hash_repartitions(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
     counts
 }
 
+/// Exercise automatic planning and the scan splitting decision on a host
+/// of any size. The executor can have fewer cores available than the plan.
+#[tokio::test]
+async fn local_scan_splitting_respects_the_planned_width_and_load() {
+    let runner = DistributedJobRunnerFactory::new(
+        None,
+        BackgroundOptions {
+            runtime: Handle::current(),
+            scan_bytes_threshold: u64::MAX,
+            max_waiting: 1,
+        },
+    )
+    .create("session".to_string())
+    .unwrap();
+    let parallelism = Arc::new(Parallelism::new(false));
+    let mut options = default_session_options();
+    options.optimizer.repartition_file_min_size = 1;
+    let config = SessionConfig::from(options)
+        .with_target_partitions(192)
+        // 40,000 rows at three rows per batch give 67 partitions when idle.
+        .with_batch_size(3)
+        .with_extension(Arc::new(JobService::new(runner)))
+        .with_extension(Arc::clone(&parallelism));
+    let rules = get_physical_optimizers(PhysicalOptimizerOptions {
+        local_parallelism: local_parallelism(&config),
+        ..Default::default()
+    });
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(config.clone())
+        .with_physical_optimizer_rules(rules)
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.parquet");
+    write_table(&path, 40_000);
+    let query = ctx
+        .read_parquet(path.to_str().unwrap(), ParquetReadOptions::default())
+        .await
+        .unwrap()
+        .aggregate(vec![col("k")], vec![count(col("s"))])
+        .unwrap();
+    let plan = query.clone().create_physical_plan().await.unwrap();
+    assert_eq!(hash_repartitions(&plan), [67]);
+    assert_eq!(local_scan_cores(&plan, &config, 192), 67);
+    assert_eq!(local_scan_cores(&plan, &config, 12), 12);
+
+    // The same session and optimizer see the load of the local runner.
+    // Keep three query streams open until the fourth query has its plan.
+    let service = ctx.extension::<JobService>().unwrap();
+    let mut held = vec![];
+    for _ in 0..3 {
+        let read = ctx
+            .read_empty()
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        held.push(service.runner().execute(&ctx, read).await.unwrap());
+    }
+    assert_eq!(service.runner().topology().running_here, 3);
+    let busy = query.clone().create_physical_plan().await.unwrap();
+    assert_eq!(hash_repartitions(&busy), [48]);
+    drop(held);
+    assert_eq!(service.runner().topology().running_here, 0);
+    assert_eq!(local_scan_cores(&busy, &config, 192), 48);
+    let idle = query.clone().create_physical_plan().await.unwrap();
+    assert_eq!(hash_repartitions(&idle), [67]);
+
+    parallelism.record_set(true);
+    assert_eq!(local_scan_cores(&plan, &config, 192), 192);
+    let pinned = query.create_physical_plan().await.unwrap();
+    assert_eq!(hash_repartitions(&pinned), [192]);
+}
+
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -177,6 +254,7 @@ async fn a_coordinator_with_workers_plans_queries_in_a_workers_cores() {
     let config = SessionConfig::from(options)
         .with_extension(Arc::new(JobService::new(runner)))
         .with_extension(Arc::clone(&parallelism));
+    assert!(local_parallelism(&config).is_none());
     let ctx = SessionContext::new_with_config(config);
     let dir = tempfile::tempdir().unwrap();
     let mut tables = vec![];
