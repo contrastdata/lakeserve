@@ -1241,16 +1241,19 @@ fn metadata_tests<'a>(
     config: &'a FileScanConfig,
     tests: &'a [KeyTest],
     mut row_groups: Option<&'a mut RowGroupBounds<'_>>,
-) -> impl FnMut(&'a PartitionedFile) -> Verdict {
+) -> impl FnMut(&'a PartitionedFile, &mut bool) -> Verdict {
     let mut buckets: HashMap<(usize, &str, u32), Option<Vec<bool>>> = HashMap::new();
+    let mut first = None;
     let mut unavailable = None;
-    move |unit: &'a PartitionedFile| -> Verdict {
+    move |unit: &'a PartitionedFile, uniform: &mut bool| -> Verdict {
+        let mut checked = false;
         for (index, test) in tests.iter().enumerate() {
             let Some(bucket) = unit_bucket(unit, &test.name) else {
                 continue;
             };
             // A unit whose values of the column are all NULL matches no key.
             let Some(number) = bucket.bucket else {
+                *uniform = false;
                 return Verdict::Buckets;
             };
             // Most units share a layout. Remember an unavailable result so a
@@ -1259,20 +1262,33 @@ fn metadata_tests<'a>(
             if unavailable == Some(layout) {
                 continue;
             }
-            let bits = buckets.entry(layout).or_insert_with(|| {
+            let compute = || {
                 if test.bucket_rows > bucket.count as usize {
                     test.set
                         .buckets_from_summary(&bucket.function, bucket.count)
                 } else {
                     test.set.buckets(&bucket.function, bucket.count)
                 }
-            });
+            };
+            // The common case needs no hash table. Once the key or layout
+            // changes, keep testing but require the usual savings.
+            let (initial, values) = first.get_or_insert_with(|| (layout, compute()));
+            let bits = if *initial == layout {
+                values
+            } else {
+                *uniform = false;
+                buckets.entry(layout).or_insert_with(compute)
+            };
             match bits {
                 None => unavailable = Some(layout),
-                Some(bits) if bits.get(number as usize) == Some(&false) => return Verdict::Buckets,
-                _ => {}
+                Some(bits) => match bits.get(number as usize) {
+                    Some(false) => return Verdict::Buckets,
+                    Some(true) => checked = true,
+                    None => {}
+                },
             }
         }
+        *uniform &= checked;
         if let Some(row_groups) = row_groups.as_deref_mut()
             && tests
                 .iter()
@@ -1309,7 +1325,18 @@ fn prune_scan(
             largest_cost = work;
         }
     }
-    // A single surviving unit can make it impossible to save half the cost.
+    // Range filters can already save reads on the workers. An exact bucket
+    // exclusion can also save reading a file whose bounds overlap every key.
+    // Accept a quarter saving only while one bucket test covers every unit.
+    let mut uniform = true;
+    let limit = |uniform: bool| {
+        if uniform {
+            cost - cost.div_ceil(4)
+        } else {
+            cost / 2
+        }
+    };
+    // A dominant survivor still settles a skewed scan at the usual threshold.
     // Check it before materializing any batch, regardless of its scan order.
     if automatic
         && !empty
@@ -1318,7 +1345,7 @@ fn prune_scan(
         && tests.iter().all(|test| {
             unit_bounds(unit, test.column).is_none_or(|(lo, hi)| test.set.may_contain(lo, hi))
         })
-        && remaining_tests(unit) == Verdict::Keep
+        && remaining_tests(unit, &mut uniform) == Verdict::Keep
     {
         return (None, counts.limited(largest_cost, cost));
     }
@@ -1331,12 +1358,12 @@ fn prune_scan(
             if tests
                 .iter()
                 .any(|test| unit_bounds(unit, test.column).is_some())
-                || remaining_tests(unit) != Verdict::Keep
+                || remaining_tests(unit, &mut uniform) != Verdict::Keep
             {
                 break;
             }
             kept_cost += unit_cost(unit);
-            if cost == 0 || kept_cost > cost / 2 {
+            if cost == 0 || kept_cost > limit(uniform) {
                 return (None, counts.limited(kept_cost, cost));
             }
             counts.kept_units += 1;
@@ -1359,7 +1386,7 @@ fn prune_scan(
             let decision = if excluded & (1 << i) != 0 {
                 Verdict::Bounds
             } else {
-                remaining_tests(unit)
+                remaining_tests(unit, &mut uniform)
             };
             keep.push(decision == Verdict::Keep);
             match decision {
@@ -1367,13 +1394,18 @@ fn prune_scan(
                     counts.kept_units += 1;
                     counts.kept_bytes += unit_bytes(unit);
                     kept_cost += unit_cost(unit);
-                    if automatic && (cost == 0 || kept_cost > cost / 2) {
-                        return (None, counts.limited(kept_cost, cost));
-                    }
                 }
-                Verdict::Bounds => counts.by_bounds += 1,
+                Verdict::Bounds => {
+                    uniform = false;
+                    counts.by_bounds += 1;
+                }
                 Verdict::Buckets => counts.by_buckets += 1,
                 Verdict::RowGroups => counts.by_row_groups += 1,
+            }
+            // Even an excluded unit can end uniform coverage. Check here so
+            // the order of the files cannot decide whether to rewrite.
+            if automatic && (kept_cost > limit(uniform) || (cost == 0 && counts.kept_units > 0)) {
+                return (None, counts.limited(kept_cost, cost));
             }
         }
     }

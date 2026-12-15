@@ -235,10 +235,12 @@ avoid reads. To measure the storage effect, compare changes in
 `lakeserve_object_store_get_requests_total` and `lakeserve_object_store_get_bytes_total`
 across the coordinator and workers with `prune_evaluated_builds` on and off.
 
-Automatic pruning stops once the units that must stay cost more than half the scan,
-or a unit must stay and the total estimated cost is zero. The coordinator keeps the
-original scan. `EXPLAIN ANALYZE` shows the cost cutoff and how many units were ruled out
-before the check stopped. That count is a lower bound and contributes only to
+Automatic pruning normally stops when the surviving units cost more than half the scan.
+For [one exact bucket layout](sql-settings.md#joins-pruning) the limit is three quarters.
+A single survivor costing more than half the scan still stops the check, as does any
+survivor when the total cost is zero. The coordinator then keeps the original scan.
+`EXPLAIN ANALYZE` shows the estimated work known to survive and how many units were ruled
+out before the check stopped. That count is a lower bound and contributes only to
 `units_retained_by_cost`, never to the pruned totals.
 
 | Metric | Type | Labels | Meaning | Status |
