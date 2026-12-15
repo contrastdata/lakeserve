@@ -98,6 +98,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Join pruning no longer reports files or bytes saved by a rewrite that failed the plan
+  sanity check. [`EXPLAIN ANALYZE` and the counters](docs/monitoring.md#join-pruning)
+  show how long probe scan checks took and when the cost cutoff kept a scan intact.
 - Query history recorded the rows of an operator whose row counters another operator of the same
   plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
   copies the scan of a dimension's filtered keys below an aggregation that way): each counted the

@@ -80,6 +80,10 @@ def tree(text):
             # Whether a task stopped early depends on when its consumer had enough rows, and how
             # long a step took (such as evaluating a build first) on the run.
             line = re.sub(r'\b\d+ ms\b', 'N ms', line.replace(', stopped before its end', ''))
+            # Compare the units and bytes chosen, ignoring how long the check ran and
+            # how far through the scan it got before reaching the cost cutoff.
+            if line.startswith('scan '):
+                line = re.sub(r', \d+ us(, cost cutoff \(.*\))?$', '', line)
             lines.append(re.sub(r'\s+$', '', line))
     # Sections (a job, a worker's task, an exchange's writer) are listed in the order they ran or
     # were placed, which scheduling decides: compare them as a set.

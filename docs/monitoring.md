@@ -109,7 +109,7 @@ Object store counters count requests to remote (S3) stores.
 
 | Metric | Type | Labels | Meaning | Status |
 |---|---|---|---|---|
-| `lakeserve_object_store_get_requests_total` | counter | | GET requests sent to remote object stores. A warm query sends none. | Stable |
+| `lakeserve_object_store_get_requests_total` | counter | | GET requests that reached remote object stores after cache lookups. | Stable |
 | `lakeserve_object_store_get_bytes_total` | counter | | Bytes requested from remote object stores. | Stable |
 | `lakeserve_object_store_head_requests_total` | counter | | HEAD requests sent. | Stable |
 | `lakeserve_object_store_list_requests_total` | counter | | LIST requests sent. | Stable |
@@ -227,8 +227,19 @@ Present on coordinators that run [background table maintenance](maintenance.md).
 
 Present on every node. These counters cover builds evaluated before placement for sharing,
 adaptive join distribution or explicit join pruning. A cluster can prune files from builds
-it already kept even when `lakeserve.distributed.join_pruning` is off. The pruned counts
-exclude files the coordinator decided to leave to runtime filters.
+it already kept even when `lakeserve.distributed.join_pruning` is off.
+
+Scan counters describe the rewrite that passed the plan sanity check. Pruned bytes count
+whole units removed from the plan. Runtime filters, column projection and caches can already
+avoid reads. To measure the storage effect, compare changes in
+`lakeserve_object_store_get_requests_total` and `lakeserve_object_store_get_bytes_total`
+across the coordinator and workers with `prune_evaluated_builds` on and off.
+
+Automatic pruning stops once the units that must stay cost more than half the scan,
+or a unit must stay and the total estimated cost is zero. The coordinator keeps the
+original scan. `EXPLAIN ANALYZE` shows the cost cutoff and how many units were ruled out
+before the check stopped. That count is a lower bound and contributes only to
+`units_retained_by_cost`, never to the pruned totals.
 
 | Metric | Type | Labels | Meaning | Status |
 |---|---|---|---|---|
@@ -256,6 +267,10 @@ exclude files the coordinator decided to leave to runtime filters.
 | `lakeserve_join_pruning_builds_reused_total` | counter | | Coordinator build evaluations skipped by using cached pruning keys. | Experimental |
 | `lakeserve_join_pruning_build_rows_total` | counter | | Rows of the build sides evaluated first. | Experimental |
 | `lakeserve_join_pruning_build_micros_total` | counter | | Microseconds queries waited for those build sides. | Experimental |
+| `lakeserve_join_pruning_scans_considered_total` | counter | | Probe scans checked for pruning, including scans left intact. | Experimental |
+| `lakeserve_join_pruning_scan_micros_total` | counter | | Microseconds spent checking and regrouping those scans. | Experimental |
+| `lakeserve_join_pruning_scans_cost_limited_total` | counter | | Probe scans left intact at the automatic cost cutoff. | Experimental |
+| `lakeserve_join_pruning_units_retained_by_cost_total` | counter | | Units already ruled out at the cutoff but kept in the plan. | Experimental |
 | `lakeserve_join_pruning_units_considered_total` | counter | | Units (files or row groups) of scans that pruning joins reached. | Experimental |
 | `lakeserve_join_pruning_bytes_considered_total` | counter | | Bytes of those units. | Experimental |
 | `lakeserve_join_pruning_units_pruned_bounds_total` | counter | | Units dropped because their file bounds held no build key. | Experimental |
@@ -350,7 +365,7 @@ The service name is `lakeserve`.
 | `Placement: fan_out(N)`, `single_worker` or `coordinator`, then `, full` or `, partial (Operator, ...)` | First line of the distributed plan | Worker count, and whether the coordinator only gathers and finishes (`full`) or also runs the named operators (`partial`). Ends with `; N dynamic filters stripped` when scans lost dynamic filters. | Stable |
 | `Placement: coordinator (REASON)` or `(REASON: DETAIL)` | A query the coordinator keeps whole | Why, with the reasons of `lakeserve_query_placements_total`. | Stable |
 | `Placement: decided once its scalar subqueries are evaluated` | A query with uncorrelated scalar subqueries | `EXPLAIN` does not run them, so placement is unknown. | Stable |
-| `Join pruning:` | `EXPLAIN ANALYZE` of a query whose joins' build sides were evaluated first | A summary, then `build N (wave W, REASON): OUTCOME, ROWS rows, BYTES bytes, MS ms, keys ...` per build and `scan TABLE: units A->B (bounds -x, buckets -y, row groups -z), bytes C->D` per pruned scan. | Experimental |
+| `Join pruning:` | `EXPLAIN ANALYZE` of a query whose joins' build sides were evaluated first | A summary, then `build N (wave W, REASON): OUTCOME, ROWS rows, BYTES bytes, MS ms, keys ...` per build and `scan TABLE: units A->B (bounds -x, buckets -y, row groups -z), bytes C->D, T us` per checked scan, with the cost cutoff when reached. A rejected rewrite reports that it kept the original plan. | Experimental |
 | `Job I of N, before the last (...)` | `EXPLAIN ANALYZE` of a query that ran more than one job | Plan and metrics of each earlier job: a scalar subquery, a build evaluated first, a group limit's keys, or a failed run that was retried. | Stable |
 | `Stages of query ID on workers:` | `EXPLAIN ANALYZE` on a coordinator with workers | Each stage's plan with its worker's metrics, as `Task on worker W` or `Exchange E written by worker W`, plus `, attempt N` and `, stopped before its end` where they apply. | Stable |
 | `== Physical Plan (with fingerprints) ==` | `EXPLAIN VERBOSE` while `lakeserve.reuse.enabled` is true (the default) | Each node's reuse fingerprint, or why it has none. | Experimental |

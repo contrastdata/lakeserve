@@ -14,6 +14,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -101,6 +102,13 @@ pub struct JoinPruningCounters {
     pub joins_abandoned: AtomicU64,
     pub build_rows: AtomicU64,
     pub build_micros: AtomicU64,
+    /// Probe scans checked in the chosen rewrite and time spent checking and regrouping them.
+    pub scans_considered: AtomicU64,
+    pub scan_micros: AtomicU64,
+    /// Scans left intact by the automatic cost cutoff.
+    pub scans_cost_limited: AtomicU64,
+    /// Units already ruled out at the cutoff but left in the scan.
+    pub units_retained_by_cost: AtomicU64,
     /// Units of the scans the selected joins reached, and their bytes.
     pub units_considered: AtomicU64,
     pub bytes_considered: AtomicU64,
@@ -147,6 +155,10 @@ impl JoinPruningCounters {
             joins_abandoned: AtomicU64::new(0),
             build_rows: AtomicU64::new(0),
             build_micros: AtomicU64::new(0),
+            scans_considered: AtomicU64::new(0),
+            scan_micros: AtomicU64::new(0),
+            scans_cost_limited: AtomicU64::new(0),
+            units_retained_by_cost: AtomicU64::new(0),
             units_considered: AtomicU64::new(0),
             bytes_considered: AtomicU64::new(0),
             units_pruned_bounds: AtomicU64::new(0),
@@ -1005,6 +1017,34 @@ struct ScanPruning {
     by_bounds: usize,
     by_buckets: usize,
     by_row_groups: usize,
+    cost_limit: Option<CostLimit>,
+    micros: u64,
+}
+
+/// Evidence at the point we stopped. The rest of the scan need not have been tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CostLimit {
+    kept: u64,
+    total: u64,
+    ruled_out: usize,
+}
+
+impl ScanPruning {
+    /// Preserve the reason for keeping the original scan without crediting any savings.
+    fn limited(self, kept: u64, total: u64) -> Self {
+        Self {
+            units: self.units,
+            bytes: self.bytes,
+            kept_units: self.units,
+            kept_bytes: self.bytes,
+            cost_limit: Some(CostLimit {
+                kept,
+                total,
+                ruled_out: self.by_bounds + self.by_buckets + self.by_row_groups,
+            }),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1269,16 +1309,6 @@ fn prune_scan(
             largest_cost = work;
         }
     }
-    let unchanged = (
-        None,
-        ScanPruning {
-            units: counts.units,
-            bytes: counts.bytes,
-            kept_units: counts.units,
-            kept_bytes: counts.bytes,
-            ..ScanPruning::default()
-        },
-    );
     // A single surviving unit can make it impossible to save half the cost.
     // Check it before materializing any batch, regardless of its scan order.
     if automatic
@@ -1290,7 +1320,7 @@ fn prune_scan(
         })
         && remaining_tests(unit) == Verdict::Keep
     {
-        return unchanged;
+        return (None, counts.limited(largest_cost, cost));
     }
     let mut kept_cost = 0;
     // Skip an initial run of units with no bounds and no bucket exclusion.
@@ -1307,7 +1337,7 @@ fn prune_scan(
             }
             kept_cost += unit_cost(unit);
             if cost == 0 || kept_cost > cost / 2 {
-                return unchanged;
+                return (None, counts.limited(kept_cost, cost));
             }
             counts.kept_units += 1;
             counts.kept_bytes += unit_bytes(unit);
@@ -1338,7 +1368,7 @@ fn prune_scan(
                     counts.kept_bytes += unit_bytes(unit);
                     kept_cost += unit_cost(unit);
                     if automatic && (cost == 0 || kept_cost > cost / 2) {
-                        return unchanged;
+                        return (None, counts.limited(kept_cost, cost));
                     }
                 }
                 Verdict::Bounds => counts.by_bounds += 1,
@@ -1741,8 +1771,10 @@ pub(crate) struct Report {
     build_millis: u128,
     keys: Vec<usize>,
     builds: Vec<BuildReport>,
-    /// Each pruned scan's table and what pruning did to it.
+    /// Each checked scan's table and what pruning did to it.
     scans: Vec<(String, ScanPruning)>,
+    /// The sanity check rejected the rewrite and the original plan ran.
+    rejected: bool,
     millis: u128,
     /// The bytes of evaluated builds reserved in the server's memory pool for the query.
     reserved: usize,
@@ -1814,18 +1846,36 @@ impl Report {
                 build.substituted
             ));
         }
+        if self.rejected {
+            lines.push("sanity check rejected the rewrite, original plan kept".into());
+        }
         for (table, scan) in &self.scans {
-            lines.push(format!(
+            let mut line = format!(
                 "scan {table}: units {}->{} (bounds -{}, buckets -{}, row groups -{}), \
-                 bytes {}->{}",
+                 bytes {}->{}, {} us",
                 scan.units,
                 scan.kept_units,
                 scan.by_bounds,
                 scan.by_buckets,
                 scan.by_row_groups,
                 scan.bytes,
-                scan.kept_bytes
-            ));
+                scan.kept_bytes,
+                scan.micros
+            );
+            if let Some(limit) = scan.cost_limit {
+                line.push_str(", cost cutoff (");
+                if limit.total == 0 {
+                    line.push_str("zero estimated cost");
+                } else {
+                    let _ = write!(
+                        line,
+                        "kept at least {}/{} estimated cost",
+                        limit.kept, limit.total
+                    );
+                }
+                let _ = write!(line, ", units ruled out so far {})", limit.ruled_out);
+            }
+            lines.push(line);
         }
         lines
     }
@@ -2383,8 +2433,10 @@ impl DistributedJobRunner {
                         // Automatic pruning uses just the file metadata in this plan.
                         let levels = (options.join_pruning && options.join_pruning_row_groups)
                             .then_some(&mut row_groups);
-                        let (pruned, counts) =
+                        let scan_started = Instant::now();
+                        let (pruned, mut counts) =
                             prune_scan(config, &scan_tests, empty, levels, automatic);
+                        counts.micros = scan_started.elapsed().as_micros() as u64;
                         scan_report.push((scan_table(config), counts));
                         if let Some(mut pruned) = pruned {
                             if !options.join_pruning_replicate_by_bytes_before {
@@ -2421,22 +2473,23 @@ impl DistributedJobRunner {
             (rewritten, scan_report) = rewrite(true)?;
             report.rehashed = true;
         }
-        for (_, counts) in &scan_report {
-            record(counts);
-        }
-        report.scans.extend(scan_report);
         report.millis = started.elapsed().as_millis();
         if let Err(e) = sane(&rewritten) {
             log::warn!(
                 "join pruning: the rewritten plan fails the sanity check; running it as planned: {e}"
             );
             JOIN_PRUNING.plans_rejected.fetch_add(1, Ordering::Relaxed);
+            report.rejected = true;
             return Ok(Pruned {
                 plan,
                 report: Some(report),
                 memory: None,
             });
         }
+        for (_, counts) in &scan_report {
+            record(counts);
+        }
+        report.scans = scan_report;
         report.reserved = memory.size();
         log_report(&report);
         Ok(Pruned {
@@ -2994,8 +3047,17 @@ impl KeyCollector {
 }
 
 fn record(counts: &ScanPruning) {
+    JoinPruningCounters::add(&JOIN_PRUNING.scans_considered, 1);
+    JOIN_PRUNING
+        .scan_micros
+        .fetch_add(counts.micros, Ordering::Relaxed);
     JoinPruningCounters::add(&JOIN_PRUNING.units_considered, counts.units);
     JoinPruningCounters::add(&JOIN_PRUNING.bytes_considered, counts.bytes as usize);
+    if let Some(limit) = counts.cost_limit {
+        JoinPruningCounters::add(&JOIN_PRUNING.scans_cost_limited, 1);
+        JoinPruningCounters::add(&JOIN_PRUNING.units_retained_by_cost, limit.ruled_out);
+        return;
+    }
     JoinPruningCounters::add(&JOIN_PRUNING.units_pruned_bounds, counts.by_bounds);
     JoinPruningCounters::add(&JOIN_PRUNING.units_pruned_buckets, counts.by_buckets);
     JoinPruningCounters::add(&JOIN_PRUNING.units_pruned_row_groups, counts.by_row_groups);

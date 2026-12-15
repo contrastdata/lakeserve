@@ -16,7 +16,7 @@ use lakeserve_execution::options::default_session_options;
 
 const FILES: u64 = 192;
 
-fn counters() -> [u64; 6] {
+fn counters() -> [u64; 8] {
     [
         &JOIN_PRUNING.build_once_selected,
         &JOIN_PRUNING.joins_evaluated,
@@ -24,6 +24,8 @@ fn counters() -> [u64; 6] {
         &JOIN_PRUNING.joins_summary_only,
         &JOIN_PRUNING.units_pruned_bounds,
         &JOIN_PRUNING.plans_rejected,
+        &JOIN_PRUNING.scans_considered,
+        &JOIN_PRUNING.scans_cost_limited,
     ]
     .map(|value| value.load(Ordering::Relaxed))
 }
@@ -164,7 +166,9 @@ async fn compare(layouts: &[(i64, Build)], rounds: usize) {
                         u64::from(capped),
                         0,
                         dropped,
-                        0
+                        0,
+                        u64::from(enabled && !capped),
+                        u64::from(enabled && !capped && dropped == 0),
                     ]
                 );
                 let mut got = vec![];
