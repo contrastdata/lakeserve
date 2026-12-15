@@ -26,6 +26,7 @@ use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::topology::{Role, Site};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::reuse_rows::reuse_stage;
+use lakeserve_execution::shared_subplans::share_subplans;
 use lakeserve_mesh::proto::FileTable;
 use lakeserve_physical_optimizer::parallelism::local_scan_cores;
 
@@ -66,6 +67,8 @@ pub(crate) enum Step {
     ReuseStage,
     SpillingJoins,
     RestoreOrderings,
+    ShareSubplans,
+    CompressColumns,
 }
 
 impl Step {
@@ -80,9 +83,12 @@ impl Step {
     ///   joins may spill;
     /// - joins steal after their runtime filters attach, which decide when they read their probe
     ///   sides;
-    /// - a stage is reused before its joins spill; orderings are restored last, right after the
-    ///   joins that may spill, as a join that spills does not keep its order.
-    pub(crate) const ORDER: [Step; 12] = [
+    /// - a stage is reused before its joins spill. Orderings are restored after
+    ///   spilling, as a join that spills does not keep its order;
+    /// - identify repeated work on the original, shareable columns before adding
+    ///   any execution-local dictionary. Encoding checks the new plan's input
+    ///   requirements and never changes the layout of shared rows.
+    pub(crate) const ORDER: [Step; 14] = [
         Step::BindSharedBuilds,
         Step::AttachFileTables,
         Step::LargeScansApart,
@@ -95,6 +101,8 @@ impl Step {
         Step::ReuseStage,
         Step::SpillingJoins,
         Step::RestoreOrderings,
+        Step::ShareSubplans,
+        Step::CompressColumns,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -109,6 +117,8 @@ impl Step {
             Step::AttachFilterBuilds => "attach_filter_builds",
             Step::StealJoins => "steal_joins",
             Step::ReuseStage => "reuse_stage",
+            Step::ShareSubplans => "share_subplans",
+            Step::CompressColumns => "compress_columns",
             Step::SpillingJoins => "spilling_joins",
             Step::RestoreOrderings => "restore_orderings",
         }
@@ -155,14 +165,18 @@ impl Step {
                 No("no exchange feeds it; gathers bind their own inputs")
             }
             (Step::ReuseStage, Local | CoordinatorRemainder) => {
-                No("whole-plan subplan reuse runs after preparation on the coordinator")
+                No("the coordinator reuses subplans of the placed query")
+            }
+            (Step::ShareSubplans, Local | CoordinatorRemainder) => Yes,
+            (Step::ShareSubplans, WorkerWhole | WorkerStage) => {
+                No("the coordinator placed the repeated work")
             }
             (Step::StealJoins, WorkerWhole | WorkerStage) => Yes,
             (Step::StealJoins, Local | CoordinatorRemainder) => {
                 No("its partitions are not hashed by an exchange")
             }
             (
-                Step::SpillingJoins | Step::RestoreOrderings,
+                Step::CompressColumns | Step::SpillingJoins | Step::RestoreOrderings,
                 Local | WorkerWhole | WorkerStage | CoordinatorRemainder,
             ) => Yes,
         }
@@ -331,6 +345,13 @@ async fn run(
                 false => Ok(plan),
             }
         }
+        Step::ShareSubplans => match effects(&plan)? {
+            Effects::None => share_subplans(plan, env.config.options(), &crate::runner::gathers),
+            _ => Ok(plan),
+        },
+        Step::CompressColumns => {
+            lakeserve_execution::optimizer::compression::compress(plan, env.config, &env.site)
+        }
         Step::SpillingJoins => spilling_joins(
             plan,
             ordered_join_budget(
@@ -356,7 +377,9 @@ mod tests {
                 "scans_in_parts",
                 "overlap_remote_reads",
                 "spilling_joins",
-                "restore_orderings"
+                "restore_orderings",
+                "share_subplans",
+                "compress_columns"
             ]
         );
         let worker = [
@@ -370,6 +393,7 @@ mod tests {
             "reuse_stage",
             "spilling_joins",
             "restore_orderings",
+            "compress_columns",
         ];
         assert_eq!(steps_for(Role::WorkerWhole), worker);
         assert_eq!(steps_for(Role::WorkerStage), worker);
@@ -379,7 +403,9 @@ mod tests {
                 "large_scans_apart",
                 "scans_in_parts",
                 "spilling_joins",
-                "restore_orderings"
+                "restore_orderings",
+                "share_subplans",
+                "compress_columns"
             ]
         );
     }

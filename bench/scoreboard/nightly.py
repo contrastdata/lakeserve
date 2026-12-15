@@ -89,29 +89,29 @@ def prepare(a):
         raise SystemExit('--forks must name the DataFusion fork commit, as Cargo.lock resolves it')
     inputs = WORK / 'input'
     arms = inputs / 'arms'
-    latest = latest_release()
-    release_archive(latest, arms / 'release')
-    meta_arms = {}
-    if a.main:
-        (arms / 'main').mkdir(parents=True, exist_ok=True)
-        (arms / 'main' / ARCHIVE).write_bytes(pathlib.Path(a.main).read_bytes())
-        name = a.name or f'main {a.sha[:9]}'
-    else:
-        release_archive(latest, arms / 'main')
-        name = f'{latest} standing in for main'
-    meta_arms['main'] = dict(role='main', name=name, binary='main')
-    meta_arms['main_b'] = dict(role='main_b', name=name, binary='main')
-    meta_arms['release'] = dict(role='release', name=latest, binary='release')
-    green = s3_json('state/last-green.json') if a.main else None
-    if green and green['sha'] != a.sha:
-        (arms / 'prev').mkdir(parents=True, exist_ok=True)
-        aws('s3', 'cp', '--only-show-errors', f's3://{BUCKET}/{green["key"]}', str(arms / 'prev' / ARCHIVE))
-        meta_arms['prev'] = dict(role='prev', name=f'main {green["sha"][:9]}, passed {green["date"]}',
-                                 binary='prev')
-    for tag in filter(None, a.anchors.split(',')):
-        if tag != latest:
-            release_archive(tag, arms / tag)
-            meta_arms[tag] = dict(role='anchor', name=tag, binary=tag)
+    # Direct comparison for this temporary branch. Use two fresh starts per
+    # binary per round. Both reference slots are the exact same unmodified parent.
+    # All nightly suites and the scoring rules are unchanged.
+    if a.untrusted or not a.main or a.anchors:
+        raise SystemExit('This comparison requires the two local build artifacts')
+    candidate = pathlib.Path(a.main)
+    baseline = candidate.with_name('baseline-' + ARCHIVE)
+    for label, source in [('candidate', candidate), ('baseline', baseline)]:
+        data = source.read_bytes()
+        checksum = source.with_name(source.name + '.sha256').read_text().strip()
+        if hashlib.sha256(data).hexdigest() != checksum:
+            raise SystemExit(f'bad {label} checksum')
+        (arms / label).mkdir(parents=True, exist_ok=True)
+        (arms / label / ARCHIVE).write_bytes(data)
+        print(label, checksum)
+    treatment = 'PR 5a2790803 on d7cb9730f'
+    control = 'main d7cb9730f'
+    meta_arms = {
+        'candidate': dict(role='main', name=treatment, binary='candidate'),
+        'baseline': dict(role='prev', name=control, binary='baseline'),
+        'candidate_b': dict(role='main_b', name=treatment, binary='candidate'),
+        'baseline_b': dict(role='release', name=control, binary='baseline'),
+    }
     # DataFusion's TPC-DS queries, from the fork commit the build is pinned to.
     fork = WORK / 'datafusion'
     queries = 'datafusion/core/tests/tpc-ds'
