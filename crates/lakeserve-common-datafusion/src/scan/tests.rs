@@ -138,8 +138,7 @@ impl ObjectStore for ControlledStore {
     }
 }
 
-/// A Parquet file of one Int64 column `id` holding `values`, with a Bloom filter large enough
-/// to be probed.
+/// A Parquet file of one Int64 column `id` holding `values`, with a Bloom filter per group.
 pub(super) fn file_with_bloom_filter(values: Range<i64>) -> Result<Bytes> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(
@@ -249,7 +248,7 @@ async fn local_probe_reads_the_file_once_and_keeps_it_on_error() -> Result<()> {
     let file = PartitionedFile::from(controlled.inner.head(&path).await?);
     let store = controlled.clone() as Arc<dyn ObjectStore>;
     let pruning = id_equals(345_678)?;
-    let probing = Probing::new(true);
+    let probing = Probing::new(true, None);
     // Both groups' headers and blocks must arrive together, with the file kept
     // for the second group's hit.
     controlled.gates[&path].notify_one();
@@ -311,6 +310,134 @@ async fn small_filters_do_not_dilute_selective_local_probes() -> Result<()> {
             .iter()
             .all(|file| file.extensions.contains::<PlannedReads>())
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() -> Result<()> {
+    for rows in [1_000, 201_000] {
+        let data = file_with_bloom_filter(0..rows)?;
+        let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
+        let filters = metadata
+            .row_groups()
+            .iter()
+            .map(|g| Sbbf::read_from_column_chunk(g.column(0), &data).map(|f| f.expect("filter")))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let absent = (-1_000_i64..0)
+            .find(|v| filters.iter().all(|f| !f.check(v)))
+            .expect("miss");
+        let store = Arc::new(InMemory::new());
+        let file = same_files(&store, &data, 1).await?.remove(0);
+        let store = store as Arc<dyn ObjectStore>;
+        let tail = metadata.row_group(metadata.num_row_groups() - 1).column(0);
+        let offset = tail.bloom_filter_offset().expect("tail filter") as u64;
+        let range = offset..offset + tail.bloom_filter_length().expect("length") as u64;
+        assert!(range.end - range.start <= 64 * 1024);
+        let tail_range = range.clone();
+        let cached: Arc<CachedProbe> = Arc::new(move |_, wanted| {
+            (wanted == &tail_range).then(|| data.slice(wanted.start as usize..wanted.end as usize))
+        });
+        let probing = Probing::new(false, Some(cached));
+        // An Iceberg id must match by id. A bad one cannot fall back to a column
+        // by name, even if that would rule the file out.
+        let mut bad_id = id_equals(absent)?;
+        let field = Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+            datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY.into(),
+            "bad".into(),
+        )]));
+        bad_id.file_schema = Arc::new(Schema::new(vec![field]));
+        assert!(
+            bad_id
+                .probe(&store, &file, &metadata, &probing)
+                .await
+                .is_some()
+        );
+        for wanted in [0, rows - 1, absent] {
+            let kept = id_equals(wanted)?
+                .probe(&store, &file, &metadata, &probing)
+                .await;
+            assert_eq!(kept.is_none(), wanted == absent);
+            if let Some(reads) = kept {
+                assert_eq!(reads.len(), if rows > 1_000 { 2 } else { 0 });
+            }
+        }
+        // Missing, incomplete and invalid bytes cannot prove absence.
+        for bytes in [
+            None,
+            Some(Bytes::from_static(b"cut short")),
+            Some(Bytes::from(vec![0; (range.end - range.start) as usize])),
+        ] {
+            let tail_range = range.clone();
+            let probing = Probing::new(
+                false,
+                Some(Arc::new(move |_, wanted| {
+                    if wanted == &tail_range {
+                        bytes.clone()
+                    } else {
+                        None
+                    }
+                })),
+            );
+            let reads = id_equals(absent)?
+                .probe(&store, &file, &metadata, &probing)
+                .await
+                .expect("kept");
+            assert_eq!(reads.len(), if rows > 1_000 { 2 } else { 0 });
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unproductive_cached_filters_stop_early() -> Result<()> {
+    let data = file_with_bloom_filter(0..1_000)?;
+    let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
+    let store = Arc::new(InMemory::new());
+    let file = same_files(&store, &data, 1).await?.remove(0);
+    let store = store as Arc<dyn ObjectStore>;
+    let pruning = id_equals(42)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let cached: Arc<CachedProbe> = Arc::new(move |_, range| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Some(data.slice(range.start as usize..range.end as usize))
+    });
+    let probing = Probing::new(false, Some(cached));
+    for _ in 0..PROBE_SAMPLE_FILES {
+        assert!(probing.take());
+        assert!(
+            pruning
+                .probe(&store, &file, &metadata, &probing)
+                .await
+                .is_some()
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_remote_blocks_still_reach_workers_without_a_store_read() -> Result<()> {
+    let data = file_with_bloom_filter(0..200_000)?;
+    let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
+    let file = same_files(&InMemory::new(), &data, 1).await?.remove(0);
+    // An empty store cannot supply the header or the block.
+    let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let held = data.clone();
+    let probing = Probing::new(
+        false,
+        Some(Arc::new(move |_, range| {
+            Some(held.slice(range.start as usize..range.end as usize))
+        })),
+    );
+    let reads = id_equals(12)?
+        .probe(&store, &file, &metadata, &probing)
+        .await
+        .expect("kept");
+    assert_eq!(reads.len(), 2);
+    for (range, bytes) in reads {
+        assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+    }
     Ok(())
 }
 
@@ -404,7 +531,12 @@ async fn different_columns_can_rule_out_different_row_groups() -> Result<()> {
     let store = store as Arc<dyn ObjectStore>;
     assert!(
         pruning
-            .probe(&store, &files[0], &Arc::new(metadata), &Probing::new(true))
+            .probe(
+                &store,
+                &files[0],
+                &Arc::new(metadata),
+                &Probing::new(true, None)
+            )
             .await
             .is_none()
     );

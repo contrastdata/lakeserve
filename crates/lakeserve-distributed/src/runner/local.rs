@@ -197,6 +197,7 @@ mod tests {
             bytes_in_flight: None,
             read_room: None,
             cached_bytes: None,
+            cached_probe: None,
         };
         let config = SessionConfig::from(default_session_options())
             .with_target_partitions(4)

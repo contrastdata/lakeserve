@@ -390,6 +390,15 @@ impl Node {
                             let cache = Arc::clone(&cache);
                             Arc::new(move || cache.read_room())
                         }),
+                        cached_probe: Some({
+                            let cache = Arc::clone(&cache);
+                            Arc::new(move |store| {
+                                let served = cache.served(store)?;
+                                Some(Arc::new(move |meta, range| {
+                                    served.cached_probe(meta, range)
+                                }))
+                            })
+                        }),
                         cached_bytes: Some({
                             let cache = Arc::clone(&cache);
                             Arc::new(move |store, path, ranges| {

@@ -300,6 +300,24 @@ impl BlockCacheObjectStore {
         files.get(id, self.fill)
     }
 
+    /// A probe that can be answered now. Use the usual checked pieces, but leave a
+    /// missing slice or a page that would need disk I/O to the scan. In particular,
+    /// eviction cannot turn this read into a request to the store.
+    pub fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes> {
+        let files = self.cache.files.as_ref()?;
+        let key = self.location_key(&meta.location);
+        let object = self.cache.known(&key)?;
+        if !object.is_version_of(meta) || range.is_empty() || range.end > meta.size {
+            return None;
+        }
+        let pieces = self.cached_pieces(files, &object, range, Unit::Slice, None)?;
+        self.record_pieces(&pieces);
+        match files.start_read(PiecesRead::new(pieces)).ok()? {
+            Reading::Read(bytes) => Some(bytes),
+            Reading::Waiting(_) => None,
+        }
+    }
+
     /// The bytes of `ranges` of the object at `location` that the cache holds, as reads know
     /// the object: in its blocks, or in the slices of the blocks it holds in part. None of an
     /// object that reads have not learned.

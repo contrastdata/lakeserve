@@ -237,6 +237,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Ordered scans, single-file scans and scans without usable estimates keep their
   usual parallelism.
 
+- For Iceberg lookups on remote stores, planning can now use small Parquet Bloom
+  filters already in memory, including a short final row group fetched with the footer.
+  It skips a file only if every group rules out the lookup. It also reads cached blocks
+  of large filters directly and still passes them to workers for files it keeps.
+
 - For Iceberg lookups on local files, planning reads a Parquet file's Bloom filter headers
   and blocks in one batch. It weighs the ranges read to rule files out against those read
   for files it keeps. Small or missing filters no longer count against useful reads on other
