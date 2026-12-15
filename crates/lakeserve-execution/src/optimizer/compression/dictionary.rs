@@ -17,6 +17,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::GroupSelection;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr_common::distinct_views::distinct_views;
 use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
 use datafusion::physical_plan::aggregates::order::GroupClustering;
 use datafusion::physical_plan::metrics::{
@@ -69,16 +70,24 @@ impl Dictionary {
         Ok(Self(Arc::new(Mutex::new(Some(state)))))
     }
 
+    /// Different substrings can overlap in one buffer. Count their logical
+    /// lengths, discounting repeated views of the same dictionary page value
+    /// when the sum exceeds the size of the buffers.
+    fn value_bytes(array: &ArrayRef) -> Result<usize> {
+        if *array.data_type() != DataType::Utf8View {
+            return Ok(array.to_data().get_slice_memory_size()?);
+        }
+        let view = array.as_string_view();
+        let bytes = view.total_buffer_bytes_used();
+        if bytes > view.data_buffers().iter().map(|b| b.len()).sum()
+            && let Some(distinct) = distinct_views(view)?
+        {
+            return Ok(distinct.values.as_string_view().total_buffer_bytes_used());
+        }
+        Ok(bytes)
+    }
+
     fn encode(&self, array: &ArrayRef, context: &TaskContext) -> Result<ArrayRef> {
-        // Estimate just this slice. A view can point into a much larger buffer,
-        // or repeat the same dictionary page value many times.
-        let bytes = if *array.data_type() == DataType::Utf8View {
-            let view = array.as_string_view();
-            let buffers = view.data_buffers().iter().map(|b| b.len()).sum();
-            view.total_buffer_bytes_used().min(buffers)
-        } else {
-            array.to_data().get_slice_memory_size()?
-        };
         let ids = {
             let mut slot = self
                 .0
@@ -91,6 +100,13 @@ impl Dictionary {
             let reservation = state.reservation.get_or_insert_with(|| {
                 MemoryConsumer::new("DictionaryEncode").register(context.memory_pool())
             });
+            // The string maps report their current size from size_to_intern.
+            // Reserve per-row space before any scratch work on repeated views,
+            // then reserve the text itself before copying it.
+            reservation.try_resize(groups.size_to_intern(array.len()))?;
+            let entries = array.len().saturating_mul(BYTES_PER_LABEL);
+            reservation.try_grow_ahead(entries)?;
+            let bytes = Self::value_bytes(array)?;
             // An underestimate must lead to a memory retry, never a truncated
             // key or an overflow in the 32-bit offsets of a Utf8 value buffer.
             if groups.len().saturating_add(array.len()) > u32::MAX as usize
@@ -101,15 +117,13 @@ impl Dictionary {
                     "dictionary too large".into(),
                 ));
             }
-            // The string maps report their current size from size_to_intern.
-            // Reserve for new labels before copying and reconcile any capacity
-            // changes (including a rehash) with the actual allocation afterwards.
-            reservation.try_resize(groups.size_to_intern(array.len()))?;
-            let growth = bytes.saturating_add(array.len().saturating_mul(BYTES_PER_LABEL));
-            reservation.try_grow_ahead(growth)?;
+            if bytes != 0 {
+                reservation.try_grow_ahead(bytes)?;
+            }
             let mut ids = Vec::with_capacity(array.len());
             groups.intern(std::slice::from_ref(array), &mut ids)?;
-            reservation.backed(growth);
+            // Reconcile capacity changes, including a possible rehash.
+            reservation.backed(entries.saturating_add(bytes));
             reservation.try_resize(groups.size())?;
             *slot = Some(state);
             ids
@@ -344,7 +358,8 @@ impl ExecutionPlan for DictionaryExec {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{StringArray, StringViewArray};
+    use datafusion::arrow::array::{StringArray, StringViewArray, StringViewBuilder};
+    use datafusion::arrow::buffer::Buffer;
     use datafusion::arrow::datatypes::Field;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -472,6 +487,32 @@ mod tests {
             let values = d.decode(&keys, small.data_type())?;
             assert_eq!(values.as_ref(), small.as_ref());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_substrings_are_charged_before_interning() -> Result<()> {
+        // A different prefix of one dictionary entry per row. The backing
+        // buffer is small, but interning copies each distinct prefix.
+        let mut builder = StringViewBuilder::new();
+        let bytes = 32 * 1024;
+        let block = builder.append_block(Buffer::from(vec![b'x'; bytes as usize]));
+        let lengths = bytes - 511..=bytes;
+        for len in lengths.clone() {
+            builder.try_append_view(block, 0, len)?;
+        }
+        let input: ArrayRef = Arc::new(builder.finish());
+        assert_eq!(
+            Dictionary::value_bytes(&input)?,
+            lengths.sum::<u32>() as usize
+        );
+        let ctx = context(256 << 10)?;
+        let d = dictionary(DataType::Utf8View)?;
+        assert!(matches!(
+            d.encode(&input, &ctx),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(ctx.memory_pool().reserved(), 0);
         Ok(())
     }
 
