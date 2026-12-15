@@ -81,6 +81,12 @@ the coordinator can raise its estimate using recent executions of the same filte
 and aggregates. A limit, an ordered or bucketed scan, a join or a hash exchange disqualifies
 the plan.
 
+The coordinator learns and uses these costs only when the workers have no outstanding tasks
+at placement. A long scan can then use idle workers to finish sooner. When queries overlap,
+giving the scan more workers can make a later short query wait on every worker. Placement
+then uses the ordinary estimates from bytes, locality and queues. It can still spread a scan
+over the workers holding its ranges. The next idle placement can use any unexpired samples.
+
 When one worker runs the entire query successfully, its final message can report elapsed time
 and the time the query's tasks spent running in CPU slots. This excludes waiting for slots and
 work attributed to other queries. It estimates CPU use because a task can be descheduled while

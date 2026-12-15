@@ -806,11 +806,6 @@ fn single_worker_ranking(
         && scans.ranges() > 1
         && stages == 1
         && !collects;
-    let shape = if single_scan {
-        execution_shape(plan, scans)
-    } else {
-        None
-    };
     let reads = if workers.len() > 1 && options.spread_by_cost && collects {
         spread_reads(plan, scans, options, workers)
     } else {
@@ -828,7 +823,7 @@ fn single_worker_ranking(
         options,
         weighing,
         peer_reads,
-        shape,
+        single_scan.then_some((plan, scans)),
     );
     // A limit can rule out learning without changing the input to placement.
     if single_scan {
@@ -876,12 +871,18 @@ fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> (usize, bool) {
 
 /// Distinguish computations over the same columns. Only a single chain
 /// over an independently splittable scan can use a whole-query sample.
-fn execution_shape(plan: &Arc<dyn ExecutionPlan>, scans: &SingleWorkerScans<'_>) -> Option<u64> {
+fn execution_key(
+    plan: &Arc<dyn ExecutionPlan>,
+    scans: &SingleWorkerScans<'_>,
+    ranges: u64,
+    decoded: u64,
+) -> Option<u64> {
     use std::hash::{Hash, Hasher};
 
     use datafusion::physical_expr::Partitioning;
 
     let mut hash = twox_hash::XxHash3_64::default();
+    (ranges, decoded).hash(&mut hash);
     let visited = plan
         .apply(|node| {
             if node.fetch().is_some() || node.is::<GlobalLimitExec>() {
@@ -957,7 +958,7 @@ fn whole_or_spread<'a>(
     options: &DistributedOptions,
     weighing: Weighing,
     peer_reads: bool,
-    shape: Option<u64>,
+    scan: Option<(&Arc<dyn ExecutionPlan>, &SingleWorkerScans<'_>)>,
 ) -> Weighed {
     if workers.len() < 2 || !options.spread_by_cost {
         let ranges = splits.map(|(split, _)| split);
@@ -969,12 +970,13 @@ fn whole_or_spread<'a>(
     let splits: Vec<_> = splits.collect();
     let recent = cluster.recent(workers);
     let ranges = work_key(&splits);
-    let work = shape.map(|shape| {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = twox_hash::XxHash3_64::default();
-        (ranges, shape, decoded).hash(&mut hasher);
-        hasher.finish()
-    });
+    // A long scan can use the idle workers to finish sooner. Once queries
+    // overlap, splitting it can leave a later short query no worker of
+    // its own. Use the usual locality and queue costs then, without even
+    // hashing the expressions or asking the worker for a sample.
+    let work = scan
+        .filter(|_| recent.iter().all(|worker| worker.running == 0.0))
+        .and_then(|(plan, scans)| execution_key(plan, scans, ranges, decoded));
     let (previous, history) = cluster.previous_choice(ranges, work);
     let measured =
         history.and_then(|history| history.price(cluster, decoded, workers, options, peer_reads));

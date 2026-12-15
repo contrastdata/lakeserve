@@ -1052,6 +1052,11 @@ async fn a_small_query_spreads_over_the_owners_that_hold_its_ranges() {
         panic!("a scan is a leaf stage");
     };
     assert!(placer.place_leaf(&partitioned, false).len() > 1);
+    // With another task running, locality alone can still justify spreading.
+    let running = placer.query.cluster.start_task("a");
+    assert!(placer.single_worker_plan(&plan).unwrap().is_none());
+    assert!(placer.place_leaf(&partitioned, false).len() > 1);
+    drop(running);
     // Without `spread_by_cost` it runs whole on the worker owning the most of it.
     let whole = DistributedOptions {
         spread_by_cost: false,
@@ -1139,6 +1144,19 @@ async fn only_the_measured_query_spreads_its_small_scan() {
     assert!(weigh(&plan, Weighing::Predict).ranking.is_some());
     cluster.observe_work(key, sample);
     assert!(weigh(&plan, Weighing::Predict).ranking.is_none());
+    // Even one other task can be joined by more short queries while
+    // this scan runs. Leave the idle workers available to them.
+    let running = cluster.start_task("c");
+    for weighing in [Weighing::Predict, Weighing::Place] {
+        let busy = weigh(&plan, weighing);
+        assert_eq!(busy.work, None);
+        assert_eq!(busy.measured, None);
+        let ranking = busy.ranking.unwrap();
+        assert_ne!(workers[ranking[0].0].id, "c");
+    }
+    drop(running);
+    // No sample from the busy run can displace the idle observations.
+    assert_eq!(weigh(&plan, Weighing::Predict).measured, Some(0.4));
     let different = weigh(&count_of(Arc::clone(&scan)), Weighing::Predict);
     assert!(different.work.is_some());
     assert_ne!(different.work, Some(key));
