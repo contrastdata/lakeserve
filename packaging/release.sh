@@ -36,3 +36,21 @@ else
   shasum -a 256 "$archive" | cut -d ' ' -f 1 > "$archive.sha256"
 fi
 echo "built $archive ($version)"
+
+# Diagnostic branch only. Keep the first binary and undo the engine diff
+# to build its exact parent with the same compiler, profile and dependencies.
+test "$target" = linux-aarch64
+test "$(git write-tree --prefix=crates/)" = 51b52b5ea82973c6b1e564d202123f5a02cf2252
+git apply --index --unidiff-zero --reverse bench/scoreboard/scans.patch
+test "$(git write-tree --prefix=crates/)" = 49b0103fc775d3a64a1921581c5c57982f8b3445
+cargo build --locked --profile "$profile" -p lakeserve
+binary="${CARGO_TARGET_DIR:-target}/$profile/lakeserve"
+if cmp -s "$stage/lakeserve" "$binary"; then
+  echo 'Expected different binaries' >&2
+  exit 1
+fi
+sha256sum "$stage/lakeserve" "$binary"
+base="$out/baseline-lakeserve-$target.tar.gz"
+cp "$binary" "$stage/lakeserve"
+tar -czf "$base" -C "$stage" lakeserve LICENSE NOTICE THIRD-PARTY-LICENSES.txt
+sha256sum "$base" | cut -d ' ' -f 1 > "$base.sha256"

@@ -1,0 +1,953 @@
+diff --git a/crates/lakeserve-distributed/src/cluster.rs b/crates/lakeserve-distributed/src/cluster.rs
+index f870da3..13afef7 100644
+--- a/crates/lakeserve-distributed/src/cluster.rs
++++ b/crates/lakeserve-distributed/src/cluster.rs
+@@ -52 +52 @@ struct State {
+-    choices: std::sync::Mutex<HashMap<u64, crate::planner::Memory>>,
++    choices: std::sync::Mutex<Choices>,
+@@ -92,0 +93,10 @@ impl std::fmt::Debug for Cluster {
++/// Placement history is shared by queries that read the same data. Their CPU costs
++/// can differ, so keep them separately by the operations on that data.
++#[derive(Default, Debug)]
++struct Choices {
++    placements: HashMap<u64, crate::planner::Memory>,
++    executions: HashMap<u64, crate::planner::History>,
++}
++
++const MAX_CHOICES: usize = 1 << 16;
++
+@@ -262,2 +272 @@ impl Cluster {
+-    /// Whether the work of `key` was last spread, if it was weighed before.
+-    pub(crate) fn previous_choice(&self, key: u64) -> Option<crate::planner::Memory> {
++    fn choices(&self) -> std::sync::MutexGuard<'_, Choices> {
+@@ -268,2 +276,0 @@ impl Cluster {
+-            .get(&key)
+-            .copied()
+@@ -272,9 +279,39 @@ impl Cluster {
+-    /// Remembers whether the work of `key` was spread; a bounded memory, forgotten when full.
+-    pub(crate) fn remember_choice(&self, key: u64, memory: crate::planner::Memory) {
+-        let mut choices = self
+-            .0
+-            .choices
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if choices.len() >= 1 << 16 {
+-            choices.clear();
++    pub(crate) fn previous_choice(
++        &self,
++        key: u64,
++        work: Option<u64>,
++    ) -> (
++        Option<crate::planner::Memory>,
++        Option<crate::planner::History>,
++    ) {
++        let choices = self.choices();
++        (
++            choices.placements.get(&key).copied(),
++            work.and_then(|work| choices.executions.get(&work).copied()),
++        )
++    }
++
++    pub(crate) fn remember_choice(
++        &self,
++        key: u64,
++        measured: Option<u64>,
++        memory: crate::planner::Memory,
++    ) {
++        let mut choices = self.choices();
++        if let Some(work) = measured {
++            if let Some(history) = choices.executions.get_mut(&work) {
++                history.placement = memory;
++            }
++            return;
++        }
++        let placements = &mut choices.placements;
++        if placements.len() >= MAX_CHOICES {
++            placements.clear();
++        }
++        placements.insert(key, memory);
++    }
++
++    pub(crate) fn observe_work(&self, key: u64, sample: lakeserve_mesh::proto::TaskCost) {
++        let executions = &mut self.choices().executions;
++        if executions.len() >= MAX_CHOICES {
++            executions.clear();
+@@ -282 +319,3 @@ impl Cluster {
+-        choices.insert(key, memory);
++        let history =
++            crate::planner::History::observe(executions.get(&key).copied(), sample, Instant::now());
++        executions.insert(key, history);
+diff --git a/crates/lakeserve-distributed/src/gather.rs b/crates/lakeserve-distributed/src/gather.rs
+index 11e200f..cd62b33 100644
+--- a/crates/lakeserve-distributed/src/gather.rs
++++ b/crates/lakeserve-distributed/src/gather.rs
+@@ -223,0 +224,2 @@ pub(crate) struct StageTask {
++    /// The work key of a whole query whose CPU time can inform its next placement.
++    pub(crate) work: Option<u64>,
+@@ -253,0 +256 @@ impl StageTask {
++            work: None,
+@@ -655,0 +659,8 @@ impl TaskStream {
++            if let Some(work) = self.tasks.get(self.index).and_then(|task| task.work)
++                && self.attempt == 0
++                && let Some(receiver) = &self.receiver
++                && !receiver.trailer().is_empty()
++                && let Ok(sample) = lakeserve_mesh::proto::TaskCost::decode(receiver.trailer())
++            {
++                self.query.cluster.observe_work(work, sample);
++            }
+@@ -785,0 +797,4 @@ impl TaskStream {
++            measure_work: task.work.is_some()
++                && self.attempt == 0
++                && !self.query.policy.analyze
++                && !self.query.policy.memory_retry,
+diff --git a/crates/lakeserve-distributed/src/planner/join_distribution.rs b/crates/lakeserve-distributed/src/planner/join_distribution.rs
+index cc78384..4cbe5f6 100644
+--- a/crates/lakeserve-distributed/src/planner/join_distribution.rs
++++ b/crates/lakeserve-distributed/src/planner/join_distribution.rs
+@@ -579,0 +580 @@ impl PhysicalOptimizerRule for CostedJoinDistribution {
++            || !plan.exists(|node| Ok(node.is::<HashJoinExec>()))?
+diff --git a/crates/lakeserve-distributed/src/planner/mod.rs b/crates/lakeserve-distributed/src/planner/mod.rs
+index a8ce60e..6d80300 100644
+--- a/crates/lakeserve-distributed/src/planner/mod.rs
++++ b/crates/lakeserve-distributed/src/planner/mod.rs
+@@ -14 +14 @@ mod placement;
+-pub(crate) use spread::Memory;
++pub(crate) use spread::{History, Memory};
+@@ -772 +772,5 @@ fn expected_workers(
+-    Ok(if whole.is_some() { 1 } else { workers.len() })
++    Ok(if whole.ranking.is_some() {
++        1
++    } else {
++        workers.len()
++    })
+@@ -789 +793 @@ fn single_worker_ranking(
+-) -> Option<WholeRun> {
++) -> Weighed {
+@@ -791 +795 @@ fn single_worker_ranking(
+-        return None;
++        return Weighed::default();
+@@ -796,0 +801,8 @@ fn single_worker_ranking(
++    let single_scan = workers.len() > 1
++        && options.spread_by_cost
++        && !scans.pruned
++        && scans.build_bytes == 0
++        && scans.splits.len() == 1
++        && scans.ranges() > 1
++        && stages == 1
++        && !collects;
+@@ -802 +814 @@ fn single_worker_ranking(
+-    let (ranking, idle) = whole_or_spread(
++    let mut choice = whole_or_spread(
+@@ -813,0 +826 @@ fn single_worker_ranking(
++        single_scan.then_some((plan, scans)),
+@@ -815,6 +828,5 @@ fn single_worker_ranking(
+-    ranking.map(|ranking| {
+-        let expected = ranking
+-            .first()
+-            .and_then(|&(worker, _)| idle.get(worker).copied());
+-        WholeRun { ranking, expected }
+-    })
++    // A limit can rule out learning without changing the input to placement.
++    if single_scan {
++        choice.scan_node = Some(scans.splits[0].0);
++    }
++    choice
+@@ -823,6 +835,10 @@ fn single_worker_ranking(
+-/// A query that runs whole on one worker.
+-struct WholeRun {
+-    /// The workers it may run on, the best first, with the bytes each holds of what it reads.
+-    ranking: Vec<(usize, u64)>,
+-    /// The seconds it is estimated to take on the first of them when idle, if estimated.
+-    expected: Option<f64>,
++/// The idle costs of the chosen placement and, for a whole run, its worker ranking.
++#[derive(Default)]
++struct Weighed {
++    ranking: Option<Vec<(usize, u64)>>,
++    idle: Vec<f64>,
++    /// Reuse the choice only at the very same independently partitioned leaf.
++    scan_node: Option<usize>,
++    work: Option<u64>,
++    /// Confirmed core seconds of the complete scan, when used instead of the decode rate.
++    measured: Option<f64>,
+@@ -855,0 +872,65 @@ fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> (usize, bool) {
++/// Distinguish computations over the same columns. Only a single chain
++/// over an independently splittable scan can use a whole-query sample.
++fn execution_key(
++    plan: &Arc<dyn ExecutionPlan>,
++    scans: &SingleWorkerScans<'_>,
++    ranges: u64,
++    decoded: u64,
++) -> Option<u64> {
++    use std::hash::{Hash, Hasher};
++
++    use datafusion::physical_expr::Partitioning;
++
++    let mut hash = twox_hash::XxHash3_64::default();
++    (ranges, decoded).hash(&mut hash);
++    let visited = plan
++        .apply(|node| {
++            if node.fetch().is_some() || node.is::<GlobalLimitExec>() {
++                return Ok(TreeNodeRecursion::Stop);
++            }
++            if let Some((config, _)) = parquet_scan(node) {
++                // As in leaf qualification, a limit or ordering can require
++                // a single task. A bucket can also tie multiple ranges together.
++                if config.limit.is_some()
++                    || !config.output_ordering.is_empty()
++                    || matches!(
++                        config.output_partitioning,
++                        Some(Partitioning::KeyGrouped(_))
++                    )
++                {
++                    return Ok(TreeNodeRecursion::Stop);
++                }
++            } else if !(node.is::<CoalescePartitionsExec>()
++                || node.is::<RepartitionExec>()
++                || node.is::<CooperativeExec>()
++                || node.is::<AggregateExec>()
++                || node.is::<FilterExec>()
++                || node.is::<ProjectionExec>())
++            {
++                return Ok(TreeNodeRecursion::Stop);
++            }
++            node.name().hash(&mut hash);
++            if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
++                for expression in aggregate.aggr_expr() {
++                    expression.fun().name().hash(&mut hash);
++                    expression.is_distinct().hash(&mut hash);
++                }
++            }
++            node.apply_expressions(&mut |expression| {
++                expression.hash(&mut hash);
++                Ok(TreeNodeRecursion::Continue)
++            })?;
++            Ok(TreeNodeRecursion::Continue)
++        })
++        .ok()?;
++    if visited == TreeNodeRecursion::Stop {
++        return None;
++    }
++    for (store, file) in &scans.files {
++        store.hash(&mut hash);
++        file.object_meta.e_tag.hash(&mut hash);
++        file.object_meta.version.hash(&mut hash);
++    }
++    Some(hash.finish())
++}
++
+@@ -869,0 +951 @@ enum Weighing {
++#[expect(clippy::too_many_arguments)]
+@@ -879 +961,2 @@ fn whole_or_spread<'a>(
+-) -> (Option<Vec<(usize, u64)>>, Vec<f64>) {
++    scan: Option<(&Arc<dyn ExecutionPlan>, &SingleWorkerScans<'_>)>,
++) -> Weighed {
+@@ -882 +965,4 @@ fn whole_or_spread<'a>(
+-        return (Some(split::by_owned_bytes(workers, ranges)), vec![]);
++        return Weighed {
++            ranking: Some(split::by_owned_bytes(workers, ranges)),
++            ..Weighed::default()
++        };
+@@ -886,2 +972,17 @@ fn whole_or_spread<'a>(
+-    let work = work_key(&splits);
+-    let previous = cluster.previous_choice(work);
++    let ranges = work_key(&splits);
++    // A long scan can use the idle workers to finish sooner. Once queries
++    // overlap, splitting it can leave a later short query no worker of
++    // its own. Use the usual locality and queue costs then, without even
++    // hashing the expressions or asking the worker for a sample.
++    let work = scan
++        .filter(|_| recent.iter().all(|worker| worker.running == 0.0))
++        .and_then(|(plan, scans)| execution_key(plan, scans, ranges, decoded));
++    let (previous, history) = cluster.previous_choice(ranges, work);
++    let measured =
++        history.and_then(|history| history.price(cluster, decoded, workers, options, peer_reads));
++    // Locality is common to all users of these ranges. Savings predicted
++    // for an expensive expression do not pay to move a cheaper one.
++    let previous = match measured {
++        Some(_) => history.map(|history| history.placement),
++        None => previous,
++    };
+@@ -897,0 +999 @@ fn whole_or_spread<'a>(
++        measured,
+@@ -900 +1002 @@ fn whole_or_spread<'a>(
+-        cluster.remember_choice(work, memory);
++        cluster.remember_choice(ranges, measured.and(work), memory);
+@@ -902,3 +1004,10 @@ fn whole_or_spread<'a>(
+-    match choice {
+-        spread::Choice::Whole(ranking) => (Some(ranking), idle),
+-        spread::Choice::Spread => (None, idle),
++    let ranking = match choice {
++        spread::Choice::Whole(ranking) => Some(ranking),
++        spread::Choice::Spread => None,
++    };
++    Weighed {
++        work,
++        measured,
++        ranking,
++        idle,
++        scan_node: None,
+@@ -1126,0 +1236,2 @@ struct StagePlanner<'a> {
++    /// The single scan already priced as a complete query, including its expressions.
++    single_scan: RefCell<Option<Weighed>>,
+@@ -1176,0 +1288 @@ impl<'a> StagePlanner<'a> {
++            single_scan: RefCell::default(),
+@@ -1571 +1683 @@ impl<'a> StagePlanner<'a> {
+-        let single = whole.is_some();
++        let single = whole.ranking.is_some();
+@@ -1592 +1704,7 @@ impl<'a> StagePlanner<'a> {
+-        let Some(whole) = whole else {
++        let work = whole.work;
++        let Some(ranking) = whole.ranking else {
++            // A single splittable scan has one decision. Charging it again
++            // at the leaf could spend or erase its switching savings twice.
++            if whole.scan_node.is_some() {
++                *self.single_scan.borrow_mut() = Some(whole);
++            }
+@@ -1600,5 +1718,4 @@ impl<'a> StagePlanner<'a> {
+-        let WholeRun {
+-            ranking: whole,
+-            expected,
+-        } = whole;
+-        let ranking = whole
++        let expected = ranking
++            .first()
++            .and_then(|&(worker, _)| whole.idle.get(worker).copied());
++        let ranking = ranking
+@@ -1627,0 +1745 @@ impl<'a> StagePlanner<'a> {
++            work,
+diff --git a/crates/lakeserve-distributed/src/planner/placement.rs b/crates/lakeserve-distributed/src/planner/placement.rs
+index 46ddfa2..c33a2ae 100644
+--- a/crates/lakeserve-distributed/src/planner/placement.rs
++++ b/crates/lakeserve-distributed/src/planner/placement.rs
+@@ -113 +113,2 @@ impl StagePlanner<'_> {
+-        let units: Vec<Unit> = match key_groups(partitioned).flatten() {
++        let groups = key_groups(partitioned).flatten();
++        let units: Vec<Unit> = match groups {
+@@ -175 +176,13 @@ impl StagePlanner<'_> {
+-        let (ranking, idle) = match small {
++        let saved = self.single_scan.borrow();
++        let scan = match partitioned {
++            [leaf] if groups.is_none() && !writes => saved
++                .as_ref()
++                .filter(|scan| scan.scan_node == Some(leaf.node)),
++            _ => None,
++        };
++        let measured = scan.and_then(|scan| scan.measured);
++        let super::Weighed { ranking, idle, .. } = match small {
++            true if let Some(scan) = scan => super::Weighed {
++                idle: scan.idle.clone(),
++                ..super::Weighed::default()
++            },
+@@ -188,0 +202 @@ impl StagePlanner<'_> {
++                None,
+@@ -190 +204 @@ impl StagePlanner<'_> {
+-            false => (None, vec![]),
++            false => super::Weighed::default(),
+@@ -196,2 +210,5 @@ impl StagePlanner<'_> {
+-        // Work small enough for one worker is placed by cores alone, as its spread is costed.
+-        let shares = match writes || small || count < MIN_UNITS_PER_WORKER * self.workers.len() {
++        // A small scan is eligible for finish-time placement only with measured CPU work.
++        let shares = match writes
++            || (small && measured.is_none())
++            || count < MIN_UNITS_PER_WORKER * self.workers.len()
++        {
+@@ -201 +218 @@ impl StagePlanner<'_> {
+-        let (mut assignments, placed) = if let Some(capacity) = shares
++        let schedule = if let Some(capacity) = shares
+@@ -208 +224,0 @@ impl StagePlanner<'_> {
+-            && let Some(schedule) = timing::Schedule::for_load(self, capacity)
+@@ -209,0 +226,10 @@ impl StagePlanner<'_> {
++            timing::Schedule::for_load(
++                self,
++                capacity,
++                measured.map(|cpu| (units.iter().map(Unit::bytes).sum(), cpu)),
++            )
++        } else {
++            None
++        };
++        let shares = shares.filter(|_| !small || schedule.is_some());
++        let (mut assignments, placed) = if let Some(schedule) = schedule {
+diff --git a/crates/lakeserve-distributed/src/planner/placement/timing.rs b/crates/lakeserve-distributed/src/planner/placement/timing.rs
+index bb2e862..c563d1a 100644
+--- a/crates/lakeserve-distributed/src/planner/placement/timing.rs
++++ b/crates/lakeserve-distributed/src/planner/placement/timing.rs
+@@ -0,0 +1 @@
++use lakeserve_execution::options::DistributedOptions;
+@@ -51,0 +53,15 @@ fn capacity(share: f64, report: Option<&WorkerRouting>) -> f64 {
++/// A core runs several scan streams. Divide its measured rate between them so
++/// that the sum of the local pieces' costs on an idle worker is CPU time / cores.
++fn scan_priors(options: &DistributedOptions, work: Option<(u64, f64)>) -> Priors {
++    let mut priors = Priors::new(options, true);
++    if let Some((bytes, cpu)) = work
++        && bytes > 0
++        && cpu > 0.0
++        && options.dynamic_scans_prior_rate
++            == DistributedOptions::default().dynamic_scans_prior_rate
++    {
++        priors.rate = bytes as f64 / (cpu * options.scan_partitions_per_core.max(1) as f64);
++    }
++    priors
++}
++
+@@ -53 +69,5 @@ impl<'a> Schedule<'a> {
+-    pub(super) fn for_load(planner: &'a StagePlanner<'_>, shares: &[f64]) -> Option<Self> {
++    pub(super) fn for_load(
++        planner: &'a StagePlanner<'_>,
++        shares: &[f64],
++        work: Option<(u64, f64)>,
++    ) -> Option<Self> {
+@@ -66 +86 @@ impl<'a> Schedule<'a> {
+-        let priors = Priors::new(planner.options, true);
++        let priors = scan_priors(planner.options, work);
+@@ -185 +204,0 @@ mod tests {
+-    use lakeserve_execution::options::DistributedOptions;
+@@ -188 +207 @@ mod tests {
+-    use super::*;
++    use super::{DistributedOptions, *};
+@@ -280,0 +300,12 @@ mod tests {
++    #[test]
++    fn scan_streams_share_the_measured_cpu_cost_unless_the_rate_is_explicit() {
++        let mut options = DistributedOptions::default();
++        let sample = Some((256 << 20, 2.0));
++        let per_core = options.scan_partitions_per_core as f64;
++        let costs = scan_priors(&options, sample);
++        assert_eq!(costs.rate * per_core, (128 << 20) as f64);
++        assert_eq!(scan_priors(&options, None), Priors::new(&options, true));
++        options.dynamic_scans_prior_rate = 42 << 20;
++        assert_eq!(scan_priors(&options, sample), Priors::new(&options, true));
++    }
++
+diff --git a/crates/lakeserve-distributed/src/planner/spread.rs b/crates/lakeserve-distributed/src/planner/spread.rs
+index 18144d6..e94253f 100644
+--- a/crates/lakeserve-distributed/src/planner/spread.rs
++++ b/crates/lakeserve-distributed/src/planner/spread.rs
+@@ -43,0 +44 @@ use std::collections::BTreeMap;
++use std::time::{Duration, Instant};
+@@ -45,0 +47 @@ use datafusion::datasource::listing::PartitionedFile;
++use lakeserve_execution::options::DistributedOptions;
+@@ -46,0 +49 @@ use lakeserve_mesh::WorkerInfo;
++use lakeserve_mesh::proto::TaskCost;
+@@ -49,0 +53 @@ use super::split::{OWNER_SCORE_BUDGET, Split, owner_of, ranked_workers};
++use crate::cluster::Cluster;
+@@ -50,0 +55 @@ use crate::locality::{ReadLocality, worker_bit};
++use crate::steer::model::Priors;
+@@ -208,0 +214 @@ pub(super) fn choose(
++    measured: Option<f64>,
+@@ -323,0 +330,4 @@ pub(super) fn choose(
++    let decode = measured.map_or(DECODE_BYTES_PER_CORE_SECOND, |seconds| {
++        decoded.max(1) as f64 / (seconds - TASK_CORE_SECONDS)
++    });
++    let cost = |shares: &[Share], stages| cost(shares, stages, workers, recent, decode);
+@@ -334 +344 @@ pub(super) fn choose(
+-            let (cost, idle) = cost(&shares(Some(worker), false), 1, workers, recent);
++            let (cost, idle) = cost(&shares(Some(worker), false), 1);
+@@ -340 +350,13 @@ pub(super) fn choose(
+-    ranking.sort_by(|&a, &b| wholes[a].0.total_cmp(&wholes[b].0));
++    // For a first read or a learned price, sample counts must not break
++    // locality ties by rounding. Keep the existing full-precision ranking
++    // for cached work priced by bytes, including the inputs of joins.
++    let stabilize = measured.is_some() || most.iter().all(|&held| held == 0.0);
++    let rank_cost = |worker: usize| {
++        let seconds = wholes[worker].0;
++        if stabilize {
++            (seconds * 1e9).round()
++        } else {
++            seconds
++        }
++    };
++    ranking.sort_by(|&a, &b| rank_cost(a).total_cmp(&rank_cost(b)));
+@@ -342 +364 @@ pub(super) fn choose(
+-    let (spread, spread_idle) = cost(&shares(None, false), stages, workers, recent);
++    let (spread, spread_idle) = cost(&shares(None, false), stages);
+@@ -366 +388 @@ pub(super) fn choose(
+-            warm: cost(&shares(Some(worker), true), 1, workers, recent).0,
++            warm: cost(&shares(Some(worker), true), 1).0,
+@@ -372 +394 @@ pub(super) fn choose(
+-        warm: cost(&shares(None, true), stages, workers, recent).0,
++        warm: cost(&shares(None, true), stages).0,
+@@ -465,0 +488,70 @@ pub(crate) struct Memory {
++/// Two successive whole executions must both support the extra CPU charge.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct History {
++    at: Instant,
++    last: f64,
++    confirmed: f64,
++    /// Savings toward a switch at the learned price belong only to this expression.
++    pub(crate) placement: Memory,
++}
++
++const HISTORY_AGE: Duration = Duration::from_secs(120);
++
++impl History {
++    pub(crate) fn observe(previous: Option<Self>, sample: TaskCost, now: Instant) -> Self {
++        let last = if sample.cpu_us >= sample.elapsed_us && sample.elapsed_us != 0 {
++            sample.cpu_us as f64 / 1e6
++        } else {
++            0.0
++        };
++        let recent = previous.filter(|history| now.duration_since(history.at) < HISTORY_AGE);
++        let confirmed = recent.map_or(0.0, |history| last.min(history.last));
++        log::debug!("whole execution {sample:?}, confirmed {confirmed:.6} core seconds");
++        Self {
++            at: now,
++            last,
++            confirmed,
++            placement: recent
++                .filter(|_| confirmed > 0.0)
++                .map(|history| history.placement)
++                .unwrap_or_default(),
++        }
++    }
++
++    fn seconds(self, now: Instant) -> Option<f64> {
++        (now.duration_since(self.at) < HISTORY_AGE && self.confirmed > 0.0)
++            .then_some(self.confirmed)
++    }
++
++    /// A worker that served a column may still need its file's metadata. Require
++    /// enough additional CPU time to pay for opening the scan on a new worker.
++    pub(super) fn price(
++        self,
++        cluster: &Cluster,
++        decoded: u64,
++        workers: &[WorkerInfo],
++        options: &DistributedOptions,
++        peer_reads: bool,
++    ) -> Option<f64> {
++        let seconds = self.seconds(Instant::now())?;
++        let extra = seconds - TASK_CORE_SECONDS - decoded as f64 / DECODE_BYTES_PER_CORE_SECOND;
++        if extra <= 0.0 {
++            return None;
++        }
++        if peer_reads {
++            let reports = cluster.routing();
++            let priors = Priors::new(options, true);
++            for worker in workers {
++                let timings = reports
++                    .get(&worker.id)
++                    .and_then(|report| report.routing.scan_timings);
++                let startup = priors.observed(timings).store_costs.0;
++                if extra * 1e6 / f64::from(worker.cores.max(1)) <= startup {
++                    return None;
++                }
++            }
++        }
++        Some(seconds)
++    }
++}
++
+@@ -548,0 +641 @@ fn cost(
++    decode: f64,
+@@ -564,2 +657 @@ fn cost(
+-        let core_seconds = (share.warm + share.peer + share.elsewhere + share.nowhere)
+-            / DECODE_BYTES_PER_CORE_SECOND
++        let core_seconds = (share.warm + share.peer + share.elsewhere + share.nowhere) / decode
+@@ -644,0 +737 @@ mod tests {
++            None,
+@@ -659,0 +753,44 @@ mod tests {
++    #[test]
++    fn only_recent_repeated_parallel_work_raises_the_estimate() {
++        let now = Instant::now();
++        let sample = TaskCost {
++            cpu_us: 600_000,
++            elapsed_us: 100_000,
++        };
++        let first = History::observe(None, sample, now);
++        assert_eq!(first.seconds(now), None);
++        let second = History::observe(
++            Some(first),
++            TaskCost {
++                cpu_us: 900_000,
++                ..sample
++            },
++            now,
++        );
++        assert_eq!(second.seconds(now), Some(0.6));
++        let mut second = second;
++        second.placement.regret = 0.75;
++        assert_eq!(
++            History::observe(Some(second), sample, now).placement.regret,
++            0.75
++        );
++        let later = now + HISTORY_AGE;
++        assert_eq!(second.seconds(later), None);
++        let fresh = History::observe(Some(second), sample, later);
++        assert_eq!(fresh.seconds(later), None);
++        assert_eq!(fresh.placement.regret, 0.0);
++        let blocked = History::observe(
++            Some(fresh),
++            TaskCost {
++                elapsed_us: 800_000,
++                ..sample
++            },
++            later,
++        );
++        assert_eq!(blocked.seconds(later), None);
++        assert_eq!(
++            History::observe(Some(blocked), sample, later).seconds(later),
++            None
++        );
++    }
++
+@@ -738,0 +876,36 @@ mod tests {
++    #[test]
++    fn idle_sample_counts_do_not_break_ties_for_cold_or_measured_scans() {
++        let workers = workers();
++        let splits = splits(12, 8 << 20);
++        let refs: Vec<_> = splits.iter().collect();
++        let locality = ReadLocality::default();
++        let rank = |recent: &[Recent], measured| {
++            let (choice, _, _) = choose(
++                partitioned(&refs),
++                60 << 20,
++                1,
++                &workers,
++                BOUND,
++                recent,
++                &locality,
++                None,
++                true,
++                measured,
++            );
++            order(&choice)
++        };
++        for (cached, measured) in [(0, None), (1, Some(0.1))] {
++            for worker in &workers {
++                locality.record(&worker.id, &split::reads(&splits[..cached])[..]);
++            }
++            let mut recent = vec![Recent::default(); workers.len()];
++            let idle = rank(&recent, measured);
++            for count in 1..=64 {
++                recent[idle[0]].delays = vec![0.0; count];
++                assert_eq!(rank(&recent, measured), idle);
++            }
++            recent[idle[0]] = loaded(3.0);
++            assert_ne!(rank(&recent, measured)[0], idle[0]);
++        }
++    }
++
+@@ -864,0 +1038 @@ mod tests {
++            None,
+@@ -890,0 +1065 @@ mod tests {
++                None,
+@@ -963,0 +1139 @@ mod tests {
++                None,
+@@ -1017,0 +1194 @@ mod tests {
++                None,
+@@ -1064,0 +1242 @@ mod tests {
++                None,
+@@ -1092,0 +1271 @@ mod tests {
++                None,
+@@ -1122,2 +1301,3 @@ mod tests {
+-        let (loaded_cost, _) = cost(&shares, 1, &workers, &busy);
+-        let (idle_cost, _) = cost(&shares, 1, &workers, &idle);
++        let decode = DECODE_BYTES_PER_CORE_SECOND;
++        let (loaded_cost, _) = cost(&shares, 1, &workers, &busy, decode);
++        let (idle_cost, _) = cost(&shares, 1, &workers, &idle, decode);
+diff --git a/crates/lakeserve-distributed/src/planner/tests.rs b/crates/lakeserve-distributed/src/planner/tests.rs
+index bf9cd95..0f2459f 100644
+--- a/crates/lakeserve-distributed/src/planner/tests.rs
++++ b/crates/lakeserve-distributed/src/planner/tests.rs
+@@ -1054,0 +1055,5 @@ async fn a_small_query_spreads_over_the_owners_that_hold_its_ranges() {
++    // With another task running, locality alone can still justify spreading.
++    let running = placer.query.cluster.start_task("a");
++    assert!(placer.single_worker_plan(&plan).unwrap().is_none());
++    assert!(placer.place_leaf(&partitioned, false).len() > 1);
++    drop(running);
+@@ -1065,0 +1071,125 @@ async fn a_small_query_spreads_over_the_owners_that_hold_its_ranges() {
++#[tokio::test]
++async fn learning_must_cover_the_cost_of_opening_a_scan_on_new_workers() {
++    let workers = [worker("a", 4), worker("b", 4)];
++    let options = DistributedOptions::default();
++    let placer = planner(&workers, &options).await;
++    let cluster = &placer.query.cluster;
++    let now = std::time::Instant::now();
++    let sample = lakeserve_mesh::proto::TaskCost {
++        cpu_us: 200_000,
++        elapsed_us: 60_000,
++    };
++    let first = History::observe(None, sample, now);
++    let history = History::observe(Some(first), sample, now);
++    assert_eq!(
++        history.price(cluster, 1 << 20, &workers, &options, true),
++        None
++    );
++    let cheaper = DistributedOptions {
++        dynamic_scans_cold_us: 10_000,
++        ..options.clone()
++    };
++    assert_eq!(
++        history.price(cluster, 1 << 20, &workers, &cheaper, true),
++        Some(0.2)
++    );
++    assert_eq!(
++        history.price(cluster, 300 << 20, &workers, &cheaper, true),
++        None
++    );
++}
++
++#[tokio::test]
++async fn only_the_measured_query_spreads_its_small_scan() {
++    let workers = [
++        worker("a", 4),
++        worker("b", 4),
++        worker("c", 4),
++        worker("d", 4),
++    ];
++    let options = DistributedOptions::default();
++    let scan = files_of("t", 16, 256 << 10);
++    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::clone(&scan)));
++    let mut placer = planner(&workers, &options).await;
++    let cluster = placer.query.cluster.clone();
++    let scans = SingleWorkerScans::of(&plan, options.replicated_rows_inline_max_size)
++        .unwrap()
++        .unwrap();
++    let reads = split::reads(&scans.splits[0].1);
++    for worker in &workers {
++        cluster.locality().record(&worker.id, &reads[..]);
++    }
++    let weigh = |plan: &Arc<dyn ExecutionPlan>, weighing| {
++        let scans = SingleWorkerScans::of(plan, options.replicated_rows_inline_max_size)
++            .unwrap()
++            .unwrap();
++        single_worker_ranking(&cluster, plan, &scans, true, &workers, &options, weighing)
++    };
++    let first = weigh(&plan, Weighing::Place);
++    assert!(first.ranking.is_some());
++    let key = first.work.unwrap();
++    let equivalent: Arc<dyn ExecutionPlan> =
++        Arc::new(CoalescePartitionsExec::new(files_of("t", 16, 256 << 10)));
++    assert_eq!(weigh(&equivalent, Weighing::Predict).work, Some(key));
++    let limited: Arc<dyn ExecutionPlan> =
++        Arc::new(GlobalLimitExec::new(Arc::clone(&plan), 0, Some(1)));
++    for ineligible in [limited, bucketed_scan("bucket", 1), files_of("one", 1, 16)] {
++        assert_eq!(weigh(&ineligible, Weighing::Place).work, None);
++    }
++    let sample = lakeserve_mesh::proto::TaskCost {
++        cpu_us: 400_000,
++        elapsed_us: 120_000,
++    };
++    cluster.observe_work(key, sample);
++    assert!(weigh(&plan, Weighing::Predict).ranking.is_some());
++    cluster.observe_work(key, sample);
++    assert!(weigh(&plan, Weighing::Predict).ranking.is_none());
++    // Even one other task can be joined by more short queries while
++    // this scan runs. Leave the idle workers available to them.
++    let running = cluster.start_task("c");
++    for weighing in [Weighing::Predict, Weighing::Place] {
++        let busy = weigh(&plan, weighing);
++        assert_eq!(busy.work, None);
++        assert_eq!(busy.measured, None);
++        let ranking = busy.ranking.unwrap();
++        assert_ne!(workers[ranking[0].0].id, "c");
++    }
++    drop(running);
++    // No sample from the busy run can displace the idle observations.
++    assert_eq!(weigh(&plan, Weighing::Predict).measured, Some(0.4));
++    let different = weigh(&count_of(Arc::clone(&scan)), Weighing::Predict);
++    assert!(different.work.is_some());
++    assert_ne!(different.work, Some(key));
++    assert!(different.ranking.is_some());
++    assert!(placer.single_worker_plan(&plan).unwrap().is_none());
++    let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
++        panic!("a scan is a leaf stage");
++    };
++    assert!(placer.place_leaf(&partitioned, false).len() > 1);
++}
++
++#[tokio::test]
++async fn a_limit_skips_learning_but_does_not_spend_switching_savings_twice() {
++    let workers = [worker("a", 4), worker("b", 4)];
++    let options = DistributedOptions::default();
++    let scan = files_of("t", 2, 32 << 20);
++    let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(
++        Arc::new(CoalescePartitionsExec::new(Arc::clone(&scan))),
++        0,
++        Some(1),
++    ));
++    let mut placer = planner(&workers, &options).await;
++    let scans = SingleWorkerScans::of(&plan, 0).unwrap().unwrap();
++    let reads = split::reads(&scans.splits[0].1);
++    placer.query.cluster.locality().record("a", &reads[..]);
++    // Moving the second range is initially expensive. Once the savings
++    // cover the move, another weighing at the leaf would undo it.
++    assert!(placer.single_worker_plan(&plan).unwrap().is_some());
++    assert!((0..100).any(|_| placer.single_worker_plan(&plan).unwrap().is_none()));
++    assert!(placer.single_scan.borrow().as_ref().unwrap().work.is_none());
++    let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
++        panic!("a scan is a leaf stage");
++    };
++    assert_eq!(placer.place_leaf(&partitioned, false).len(), 2);
++}
++
+@@ -1198,0 +1329 @@ async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does(
++            None,
+@@ -1200 +1331 @@ async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does(
+-        .0
++        .ranking
+@@ -1205 +1336 @@ async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does(
+-    assert!(cluster.previous_choice(key).is_none());
++    assert!(cluster.previous_choice(key, None).0.is_none());
+@@ -1207 +1338 @@ async fn predicting_where_small_work_runs_records_no_choice_and_placing_it_does(
+-    assert!(cluster.previous_choice(key).is_some());
++    assert!(cluster.previous_choice(key, None).0.is_some());
+diff --git a/crates/lakeserve-distributed/src/runner/join_pruning.rs b/crates/lakeserve-distributed/src/runner/join_pruning.rs
+index 102b5f4..f36a660 100644
+--- a/crates/lakeserve-distributed/src/runner/join_pruning.rs
++++ b/crates/lakeserve-distributed/src/runner/join_pruning.rs
+@@ -1990 +1990,6 @@ impl DistributedJobRunner {
+-        if !(options.join_pruning || options.build_once || adapts) || effects(&plan)? > allowed {
++        // Classification can cost a full placement. Only a hash join can
++        // produce a candidate for pruning, sharing or changing distribution.
++        if !(options.join_pruning || options.build_once || adapts)
++            || !plan.exists(|node| Ok(node.is::<HashJoinExec>()))?
++            || effects(&plan)? > allowed
++        {
+diff --git a/crates/lakeserve-distributed/src/runner/repeated_parts.rs b/crates/lakeserve-distributed/src/runner/repeated_parts.rs
+index 971c126..e6c5c8c 100644
+--- a/crates/lakeserve-distributed/src/runner/repeated_parts.rs
++++ b/crates/lakeserve-distributed/src/runner/repeated_parts.rs
+@@ -155,0 +156,11 @@ impl DistributedJobRunner {
++        }
++        // A positive saving needs at least two scans. Stop at the second
++        // source, before pricing placement or estimating any file sizes.
++        let mut sources = 0;
++        if options.distributed.build_once_min_bytes > 0
++            && !plan.exists(|node| {
++                sources += usize::from(node.is::<DataSourceExec>());
++                Ok(sources >= 2)
++            })?
++        {
++            return Ok(unchanged(plan));
+diff --git a/crates/lakeserve-distributed/src/worker/task.rs b/crates/lakeserve-distributed/src/worker/task.rs
+index 87064fa..ce5c883 100644
+--- a/crates/lakeserve-distributed/src/worker/task.rs
++++ b/crates/lakeserve-distributed/src/worker/task.rs
+@@ -4 +4 @@ use std::sync::{Arc, OnceLock};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+@@ -19 +19 @@ use lakeserve_memory::Tracked;
+-use lakeserve_mesh::proto::{RuntimeFilterUse, ShuffleStage, StartTask};
++use lakeserve_mesh::proto::{RuntimeFilterUse, ShuffleStage, StartTask, TaskCost};
+@@ -20,0 +21 @@ use lakeserve_mesh::{Mux, StreamSender};
++use prost::Message;
+@@ -114,0 +116,8 @@ impl Worker {
++/// Only completed polls have been charged. The last, still running poll is
++/// deliberately left out. With slot accounting off there is no sample.
++fn task_cost(ran: Duration, elapsed: Duration) -> Option<TaskCost> {
++    let cpu_us = ran.as_micros() as u64;
++    let elapsed_us = elapsed.as_micros() as u64;
++    (cpu_us > 0 && elapsed_us > 0).then_some(TaskCost { cpu_us, elapsed_us })
++}
++
+@@ -162,0 +172,10 @@ pub(super) async fn run_task(
++    // CPU slots already count the time this query's tasks run, across threads and
++    // excluding waits for a slot. Other queries and peer service have their own
++    // accounting. A shared work group would include more than this execution.
++    let measurement = if request.measure_work && decode_role(request.role) == Role::WorkerWhole {
++        query_memory(&ctx)
++            .filter(|memory| memory.work().is_none())
++            .map(|memory| (Instant::now(), memory))
++    } else {
++        None
++    };
+@@ -189 +208,9 @@ pub(super) async fn run_task(
+-        Ok(()) => sender.finish().await,
++        Ok(()) => {
++            if let Some((start, memory)) = measurement
++                && let Some(cost) = task_cost(memory.slots().ran(), start.elapsed())
++            {
++                sender.finish_with(cost.encode_to_vec().into()).await
++            } else {
++                sender.finish().await
++            }
++        }
+@@ -643,0 +671,15 @@ mod tests {
++    #[test]
++    fn task_cost_requires_accounted_execution_and_elapsed_time() {
++        let ran = Duration::from_millis(800);
++        let wall = Duration::from_millis(125);
++        assert_eq!(task_cost(Duration::ZERO, wall), None);
++        assert_eq!(task_cost(ran, Duration::ZERO), None);
++        assert_eq!(
++            task_cost(ran, wall),
++            Some(TaskCost {
++                cpu_us: 800_000,
++                elapsed_us: 125_000,
++            })
++        );
++    }
++
+diff --git a/crates/lakeserve-mesh/proto/mesh.proto b/crates/lakeserve-mesh/proto/mesh.proto
+index 633e0fd..24b8bb4 100644
+--- a/crates/lakeserve-mesh/proto/mesh.proto
++++ b/crates/lakeserve-mesh/proto/mesh.proto
+@@ -164,0 +165,8 @@ message StartTask {
++  // Return a TaskCost on the end frame for an individually accounted whole query.
++  bool measure_work = 20;
++}
++
++// Time spent running in the worker's CPU slots and elapsed time on the worker.
++message TaskCost {
++  uint64 cpu_us = 1;
++  uint64 elapsed_us = 2;
+diff --git a/crates/lakeserve-mesh/src/stream/mod.rs b/crates/lakeserve-mesh/src/stream/mod.rs
+index ef4a26b..a1fae07 100644
+--- a/crates/lakeserve-mesh/src/stream/mod.rs
++++ b/crates/lakeserve-mesh/src/stream/mod.rs
+@@ -365,0 +366,20 @@ mod tests {
++    #[tokio::test]
++    async fn only_a_clean_end_delivers_a_trailer() {
++        let ((consumer, _), (_producer, mut control)) = pair().await;
++        let (mut receiver, mut sender) = start(&consumer, &mut control).await;
++        sender.send(Bytes::from_static(b"data")).await.unwrap();
++        sender
++            .finish_with(Bytes::from_static(b"cost"))
++            .await
++            .unwrap();
++        assert_eq!(receiver.next().await.unwrap().unwrap(), &b"data"[..]);
++        assert!(receiver.trailer().is_empty());
++        assert!(receiver.next().await.is_none());
++        assert_eq!(receiver.trailer(), b"cost");
++
++        let (mut receiver, sender) = start(&consumer, &mut control).await;
++        sender.finish().await.unwrap();
++        assert!(receiver.next().await.is_none());
++        assert!(receiver.trailer().is_empty());
++    }
++
+diff --git a/crates/lakeserve-mesh/src/stream/receiver.rs b/crates/lakeserve-mesh/src/stream/receiver.rs
+index e8c6ceb..c5d6ce2 100644
+--- a/crates/lakeserve-mesh/src/stream/receiver.rs
++++ b/crates/lakeserve-mesh/src/stream/receiver.rs
+@@ -27,0 +28 @@ pub struct StreamReceiver {
++    trailer: Bytes,
+@@ -58,0 +60 @@ impl StreamReceiver {
++            trailer: Bytes::new(),
+@@ -89,0 +92,5 @@ impl StreamReceiver {
++    /// The payload of a clean end frame, empty until then.
++    pub fn trailer(&self) -> &[u8] {
++        &self.trailer
++    }
++
+@@ -137 +144,4 @@ impl StreamReceiver {
+-                FrameKind::End if self.pending.is_none() => return None,
++                FrameKind::End if self.pending.is_none() => {
++                    self.trailer = frame.payload;
++                    return None;
++                }
+diff --git a/crates/lakeserve-mesh/src/stream/sender.rs b/crates/lakeserve-mesh/src/stream/sender.rs
+index 395129f..6af1ebb 100644
+--- a/crates/lakeserve-mesh/src/stream/sender.rs
++++ b/crates/lakeserve-mesh/src/stream/sender.rs
+@@ -106 +106,6 @@ impl StreamSender {
+-    pub async fn finish(mut self) -> MeshResult<()> {
++    pub async fn finish(self) -> MeshResult<()> {
++        self.finish_with(Bytes::new()).await
++    }
++
++    /// Ends the stream with a small trailer on the end frame, outside the data window.
++    pub async fn finish_with(mut self, trailer: Bytes) -> MeshResult<()> {
+@@ -108 +113 @@ impl StreamSender {
+-        self.close(FrameKind::End, Bytes::new()).await
++        self.close(FrameKind::End, trailer).await
