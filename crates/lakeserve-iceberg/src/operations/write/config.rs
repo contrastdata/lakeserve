@@ -38,6 +38,8 @@ pub struct WriterConfig {
     /// Row groups each data file encodes at the same time; with one, a file keeps its rows in
     /// the order they arrive.
     pub encoders: usize,
+    /// Optional string and binary bytes per busy encoder, in addition to its row threshold.
+    pub bytes_per_encoder: Option<usize>,
     /// Whether each data file writes uncompressed the columns its codec barely shrinks, as its
     /// first batch tells: see `write.parquet.adaptive-compression.enabled`.
     pub adaptive_compression: bool,

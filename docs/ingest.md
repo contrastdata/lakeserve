@@ -151,6 +151,15 @@ Repeat with a longer run and the table's intended [maintenance](maintenance.md) 
 The benchmark runs all processes on one host and `--maintained` applies file pressure
 without running a compactor.
 
+For wide text or binary values, repeat the Arrow test with `--bytes-per-encoder 2097152`.
+This sets the experimental table property `write.parquet.bytes-per-encoder`. The default
+uses the row count alone. When all encoders are busy, the writer can start another for
+each 2 MiB of top-level text and binary input in this example, subject to the existing
+CPU limit and a minimum of four times the fixed memory cost per row group. This applies
+to unordered, unpartitioned writes. It can improve throughput at the cost of more
+row groups per file and more work for scans. Compare `row_groups` with
+`--verify-iceberg` and measure representative reads before opting in.
+
 For a live maintenance test, run `python bench/writes/pressure.py /path/to/lakeserve`
 with NumPy and `pyiceberg[pyarrow]` installed. It starts a coordinator and two workers,
 creates a table with deliberately low file thresholds and keeps eight clients writing

@@ -122,7 +122,8 @@ def measure(server, warehouse, args):
     props = {'lakeserve.ingest.batch-wait-ms': args.wait_ms,
              'lakeserve.ingest.batch-bytes': args.batch_bytes,
              'lakeserve.ingest.batch-statements': args.batch_statements,
-             'lakeserve.ingest.buffer-bytes': args.buffer_bytes}
+             'lakeserve.ingest.buffer-bytes': args.buffer_bytes,
+             'write.parquet.bytes-per-encoder': args.bytes_per_encoder}
     if args.maintained:
         props['lakeserve.maintenance.enabled'] = 'true'
     settings = ','.join(f"'{k}'='{v}'" for k, v in props.items() if v is not None)
@@ -203,6 +204,7 @@ def measure(server, warehouse, args):
     snapshots = {s['snapshot-id'] for s in json.loads(metadata.read_text())['snapshots']}
     if snapshots != {s for _, s, _ in samples}:
         raise RuntimeError('acknowledged snapshot IDs differ from the snapshots in Iceberg')
+    row_groups = None
     if args.verify_iceberg:
         import numpy as np
         from pyarrow.parquet import ParquetFile
@@ -210,13 +212,16 @@ def measure(server, warehouse, args):
         tab = StaticTable.from_metadata(metadata.as_uri())
         seen = np.zeros(expected, dtype=np.bool_)
         row_count = 0
+        row_groups = 0
         acknowledgements = np.array([snapshot for _, snapshot, _ in samples], dtype=np.int64)
         # Check each row against the snapshot reported to that particular caller.
         # The warehouse is append-only and no compactor runs during this test.
         for manifest in tab.current_snapshot().manifests(tab.io):
             for entry in manifest.fetch_manifest_entry(tab.io):
                 with tab.io.new_input(entry.data_file.file_path).open() as src:
-                    for batch in ParquetFile(src).iter_batches(columns=['id']):
+                    parquet = ParquetFile(src)
+                    row_groups += parquet.num_row_groups
+                    for batch in parquet.iter_batches(columns=['id']):
                         ids = batch.column(0).to_numpy()
                         if np.any(ids < 0) or np.any(ids >= expected):
                             raise RuntimeError('independent reader found unexpected IDs')
@@ -233,7 +238,8 @@ def measure(server, warehouse, args):
     windows = commit_windows(samples, args.rows, args.window_commits) if args.window_commits else None
     return dict(rows=expected, windows=windows, seconds=round(duration, 3), rows_per_s=round(expected / duration),
                 input_bytes=sum(map(len, payloads)), latest_metadata_bytes=metadata.stat().st_size,
-                commits=len(snapshots), files=len(files), parquet_bytes=sum(f.stat().st_size for f in files),
+                commits=len(snapshots), files=len(files), row_groups=row_groups,
+                parquet_bytes=sum(f.stat().st_size for f in files),
                 inserts=times([t for t, _, _ in samples]), scheduled=scheduled, scans=times(scans), cpu_s=cpu,
                 peak_mib=server.peaks(), metrics=metrics)
 
@@ -256,11 +262,14 @@ def main():
     ap.add_argument('--batch-bytes', type=int)
     ap.add_argument('--batch-statements', type=int)
     ap.add_argument('--buffer-bytes', type=int)
+    ap.add_argument('--bytes-per-encoder', type=int, help='opt in to the extra Parquet encoder trigger')
     ap.add_argument('--window-commits', type=int, help='report disjoint windows of N completed snapshots')
     ap.add_argument('--extra-metadata-files', type=int, default=0,
                     help='put N unrelated entries in the temporary metadata directory before timing')
     ap.add_argument('--verify-iceberg', action='store_true')
     args = ap.parse_args()
+    if args.bytes_per_encoder is not None and args.bytes_per_encoder <= 0:
+        ap.error('bytes-per-encoder must be positive')
     if args.window_commits is not None and args.window_commits <= 0:
         ap.error('window-commits must be positive')
     if args.extra_metadata_files < 0:

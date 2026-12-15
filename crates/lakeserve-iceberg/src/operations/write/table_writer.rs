@@ -699,7 +699,7 @@ impl IcebergTableWriter {
             self.config.max_rows,
         )?
         .with_default_bloom_filter_columns(&self.config.default_bloom_filter_columns)
-        .with_encoders(self.config.encoders);
+        .with_encoders(self.config.encoders, self.config.bytes_per_encoder);
         Box::pin(self.reserve_with_extra(headroom + writer.row_group_fixed_bytes()))
             .await
             .map_err(|e| e.to_string())?;

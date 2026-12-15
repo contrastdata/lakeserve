@@ -73,7 +73,7 @@ mod input_pool;
 use input_pool::InputPools;
 
 use crate::physical_plan::writer_options::{
-    IcebergWriterExecOptions, adaptive_compression, default_bloom_filter_columns,
+    IcebergWriterExecOptions, adaptive_compression, bytes_per_encoder, default_bloom_filter_columns,
 };
 use crate::spec::{DataFile, FormatVersion, Transform};
 use crate::utils::get_object_store_from_context;
@@ -98,6 +98,7 @@ pub struct IcebergWriterExec {
     default_bloom_filter_columns: Arc<[String]>,
     /// Whether data files write uncompressed the columns their codec barely shrinks.
     adaptive_compression: bool,
+    bytes_per_encoder: Option<usize>,
     target_file_size_bytes: u64,
     delete_target_file_size_bytes: u64,
     metrics: MetricsConfig,
@@ -204,6 +205,7 @@ impl IcebergWriterExec {
         let parquet_properties =
             options.parquet_properties(&properties, &default_bloom_filter_columns)?;
         let adaptive_compression = adaptive_compression(&properties)?;
+        let bytes_per_encoder = bytes_per_encoder(&properties)?;
         let target_file_size_bytes = options.target_file_size(&properties)?;
         let delete_target_file_size_bytes = options.delete_target_file_size(&properties)?;
         let input_schema = input.schema();
@@ -262,6 +264,7 @@ impl IcebergWriterExec {
             parquet_properties,
             default_bloom_filter_columns: default_bloom_filter_columns.into(),
             adaptive_compression,
+            bytes_per_encoder,
             target_file_size_bytes,
             delete_target_file_size_bytes,
             metrics,
@@ -536,6 +539,7 @@ impl ExecutionPlan for IcebergWriterExec {
         let parquet_properties = self.parquet_properties.clone();
         let default_bloom_filter_columns = Arc::clone(&self.default_bloom_filter_columns);
         let adaptive_compression = self.adaptive_compression;
+        let bytes_per_encoder = self.bytes_per_encoder;
         let target_file_size_bytes = self.target_file_size_bytes;
         let delete_target_file_size_bytes = self.delete_target_file_size_bytes;
         let metrics = self.metrics.clone();
@@ -641,6 +645,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 fanout,
                 fanout_max_open_files: options.fanout_max_open_files,
                 encoders,
+                bytes_per_encoder,
                 adaptive_compression,
                 default_bloom_filter_columns: Arc::clone(&default_bloom_filter_columns),
                 max_rows,

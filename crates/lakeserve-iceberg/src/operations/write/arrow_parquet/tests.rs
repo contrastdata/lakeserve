@@ -157,7 +157,7 @@ async fn write_ids(
         None,
     )
     .unwrap()
-    .with_encoders(encoders);
+    .with_encoders(encoders, None);
     for start in (0..rows).step_by(1000) {
         let ids = Int64Array::from_iter_values(start..(start + 1000).min(rows));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids)]).unwrap();
@@ -242,7 +242,7 @@ async fn default_columns_skip_bloom_filters_of_row_groups_that_repeat_their_valu
             ArrowParquetWriter::try_new(&schema, properties.clone().build(), Vec::new())
                 .unwrap()
                 .with_default_bloom_filter_columns(&defaults)
-                .with_encoders(encoders);
+                .with_encoders(encoders, None);
         for start in (0..100_000).step_by(10_000) {
             let arrays = columns
                 .iter()
@@ -684,11 +684,42 @@ fn encoder_payload_counts_only_the_values_in_a_slice() -> datafusion::common::Re
             .enumerate()
             .map(|(i, column)| (i.to_string(), column)),
     )?;
-    assert!(payload_bytes(&batch) > PAYLOAD_PER_ENCODER_TASK);
+    assert_eq!(
+        payload_bytes(&batch),
+        6 * (large.len() + "kept".len() + "a longer string".len() + "end".len())
+    );
     assert_eq!(
         payload_bytes(&batch.slice(1, 2)),
         6 * ("kept".len() + "a longer string".len())
     );
     assert_eq!(payload_bytes(&batch.slice(4, 0)), 0);
     Ok(())
+}
+
+#[tokio::test]
+#[expect(clippy::unwrap_used)]
+async fn only_opted_in_parallel_writers_count_payload_for_an_extra_encoder() {
+    use datafusion::arrow::array::{ArrayRef, StringArray};
+
+    let values: ArrayRef = Arc::new(StringArray::from(vec!["hello", "world"]));
+    let batch = RecordBatch::try_from_iter([("body", values)]).unwrap();
+    for limit in [None, Some(1), Some(2 << 20)] {
+        let mut writer = ArrowParquetWriter::try_new(
+            &batch.schema(),
+            WriterProperties::builder().build(),
+            Vec::new(),
+        )
+        .unwrap()
+        .with_encoders(2, limit);
+        writer.write_batch(&batch).await.unwrap();
+        let Encoding::Tasks(tasks) = &writer.encoding else {
+            unreachable!()
+        };
+        assert_eq!(tasks.payload, if limit.is_some() { 10 } else { 0 });
+        assert_eq!(
+            tasks.payload_per_task,
+            limit.map(|n| n.max(writer.row_group_fixed_bytes * 4))
+        );
+        let _ = writer.close().await.unwrap();
+    }
 }

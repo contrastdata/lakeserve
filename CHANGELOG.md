@@ -49,6 +49,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   commit on interval, `insert.commit_size`, before any other statement, or at process exit so
   sequential scripts batch inserts without waiting on the interval. Turn it off per session with
   `SET lakeserve.async_insert = false`. See [inserting rows](docs/ingest.md).
+- Unordered, unpartitioned Iceberg writes can opt into more Parquet encoders for wide
+  text and binary values with `write.parquet.bytes-per-encoder`. This can speed up writes
+  but produce smaller row groups. The default still uses the row count alone.
 - Every query, interactive as well as background, waits for the memory its plan needs before it
   starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
   workers alike. Most interactive plans need little and start at once. With
