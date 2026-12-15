@@ -751,6 +751,32 @@ async fn a_pruned_plan_answers_as_the_plan_does() {
     assert!(Arc::ptr_eq(&plan, &estimate_skipped));
 }
 
+#[tokio::test]
+async fn a_rejected_rewrite_reports_no_scan_savings() {
+    use datafusion::physical_plan::limit::GlobalLimitExec;
+
+    let ctx = context(&[("lakeserve.distributed.join_pruning", "true")]);
+    let join = plan_of(&ctx, vec![Some(150), Some(350)], JoinType::Inner).await;
+    // Two probe files would be dropped. Omit the gather above the two remaining
+    // partitions so the limit's single-partition requirement fails the sanity check.
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(join, 0, Some(1)));
+    let result = runner()
+        .prune_joins_reporting(&ctx, Arc::clone(&plan))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&result.plan, &plan));
+    let report = result.report.unwrap();
+    assert!(report.rejected);
+    assert!(report.scans.is_empty());
+    assert!(
+        report
+            .lines()
+            .last()
+            .unwrap()
+            .contains("original plan kept")
+    );
+}
+
 /// A versioned build may prune different probe files on each hit. Replacing the
 /// build at the same path, changing the join key, and an unversioned scan all miss.
 #[tokio::test]
@@ -2088,6 +2114,7 @@ fn automatic_pruning_prices_scan_work_and_keeps_unknown_files() {
     let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
     assert_eq!(names(&pruned.unwrap()), [vec!["small", "unknown"]]);
     assert_eq!(counts.by_bounds, 1);
+    assert!(counts.cost_limit.is_none());
 
     // Same file count eliminated, but only a fifth of the work. No false savings
     // in EXPLAIN or the pruning counters. Explicit pruning still drops the file.
@@ -2098,8 +2125,64 @@ fn automatic_pruning_prices_scan_work_and_keeps_unknown_files() {
         (counts.kept_units, counts.kept_bytes, counts.by_bounds),
         (3, 300, 0)
     );
-    assert!(prune_scan(&config, &keys, false, None, false).0.is_some());
-    assert_eq!(prune_scan(&config, &[], true, None, true).1.kept_units, 0);
+    assert_eq!(
+        counts.cost_limit,
+        Some(CostLimit {
+            kept: 700,
+            total: 1000,
+            ruled_out: 0
+        })
+    );
+    let (explicit, counts) = prune_scan(&config, &keys, false, None, false);
+    assert!(explicit.is_some());
+    assert!(counts.cost_limit.is_none());
+    let (_, empty) = prune_scan(&config, &[], true, None, true);
+    assert_eq!(empty.kept_units, 0);
+    assert!(empty.cost_limit.is_none());
+}
+
+#[test]
+fn cost_cutoff_reports_partial_evidence_without_claiming_savings() {
+    let config = scan_config(vec![vec![
+        unit("outside", 100, Some((2, 3))),
+        bucketed("nulls", None),
+        unit("a", 100, Some((1, 1))),
+        unit("b", 100, Some((1, 1))),
+        unit("c", 100, None),
+        unit("d", 100, None),
+        bucketed("unvisited", None),
+    ]]);
+    let keys = test_of(int_set(&[Some(1)]));
+    let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
+    assert!(pruned.is_none());
+    let report = Report {
+        scans: vec![("fact".into(), counts)],
+        ..Report::default()
+    };
+    assert_eq!(
+        report.lines()[1],
+        "scan fact: units 7->7 (bounds -0, buckets -0, row groups -0), bytes 700->700, \
+         0 us, cost cutoff (kept at least 400/700 estimated cost, units ruled out so far 2)"
+    );
+
+    // Stop even before batching when the prefix with unknown bounds is too costly.
+    for size in [0, 100] {
+        let config = scan_config(vec![vec![
+            unit("a", size, None),
+            unit("b", size, None),
+            unit("c", size, Some((2, 3))),
+        ]]);
+        let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
+        assert!(pruned.is_none());
+        assert_eq!(
+            counts.cost_limit,
+            Some(CostLimit {
+                kept: 2 * size,
+                total: 3 * size,
+                ruled_out: 0
+            })
+        );
+    }
 }
 
 #[test]
@@ -2123,12 +2206,75 @@ fn evaluated_keys_can_exclude_even_identical_file_ranges() {
     assert_eq!(counts.by_bounds, 2);
 }
 
+#[test]
+fn only_one_exact_bucket_layout_can_lower_the_cost_cutoff() {
+    let keys = test_of(int_set(&[Some(0)]));
+    let hit = bucket_long(0, 16) as u32;
+    let miss = (hit + 1) % 16;
+    let retained = || bucketed("kept", Some(hit));
+    let dropped = || bucketed("out", Some(miss));
+
+    // The last unit alone can change the cutoff, even when it is excluded.
+    let mut other = dropped();
+    other.extensions.insert(FileBuckets(vec![FileBucket {
+        column: "k".into(),
+        function: "iceberg.bucket(long)".into(),
+        count: 24,
+        bucket: Some((bucket_long(0, 24) as u32 + 1) % 24),
+    }]));
+    for (extra, uniform) in [
+        (dropped(), true),
+        (retained(), true),
+        (other, false),
+        (bucketed("nulls", None), false),
+        (bucketed("invalid", Some(16)), false),
+        (unit("unknown", 100, None), false),
+        (unit("outside", 100, Some((1, 2))), false),
+    ] {
+        let mut files = vec![
+            retained(),
+            retained(),
+            retained(),
+            retained(),
+            retained(),
+            dropped(),
+            dropped(),
+            extra,
+        ];
+        for _ in 0..files.len() {
+            files.rotate_left(1);
+            let scan = scan_config(vec![files.clone()]);
+            let (pruned, counts) = prune_scan(&scan, &keys, false, None, true);
+            assert_eq!(pruned.is_some(), uniform);
+            assert_eq!(counts.cost_limit.is_some(), !uniform);
+            assert!(prune_scan(&scan, &keys, false, None, false).0.is_some());
+        }
+    }
+    // The cutoff rounds up the savings required, using cost rather than file
+    // count. A dominant surviving unit still rules out an automatic rewrite.
+    for (costs, expected) in [
+        ([2, 2, 2, 2], true),
+        ([2, 2, 3, 2], false),
+        ([5, 1, 1, 3], true),
+        ([6, 1, 0, 3], false),
+        ([0, 0, 0, 0], false),
+    ] {
+        let mut files = vec![retained(), retained(), retained(), dropped()];
+        for (file, cost) in files.iter_mut().zip(costs) {
+            file.extensions.insert(ScanCost(cost));
+        }
+        let scan = scan_config(vec![files]);
+        let (pruned, _) = prune_scan(&scan, &keys, false, None, true);
+        assert_eq!(pruned.is_some(), expected, "{costs:?}");
+    }
+}
+
 /// Compare the early exit and redistribution with an exhaustive check of the keys
 /// against each unit. Costs vary independently of bytes and of the order of files.
 #[test]
 fn automatic_pruning_agrees_with_exhaustive_file_checks() {
     let mut numbers = Numbers(29);
-    for case in 0..512 {
+    for case in 0..1024 {
         let keys: Vec<_> = (0..numbers.next(40))
             .map(|_| (numbers.next(5) != 0).then(|| numbers.next(128) - 64))
             .collect();
@@ -2138,10 +2284,12 @@ fn automatic_pruning_agrees_with_exhaustive_file_checks() {
         let mut expected = vec![];
         let mut total = 0;
         let mut needed = 0;
+        let mut largest_kept = 0;
         let mut bytes = 0;
         let mut kept = 0;
         let distinct: HashSet<_> = keys.iter().flatten().collect();
         let skip_buckets = distinct.len() > 16;
+        let mut uniform = !skip_buckets;
         let n = 2 + numbers.next(190) as usize;
         for i in 0..n {
             let name = format!("f{i}");
@@ -2149,7 +2297,9 @@ fn automatic_pruning_agrees_with_exhaustive_file_checks() {
             let hi = lo + numbers.next(32);
             let size = 1 + numbers.next(5000) as u64;
             let mut file = unit(&name, size, None);
-            let may_match = match numbers.next(4) {
+            let kind = if case < 512 { numbers.next(4) } else { 1 };
+            uniform &= kind == 1;
+            let may_match = match kind {
                 0 => true, // No metadata.
                 1 => {
                     let bucket = numbers.next(16) as u32;
@@ -2182,6 +2332,7 @@ fn automatic_pruning_agrees_with_exhaustive_file_checks() {
             if !keys.is_empty() && may_match {
                 expected.push(name);
                 needed += cost;
+                largest_kept = largest_kept.max(cost);
                 kept += size;
             }
             let group = numbers.next(groups.len() as i64) as usize;
@@ -2190,7 +2341,10 @@ fn automatic_pruning_agrees_with_exhaustive_file_checks() {
         let config = scan_config(groups);
         let (pruned, counts) = prune_scan(&config, &tests, keys.is_empty(), None, true);
         assert_eq!((counts.units, counts.bytes), (n, bytes));
-        if expected.is_empty() || (total > 0 && needed * 2 <= total) {
+        let enough = needed * 2 <= total
+            || (uniform && largest_kept * 2 <= total && needed * 4 <= total * 3);
+        if expected.is_empty() || (total > 0 && enough) {
+            assert!(counts.cost_limit.is_none());
             let mut actual = names(&pruned.unwrap()).concat();
             actual.sort();
             expected.sort();
@@ -2202,6 +2356,10 @@ fn automatic_pruning_agrees_with_exhaustive_file_checks() {
         } else {
             assert!(pruned.is_none(), "case {case}");
             assert_eq!((counts.kept_units, counts.kept_bytes), (n, bytes));
+            let limit = counts.cost_limit.unwrap();
+            assert_eq!(limit.total, total);
+            assert!(limit.kept <= needed && (total == 0 || limit.kept > total / 2));
+            assert!(limit.ruled_out <= n - expected.len());
         }
         assert_eq!(counts.by_bounds + counts.by_buckets, n - counts.kept_units);
     }

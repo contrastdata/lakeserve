@@ -474,10 +474,8 @@ impl PlanResolver<'_> {
             (
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            ) => ScalarUDF::from(
-                SparkToUtf8::new().with_timezone(Some(self.config.session_timezone_label())),
-            )
-            .call(vec![value.clone()]),
+            ) => SparkToUtf8::udf(Some(self.config.session_timezone_label()))
+                .call(vec![value.clone()]),
             _ => return Ok(None),
         };
         Ok(Some(rewritten))

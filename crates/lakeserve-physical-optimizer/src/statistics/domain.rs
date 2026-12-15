@@ -22,6 +22,8 @@ use lakeserve_common_datafusion::scan::position;
 pub(super) struct ColumnDomain {
     pub distinct: usize,
     pub rows: usize,
+    /// Whether the table's statistics report any nulls in this column, before filters and joins.
+    pub has_nulls: bool,
     /// The least and greatest value of the column in the table, as positions (see [`position`]),
     /// if its statistics bound it and its values have positions.
     pub bounds: Option<(f64, f64)>,
@@ -54,6 +56,10 @@ pub(super) fn column_domain(
             (Some(&distinct), Some(&rows)) if distinct > 0 => Some(ColumnDomain {
                 distinct,
                 rows,
+                has_nulls: column
+                    .null_count
+                    .get_value()
+                    .is_some_and(|&nulls| nulls > 0),
                 bounds,
             }),
             _ => None,

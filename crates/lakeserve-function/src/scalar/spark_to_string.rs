@@ -9,7 +9,7 @@ use datafusion::common::{DataFusionError, Result, exec_err};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
-use datafusion_expr::ScalarFunctionArgs;
+use datafusion_expr::{ScalarFunctionArgs, ScalarUDF};
 use lakeserve_common::spec::{SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use lakeserve_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use lakeserve_common_datafusion::formatter::{
@@ -33,6 +33,13 @@ macro_rules! define_to_string_udf {
         }
 
         impl $udf {
+            /// The registration identifies the built-in across plans and workers. The
+            /// derived hash also includes its format options and session time zone.
+            pub fn udf(timezone: Option<Arc<str>>) -> ScalarUDF {
+                ScalarUDF::from(Self::new().with_timezone(timezone))
+                    .with_reuse_registration(concat!("lakeserve.", $name))
+            }
+
             pub fn new() -> Self {
                 Self {
                     signature: Signature::one_of(

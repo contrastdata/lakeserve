@@ -103,9 +103,14 @@ with N buckets, the coordinator hashes at most N values. When the build has more
 N rows, an exact summary of at most N distinct non-null integer-backed keys lets
 it hash each key once. Repeated values, hash collisions and row order do not affect
 the result. Otherwise it skips the bucket test for that layout.
-It changes the scan only when it can skip at least half the estimated work, using each
-unit's scan cost or its byte size. To compare with the same build decisions and runtime
-filters alone, set `lakeserve.distributed.prune_evaluated_builds=false`.
+
+The coordinator usually requires a saving of at least half the estimated work, using
+each unit's scan cost or its byte size. A quarter is enough when the same exact bucket
+test covers every unit. This can avoid reading files whose bounds overlap all the keys.
+If file bounds exclude a unit, bucket information is missing or the tested layout
+changes, the usual threshold applies. A single surviving unit costing more than half
+the scan always keeps the original scan. To compare with the same build decisions and
+runtime filters alone, set `lakeserve.distributed.prune_evaluated_builds=false`.
 
 The broader `join_pruning` option takes precedence. It also runs small builds specifically
 to prune, can use cached row group statistics and drops even a single excluded file.

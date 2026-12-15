@@ -71,13 +71,9 @@ impl RemoteExecutionCodec {
             UdfKind::SparkToString(r#gen::SparkToStringUdf { timezone }) => {
                 let timezone = timezone.map(Arc::from);
                 let udf = match name {
-                    "spark_to_utf8" => ScalarUDF::from(SparkToUtf8::new().with_timezone(timezone)),
-                    "spark_to_large_utf8" => {
-                        ScalarUDF::from(SparkToLargeUtf8::new().with_timezone(timezone))
-                    }
-                    "spark_to_utf8_view" => {
-                        ScalarUDF::from(SparkToUtf8View::new().with_timezone(timezone))
-                    }
+                    "spark_to_utf8" => SparkToUtf8::udf(timezone),
+                    "spark_to_large_utf8" => SparkToLargeUtf8::udf(timezone),
+                    "spark_to_utf8_view" => SparkToUtf8View::udf(timezone),
                     _ => return plan_err!("unknown string conversion function: {name}"),
                 };
                 return Ok(Arc::new(udf));
@@ -582,9 +578,9 @@ impl RemoteExecutionCodec {
             "spark_isnan" => Ok(Arc::new(ScalarUDF::from(SparkIsNan::default()))),
             "spark_sqrt" | "sqrt" => Ok(Arc::new(ScalarUDF::from(SparkSqrt::new()))),
             "with_metadata" => Ok(Arc::new(ScalarUDF::from(WithMetadataFunc::new()))),
-            "spark_to_utf8" => Ok(Arc::new(ScalarUDF::from(SparkToUtf8::new()))),
-            "spark_to_large_utf8" => Ok(Arc::new(ScalarUDF::from(SparkToLargeUtf8::new()))),
-            "spark_to_utf8_view" => Ok(Arc::new(ScalarUDF::from(SparkToUtf8View::new()))),
+            "spark_to_utf8" => Ok(Arc::new(SparkToUtf8::udf(None))),
+            "spark_to_large_utf8" => Ok(Arc::new(SparkToLargeUtf8::udf(None))),
+            "spark_to_utf8_view" => Ok(Arc::new(SparkToUtf8View::udf(None))),
             "spark_try_add" | "try_add" => Ok(Arc::new(ScalarUDF::from(SparkTryAdd::new()))),
             "spark_try_divide" | "try_divide" => Ok(Arc::new(ScalarUDF::from(SparkTryDiv::new()))),
             "spark_try_mod" | "try_mod" => Ok(Arc::new(ScalarUDF::from(SparkTryMod::new()))),
