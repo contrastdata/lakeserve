@@ -151,6 +151,13 @@ Repeat with a longer run and the table's intended [maintenance](maintenance.md) 
 The benchmark runs all processes on one host and `--maintained` applies file pressure
 without running a compactor.
 
+For a live maintenance test, run `python bench/writes/pressure.py /path/to/lakeserve`
+with NumPy and `pyiceberg[pyarrow]` installed. It starts a coordinator and two workers,
+creates a table with deliberately low file thresholds and keeps eight clients writing
+while another reads. It times inserts including retries of explicit backlog refusals.
+It checks each row in the snapshot that acknowledged it and in the final table after
+compaction. The file thresholds in this test are for triggering pressure quickly.
+
 To see how throughput changes as the table accumulates snapshots, run a longer test on
 one table. This example keeps one request outstanding per client, with enough clients to
 trigger the batch by count. It checks every row ID against its acknowledged snapshot.

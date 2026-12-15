@@ -112,7 +112,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Shared Arrow allocations count once per buffered statement. Large Arrow IPC requests
   could hit the insert memory limit even when the retained rows fit in the buffer.
 - A full insert group now observes the maintenance delay even when the table has no
-  explicit batch timer. If a table writer exits unexpectedly, its active group reports
+  explicit batch timer. Inserts under file pressure also schedule an earlier maintenance
+  check for that table. If a table writer exits unexpectedly, its active group reports
   an unknown commit state and waiting groups are refused instead of hanging.
 - Local Iceberg publication checks the other encodings of the new metadata version
   directly. It used to list the entire metadata directory after every write. Concurrent

@@ -101,6 +101,93 @@ fn initial_orphan_check_is_spread_across_the_interval() {
 }
 
 #[test]
+fn pressure_interrupts_idle_waits_but_preserves_backoff_and_in_flight_checks() {
+    let mut table = TableState {
+        last_seen: Some(1),
+        next_check_ms: 60_000,
+        ..TableState::default()
+    };
+    table.request_check(1, PressureLevel::Slow);
+    assert_eq!(table.next_check_ms, 60_000);
+    table.request_check(2, PressureLevel::Slow);
+    assert_eq!(table.next_check_ms, 0);
+    let priority = table_priority(&table);
+    table.request_check(2, PressureLevel::Reject);
+    assert!(table_priority(&table) > priority);
+    table.busy = true;
+    table.pressure_hint = None;
+    // The check reads 2, then an insert observes 3 before the check finishes.
+    table.last_seen = Some(2);
+    table.request_check(3, PressureLevel::Slow);
+    table.schedule(1_000, IDLE_CHECK, false);
+    assert_eq!(table.next_check_ms, 1_000);
+    // A check which covered the hint does not immediately repeat itself.
+    table.last_seen = Some(3);
+    table.schedule(1_000, FAST_CHECK, false);
+    assert_eq!(table.next_check_ms, 3_000);
+    assert!(table.pressure_hint.is_none());
+    table.busy = false;
+    for wait in [CONFLICT_BACKOFF, FAILURE_BACKOFF_MAX] {
+        table.schedule(2_000, wait, true);
+        table.request_check(4, PressureLevel::Reject);
+        assert_eq!(table.next_check_ms, 2_000 + millis(wait));
+    }
+}
+
+#[tokio::test]
+async fn pressure_schedules_only_its_maintained_table_in_an_allowed_catalog() {
+    let service = MaintenanceService::start(
+        MaintenanceOptions {
+            catalogs: vec!["local".into()],
+            concurrency: 1,
+            shutdown_grace: Duration::ZERO,
+        },
+        Arc::new(Stalled(Notify::new())),
+        Arc::default(),
+        Arc::new(SystemClock),
+    );
+    let mut counts = TableFileCounts {
+        name: vec!["other".into(), "db".into(), "events".into()],
+        snapshot_id: Some(12),
+        maintained: true,
+        ..TableFileCounts::default()
+    };
+    let pressure = InsertPressure::Reject {
+        retry_after: Duration::from_secs(1),
+    };
+    service.on_insert_pressure(&counts, pressure);
+    counts.name[0] = "local".into();
+    counts.maintained = false;
+    service.on_insert_pressure(&counts, pressure);
+    counts.maintained = true;
+    service.on_insert_pressure(&counts, InsertPressure::None);
+    assert!(service.shared.lock().is_empty());
+    let cold = vec!["local".into(), "db".into(), "cold".into()];
+    service.shared.lock().insert(
+        cold.clone(),
+        TableState {
+            next_check_ms: 60_000,
+            ..TableState::default()
+        },
+    );
+    for _ in 0..100 {
+        service.on_insert_pressure(&counts, pressure);
+    }
+    {
+        let tables = service.shared.lock();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[&cold].next_check_ms, 60_000);
+        assert_eq!(
+            tables[&counts.name].pressure_hint,
+            Some((12, PressureLevel::Reject))
+        );
+        assert_eq!(tables[&counts.name].next_check_ms, 0);
+        assert!(!service.shared.rediscover.load(Ordering::Relaxed));
+    }
+    service.shutdown().await;
+}
+
+#[test]
 fn compaction_tables_outrank_orphan_only_tables() {
     let pressured = TableState {
         backlog: Some(Backlog {

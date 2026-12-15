@@ -42,7 +42,7 @@ use lakeserve_ingest::{
     Pressure, Reserve, TableKey, Work,
 };
 use lakeserve_maintenance::{Policy, insert_pressure};
-use lakeserve_maintenance_service::Sessions;
+use lakeserve_maintenance_service::{MaintenanceService, Sessions};
 use lakeserve_memory::Tracked;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::{NamedPlan, plan_replannable};
@@ -76,6 +76,7 @@ pub fn buffer_options(config: &InsertConfig) -> BufferOptions {
 struct Started {
     sessions: Arc<ServerSessions>,
     file_counts: Arc<FileCounts>,
+    maintenance: Weak<MaintenanceService>,
 }
 
 /// The server's buffer of inserted rows, which every session reaches as a session extension.
@@ -116,7 +117,12 @@ impl AsyncInserts {
 
     /// Lets the buffer commit through `sessions`, the server's, and push back on inserts into
     /// tables that Lakeserve maintains as their backlog of small files in `file_counts` grows.
-    pub fn start(&self, sessions: SessionManager, file_counts: Arc<FileCounts>) {
+    pub fn start(
+        &self,
+        sessions: SessionManager,
+        file_counts: Arc<FileCounts>,
+        maintenance: Weak<MaintenanceService>,
+    ) {
         self.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -126,6 +132,7 @@ impl AsyncInserts {
                     USER_ID,
                 )),
                 file_counts,
+                maintenance,
             });
     }
 
@@ -727,6 +734,7 @@ impl FilePressure {
         let Some(Started {
             sessions,
             file_counts,
+            maintenance,
         }) = self
             .sessions
             .lock()
@@ -742,10 +750,13 @@ impl FilePressure {
         else {
             return Ok(InsertPressure::None);
         };
-        Ok(insert_pressure(
-            &counts,
-            &Policy::for_table(&counts.properties),
-        ))
+        let pressure = insert_pressure(&counts, &Policy::for_table(&counts.properties));
+        if !matches!(pressure, InsertPressure::None)
+            && let Some(service) = maintenance.upgrade()
+        {
+            service.on_insert_pressure(&counts, pressure);
+        }
+        Ok(pressure)
     }
 }
 

@@ -141,10 +141,19 @@ where
         admission,
         queries,
     ));
+    let maintenance = crate::maintenance::start(
+        &config,
+        session_manager.clone(),
+        Arc::clone(server.file_counts()),
+    );
     // Told to stop, the server takes no more inserted rows, and commits those it buffers: the
     // statements waiting for them are answered within the grace period.
     if let Some(inserts) = &inserts {
-        inserts.start(session_manager.clone(), Arc::clone(server.file_counts()));
+        inserts.start(
+            session_manager.clone(),
+            Arc::clone(server.file_counts()),
+            maintenance.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        );
         let (inserts, stopping) = (Arc::clone(inserts), shutdown.stopping.clone());
         tokio::spawn(async move {
             stopping.cancelled().await;
@@ -153,11 +162,6 @@ where
     }
     // Table maintenance works through a session of the server's own, and stops with the
     // server's signal, its running actions getting their grace from then.
-    let maintenance = crate::maintenance::start(
-        &config,
-        session_manager.clone(),
-        Arc::clone(server.file_counts()),
-    );
     let maintenance_stopped = maintenance.clone().map(|service| {
         server.set_maintenance(Arc::clone(&service));
         let _ = maintenance_slot.set(Arc::clone(&service));
