@@ -1980,3 +1980,78 @@ fn invalid_batch_settings_fail_before_any_rows_enter_the_queue() {
         })
     });
 }
+
+#[test]
+fn prepared_files_are_invisible_and_one_snapshot_answers_all_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 16 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client.batch_execute(
+                "CREATE TABLE events (id BIGINT, day INT) USING iceberg PARTITIONED BY (day) TBLPROPERTIES (\
+                 'lakeserve.ingest.write-bytes'='1',\
+                 'lakeserve.ingest.batch-wait-ms'='60000',\
+                 'lakeserve.ingest.batch-statements'='3')",
+            ).await.unwrap();
+            let a = tokio::spawn(ingest(
+                at.http,
+                "events",
+                &[NDJSON],
+                b"{\"id\":1,\"day\":1}\n{\"id\":2,\"day\":2}\n",
+            ));
+            while inserts.stats().writer_jobs == 0 {
+                assert!(
+                    !a.is_finished(),
+                    "first write ended before the publication trigger"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(snapshots(&path, "events").is_empty());
+            assert_eq!(value(&client, "SELECT count(*) FROM events").await, "0");
+            let b = tokio::spawn(ingest(
+                at.http,
+                "events",
+                &[NDJSON],
+                b"{\"id\":3,\"day\":1}\n",
+            ));
+            while inserts.stats().writer_jobs < 2 {
+                assert!(
+                    !b.is_finished(),
+                    "second write ended before the publication trigger"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(!a.is_finished());
+            assert!(!b.is_finished());
+            assert_eq!(inserts.stats().staged_files, 3);
+            assert!(snapshots(&path, "events").is_empty());
+            assert_eq!(
+                affected(&client, "INSERT INTO events VALUES (4, 2)")
+                    .await
+                    .unwrap(),
+                1
+            );
+            let (status, first) = a.await.unwrap();
+            let (other, second) = b.await.unwrap();
+            assert_eq!((status, other), (200, 200), "{first} {second}");
+            assert_eq!(first["rows"], 2);
+            assert_eq!(second["rows"], 1);
+            assert_eq!(first["snapshot_id"], second["snapshot_id"]);
+            assert_eq!(
+                snapshots(&path, "events"),
+                vec![first["snapshot_id"].as_i64().unwrap()]
+            );
+            assert_eq!(
+                value(&client, "SELECT count(DISTINCT id) FROM events").await,
+                "4"
+            );
+            assert_eq!(value(&client, "SELECT sum(day) FROM events").await, "6");
+            let stats = inserts.stats();
+            assert_eq!(stats.writer_jobs, 3);
+            assert_eq!(stats.combined_commits, 1);
+            assert_eq!(stats.buffered_bytes, 0);
+        })
+    });
+}

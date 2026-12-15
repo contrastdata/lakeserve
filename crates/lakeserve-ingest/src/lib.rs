@@ -57,10 +57,39 @@ impl fmt::Display for TableKey {
     }
 }
 
+/// Writer output with no reference to the original rows. The files belong to
+/// this value until publication. Dropping it before submission abandons them.
+pub struct Staged<T> {
+    pub files: T,
+    pub count: usize,
+    pub bytes: usize,
+}
+
 /// Writes rows into a table and commits them.
 #[async_trait]
 pub trait Append: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
+
+    type Files: Send;
+
+    /// Add a writer job to one unpublished snapshot. Releasing admission and
+    /// all input rows before returning is essential: other jobs must be able
+    /// to run while this table waits for more rows.
+    async fn write(
+        &self,
+        table: &TableKey,
+        work: &Arc<Work>,
+        batches: Vec<RecordBatch>,
+        previous: Option<Self::Files>,
+    ) -> Result<Staged<Self::Files>, Self::Error>;
+
+    /// Publish all writer jobs together. No caller is acknowledged before this succeeds.
+    async fn publish(
+        &self,
+        table: &TableKey,
+        work: &Arc<Work>,
+        files: Self::Files,
+    ) -> Result<i64, Self::Error>;
 
     /// Writes `batches` into `table` and commits them as one snapshot, whose id it returns.
     /// The work runs as queries of `work`, the table's, so that it is ranked by what the

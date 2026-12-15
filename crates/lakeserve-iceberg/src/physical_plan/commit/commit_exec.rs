@@ -10,6 +10,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod staged;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -39,6 +41,8 @@ use lakeserve_common_datafusion::catalog::{
 };
 use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_common_datafusion::session::job::{JobService, WrittenFile};
+pub use staged::StagedAppend;
+use staged::WriterOutput;
 use url::Url;
 
 use crate::cache::IcebergMetadataCache;
@@ -221,6 +225,8 @@ impl CommitPermit {
 pub struct IcebergCommitExec {
     input: Arc<dyn ExecutionPlan>,
     permit: Option<Arc<CommitPermit>>,
+    /// On the coordinator only. Plan rewrites share a single transfer of file ownership.
+    prepared: Option<Arc<std::sync::Mutex<Option<StagedAppend>>>>,
     table_url: Url,
     lakehouse_table: Option<LakehouseExecutionContext>,
     snapshot_update_kind: SnapshotUpdateKind,
@@ -259,6 +265,7 @@ impl IcebergCommitExec {
         Self {
             input,
             permit: None,
+            prepared: None,
             table_url,
             lakehouse_table,
             snapshot_update_kind,
@@ -1027,7 +1034,7 @@ impl ExecutionPlan for IcebergCommitExec {
         if children.len() != 1 {
             return internal_err!("IcebergCommitExec requires exactly one child");
         }
-        let commit = Self::new(
+        let mut commit = Self::new(
             Arc::clone(&children[0]),
             self.table_url.clone(),
             self.lakehouse_table.clone(),
@@ -1043,6 +1050,7 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_staged_table(self.staged_table.as_deref().cloned())
         .with_expected_table_uuid(self.expected_table_uuid)
         .with_output(self.output);
+        commit.prepared.clone_from(&self.prepared);
         Ok(Arc::new(commit))
     }
 
@@ -1072,6 +1080,7 @@ impl ExecutionPlan for IcebergCommitExec {
             ));
         }
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
+        let prepared = self.take_prepared()?;
 
         let table_url = self.table_url.clone();
         let lakehouse_table = self.lakehouse_table.clone();
@@ -1114,37 +1123,23 @@ impl ExecutionPlan for IcebergCommitExec {
                     vec![count("added-data-files")?, count("removed-delete-files")?],
                 )?)
             };
-            let mut statement = CommitStatement::new(snapshot_id)
-                .with_metadata_cache(IcebergMetadataCache::of(context.session_config()).ok());
+            let (mut statement, mut writers) = match prepared {
+                Some(files) => (files.statement, files.writers),
+                None => (
+                    CommitStatement::new(snapshot_id).with_metadata_cache(
+                        IcebergMetadataCache::of(context.session_config()).ok(),
+                    ),
+                    WriterOutput::default(),
+                ),
+            };
             let mut written = Vec::new();
             let result = async {
             let object_store = get_object_store_from_context(&context, &table_url)?;
             let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
                 .with_metadata_cache(statement.metadata_cache().cloned());
 
-            // Read writer result as Arrow-native action batches (may be empty for IgnoreIfExists).
-            let mut data = input_stream;
-            let mut added_data_files: Vec<DataFile> = Vec::new();
-            let mut added_delete_files: Vec<DataFile> = Vec::new();
-            let mut commit_meta = None;
-            // The writers' files are the statement's from here: a statement that fails before
-            // its snapshot may be published deletes them.
-            while let Some(batch_result) = data.next().await {
-                let batch = batch_result?;
-                if batch.num_rows() == 0 {
-                    continue;
-                }
-                let (adds, deletes, meta) = decode_actions_and_meta_from_batch(&batch)?;
-                statement.wrote(&store_ctx, &adds);
-                statement.wrote(&store_ctx, &deletes);
-                added_data_files.extend(adds);
-                added_delete_files.extend(deletes);
-                for meta in meta {
-                    completions.observe(&meta)?;
-                    Self::merge_writer_commit_meta(&mut commit_meta, meta)?;
-                }
-            }
-            completions.finish()?;
+            writers.collect(input_stream, &mut completions, &mut statement, &store_ctx).await?;
+            let WriterOutput { data: added_data_files, deletes: added_delete_files, meta: commit_meta, .. } = writers;
             if permit.as_ref().is_some_and(|permit| !permit.claim()) {
                 return Err(DataFusionError::Execution("write superseded before commit".into()));
             }

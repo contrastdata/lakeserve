@@ -36,10 +36,11 @@ use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_iceberg::buffered_append::{CommitConflict, bufferable_append, buffered_append};
 use lakeserve_iceberg::file_counts::FileCounts;
+use lakeserve_iceberg::physical_plan::commit::commit_exec::StagedAppend;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
     Append, BatchPolicy, Buffer, BufferOptions, Committed, FittedRows, InsertError, InsertPressure,
-    Pressure, Reserve, TableKey, Work,
+    Pressure, Reserve, Staged, TableKey, Work,
 };
 use lakeserve_maintenance::{Policy, insert_pressure};
 use lakeserve_maintenance_service::{MaintenanceService, Sessions};
@@ -539,6 +540,45 @@ impl SessionAppend {
 #[async_trait]
 impl Append for SessionAppend {
     type Error = DataFusionError;
+    type Files = StagedAppend;
+
+    async fn write(
+        &self,
+        table: &TableKey,
+        work: &Arc<Work>,
+        batches: Vec<RecordBatch>,
+        previous: Option<Self::Files>,
+    ) -> Result<Staged<Self::Files>> {
+        let _admitted = (self.admission)(None).await?;
+        let ctx = with_work(&self.session().await?, work);
+        let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+        let plan = append_plan(&ctx, table, batches).await?;
+        let (physical, ..) = plan_replannable(&ctx, NamedPlan { plan, fields: None })
+            .await
+            .map_err(plan_error)?;
+        let files = StagedAppend::write(previous, &ctx, physical, rows).await?;
+        Ok(Staged {
+            count: files.file_count(),
+            bytes: files.bytes(),
+            files,
+        })
+    }
+
+    async fn publish(
+        &self,
+        _table: &TableKey,
+        work: &Arc<Work>,
+        files: Self::Files,
+    ) -> Result<i64> {
+        let _admitted = (self.admission)(None).await?;
+        let ctx = with_work(&self.session().await?, work);
+        let stream = ctx
+            .extension::<JobService>()?
+            .runner()
+            .execute(&ctx, files.into_commit()?)
+            .await?;
+        committed_snapshot(&collect(stream).await?)
+    }
 
     async fn append(
         &self,
@@ -559,6 +599,15 @@ pub(crate) async fn commit_rows(
     table: &TableKey,
     batches: Vec<RecordBatch>,
 ) -> Result<i64> {
+    let plan = append_plan(ctx, table, batches).await?;
+    committed_snapshot(&run_plan(ctx, plan).await?)
+}
+
+async fn append_plan(
+    ctx: &SessionContext,
+    table: &TableKey,
+    batches: Vec<RecordBatch>,
+) -> Result<LogicalPlan> {
     let (schema, batches) = one_schema(batches)?;
     let config = ctx
         .extension::<SparkSession>()?
@@ -575,8 +624,10 @@ pub(crate) async fn commit_rows(
             table.name.join(".")
         )));
     }
-    let plan = buffered_append(plan, table.uuid)?;
-    let answer = run_plan(ctx, plan).await?;
+    buffered_append(plan, table.uuid)
+}
+
+fn committed_snapshot(answer: &[RecordBatch]) -> Result<i64> {
     let snapshot = answer
         .iter()
         .find(|batch| batch.num_rows() > 0 && batch.num_columns() == 2)

@@ -15,6 +15,9 @@ pub struct BatchPolicy {
     pub wait: Option<Duration>,
     pub bytes: usize,
     pub statements: usize,
+    /// None lets a busy table prepare files at the server threshold. An
+    /// explicit zero keeps file production and publication in a single job.
+    pub write_bytes: Option<usize>,
     /// The table's share of the server buffer, including the commit in progress.
     pub buffer_bytes: usize,
 }
@@ -25,6 +28,7 @@ impl BufferOptions {
             wait: None,
             bytes: self.commit_size,
             statements: usize::MAX,
+            write_bytes: None,
             buffer_bytes: self.max_size,
         }
     }
@@ -33,6 +37,7 @@ impl BufferOptions {
     /// must not silently turn off a limit. Tables may lower, never raise, the server bound.
     pub fn for_table(&self, properties: &[(String, String)]) -> Result<BatchPolicy, String> {
         let mut policy = self.default_policy();
+        let mut explicit_bytes = false;
         for (key, value) in properties {
             let value = value.trim();
             let positive = || {
@@ -49,7 +54,17 @@ impl BufferOptions {
                         .map_err(|_| format!("{key} must be a nonnegative integer"))?;
                     policy.wait = Some(Duration::from_millis(ms));
                 }
-                "lakeserve.ingest.batch-bytes" => policy.bytes = positive()?,
+                "lakeserve.ingest.batch-bytes" => {
+                    policy.bytes = positive()?;
+                    explicit_bytes = true;
+                }
+                "lakeserve.ingest.write-bytes" => {
+                    policy.write_bytes = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("{key} must be a nonnegative integer"))?,
+                    );
+                }
                 "lakeserve.ingest.batch-statements" => policy.statements = positive()?,
                 "lakeserve.ingest.buffer-bytes" => {
                     policy.buffer_bytes = positive()?.min(self.max_size)
@@ -57,7 +72,16 @@ impl BufferOptions {
                 _ => {}
             }
         }
-        if policy.buffer_bytes < self.max_size {
+        // A table that sets its own flush triggers gets exactly those triggers.
+        // Opting into early encoding makes the byte trigger on publication optional.
+        match policy.write_bytes {
+            None if explicit_bytes || policy.statements != usize::MAX || policy.wait.is_some() => {
+                policy.write_bytes = Some(0);
+            }
+            Some(n) if n > 0 && !explicit_bytes => policy.bytes = usize::MAX,
+            _ => {}
+        }
+        if policy.buffer_bytes < self.max_size && policy.bytes != usize::MAX {
             policy.bytes = policy.bytes.min(policy.buffer_bytes);
         }
         Ok(policy)
@@ -65,6 +89,13 @@ impl BufferOptions {
 }
 
 impl BatchPolicy {
+    pub(crate) fn write_threshold(self) -> usize {
+        match self.write_bytes {
+            Some(0) | None => self.bytes,
+            Some(bytes) => bytes.min(self.buffer_bytes).min(self.bytes),
+        }
+    }
+
     /// Which clock to run while this group fills. Time spent behind another commit counts
     /// towards the table's wait. Compaction pressure can extend either clock.
     pub(crate) fn deadline(
@@ -84,5 +115,36 @@ impl BatchPolicy {
             Some(wait) => Some((first + wait).max(last_commit.unwrap_or(first)) + extra),
             None => last_commit.map(|last| last + interval + extra),
         }
+    }
+}
+
+/// A clock for successive full writer jobs on one table. An idle or
+/// acknowledgement-limited client never waits for another job. Overlap lets
+/// us amortize the catalog swap, within the server's existing interval.
+pub(crate) struct Cadence {
+    window: Duration,
+    limit: Duration,
+}
+
+impl Cadence {
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            window: interval / 2,
+            limit: interval,
+        }
+    }
+
+    pub(crate) fn deadline(&self, first: Instant) -> Instant {
+        first + self.window
+    }
+
+    pub(crate) fn observe(&mut self, overlap: bool) {
+        let minimum = Duration::from_millis(50).min(self.limit);
+        self.window = if overlap {
+            self.window.saturating_add(self.window / 2).min(self.limit)
+        } else {
+            self.window / 2
+        }
+        .max(minimum);
     }
 }

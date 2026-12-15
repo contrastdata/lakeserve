@@ -585,6 +585,9 @@ impl RemoteExecutionCodec {
                 write_context_json,
             })
         } else if let Some(iceberg_commit_exec) = node.downcast_ref::<IcebergCommitExec>() {
+            if iceberg_commit_exec.has_prepared_files() {
+                return plan_err!("only the coordinator may publish its buffered files");
+            }
             let input = try_encode_physical_plan_with_converter(
                 self,
                 proto_converter,

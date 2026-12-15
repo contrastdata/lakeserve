@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
+use crate::policy::Cadence;
 use crate::{
     Append, BatchPolicy, BufferOptions, Busy, Committed, InsertError, InsertPressure, Pressure,
     Reserve, TableKey, Work,
@@ -107,7 +108,8 @@ struct Group<A: Append> {
 
 impl<A: Append> Group<A> {
     fn full(&self) -> bool {
-        self.bytes >= self.policy.bytes || self.statements.len() >= self.policy.statements
+        self.bytes >= self.policy.write_threshold()
+            || self.statements.len() >= self.policy.statements
     }
 }
 
@@ -132,7 +134,9 @@ impl<A: Append> Table<A> {
                 let full = group.full();
                 group.bytes += statement.reservation.bytes;
                 group.statements.push(statement);
-                !full && group.full()
+                // With an explicit writer threshold, earlier jobs may already
+                // count towards the limits on the *whole* publication.
+                !full && (group.full() || policy.write_bytes.is_some_and(|n| n > 0))
             }
             _ => {
                 pending.push_back(Group {
@@ -216,10 +220,44 @@ struct Reservation<A: Append> {
 
 impl<A: Append> Drop for Reservation<A> {
     fn drop(&mut self) {
-        self.table.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.shrink_to(0);
+    }
+}
+
+impl<A: Append> Reservation<A> {
+    /// Reuse input credit for the written file descriptors. A tiny input
+    /// can produce more metadata than it retained in Arrow. In that case
+    /// charge the difference or publish now instead of waiting with debt.
+    fn grow_by(&mut self, bytes: usize, limit: usize) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        if !reserve(&self.table, bytes, limit) {
+            return false;
+        }
+        if !reserve(&inner.buffered, bytes, inner.options.max_size) {
+            self.table.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        if !inner.memory.try_grow(bytes) {
+            self.table.fetch_sub(bytes, Ordering::AcqRel);
+            inner.buffered.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+
+    fn shrink_to(&mut self, retained: usize) {
+        let bytes = self.bytes - retained;
+        if bytes == 0 {
+            return;
+        }
+        self.bytes = retained;
+        self.table.fetch_sub(bytes, Ordering::AcqRel);
         if let Some(inner) = self.inner.upgrade() {
-            inner.memory.shrink(self.bytes);
-            inner.buffered.fetch_sub(self.bytes, Ordering::AcqRel);
+            inner.memory.shrink(bytes);
+            inner.buffered.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 }
@@ -230,6 +268,11 @@ struct Counters {
     rows: AtomicU64,
     commits: AtomicU64,
     failed_commits: AtomicU64,
+    writer_jobs: AtomicU64,
+    staged_files: AtomicU64,
+    combined_commits: AtomicU64,
+    writer_micros: AtomicU64,
+    publish_micros: AtomicU64,
     refused: AtomicU64,
     table_full: AtomicU64,
     backlog: AtomicU64,
@@ -248,6 +291,12 @@ pub struct BufferStats {
     /// Commits that succeeded and that failed.
     pub commits: u64,
     pub failed_commits: u64,
+    /// Jobs that prepared files separately from publishing the snapshot.
+    pub writer_jobs: u64,
+    pub staged_files: u64,
+    pub combined_commits: u64,
+    pub writer_time: Duration,
+    pub publish_time: Duration,
     /// Statements refused for want of room or for the backlog of their table.
     pub refused: u64,
     /// Of the refusals, how many were for one table's buffer or file backlog.
@@ -427,6 +476,11 @@ impl<A: Append> Buffer<A> {
             rows: load(&counters.rows),
             commits: load(&counters.commits),
             failed_commits: load(&counters.failed_commits),
+            writer_jobs: load(&counters.writer_jobs),
+            staged_files: load(&counters.staged_files),
+            combined_commits: load(&counters.combined_commits),
+            writer_time: Duration::from_micros(load(&counters.writer_micros)),
+            publish_time: Duration::from_micros(load(&counters.publish_micros)),
             refused: load(&counters.refused),
             table_full: load(&counters.table_full),
             backlog: load(&counters.backlog),
@@ -526,6 +580,7 @@ impl<A: Append> Inner<A> {
             committing: false,
         };
         let mut last_commit: Option<Instant> = None;
+        let mut cadence = Cadence::new(self.options.interval);
         loop {
             let Some((key, policy, first)) = self.wait_for_rows(&table).await else {
                 return;
@@ -559,7 +614,10 @@ impl<A: Append> Inner<A> {
                     () = self.closing.cancelled() => break,
                 }
             }
-            let group = lock(&table.pending).pop_front();
+            let (group, boundary) = {
+                let mut pending = lock(&table.pending);
+                (pending.pop_front(), !pending.is_empty())
+            };
             if let Some(group) = group {
                 let started = Instant::now();
                 self.counters.queue_micros.fetch_add(
@@ -567,7 +625,29 @@ impl<A: Append> Inner<A> {
                     Ordering::Relaxed,
                 );
                 task.committing = true;
-                self.commit(&key, &table.work, group.statements).await;
+                let window = if boundary
+                    || !extra.is_zero()
+                    || self.closing.is_cancelled()
+                    || group.bytes < policy.write_threshold()
+                    || group.statements.len() >= policy.statements
+                {
+                    None
+                } else {
+                    match policy.write_bytes {
+                        Some(0) => None,
+                        Some(_) if group.bytes >= policy.bytes => None,
+                        Some(_) => Some(first + policy.wait.unwrap_or(self.options.interval)),
+                        // Evidence of independent producers: rows arrived before
+                        // the previous snapshot could have been acknowledged.
+                        None if last_commit.is_some_and(|end| first <= end) => {
+                            Some(cadence.deadline(first))
+                        }
+                        None => None,
+                    }
+                };
+                self.commit(&table, group, window.filter(|deadline| *deadline > started))
+                    .await;
+                cadence.observe(!lock(&table.pending).is_empty());
                 task.committing = false;
                 self.counters
                     .commit_micros
@@ -611,16 +691,26 @@ impl<A: Append> Inner<A> {
         }
     }
 
-    async fn commit(&self, key: &TableKey, work: &Arc<Work>, mut statements: Vec<Statement<A>>) {
-        let mut batches = Vec::with_capacity(statements.len());
-        for statement in &mut statements {
-            batches.extend(std::mem::take(&mut statement.batches));
+    async fn commit(&self, table: &Table<A>, group: Group<A>, deadline: Option<Instant>) {
+        let Group {
+            key,
+            mut statements,
+            policy,
+            bytes,
+            ..
+        } = group;
+        let result = match deadline {
+            Some(until) => {
+                self.staged(table, &key, policy, until, bytes, &mut statements)
+                    .await
+            }
+            None => {
+                self.append
+                    .append(&key, &table.work, take_rows(&mut statements))
+                    .await
+            }
         }
-        let result = self
-            .append
-            .append(key, work, batches)
-            .await
-            .map_err(Arc::new);
+        .map_err(Arc::new);
         match &result {
             Ok(_) => self.counters.commits.fetch_add(1, Ordering::Relaxed),
             Err(e) => {
@@ -639,4 +729,141 @@ impl<A: Append> Inner<A> {
                 .send(result.clone().map_err(InsertError::Commit));
         }
     }
+
+    /// Write a bounded sequence of batches, then publish the files exactly
+    /// once. No admission or execution permit spans a wait for more input.
+    async fn staged(
+        &self,
+        table: &Table<A>,
+        key: &TableKey,
+        policy: BatchPolicy,
+        until: Instant,
+        mut bytes: usize,
+        statements: &mut Vec<Statement<A>>,
+    ) -> Result<i64, A::Error> {
+        // Stop after the job crossing a limit. Individual inserts always stay
+        // whole, including one with very high partition fanout.
+        const MAX_JOBS: usize = 8;
+        const MAX_FILES: usize = 1024;
+        const MAX_STATEMENTS: usize = 8192;
+        let mut previous = None;
+        let mut prior_count = 0;
+        let mut prior_bytes = 0;
+        let mut start = 0;
+        let mut jobs = 0;
+        let mut last = false;
+        let automatic = policy.write_bytes.is_none();
+        let files = loop {
+            let now = Instant::now();
+            let stage = self
+                .append
+                .write(
+                    key,
+                    &table.work,
+                    take_rows(&mut statements[start..]),
+                    previous,
+                )
+                .await;
+            self.counters
+                .writer_micros
+                .fetch_add(now.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let stage = stage?;
+            jobs += 1;
+            self.counters.writer_jobs.fetch_add(1, Ordering::Relaxed);
+            self.counters.staged_files.fetch_add(
+                stage.count.saturating_sub(prior_count) as u64,
+                Ordering::Relaxed,
+            );
+            prior_count = stage.count;
+            // Replace the reservation for the input with the cost of the
+            // writer actions and the replies we must still deliver.
+            let mut remaining = stage.bytes.saturating_sub(prior_bytes);
+            for stmt in &mut statements[start..] {
+                let keep = stmt
+                    .reservation
+                    .bytes
+                    .min(remaining.saturating_add(size_of::<Statement<A>>()));
+                remaining =
+                    remaining.saturating_sub(keep.saturating_sub(size_of::<Statement<A>>()));
+                stmt.reservation.shrink_to(keep);
+            }
+            prior_bytes = stage.bytes;
+            if last
+                || jobs >= MAX_JOBS
+                || stage.count >= MAX_FILES
+                || statements.len() >= MAX_STATEMENTS
+                || self.closing.is_cancelled()
+                || Instant::now() >= until
+            {
+                break stage.files;
+            }
+            if remaining != 0
+                && !statements[start]
+                    .reservation
+                    .grow_by(remaining, policy.buffer_bytes)
+            {
+                break stage.files;
+            }
+            let next = loop {
+                let now = Instant::now();
+                let expired = now >= until || self.closing.is_cancelled();
+                {
+                    let mut pending = lock(&table.pending);
+                    let boundary = pending.len() > 1;
+                    if let Some(front) = pending.front() {
+                        if &front.key != key || front.policy != policy {
+                            break None;
+                        }
+                        last = expired
+                            || boundary
+                            || statements.len().saturating_add(front.statements.len())
+                                >= policy.statements
+                            || (!automatic && bytes.saturating_add(front.bytes) >= policy.bytes);
+                        // Under automatic batching, preserve an undersized tail for
+                        // the next snapshot instead of making an extra small file.
+                        if automatic && expired {
+                            break None;
+                        }
+                        if front.full() || last {
+                            break pending.pop_front();
+                        }
+                    } else if automatic || expired {
+                        // A producer waiting for its reply cannot feed this batch.
+                        break None;
+                    }
+                }
+                tokio::select! {
+                    () = table.arrived.notified() => {}
+                    () = sleep_until(until) => {}
+                    () = self.closing.cancelled() => {}
+                }
+            };
+            let Some(mut next) = next else {
+                break stage.files;
+            };
+            start = statements.len();
+            bytes = bytes.saturating_add(next.bytes);
+            statements.append(&mut next.statements);
+            previous = Some(stage.files);
+        };
+        let now = Instant::now();
+        let result = self.append.publish(key, &table.work, files).await;
+        self.counters
+            .publish_micros
+            .fetch_add(now.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if result.is_ok() && jobs > 1 {
+            self.counters
+                .combined_commits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+fn take_rows<A: Append>(statements: &mut [Statement<A>]) -> Vec<RecordBatch> {
+    let mut batches = Vec::with_capacity(statements.len());
+    for statement in statements {
+        batches.append(&mut statement.batches);
+    }
+    batches
 }

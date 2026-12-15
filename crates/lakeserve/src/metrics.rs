@@ -1008,6 +1008,39 @@ fn write_metric(out: &mut String, kind: &str, name: &str, help: &str, value: imp
 /// What the buffer of inserts did: the statements and rows it took, the commits that held them
 /// and the statements it refused, and what it holds now.
 fn render_inserts(out: &mut String, stats: &BufferStats) {
+    for (name, help, value) in [
+        (
+            "lakeserve_insert_writer_jobs_total",
+            "Writer jobs completed before separate snapshot publication.",
+            stats.writer_jobs,
+        ),
+        (
+            "lakeserve_insert_staged_files_total",
+            "Data files completed before separate snapshot publication.",
+            stats.staged_files,
+        ),
+        (
+            "lakeserve_insert_combined_commits_total",
+            "Snapshots published with files from multiple writer jobs.",
+            stats.combined_commits,
+        ),
+    ] {
+        write_metric(out, "counter", name, help, value);
+    }
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_writer_seconds_total",
+        "Time in jobs preparing files for separate publication.",
+        stats.writer_time.as_secs_f64(),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_publish_seconds_total",
+        "Time publishing prepared files, including admission.",
+        stats.publish_time.as_secs_f64(),
+    );
     let _ = writeln!(
         out,
         "# HELP lakeserve_insert_statements_total Inserts whose rows were buffered to be committed together.\n\
@@ -1035,7 +1068,7 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
          # HELP lakeserve_insert_commit_seconds_total Time spent committing buffered inserts, including admission.\n\
          # TYPE lakeserve_insert_commit_seconds_total counter\n\
          lakeserve_insert_commit_seconds_total {}\n\
-         # HELP lakeserve_insert_buffered_bytes Bytes of inserted rows waiting for their commit.\n\
+         # HELP lakeserve_insert_buffered_bytes Bytes reserved for buffered rows, prepared files and replies.\n\
          # TYPE lakeserve_insert_buffered_bytes gauge\n\
          lakeserve_insert_buffered_bytes {}\n\
          # HELP lakeserve_insert_tables Tables whose inserts the server buffers.\n\

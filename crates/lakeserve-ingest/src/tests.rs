@@ -73,6 +73,32 @@ impl Fake {
 #[async_trait]
 impl Append for Fake {
     type Error = Failed;
+    type Files = Vec<RecordBatch>;
+
+    async fn write(
+        &self,
+        _: &TableKey,
+        _: &Arc<Work>,
+        batches: Vec<RecordBatch>,
+        previous: Option<Self::Files>,
+    ) -> Result<crate::Staged<Self::Files>, Failed> {
+        let mut files = previous.unwrap_or_default();
+        files.extend(batches);
+        Ok(crate::Staged {
+            count: files.len(),
+            bytes: files.len(),
+            files,
+        })
+    }
+
+    async fn publish(
+        &self,
+        table: &TableKey,
+        work: &Arc<Work>,
+        files: Self::Files,
+    ) -> Result<i64, Failed> {
+        self.append(table, work, files).await
+    }
 
     async fn append(
         &self,
@@ -747,6 +773,32 @@ async fn losing_a_writer_after_publication_never_strands_or_replays_rows() {
     #[async_trait]
     impl Append for LoseReply {
         type Error = Failed;
+        type Files = Vec<RecordBatch>;
+
+        async fn write(
+            &self,
+            _: &TableKey,
+            _: &Arc<Work>,
+            batches: Vec<RecordBatch>,
+            previous: Option<Self::Files>,
+        ) -> Result<crate::Staged<Self::Files>, Failed> {
+            let mut files = previous.unwrap_or_default();
+            files.extend(batches);
+            Ok(crate::Staged {
+                count: files.len(),
+                bytes: files.len(),
+                files,
+            })
+        }
+
+        async fn publish(
+            &self,
+            table: &TableKey,
+            work: &Arc<Work>,
+            files: Self::Files,
+        ) -> Result<i64, Failed> {
+            self.append(table, work, files).await
+        }
 
         async fn append(
             &self,
@@ -1162,4 +1214,161 @@ async fn full_groups_still_back_off_without_a_table_timer() {
         assert_eq!(pair[1].started - pair[0].ended, Duration::from_secs(2));
     }
     buffer.close().await;
+}
+
+fn early_writer(wait: u64) -> crate::BatchPolicy {
+    options()
+        .for_table(&[
+            ("lakeserve.ingest.write-bytes".into(), "1".into()),
+            ("lakeserve.ingest.batch-wait-ms".into(), wait.to_string()),
+        ])
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepared_rows_release_credit_and_wait_for_one_snapshot_at_the_original_deadline() {
+    let fake = Fake::new();
+    let buffer = buffer(&fake, options());
+    let table = key("events");
+    let start = Instant::now();
+    let mut policy = early_writer(500);
+    let input = FittedRows::new(rows(20_000)).bytes();
+    policy.buffer_bytes = input + 1024;
+    let a = queue(&buffer, &table, policy, 20_000);
+    settle().await;
+    assert_eq!(buffer.stats().writer_jobs, 1);
+    assert!((1..1024).contains(&buffer.stats().buffered_bytes));
+    assert!(!a.is_finished());
+    tokio::time::advance(Duration::from_millis(490)).await;
+    let b = queue(&buffer, &table, policy, 20_000);
+    settle().await;
+    assert_eq!(buffer.stats().writer_jobs, 2);
+    assert!(!b.is_finished());
+    assert_eq!(a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+    assert_eq!(fake.seen()[0].started, start + Duration::from_millis(500));
+    assert_eq!(fake.seen()[0].rows, vec![20_000; 2]);
+    assert_eq!(buffer.stats().combined_commits, 1);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hard_publication_limits_include_completed_jobs_and_the_partial_tail() {
+    for by_count in [true, false] {
+        let fake = Fake::new();
+        let buffer = buffer(&fake, options());
+        let table = key("events");
+        let mut policy = early_writer(60_000);
+        let full = FittedRows::new(rows(4096)).bytes();
+        policy.write_bytes = Some(full);
+        if by_count {
+            policy.statements = 2;
+        } else {
+            policy.bytes = full + 1;
+        }
+        let start = Instant::now();
+        let a = queue(&buffer, &table, policy, 4096);
+        settle().await;
+        assert_eq!(buffer.stats().writer_jobs, 1);
+        let b = queue(&buffer, &table, policy, 1);
+        assert_eq!(a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+        assert_eq!(fake.seen()[0].started, start);
+        assert_eq!(fake.seen()[0].rows, vec![4096, 1]);
+        assert_eq!(buffer.stats().buffered_bytes, 0);
+        buffer.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_and_schema_changes_do_not_strand_or_mix_prepared_files() {
+    let fake = Fake::new();
+    let buffer = buffer(&fake, options());
+    let mut table = key("events");
+    let policy = early_writer(60_000);
+    let start = Instant::now();
+    let a = queue(&buffer, &table, policy, 512);
+    settle().await;
+    a.abort();
+    let _ = a.await;
+    assert_eq!(buffer.stats().writer_jobs, 1);
+    table.schema_id += 1;
+    let b = queue(&buffer, &table, policy, 256);
+    settle().await;
+    tokio::time::advance(fake.took).await;
+    settle().await;
+    assert_eq!(buffer.stats().writer_jobs, 2);
+    buffer.close().await;
+    assert_eq!(b.await.unwrap().unwrap().snapshot_id, 2);
+    assert_eq!(
+        fake.seen().into_iter().map(|s| s.rows).collect::<Vec<_>>(),
+        vec![vec![512], vec![256]]
+    );
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    assert_eq!(start.elapsed(), fake.took * 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_failure_is_shared_by_all_writers_and_releases_credit() {
+    let fake = Fake::new();
+    *fake.fail.lock().unwrap() = Some("unknown outcome".into());
+    let buffer = buffer(&fake, options());
+    let table = key("events");
+    let policy = early_writer(500);
+    let a = queue(&buffer, &table, policy, 512);
+    settle().await;
+    let b = queue(&buffer, &table, policy, 256);
+    for handle in [a, b] {
+        assert!(
+            matches!(handle.await.unwrap(), Err(InsertError::Commit(e)) if e.0=="unknown outcome")
+        );
+    }
+    assert_eq!(buffer.stats().writer_jobs, 2);
+    assert_eq!(buffer.stats().failed_commits, 1);
+    assert_eq!(buffer.stats().commits, 0);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    assert_eq!(fake.seen().len(), 1);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sustained_work_is_bounded_even_if_the_deadline_is_far_away() {
+    let fake = Fake::new();
+    let buffer = buffer(&fake, options());
+    let table = key("events");
+    let policy = early_writer(60_000);
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        clients.push(queue(&buffer, &table, policy, 100));
+        settle().await;
+    }
+    let start = Instant::now();
+    for request in clients {
+        assert_eq!(request.await.unwrap().unwrap().snapshot_id, 1);
+    }
+    assert_eq!(start.elapsed(), fake.took);
+    assert_eq!(buffer.stats().writer_jobs, 8);
+    assert_eq!(buffer.stats().staged_files, 8);
+    assert_eq!(buffer.stats().combined_commits, 1);
+    buffer.close().await;
+}
+
+#[test]
+fn explicit_batch_controls_preserve_their_existing_flush_behavior() {
+    let opts = options();
+    assert_eq!(opts.default_policy().write_bytes, None);
+    for (name, value) in [
+        ("batch-bytes", "8192"),
+        ("batch-wait-ms", "0"),
+        ("batch-statements", "1"),
+        ("write-bytes", "0"),
+    ] {
+        let policy = opts
+            .for_table(&[(format!("lakeserve.ingest.{name}"), value.into())])
+            .unwrap();
+        assert_eq!(policy.write_bytes, Some(0));
+    }
+    assert!(
+        opts.for_table(&[("lakeserve.ingest.write-bytes".into(), "-1".into())])
+            .is_err()
+    );
 }
