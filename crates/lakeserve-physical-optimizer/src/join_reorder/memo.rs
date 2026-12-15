@@ -31,11 +31,28 @@ type JoinOrder = Arc<Vec<(JoinSet, Arc<DPPlan>)>>;
 
 #[derive(Default)]
 struct Regions {
-    orders: HashMap<u64, (u64, JoinOrder)>,
+    orders: HashMap<Key, (u64, JoinOrder)>,
     clock: u64,
 }
 
 static REGIONS: LazyLock<Mutex<Regions>> = LazyLock::new(Mutex::default);
+
+/// The graph (including its leaf statistics) and the observations of joins used to cost it.
+/// The twin costs the same graph without those observations. Both orders share the memo's bound.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Key {
+    graph: u64,
+    joins: Option<u64>,
+}
+
+impl Key {
+    pub fn without_observed_joins(self) -> Self {
+        Self {
+            joins: None,
+            ..self
+        }
+    }
+}
 
 /// The key of the enumeration of `graph` with `options`, below an aggregation that groups its
 /// rows by `grouping`, given what the history observed of its joins (`None` if planning keeps no
@@ -45,7 +62,7 @@ pub(crate) fn key(
     options: &JoinReorderOptions,
     grouping: Option<&RegionGrouping>,
     observed: Option<&[(JoinSet, Feedback)]>,
-) -> u64 {
+) -> Key {
     let mut hasher = DefaultHasher::new();
     format!(
         "{:?}",
@@ -55,9 +72,6 @@ pub(crate) fn key(
         }
     )
     .hash(&mut hasher);
-    if let Some(history) = &options.history {
-        history.options().switch_margin.to_bits().hash(&mut hasher);
-    }
     format!("{grouping:?}").hash(&mut hasher);
     for relation in &graph.relations {
         relation.relation_id.hash(&mut hasher);
@@ -98,22 +112,24 @@ pub(crate) fn key(
         )
         .hash(&mut hasher);
     }
-    match observed {
-        None => false.hash(&mut hasher),
-        Some(observed) => {
-            true.hash(&mut hasher);
-            let mut observed = observed.to_vec();
-            observed.sort_by_key(|(set, _)| set.bits());
-            for (set, feedback) in observed {
-                let (rows, exact) = match feedback {
-                    Feedback::Exact(rows) => (rows, true),
-                    Feedback::AtLeast(rows) => (rows, false),
-                };
-                (set.bits(), rows.to_bits(), exact).hash(&mut hasher);
-            }
+    let graph = hasher.finish();
+    let joins = observed.map(|observed| {
+        let mut hasher = DefaultHasher::new();
+        if let Some(history) = &options.history {
+            history.options().switch_margin.to_bits().hash(&mut hasher);
         }
-    }
-    hasher.finish()
+        let mut observed = observed.to_vec();
+        observed.sort_by_key(|(set, _)| set.bits());
+        for (set, feedback) in observed {
+            let (rows, exact) = match feedback {
+                Feedback::Exact(rows) => (rows, true),
+                Feedback::AtLeast(rows) => (rows, false),
+            };
+            (set.bits(), rows.to_bits(), exact).hash(&mut hasher);
+        }
+        hasher.finish()
+    });
+    Key { graph, joins }
 }
 
 /// Hashes what enumeration reads of `statistics`.
@@ -129,20 +145,8 @@ fn hash_statistics(statistics: &Statistics, hasher: &mut impl Hasher) {
     }
 }
 
-/// The join order kept for `key`, if any. Unit tests plan every region afresh, as they count
-/// what enumeration does.
-#[cfg(test)]
-pub(crate) fn get(_key: u64) -> Option<JoinOrder> {
-    None
-}
-
 /// The join order kept for `key`, if any.
-#[cfg(not(test))]
-pub(crate) fn get(key: u64) -> Option<JoinOrder> {
-    lookup(key)
-}
-
-fn lookup(key: u64) -> Option<JoinOrder> {
+pub(crate) fn get(key: Key) -> Option<JoinOrder> {
     let mut regions = REGIONS.lock().ok()?;
     regions.clock += 1;
     let clock = regions.clock;
@@ -157,9 +161,9 @@ fn lookup(key: u64) -> Option<JoinOrder> {
 /// The memo is the process's and outlives the query that planned the order, but the statistics
 /// of a plan know the leaves of the query's plan that its columns come from, and with them
 /// whatever those leaves hold, such as the rows that a CTE buffered and the memory that the
-/// query reserved for them. Only enumeration reads the statistics; a remembered order is only
-/// rebuilt into joins.
-pub(crate) fn put(key: u64, order: Vec<(JoinSet, Arc<DPPlan>)>) {
+/// query reserved for them. Reconstruction reads the order alone, and a comparison against
+/// another order costs it again with the current query's estimates.
+pub(crate) fn put(key: Key, order: Vec<(JoinSet, Arc<DPPlan>)>) {
     let order = order
         .into_iter()
         .map(|(set, plan)| {
@@ -208,6 +212,7 @@ mod tests {
         let with = key(&graph, &options, None, Some(&observed));
         // What the history observed is part of the key, and so is what it observed it to be.
         assert_ne!(without, with);
+        assert_eq!(without, with.without_observed_joins());
         assert_ne!(
             with,
             key(
@@ -226,10 +231,10 @@ mod tests {
 
         let plan = Arc::new(DPPlan::new_leaf(0, 10.0).unwrap());
         put(with, vec![(set, Arc::clone(&plan))]);
-        let order = lookup(with).unwrap();
+        let order = get(with).unwrap();
         assert_eq!(order.len(), 1);
         assert!(Arc::ptr_eq(&order[0].1, &plan));
-        assert!(lookup(without).is_none());
+        assert!(get(without).is_none());
     }
 
     #[test]
@@ -239,11 +244,14 @@ mod tests {
         let plan = DPPlan::new_leaf(0, 10.0)
             .unwrap()
             .with_statistics(Arc::clone(&statistics));
-        let key = u64::MAX - 1;
+        let key = Key {
+            graph: u64::MAX - 1,
+            joins: None,
+        };
         put(key, vec![(set, Arc::new(plan))]);
         // The statistics reach the leaves of the query that planned the order.
         assert_eq!(Arc::strong_count(&statistics), 1);
-        let order = lookup(key).unwrap();
+        let order = get(key).unwrap();
         assert_eq!(order[0].0, set);
         assert!(order[0].1.statistics.is_none());
         assert_eq!(order[0].1.cardinality, 10.0);

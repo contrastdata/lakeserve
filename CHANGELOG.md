@@ -263,6 +263,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   different customer columns. On one node and on a cluster, the planner now uses those join
   conditions to match earlier observations and avoid repeating the join search.
 
+- When the planner compares join orders with and without observed join counts, it can
+  reuse the order it found without those counts on a later run with the same inputs.
+  It also estimates each condition of a join filter once, saving work on complex `OR`
+  expressions. Both changes apply locally and on a cluster.
+
 - When choosing which side of a join to collect into one hash table, the planner checks the
   estimated row size against the space the fixed-width columns take in memory. Compressed file
   sizes could make a wide join result look cheaper to collect than a narrow table, as in TPC-DS

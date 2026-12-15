@@ -363,10 +363,14 @@ mod tests {
     }
 
     pub(super) fn history() -> Arc<CardinalityHistory> {
+        history_with_margin(0.0)
+    }
+
+    fn history_with_margin(switch_margin: f64) -> Arc<CardinalityHistory> {
         Arc::new(CardinalityHistory::new(HistoryOptions {
             size_limit: 1 << 20,
             max_drift: 0.2,
-            switch_margin: 0.0,
+            switch_margin,
             join_reorder: true,
             validate_plans: false,
         }))
@@ -471,6 +475,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_comparison_order_is_reusable_with_the_same_scan_estimates() {
+        use crate::join_reorder::JoinReorder;
+
+        let tables = Tables::new();
+        let plan = star(&tables, 23, FACT_ROWS).await;
+        collect(Arc::clone(&plan), Arc::clone(&tables.context))
+            .await
+            .unwrap();
+        // Force a comparison that costs the baseline using the observed estimates.
+        let history = history_with_margin(1.25);
+        history.record(observe(&plan));
+        let (graph, _) = GraphBuilder::new(JoinReorderOptions::default())
+            .build(plan)
+            .unwrap()
+            .unwrap();
+
+        // Exercise both a completed enumeration and a search cut short before its first pair.
+        for emit_threshold in [10_000, 0] {
+            let options = JoinReorderOptions {
+                history: Some(Arc::clone(&history)),
+                emit_threshold,
+                ..JoinReorderOptions::default()
+            };
+            let reorder = JoinReorder::new(options.clone());
+            let search = || PlanEnumerator::new(graph.clone(), options.clone());
+            let observed = search();
+            assert!(observed.uses_history());
+            let key = observed.memo_key().unwrap();
+            let mut baseline = observed.without_observed_joins();
+            let plain = baseline.memo_key().unwrap();
+            assert_ne!(key, plain);
+            assert_eq!(key.without_observed_joins(), plain);
+            assert!(baseline.recall(plain).is_none());
+
+            let (first, chosen) = reorder.solve_region(observed, Some(key), &options).unwrap();
+            let mut restored = baseline.without_observed_joins();
+            let cached = restored.recall(plain).unwrap();
+            let standalone = reorder.enumerate_region(&mut baseline).unwrap();
+            assert_eq!(cached.cost, standalone.cost);
+            assert_eq!(
+                PlanEnumerator::joins_of(&cached, &restored.dp_table),
+                PlanEnumerator::joins_of(&standalone, &baseline.dp_table)
+            );
+            assert!(
+                restored
+                    .dp_table
+                    .values()
+                    .all(|plan| plan.statistics.is_none())
+            );
+
+            // Restoring the baseline to compare it again must give the same choice and cost.
+            let (next, again) = reorder.solve_region(search(), Some(key), &options).unwrap();
+            assert_eq!(chosen.cost, again.cost);
+            assert_eq!(
+                PlanEnumerator::joins_of(&chosen, &first.dp_table),
+                PlanEnumerator::joins_of(&again, &next.dp_table)
+            );
+
+            // Feedback on scans is part of the graph even when feedback on joins is hidden.
+            let mut changed = graph.clone();
+            changed.relations[0].initial_cardinality += 1.0;
+            let changed = PlanEnumerator::new(changed, options).memo_key().unwrap();
+            assert_ne!(changed.without_observed_joins(), plain);
+        }
+    }
+
+    #[tokio::test]
     async fn repeated_scans_are_matched_by_their_join_conditions_and_memoized() {
         let tables = Tables::new();
         let fact = tables
@@ -486,7 +557,7 @@ mod tests {
         };
         let mut builder = GraphBuilder::new(options.clone());
         let (graph, _) = builder.build(Arc::clone(&plan)).unwrap().unwrap();
-        let memo_key = || PlanEnumerator::new(graph.clone(), options.clone()).memo_key(&options);
+        let memo_key = || PlanEnumerator::new(graph.clone(), options.clone()).memo_key();
         let cold = memo_key().unwrap();
         let output = collect(Arc::clone(&plan), Arc::clone(&tables.context))
             .await
@@ -547,7 +618,7 @@ mod tests {
         };
         assert!(
             PlanEnumerator::new(graph, options.clone())
-                .memo_key(&options)
+                .memo_key()
                 .is_none()
         );
     }

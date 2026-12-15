@@ -222,6 +222,13 @@ struct Conjuncts<'a> {
     default_selectivity: f64,
 }
 
+/// Only the top-level conjuncts of a join filter have a separate fallback. Terms of a
+/// disjunction and predicates with a subquery estimate use ordinary filter selectivity.
+enum PredicateKind {
+    Filter,
+    JoinFilter,
+}
+
 impl Conjuncts<'_> {
     /// The statistics of the rows that `predicate` keeps, if it has conjuncts that DataFusion's
     /// filter estimate cannot estimate: those estimated by their own selectivity, and the
@@ -297,7 +304,7 @@ impl Conjuncts<'_> {
     fn conjunct(&self, conjunct: &Arc<dyn PhysicalExpr>) -> Result<Option<f64>> {
         // An estimate that can't stand in for its subquery leaves the comparison unknown.
         if let Some(conjunct) = with_subquery_estimates(conjunct)?
-            && let Ok(value) = self.predicate(&conjunct)
+            && let Ok(value) = self.predicate(&conjunct, PredicateKind::Filter)
         {
             return Ok(Some(value));
         }
@@ -341,19 +348,28 @@ impl Conjuncts<'_> {
     fn disjunction(&self, terms: &[&Arc<dyn PhysicalExpr>]) -> Result<f64> {
         let mut none = 1.0;
         for term in terms {
-            none *= 1.0 - self.predicate(term)?;
+            none *= 1.0 - self.predicate(term, PredicateKind::Filter)?;
         }
         Ok(1.0 - none)
     }
 
     /// The fraction of rows `predicate` keeps: its conjuncts that DataFusion's filter estimate
     /// cannot estimate by their own selectivity, and the others by that estimate.
-    fn predicate(&self, predicate: &Arc<dyn PhysicalExpr>) -> Result<f64> {
+    fn predicate(&self, predicate: &Arc<dyn PhysicalExpr>, kind: PredicateKind) -> Result<f64> {
+        // Estimate each conjunct once, including all the terms of a disjunction. Keeping
+        // the join fallback separate preserves the order of floating-point multiplication.
+        let mut unknown = 1.0;
         let mut selectivity = 1.0;
         let mut others = vec![];
         for conjunct in split_conjunction(predicate) {
             match self.conjunct(conjunct)? {
                 Some(value) => selectivity *= value,
+                None if matches!(kind, PredicateKind::JoinFilter)
+                    && !check_support(conjunct, self.schema)
+                    && compared_distinct([conjunct]).is_empty() =>
+                {
+                    unknown *= UNKNOWN_JOIN_FILTER_SELECTIVITY;
+                }
                 None => others.push(Arc::clone(conjunct)),
             }
         }
@@ -362,7 +378,7 @@ impl Conjuncts<'_> {
         if let Some(others) = conjunction_of(others) {
             selectivity *= self.filtered_fraction(&others)?;
         }
-        Ok(selectivity)
+        Ok(unknown * selectivity)
     }
 
     /// The fraction of rows that DataFusion's filter estimate keeps of `predicate`.
@@ -399,22 +415,7 @@ pub(super) fn join_filter_selectivity(
         files: None,
         default_selectivity: f64::from(DEFAULT_SELECTIVITY) / 100.0,
     };
-    let mut selectivity = 1.0;
-    let mut known = vec![];
-    for conjunct in split_conjunction(predicate) {
-        let unknown = conjuncts.conjunct(conjunct)?.is_none()
-            && !check_support(conjunct, schema)
-            && compared_distinct([conjunct]).is_empty();
-        if unknown {
-            selectivity *= UNKNOWN_JOIN_FILTER_SELECTIVITY;
-        } else {
-            known.push(Arc::clone(conjunct));
-        }
-    }
-    if let Some(known) = conjunction_of(known) {
-        selectivity *= conjuncts.predicate(&known)?;
-    }
-    Ok(selectivity)
+    conjuncts.predicate(predicate, PredicateKind::JoinFilter)
 }
 
 /// The conjunction of `conjuncts`, if there are any.
@@ -676,6 +677,31 @@ mod tests {
         );
         assert_eq!(rows(between)?, Some(200));
         assert_eq!(rows(binary(d(), Operator::Lt, lit(decimal(-1))))?, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn only_unestimated_top_level_join_conjuncts_take_the_join_fallback() -> Result<()> {
+        let input = table("t", 100_000, &[100, 4]);
+        let schema = input.schema();
+        let stats = StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())?;
+        let selectivity = |expr| super::join_filter_selectivity(&expr, &schema, &stats);
+        let unknown = |n| {
+            let remainder = |name: &str, index| {
+                binary(Arc::new(Column::new(name, index)), Operator::Modulo, lit(n))
+            };
+            binary(remainder("t0", 0), Operator::Gt, remainder("t1", 1))
+        };
+        // Inside OR, the unestimated term takes the ordinary filter default. The equality
+        // keeps one of four values. The two outer unknowns each keep 90% of the pairs.
+        let either = binary(unknown(7_i64), Operator::Or, equals("t1", 1, 3));
+        let mixed = binary(
+            binary(unknown(5_i64), Operator::And, either),
+            Operator::And,
+            binary(equals("t0", 0, 9), Operator::And, unknown(3_i64)),
+        );
+        let expected = 0.9 * 0.9 * ((1.0 - (1.0 - 0.2) * (1.0 - 0.25)) * 0.01);
+        assert_eq!(selectivity(mixed)?, expected);
         Ok(())
     }
 
