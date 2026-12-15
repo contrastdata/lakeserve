@@ -69,9 +69,9 @@ fn add_day_time_interval_to_string(
         ScalarUDF::from(SparkDayTimeIntervalToCalendarInterval::new()).call(vec![interval]);
     let shifted = timestamp + calendar_interval;
     match string_type {
-        DataType::Utf8 => Ok(ScalarUDF::from(SparkToUtf8::new()).call(vec![shifted])),
-        DataType::LargeUtf8 => Ok(ScalarUDF::from(SparkToLargeUtf8::new()).call(vec![shifted])),
-        DataType::Utf8View => Ok(ScalarUDF::from(SparkToUtf8View::new()).call(vec![shifted])),
+        DataType::Utf8 => Ok(SparkToUtf8::udf(None).call(vec![shifted])),
+        DataType::LargeUtf8 => Ok(SparkToLargeUtf8::udf(None).call(vec![shifted])),
+        DataType::Utf8View => Ok(SparkToUtf8View::udf(None).call(vec![shifted])),
         data_type => Err(PlanError::internal(format!(
             "expected string type for interval arithmetic, got {data_type}"
         ))),

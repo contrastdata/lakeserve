@@ -351,17 +351,17 @@ impl PlanResolver<'_> {
                 cast_to_type,
             ),
             (_, DataType::Utf8, _) if override_string_cast => {
-                ScalarUDF::new_from_impl(SparkToUtf8::new().with_timezone(Some(session_timezone)))
+                SparkToUtf8::udf(Some(session_timezone))
                     .call(spark_string_cast_arguments(expr, schema)?)
             }
-            (_, DataType::LargeUtf8, _) if override_string_cast => ScalarUDF::new_from_impl(
-                SparkToLargeUtf8::new().with_timezone(Some(session_timezone)),
-            )
-            .call(spark_string_cast_arguments(expr, schema)?),
-            (_, DataType::Utf8View, _) if override_string_cast => ScalarUDF::new_from_impl(
-                SparkToUtf8View::new().with_timezone(Some(session_timezone)),
-            )
-            .call(spark_string_cast_arguments(expr, schema)?),
+            (_, DataType::LargeUtf8, _) if override_string_cast => {
+                SparkToLargeUtf8::udf(Some(session_timezone))
+                    .call(spark_string_cast_arguments(expr, schema)?)
+            }
+            (_, DataType::Utf8View, _) if override_string_cast => {
+                SparkToUtf8View::udf(Some(session_timezone))
+                    .call(spark_string_cast_arguments(expr, schema)?)
+            }
             (DataType::Date32 | DataType::Date64, to, _)
                 if to.is_numeric() || matches!(to, DataType::Boolean) =>
             {

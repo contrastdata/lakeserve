@@ -221,6 +221,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Repeated queries that cast dates, timestamps or other values to strings can reuse cached
+  results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
+  used to miss the cache on every run. Different time zones still get separate results.
+
 - Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
   Scans with at least eight streams can start with two files or row groups when statistics
   suggest each could fill the limit. The scan opens more as readers fall short. If the

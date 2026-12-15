@@ -8,6 +8,7 @@ use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext
 use datafusion::physical_expr::HigherOrderFunctionExpr;
 use datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprDecode;
 use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncode;
+use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion_proto::protobuf::PhysicalExprNode;
 
 use super::*;
@@ -3151,16 +3152,15 @@ fn test_round_trip_spark_decimal_divide_preserves_types() -> Result<()> {
     Ok(())
 }
 
+fn scalar_reuse_key(udf: &ScalarUDF) -> Fingerprint {
+    let mut state = Fingerprinter::part();
+    udf.fingerprint_registration(&mut state);
+    state.write_hash(udf);
+    state.finish()
+}
+
 #[test]
 fn decimal_reuse_keys_survive_transport_and_distinguish_the_operation() -> Result<()> {
-    use datafusion::physical_plan::fingerprint::Fingerprinter;
-
-    let key = |udf: &ScalarUDF| {
-        let mut state = Fingerprinter::part();
-        udf.fingerprint_registration(&mut state);
-        state.write_hash(udf);
-        state.finish()
-    };
     let divide = |left, right, ansi| SparkDecimalDivide::new(left, right, ansi).into_udf();
     let arithmetic = |op, ansi| SparkDecimalArithmetic::new(op, (38, 2), (17, 1), ansi).into_udf();
     let mut keys = Vec::new();
@@ -3174,9 +3174,9 @@ fn decimal_reuse_keys_survive_transport_and_distinguish_the_operation() -> Resul
         arithmetic(DecimalOperation::Multiply, true),
         arithmetic(DecimalOperation::Multiply, false),
     ] {
-        let expected = key(&udf);
+        let expected = scalar_reuse_key(&udf);
         let decoded = round_trip_udf(udf)?;
-        assert_eq!(key(&decoded), expected);
+        assert_eq!(scalar_reuse_key(&decoded), expected);
         assert!(!keys.contains(&expected));
         keys.push(expected);
     }
@@ -3196,15 +3196,40 @@ fn test_round_trip_spark_timestamp_preserves_options() -> Result<()> {
 }
 
 #[test]
+fn string_cast_reuse_keys_survive_transport_and_distinguish_type_and_zone() -> Result<()> {
+    let standard = ExtendedScalarUdf {
+        udf_kind: Some(UdfKind::Standard(r#gen::StandardUdf {})),
+    }
+    .encode_to_vec();
+    let mut keys = BTreeSet::new();
+    for cast in [
+        SparkToUtf8::udf,
+        SparkToLargeUtf8::udf,
+        SparkToUtf8View::udf,
+    ] {
+        for zone in [None, Some("UTC"), Some("America/Los_Angeles")] {
+            let udf = cast(zone.map(Arc::from));
+            let expected = scalar_reuse_key(&udf);
+            assert!(keys.insert(expected));
+            if zone.is_none() {
+                let decoded = RemoteExecutionCodec.try_decode_udf(udf.name(), &standard)?;
+                assert_eq!(scalar_reuse_key(&decoded), expected);
+            }
+            let decoded = round_trip_udf(udf)?;
+            assert_eq!(scalar_reuse_key(&decoded), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_round_trip_spark_to_string_preserves_timezone() -> Result<()> {
     let timezone = Some(Arc::from("Asia/Shanghai"));
-    let decoded = round_trip_udf(ScalarUDF::from(
-        SparkToUtf8View::new().with_timezone(timezone.clone()),
-    ))?;
+    let decoded = round_trip_udf(SparkToUtf8View::udf(timezone.clone()))?;
     let decoded = downcast_udf::<SparkToUtf8View>(&decoded, "SparkToUtf8View")?;
     assert_eq!(decoded.timezone(), timezone.as_ref());
 
-    let decoded = round_trip_udf(ScalarUDF::from(SparkToUtf8::new()))?;
+    let decoded = round_trip_udf(SparkToUtf8::udf(None))?;
     let decoded = downcast_udf::<SparkToUtf8>(&decoded, "SparkToUtf8")?;
     assert_eq!(decoded.timezone(), None);
 

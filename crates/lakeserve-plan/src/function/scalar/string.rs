@@ -402,7 +402,7 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<expr::E
         | DataType::Union(_, _) => Err(PlanError::invalid(format!(
             "`{name}` does not support {data_type} input"
         ))),
-        _ => Ok(ScalarUDF::from(SparkToUtf8::new()).call(vec![arg])),
+        _ => Ok(SparkToUtf8::udf(None).call(vec![arg])),
     }
 }
 
@@ -436,7 +436,7 @@ fn trim_arguments(input: ScalarFunctionInput) -> PlanResult<Vec<expr::Expr>> {
             if data_type.is_numeric() {
                 // TODO: Match Spark's scientific notation for floats and non-ANSI decimals
                 //  once the shared numeric formatter supports it.
-                Ok(ScalarUDF::from(SparkToUtf8::new()).call(vec![arg]))
+                Ok(SparkToUtf8::udf(None).call(vec![arg]))
             } else if matches!(
                 data_type,
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView
