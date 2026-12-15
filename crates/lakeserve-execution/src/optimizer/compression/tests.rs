@@ -495,3 +495,43 @@ async fn share_repeated_groups_once_and_still_encode_independent_work() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn history_keys_follow_the_same_columns_through_encoding_and_decoding() -> Result<()> {
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use lakeserve_common_datafusion::history::describe;
+    use lakeserve_common_datafusion::scan::ScanTable;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("label", DataType::Utf8View, true),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let mut file = PartitionedFile::new("labels.parquet", 1000);
+    file.extensions.insert(ScanTable {
+        table: Arc::from("labels"),
+        snapshot: 1,
+        rows: Some(100),
+    });
+    let source: Plan = DataSourceExec::from_data_source(
+        FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::clone(&schema))),
+        )
+        .with_file_group(FileGroup::new(vec![file]))
+        .build(),
+    );
+    let columns = vec![(0, Dictionary::new(&schema.fields()[0])?)];
+    let encoded = DictionaryExec::encode(Arc::clone(&source), columns.clone());
+    let identity = |plan: &Plan| describe(plan.as_ref()).map(|d| (d.key(), d.columns().to_vec()));
+    assert!(identity(&source).is_some());
+    assert_eq!(identity(&source), identity(&encoded));
+    let plain = grouped(source, &["label"], vec![], None)?;
+    let grouped_ids = grouped(encoded, &["label"], vec![], None)?;
+    let decoded = DictionaryExec::decode(grouped_ids, columns, plain.schema())?;
+    assert!(identity(&plain).is_some());
+    assert_eq!(identity(&plain), identity(&decoded));
+    Ok(())
+}
