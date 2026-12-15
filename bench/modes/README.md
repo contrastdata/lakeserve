@@ -60,6 +60,11 @@ fails (non-zero exit) when:
 commands, point lookups, small joins and previews. Run it with many passes (`--passes 10`) and
 `compare.py --p90`. A change that helps large queries must not cost these.
 
+`grouping.json` groups TPC-H SF1 sales by dimension labels. It covers one label, a large
+combination of labels, a rollup across two joins and a selective fact filter where carrying
+codes may cost more than it saves. Check the answers as well as the times. Use
+`EXPLAIN ANALYZE` to see where `DictionaryEncodeExec` and `DictionaryDecodeExec` ran.
+
 `values.json` joins TPC-H tables to `VALUES` lists: as a join's build side (inner, semi, cross, a
 mapping, a few thousand keys), as the side a left join keeps, and as a `UNION ALL` branch. It
 measures what a stage that carries rows held in memory changes.
