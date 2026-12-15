@@ -94,13 +94,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
-- Shared Arrow allocations count once per buffered statement. Large Arrow IPC requests
-  could hit the insert memory limit even when the retained rows fit in the buffer.
-- Buffered inserts that exhaust the Iceberg metadata retries now report a serialization
-  failure (PostgreSQL `40001`, HTTP `503` with `Retry-After`) when publication definitely
-  failed. An unknown outcome still requires checking the table before retrying.
-- A coordinator stopping on SIGTERM or SIGINT lets buffered inserts compete for a place
-  to commit. Closing admission used to refuse the final flush along with new requests.
 - Query history recorded the rows of an operator whose row counters another operator of the same
   plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
   copies the scan of a dimension's filtered keys below an aggregation that way): each counted the
@@ -116,6 +109,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A `GROUP BY` over several columns could give a group another group's aggregates, or lose
   groups when its memory ran short, where two different keys have the same hash, as
   `(a, 1, NULL)` and `(a, NULL, 1)` do.
+- Shared Arrow allocations count once per buffered statement. Large Arrow IPC requests
+  could hit the insert memory limit even when the retained rows fit in the buffer.
+- Buffered inserts that exhaust the Iceberg metadata retries now report a serialization
+  failure (PostgreSQL `40001`, HTTP `503` with `Retry-After`) when publication definitely
+  failed. An unknown outcome still requires checking the table before retrying.
+- A coordinator stopping on SIGTERM or SIGINT lets buffered inserts compete for a place
+  to commit. Closing admission used to refuse the final flush along with new requests.
 - `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
