@@ -129,16 +129,23 @@ fn local_rows(source: &DataSourceExec, use_estimates: bool) -> Option<usize> {
 fn simple_aggregate(aggregate: &AggregateExec) -> bool {
     aggregate.group_expr().is_single()
         && aggregate.aggr_expr().iter().all(|expr| {
+            if !expr.order_bys().is_empty() {
+                return false;
+            }
             let f = expr.fun().inner();
-            expr.order_bys().is_empty()
-                && (f.is::<Count>()
-                    || (!expr.is_distinct()
-                        && (f.is::<Sum>()
-                            || f.is::<CheckedSum>()
-                            || f.is::<Avg>()
-                            || f.is::<SparkAvg>()
-                            || f.is::<Min>()
-                            || f.is::<Max>())))
+            if f.is::<Count>() {
+                return true;
+            }
+            if expr.is_distinct() {
+                return false;
+            }
+            // Row counts do not bound the bytes read, compared and retained
+            // for string or binary extrema. Narrowing these scans hurt the
+            // first pass even when it helped repeated reads.
+            if f.is::<Min>() || f.is::<Max>() {
+                return expr.field().data_type().is_primitive();
+            }
+            f.is::<Sum>() || f.is::<CheckedSum>() || f.is::<Avg>() || f.is::<SparkAvg>()
         })
 }
 
@@ -569,25 +576,46 @@ mod tests {
     }
 
     #[test]
-    fn a_sketch_can_become_dense_in_fewer_partitions() -> Result<()> {
+    fn sketches_and_variable_width_extrema_keep_the_input_width() -> Result<()> {
+        use datafusion::arrow::array::{BinaryArray, Int64Array, RecordBatch, StringViewArray};
         use datafusion::functions_aggregate::approx_distinct::approx_distinct_udaf;
         use datafusion::functions_aggregate::count::count_udaf;
+        use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
         use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 
-        let input =
-            DataSourceExec::from_data_source(scan(Precision::Exact(40_000_000), 40).build());
-        let schema = input.schema();
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1, 2])) as _),
+            ("text", Arc::new(StringViewArray::from(vec!["a", "b"])) as _),
+            (
+                "bytes",
+                Arc::new(BinaryArray::from_vec(vec![b"a", b"b"])) as _,
+            ),
+        ])?;
+        let schema = batch.schema();
+        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
         let by = PhysicalGroupBy::new_single(vec![(col("id", &schema)?, "id".into())]);
-        for (function, eligible) in [(approx_distinct_udaf(), false), (count_udaf(), true)] {
-            let expr = AggregateExprBuilder::new(function, vec![col("id", &schema)?])
+        let count = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("id", &schema)?])
                 .schema(Arc::clone(&schema))
                 .alias("n")
+                .build()?,
+        );
+        for (function, column, eligible) in [
+            (approx_distinct_udaf(), "id", false),
+            (min_udaf(), "text", false),
+            (max_udaf(), "bytes", false),
+            (max_udaf(), "id", true),
+            (count_udaf(), "text", true),
+        ] {
+            let expr = AggregateExprBuilder::new(function, vec![col(column, &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("other")
                 .build()?;
             let plan: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
                 AggregateMode::SinglePartitioned,
                 by.clone(),
-                vec![Arc::new(expr)],
-                vec![None],
+                vec![Arc::clone(&count), Arc::new(expr)],
+                vec![None, None],
                 input.clone(),
                 Arc::clone(&schema),
             )?);
