@@ -797,24 +797,20 @@ fn single_worker_ranking(
     // Peer reads where they happen: of files of stores the caches serve, on workers that serve.
     let stores = scans.files.iter().map(|&(store, _)| store);
     let peer_reads = split::reads_peers(options.peer_cache_reads, workers, stores);
-    let learn = workers.len() > 1
+    let (stages, collects) = spread_stages(plan);
+    let shape = if workers.len() > 1
         && options.spread_by_cost
         && !scans.pruned
         && scans.build_bytes == 0
         && scans.splits.len() == 1
-        && scans.ranges() > 1;
-    let (stages, collects, shape) = spread_stages(plan, learn);
-    let shape = shape.map(|operators| {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = twox_hash::XxHash3_64::default();
-        operators.hash(&mut hasher);
-        for (store, file) in &scans.files {
-            store.hash(&mut hasher);
-            file.object_meta.e_tag.hash(&mut hasher);
-            file.object_meta.version.hash(&mut hasher);
-        }
-        hasher.finish()
-    });
+        && scans.ranges() > 1
+        && stages == 1
+        && !collects
+    {
+        execution_shape(plan, scans)
+    } else {
+        None
+    };
     let reads = if workers.len() > 1 && options.spread_by_cost && collects {
         spread_reads(plan, scans, options, workers)
     } else {
@@ -849,32 +845,10 @@ struct Weighed {
 /// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
 /// for each hash repartition, which becomes an exchange between stages. Also whether
 /// any join could repeat a scan on several workers, worth inspecting the stages for.
-fn spread_stages(plan: &Arc<dyn ExecutionPlan>, learn: bool) -> (usize, bool, Option<u64>) {
-    use std::hash::{Hash, Hasher};
+fn spread_stages(plan: &Arc<dyn ExecutionPlan>) -> (usize, bool) {
     let mut collects = false;
     let mut stages = 1;
-    let mut shape = learn.then(twox_hash::XxHash3_64::default);
     let _ = plan.apply(|node| {
-        if let Some(hash) = &mut shape {
-            node.name().hash(hash);
-            if let Some(aggregate) =
-                node.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>()
-            {
-                for expression in aggregate.aggr_expr() {
-                    expression.fun().name().hash(hash);
-                    expression.is_distinct().hash(hash);
-                }
-            }
-            if node
-                .apply_expressions(&mut |expression| {
-                    expression.hash(hash);
-                    Ok(TreeNodeRecursion::Continue)
-                })
-                .is_err()
-            {
-                shape = None;
-            }
-        }
         collects =
             collects || portability::split(node.as_ref()) == portability::Split::CollectsBuild;
         if node
@@ -890,13 +864,66 @@ fn spread_stages(plan: &Arc<dyn ExecutionPlan>, learn: bool) -> (usize, bool, Op
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    (
-        stages,
-        collects,
-        shape
-            .filter(|_| stages == 1 && !collects)
-            .map(|hash| hash.finish()),
-    )
+    (stages, collects)
+}
+
+/// Distinguish computations over the same columns. Only a single chain
+/// over an independently splittable scan can use a whole-query sample.
+fn execution_shape(plan: &Arc<dyn ExecutionPlan>, scans: &SingleWorkerScans<'_>) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+
+    use datafusion::physical_expr::Partitioning;
+
+    let mut hash = twox_hash::XxHash3_64::default();
+    let visited = plan
+        .apply(|node| {
+            if node.fetch().is_some() || node.is::<GlobalLimitExec>() {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            if let Some((config, _)) = parquet_scan(node) {
+                // As in leaf qualification, a limit or ordering can require
+                // a single task. A bucket can also tie multiple ranges together.
+                if config.limit.is_some()
+                    || !config.output_ordering.is_empty()
+                    || matches!(
+                        config.output_partitioning,
+                        Some(Partitioning::KeyGrouped(_))
+                    )
+                {
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            } else if !(node.is::<CoalescePartitionsExec>()
+                || node.is::<RepartitionExec>()
+                || node.is::<CooperativeExec>()
+                || node.is::<AggregateExec>()
+                || node.is::<FilterExec>()
+                || node.is::<ProjectionExec>())
+            {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            node.name().hash(&mut hash);
+            if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+                for expression in aggregate.aggr_expr() {
+                    expression.fun().name().hash(&mut hash);
+                    expression.is_distinct().hash(&mut hash);
+                }
+            }
+            node.apply_expressions(&mut |expression| {
+                expression.hash(&mut hash);
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .ok()?;
+    if visited == TreeNodeRecursion::Stop {
+        return None;
+    }
+    for (store, file) in &scans.files {
+        store.hash(&mut hash);
+        file.object_meta.e_tag.hash(&mut hash);
+        file.object_meta.version.hash(&mut hash);
+    }
+    Some(hash.finish())
 }
 
 /// Whether weighing a piece of work places it, and so records the choice that the next weighing
@@ -944,6 +971,12 @@ fn whole_or_spread<'a>(
     let (previous, history) = cluster.previous_choice(ranges, work);
     let measured =
         history.and_then(|history| history.price(cluster, decoded, workers, options, peer_reads));
+    // Locality is common to all users of these ranges. Savings predicted
+    // for an expensive expression do not pay to move a cheaper one.
+    let previous = match measured {
+        Some(_) => history.map(|history| history.placement),
+        None => previous,
+    };
     let (choice, idle, memory) = spread::choose(
         splits,
         decoded,
@@ -957,7 +990,7 @@ fn whole_or_spread<'a>(
         measured,
     );
     if weighing == Weighing::Place {
-        cluster.remember_choice(ranges, memory);
+        cluster.remember_choice(ranges, measured.and(work), memory);
     }
     let ranking = match choice {
         spread::Choice::Whole(ranking) => Some(ranking),
@@ -1660,6 +1693,8 @@ impl<'a> StagePlanner<'a> {
         }
         let work = whole.work;
         let Some(ranking) = whole.ranking else {
+            // A single splittable scan has one decision. Charging it again
+            // at the leaf could spend or erase its switching savings twice.
             if work.is_some() {
                 *self.single_scan.borrow_mut() = Some(whole);
             }

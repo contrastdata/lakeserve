@@ -221,7 +221,7 @@ pub(crate) struct StageTask {
     pub(crate) reads: Arc<[RangeRead]>,
     /// The seconds the task is estimated to take on an idle worker, if placement weighed it.
     pub(crate) expected: Option<f64>,
-    /// The work key of a whole query whose isolated CPU time can inform its next placement.
+    /// The work key of a whole query whose CPU time can inform its next placement.
     pub(crate) work: Option<u64>,
     /// The ranges of data files the task's stages read, with the workers that own them: the
     /// worker that runs the task reads those it does not own from their owners' caches.
@@ -794,7 +794,10 @@ impl TaskStream {
             policy: Some(encode_policy(self.query.policy)),
             role: encode_role(task.role) as i32,
             observe: task.observe,
-            measure_work: task.work.is_some() && self.attempt == 0 && !self.query.policy.analyze,
+            measure_work: task.work.is_some()
+                && self.attempt == 0
+                && !self.query.policy.analyze
+                && !self.query.policy.memory_retry,
             owned_ranges: (task.owned_ranges.iter())
                 .filter(|range| range.owner != self.worker)
                 .cloned()

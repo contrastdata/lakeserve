@@ -98,8 +98,6 @@ struct Worker {
 /// A query on this worker.
 struct RunningQuery {
     context: Weak<TaskContext>,
-    /// Cleared as soon as another task starts on this worker.
-    clock: Option<task::TaskClock>,
     /// Cancelled when the coordinator ends the query.
     ended: CancellationToken,
 }

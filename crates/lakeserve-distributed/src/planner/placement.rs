@@ -175,12 +175,10 @@ impl StagePlanner<'_> {
         let scan = self.single_scan.borrow();
         let measured = scan.as_ref().and_then(|scan| scan.measured);
         let super::Weighed { ranking, idle, .. } = match small {
-            true if let Some(scan) = scan.as_ref().filter(|_| measured.is_some()) => {
-                super::Weighed {
-                    idle: scan.idle.clone(),
-                    ..super::Weighed::default()
-                }
-            }
+            true if let Some(scan) = scan.as_ref() => super::Weighed {
+                idle: scan.idle.clone(),
+                ..super::Weighed::default()
+            },
             true => whole_or_spread(
                 &self.query.cluster,
                 units.iter().flat_map(|unit| {

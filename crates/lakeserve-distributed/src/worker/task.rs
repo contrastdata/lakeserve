@@ -1,6 +1,5 @@
 //! Running a task: its query's context, the writers of the exchanges it feeds, and its output.
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,7 +18,6 @@ use lakeserve_execution::reuse::fingerprints_for_query;
 use lakeserve_memory::Tracked;
 use lakeserve_mesh::proto::{RuntimeFilterUse, ShuffleStage, StartTask, TaskCost};
 use lakeserve_mesh::{Mux, StreamSender};
-use lakeserve_storage::BlockCache;
 use prost::Message;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -42,65 +40,7 @@ use crate::shared_build::decode_rows;
 use crate::shuffle::{ExchangeKey, ShuffleWriter, Stop, TaskInputs};
 use crate::steer::{SteerContext, Steering, install};
 
-/// The process clock covers the task's parallel execution on all runtime threads.
-/// Take a difference only across an interval in which this was the sole task.
-pub(super) struct TaskClock {
-    start: Instant,
-    cpu: Duration,
-    served: u64,
-}
-
-impl TaskClock {
-    fn cpu() -> Duration {
-        use rustix::time::{ClockId, clock_gettime};
-        clock_gettime(ClockId::ProcessCPUTime)
-            .try_into()
-            .unwrap_or_default()
-    }
-
-    fn start(served: u64) -> Self {
-        Self {
-            start: Instant::now(),
-            cpu: Self::cpu(),
-            served,
-        }
-    }
-
-    fn finish(self, served: u64) -> Option<TaskCost> {
-        (self.served == served).then(|| TaskCost {
-            cpu_us: Self::cpu().saturating_sub(self.cpu).as_micros() as u64,
-            elapsed_us: self.start.elapsed().as_micros() as u64,
-        })
-    }
-}
-
-/// A second task invalidates the running task's process clock, even if it finishes first.
-/// The task context stays alive for producers that outlive their output stream.
-fn existing_task(
-    queries: &mut HashMap<String, RunningQuery>,
-    query: &str,
-) -> Option<(Arc<TaskContext>, CancellationToken)> {
-    if let Some(running) = queries.get_mut(query)
-        && let Some(context) = running.context.upgrade()
-    {
-        running.clock = None;
-        return Some((context, running.ended.clone()));
-    }
-    queries.retain(|_, running| {
-        running.clock = None;
-        running.context.strong_count() > 0
-    });
-    None
-}
-
 impl Worker {
-    fn served(&self) -> u64 {
-        self.state
-            .config()
-            .get_extension::<BlockCache>()
-            .map_or(0, |cache| cache.peer_read_stats().served)
-    }
-
     /// The task context that every task and stage of the request's query shares, with the
     /// options of the query's session and one memory pool for the query, which holds the grant the
     /// coordinator admitted the query with here, and the token cancelled when the query ends.
@@ -110,9 +50,12 @@ impl Worker {
         coordinator: &str,
     ) -> Result<(Arc<TaskContext>, CancellationToken)> {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = existing_task(&mut queries, &request.query_id) {
-            return Ok(existing);
+        if let Some(running) = queries.get(&request.query_id)
+            && let Some(context) = running.context.upgrade()
+        {
+            return Ok((context, running.ended.clone()));
         }
+        queries.retain(|_, running| running.context.strong_count() > 0);
         let mut config = self.state.config().clone();
         if self.shared {
             // The context is also held by shuffle producers that outlive the task's reply.
@@ -145,8 +88,6 @@ impl Worker {
         let ended = CancellationToken::new();
         let running = RunningQuery {
             context: Arc::downgrade(&context),
-            clock: (request.measure_work && queries.is_empty())
-                .then(|| TaskClock::start(self.served())),
             ended: ended.clone(),
         };
         queries.insert(request.query_id.clone(), running);
@@ -170,6 +111,14 @@ impl Worker {
         }
         self.shared_builds.end_all();
     }
+}
+
+/// Only completed polls have been charged. The last, still running poll is
+/// deliberately left out. With slot accounting off there is no sample.
+fn task_cost(ran: Duration, elapsed: Duration) -> Option<TaskCost> {
+    let cpu_us = ran.as_micros() as u64;
+    let elapsed_us = elapsed.as_micros() as u64;
+    (cpu_us > 0 && elapsed_us > 0).then_some(TaskCost { cpu_us, elapsed_us })
 }
 
 /// Runs the task of `request`, streaming its output on `sender`.
@@ -220,6 +169,16 @@ pub(super) async fn run_task(
     let analyze = QueryPolicy::of(ctx.session_config()).analyze;
     // The task's own stage, once prepared, for what it measured even if it is cancelled.
     let stage = OnceLock::new();
+    // CPU slots already count the time this query's tasks run, across threads and
+    // excluding waits for a slot. Other queries and peer service have their own
+    // accounting. A shared work group would include more than this execution.
+    let measurement = if request.measure_work && decode_role(request.role) == Role::WorkerWhole {
+        query_memory(&ctx)
+            .filter(|memory| memory.work().is_none())
+            .map(|memory| (Instant::now(), memory))
+    } else {
+        None
+    };
     let outcome = tokio::select! {
         outcome = run_plan(&worker, &request, &mut sender, ctx, stop_writers, &coordinator, &stage, &shared) => Some(outcome),
         () = cancellation.cancelled() => None,
@@ -246,20 +205,15 @@ pub(super) async fn run_task(
         }
     };
     let reply = match outcome {
-        Ok(()) if request.measure_work => {
-            let cost = worker
-                .queries
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get_mut(&request.query_id)
-                .and_then(|running| running.clock.take())
-                .and_then(|clock| clock.finish(worker.served()));
-            match cost {
-                Some(cost) => sender.finish_with(cost.encode_to_vec().into()).await,
-                None => sender.finish().await,
+        Ok(()) => {
+            if let Some((start, memory)) = measurement
+                && let Some(cost) = task_cost(memory.slots().ran(), start.elapsed())
+            {
+                sender.finish_with(cost.encode_to_vec().into()).await
+            } else {
+                sender.finish().await
             }
         }
-        Ok(()) => sender.finish().await,
         Err(e) => {
             log::warn!("task of query {} failed: {e}", request.query_id);
             let e = Arc::new(e);
@@ -715,23 +669,18 @@ mod tests {
     use crate::shuffle::ExchangeRegistry;
 
     #[test]
-    fn overlapping_work_invalidates_a_process_measurement() {
-        let context = Arc::new(TaskContext::default());
-        for second in ["first", "other"] {
-            let running = RunningQuery {
-                context: Arc::downgrade(&context),
-                clock: Some(TaskClock::start(0)),
-                ended: CancellationToken::new(),
-            };
-            let mut queries = HashMap::from([("first".to_string(), running)]);
-            assert_eq!(
-                existing_task(&mut queries, second).is_some(),
-                second == "first"
-            );
-            assert!(queries["first"].clock.is_none());
-        }
-        assert!(TaskClock::start(1).finish(2).is_none());
-        assert!(TaskClock::start(1).finish(1).is_some());
+    fn task_cost_requires_accounted_execution_and_elapsed_time() {
+        let ran = Duration::from_millis(800);
+        let wall = Duration::from_millis(125);
+        assert_eq!(task_cost(Duration::ZERO, wall), None);
+        assert_eq!(task_cost(ran, Duration::ZERO), None);
+        assert_eq!(
+            task_cost(ran, wall),
+            Some(TaskCost {
+                cpu_us: 800_000,
+                elapsed_us: 125_000,
+            })
+        );
     }
 
     /// A partition of no rows that ends, or never does.

@@ -327,8 +327,8 @@ pub(super) fn choose(
         shares
     };
     let stages = stages.max(1);
-    let decode = measured.map_or(DECODE_BYTES_PER_CORE_SECOND.recip(), |seconds| {
-        (seconds - TASK_CORE_SECONDS) / decoded.max(1) as f64
+    let decode = measured.map_or(DECODE_BYTES_PER_CORE_SECOND, |seconds| {
+        decoded.max(1) as f64 / (seconds - TASK_CORE_SECONDS)
     });
     let cost = |shares: &[Share], stages| cost(shares, stages, workers, recent, decode);
     // Whole, the work may run on any worker: the one that holds its ranges reads them warm, and
@@ -347,7 +347,19 @@ pub(super) fn choose(
         .collect();
     let mut ranking = fallback;
     ranking.sort_by_key(|&worker| std::cmp::Reverse(held[worker]));
-    ranking.sort_by(|&a, &b| wholes[a].0.total_cmp(&wholes[b].0));
+    // With no known reader, preserve the owner order for costs tied to
+    // clock precision. Even zero waits can sum differently on workers
+    // with different numbers of samples.
+    let cold = most.iter().all(|&held| held == 0.0);
+    let rank_cost = |worker: usize| {
+        let seconds = wholes[worker].0;
+        if cold {
+            (seconds * 1e9).round()
+        } else {
+            seconds
+        }
+    };
+    ranking.sort_by(|&a, &b| rank_cost(a).total_cmp(&rank_cost(b)));
     let whole = wholes[ranking[0]].0;
     let (spread, spread_idle) = cost(&shares(None, false), stages);
     log::debug!(
@@ -473,12 +485,14 @@ pub(crate) struct Memory {
     regret: f64,
 }
 
-/// Two successive isolated executions must both support the extra CPU charge.
+/// Two successive whole executions must both support the extra CPU charge.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct History {
     at: Instant,
     last: f64,
     confirmed: f64,
+    /// Savings toward a switch at the learned price belong only to this expression.
+    pub(crate) placement: Memory,
 }
 
 const HISTORY_AGE: Duration = Duration::from_secs(120);
@@ -490,14 +504,17 @@ impl History {
         } else {
             0.0
         };
-        let confirmed = previous
-            .filter(|history| now.duration_since(history.at) < HISTORY_AGE)
-            .map_or(0.0, |history| last.min(history.last));
-        log::debug!("isolated execution {sample:?}, confirmed {confirmed:.6} core seconds");
+        let recent = previous.filter(|history| now.duration_since(history.at) < HISTORY_AGE);
+        let confirmed = recent.map_or(0.0, |history| last.min(history.last));
+        log::debug!("whole execution {sample:?}, confirmed {confirmed:.6} core seconds");
         Self {
             at: now,
             last,
             confirmed,
+            placement: recent
+                .filter(|_| confirmed > 0.0)
+                .map(|history| history.placement)
+                .unwrap_or_default(),
         }
     }
 
@@ -559,12 +576,10 @@ impl TaskTime {
     }
 
     /// What it may take on a worker, given how its recent tasks fared: its idle time, delayed
-    /// as one of them was, scaled to the tasks the worker runs now. Collapse waits below
-    /// clock resolution to one outcome. Summing identical outcomes otherwise breaks
-    /// locality ties by rounding differently for different numbers of samples.
+    /// as one of them was, scaled to the tasks the worker runs now.
     fn outcomes(&self, recent: &Recent) -> Vec<f64> {
         let scale = recent.wait_scale();
-        match recent.delays.iter().all(|&delay| delay < 1e-9) {
+        match recent.delays.is_empty() {
             true => vec![self.idle()],
             false => recent
                 .delays
@@ -639,7 +654,7 @@ fn cost(
             continue;
         }
         tasks += stages;
-        let core_seconds = (share.warm + share.peer + share.elsewhere + share.nowhere) * decode
+        let core_seconds = (share.warm + share.peer + share.elsewhere + share.nowhere) / decode
             + TASK_CORE_SECONDS * stages as f64;
         let time = TaskTime {
             first: if share.elsewhere + share.nowhere > 0.0 {
@@ -753,10 +768,17 @@ mod tests {
             now,
         );
         assert_eq!(second.seconds(now), Some(0.6));
+        let mut second = second;
+        second.placement.regret = 0.75;
+        assert_eq!(
+            History::observe(Some(second), sample, now).placement.regret,
+            0.75
+        );
         let later = now + HISTORY_AGE;
         assert_eq!(second.seconds(later), None);
         let fresh = History::observe(Some(second), sample, later);
         assert_eq!(fresh.seconds(later), None);
+        assert_eq!(fresh.placement.regret, 0.0);
         let blocked = History::observe(
             Some(fresh),
             TaskCost {
@@ -769,25 +791,6 @@ mod tests {
         assert_eq!(
             History::observe(Some(blocked), sample, later).seconds(later),
             None
-        );
-    }
-
-    #[test]
-    fn uncontented_tasks_tie_regardless_of_sample_count() {
-        let time = TaskTime {
-            cpu: 0.012,
-            ..Default::default()
-        };
-        let mut recent = Recent::default();
-        for count in 0..32 {
-            recent.delays = vec![f64::EPSILON; count];
-            assert_eq!(time.outcomes(&recent), [time.idle()]);
-        }
-        recent.delays.push(0.001);
-        assert!(
-            time.outcomes(&recent)
-                .iter()
-                .any(|&cost| cost > time.idle())
         );
     }
 
@@ -868,6 +871,37 @@ mod tests {
             None,
         );
         assert!(matches!(choice, Choice::Whole(_)), "{choice:?}");
+    }
+
+    #[test]
+    fn a_cold_scan_keeps_the_owner_order_when_idle_sample_counts_differ() {
+        let workers = workers();
+        let splits = splits(12, 8 << 20);
+        let refs: Vec<_> = splits.iter().collect();
+        let locality = ReadLocality::default();
+        let rank = |recent: &[Recent]| {
+            let (choice, _, _) = choose(
+                partitioned(&refs),
+                60 << 20,
+                1,
+                &workers,
+                BOUND,
+                recent,
+                &locality,
+                None,
+                true,
+                None,
+            );
+            order(&choice)
+        };
+        let mut recent = vec![Recent::default(); workers.len()];
+        let idle = rank(&recent);
+        for count in 1..=64 {
+            recent[idle[0]].delays = vec![0.0; count];
+            assert_eq!(rank(&recent), idle);
+        }
+        recent[idle[0]] = loaded(3.0);
+        assert_ne!(rank(&recent)[0], idle[0]);
     }
 
     #[test]
@@ -1259,7 +1293,7 @@ mod tests {
         };
         let busy: Vec<Recent> = [4.0, 0.0, 0.0, 0.0].map(loaded).to_vec();
         let idle = vec![Recent::default(); 4];
-        let decode = DECODE_BYTES_PER_CORE_SECOND.recip();
+        let decode = DECODE_BYTES_PER_CORE_SECOND;
         let (loaded_cost, _) = cost(&shares, 1, &workers, &busy, decode);
         let (idle_cost, _) = cost(&shares, 1, &workers, &idle, decode);
         // A second of a core of one of its eight, for each of the four jobs running there.

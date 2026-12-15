@@ -1123,6 +1123,14 @@ async fn only_the_measured_query_spreads_its_small_scan() {
     let first = weigh(&plan, Weighing::Place);
     assert!(first.ranking.is_some());
     let key = first.work.unwrap();
+    let equivalent: Arc<dyn ExecutionPlan> =
+        Arc::new(CoalescePartitionsExec::new(files_of("t", 16, 256 << 10)));
+    assert_eq!(weigh(&equivalent, Weighing::Predict).work, Some(key));
+    let limited: Arc<dyn ExecutionPlan> =
+        Arc::new(GlobalLimitExec::new(Arc::clone(&plan), 0, Some(1)));
+    for ineligible in [limited, bucketed_scan("bucket", 1), files_of("one", 1, 16)] {
+        assert_eq!(weigh(&ineligible, Weighing::Place).work, None);
+    }
     let sample = lakeserve_mesh::proto::TaskCost {
         cpu_us: 400_000,
         elapsed_us: 120_000,
@@ -1132,12 +1140,17 @@ async fn only_the_measured_query_spreads_its_small_scan() {
     cluster.observe_work(key, sample);
     assert!(weigh(&plan, Weighing::Predict).ranking.is_none());
     let different = weigh(&count_of(Arc::clone(&scan)), Weighing::Predict);
+    assert!(different.work.is_some());
     assert_ne!(different.work, Some(key));
     assert!(different.ranking.is_some());
     assert!(placer.single_worker_plan(&plan).unwrap().is_none());
     let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
         panic!("a scan is a leaf stage");
     };
+    assert!(placer.place_leaf(&partitioned, false).len() > 1);
+    // A decision made by the generic model must survive the cut too. A
+    // second weighing here could undo a switch the first just paid for.
+    placer.single_scan.borrow_mut().as_mut().unwrap().measured = None;
     assert!(placer.place_leaf(&partitioned, false).len() > 1);
 }
 

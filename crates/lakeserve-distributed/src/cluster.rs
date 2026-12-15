@@ -291,8 +291,20 @@ impl Cluster {
         )
     }
 
-    pub(crate) fn remember_choice(&self, key: u64, memory: crate::planner::Memory) {
-        let placements = &mut self.choices().placements;
+    pub(crate) fn remember_choice(
+        &self,
+        key: u64,
+        measured: Option<u64>,
+        memory: crate::planner::Memory,
+    ) {
+        let mut choices = self.choices();
+        if let Some(work) = measured {
+            if let Some(history) = choices.executions.get_mut(&work) {
+                history.placement = memory;
+            }
+            return;
+        }
+        let placements = &mut choices.placements;
         if placements.len() >= MAX_CHOICES {
             placements.clear();
         }

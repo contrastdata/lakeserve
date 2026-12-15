@@ -154,21 +154,24 @@ impl DistributedJobRunner {
         {
             return Ok(unchanged(plan));
         }
-        // A plan that one process runs whole shares its parts itself.
-        let class = classify(cluster, &plan, &options.distributed)?.class;
-        if class == PlacementClass::Local {
-            return Ok(unchanged(plan));
-        }
+        // A single file scan cannot occur in two different copies. Check
+        // this before pricing placement or fingerprinting the subplans.
+        let (plan_scan_bytes, scans) = scan_bytes(&plan)?;
         let max_bytes =
             usize::try_from(options.distributed.repeated_parts_max_bytes).unwrap_or(usize::MAX);
         let worth = Worth {
             min_saved_bytes: options.distributed.build_once_min_bytes,
-            plan_scan_bytes: scan_bytes(&plan)?,
+            plan_scan_bytes,
             max_bytes,
         };
         // No part can save more than the whole plan reads. Skip fingerprinting
         // and estimating the parts when even that would save too little.
-        if worth.plan_scan_bytes < worth.min_saved_bytes {
+        if worth.plan_scan_bytes < worth.min_saved_bytes || (scans < 2 && worth.min_saved_bytes > 0)
+        {
+            return Ok(unchanged(plan));
+        }
+        let class = classify(cluster, &plan, &options.distributed)?.class;
+        if class == PlacementClass::Local {
             return Ok(unchanged(plan));
         }
         let inline_bytes = options.distributed.replicated_rows_inline_max_size;
@@ -400,7 +403,8 @@ impl Worth {
         copies: usize,
         statistics: &StatisticsContext,
     ) -> Result<bool> {
-        let saved = scan_bytes(part)?.saturating_mul(copies.saturating_sub(1) as u64);
+        let (bytes, _) = scan_bytes(part)?;
+        let saved = bytes.saturating_mul(copies.saturating_sub(1) as u64);
         if saved < self.min_saved_bytes
             || saved.saturating_mul(MIN_SAVED_SHARE) < self.plan_scan_bytes
         {
@@ -462,19 +466,21 @@ fn reads_outside_filters(part: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     Ok(outside)
 }
 
-/// The bytes that the file scans of `plan` read.
-fn scan_bytes(plan: &Arc<dyn ExecutionPlan>) -> Result<u64> {
+/// The bytes that the file scans of `plan` read, and the number of scans.
+fn scan_bytes(plan: &Arc<dyn ExecutionPlan>) -> Result<(u64, usize)> {
     let mut bytes = 0u64;
+    let mut scans = 0;
     plan.apply(|node| {
         if let Some(config) = node
             .downcast_ref::<DataSourceExec>()
             .and_then(|source| source.data_source().downcast_ref::<FileScanConfig>())
         {
             bytes = bytes.saturating_add(scan_bytes_of(config));
+            scans += 1;
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok(bytes)
+    Ok((bytes, scans))
 }
 
 /// `plan` with each of `copies` replaced by a scan of `source`, laid out in partitions as the copy

@@ -4743,7 +4743,6 @@ dependencies = [
  "object_store",
  "prost",
  "prost-build",
- "rustix",
  "serde",
  "serde_json",
  "tempfile",

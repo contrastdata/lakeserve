@@ -76,17 +76,21 @@ A task that ran alone and took longer than estimated, such as a whole query's jo
 nothing. The coordinator also counts the core time each task takes from other tasks running there.
 
 Two queries that read the same columns can take very different amounts of CPU. For example,
-hashing strings can cost more than counting them. For a single scan with several ranges and no
-exchange, the coordinator can raise its estimate using recent executions of the same work.
-A worker reports CPU and elapsed time on the final message of a successful whole run. It skips
-the sample if it ran any other task or served blocks to a peer during the run. The coordinator
-takes the lower CPU time of two such runs. Both must average at least one busy core. The
-estimate expires after two minutes and applies only to the same operators, expressions,
-columns and ranges. With peer reads,
-the extra CPU must also justify opening the scan on another worker. The coordinator weighs
-the CPU time against the cost of starting more tasks, their queues and fetching their data.
-Workers with equally idle queues keep their locality order even when they have reported
-different numbers of samples.
+hashing strings can cost more than counting them. For a scan with several independent ranges,
+the coordinator can raise its estimate using recent executions of the same filters, projections
+and aggregates. A limit, an ordered or bucketed scan, a join or a hash exchange disqualifies
+the plan.
+
+When one worker runs the entire query successfully, its final message can report elapsed time
+and the time the query's tasks spent running in CPU slots. This excludes waiting for slots and
+work attributed to other queries. It estimates CPU use because a task can be descheduled while
+holding a slot. With CPU slots off, the coordinator keeps its usual estimate.
+
+Both of the last two samples must average at least one busy core. The coordinator uses the
+lower of the two costs. The estimate expires after two minutes. The savings toward switching
+placement at that price apply only to the same work on the same columns and ranges. With peer
+reads, the extra CPU must also justify opening the scan on another worker. The coordinator
+weighs the CPU time against the cost of starting more tasks, their queues and fetching their data.
 
 Spreading a query can save time on an idle cluster when several workers hold different parts of
 its input. On a busy cluster the extra wait can outweigh that saving. A query that runs whole goes
