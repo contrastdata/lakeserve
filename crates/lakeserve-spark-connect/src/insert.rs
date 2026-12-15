@@ -28,11 +28,11 @@ use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::config::InsertConfig;
 use lakeserve_common_datafusion::catalog::IcebergSchemaVersion;
 use lakeserve_common_datafusion::command::CommandOutput;
-use lakeserve_common_datafusion::error::UnavailableError;
+use lakeserve_common_datafusion::error::{CommonErrorCause, UnavailableError};
 use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_execution::options::LakeserveOptions;
-use lakeserve_iceberg::buffered_append::{bufferable_append, buffered_append};
+use lakeserve_iceberg::buffered_append::{CommitConflict, bufferable_append, buffered_append};
 use lakeserve_iceberg::file_counts::FileCounts;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
@@ -398,14 +398,16 @@ impl Prepared {
             return Ok((0, None));
         }
         let fitted = FittedRows::new(batches);
+        let report = |error| report_conflict(error, inserts.buffer.options().retry_after);
         if fitted.bytes() > policy.buffer_bytes {
             inserts
                 .buffer
                 .check_direct_insert(&key)
                 .await
                 .map_err(insert_error)?;
-            let snapshot_id =
-                commit_rows(&with_work(ctx, &work), &key, fitted.into_batches()).await?;
+            let snapshot_id = commit_rows(&with_work(ctx, &work), &key, fitted.into_batches())
+                .await
+                .map_err(report)?;
             return Ok((rows, Some(Committed { snapshot_id })));
         }
         if let Some(execution) = execution.upgrade() {
@@ -420,9 +422,25 @@ impl Prepared {
         }
         match committed {
             Ok(committed) => Ok((rows, Some(committed))),
-            Err(e) => Err(insert_error(e)),
+            Err(e) => Err(report(insert_error(e))),
         }
     }
+}
+
+/// The ordinary job runner has finished. Offer a retry to the client only on a
+/// definite conflict. In particular, never replay the append inside the runner or
+/// convert an unknown outcome to a refusal, even if one cause was a conflict.
+fn report_conflict(error: DataFusionError, retry_after: Duration) -> DataFusionError {
+    if matches!(CommonErrorCause::retryable_root(&error),
+        Some(DataFusionError::External(cause)) if cause.is::<CommitConflict>())
+    {
+        return DataFusionError::External(Box::new(UnavailableError {
+            message: error.to_string(),
+            retry_after: Some(retry_after),
+            admission_reason: Some("INSERT_CONFLICT"),
+        }));
+    }
+    error
 }
 
 /// The error a statement fails with when its rows were not committed.
@@ -732,6 +750,36 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn an_unknown_outcome_never_gets_the_shared_conflicts_retry_hint() {
+        use lakeserve_common_datafusion::error::CommitStateUnknownError;
+
+        let conflict = || {
+            DataFusionError::Shared(Arc::new(DataFusionError::External(Box::new(
+                CommitConflict(5),
+            ))))
+        };
+        let delay = Duration::from_secs(1);
+        let retry = report_conflict(conflict(), delay);
+        let refusal = UnavailableError::of(&retry);
+        assert_eq!(
+            refusal.and_then(|r| r.admission_reason),
+            Some("INSERT_CONFLICT")
+        );
+        assert_eq!(refusal.and_then(|r| r.retry_after), Some(delay));
+
+        let errors = DataFusionError::Collection(vec![
+            conflict(),
+            DataFusionError::External(Box::new(CommitStateUnknownError("no response".into()))),
+        ]);
+        let error = report_conflict(errors, delay);
+        assert!(!UnavailableError::caused(&error));
+        assert!(matches!(
+            CommonErrorCause::new(&error),
+            CommonErrorCause::CommitStateUnknown(_)
+        ));
+    }
 
     #[tokio::test]
     async fn overlapping_retries_share_a_read_and_a_cancelled_check_can_be_retried() {

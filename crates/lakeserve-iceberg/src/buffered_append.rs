@@ -18,6 +18,24 @@ use uuid::Uuid;
 
 use crate::lake_source::IcebergWriteNode;
 
+/// A buffered append exhausted the table's conflict budget, and its snapshot is
+/// known to be absent. Keep this distinct from a lost publication response.
+/// Only the server answering the individual inserts can offer a client retry.
+#[derive(Debug)]
+pub struct CommitConflict(pub u32);
+
+impl std::fmt::Display for CommitConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Iceberg commit failed after {} attempts due to concurrent metadata updates",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CommitConflict {}
+
 /// An append that a server may buffer.
 #[derive(Debug, Clone)]
 pub struct BufferableAppend<'a> {

@@ -1744,7 +1744,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                             None,
                                         )
                                     } else {
-                                        commit_conflict_error(attempts)
+                                        commit_conflict_error(attempts, output)
                                     });
                                 }
                                 last_outcome_unknown = outcome_unknown;
@@ -1825,7 +1825,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                         output_batch(commit_info.row_count, true, None)
                                     }
                                     Some(false) if is_catalog_conflict(&error) => {
-                                        Err(commit_conflict_error(attempts))
+                                        Err(commit_conflict_error(attempts, output))
                                     }
                                     Some(false) => Err(error),
                                     None => Err(commit_state_unknown_error(
@@ -1883,7 +1883,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     );
                     drop(turn);
                     if !attempts.retry().await {
-                        return Err(commit_conflict_error(attempts));
+                        return Err(commit_conflict_error(attempts, output));
                     }
                     continue;
                 }
@@ -2064,7 +2064,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                         None,
                                     )
                                 } else {
-                                    commit_conflict_error(attempts)
+                                    commit_conflict_error(attempts, output)
                                 });
                             }
                             last_outcome_unknown = outcome_unknown;
@@ -2108,7 +2108,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         prepared_snapshot.cleanup(&mut statement).await;
                         drop(turn);
                         if !attempts.retry().await {
-                            return Err(commit_conflict_error(attempts));
+                            return Err(commit_conflict_error(attempts, output));
                         }
                         continue;
                     }
@@ -2158,7 +2158,7 @@ impl ExecutionPlan for IcebergCommitExec {
                                     prepared_snapshot.cleanup(&mut statement).await;
                                     drop(turn);
                                     if !attempts.retry().await {
-                                        return Err(commit_conflict_error(attempts));
+                                        return Err(commit_conflict_error(attempts, output));
                                     }
                                     continue;
                                 }
@@ -2372,11 +2372,13 @@ pub(crate) fn replaced_table_error(table_url: &Url) -> DataFusionError {
     )))
 }
 
-fn commit_conflict_error(attempts: &CommitAttempts) -> DataFusionError {
-    DataFusionError::Execution(format!(
-        "Iceberg commit failed after {} attempts due to concurrent metadata updates",
-        attempts.failed()
-    ))
+fn commit_conflict_error(attempts: &CommitAttempts, output: CommandOutput) -> DataFusionError {
+    let conflict = crate::buffered_append::CommitConflict(attempts.failed());
+    if output == CommandOutput::Appended {
+        DataFusionError::External(Box::new(conflict))
+    } else {
+        DataFusionError::Execution(conflict.to_string())
+    }
 }
 
 #[cfg(test)]

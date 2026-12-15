@@ -138,6 +138,7 @@ after the delay it is given:
 | The rows waiting over all tables would exceed `insert.buffer_size` (256 MiB) | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | This table's buffered rows would exceed `lakeserve.ingest.buffer-bytes` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | The table is [maintained](maintenance.md) and a partition's mergeable file count reaches `lakeserve.maintenance.reject-inserts-files` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
+| Other commits exhausted the Iceberg retries and the server confirmed this buffered append did not publish | `UNAVAILABLE` | `40001` | `503` with `Retry-After` |
 | The server is stopping | `UNAVAILABLE` | `53300` | `503` |
 
 Before a maintained table reaches that point, from `lakeserve.maintenance.slow-inserts-files`
@@ -158,6 +159,11 @@ accepted can still commit. Memory limits apply independently of maintenance.
 The server does not journal waiting rows. If the connection is lost before the answer arrives,
 the statement may already have committed, or may still commit. Retrying can duplicate its rows.
 
+- **Concurrent metadata updates** can exhaust the table's Iceberg `commit.retry.*`
+  budget. When the server confirms the buffered snapshot was never published, it
+  reports a serialization failure (PostgreSQL `40001`, HTTP `503` with `Retry-After`,
+  Spark Connect `UNAVAILABLE`). A client may retry those statements after the delay.
+  A lost response or unknown outcome does not establish that a retry is safe.
 - **A failed commit** fails every statement in it with the same error, and none of their rows are
   in the table. A commit whose state is unknown fails them all with `commit state unknown` (see
   [consistency](consistency.md#failed-writes)).

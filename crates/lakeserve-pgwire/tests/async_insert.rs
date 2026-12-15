@@ -985,7 +985,17 @@ fn concurrent_appends(properties: &str) {
                     let client = connect(at.pg).await;
                     for i in 0..10 {
                         let sql = format!("INSERT INTO t VALUES {}", values(from + i * 3, 3));
-                        assert_eq!(affected(&client, &sql).await.unwrap(), 3);
+                        // A busy peer can win all five Iceberg attempts. Only a confirmed
+                        // rejection permits resubmitting this statement. Never retry a lost reply.
+                        let mut result = affected(&client, &sql).await;
+                        for _ in 0..3 {
+                            if !matches!(&result, Err(e) if code(e) == SqlState::T_R_SERIALIZATION_FAILURE) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            result = affected(&client, &sql).await;
+                        }
+                        assert_eq!(result.unwrap(), 3);
                     }
                 };
                 let concurrent =
@@ -997,6 +1007,7 @@ fn concurrent_appends(properties: &str) {
                         .batch_execute("SET lakeserve.max_staleness_secs = 0")
                         .await
                         .unwrap();
+                    assert_eq!(value(&client, "SELECT count(*) FROM t").await, "120");
                     assert_eq!(
                         value(&client, "SELECT count(DISTINCT id) FROM t").await,
                         "120"
