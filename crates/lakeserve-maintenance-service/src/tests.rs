@@ -188,6 +188,67 @@ async fn pressure_schedules_only_its_maintained_table_in_an_allowed_catalog() {
 }
 
 #[test]
+fn equally_pressured_tables_share_slots_even_when_checks_finish_in_one_tick() {
+    for slots in [1, 2, 3, 5] {
+        let mut tables: HashMap<_, _> = ["z", "c", "a", "b", "d"]
+            .into_iter()
+            .map(|name| (vec![name.to_string()], TableState::default()))
+            .collect();
+        let mut counts = HashMap::new();
+        let mut dispatch = 0;
+        for turn in 1..=50 {
+            for table in tables.values_mut() {
+                table.request_check(turn, PressureLevel::Slow);
+            }
+            let checks = claim_checks(&mut tables, 0, slots, &mut dispatch);
+            assert_eq!(checks.len(), slots);
+            for name in checks {
+                let Some(table) = tables.get_mut(&name) else {
+                    unreachable!("claimed a table outside the ready set");
+                };
+                assert!(table.busy && table.pressure_hint.is_none());
+                *counts.entry(name).or_insert(0) += 1;
+                table.busy = false;
+                table.schedule(0, Duration::ZERO, false);
+            }
+        }
+        assert_eq!(counts.len(), 5);
+        assert!(counts.values().all(|count| *count == 10 * slots));
+    }
+}
+
+#[test]
+fn only_ready_tables_compete_and_pressure_outranks_dispatch_order() {
+    let mut tables = HashMap::new();
+    let name = |s: &str| vec![s.to_string()];
+    for (key, level) in [
+        ("slow", PressureLevel::Slow),
+        ("urgent", PressureLevel::Reject),
+        ("backoff", PressureLevel::Reject),
+    ] {
+        let mut state = TableState::default();
+        state.request_check(1, level);
+        if key == "backoff" {
+            state.schedule(10, Duration::from_millis(5), true);
+        }
+        tables.insert(name(key), state);
+    }
+    let mut dispatch = 0;
+    let mut claim = |tables: &mut _, now, slots| claim_checks(tables, now, slots, &mut dispatch);
+    assert!(claim(&mut tables, 10, 0).is_empty());
+    assert_eq!(claim(&mut tables, 10, 1), [name("urgent")]);
+    let Some(urgent) = tables.get_mut(&name("urgent")) else {
+        unreachable!("expected the urgent table");
+    };
+    urgent.busy = false;
+    urgent.request_check(2, PressureLevel::Reject);
+    assert_eq!(claim(&mut tables, 10, 1), [name("urgent")]);
+    assert_eq!(claim(&mut tables, 10, 3), [name("slow")]);
+    assert!(claim(&mut tables, 14, 1).is_empty());
+    assert_eq!(claim(&mut tables, 15, 1), [name("backoff")]);
+}
+
+#[test]
 fn compaction_tables_outrank_orphan_only_tables() {
     let pressured = TableState {
         backlog: Some(Backlog {

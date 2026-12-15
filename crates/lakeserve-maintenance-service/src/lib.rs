@@ -20,6 +20,7 @@ pub mod execute;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -211,6 +212,9 @@ struct TableState {
     busy: bool,
     running: Option<&'static str>,
     next_check_ms: i64,
+    /// Break ties by the last slot assigned to this table.
+    /// Successful actions can run again immediately, even within one clock tick.
+    last_dispatch: u64,
     /// A pressure check saw a snapshot we have not looked at. The scheduler
     /// still owns the next check, its concurrency slot and any retry delay.
     pressure_hint: Option<(i64, PressureLevel)>,
@@ -406,9 +410,46 @@ impl MaintenanceService {
     }
 }
 
+/// Choose up to `slots` checks while the scheduler holds the table lock. An
+/// equally pressured table can keep becoming ready after every compaction.
+/// Let its peers take a turn before running it again. Partition by rank so we
+/// only clone and order the names for the checks we start.
+fn claim_checks(
+    tables: &mut HashMap<Vec<String>, TableState>,
+    now: i64,
+    slots: usize,
+    dispatch: &mut u64,
+) -> Vec<Vec<String>> {
+    let mut ready: Vec<_> = tables
+        .iter_mut()
+        .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
+        .map(|(name, state)| {
+            let rank = (Reverse(table_priority(state)), state.last_dispatch, name);
+            (rank, state)
+        })
+        .collect();
+    if ready.len() > slots {
+        ready.select_nth_unstable_by_key(slots, |(rank, _)| *rank);
+        ready.truncate(slots);
+    }
+    // Order the selected slots too. If a whole wave shared a dispatch number,
+    // ties could keep favoring the same name when the last wave is partial.
+    ready.sort_unstable_by_key(|(rank, _)| *rank);
+    ready
+        .into_iter()
+        .map(|((_, _, name), state)| {
+            state.busy = true;
+            state.pressure_hint = None;
+            *dispatch += 1;
+            state.last_dispatch = *dispatch;
+            name.clone()
+        })
+        .collect()
+}
+
 async fn run(shared: Arc<Shared>) {
     let mut tasks: JoinSet<()> = JoinSet::new();
-    let mut pending = Vec::new();
+    let mut dispatch = 0;
     let concurrency = shared.options.concurrency.max(1);
     let mut next_discovery = 0i64;
     loop {
@@ -425,24 +466,14 @@ async fn run(shared: Arc<Shared>) {
         }
         while tasks.try_join_next().is_some() {}
         if tasks.len() < concurrency {
-            let mut tables = shared.lock();
-            pending.clear();
-            let mut ready: Vec<(u8, Vec<String>)> = tables
-                .iter()
-                .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
-                .map(|(name, state)| (table_priority(state), name.clone()))
-                .collect();
-            // Lowest priority first so `pending.pop()` picks pressured and compacting tables
-            // ahead of orphan sweeps.
-            ready.sort_by(|(pa, na), (pb, nb)| pa.cmp(pb).then_with(|| na.cmp(nb)));
-            pending.extend(ready.into_iter().map(|(_, name)| name));
-            while tasks.len() < concurrency {
-                let Some(name) = pending.pop() else { break };
-                if let Some(state) = tables.get_mut(&name) {
-                    state.busy = true;
-                    state.pressure_hint = None;
-                    tasks.spawn(check(Arc::clone(&shared), name));
-                }
+            let checks = claim_checks(
+                &mut shared.lock(),
+                now,
+                concurrency - tasks.len(),
+                &mut dispatch,
+            );
+            for name in checks {
+                tasks.spawn(check(Arc::clone(&shared), name));
             }
         }
         tokio::select! {
@@ -592,6 +623,7 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         if state.uuid != counts.uuid {
             *state = TableState {
                 busy: true,
+                last_dispatch: state.last_dispatch,
                 uuid: counts.uuid.clone(),
                 idle_wait: FAST_CHECK,
                 pressure_hint: state.pressure_hint,

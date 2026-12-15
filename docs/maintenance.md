@@ -65,6 +65,9 @@ of that table on the next maintenance tick (every 500 ms). A newly created table
 this check before the next catalog listing. Only maintained tables in the configured catalogs
 qualify. Repeated signals for a snapshot share a check. The service still observes concurrency
 limits and retry delays, and checks the current table before choosing a rewrite.
+When ready tables have the same priority, the scheduler checks the least recently
+scheduled tables first. This lets several busy tables share a maintenance slot even
+when a compaction leaves its table ready for more work.
 
 ## What runs
 
