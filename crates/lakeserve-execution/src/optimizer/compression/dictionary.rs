@@ -6,7 +6,9 @@
 use std::fmt::{self, Formatter};
 use std::sync::{Arc, Mutex};
 
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, UInt32Array, new_null_array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, RecordBatch, UInt32Array, new_null_array,
+};
 use datafusion::arrow::compute::{TakeOptions, take};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -24,13 +26,17 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::StreamExt;
 
-use super::Plan;
+use super::{BYTES_PER_LABEL, Plan};
 use crate::optimizer::columns::unchanged_properties;
 
 /// All partitions of one source column share one append-only numbering. The same
 /// string can have different Parquet dictionary indices even within a single file.
 #[derive(Clone)]
-pub(super) struct Dictionary(Arc<Mutex<State>>);
+pub(super) struct Dictionary(Arc<Mutex<Option<State>>>);
+
+fn failed_build() -> DataFusionError {
+    DataFusionError::ResourcesExhausted("dictionary build already failed".into())
+}
 
 struct State {
     groups: Box<dyn GroupValues>,
@@ -48,29 +54,43 @@ struct Snapshot {
 impl Dictionary {
     pub(super) fn new(field: &FieldRef) -> Result<Self> {
         let schema = Arc::new(Schema::new(vec![Arc::clone(field)]));
-        let groups = new_group_values(schema, &GroupClustering::None)?;
+        let mut groups = new_group_values(schema, &GroupClustering::None)?;
         if !groups.supports_values_preserving() {
             return internal_err!("cannot recover dictionary values for {field}");
         }
-        Ok(Self(Arc::new(Mutex::new(State {
+        // Planning has no execution pool yet. Don't retain the string maps'
+        // initial table and buffer allocations until the first batch arrives.
+        groups.clear_shrink(0);
+        Ok(Self(Arc::new(Mutex::new(Some(State {
             groups,
             values: None,
             reservation: None,
-        }))))
+        })))))
     }
 
     fn encode(&self, array: &ArrayRef, context: &TaskContext) -> Result<ArrayRef> {
-        let mut ids = Vec::with_capacity(array.len());
-        {
-            let mut state = self
+        // Estimate just this slice. A view can point into a much larger buffer,
+        // or repeat the same dictionary page value many times.
+        let bytes = if *array.data_type() == DataType::Utf8View {
+            let view = array.as_string_view();
+            let buffers = view.data_buffers().iter().map(|b| b.len()).sum();
+            view.total_buffer_bytes_used().min(buffers)
+        } else {
+            array.to_data().get_slice_memory_size()?
+        };
+        let ids = {
+            let mut slot = self
                 .0
                 .lock()
                 .map_err(|_| internal_datafusion_err!("poisoned dictionary"))?;
+            // On failure drop the map and its reservation together, even if the
+            // plan lives on. No other partition can restart the numbering.
+            let mut state = slot.take().ok_or_else(failed_build)?;
             let State {
                 groups,
                 values,
                 reservation,
-            } = &mut *state;
+            } = &mut state;
             let reservation = reservation.get_or_insert_with(|| {
                 MemoryConsumer::new("DictionaryEncode").register(context.memory_pool())
             });
@@ -79,20 +99,28 @@ impl Dictionary {
             let previous = groups.len();
             if previous.saturating_add(array.len()) > u32::MAX as usize
                 || (*array.data_type() == DataType::Utf8
-                    && groups.size().saturating_add(array.get_buffer_memory_size())
-                        > i32::MAX as usize)
+                    && groups.size().saturating_add(bytes) > i32::MAX as usize)
             {
                 return Err(DataFusionError::ResourcesExhausted(
                     "dictionary too large".into(),
                 ));
             }
+            // The string maps report their current size from size_to_intern.
+            // Reserve for new labels before copying and reconcile any capacity
+            // changes (including a rehash) with the actual allocation afterwards.
             reservation.try_resize(groups.size_to_intern(array.len()))?;
+            let growth = bytes.saturating_add(array.len().saturating_mul(BYTES_PER_LABEL));
+            reservation.try_grow_ahead(growth)?;
+            let mut ids = Vec::with_capacity(array.len());
             groups.intern(std::slice::from_ref(array), &mut ids)?;
+            reservation.backed(growth);
             if previous != groups.len() {
                 *values = None;
             }
             reservation.try_resize(groups.size())?;
-        }
+            *slot = Some(state);
+            ids
+        };
         // NULL is a real null bit (including after an outer join or a grouping set).
         let keys = ids.into_iter().map(|id| id as u32).collect::<Vec<_>>();
         Ok(Arc::new(UInt32Array::new(
@@ -113,7 +141,7 @@ impl Dictionary {
                 .0
                 .lock()
                 .map_err(|_| internal_datafusion_err!("poisoned dictionary"))?;
-            let state = &mut *state;
+            let state = state.as_mut().ok_or_else(failed_build)?;
             if let Some(values) = &state.values {
                 Arc::clone(values)
             } else {
@@ -122,12 +150,16 @@ impl Dictionary {
                     .as_ref()
                     .ok_or_else(|| internal_datafusion_err!("missing dictionary for non-null IDs"))?
                     .new_empty();
+                // values_preserving copies every key into new Arrow buffers.
+                let estimate = state.groups.size();
+                reservation.try_grow_ahead(estimate)?;
                 let selection = GroupSelection::all(state.groups.len());
                 let values = state
                     .groups
                     .values_preserving(selection)?
                     .pop()
                     .ok_or_else(|| internal_datafusion_err!("missing dictionary values"))?;
+                reservation.backed(estimate);
                 reservation.try_resize(values.get_array_memory_size())?;
                 let snapshot = Arc::new(Snapshot {
                     values,
@@ -386,6 +418,75 @@ mod tests {
         let d = dictionary(DataType::Utf8)?;
         d.encode(&data, &context(4 << 20)?)?;
         assert!(d.decode(&bad, &DataType::Utf8).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refused_growth_releases_the_failed_dictionary_and_never_recycles_ids() -> Result<()> {
+        let ctx = context(256 << 10)?;
+        // A whole MiB fails up front. A little over 128 KiB fits the estimate
+        // but the map rounds its buffer up to 256 KiB before reconciliation.
+        for len in [1 << 20, (128 << 10) + 1] {
+            let d = dictionary(DataType::Utf8)?;
+            let small: ArrayRef = Arc::new(StringArray::from(vec!["first"]));
+            let keys = d.encode(&small, &ctx)?;
+            d.decode(&keys, small.data_type())?;
+
+            let large: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(len)]));
+            assert!(matches!(
+                d.encode(&large, &ctx),
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            // The plan and other partitions can outlive the failing stream.
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+            assert!(matches!(
+                d.encode(&small, &ctx),
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            assert!(matches!(
+                d.decode(&keys, small.data_type()),
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_small_slice_does_not_charge_the_whole_input_buffer() -> Result<()> {
+        let ctx = context(256 << 10)?;
+        let large = "x".repeat(1 << 20);
+        for array in [
+            Arc::new(StringArray::from(vec![large.as_str(), "tail"])) as ArrayRef,
+            Arc::new(StringViewArray::from(vec![large.as_str(), "tail"])),
+        ] {
+            let small = array.slice(1, 1);
+            assert!(small.get_buffer_memory_size() > 256 << 10);
+            let d = dictionary(small.data_type().clone())?;
+            let keys = d.encode(&small, &ctx)?;
+            let values = d.decode(&keys, small.data_type())?;
+            assert_eq!(values.as_ref(), small.as_ref());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_views_fit_and_a_refused_snapshot_can_be_retried() -> Result<()> {
+        let limit = 256 << 10;
+        let ctx = context(limit)?;
+        let d = dictionary(DataType::Utf8View)?;
+        let page = StringViewArray::from(vec!["a".repeat(2048)]);
+        let input = take(&page, &UInt32Array::from(vec![0; 1024]), None)?;
+        let keys = d.encode(&input, &ctx)?;
+        let held = ctx.memory_pool().reserved();
+        let other = MemoryConsumer::new("other").register(ctx.memory_pool());
+        other.try_grow(limit - held)?;
+        assert!(matches!(
+            d.decode(&keys, input.data_type()),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        drop(other);
+        assert_eq!(ctx.memory_pool().reserved(), held);
+        assert_eq!(d.decode(&keys, input.data_type())?.as_ref(), input.as_ref());
         Ok(())
     }
 

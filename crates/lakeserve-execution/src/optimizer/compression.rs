@@ -36,6 +36,9 @@ use crate::shared_subplans::SharedSubplanExec;
 
 type Plan = Arc<dyn ExecutionPlan>;
 
+/// Estimate a hash entry, a view and a reverse lookup, excluding the text.
+const BYTES_PER_LABEL: usize = 64;
+
 /// Allocate dictionaries only after splitting the query into local plans.
 /// Estimates guide admission only. Actual storage is charged to the query's
 /// memory pool, and a retry under memory pressure keeps the original plan.
@@ -331,10 +334,9 @@ impl Region<'_> {
         {
             return Ok(false);
         }
-        // Allow a hash entry, a view and a reverse lookup per build row,
-        // plus the payload. Assume no repetition on the build side.
+        // Assume no repetition on the build side.
         let bytes = (rows as u64)
-            .saturating_mul(64)
+            .saturating_mul(BYTES_PER_LABEL as u64)
             .saturating_mul(candidates.len() as u64)
             .saturating_add(self.estimates.bytes(build).unwrap_or(0) as u64);
         if bytes > self.room {
