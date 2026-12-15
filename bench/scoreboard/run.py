@@ -19,7 +19,7 @@ otherwise return its kept rows, and the time would say nothing of how it runs.
 import argparse, contextlib, hashlib, http.client, json, os, pathlib, re, socket, subprocess, sys
 import tempfile, time
 
-from diagnose import metrics, changes
+from diagnose import metrics, changes, explain
 
 HERE = pathlib.Path(__file__).resolve().parent
 SECRET = 'c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA==\n'
@@ -244,6 +244,12 @@ def main():
     for step in config['plans'][a.plan]:
         suite = step['suite']
         queries, database = queries_of(suite, bench, a.tpcds_queries)
+        # Restricted follow-up, kept separate from the eight-cell comparison.
+        focus = {'tpcds': {'q29', 'q37', 'q38', 'q89', 'q91'},
+                 'clickbench': {'q5', 'q21', 'q28', 'q33', 'q34'}}
+        if suite in focus:
+            queries = [(q, sql) for q, sql in queries if q in focus[suite]]
+            assert len(queries) == len(focus[suite])
         server_config = out / f'{suite}.toml'
         server_config.write_text(config_text(a.warehouse, database))
         for mode in step['modes']:
@@ -260,7 +266,7 @@ def main():
                                    config['memory_mib'], env, out / 'scratch') as server:
                             for p in range(step['passes']):
                                 for name, sql in queries:
-                                    observe = mode == 'cluster' and suite == 'clickbench' and name in ('q20', 'q21', 'q23')
+                                    observe = mode == 'cluster'
                                     if observe:
                                         before = metrics(server)
                                     c0, host0, t = server.cpu(), busy_seconds(), time.monotonic()
@@ -279,6 +285,10 @@ def main():
                                         raise RuntimeError(f'server died on {name}')
                             record(arm=label, mode=mode, suite=suite, round=rnd, query='__peak__',
                                    peak_mib=server.peak_mib())
+                            if rnd < 2:
+                                for name, sql in queries:
+                                    plan = explain(server, sql)
+                                    (out / f'{tag}-{name}.plan').write_text(json.dumps(plan))
                         print(tag, 'done', round(time.monotonic() - began, 1), 's', flush=True)
                     except RuntimeError as e:
                         print(tag, 'FAILED', e, flush=True)

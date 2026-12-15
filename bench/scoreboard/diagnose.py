@@ -2,6 +2,7 @@
 import argparse
 import http.client
 import json
+import itertools
 import pathlib
 import random
 import re
@@ -52,20 +53,26 @@ def main():
     args = parser.parse_args()
     paths = dict(x.split('=', 1) for x in args.arm)
     cfg = json.loads((run.HERE / 'config.json').read_text())
-    sql = dict(run.queries_of('clickbench', run.HERE.parent, None)[0])
+    clickbench = dict(run.queries_of('clickbench', run.HERE.parent, None)[0])
+    tpcds = dict(run.queries_of('tpcds', run.HERE.parent, pathlib.Path('/data/input/tpc-ds'))[0])
     out = args.out
     rng = random.Random(136)
-    modes = [('cluster', ['q20', 'q21', 'q23'], 12), ('constrained', ['q5', 'q20', 'q21', 'q23'], 4)]
+    modes = [('q37', ['q37'], 24), ('constrained', ['q5', 'q21'], 8)]
     with (out / 'probes.jsonl').open('w') as f:
         for mode, cases, starts in modes:
             variants = [('baseline', {}, {}), ('candidate', {}, {})]
+            if mode == 'q37':
+                variants += [('disabled', {'lakeserve.optimizer.dictionary_encoding': 'false'}, {}),
+                             ('static', {'lakeserve.distributed.dynamic_scans': 'false'}, {})]
+            sql = tpcds if mode == 'q37' else clickbench
+            orders = list(itertools.permutations(variants))
+            rng.shuffle(orders)
             for rnd in range(starts):
-                rng.shuffle(variants)
-                for variant, session, overrides in variants:
+                for variant, session, overrides in orders[rnd % len(orders)]:
                     tag = f'{mode}-{variant}-{rnd}'
                     binary = paths['baseline' if variant == 'baseline' else 'candidate']
                     config = out / (tag + '.toml')
-                    text = run.config_text(args.warehouse, None)
+                    text = run.config_text(args.warehouse, 'tpcds_sf10' if mode == 'q37' else None)
                     if session:
                         text += '\n[session]\n' + ''.join(f'"{k}" = "{v}"\n' for k, v in session.items())
                     config.write_text(text)
@@ -77,7 +84,7 @@ def main():
                                 # After registration, give the first worker one of its four CPUs.
                                 # This is only for the separate positive control, outside run.py.
                                 subprocess.run(['taskset', '-apc', '0', str(srv.procs[1].pid)], check=True)
-                            for p in range(7 if mode == 'cluster' else 4):
+                            for p in range(8 if mode == 'q37' else 5):
                                 for q in cases:
                                     before = metrics(srv)
                                     cpu, t = srv.cpu(), time.monotonic()
@@ -88,9 +95,9 @@ def main():
                                                wall=round(wall, 6), answer=answer if ok else None,
                                                error=None if ok else answer, metrics=changes(srv, before))
                                     print(json.dumps(row), file=f, flush=True)
-                            if rnd < 2:
-                                q = 'q21'
-                                for n in range(3):
+                            if mode == 'q37' or rnd < 2:
+                                q = 'q37' if mode == 'q37' else 'q21'
+                                for n in range(1):
                                     plan = explain(srv, sql[q])
                                     (out / f'{tag}-{q}-{n}.json').write_text(json.dumps(plan))
                         print(tag, 'done', flush=True)
