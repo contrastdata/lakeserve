@@ -60,42 +60,15 @@ impl PhysicalOptimizerRule for LateMaterialization {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let options = LakeserveOptions::of(config)?;
-        let (max_rows, min_bytes) = (
-            options.optimizer.late_materialization_max_rows,
-            options.optimizer.late_materialization_min_bytes,
-        );
-        let reuse = &options.reuse;
-        let window = (reuse.enabled && reuse.subplans && reuse.pagination_window > 0)
-            .then_some(reuse.pagination_window);
-        if max_rows == 0 {
-            return Ok(plan);
-        }
-        let config = Arc::new(config.clone());
-        plan.transform_down(|node| {
-            // A page that the session cuts from a window keeps the window's rows whole, which
-            // later pages take.
-            if let Some(window) = window
-                && is_window_page(&node, window)
-            {
-                return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
-            }
-            let rewritten = match kept_rows(&node) {
-                // A plan that cannot be rewritten runs as it is.
-                Some(rows) if rows <= max_rows => fetched_late(&node, rows, min_bytes, &config)
-                    .unwrap_or_else(|error| {
-                        log::warn!("not reading the rows of a top-N late: {error}");
-                        None
-                    }),
-                _ => None,
-            };
-            Ok(match rewritten {
-                // The scans below read what the top-N needs.
-                Some(plan) => Transformed::new(plan, true, TreeNodeRecursion::Jump),
-                None => Transformed::no(node),
-            })
-        })
-        .map(|transformed| transformed.data)
+        let reuse = &LakeserveOptions::of(config)?.reuse;
+        // A row id uses input_file_name(), which deliberately has no fingerprint. Keep
+        // the existing plan for a mixed projection until the result lookup is done.
+        let scans = if reuse.enabled && (reuse.rows || reuse.subplans) {
+            Scans::Plain
+        } else {
+            Scans::All
+        };
+        rewrite(plan, config, scans)
     }
 
     fn name(&self) -> &str {
@@ -105,6 +78,82 @@ impl PhysicalOptimizerRule for LateMaterialization {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scans {
+    Plain,
+    Mixed,
+    All,
+}
+
+/// After a miss the original plan already has the key by which to keep the result.
+/// The narrow scan still receives the dynamic predicates pushed into the original
+/// scan. Only its output projection changes.
+pub(crate) fn fetch_on_miss(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    rewrite(plan, config, Scans::Mixed)
+}
+
+fn rewrite(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+    scans: Scans,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let options = LakeserveOptions::of(config)?;
+    let (max_rows, min_bytes) = (
+        options.optimizer.late_materialization_max_rows,
+        options.optimizer.late_materialization_min_bytes,
+    );
+    let reuse = &options.reuse;
+    let window = (reuse.enabled && reuse.subplans && reuse.pagination_window > 0)
+        .then_some(reuse.pagination_window);
+    if max_rows == 0 {
+        return Ok(plan);
+    }
+    let shared = std::cell::OnceCell::new();
+    plan.transform_down(|node| {
+        // On a result miss only revisit the top of the query, never a nested
+        // subplan that would lose its own key, or a scan already narrowed.
+        if scans == Scans::Mixed
+            && !node.is::<ProjectionExec>()
+            && !node.is::<GlobalLimitExec>()
+            && !node.is::<SortPreservingMergeExec>()
+            && !node.is::<SortExec>()
+        {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
+        // A page that the session cuts from a window keeps the window's rows whole, which
+        // later pages take.
+        if let Some(window) = window
+            && is_window_page(&node, window)
+        {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
+        let rewritten = match kept_rows(&node) {
+            // A plan that cannot be rewritten runs as it is.
+            Some(rows) if rows <= max_rows => fetched_late(
+                &node,
+                rows,
+                min_bytes,
+                shared.get_or_init(|| Arc::new(config.clone())),
+                scans,
+            )
+            .unwrap_or_else(|error| {
+                log::warn!("not reading the rows of a top-N late: {error}");
+                None
+            }),
+            _ => None,
+        };
+        Ok(match rewritten {
+            // The scans below read what the top-N needs.
+            Some(plan) => Transformed::new(plan, true, TreeNodeRecursion::Jump),
+            None => Transformed::no(node),
+        })
+    })
+    .map(|transformed| transformed.data)
 }
 
 /// The most rows that `node` returns, if the columns its rows leave out are read above it: a
@@ -391,6 +440,7 @@ fn fetched_late(
     rows: usize,
     min_bytes: u64,
     config: &Arc<ConfigOptions>,
+    scans: Scans,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let schema = top.schema();
     let demand = (0..schema.fields().len())
@@ -412,9 +462,15 @@ fn fetched_late(
     };
     let mut narrowed = vec![];
     for scan in walk.scans.iter().filter(once) {
-        if let Some(scan) =
-            NarrowedScan::of(&scan.scan, &scan.demand, scan.key, rows, min_bytes, config)?
-        {
+        if let Some(scan) = NarrowedScan::of(
+            &scan.scan,
+            &scan.demand,
+            scan.key,
+            rows,
+            min_bytes,
+            config,
+            scans,
+        )? {
             narrowed.push(scan);
         }
     }
@@ -525,6 +581,7 @@ impl NarrowedScan {
         rows: usize,
         min_bytes: u64,
         config: &Arc<ConfigOptions>,
+        scans: Scans,
     ) -> Result<Option<Self>> {
         let Some((file_scan, parquet)) = parquet_scan(scan) else {
             return Ok(None);
@@ -536,6 +593,10 @@ impl NarrowedScan {
         let Some(projection) = parquet.projection() else {
             return Ok(None);
         };
+        let mixed = projection.iter().any(|p| !p.expr.is::<Column>());
+        if (scans == Scans::Plain && mixed) || (scans == Scans::Mixed && !mixed) {
+            return Ok(None);
+        }
         // Filters and orderings refer to table columns. Keep those columns under every
         // alias, along with the inputs of expressions evaluated in the scan or above it.
         // Only a plain column can be replaced: a cast, for instance, may fail on a row
@@ -1123,9 +1184,10 @@ mod tests {
                 &max_rows.to_string(),
             )
             .unwrap();
-        LateMaterialization
+        let planned = LateMaterialization
             .optimize(Arc::clone(plan), &options)
-            .unwrap()
+            .unwrap();
+        fetch_on_miss(planned, &options).unwrap()
     }
 
     fn nodes(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
@@ -1268,7 +1330,20 @@ mod tests {
             let sorted = top(projected, "key", "filtered", Some(25));
             Arc::new(GlobalLimitExec::new(sorted, 20, Some(5)))
         };
-        let optimized = optimize(&plan(), 100);
+        let original = plan();
+        let mut options = default_session_options();
+        let before = LateMaterialization
+            .optimize(Arc::clone(&original), &options)
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &original));
+        let optimized = fetch_on_miss(before, &options).unwrap();
+        options.set("lakeserve.reuse.enabled", "false").unwrap();
+        let immediate = LateMaterialization.optimize(plan(), &options).unwrap();
+        assert!(immediate.is::<RowFetchExec>());
+        assert_eq!(
+            rows(&immediate, &tables.context).await,
+            rows(&optimized, &tables.context).await
+        );
         let fetch = optimized.downcast_ref::<RowFetchExec>().unwrap();
         assert_eq!(fetch.fills(), &[(0, 0), (3, 0)]);
         assert_eq!(fetch.source().schema().fields().len(), 2);

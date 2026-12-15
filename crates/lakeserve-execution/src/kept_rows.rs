@@ -37,6 +37,7 @@ use futures::{Stream, StreamExt};
 use lakeserve_common_datafusion::fingerprint::fingerprint_in;
 use tokio::time::Instant;
 
+use crate::optimizer::late_materialization::fetch_on_miss;
 use crate::options::{LakeserveOptions, ReuseOptions};
 
 /// What a batch takes beside its buffers for each of its columns, roughly: the array, the
@@ -467,7 +468,19 @@ where
     {
         return Ok(rows);
     }
-    let (rows, kept) = run(plan, reuse.is_some()).await?;
+    // A late fetch introduced after the lookup has no key for its intermediate
+    // row ids. Keep the result here under the original key, never delegate it to a
+    // part of the rewritten plan.
+    let mut keeps = reuse.is_some();
+    let plan = if keeps {
+        let state = ctx.state_ref();
+        let fetched = fetch_on_miss(Arc::clone(&plan), state.read().config().options())?;
+        keeps = Arc::ptr_eq(&plan, &fetched);
+        fetched
+    } else {
+        plan
+    };
+    let (rows, kept) = run(plan, keeps).await?;
     Ok(match reuse {
         Some(reuse) if !kept => reuse.keep(rows),
         _ => rows,
